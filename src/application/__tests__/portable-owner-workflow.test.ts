@@ -46,8 +46,9 @@ it('enrolls through plan and apply, restores the exact checkpoint with the first
   const saved = await a.call('hv_spec',{project:'site',spec:{project:'site',version:1,ownerState:{enabled:true},environments:{production:{hosting:{provider:'aws'},services:{web:{startCommand:'node server.js'}}}}}});
   expect(saved,JSON.stringify(saved)).toMatchObject({ok:true});
   const env = a.ctx.repos.environments.create({projectId:project.id, name:'production', platformBindings:{provider:'aws',projectId:scope.account, engine:{kind:'opentofu'}}});
-  const engine = await ensureEngineBinary(); if (!engine.ok) throw new Error(engine.error);
   const checkResource = async (dir:string,create:boolean) => {
+    const engine = await ensureEngineBinary();
+    if (!engine.ok) throw new Error(engine.error);
     const state=engineStatePaths({provider:'aws',projectId:project.id,environmentId:env.id,partition:'environment'},dir);
     ensureEngineStateDirectories(state);
     const pass=loadOrCreateStatePassphrase(state,createCommandContext().secretStore);
