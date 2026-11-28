@@ -644,6 +644,7 @@ const githubCollaborationSpecSchema = z.object({
   }).strict().prefault({}),
   pullRequests: z.object({
     targetBranch: z.string().min(1).default('main'),
+    deleteBranchOnMerge: z.boolean().optional(),
     requirePr: z.boolean().default(true),
     requireReview: z.boolean().default(false),
     requiredReviewers: z.number().int().min(1).max(6).default(1),
@@ -678,6 +679,8 @@ export const githubSpecSchema = z.object({
   dependencies: z.object({
     alerts: z.boolean().default(false),
     securityUpdates: z.boolean().default(false),
+    autoMergePatches: z.boolean().optional(),
+    majorVersionUpdates: z.boolean().optional(),
     versionUpdates: z.array(z.object({
       ecosystem: z.string().min(1),
       directory: z.string().startsWith('/').default('/'),
@@ -686,9 +689,9 @@ export const githubSpecSchema = z.object({
     }).strict()).default([]),
   }).strict().prefault({}),
   security: z.object({
-    codeScanning: z.boolean().default(false),
-    secretScanning: z.boolean().default(false),
-    pushProtection: z.boolean().default(false),
+    codeScanning: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
+    secretScanning: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
+    pushProtection: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
   }).strict().prefault({}),
 }).strict().superRefine((github, ctx) => {
   for (const [id, automation] of Object.entries(github.actions)) {
@@ -759,6 +762,10 @@ export const githubSpecSchema = z.object({
         });
       }
     }
+  }
+  if (github.dependencies.autoMergePatches && github.actions['dependabot-patches']?.enabled) {
+    ctx.addIssue({ code: 'custom', path: ['actions', 'dependabot-patches'],
+      message: 'The Dependabot patch workflow already owns this file name. Choose another action name or disable autoMergePatches.' });
   }
   if (github.security.pushProtection && !github.security.secretScanning) {
     ctx.addIssue({
@@ -2508,10 +2515,14 @@ export const projectSpecSchema = z.object({
       path: ['collaboration'],
     });
   }
-  if (spec.github && spec.devops) {
+  if (spec.github && spec.devops && (
+    spec.devops.code.provider !== 'github' || spec.github.repository !== undefined || spec.github.canonicalEnvironment !== undefined
+    || (Object.keys(spec.github.actions).length > 0 || spec.github.dependencies.autoMergePatches === true)
+      && spec.devops.ci?.provider !== 'github-actions'
+  )) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'Legacy github and canonical devops cannot both be declared',
+      message: 'Conflicting GitHub and canonical devops authorities cannot both be declared. Select the repository and environment in devops; GitHub workflows require github-actions CI.',
       path: ['devops'],
     });
   }

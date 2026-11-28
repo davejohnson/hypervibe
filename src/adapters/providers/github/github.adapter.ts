@@ -276,8 +276,11 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     clone_url?: string;
     ssh_url?: string;
     private?: boolean;
+    visibility?: 'private' | 'internal' | 'public';
+    delete_branch_on_merge?: boolean;
     security_and_analysis?: {
       advanced_security?: { status: 'enabled' | 'disabled' };
+      code_security?: { status: 'enabled' | 'disabled' };
       secret_scanning?: { status: 'enabled' | 'disabled' };
       secret_scanning_push_protection?: { status: 'enabled' | 'disabled' };
       dependabot_security_updates?: { status: 'enabled' | 'disabled' };
@@ -552,6 +555,21 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     }
   }
 
+  async enableMergedBranchCleanup(owner: string, repo: string): Promise<void> {
+    await this.request('PATCH', `/repos/${owner}/${repo}`, { delete_branch_on_merge: true });
+  }
+
+  async hasCodeQLAnalysis(owner: string, repo: string): Promise<boolean> {
+    try {
+      const analyses = z.array(z.object({ id: z.number() })).parse(await this.request(
+        'GET', `/repos/${owner}/${repo}/code-scanning/analyses?tool_name=CodeQL&per_page=1`));
+      return analyses.length > 0;
+    } catch (error) {
+      if (isGitHubNotFound(error) && /^GitHub API error: no analysis found$/i.test(error.message)) return false;
+      throw error;
+    }
+  }
+
   async getVulnerabilityAlertsEnabled(owner: string, repo: string): Promise<boolean> {
     try {
       await this.request('GET', `/repos/${owner}/${repo}/vulnerability-alerts`);
@@ -560,6 +578,20 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       if (isGitHubNotFound(error)) return false;
       throw error;
     }
+  }
+
+  async getSecurityUpdatesEnabled(owner: string, repo: string): Promise<boolean> {
+    try {
+      return z.object({ enabled: z.boolean() }).parse(await this.request(
+        'GET', `/repos/${owner}/${repo}/automated-security-fixes`)).enabled;
+    } catch (error) {
+      if (isGitHubNotFound(error)) return false;
+      throw error;
+    }
+  }
+
+  async enableSecurityUpdates(owner: string, repo: string): Promise<void> {
+    await this.request('PUT', `/repos/${owner}/${repo}/automated-security-fixes`);
   }
 
   async enableVulnerabilityAlerts(owner: string, repo: string): Promise<void> {
@@ -909,7 +941,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   /**
    * List workflows in a repository.
    */
-  async listWorkflows(owner: string, repo: string): Promise<{
+  async listWorkflows(owner: string, repo: string, page?: number): Promise<{
     total_count: number;
     workflows: Array<{
       id: number;
@@ -930,7 +962,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         created_at: string;
         updated_at: string;
       }>;
-    }>('GET', `/repos/${owner}/${repo}/actions/workflows`);
+    }>('GET', `/repos/${owner}/${repo}/actions/workflows${page === undefined ? '' : `?per_page=100&page=${page}`}`);
   }
 
   /**

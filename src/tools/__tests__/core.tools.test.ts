@@ -394,6 +394,13 @@ describe('hv_spec', () => {
       });
       expect(initialized.ok).toBe(true);
       expect(initialized.data.revision).toBe(1);
+      const saved = JSON.parse(readFileSync(path.join(repoDir, '.hypervibe', 'spec.json'), 'utf8'));
+      expect(saved.github).toMatchObject({
+        dependencies: { alerts: true, securityUpdates: true, autoMergePatches: true, majorVersionUpdates: false,
+          versionUpdates: [{ ecosystem: 'npm' }, { ecosystem: 'github-actions' }] },
+        security: { codeScanning: 'whenAvailable', secretScanning: 'whenAvailable', pushProtection: 'whenAvailable' },
+        collaboration: { pullRequests: { deleteBranchOnMerge: true, requireReview: false } },
+      });
       expect((await t.call('hv_spec', { project: 'fresh-agent-app' })).data.spec.runtime).toEqual({ kind: 'node', version: '24' });
       expect(initialized.data.runtimeReview).toMatchObject({ status: 'review-required' });
       expect(initialized.data.project).toMatchObject({
@@ -1556,7 +1563,7 @@ describe('hv_spec', () => {
     ]));
     expect(plan.data.actionScopedBlocked).toContainEqual(expect.objectContaining({
       provider: 'github',
-      actionIds: ['secret:github:repository:CI_TOKEN'],
+      actionIds: expect.arrayContaining(['secret:github:repository:CI_TOKEN', 'repo:github-infrastructure-pr']),
     }));
     await t.close();
   });
@@ -1875,7 +1882,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     verifyConnection('github', {apiToken: 'fixture', login: 'davejohnson'});
     const current = await t.call('hv_spec', { project: name });
     const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime);
-    const workflow = files.find(f => f.path.startsWith('.github/workflows/'))!;
+    const workflow = files.find(f => f.path === '.github/workflows/hypervibe-tests.yml')!;
     let live: string | Error = workflow.content.replace('hv_spec;', 'hv_spec_set;');
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, filePath) => {
       if (filePath === workflow.path) {

@@ -22,11 +22,13 @@ import type { Project } from '../../entities/project.entity.js';
 import { PlanService } from '../../plan/plan.service.js';
 import type { PlanAction } from '../../plan/plan.types.js';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
+import { initialGitHubSettings } from '../../spec/initial-github-settings.js';
 import { SpecStore } from '../../spec/spec.store.js';
 import {
   applyGitHubInfrastructure,
   applyGitHubDelegatedSecret,
   compileManagedGitHubFiles,
+  applyGitHubNativeSetting,
   GITHUB_INFRASTRUCTURE_ACTION_ID,
   GITHUB_INFRASTRUCTURE_BRANCH,
   GITHUB_INFRASTRUCTURE_MANIFEST,
@@ -130,6 +132,118 @@ describe('GitHub infrastructure plan/apply', () => {
     vi.useRealTimers();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function newGitHubProject() {
+    return projectSpecSchema.parse(initialGitHubSettings({ version: 1, project: 'example',
+      environments: { production: { hosting: { provider: 'railway' }, services: {} } } }, project.gitRemoteUrl, null));
+  }
+
+  it('preserves a repository-owned Dependabot file and proposes only the new workflow and tracking file', async () => {
+    const spec = newGitHubProject();
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, path) =>
+      path === '.github/dependabot.yml' ? 'version: 2\n# existing repository schedule' : null);
+    const plan = await planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const publication = plan.actions.find(action => action.id === GITHUB_INFRASTRUCTURE_ACTION_ID)!;
+    expect(publication).toMatchObject({ type: 'update', verified: true, requiresConfirm: true, billable: true });
+    expect(publication.metadata?.blockedReason).toBeUndefined();
+    const files = publication.metadata?.desiredFiles as Array<{path: string; content: string}>;
+    expect(files.map(file => file.path)).toEqual(['.github/hypervibe/manifest.json', '.github/workflows/hypervibe-dependabot-patches.yml']);
+    expect(JSON.parse(files[0].content).files).toEqual([files[1].path]);
+    expect(plan.warnings.join(' ')).toMatch(/existing Dependabot/);
+  });
+
+  it.each([false, true])('reconciles eligible settings for private=%s and verifies the reviewed changes', async privateRepo => {
+    const spec = newGitHubProject();
+    const github = GitHubAdapter.prototype;
+    const files = compileManagedGitHubFiles(spec.github!);
+    vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, file) => files.find(f => f.path === file)?.content ?? null);
+    vi.spyOn(github, 'listLabels').mockResolvedValue([]);
+    const state = { default_branch: 'main', private: privateRepo, visibility: privateRepo ? 'private' as const : 'public' as const, delete_branch_on_merge: false, security_and_analysis: {
+      secret_scanning: { status: 'disabled' as 'disabled' | 'enabled' },
+      secret_scanning_push_protection: { status: 'disabled' as 'disabled' | 'enabled' },
+      dependabot_security_updates: { status: 'disabled' as 'disabled' | 'enabled' },
+    } };
+    vi.spyOn(github, 'getRepository').mockImplementation(async () => structuredClone(state));
+    let alerts = false;
+    vi.spyOn(github, 'getVulnerabilityAlertsEnabled').mockImplementation(async () => alerts);
+    vi.spyOn(github, 'enableVulnerabilityAlerts').mockImplementation(async () => { alerts = true; });
+    vi.spyOn(github, 'enableSecurityUpdates').mockImplementation(async () => { state.security_and_analysis.dependabot_security_updates.status = 'enabled'; });
+    vi.spyOn(github, 'getSecurityUpdatesEnabled').mockImplementation(async () => state.security_and_analysis.dependabot_security_updates.status === 'enabled');
+    vi.spyOn(github, 'enableMergedBranchCleanup').mockImplementation(async () => { state.delete_branch_on_merge = true; });
+    const scan = vi.spyOn(github, 'updateRepositorySecurity').mockImplementation(async () => {
+      state.security_and_analysis.secret_scanning.status = 'enabled';
+      state.security_and_analysis.secret_scanning_push_protection.status = 'enabled';
+    });
+    const setup = vi.spyOn(github, 'getCodeScanningDefaultSetup').mockResolvedValue({ state: 'not-configured' });
+    const existingAnalysis = vi.spyOn(github, 'hasCodeQLAnalysis').mockResolvedValue(false);
+    vi.spyOn(github, 'listWorkflows').mockResolvedValue({ total_count: 0, workflows: [] });
+    const plan = () => planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const first = await plan();
+    for (const op of ['githubSecuritySettings', 'githubBranchCleanup']) {
+      const action = first.actions.find(a => a.metadata?.operation === op)!;
+      expect(action).toMatchObject({ type: 'update', verified: true });
+      expect(await applyGitHubNativeSetting({ action })).toMatchObject({ success: true });
+    }
+    if (privateRepo) {
+      expect(scan).not.toHaveBeenCalled();
+      expect(setup).not.toHaveBeenCalled();
+      expect(first.actions.some(a => a.metadata?.operation === 'githubCodeScanning')).toBe(false);
+    } else {
+      expect(scan).toHaveBeenCalledWith('owner', 'example', { secretScanning: true, pushProtection: true });
+      const action = first.actions.find(a => a.metadata?.operation === 'githubCodeScanning')!;
+      expect(action).toMatchObject({ type: 'update', metadata: { whenAvailable: true } });
+      existingAnalysis.mockResolvedValue(true);
+      const configure = vi.spyOn(github, 'enableCodeScanningDefaultSetup');
+      expect(await applyGitHubNativeSetting({ action })).toMatchObject({ success: false, status: 'blocked' });
+      expect(configure).not.toHaveBeenCalled();
+    }
+    expect((await plan()).actions.every(action => action.type === 'noop')).toBe(true);
+  });
+
+  it('honors explicitly confirmed private secret scanning alongside automatic push protection', async () => {
+    const spec = newGitHubProject();
+    spec.github!.security.secretScanning = true;
+    const github = GitHubAdapter.prototype;
+    const files = compileManagedGitHubFiles(spec.github!);
+    vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, name) => files.find(f => f.path === name)?.content ?? null);
+    let enabled = false;
+    vi.spyOn(github, 'getRepository').mockImplementation(async () => ({
+      default_branch: 'main', private: true, visibility: 'private', delete_branch_on_merge: true,
+      security_and_analysis: { secret_scanning: { status: enabled ? 'enabled' : 'disabled' },
+        secret_scanning_push_protection: { status: 'disabled' }, dependabot_security_updates: { status: 'enabled' } },
+    }));
+    vi.spyOn(github, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(github, 'getVulnerabilityAlertsEnabled').mockResolvedValue(true);
+    const update = vi.spyOn(github, 'updateRepositorySecurity').mockImplementation(async () => { enabled = true; });
+    const planned = await planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const action = planned.actions.find(a => a.metadata?.operation === 'githubSecuritySettings')!;
+    expect(action).toMatchObject({ type: 'update', billable: true, requiresConfirm: true, metadata: { secretScanning: true, pushProtection: false } });
+    expect(await applyGitHubNativeSetting({action})).toMatchObject({success: true});
+    expect(update).toHaveBeenCalledExactlyOnceWith('owner', 'example', {secretScanning: true, pushProtection: false});
+  });
+
+  it('runs private CodeQL only within an enabled product and confirms the configured state', async () => {
+    const spec = newGitHubProject();
+    const github = GitHubAdapter.prototype;
+    const files = compileManagedGitHubFiles(spec.github!);
+    vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, name) => files.find(f => f.path === name)?.content ?? null);
+    vi.spyOn(github, 'getRepository').mockResolvedValue({ default_branch: 'main', private: true, visibility: 'private', delete_branch_on_merge: true,
+      security_and_analysis: { code_security: { status: 'enabled' }, dependabot_security_updates: { status: 'enabled' } } });
+    vi.spyOn(github, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(github, 'getVulnerabilityAlertsEnabled').mockResolvedValue(true);
+    vi.spyOn(github, 'hasCodeQLAnalysis').mockResolvedValue(false);
+    vi.spyOn(github, 'listWorkflows').mockResolvedValue({ total_count: 0, workflows: [] });
+    let configured = false;
+    vi.spyOn(github, 'getCodeScanningDefaultSetup').mockImplementation(async () => ({state: configured ? 'configured' : 'not-configured'}));
+    vi.spyOn(github, 'enableCodeScanningDefaultSetup').mockImplementation(async () => { configured = true; });
+    const changeProduct = vi.spyOn(github, 'updateRepositorySecurity');
+    const plan = () => planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const action = (await plan()).actions.find(action => action.metadata?.operation === 'githubCodeScanning')!;
+    expect(action).toMatchObject({ type: 'update', billable: true, requiresConfirm: true, metadata: { whenAvailable: true } });
+    expect(await applyGitHubNativeSetting({action})).toMatchObject({success: true});
+    expect(changeProduct).not.toHaveBeenCalled();
+    expect((await plan()).actions.every(action => action.type === 'noop')).toBe(true);
   });
 
   it('binds repository publication to the observed managed bytes and refuses a later change', async () => {

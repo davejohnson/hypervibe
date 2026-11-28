@@ -1,3 +1,4 @@
+import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
@@ -557,7 +558,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           && repositoryRuntime.runtime
           ? { ...mergedRecord, runtime: repositoryRuntime.runtime }
           : mergedInput;
-        const candidateSpec = projectSpecSchema.parse(canonicalizeLegacyGitHubSpec(candidateInput));
+        const canonicalInput = canonicalizeLegacyGitHubSpec(candidateInput);
+        const checkout = repositoryMatchesProject ? repositoryRootForProject(projectName) : null;
+        const initialRoot = checkout && repositoryMatchesProjectIdentity(checkout, projectName, newProject?.gitRemoteUrl) ? checkout : null;
+        const initialInput = newProject && !(initialRoot && readRepoSpecFile(initialRoot))
+          ? initialGitHubSettings(canonicalInput, newProject.gitRemoteUrl, initialRoot)
+          : canonicalInput;
+        const candidateSpec = projectSpecSchema.parse(initialInput);
         if (!replace && previousSpec) {
           const patches = asRecord(spec.environments);
           for (const gap of environmentVariableCoverage(candidateSpec).issues) {
