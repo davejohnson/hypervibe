@@ -6,6 +6,15 @@ const proofSchema = z.object({
 });
 type ReleaseProof = z.infer<typeof proofSchema>;
 
+export const failingReadinessInstruction = '\nENV CONFORMANCE_RELEASE_ID=unhealthy-candidate CONFORMANCE_FAIL_READINESS=1\n';
+
+export function readinessConfigurationChange(baselineDockerfile: string, candidateDockerfile: string, committedAt: string) {
+  if (baselineDockerfile.includes('CONFORMANCE_FAIL_READINESS') || candidateDockerfile !== baselineDockerfile + failingReadinessInstruction) {
+    throw new Error('The committed images do not show the expected readiness change.');
+  }
+  return { setting: 'CONFORMANCE_FAIL_READINESS', before: 'unset', after: 'force-readiness-failure', committedAt: new Date(committedAt).toISOString() };
+}
+
 /** Read the same bound HTTPS hostname on both sides of the deliberate failed release. */
 export async function readReleaseProof(origin: string, expected: string, before?: ReleaseProof, request = fetch): Promise<ReleaseProof> {
   const url = new URL('/release-proof', origin);

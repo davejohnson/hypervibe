@@ -1,11 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
-import { assertFailedWebRelease, readReleaseProof } from './failed-release-proof.js';
+import { assertFailedWebRelease, readReleaseProof, readinessConfigurationChange } from './failed-release-proof.js';
 
 const original = { releaseId: 'baseline-shop', record: 'adebb749-d7f8-4211-a7c9-7573e6025dea', entrypoint: true, startedWith: null };
 const origin = 'https://shop.example.com';
 const requestFor = (data: unknown) => vi.fn(async () => Response.json(data));
 
 describe('disposable failed release proof', () => {
+  it('records only the committed readiness change and its time, even when the Dockerfile contains other settings', () => {
+    const baseline = 'FROM node:22-alpine\nENV OTHER_SETTING=private-fixture-value\n';
+    const change = '\nENV CONFORMANCE_RELEASE_ID=unhealthy-candidate CONFORMANCE_FAIL_READINESS=1\n';
+    const timestamp = '2026-01-12T12:34:56-08:00';
+    expect(readinessConfigurationChange(baseline, baseline + change, timestamp)).toEqual({
+      setting: 'CONFORMANCE_FAIL_READINESS', before: 'unset', after: 'force-readiness-failure', committedAt: '2026-01-12T20:34:56.000Z',
+    });
+    for (const candidate of [baseline, baseline + change.replace('READINESS=1', 'READINESS=other-private-value'), baseline + change + 'ENV EXTRA=private-fixture-value\n']) {
+      expect(() => readinessConfigurationChange(baseline, candidate, timestamp)).toThrow('The committed images do not show the expected readiness change.');
+    }
+    expect(() => readinessConfigurationChange(baseline + change, baseline + change + change, timestamp)).toThrow();
+  });
+
   it('samples the original hostname, image marker, existing record and command on both sides', async () => {
     const request = requestFor(original);
     const before = await readReleaseProof(origin, original.releaseId, undefined, request);

@@ -260,8 +260,9 @@ disposable target with explicit approval for that failure, the existing profile
 costs and teardown. The live drill has not been run on any of these clouds.
 
 The fixture saves the original hostname, baseline and candidate commits and
-observation times in `fixture-failed-release.json`. The candidate changes only
-its image configuration so the readiness endpoint returns 503. The probe requires
+observation times in `fixture-failed-release.json`. It checks both committed
+Dockerfiles and records when the candidate changed `CONFORMANCE_FAIL_READINESS`
+from unset to forced failure. The readiness endpoint then returns 503. The probe requires
 a terminal, health-related failure from Hypervibe and then reads the same hostname
 without redirects. A success requires the baseline image marker, its original
 startup settings and the same previously written PostgreSQL UUID. A new 200 page,

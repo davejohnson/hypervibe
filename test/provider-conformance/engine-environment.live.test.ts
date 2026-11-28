@@ -14,7 +14,7 @@ import { assertFixtureLifecycleConsent, readFixtureTarget } from './fixture-auth
 import { ENGINE_FIXTURE_ENTRYPOINT, engineFixtureEntrypointDockerfile, engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAwsContainerTrouble, readAwsDatabaseExposure, readAwsInventory, sampleAwsWebRelease,
   readAzureDatabaseExposure, readAzureInventory, readGcpDatabaseExposure, readGcpInventory, sinceBaseline, type DatabaseExposure, type EngineFixtureCloud } from './engine-fixture.js';
 import { readFixtureJournal, resourceKey, runDisposableFixture, saveFixtureJournal, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
-import { assertFailedWebRelease, readReleaseProof } from './failed-release-proof.js';
+import { assertFailedWebRelease, failingReadinessInstruction, readReleaseProof, readinessConfigurationChange } from './failed-release-proof.js';
 import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
 
 type Json = Record<string, any>;
@@ -368,15 +368,20 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
             const origin = webOrigin(environmentName);
             const before = await readReleaseProof(origin, baselineRelease);
             const git = (args: string[]) => processOutput('git', args, workspace, dataDir);
-            const evidence = { hostname: new URL(origin).hostname, baselineCommit: (await git(['rev-parse', 'HEAD'])).trim(),
-              baselineObservedAt: new Date().toISOString(), candidateCommit: '', attemptedAt: '', failureObservedAt: '', baselineVerifiedAt: '' };
-            const saveEvidence = () => writeFileSync(path.join(workspace, 'fixture-failed-release.json'), JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });
+            const baselineObservedAt = new Date().toISOString();
+            const baselineCommit = (await git(['rev-parse', 'HEAD'])).trim();
             const dockerfile = path.join(workspace, 'Dockerfile');
-            writeFileSync(dockerfile, readFileSync(dockerfile, 'utf8') + '\nENV CONFORMANCE_RELEASE_ID=unhealthy-candidate CONFORMANCE_FAIL_READINESS=1\n');
+            writeFileSync(dockerfile, readFileSync(dockerfile, 'utf8') + failingReadinessInstruction);
             await git(['add', 'Dockerfile']);
             await git(['commit', '-m', 'Make only the disposable candidate readiness probe fail']);
-            evidence.candidateCommit = (await git(['rev-parse', 'HEAD'])).trim();
-            evidence.attemptedAt = new Date().toISOString();
+            const candidateCommit = (await git(['rev-parse', 'HEAD'])).trim();
+            const [baselineDockerfile, candidateDockerfile, committedAt] = await Promise.all([
+              git(['show', baselineCommit + ':Dockerfile']), git(['show', candidateCommit + ':Dockerfile']), git(['show', '-s', '--format=%cI', candidateCommit]),
+            ]);
+            const configurationChange = readinessConfigurationChange(baselineDockerfile, candidateDockerfile, committedAt.trim());
+            const evidence = { hostname: new URL(origin).hostname, baselineCommit, baselineObservedAt, candidateCommit, configurationChange,
+              attemptedAt: new Date().toISOString(), failureObservedAt: '', baselineVerifiedAt: '' };
+            const saveEvidence = () => writeFileSync(path.join(workspace, 'fixture-failed-release.json'), JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });
             saveEvidence();
             const reply = await processOutput(process.execPath, [cliPath, 'deploy', '--input', '-', '--json'], workspace, dataDir,
               { project: projectName, env: environmentName, services: ['web'], confirm: true });
