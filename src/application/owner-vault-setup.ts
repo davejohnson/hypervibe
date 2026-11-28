@@ -20,7 +20,7 @@ import { signInToAws } from './aws-sign-in.js';
 type Blocked = { blocked: string };
 export type PreparedOwnerVault = { backend: InfrastructureEngineBackend; configuration: EngineConfiguration; environmentId: string;
   state: EngineStateIdentity; label: string; ownerId: string; repository: string;
-  verifyPlan?: (raw: unknown) => boolean; inspect: () => Promise<OwnerVault | 'absent' | 'unknown'>; administrator: () => Promise<EngineAuthentication | Blocked> };
+  verifyPlan?: (raw: unknown) => boolean; inspect: () => Promise<OwnerVault | 'absent' | 'unknown' | 'pending'>; administrator: () => Promise<EngineAuthentication | Blocked> };
 const ambiguous = 'Cloud storage or key ownership could not be verified. Existing or partially created resources must be preserved.';
 const changed = 'The owner storage, key, or identity changed since the preview. Request a fresh owner-state plan.';
 
@@ -80,10 +80,14 @@ export async function planOwnerVaultSetup(ctx: CommandContext, params: EnginePla
   const target = await prepare(ctx, params);
   if ('blocked' in target) return target;
   const found = await target.inspect();
+  if (found === 'pending') return { blocked: 'The cloud is still creating the reviewed owner storage. Run the same preview after the deployment finishes.' };
   if (found === 'unknown') return { blocked: ambiguous };
   if (found !== 'absent') {
     const verified = await verifyOwnerVault(ctx, { project: params.project.name, repository: target.repository, vault: found });
-    return 'blocked' in verified ? verified : { ready: found };
+    if ('blocked' in verified) return verified;
+    ctx.repos.runs.confirmPendingOwnerVault(params.project.id, target.environmentId, configurationDigest(target.configuration),
+      target.ownerId, verified.nativeId);
+    return { ready: found };
   }
   const auth = await target.administrator();
   if ('blocked' in auth) return auth;
@@ -94,7 +98,8 @@ export async function planOwnerVaultSetup(ctx: CommandContext, params: EnginePla
   if (!planned.ok) return { blocked: planned.error };
   if (planned.blockers.length || planned.unmanagedDeletes.length || planned.actions.length !== 1 || planned.actions[0]?.type !== 'create') return { blocked: ambiguous };
   const actions = planned.actions.map(action => ({ ...action, requiresConfirm: true, billable: true,
-    reason: 'Create versioned, private owner storage and an encryption key for ' + target.label + '. The cloud bills for the key, storage and requests.' }));
+    reason: 'Create versioned, private owner storage and an encryption key for ' + target.label + '. The cloud bills for the key, storage and requests.' +
+      (target.backend.provider === 'gcp' ? ' Google Cloud also charges for the two resource tag bindings.' : '') }));
   return { plan: recordEnginePlan({ projectId: params.project.id, environmentId: target.environmentId, environmentName: params.environmentName,
     specRevision: params.specRevision, scope: 'owner-vault', actions, warnings: [], engine: { ownerVault:
       { planId, ownerId: target.ownerId, configurationDigest: configurationDigest(target.configuration) } } }) };
@@ -124,14 +129,16 @@ export async function applyOwnerVaultSetup(ctx: CommandContext, params: EngineAp
   if ('blocked' in engine) return refuse(engine.blocked);
   const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
     handler: async () => ({ success: false, message: 'Owner storage requires the reviewed engine plan.' }),
-    segmentHandler: async () => engine.apply({ backend: target.backend, auth, state: target.state, segment, planId: saved.planId!,
-      approvedAddresses: addresses, verifySavedPlan: raw => exactVaultCreates(raw, target.configuration) && (target.verifyPlan?.(raw) ?? true) }) });
-  if (result.success) {
-    const vault = await target.inspect();
-    if (typeof vault === 'string' || 'blocked' in await verifyOwnerVault(ctx, { project: params.project.name, repository: target.repository, vault })) {
-      return { kind: 'executed', envName: document.environmentName, result: { ...result, success: false,
-        error: 'The cloud has not confirmed the new owner storage and key. Enrollment must wait until both are verified.' } };
-    }
-  }
+    segmentHandler: async () => {
+      const applied = await engine.apply({ backend: target.backend, auth, state: target.state, segment, planId: saved.planId!,
+        approvedAddresses: addresses, verifySavedPlan: raw => exactVaultCreates(raw, target.configuration) && (target.verifyPlan?.(raw) ?? true) });
+      if (addresses.some(address => applied.outcomes[address] !== 'succeeded')) return applied;
+      // ARM can acknowledge its deployment before nested storage and RBAC have finished. Record a pending
+      // receipt until the cloud confirms the real vault, including its independently verified access policy.
+      const vault = await target.inspect();
+      if (typeof vault !== 'string' && !('blocked' in await verifyOwnerVault(ctx, { project: params.project.name, repository: target.repository, vault }))) return applied;
+      return { outcomes: Object.fromEntries(addresses.map(address => [address, 'unknown' as const])),
+        diagnostics: ['The cloud has not confirmed the new owner storage and permissions. Run the same owner-state preview before enrollment.'] };
+    } });
   return { kind: 'executed', envName: document.environmentName, result };
 }

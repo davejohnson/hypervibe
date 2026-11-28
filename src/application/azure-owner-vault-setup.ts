@@ -59,7 +59,7 @@ export function exactAzureOwnerDeployment(raw: unknown, config: EngineConfigurat
   return !!action && ['path','create_path','read_path','update_path','destroy_path','query_string','id_attribute','data'].every(key => action[key] === generated[key]);
 }
 
-export async function locateAzureOwnerVault(v: Vault, token: string, fetcher = fetch): Promise<Vault | 'absent' | 'unknown'> {
+export async function locateAzureOwnerVault(v: Vault, token: string, fetcher = fetch): Promise<Vault | 'absent' | 'unknown' | 'pending'> {
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   async function readId(id: string, version: string) {
     const res = await fetcher(arm + id + '?api-version=' + version, { headers, redirect: 'error' });
@@ -76,6 +76,7 @@ export async function locateAzureOwnerVault(v: Vault, token: string, fetcher = f
   }
   try {
     const [group, deployment] = await Promise.all([readId(groupId(v),'2022-09-01'),readId(deploymentId(v),deploymentVersion)]);
+    if (deployment.status === 'present' && ['Accepted','Running','Creating'].includes(deployment.state ?? '')) return 'pending';
     if (group.status === 'present' && deployment.state === 'Succeeded') return v;
     if (group.status !== 'absent' || deployment.status !== 'absent') return 'unknown';
     const names = await Promise.all([available('Microsoft.Storage/storageAccounts',v.storageAccount,'2023-05-01'),
