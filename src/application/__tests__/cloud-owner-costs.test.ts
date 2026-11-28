@@ -70,8 +70,8 @@ describe('environment-attributed provider billing', () => {
     const inactive = Object.assign(new Error(), { name: 'AWSOrganizationsNotInUseException' });
     const denied = Object.assign(new Error(), { name: 'AccessDeniedException' });
     const send = vi.spyOn(OrganizationsClient.prototype, 'send')
-      .mockResolvedValueOnce({ Organization: { MasterAccountId: aws.accountId } })
-      .mockResolvedValueOnce({ Organization: { MasterAccountId: '222233334444' } })
+      .mockImplementationOnce(async () => ({ Organization: { MasterAccountId: aws.accountId } }))
+      .mockImplementationOnce(async () => ({ Organization: { MasterAccountId: '222233334444' } }))
       .mockRejectedValueOnce(inactive).mockRejectedValueOnce(denied);
     try {
       const credentials = { accessKeyId: 'example', secretAccessKey: 'synthetic', sessionToken: 'temporary' };
