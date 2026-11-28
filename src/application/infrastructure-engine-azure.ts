@@ -14,7 +14,7 @@ import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEng
 import crypto from 'crypto';
 import { ARM, AZURE_SCOPES, azureRest, azureVaultUri } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureSelectedBuildRegistry, projectAzureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
-import { AZURE_IMAGE_REPOSITORY, inspectAzureWebImage } from '../adapters/providers/azure/azure-release.client.js';
+import { AZURE_IMAGE_REPOSITORY, inspectAzureWorkloadImage } from '../adapters/providers/azure/azure-release.client.js';
 export { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
 import { AzureEngineCredentialsSchema, type AzureEngineCredentials } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { azureEngineAuthentication, azureEngineBackend } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
@@ -29,6 +29,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor, type ActionResult, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
+import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -503,24 +504,31 @@ async function azureWorkloadImageBlocker(ctx: CommandContext, context: AzureEngi
   const image = binding.image;
   if (!image || binding.imageEvidence === 'release' || binding.imageEvidence === 'bootstrap'
     || !initializesAzureWorkload(actions)) return;
-  const web = Object.entries(spec.environments[context.environmentName]!.services).filter(([, service]) => (service.workloadKind ?? 'web') === 'web');
+  const desired = spec.environments[context.environmentName]!.services;
+  const retained = (context.environment.platformBindings as { services?: Record<string, EngineWorkloadBinding> }).services ?? {};
   const blocked = 'The saved Azure image has an incomplete web release. Run hv_deploy with a healthy commit, selecting the existing services, before creating or replacing workloads.';
   if (binding.imageEvidence === 'unverified') return blocked;
-  if (!web.length) return;
 
-  // Older versions saved both first images and rejected candidates here. A name or a successful build alone cannot distinguish them.
+  // A new spec can remove the web app that actually received the old release. Retained state identifies it until apply.
   let found = false;
-  for (const [name, service] of web) {
+  for (const name of new Set([...Object.keys(retained), ...Object.keys(desired)])) {
+    const saved = retained[name];
+    const service = desired[name];
+    const kind = saved?.workloadKind ?? service?.workloadKind ?? 'web';
     const resource = azureResourceName(context.prefix, name, context.legacyNames);
-    const id = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.App/containerApps/${resource}`;
-    const state = await inspectAzureWebImage(context.tokens, { id, name, image, web: true, strictHealth: strictHealthCheck(service), healthCheckPath: service.healthCheckPath })
-      .catch(() => 'unknown');
+    const type = kind === 'cron' ? 'jobs' : 'containerApps';
+    const id = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.App/${type}/${resource}`;
+    if (saved && (saved.serviceId?.toLowerCase() !== id.toLowerCase() || saved.resourceType !== (kind === 'cron' ? 'container-job' : 'container-app'))) return blocked;
+    const originalHostname = saved?.url?.match(/^https:\/\/([a-z0-9.-]+)\/?$/i)?.[1];
+    if (saved?.url && !originalHostname) return blocked;
+    const state = await inspectAzureWorkloadImage(context.tokens, { id, name, image, web: kind === 'web', originalHostname,
+      strictHealth: service ? strictHealthCheck(service) : true, healthCheckPath: service?.healthCheckPath }).catch(() => 'unknown');
     if (state === 'unknown') return blocked;
     if (state === 'verified') found = true;
   }
   if (found) return;
 
-  // All web apps are absent. Only a successful, scoped first-image plan can establish that this was a bootstrap build.
+  // All known workloads are absent. Only a successful, scoped first-image plan can establish that this was a bootstrap build.
   const apply = ctx.repos.runs.findSuccessfulApplyForStep(context.project.id, context.environment.id, 'build:image');
   if (!apply?.plan || !('planRunId' in apply.plan) || typeof apply.plan.planRunId !== 'string'
     || !apply.receipts.some(receipt => receipt.step === 'build:image' && receipt.status === 'success' && receipt.result?.imageUri === image)) return blocked;

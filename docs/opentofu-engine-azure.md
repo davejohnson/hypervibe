@@ -348,7 +348,8 @@ $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
     remains historical evidence. An older build that fails its first verification
     cannot initialize new workloads until a complete release succeeds. When an
     older installation plans a new or replacement workload first, Hypervibe checks
-    the saved image against the serving web apps. With all web apps absent, it
+    the saved image against current and previously recorded workloads, including
+    a web app the new spec removes. With all known workloads absent, it
     requires a matching first-build receipt. Unchanged workloads need no new
     release. Scheduled job updates must also reach the requested image in Azure
     before the environment advances.

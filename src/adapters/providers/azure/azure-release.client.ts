@@ -172,13 +172,24 @@ export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureA
 }
 
 /** Planning reads an existing web release without issuing an update. */
-export async function inspectAzureWebImage(tokens: AzureTokenProvider, params: AzureAppRelease): Promise<'verified' | 'absent' | 'unknown'> {
+export async function inspectAzureWorkloadImage(tokens: AzureTokenProvider, params: AzureAppRelease): Promise<'verified' | 'absent' | 'unknown'> {
   const current = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
   if (current.status === 404) return 'absent';
   const app = current.body.properties as AppProperties | undefined;
-  const hostname = app?.configuration?.ingress?.fqdn;
-  if (current.status !== 200 || !exactId(current.body, params.id) || !app || !hostname || !/^[a-z0-9.-]+$/i.test(hostname)
-    || (params.originalHostname && params.originalHostname !== hostname) || !runsImage(app.template, params.image)) return 'unknown';
+  if (current.status !== 200 || !exactId(current.body, params.id) || app?.provisioningState !== 'Succeeded' || !runsImage(app.template, params.image)) return 'unknown';
+  if (!params.web) {
+    if (params.id.includes('/jobs/')) return 'verified';
+    const ready = app.latestReadyRevisionName;
+    if (!ready || ready !== app.latestRevisionName || !/^[a-z0-9-]+$/i.test(ready)) return 'unknown';
+    const id = `${params.id}/revisions/${ready}`;
+    const response = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`);
+    const revision = response.body.properties as (AppProperties & { active?: boolean; healthState?: string }) | undefined;
+    return response.status === 200 && exactId(response.body, id) && revision?.active === true && revision.healthState === 'Healthy'
+      && revision.provisioningState === 'Provisioned' && runsImage(revision.template, params.image) ? 'verified' : 'unknown';
+  }
+  const hostname = app.configuration?.ingress?.fqdn;
+  if (!hostname || !/^[a-z0-9.-]+$/i.test(hostname)
+    || (params.originalHostname && params.originalHostname !== hostname)) return 'unknown';
   const checked = await checkWebRoute(tokens, { ...params, fetchTimeoutMs: 0 }, app, hostname);
   return checked.status === 'released' ? 'verified' : 'unknown';
 }

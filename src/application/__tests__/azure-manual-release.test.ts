@@ -29,6 +29,7 @@ const uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const group = '/subscriptions/' + uuid + '/resourceGroups/hv-example/providers/Microsoft.App';
 const prefix = azure.azurePrefix('azure-release', 'testing', true);
 const appId = group + '/containerApps/' + azure.azureResourceName(prefix, 'web', true);
+const workerId = group + '/containerApps/' + azure.azureResourceName(prefix, 'worker', true);
 const jobId = group + '/jobs/' + azure.azureResourceName(prefix, 'nightly', true);
 
 function commit(message: string) {
@@ -63,8 +64,11 @@ function fixture(withJob = false) {
       return Response.json({ id: jobId, properties: { provisioningState: jobImage === b ? 'Failed' : 'Succeeded',
         template: { containers: [{ name: 'app', image: jobImage }] } } });
     }
-    if (url.host === 'management.azure.com' && url.pathname === group + '/containerApps/' + azure.azureResourceName(prefix, 'worker', true)) {
-      return Response.json({}, { status: state.missingStatus });
+    if (url.host === 'management.azure.com' && (url.pathname === workerId || url.pathname === workerId + '/revisions/worker-a')) {
+      if (state.missingStatus !== 200) return Response.json({}, { status: state.missingStatus });
+      const revision = url.pathname !== workerId;
+      return Response.json({ id: url.pathname, properties: { provisioningState: revision ? 'Provisioned' : 'Succeeded', healthState: 'Healthy', active: true,
+        latestRevisionName: 'worker-a', latestReadyRevisionName: 'worker-a', template: { containers: [{ name: 'app', image: a }] } } });
     }
     if (url.host !== 'management.azure.com' || !url.pathname.startsWith(appId)) throw new Error('Unexpected Azure destination');
     if (!state.exists) return Response.json({}, { status: 404 });
@@ -242,4 +246,29 @@ it('keeps a known failed web image out of plans that replace the web service wit
   f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { image: a, imageCommit: f.original, imageEvidence: 'unverified' } });
   f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
   expect((await f.plan()).result).toMatchObject({ blocked: [expect.stringMatching(/incomplete web release/i)] });
+});
+
+it.each([a, b])('checks a removed web app before planning a new worker from a legacy seed', async seed => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    azure: { image: seed, imageCommit: seed === a ? f.original : 'b'.repeat(40) },
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId, region: 'northeurope', url: 'https://' + host } },
+  });
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  const planned = await f.plan();
+  if (seed === b) expect(planned.result).toMatchObject({ blocked: [expect.stringMatching(/saved Azure image/i)] });
+  else {
+    expect(planned.result).not.toHaveProperty('blocked');
+    expect(f.state.hosts).toContain('https://' + host + '/');
+  }
+  expect(f.state.patches).toBe(0);
+});
+
+it('can verify an older worker-only seed without requiring public web ingress', async () => {
+  const f = fixture();
+  f.state.missingStatus = 200;
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  expect((await f.plan()).result).not.toHaveProperty('blocked');
+  expect(f.state.hosts).toEqual([]);
+  expect(f.state.patches).toBe(0);
 });
