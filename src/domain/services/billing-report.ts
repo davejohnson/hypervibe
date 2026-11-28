@@ -19,11 +19,17 @@ const reported = z.object({ state: z.literal('reported'), currency: z.string().r
 export const billingReportSchema = z.union([reported, z.object({ state: z.literal('unknown'), reason: z.string().max(300) }).strict()]);
 
 export interface DailyCharge { day: string; amount: number; service: string; currency: string }
+
+/** All daily reports start at midnight UTC on the first day of the preceding month. */
+export function billingComparisonStart(end: Date): string {
+  return new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
+}
+
 export function summarizeCharges(rows: DailyCharge[], endExclusive: string, source: string): BillingReport {
   const currentMonth = endExclusive.slice(0, 7);
   const asOf = new Date(endExclusive);
   const daysInMonth = new Date(Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth() + 1, 0)).getUTCDate();
-  const from = new Date(Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
+  const from = billingComparisonStart(asOf);
   const currency = rows[0]?.currency;
   const cents = (value: number) => Math.round(value * 100) / 100;
   if (rows.some(row => !/^[A-Z]{3}$/.test(row.currency) || row.currency !== currency || !Number.isFinite(row.amount)

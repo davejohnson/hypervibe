@@ -52,7 +52,6 @@ import { dailyBucketNames, readCloudBucketBackup } from '../application/cloud-bu
 import { planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
 import { planEmailDns } from '../application/dns-integrations.js';
-import { environmentCostReview } from '../application/environment-costs.js';
 import { statusWithSpend } from '../application/environment-spend.js';
 import { awsEngine, cloudEngineFor, planSharedDatabaseRemoval } from '../application/cloud-engines.js';
 import {
@@ -683,7 +682,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       env: envField,
       credential: z.string().optional().describe('Declared credential role to review across all aliases and environments.'),
       intent: z.enum(['adopt', 'rotate', 'remove', 'restore']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database. Restore previews a cloud checkpoint for scope=owner-state.'),
-      scope: z.enum(['full', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'owner-state']).optional().describe('Default full. spend previews one bounded query against a selected native Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
+      scope: z.enum(['full', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'owner-state']).optional().describe('Default full. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. The default .env.<env> target is prepared for every declared environment; when loading is enabled, policy-selected portable values are synced from repo .env without overwriting target values. Loaded values are encrypted in the stored plan and never returned.'),
@@ -836,7 +835,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
         const environmentName = routingEnvironment;
         // AWS keeps final-snapshot cleanup reachable after its environment has left the spec.
-        const teardown = (cloudEngineFor(specResult.spec, environmentName) ?? (specResult.spec.environments[environmentName] ? undefined : awsEngine))?.planTeardown;
+        const engine = cloudEngineFor(specResult.spec, environmentName);
+        const teardown = (engine ?? (specResult.spec.environments[environmentName] ? undefined : awsEngine))?.planTeardown;
         if (scope === 'teardown' && !teardown) {
           return commandError('VALIDATION', 'Teardown is available for OpenTofu-managed Google Cloud, AWS and Azure environments only.', { next: ['hv_spec'] });
         }
@@ -854,7 +854,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
-        const costs = desired && isEngineManaged(desired) ? environmentCostReview(desired, environmentName) : undefined;
+        const costs = desired && engine?.costReview(desired, environmentName);
         return commandSuccess({
           planId: planned.planRunId,
           ...ctx.repos.runs.planReport(planned.planRunId),
@@ -1173,7 +1173,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const retained = retainedDatabases.length ? { retainedDatabases } : {};
       // OpenTofu-managed environments: infrastructure drift comes from hv_plan scope="infrastructure";
       // status reports what only live observation shows, starting with background workers.
-      if (envSpec && isEngineManaged(envSpec)) return statusWithSpend(ctx, project, specResult.spec, envName, retainedEnvironment, async () => {
+      const hostingEngine = cloudEngineFor(specResult.spec, envName);
+      if (envSpec && hostingEngine) return statusWithSpend(hostingEngine, ctx, project, specResult.spec, envName, retainedEnvironment, async () => {
         const cloud = envSpec.hosting.provider === 'aws' ? 'AWS' : envSpec.hosting.provider === 'azure' ? 'Azure' : undefined;
         if (cloud) {
           const databaseEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);

@@ -1,3 +1,4 @@
+import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
 import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
 import type { SpendReview } from '../domain/plan/billing-read.contract.js';
 import type { SpendContext } from './environment-spend.js';
@@ -73,6 +74,7 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
+  costReview(environment: EnvironmentSpec, environmentName: string): EnvironmentCostReview;
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
   readSpend?(context: SpendContext): Promise<BillingReport>;
@@ -117,6 +119,7 @@ export interface CloudEngine {
 // Engine modules load on first use: they import shared code from each other's
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
+  costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
   planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
@@ -143,6 +146,7 @@ const gcp: CloudEngine = {
 };
 
 const aws: CloudEngine = {
+  costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
@@ -171,6 +175,7 @@ const aws: CloudEngine = {
 };
 
 const azure: CloudEngine = {
+  costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),

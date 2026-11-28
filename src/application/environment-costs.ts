@@ -7,12 +7,13 @@ export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: nu
 const monthlySeconds = 730 * 3600;
 
 /** Approximate list prices for an AWS testing environment (us-east-1). Never a quote. */
-export function estimateAwsMonthlyCost(environment: EnvironmentSpec): CostLine[] {
+export function awsCostReview(environment: EnvironmentSpec) {
   const lines: CostLine[] = [];
   const workloads = Object.values(environment.services);
   const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
   if (web) lines.push({ item: `${web} web service(s) on Fargate, always running`, estimate: 'about $15 a month each for the task and its public address', fixedMonthlyUsd: web * 15 });
-  if (workloads.some(service => (service.workloadKind ?? 'web') === 'web' && service.public !== false)) lines.push({ item: 'Shared public load balancer', estimate: 'about $25 a month for the shared load balancer. The environment’s share is unknown.', sharedMonthlyUsd: 25 });
+  const publicWeb = workloads.some(service => (service.workloadKind ?? 'web') === 'web' && service.public !== false);
+  if (publicWeb) lines.push({ item: 'Shared public load balancer', estimate: 'about $25 a month for the shared load balancer. The environment’s share is unknown.', sharedMonthlyUsd: 25 });
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind !== 'worker') continue;
     if (service.workerPaused) lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute after all its tasks stop' });
@@ -25,11 +26,17 @@ export function estimateAwsMonthlyCost(environment: EnvironmentSpec): CostLine[]
   const buckets = Object.keys(environment.storage ?? {}).length;
   if (buckets) lines.push({ item: `${buckets} S3 bucket(s)`, estimate: 'about $0.023 per GB stored per month' });
   lines.push({ item: 'Image registry, builds, settings, logs', estimate: 'Costs depend on retained data, builds and operations.' });
-  return lines;
+  return costReview(environment, 'us-east-1', lines, {
+    currency: 'USD', prerequisite: 'AWS billing must have the hv-environment cost allocation tag active. An inactive tag cannot trigger a warning.',
+    continuing: [
+      ...(environment.database ? ['A retained Aurora final snapshot can keep billing after teardown.'] : []),
+      ...(publicWeb ? ['A shared public load balancer can keep billing while other services use it.'] : []),
+    ],
+  });
 }
 
 /** Approximate list prices for an Azure testing environment (East US 2). Never a quote. */
-export function estimateAzureMonthlyCost(environment: EnvironmentSpec): CostLine[] {
+export function azureCostReview(environment: EnvironmentSpec) {
   const lines: CostLine[] = [];
   const workloads = Object.values(environment.services);
   const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
@@ -48,11 +55,13 @@ export function estimateAzureMonthlyCost(environment: EnvironmentSpec): CostLine
   const buckets = Object.keys(environment.storage ?? {}).length;
   if (buckets) lines.push({ item: `${buckets} Blob storage container(s)`, estimate: 'about $0.02 per GB stored per month' });
   lines.push({ item: 'Key Vault, logs, image builds', estimate: 'Costs depend on retained data, builds and operations.' });
-  return lines;
+  return costReview(environment, 'eastus2', lines, {
+    continuing: ['A shared private network, addresses and container registry can keep billing while another environment uses them.'],
+  });
 }
 
 /** Approximate list prices for the resources this path creates (us-central1). Never a quote. */
-export function estimateMonthlyCost(environment: EnvironmentSpec, environmentName = 'testing'): CostLine[] {
+export function gcpCostReview(environment: EnvironmentSpec, environmentName = 'testing') {
   const lines: CostLine[] = [];
   const web = Object.values(environment.services).filter(service => (service.workloadKind ?? 'web') === 'web' && !service.alwaysOn).length;
   if (web) lines.push({ item: `${web} Cloud Run web service(s) that scale to zero`, estimate: '$0 for compute at zero instances' });
@@ -87,38 +96,31 @@ export function estimateMonthlyCost(environment: EnvironmentSpec, environmentNam
   if (buckets) lines.push({ item: `${buckets} Cloud Storage bucket(s)`, estimate: 'about $0.02 per GB stored per month, plus small per-request charges' });
   lines.push({ item: 'Secret Manager, Artifact Registry, Cloud Build', estimate: 'Stored images and active secret versions may incur charges at zero traffic.' });
   for (const { domain } of environmentDomains(environment)) lines.push({ item: `Custom domain ${domain}`, estimate: '$0 for the Google-managed certificate. DNS uses your existing zone.' });
-  return lines;
+  return costReview(environment, 'us-central1', lines);
 }
 
-const referencePrices = {
-  cloudrun: { region: 'us-central1', items: estimateMonthlyCost },
-  aws: { region: 'us-east-1', items: estimateAwsMonthlyCost },
-  azure: { region: 'eastus2', items: estimateAzureMonthlyCost },
-};
-
-export function environmentCostReview(environment: EnvironmentSpec, environmentName: string) {
-  const provider = environment.hosting.provider as keyof typeof referencePrices;
-  const prices = referencePrices[provider];
-  const items = prices.items(environment, environmentName);
-  const assumptions = `Zero incoming requests, a 730-hour month and reference list prices in ${prices.region}. The subtotal covers the priced fixed items before discounts and taxes. Storage, scheduled work and other usage can add charges. Shared costs are charged once and the environment’s share is unknown.`;
-  const referenceRegion = !environment.hosting.region || environment.hosting.region === prices.region;
+function costReview(environment: EnvironmentSpec, region: string, items: CostLine[],
+  options: { continuing?: string[]; currency?: string; prerequisite?: string } = {}) {
+  const assumptions = `Zero incoming requests, a 730-hour month and reference list prices in ${region}. The subtotal covers the priced fixed items before discounts and taxes. Storage, scheduled work and other usage can add charges. Shared costs are charged once and the environment’s share is unknown.`;
+  const referenceRegion = !environment.hosting.region || environment.hosting.region === region;
   const fixed = items.reduce((sum, line) => sum + (line.fixedMonthlyUsd ?? 0), 0);
   const shared = items.reduce((sum, line) => sum + (line.sharedMonthlyUsd ?? 0), 0);
   const continuing = [
     ...(environment.database ? ['Database storage and retained backups can keep billing while compute is paused. A shared database server can keep billing after one environment is removed.'] : []),
     ...(environment.cache ? ['Provisioned cache memory keeps billing until the cache is removed.'] : []),
     ...(Object.keys(environment.storage ?? {}).length ? ['Stored files, older versions and backup archives can keep billing until they expire or are explicitly removed.'] : []),
-    ...(provider === 'azure' ? ['A shared private network, addresses and container registry can keep billing while another environment uses them.'] : []),
-    ...(provider === 'aws' && environment.database ? ['A retained Aurora final snapshot can keep billing after teardown.'] : []),
-    ...(provider === 'aws' && Object.values(environment.services).some(service => (service.workloadKind ?? 'web') === 'web' && service.public !== false)
-      ? ['A shared public load balancer can keep billing while other services use it.'] : []),
+    ...(options.continuing ?? []),
     'Retained images, logs and backup copies may continue to incur storage charges. Review the exact teardown plan for retained resources.',
   ];
-  return { assumptions, referenceRegion: prices.region, region: environment.hosting.region ?? 'connection default', total: 'unknown',
+  return { assumptions, referenceRegion: region, region: environment.hosting.region ?? 'connection default', total: 'unknown',
     ...(referenceRegion ? { modeledFixedCostsUsd: fixed, modeledSharedCostsUsd: shared } : { regionalPrices: 'unknown' }), items, continuing,
-    warning: environment.spendWarning ? { ...environment.spendWarning, currency: provider === 'aws' ? 'USD' : 'billing account currency',
+    warning: environment.spendWarning ? { ...environment.spendWarning, currency: options.currency ?? 'billing account currency',
       effect: 'Emails on actual or forecasted spend. It never stops resources or enforces a limit.',
       coverage: 'Only charges attributed to the environment tag. Shared and untagged charges are excluded.',
-      ...(provider === 'aws' ? { prerequisite: 'AWS billing must have the hv-environment cost allocation tag active. An inactive tag cannot trigger a warning.' } : {}) } : undefined };
+      ...(options.prerequisite ? { prerequisite: options.prerequisite } : {}) } : undefined };
 }
-export type EnvironmentCostReview = ReturnType<typeof environmentCostReview>;
+export type EnvironmentCostReview = ReturnType<typeof costReview>;
+
+export const estimateAwsMonthlyCost = (environment: EnvironmentSpec) => awsCostReview(environment).items;
+export const estimateAzureMonthlyCost = (environment: EnvironmentSpec) => azureCostReview(environment).items;
+export const estimateMonthlyCost = (environment: EnvironmentSpec, name?: string) => gcpCostReview(environment, name).items;

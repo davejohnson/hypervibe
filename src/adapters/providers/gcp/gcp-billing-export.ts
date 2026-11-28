@@ -3,15 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { GcpBootstrapClient } from './gcp-bootstrap.client.js';
 import { billingExportSchema, type BillingExport } from '../../../domain/spec/billing-export.js';
 import { billingReadMetadata, type BillingRead } from '../../../domain/plan/billing-read.contract.js';
-import { summarizeCharges, type DailyCharge, type BillingReport } from '../../../domain/services/billing-report.js';
+import { billingComparisonStart, summarizeCharges, type DailyCharge, type BillingReport } from '../../../domain/services/billing-report.js';
 
 class BillingExportError extends Error { override name = 'BillingExportError'; }
 const base = 'https://bigquery.googleapis.com/bigquery/v2';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const start = (end: string) => {
-  const date = new Date(end);
-  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
-};
 const sql = (table: string) => `SELECT DATE(usage_start_time) AS day, service.description AS service, currency,
   SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) AS c), 0)) AS amount
 FROM \`${table}\`
@@ -22,7 +18,7 @@ GROUP BY 1, 2, 3`;
 
 function queryConfig(input: Pick<BillingRead, 'table' | 'projectId' | 'environmentId' | 'maximumBytesBilled' | 'endExclusive'>) {
   const account = input.table.split('_').slice(-3).join('-').toUpperCase();
-  const parameters = { start_day: start(input.endExclusive), end_day: input.endExclusive, project: input.projectId, account, environment: input.environmentId.toLowerCase() };
+  const parameters = { start_day: billingComparisonStart(new Date(input.endExclusive)), end_day: input.endExclusive, project: input.projectId, account, environment: input.environmentId.toLowerCase() };
   return { query: sql(input.table), useLegacySql: false, maximumBytesBilled: String(input.maximumBytesBilled), parameterMode: 'NAMED',
     queryParameters: Object.entries(parameters).map(([name, value]) => ({ name, parameterType: { type: 'STRING' }, parameterValue: { value } })) };
 }

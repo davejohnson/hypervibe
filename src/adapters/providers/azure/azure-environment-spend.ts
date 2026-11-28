@@ -1,5 +1,5 @@
 import { azureDeployToken, type AzureDeployAccess } from './azure-engine.adapter.js';
-import { unknownSpend, summarizeCharges, type DailyCharge, type BillingReport } from '../../../domain/services/billing-report.js';
+import { billingComparisonStart, unknownSpend, summarizeCharges, type DailyCharge, type BillingReport } from '../../../domain/services/billing-report.js';
 
 const isoDay = (date: Date) => date.toISOString().slice(0, 10);
 const unreadable = () => unknownSpend('Azure did not return a complete, single-currency report for the environment tag.');
@@ -10,7 +10,7 @@ export async function azureEnvironmentSpend(access: AzureDeployAccess, environme
   const today = isoDay(now);
   if (today.endsWith('-01')) return unknownSpend('There are no completed usage days in this month yet.');
   const year = now.getUTCFullYear(), month = now.getUTCMonth();
-  const from = isoDay(new Date(Date.UTC(year, month - 1, 1)));
+  const from = billingComparisonStart(now);
   const yesterday = isoDay(new Date(Date.UTC(year, month, now.getUTCDate() - 1)));
   const scope = `/subscriptions/${access.subscriptionId}/resourceGroups/${access.resourceGroup}`;
   const endpoint = 'https://management.azure.com' + scope + '/providers/Microsoft.CostManagement/query?api-version=2025-03-01';

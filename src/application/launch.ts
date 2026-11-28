@@ -1,4 +1,4 @@
-import { environmentCostReview, type CostLine, type EnvironmentCostReview } from './environment-costs.js';
+import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
@@ -46,7 +46,6 @@ import {
   observeStorageS3Access,
   ENGINE_PLAN_SCOPE,
   type InfrastructurePlanResult,
-  isEngineManaged,
   planInfrastructureEngine,
   releaseCommandFor,
   releaseEngineServices,
@@ -146,7 +145,8 @@ async function runLaunch(ctx: CommandContext, params: {
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { status: 'blocked', message: handoff };
-  if (!isEngineManaged(environmentSpec)) {
+  const engine = cloudEngineFor(params.spec, params.environmentName);
+  if (!engine) {
     return { status: 'blocked', message: 'hv_launch runs environments managed by the OpenTofu engine. Choose hosting.provider="cloudrun" with hv_spec first.' };
   }
   // Each cloud has its own access; never fall through to Google Cloud setup.
@@ -240,7 +240,7 @@ async function runLaunch(ctx: CommandContext, params: {
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
     const approvedExactly = usingReviewedPlan && JSON.stringify([...(params.confirmActions ?? [])].sort()) === JSON.stringify([...tokens].sort());
     if (tokens.length && !approvedExactly) {
-      const costReview = environmentCostReview(environmentSpec, params.environmentName);
+      const costReview = engine.costReview(environmentSpec, params.environmentName);
       return {
         status: 'needs_confirmation',
         planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId),
