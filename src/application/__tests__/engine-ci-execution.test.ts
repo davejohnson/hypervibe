@@ -37,7 +37,7 @@ function fixture(options: { marker?: boolean; path?: string; migrations?: unknow
 function assertion(github: GitHubOidcContext, audience: string, patch: Record<string, unknown> = {}) {
   return `header.${Buffer.from(JSON.stringify({ iss: 'https://token.actions.githubusercontent.com', aud: audience, sub: `repo:${repository}:ref:refs/heads/main`, repository, ref: github.ref, sha: github.sha, event_name: github.eventName, run_id: github.runId, run_attempt: github.runAttempt, exp: Math.floor(Date.now() / 1000) + 300, ...patch })).toString('base64url')}.signature`;
 }
-function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean; buildFailed?: boolean; alreadyRunning?: boolean; projectStatus?: 403 | 404; legacyBuildProject?: boolean; extraWebArn?: string; previousCommand?: string[]; rolledBack?: boolean; privateHealth?: boolean; oldLingers?: number; settlingAtStart?: number } = {}) {
+function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean; buildFailed?: boolean; alreadyRunning?: boolean; projectStatus?: 403 | 404; legacyBuildProject?: boolean; extraWebArn?: string; previousCommand?: string[]; rollbackState?: string; afterRolloutRead?: () => void; privateHealth?: boolean; oldLingers?: number; settlingAtStart?: number } = {}) {
   const calls: Array<{ method: string; host: string; path: string; target: string; body: any }> = []; const active = new Map<string, { image: string; command: string[] }>(); let built = false; let readsAfterUpdate = 0; let startReads = 0; const originalImage = options.alreadyRunning ? `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}@${digest}` : 'old';
   vi.stubGlobal('fetch', vi.fn(async (raw: string | URL) => {
     const url = new URL(String(raw));
@@ -62,7 +62,7 @@ function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean
       if (!built) { data = { __type: 'ImageNotFoundException', message: 'No image' }; statusCode = 400; }
       else data = { imageDetails: [{ imageDigest: body.imageIds[0].imageTag.endsWith('-hv-web1') ? webDigest : digest, imageTags: [body.imageIds[0].imageTag] }] };
     } else if (target.endsWith('StartBuild')) { built = true; data = { build: { id: `${prefix}-images:run`, buildStatus: options.buildFailed ? 'FAILED' : 'SUCCEEDED' } }; }
-    else if (target.endsWith('UpdateExpressGatewayService')) { active.set(body.serviceArn, { image: options.rolledBack ? originalImage : body.primaryContainer.image, command: body.primaryContainer.command ?? [] }); data = { service: { serviceArn: body.serviceArn } }; }
+    else if (target.endsWith('UpdateExpressGatewayService')) { active.set(body.serviceArn, { image: options.rollbackState ? originalImage : body.primaryContainer.image, command: body.primaryContainer.command ?? [] }); data = { service: { serviceArn: body.serviceArn } }; }
     else if (target.endsWith('DescribeExpressGatewayService')) {
       const now = active.get(observedWebArn); const updated = active.has(observedWebArn);
       const configuration = (image: string, command: string[]) => ({ primaryContainer: { image, command, containerPort: 8080, environment: [{ name: 'UNCHANGED', value: 'retained' }] }, ingressPaths: [{ accessType: 'PUBLIC', endpoint: 'app.example' }] });
@@ -72,7 +72,7 @@ function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean
         ...(updated && (options.oldLingers === undefined || readsAfterUpdate === 1) ? { currentDeployment: deploymentArn } : {}),
         activeConfigurations: [configuration(now?.image ?? originalImage, now?.command ?? options.previousCommand ?? []), ...(lingering || (!updated && (options.settlingAtStart ?? 0) > startReads++) ? [configuration('old', [])] : [])] } };
     }
-    else if (target.endsWith('DescribeServiceDeployments')) data = { serviceDeployments: [{ serviceDeploymentArn: deploymentArn, status: options.rolledBack ? 'ROLLBACK_SUCCESSFUL' : 'SUCCESSFUL', ...(options.rolledBack ? { statusReason: 'health checks failed' } : {}) }] };
+    else if (target.endsWith('DescribeServiceDeployments')) { options.afterRolloutRead?.(); data = { serviceDeployments: [{ serviceDeploymentArn: deploymentArn, status: options.rollbackState ?? 'SUCCESSFUL', ...(options.rollbackState ? { statusReason: 'health checks failed' } : {}) }] }; }
     return { response: { statusCode, headers: { 'content-type': typeof data === 'string' ? 'text/xml' : 'application/json' }, body: Readable.from([typeof data === 'string' ? data : JSON.stringify(data)]) } };
   });
   return calls;
@@ -231,11 +231,17 @@ it('releases a paused ECS worker at zero and waits for the acknowledged rollout'
   expect(calls.find((r) => r.target.endsWith('RegisterTaskDefinition'))?.body.containerDefinitions[0].environment).toEqual([{ name: 'UNCHANGED', value: 'retained' }]);
   expect(calls.filter((r) => r.target.endsWith('DescribeTaskDefinition')).every((r) => r.body.taskDefinition === old)).toBe(true);
 });
-it('reports a release AWS rolled back as failed, never as released', async () => {
+it.each([
+  ['ROLLBACK_REQUESTED', 'unknown'], ['ROLLBACK_IN_PROGRESS', 'unknown'], ['STOP_REQUESTED', 'unknown'],
+  ['ROLLBACK_FAILED', 'failed'], ['ROLLBACK_SUCCESSFUL', 'failed'], ['STOPPED', 'failed'],
+])('reports AWS deployment state %s without claiming the previous version is serving', async (state, outcome) => {
   const { releaseWebService } = await import('../../adapters/providers/aws/aws-release.client.js');
-  const f = fixture(); transport(f.github, { rolledBack: true });
-  const result = await releaseWebService({ region, accountId: account, prefix, credentials: { accessKeyId: 'AKIACI000000000000', secretAccessKey: 'private-cloud-secret', sessionToken: 'private-cloud-session' } }, 'web', webArn, `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}@${digest}`, '/health');
-  expect(result).toMatchObject({ status: 'failed', message: expect.stringContaining('AWS kept the previous one running') });
+  const stopAt = Date.now() + 3 * 60_000;
+  const f = fixture(); transport(f.github, { rollbackState: state, afterRolloutRead: () => vi.spyOn(Date, 'now').mockReturnValue(stopAt + 1) });
+  const result = await releaseWebService({ deadlineMs: stopAt, region, accountId: account, prefix, credentials: { accessKeyId: 'AKIAFIXTURE', secretAccessKey: 'synthetic', sessionToken: 'synthetic' } },
+    'web', webArn, `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}@${digest}`, '/health', false, 0);
+  expect(result).toMatchObject({ status: outcome, message: expect.stringContaining(state) });
+  expect(result.message).not.toContain('kept the previous one running');
   expect(fetch).not.toHaveBeenCalled();
 });
 it.each(['node b.js', undefined])('reconciles a same-image AWS command change or removal (%s)', async startCommand => {
