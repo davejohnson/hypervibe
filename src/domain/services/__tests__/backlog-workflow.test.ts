@@ -21,7 +21,7 @@ describe('managed Hyperteam backlog review', () => {
     const flow = yaml(caller.content);
     expect(flow.on.schedule).toHaveLength(1);
     expect(flow.jobs.review.if).toContain("github.repository == 'shop/invoices'");
-    expect(flow.permissions).toMatchObject({ contents: 'read', issues: 'write', 'pull-requests': 'write' });
+    expect(flow.permissions).toEqual({ actions: 'read', contents: 'read', issues: 'write', 'pull-requests': 'write' });
     expect(flow.jobs.review.steps).toContainEqual(expect.objectContaining({ run: 'node .github/hyperteam/backlog-review.mjs' }));
     expect(runner.content).toContain('runScheduledBacklog');
     expect(runner.content).not.toMatch(/from ['"](?!node:)[^'"]+['"];?$/m);

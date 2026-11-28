@@ -2703,6 +2703,26 @@ const $ZodEnum = /*@__PURE__*/ $constructor("$ZodEnum", (inst, def) => {
 		return payload;
 	};
 });
+const $ZodLiteral = /*@__PURE__*/ $constructor("$ZodLiteral", (inst, def) => {
+	$ZodType.init(inst, def);
+	const values = new Set(def.values);
+	inst._zod.values = values;
+	defineLazyInternal(inst, "pattern", (zod) => {
+		const vals = zod.def.values;
+		return new RegExp(vals.length ? `^(${vals.map((o) => typeof o === "string" ? escapeRegex(o) : o ? escapeRegex(o.toString()) : String(o)).join("|")})$` : "^[^\\s\\S]$");
+	});
+	inst._zod.parse = (payload, _ctx) => {
+		const input = payload.value;
+		if (values.has(input)) return payload;
+		payload.issues.push({
+			code: "invalid_value",
+			values: def.values,
+			input,
+			inst
+		});
+		return payload;
+	};
+});
 const $ZodTransform = /*@__PURE__*/ $constructor("$ZodTransform", (inst, def) => {
 	$ZodType.init(inst, def);
 	inst._zod.optin = "optional";
@@ -4418,6 +4438,32 @@ const enumProcessor = (schema, _ctx, json, _params) => {
 	if (values.every((v) => typeof v === "string")) json.type = "string";
 	json.enum = values;
 };
+const literalProcessor = (schema, ctx, json, params) => {
+	const def = schema._zod.def;
+	if (def.values.length === 0) {
+		json.not = {};
+		return;
+	}
+	const vals = [];
+	for (const val of def.values) if (val === void 0) {
+		if (handleUnrepresentable(schema, ctx, json, params, "Literal `undefined` cannot be represented in JSON Schema")) return;
+	} else if (typeof val === "bigint") {
+		if (handleUnrepresentable(schema, ctx, json, params, "BigInt literals cannot be represented in JSON Schema")) return;
+		vals.push(Number(val));
+	} else vals.push(val);
+	if (vals.length === 0) {} else if (vals.length === 1) {
+		const val = vals[0];
+		json.type = val === null ? "null" : typeof val;
+		if (ctx.target === "draft-04" || ctx.target === "openapi-3.0") json.enum = [val];
+		else json.const = val;
+	} else {
+		if (vals.every((v) => typeof v === "number")) json.type = "number";
+		if (vals.every((v) => typeof v === "string")) json.type = "string";
+		if (vals.every((v) => typeof v === "boolean")) json.type = "boolean";
+		if (vals.every((v) => v === null)) json.type = "null";
+		json.enum = vals;
+	}
+};
 const customProcessor = (schema, ctx, json, params) => {
 	handleUnrepresentable(schema, ctx, json, params, "Custom types cannot be represented in JSON Schema");
 };
@@ -5310,6 +5356,23 @@ function _enum(values, params) {
 		...normalizeParams(params)
 	});
 }
+const ZodLiteral = /*@__PURE__*/ $constructor("ZodLiteral", (inst, def) => {
+	$ZodLiteral.init(inst, def);
+	ZodType.init(inst, def);
+	inst._zod.processJSONSchema = (ctx, json, params) => literalProcessor(inst, ctx, json, params);
+	inst.values = new Set(def.values);
+	Object.defineProperty(inst, "value", { get() {
+		if (def.values.length > 1) throw new Error("This schema contains multiple valid literal values. Use `.values` instead.");
+		return def.values[0];
+	} });
+});
+function literal(value, params) {
+	return new ZodLiteral({
+		type: "literal",
+		values: Array.isArray(value) ? value : [value],
+		...normalizeParams(params)
+	});
+}
 const ZodTransform = /*@__PURE__*/ $constructor("ZodTransform", (inst, def) => {
 	_ensureDefaultMemoizer();
 	$ZodTransform.init(inst, def);
@@ -5816,6 +5879,67 @@ async function loadBacklog(github, repositoryId, verifiedRepository) {
 // src/github/owners.ts
 /** GitHub's own app identity, which is what a workflow's token writes as. */
 const ACTIONS_BOT = "github-actions[bot]";
+// src/github/backlog-publication.ts
+const legacyKey = (row) => JSON.stringify([
+	row.number,
+	row.kind,
+	row.operation,
+	row.priority,
+	row.at,
+	row.runId
+]);
+const artifactRetentionMs = 6048e5;
+/** Only a successful run with its actual upload can acknowledge the journal. An unavailable observation leaves it pending. */
+function backlogPublicationHistory(github, repo) {
+	const root = "/repos/" + repo.full_name + "/actions/runs/";
+	const cache = /* @__PURE__ */ new Map();
+	async function uploaded({ runId, attempt }) {
+		const key = runId + "/" + attempt;
+		const known = cache.get(key);
+		if (known !== void 0) return known;
+		const run = await github.request("GET", root + runId + "/attempts/" + attempt);
+		if (String(run.id) !== runId || String(run.run_attempt) !== attempt || run.repository?.id !== repo.id || run.head_repository?.id !== repo.id || run.path !== ".github/workflows/hyperteam-backlog.yml" || !["schedule", "workflow_dispatch"].includes(run.event) || run.status !== "completed" || !run.conclusion) throw new Error("Could not verify the previous backlog publication attempt.");
+		if (run.conclusion !== "success") {
+			cache.set(key, false);
+			return false;
+		}
+		const name = "hyperteam-backlog-actions-" + runId + "-" + attempt + ".json";
+		const list = await github.request("GET", root + runId + "/artifacts?name=" + name);
+		if (list.total_count !== 1 || list.artifacts?.length !== 1 || !list.artifacts.some((a) => a.name === name && Number.isSafeInteger(a.id) && a.id > 0 && String(a.workflow_run?.id) === runId && a.workflow_run.repository_id === repo.id && a.workflow_run.head_repository_id === repo.id)) {
+			const jobs = await github.request("GET", root + runId + "/attempts/" + attempt + "/jobs");
+			if (jobs.total_count !== 1 || jobs.jobs?.length !== 1 || !jobs.jobs.some((job) => String(job.run_id) === runId && String(job.run_attempt) === attempt && job.name === "review" && job.steps?.some((step) => step.name === "Save completed changes" && step.conclusion === "success"))) throw new Error("Could not verify the previous backlog artifact upload.");
+		}
+		cache.set(key, true);
+		return true;
+	}
+	async function legacyReceipts(since) {
+		const reported = /* @__PURE__ */ new Set();
+		for (let page = 1;; page++) {
+			const list = await github.request("GET", "/repos/" + repo.full_name + "/actions/artifacts?direction=desc&per_page=100&page=" + page);
+			if (!Number.isSafeInteger(list.total_count) || !Array.isArray(list.artifacts)) throw new Error("Incomplete legacy artifact list.");
+			for (const a of list.artifacts) {
+				const match = /^hyperteam-backlog-actions-([1-9]\d*)-([1-9]\d*)\.json$/.exec(a.name);
+				if (!match || a.expired || Date.parse(a.created_at) < since || a.workflow_run?.repository_id !== repo.id || a.workflow_run.head_repository_id !== repo.id || String(a.workflow_run.id) !== match[1]) continue;
+				if (!Number.isSafeInteger(a.id) || a.id <= 0 || !Number.isSafeInteger(a.size_in_bytes) || a.size_in_bytes > 1048576) throw new Error("Could not verify the retained legacy artifact.");
+				if (!await uploaded({
+					runId: match[1],
+					attempt: match[2]
+				})) continue;
+				const receipt = await github.request("GET", "/repos/" + repo.full_name + "/actions/artifacts/" + a.id + "/zip");
+				if (receipt.repositoryId !== repo.id || receipt.repository !== repo.full_name || receipt.runId !== match[1] || receipt.runAttempt !== match[2] || ![1, 2].includes(receipt.version) || !Array.isArray(receipt.actions)) throw new Error("Could not verify the retained legacy receipt.");
+				for (const row of receipt.actions) reported.add(legacyKey(row));
+			}
+			if (page * 100 >= list.total_count || list.artifacts.length && list.artifacts.every((a) => Date.parse(a.created_at) < since)) break;
+			if (list.artifacts.length !== 100) throw new Error("Incomplete legacy artifact list.");
+		}
+		return reported;
+	}
+	return {
+		uploaded,
+		legacyReceipts,
+		legacyKey
+	};
+}
 // src/github/backlog-actions.ts
 const tiers = [
 	"elevated",
@@ -5867,7 +5991,15 @@ const entrySchema = object({
 	confirmedAt: datetime({ offset: true }).optional(),
 	record: recordSchema,
 	priorTiers: array(_enum(tiers)).max(2),
-	priorEvent: number().int().positive().nullable()
+	priorEvent: number().int().positive().nullable(),
+	publication: union([
+		literal("pending"),
+		literal("delivered"),
+		object({
+			runId: string().regex(/^[1-9]\d*$/),
+			attempt: string().regex(/^[1-9]\d*$/)
+		})
+	]).optional()
 });
 const pageSize$1 = 12;
 const pageMarker = (id) => `<!-- hyperteam:backlog-run:${id}:`;
@@ -6040,6 +6172,7 @@ async function finishEntry(github, repo, journal, page, entry, now) {
 	}
 	entry.status = "done";
 	entry.confirmedAt = now.toISOString();
+	entry.publication = "pending";
 	await savePage(github, repo, journal, page);
 }
 /** A pending intent may have succeeded even when the API response was lost. Use a new bot-authored event as proof. */
@@ -6066,7 +6199,7 @@ async function recover(github, repo, journal, page, entry, now) {
 	if (entry.status === "applied") await finishEntry(github, repo, journal, page, entry, now);
 }
 /** The bot journal is a write-ahead record. Retry from it even when the changed item is already closed. */
-async function applyBacklogActions(github, repo, items, findings, now, journalNumber, runId = now.toISOString()) {
+async function applyBacklogActions(github, repo, items, findings, now, journalNumber, runId = now.toISOString(), runAttempt) {
 	const pages = await readPages(github, repo, journalNumber);
 	for (const page of pages) for (const entry of page.entries) if (entry.status === "pending" || entry.status === "applied") await recover(github, repo, journalNumber, page, entry, now);
 	const done = new Set(pages.flatMap((p) => p.entries.filter((e) => e.status === "done").map((e) => e.key)));
@@ -6127,6 +6260,39 @@ async function applyBacklogActions(github, repo, items, findings, now, journalNu
 		done.add(key);
 	}
 	const day = now.toISOString().slice(0, 10);
+	if (runAttempt) {
+		const history = backlogPublicationHistory(github, repo);
+		const actions = [];
+		const retainedSince = now.getTime() - artifactRetentionMs;
+		let legacy;
+		for (const page of pages) {
+			let changed = false;
+			for (const entry of page.entries) {
+				if (entry.status !== "done" || entry.publication === "delivered") continue;
+				const confirmedAt = entry.confirmedAt ?? entry.record.at;
+				let delivered = false;
+				if (entry.publication === void 0) {
+					if (Date.parse(confirmedAt) < retainedSince) continue;
+					legacy ??= await history.legacyReceipts(retainedSince);
+					delivered = legacy.has(history.legacyKey(entry.record));
+				} else if (typeof entry.publication === "object") delivered = await history.uploaded(entry.publication);
+				if (delivered) entry.publication = "delivered";
+				else {
+					entry.publication = {
+						runId,
+						attempt: runAttempt
+					};
+					actions.push({
+						...entry.record,
+						confirmedAt
+					});
+				}
+				changed = true;
+			}
+			if (changed) await savePage(github, repo, journalNumber, page);
+		}
+		return actions;
+	}
 	return pages.flatMap((p) => p.entries.filter((e) => e.status === "done" && (e.confirmedAt ?? e.record.at).startsWith(day)).map((e) => ({
 		...e.record,
 		confirmedAt: e.confirmedAt ?? e.record.at
@@ -6596,7 +6762,7 @@ async function backlogReview(github, id, now, publisher, modelKey) {
 	let actions = [];
 	if (publisher) {
 		const journal = await findBacklogJournal(github, id) ?? (proposed.length ? await ensureBacklogJournal(github, id) : void 0);
-		if (journal) actions = await applyBacklogActions(github, repository, items, findings, now, journal, publisher.runId);
+		if (journal) actions = await applyBacklogActions(github, repository, items, findings, now, journal, publisher.runId, publisher.runAttempt);
 	}
 	return {
 		actions,
@@ -6613,10 +6779,11 @@ async function runScheduledBacklog(env) {
 	const result = await backlogReview(createGitHub(env.GITHUB_TOKEN), repositoryId, /* @__PURE__ */ new Date(), {
 		name: repository,
 		ref: env.GITHUB_REF ?? "",
-		runId
+		runId,
+		runAttempt
 	}, env.HYPERTEAM_ANTHROPIC_API_KEY);
 	const receipt = {
-		version: 1,
+		version: 2,
 		repositoryId,
 		repository,
 		runId,

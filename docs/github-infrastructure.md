@@ -350,4 +350,4 @@ New GitHub Actions projects include `github.backlogReview`. Run `hv_plan scope="
 
 The workflow checks current repository evidence, closes completed or obsolete work and applies priority labels to relevant issues and ready pull requests as they age. Each changed item has a reason, an evidence link and an undo instruction. The Actions run records completed changes for the daily email. Optionally configuring the repository Actions secret `HYPERTEAM_ANTHROPIC_API_KEY` allows bounded assessment of repository excerpts through that Anthropic account.
 
-The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/533eeb171bb0139d171ccbea3aab397ed27543b9). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.
+The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/bbb73eeff1299435cdfa507ec2c26fa46d6fbb83). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.

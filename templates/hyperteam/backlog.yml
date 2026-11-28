@@ -5,6 +5,7 @@ on:
     - cron: '37 9 * * *'
   workflow_dispatch:
 permissions:
+  actions: read
   contents: read
   pull-requests: write
   issues: write
