@@ -78,7 +78,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     Object.assign(railway, { client: { request: async (query: string, variables: unknown) => {
       expect(String(query)).toContain('activeDeployments');
       expect(variables).toEqual({ environmentId: 'rail-env', serviceId: 'web-id' });
-      return { serviceInstance: { ...railwayInstance, latestDeployment: { id: 'latest', status: mutable.running ? 'SUCCESS' : 'CANCELLED' } } };
+      return { serviceInstance: { activeDeployments: mutable.running ? [{ id: 'latest' }] : railwayInstance.activeDeployments, latestDeployment: { id: 'latest', status: mutable.running ? 'SUCCESS' : 'CANCELLED' } } };
     } } });
     const trafficIntent: DnsRecordIntent = { name: hostname, key: 'hosting-domain:traffic.0', type: 'CNAME', values: [native], ttl: 1, proxied: true,
       authority: { kind: 'managed', nativeId: 'zone/record', preserveValues: [] } };
@@ -159,6 +159,13 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     for (let i = 0; i < 4; i++) expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
     return f;
   }
+
+  it.each([{ active: [{ id: 'older-active' }] }, { active: undefined }])('requires confirmed suspension before planning the hostname handoff (%j)', async ({ active }) => {
+    const f = fixture();
+    f.railwayInstance.activeDeployments = active;
+    await expect(f.plan()).rejects.toThrow(/remain paused/);
+    expect(f.writes).toEqual([]);
+  });
 
   it('keeps the source when an older deployment still runs after its replacement was cancelled', async () => {
     const f = await retirementAfterHandoff();

@@ -6,6 +6,7 @@ describe('RailwayAdapter maintenance', () => {
   it('removes the exact deployment and restores replicas, sleep, cron, and deployment state', async () => {
     let deploymentStatus = 'SUCCESS';
     let deploymentId = 'deployment-before-maintenance';
+    let cronSchedule: string | null = '0 * * * *';
     const updates: Array<Record<string, unknown>> = [];
     const request = vi.fn(async (document: unknown, variables?: Record<string, unknown>) => {
       const operation = String(document);
@@ -14,7 +15,8 @@ describe('RailwayAdapter maintenance', () => {
           serviceInstance: {
             numReplicas: 3,
             sleepApplication: true,
-            cronSchedule: '0 * * * *',
+            cronSchedule,
+            activeDeployments: deploymentStatus === 'SUCCESS' ? [{ id: deploymentId }] : [],
             latestDeployment: deploymentId
               ? { id: deploymentId, status: deploymentStatus }
               : null,
@@ -22,7 +24,9 @@ describe('RailwayAdapter maintenance', () => {
         };
       }
       if (operation.includes('mutation ServiceInstanceUpdate')) {
-        updates.push(variables?.input as Record<string, unknown>);
+        const input = variables?.input as Record<string, unknown>;
+        updates.push(input);
+        if ('cronSchedule' in input) cronSchedule = input.cronSchedule as string | null;
         return { serviceInstanceUpdate: true };
       }
       if (operation.includes('mutation DeploymentRemove')) {
@@ -59,6 +63,11 @@ describe('RailwayAdapter maintenance', () => {
       'railway-service',
       'cron'
     );
+    const reviewedId = deploymentId;
+    deploymentId = 'newer-deployment';
+    await expect(adapter.suspendMaintenanceWorkload(environment, snapshot)).resolves.toMatchObject({success: false});
+    expect(updates).toEqual([]);
+    deploymentId = reviewedId;
     await expect(adapter.suspendMaintenanceWorkload(environment, snapshot)).resolves.toMatchObject({
       success: true,
       data: { applied: 1, skipped: 0 },

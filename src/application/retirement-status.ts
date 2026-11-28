@@ -66,7 +66,6 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
     let state: string = exact?.state ?? 'unknown';
     if (exact?.cronSchedule) state = 'scheduled';
     else if (exact?.activeDeploymentCount) state = 'running';
-    else if (state === 'suspended' && exact?.activeDeploymentCount !== 0) state = 'unknown';
     return { name, kind: service.workloadKind, state };
   }));
   for (const workload of workloads) {
