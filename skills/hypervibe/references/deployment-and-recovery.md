@@ -212,7 +212,7 @@ observer command before enrolling an application.
 
 ## Diagnose, inspect, and adopt
 
-Before retiring a Railway source after a Google Cloud move, use `hv_retirement_status` with the project, source and target names. Report remaining source dependencies and checks the owner needs to resolve.
+Before retiring a Railway source after a Google Cloud move, use `hv_migrate retirementStatus=true` with the project, source and target names. Report remaining source dependencies and checks the owner needs to resolve.
 
 Use `hv_status`, `hv_health`, `hv_logs`, `hv_ci_status`, or the appropriate current
 read-only capability for the user's question. Preserve known public URLs and

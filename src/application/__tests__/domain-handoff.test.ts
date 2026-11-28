@@ -147,7 +147,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const f = fixture();
     const commands = new CommandRegistry();
     registerHvMigrateTools(commands, f.ctx);
-    const report = () => commands.get('hv_retirement_status')!.execute({
+    const report = () => commands.get('hv_migrate')!.execute({ retirementStatus: true,
       project: f.params.project.id, from: 'production', to: 'next',
     });
     expect(await report()).toMatchObject({ ok: true, data: { decision: 'keep_source', routing: { owner: 'source' } } });

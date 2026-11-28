@@ -137,7 +137,7 @@ const CHECKOUT_GUARDED: Record<string, (input: CommandInput) => boolean> = {
   hv_ci_trigger: always,
   hv_appstore_submit: always,
   // Comparing two existing databases reads only. inspectSource is not exempt: it still saves a setup (issue 882).
-  hv_migrate: (input) => input.verifyOnly !== true,
+  hv_migrate: (input) => input.verifyOnly !== true && input.retirementStatus !== true,
   hv_rollback: (input) => input.action !== 'preview',
   // Reading the setup stays possible; saving one does not.
   hv_spec: (input) => input.spec !== undefined,
