@@ -10,6 +10,9 @@ type EngineSecretCipher = Pick<SecretStore,'encrypt'|'decrypt'|'deriveSecret'>;
 import type { OwnerScope } from '../engine/opentofu/owner-journal.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { ensurePrivateDirectory, PRIVATE_FILE_MODE } from '../storage/paths.js';
+import { engineSegmentOf } from '../../domain/ports/infrastructure-engine.port.js';
+import type { PlanAction } from '../../domain/plan/plan.types.js';
+import type { RunReceipt } from '../../domain/entities/run.entity.js';
 
 const projectTables = {
   projects: ['id', 'name', 'default_platform', 'git_remote_url', 'policies', 'created_at', 'updated_at'],
@@ -104,6 +107,42 @@ function collectFiles(dataDir: string, projectId: string, scope: OwnerScope, cip
   return files;
 }
 
+function checkRecordedAccount(scope: OwnerScope, cloud: string, account: unknown) {
+  if (account !== undefined && (cloud !== scope.cloud || typeof account !== 'string' || account.toLowerCase() !== scope.account.toLowerCase()))
+    throw new Error('A retained environment belongs to another cloud or account.');
+}
+
+/** A successful address in a partial apply still owns state. A preview or an unstarted segment does not. */
+function verifyAppliedPartitions(snapshot: Snapshot, scope: OwnerScope, files: Set<string>) {
+  const runs = snapshot.rows.runs!;
+  const plans = new Map(runs.filter(row => row.type === 'plan').map(row => [row.id, row]));
+  for (const run of runs) {
+    if (run.type !== 'apply') continue;
+    const plan = plans.get(JSON.parse(String(run.plan))?.planRunId);
+    if (!plan || plan.environment_id !== run.environment_id) continue;
+    const document = JSON.parse(String(plan.plan));
+    if (document?.scope !== 'infrastructure-engine') continue;
+    const engine = document.engine;
+    for (const receipt of JSON.parse(String(run.receipts ?? '[]')) as RunReceipt[]) {
+      const result = receipt.result;
+      if (!result?.engineSegment) continue;
+      const action = (document.actions as PlanAction[]).find(action => action.id === receipt.step);
+      const segment = action && engineSegmentOf(action);
+      const outcomes = result.outcomes as Record<string, unknown> | undefined;
+      if (!segment || segment.id !== result.engineSegment || !segment.addresses.some(address => outcomes?.[address] === 'succeeded')) continue;
+      const reference = [engine, engine.build, engine.shared, engine.imageRepository, engine.sharedDatabase?.server]
+        .find(entry => entry?.state && segment.id === 'opentofu:' + entry.planId);
+      const state = reference?.state;
+      if (!state || state.projectId !== snapshot.projectId || state.provider !== scope.cloud ||
+        !files.has([state.provider, state.environmentId, state.partition, 'terraform.tfstate'].join('/')))
+        throw new Error('A recorded OpenTofu operation is missing its original state partition. Restore that state before enrolling it.');
+      checkRecordedAccount(scope, 'aws', engine.aws?.accountId);
+      checkRecordedAccount(scope, 'azure', engine.azure?.subscriptionId);
+      checkRecordedAccount(scope, 'gcp', engine.gcpProjectId);
+    }
+  }
+}
+
 function verifyScope(snapshot: Snapshot, scope: OwnerScope) {
   if (Object.keys(snapshot.rows).length !== tables.length || tables.some(table => !Array.isArray(snapshot.rows[table]))) throw new Error('The owner checkpoint table set is incomplete.');
   const project = snapshot.rows.projects![0];
@@ -123,10 +162,6 @@ function verifyScope(snapshot: Snapshot, scope: OwnerScope) {
       || 'project_id' in row && row.project_id !== snapshot.projectId || 'environment_id' in row && !environments.has(row.environment_id)) throw new Error('An owner checkpoint record falls outside its project.');
     if (table === 'runs' && row.type === 'apply' && row.status === 'running') throw new Error('An apply is still in progress. Preserve its recovery record before moving the project.');
   }
-  for (const row of snapshot.rows.environments!) {
-    const binding = JSON.parse(String(row.platform_bindings));
-    if (binding.provider && (binding.provider !== hosting || binding.projectId && String(binding.projectId).toLowerCase() !== scope.account.toLowerCase())) throw new Error('A retained environment belongs to another cloud or account.');
-  }
   const files = new Set<string>();
   for (const entry of snapshot.files) {
     if (!allowedFile(entry.path, scope.cloud) || files.has(entry.path)) throw new Error('The checkpoint has an invalid or duplicated private engine path.');
@@ -134,11 +169,17 @@ function verifyScope(snapshot: Snapshot, scope: OwnerScope) {
   }
   for (const row of snapshot.rows.environments!) {
     const bindings = JSON.parse(String(row.platform_bindings));
+    if (bindings.provider && bindings.provider !== hosting) throw new Error('A retained environment belongs to another cloud or account.');
+    if (bindings.provider) checkRecordedAccount(scope, scope.cloud, bindings.projectId);
+    checkRecordedAccount(scope, 'aws', bindings.aws?.database?.accountId);
+    checkRecordedAccount(scope, 'azure', bindings.azure?.database?.subscriptionId);
+    checkRecordedAccount(scope, 'gcp', bindings.engine?.database?.gcpProjectId);
     const prefix = scope.cloud + '/' + row.id + '/environment/';
     if ((bindings.provider === hosting && bindings.services && Object.keys(bindings.services).length ||
       bindings.openTofu || bindings.engine?.kind === 'opentofu' || bindings.engine?.provider === scope.cloud) && !bindings.tornDownAt && !files.has(prefix + 'terraform.tfstate'))
       throw new Error('A managed environment is missing its original engine state. Restore that state before enrolling it.');
   }
+  verifyAppliedPartitions(snapshot, scope, files);
   for (const file of files) if (file.endsWith('/terraform.tfstate') && !files.has(file.replace(/terraform\.tfstate$/, 'passphrase.enc'))) throw new Error('An engine state is missing its own encryption key.');
 }
 

@@ -16,8 +16,8 @@ type Cipher = Pick<SecretStore,'encrypt'|'decrypt'|'deriveSecret'>;
 function keyId(domain: string, context: Context): string {
   return createHash('sha256').update(JSON.stringify([domain, Object.keys(context).sort().map(k => [k,context[k]])])).digest('hex');
 }
-function stored(db: Database.Database, project: string, cipher: Cipher): Derivation | undefined {
-  const row = db.prepare('SELECT encrypted FROM project_owner_derivations WHERE project_name=? OR project_id=?').get(project, project) as { encrypted: string } | undefined;
+function stored(db: Database.Database, column: 'project_name' | 'project_id', project: string, cipher: Cipher): Derivation | undefined {
+  const row = db.prepare('SELECT encrypted FROM project_owner_derivations WHERE ' + column + '=?').get(project) as { encrypted: string } | undefined;
   return row && projectDerivationSchema.parse(JSON.parse(cipher.decrypt(row.encrypted)));
 }
 
@@ -26,7 +26,8 @@ function stored(db: Database.Database, project: string, cipher: Cipher): Derivat
 export function deriveProjectSecret(domain: string, context: Context): Buffer {
   const cipher = getSecretStore();
   const db = SqliteAdapter.currentDatabase();
-  const project = db && stored(db, context.project!, cipher);
+  const column = domain === managedSecretDomain ? 'project_name' : 'project_id';
+  const project = db && stored(db, column, context.project!, cipher);
   if (!project) return cipher.deriveSecret(domain, context);
   const id = keyId(domain, context);
   const retained = project.legacy[id];
@@ -34,7 +35,7 @@ export function deriveProjectSecret(domain: string, context: Context): Buffer {
 }
 
 export function captureProjectDerivation(db: Database.Database, projectId: string, project: string, rows: Record<string, Row[]>, cipher: Cipher): Derivation {
-  const existing = stored(db, projectId, cipher);
+  const existing = stored(db, 'project_id', projectId, cipher);
   if (existing) return existing;
   const seed = cipher.deriveSecret('hypervibe.owner-project.future-derivations.v1', {project:projectId}).toString('hex');
   const legacy: Record<string,string> = {};
@@ -65,7 +66,7 @@ export function captureProjectDerivation(db: Database.Database, projectId: strin
 }
 
 export function saveProjectDerivation(db: Database.Database, projectId: string, name: string, value: Derivation, cipher: Cipher): void {
-  const prior = stored(db, projectId, cipher);
+  const prior = stored(db, 'project_id', projectId, cipher);
   if (prior) {
     if (JSON.stringify(prior) !== JSON.stringify(value)) throw new Error('The local project derivation material differs from the reviewed checkpoint.');
     return;
