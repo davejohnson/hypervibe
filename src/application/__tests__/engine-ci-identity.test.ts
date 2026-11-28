@@ -11,7 +11,8 @@ import { fullEnvironmentInput } from '../../adapters/providers/azure/tofu/__test
 // environment's existing targets, with no stored key or infrastructure authority.
 // Provider JSON is reconstructed from the documented IAM/FederatedIdentityCredential
 // contracts; the corresponding real-provider validation is a separate check.
-const ecsTransport = vi.hoisted(() => ({ requests: [] as Array<{ action: string; body: Record<string, unknown> }> }));
+const ecsTransport = vi.hoisted(() => ({ requests: [] as Array<{ action: string; body: Record<string, unknown> }>,
+  workerScenario: 'completed' }));
 // Only the HTTP transport is substituted; the inherited real ECS client still
 // serializes/signs commands and decodes reconstructed native API responses.
 vi.mock('@aws-sdk/client-ecs', async (load) => {
@@ -23,9 +24,16 @@ vi.mock('@aws-sdk/client-ecs', async (load) => {
         const body = JSON.parse(typeof request.body === 'string' ? request.body : Buffer.from(request.body as Uint8Array).toString());
         ecsTransport.requests.push({ action, body });
         const arn = 'arn:aws:ecs:us-west-2:111122223333:task-definition/hv-app-test-worker:6';
-        const payload = action === 'DescribeTaskDefinition' ? { taskDefinition: { family: 'hv-app-test-worker', containerDefinitions: [{ name: 'app', image: 'old-image' }], taskRoleArn: 'arn:aws:iam::111122223333:role/hypervibe/app/hv-app-test-runtime', executionRoleArn: 'arn:aws:iam::111122223333:role/hypervibe/app/hv-app-test-runtime' }, tags: [{ key: 'managed-by', value: 'hypervibe' }, { key: 'hv-environment', value: 'env1' }] }
-          : action === 'RegisterTaskDefinition' ? { taskDefinition: { taskDefinitionArn: arn } }
-          : action === 'DescribeServices' ? { services: [{ taskDefinition: arn, desiredCount: 1 }] } : {};
+        const ecs = 'arn:aws:ecs:us-west-2:111122223333';
+        const scenario = ecsTransport.workerScenario;
+        const service = { taskDefinition: arn, desiredCount: 1, runningCount: 1, pendingCount: 0, status: 'ACTIVE',
+          clusterArn: ecs + ':cluster/hv-app-test', serviceArn: ecs + ':service/hv-app-test/' + (scenario === 'other-service' ? 'other' : 'hv-app-test-worker'),
+          deployments: [{ status: 'PRIMARY', taskDefinition: scenario === 'older-completed' ? arn.replace(':6', ':5') : arn,
+            rolloutState: scenario === 'failed' ? 'FAILED' : scenario === 'in-progress' ? 'IN_PROGRESS' : 'COMPLETED' }] };
+        const previous = arn.replace(':6', ':5');
+        const payload = action === 'DescribeTaskDefinition' ? { taskDefinition: { family: 'hv-app-test-worker', taskDefinitionArn: previous, containerDefinitions: [{ name: 'app', image: 'old-image' }], taskRoleArn: 'arn:aws:iam::111122223333:role/hypervibe/app/hv-app-test-runtime', executionRoleArn: 'arn:aws:iam::111122223333:role/hypervibe/app/hv-app-test-runtime' }, tags: [{ key: 'managed-by', value: 'hypervibe' }, { key: 'hv-environment', value: 'env1' }] }
+          : action === 'RegisterTaskDefinition' ? { taskDefinition: { taskDefinitionArn: scenario === 'old-registration' ? previous : arn } }
+          : action === 'DescribeServices' ? { services: [service] } : {};
         return { response: { statusCode: 200, headers: { 'content-type': 'application/x-amz-json-1.1' }, body: Readable.from([JSON.stringify(payload)]) } };
       } } });
     }
@@ -161,6 +169,24 @@ it('preserves native task tags on the real serialized ECS release request', asyn
   expect(ecsTransport.requests.find((request) => request.action === 'RegisterTaskDefinition')!.body).toMatchObject({ family: 'hv-app-test-worker',
     tags: [{ key: 'managed-by', value: 'hypervibe' }, { key: 'hv-environment', value: 'env1' }], containerDefinitions: [{ name: 'app', image: 'registry/app@sha256:new' }],
   });
+});
+
+it.each([
+  ['in-progress', 'unknown', 1], ['older-completed', 'unknown', 1], ['failed', 'failed', 1],
+  ['other-service', 'unknown', 1], ['old-registration', 'unknown', 0],
+] as const)('does not report the manual worker released on %s deployment evidence', async (scenario, expected, updates) => {
+  const { releaseTask } = await import('../../adapters/providers/aws/aws-release.client.js');
+  ecsTransport.requests.length = 0;
+  ecsTransport.workerScenario = scenario;
+  try {
+    const target = { ...aws, credentials: { accessKeyId: 'fixture', secretAccessKey: 'fixture', sessionToken: 'fixture' }, deadlineMs: Date.now() + 500 };
+    const result = await releaseTask(target, 'worker', 'hv-app-test-worker', 'registry/app@sha256:new', true);
+    expect(result.status).toBe(expected);
+    expect(ecsTransport.requests.filter(request => request.action === 'UpdateService')).toHaveLength(updates);
+    expect(ecsTransport.requests.some(request => request.action === 'DescribeServices')).toBe(updates === 1);
+  } finally {
+    ecsTransport.workerScenario = 'completed';
+  }
 });
 
 
