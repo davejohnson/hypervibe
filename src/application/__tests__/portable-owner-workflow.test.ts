@@ -8,6 +8,8 @@ import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { ensureEngineBinary } from '../../adapters/engine/opentofu/install.js';
 import { runTofu, type TofuCommand } from '../../adapters/engine/opentofu/runner.js';
 import { engineStatePaths, ensureEngineStateDirectories, loadOrCreateStatePassphrase, encryptionEnvironment } from '../../adapters/engine/opentofu/workspace.js';
+import { runLocalCommitRelease } from '../engine-release.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
 import * as access from '../owner-vault-access.js';
@@ -59,6 +61,14 @@ it('enrolls through plan and apply, restores the exact checkpoint with the first
     return JSON.parse((await run({kind:'show-state'})).stdout).values.root_module.resources[0].values.id;
   };
   const originalResource=await checkResource(source,true);
+  const commit='a'.repeat(40), image='registry.example/site@sha256:'+'b'.repeat(64);
+  const recordedSpec=new SpecStore().getForInspection(project)!;
+  const release=async(firstImage:boolean, revision=commit)=>runLocalCommitRelease({project,spec:recordedSpec.spec,environmentName:'production',specRevision:recordedSpec.revision},
+    {commitSha:revision,archive:Buffer.from('fixture'),uncommittedChangesExcluded:false},['web'],{cloudName:'AWS',provider:'aws',environmentId:env.id,
+      buildPhrase:'for the recovery fixture',firstImage,createdNoun:'services',resourceOf:()=>originalResource,build:async()=>({image}),
+      recordImage:()=>{},releaseWorkload:async({name})=>({service:name,status:'released',message:'Deployed the fixture',imageUri:image})});
+  expect(await release(false)).toHaveProperty('applyRunId');
+  expect(await release(true,'c'.repeat(40))).toHaveProperty('applyRunId');
   const ownerInput={project:'site',ownerVault:vault,scope:'owner-state'};
   const enroll=await a.call('hv_plan',{...ownerInput,env:'production'});
   expect(enroll,enroll.error?.message).toMatchObject({ok:true,data:{confirmActions:['owner-state:enroll:site']}});
@@ -73,6 +83,8 @@ it('enrolls through plan and apply, restores the exact checkpoint with the first
   const recover={...ownerInput,repository:scope.repository};
   const inspect=await b.call('hv_status',recover);
   expect(inspect,inspect.error?.message).toMatchObject({ok:true,data:{project:'site',activeOperation:null}});
+  expect(inspect.data).toMatchObject({environments:[{name:'production',recordedRelease:{commit,
+    workloads:[{service:'web',imageDigest:'sha256:'+'b'.repeat(64)}]}}]});
   expect(b.ctx.repos.projects.findAll()).toHaveLength(0);
   const restore=async(current:ReturnType<typeof device>)=>{
     const plan=await current.call('hv_plan',{...recover,intent:'restore'});
@@ -85,6 +97,21 @@ it('enrolls through plan and apply, restores the exact checkpoint with the first
   await restore(b);
   expect(await checkResource(target,false)).toBe(originalResource);
   expect(b.ctx.repos.projects.findByName('site')?.id).toBe(project.id);
+  // Health must not import a changed checkout spec and leave the owner checkpoint divergent.
+  const drifted=folder();
+  execFileSync('git',['init','--quiet','-b','main'],{cwd:drifted});
+  execFileSync('git',['remote','add','origin','https://github.com/'+scope.repository],{cwd:drifted});
+  fs.mkdirSync(path.join(drifted,'.hypervibe'));
+  fs.writeFileSync(path.join(drifted,'.hypervibe','spec.json'),JSON.stringify({...recordedSpec.spec,ownerState:undefined}));
+  const revisions=()=>SqliteAdapter.currentDatabase()!.prepare('SELECT COUNT(*) AS n FROM project_specs WHERE project_id=?').get(project.id);
+  const prior=revisions();
+  const healthDevice=device(target,drifted);
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC','0');
+  try {
+    expect(await healthDevice.call('hv_health',{project:'site',env:'production'})).toMatchObject({ok:false});
+    expect(revisions()).toEqual(prior);
+  }
+  finally { vi.unstubAllEnvs(); }
   // Saving a spec goes through the same command-wide lease as planning, applying and deploying.
   const changed=await b.call('hv_spec',{project:'site',spec:{environments:{production:{envVars:{APP_MODE:'reviewed'}}}}});
   expect(changed,JSON.stringify(changed)).toMatchObject({ok:true});

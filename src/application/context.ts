@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -18,7 +17,7 @@ import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { mergeRepoPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
-import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
+import { currentWorkspaceDirectories, isReadOnlyWorkspace, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
 export interface Repos {
   projects: ProjectRepository;
@@ -49,9 +48,6 @@ export interface CommandContext {
   /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
 }
-
-const readOnlyResolution = new AsyncLocalStorage<boolean>();
-export function withReadOnlyProjectResolution<T>(read: () => T): T { return readOnlyResolution.run(true, read); }
 
 export function createCommandContext(): CommandContext {
   const repos: Repos = {
@@ -228,7 +224,7 @@ export function createCommandContext(): CommandContext {
 
   const resolve = (opts?: { project?: string; readOnly?: boolean }): Project | null => {
     const ref = opts?.project?.trim();
-    const readOnly = opts?.readOnly === true || readOnlyResolution.getStore() === true;
+    const readOnly = opts?.readOnly === true || isReadOnlyWorkspace();
     if (!ref) {
       const resolved = new Map<string, { project: Project; startDir: string }>();
       let repositoryIdentityFound = false;

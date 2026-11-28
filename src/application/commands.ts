@@ -1,3 +1,4 @@
+import { withOwnerSession } from './owner-vault-access.js';
 import { withOwnerOperation } from './owner-workspace.js';
 import { appCheckouts, behindMessage, checkoutFreshness } from '../lib/checkout-freshness.js';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
@@ -244,7 +245,8 @@ export class CommandRegistry implements CommandRegistrar {
 
     try {
       const execute = async () => withCommandReview(id, parsed.data, await definition.execute(parsed.data));
-      return this.context ? await withOwnerOperation(this.context, id, parsed.data, definition.access === 'read', execute) : await execute();
+      const context = this.context;
+      return context ? await withOwnerSession(() => withOwnerOperation(context, id, parsed.data, definition.access === 'read', execute)) : await execute();
     } catch (error) {
       return commandErrorFromUnknown(error);
     }

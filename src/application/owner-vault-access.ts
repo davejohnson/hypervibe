@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { configuredGoogleOAuthClient, signInWithGoogle } from '../adapters/providers/gcp/google-browser-signin.js';
 import { ownerVaultMarker } from './owner-vault-locations.js';
 import { awsOwnerIdentity, azureOwnerIdentity, googleOwnerIdentity, type OwnerAuthority } from '../adapters/providers/owner-vault-identity.js';
 export { awsOwnerAccess, type OwnerAuthority } from '../adapters/providers/owner-vault-identity.js';
 import { signInToAzure } from './azure-sign-in.js';
-import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
+import { getExistingAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { ownerVaultSchema, type OwnerScope, type OwnerVault, type OwnerTarget } from '../domain/plan/owner-state.contract.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { AwsEngineCredentialsSchema } from '../adapters/providers/aws/aws-engine.adapter.js';
@@ -12,6 +14,26 @@ import { inspectAwsOwnerVault, inspectAzureOwnerVault, inspectGoogleOwnerVault }
 export type { OwnerTarget } from '../domain/plan/owner-state.contract.js';
 type Target = OwnerTarget | OwnerVault | {provider:'gcp'; project:string} | {provider:'azure';subscription:string;tenant:string;resourceGroup:string};
 type Blocked = { blocked: string };
+
+const ownerSessions = new AsyncLocalStorage<Map<string,Promise<OwnerAuthority>>>();
+export function withOwnerSession<T>(operation: () => T): T { return ownerSessions.run(new Map(), operation); }
+
+async function googleOwner(scope: OwnerScope): Promise<OwnerAuthority> {
+  const key = JSON.stringify(scope);
+  const cached = ownerSessions.getStore()?.get(key);
+  if (cached) return cached;
+  const signIn = async () => {
+    try { return await googleOwnerIdentity(scope, await getExistingAdminAccessToken()); }
+    catch {
+      const client = configuredGoogleOAuthClient();
+      if (!client) throw new Error('Connect a Google user account with verified email for this owner vault.');
+      return googleOwnerIdentity(scope, await signInWithGoogle({client}));
+    }
+  };
+  const verified = signIn();
+  ownerSessions.getStore()?.set(key, verified);
+  return verified;
+}
 
 export async function resolveOwnerAuthority(ctx: CommandContext, input: { project: string; repository: string; target: Target }): Promise<OwnerAuthority | Blocked> {
   try {
@@ -26,7 +48,7 @@ export async function resolveOwnerAuthority(ctx: CommandContext, input: { projec
     const account = target.provider === 'aws' ? target.account : target.provider === 'azure' ? target.subscription : target.project;
     const scope: OwnerScope = { project: input.project, repository: repository.toLowerCase(), repositoryId: String(live.id), account, cloud: target.provider };
     if (target.provider === 'gcp') {
-      return await googleOwnerIdentity(scope, await getDefaultAdminAccessToken());
+      return await googleOwner(scope);
     }
     if (target.provider === 'aws') {
       const stored = ctx.repos.connections.findBestVerifiedMatch('aws', repository);

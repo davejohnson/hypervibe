@@ -16,11 +16,11 @@ import { SqliteAdapter, getDb } from '../adapters/db/sqlite.adapter.js';
 import { getDataDir } from '../adapters/storage/paths.js';
 import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity } from '../domain/spec/repo-spec-file.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
+import { currentWorkspaceDirectories, withReadOnlyWorkspace } from '../lib/workspace-context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { discoverOwnerVault } from './owner-vault-discovery.js';
 import type { OwnerTarget, OwnerVault } from '../domain/plan/owner-state.contract.js';
-import { withReadOnlyProjectResolution, type CommandContext } from './context.js';
+import type { CommandContext } from './context.js';
 import { commandError, commandSuccess, type CommandEnvelope } from './results.js';
 import { verifyOwnerVault } from './owner-vault-access.js';
 
@@ -139,9 +139,9 @@ export async function inspectOwner(ctx: CommandContext, locator: OwnerLocator, c
         const doc = JSON.parse(String(matched.plan));
         if (!doc.engine?.release) continue;
         const receipts = JSON.parse(String(release.receipts ?? '[]'));
-        const workloads = Array.isArray(receipts) ? receipts.filter(receipt => receipt.status === 'succeeded' && typeof receipt.actionId === 'string' &&
-          receipt.actionId.startsWith('release:') && doc.actions?.some((action: {id:string}) => action.id === receipt.actionId)).map(receipt => ({
-            service: receipt.actionId.slice(8), imageDigest: /@(sha256:[a-f0-9]{64})$/.exec(String(receipt.data?.imageUri))?.[1] ?? null,
+        const workloads = Array.isArray(receipts) ? receipts.filter(receipt => receipt.status === 'success' && typeof receipt.step === 'string' &&
+          receipt.step.startsWith('release:') && doc.actions?.some((action: {id:string}) => action.id === receipt.step)).map(receipt => ({
+            service: receipt.step.slice(8), imageDigest: /@(sha256:[a-f0-9]{64})$/.exec(String(receipt.result?.imageUri))?.[1] ?? null,
           })) : [];
         if (workloads.length) return {name:row.name, services, resources, recordedRelease:{runId:release.id, completedAt:release.completed_at, workloads,
           commit: /^[a-f0-9]{40,64}$/i.test(doc.engine.sourceCommit ?? '') ? doc.engine.sourceCommit : null}};
@@ -228,7 +228,7 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
   const journal = await authorizedJournal(ctx, locator, true);
   const prior = await journal.read();
   if (!prior || prior.revision !== registration.revision || prior.lease) return commandError('VALIDATION', 'This machine has a stale checkpoint or another operation holds the project. Inspect it with hv_status scope="owner-state".');
-  if (readOnly) return withReadOnlyProjectResolution(execute);
+  if (readOnly) return withReadOnlyWorkspace(execute);
   return withDeviceLock(registration.projectId, async () => {
     const before = checkpoint(ctx, locator, registration.projectId);
     if (before.digest !== registration.digest) return commandError('VALIDATION', 'The local project records changed outside their owner lease. ' + preserved);
