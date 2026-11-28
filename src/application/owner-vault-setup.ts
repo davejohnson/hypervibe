@@ -117,13 +117,12 @@ export async function applyOwnerVaultSetup(ctx: CommandContext, params: EngineAp
   const segment = action && engineSegmentOf(action);
   if (!params.spec.ownerState?.enabled || (params.environmentName && params.environmentName !== document.environmentName) || !saved || !segment || run.projectId !== params.project.id || document.scope !== 'owner-vault' || document.specRevision !== params.specRevision ||
     document.actions.length !== 1 || action?.id !== 'owner-state:setup-vault' || action.type !== 'create' || !action.billable ||
-    !params.confirmActions.includes(action.id) || segment.id !== 'opentofu:' + saved.planId) return refuse('Preview and approve the exact owner-storage setup action.');
+    (params.confirmActions.length !== 1 || params.confirmActions[0] !== action.id) || segment.id !== 'opentofu:' + saved.planId) return refuse('Preview and approve the exact owner-storage setup action.');
   const target = await prepare(ctx, { ...params, environmentName: document.environmentName });
   if ('blocked' in target) return refuse(target.blocked);
   const addresses = Object.keys(target.configuration.resources).sort();
   if (target.environmentId !== run.environmentId || saved.ownerId !== target.ownerId || configurationDigest(target.configuration) !== saved.configurationDigest ||
     saved.configurationDigest !== segment.configurationDigest || JSON.stringify([...segment.addresses].sort()) !== JSON.stringify(addresses)) return refuse(changed);
-  if (await target.inspect() !== 'absent') return refuse(changed);
   const auth = await target.administrator();
   if ('blocked' in auth) return refuse(auth.blocked);
   const engine = await openTofuEngine();
@@ -131,6 +130,8 @@ export async function applyOwnerVaultSetup(ctx: CommandContext, params: EngineAp
   const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
     handler: async () => ({ success: false, message: 'Owner storage requires the reviewed engine plan.' }),
     segmentHandler: async () => {
+      if (await target.inspect() !== 'absent') return {
+        outcomes: Object.fromEntries(addresses.map(address => [address, 'not_started' as const])), diagnostics: [changed] };
       const applied = await engine.apply({ backend: target.backend, auth, state: target.state, segment, planId: saved.planId!,
         approvedAddresses: addresses, verifySavedPlan: raw => exactVaultCreates(raw, target.configuration) && (target.verifyPlan?.(raw) ?? true) });
       if (addresses.some(address => applied.outcomes[address] !== 'succeeded')) return applied;

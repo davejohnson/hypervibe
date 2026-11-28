@@ -75,6 +75,7 @@ it('validates the S3/KMS graph and submits only the saved Azure deployment to an
     const approved = { ...params,planId:preview.plan.planRunId,confirmActions:preview.plan.confirmActions };
     expect(approved.confirmActions).toEqual(['owner-state:setup-vault']);
     expect(await applyOwnerVaultSetup(ctx,{...approved,confirmActions:[]})).toMatchObject({kind:'blocked'});
+    expect(await applyOwnerVaultSetup(ctx,{...approved,confirmActions:[...approved.confirmActions,'another-operation']})).toMatchObject({kind:'blocked'});
     expect(writes).toEqual([]);
     const applied = await applyOwnerVaultSetup(ctx,approved);
     if (applied.kind !== 'executed') throw new Error(applied.reason);
