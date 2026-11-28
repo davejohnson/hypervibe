@@ -16,6 +16,12 @@ the distributed user workflow lives in
 
 Backup coverage reports every persistent database, declared or retained service mount, and object bucket through the shared provider contract. Ordinary planning and deployment must not require backup setup, an archive bucket, a completed recovery point or a tested restore. Use explicit `hv_plan scope="backups"` with daily intent for separately reviewed backup work; only that scope may propose a derived archive, and provisioning still requires exact billable-action confirmation. Omitted backup intent means unmanaged, not that provider snapshots are disabled. Preserve stronger native schedules, retention and PITR; an explicit exclusion never disables or deletes existing provider protection. Keep policy configuration, an available recovery point and a tested restore separate, and report unsupported or unknown coverage instead of treating versioning, replication or an empty action list as a backup. Read-only coverage defaults do not rewrite legacy deployment hashes; an outstanding explicit checkpoint retains its isolated priority.
 
+New cloud projects with project care enabled request native protection for each eligible PostgreSQL
+database and application bucket. Existing projects enroll by choice. Keep the cloud defaults compatible
+with ordinary engine validation and billing approval. Report freshness through `hv_status` and use the
+dedicated backup scope for bucket setup. The three engines currently lack a scheduler and executor for
+isolated application restore drills. Surface this gap alongside the recovery points.
+
 An environment may explicitly request cloud-managed PostgreSQL backups with
 `database.automatedBackups: true`. A change to the database's backup switch
 requires an infrastructure plan and exact action confirmation. Preserve the

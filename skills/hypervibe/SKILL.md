@@ -173,6 +173,8 @@ database is refused; the copy's own check is its proof. Historical receipts
 record what matched at the time of the copy. Report these limits before
 requesting a maintenance window.
 
+New AWS, Azure and Google Cloud projects use `projectCare` to request native data protection and 15-minute runtime observation for supported resources. Review the regular infrastructure plan for native database backups and monitoring. Review application-bucket archives separately with `hv_plan scope="backups"`. Use `hv_status` to check the latest recovery-point evidence per resource. Report unknown freshness and unsupported isolated restore drills explicitly. When GitHub branch discovery was deferred, connect the repository and retry `hv_spec` with an empty patch.
+
 For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
 `database.automatedBackups: true` and review the environment's infrastructure
 plan. If only the database needs protection, a Railway-to-Google cutover can

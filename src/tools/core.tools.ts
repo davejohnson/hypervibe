@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
+import { applyProjectCareDefaults } from '../domain/spec/project-care.js';
+import { projectDefaultBranch } from '../application/project-care-defaults.js';
 import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
 import { classifyPlanBlocks } from '../domain/plan/plan-block.js';
@@ -44,7 +46,8 @@ import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
-import { dailyBucketNames, readCloudBucketBackup } from '../application/cloud-bucket-backups.js';
+import { engineBackupStatus } from '../application/engine-backup-status.js';
+import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
 import { planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
 import { planEmailDns } from '../application/dns-integrations.js';
@@ -533,6 +536,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
       let result;
       let changed: { fields: string[]; environments: string[] };
+      let careWarnings: string[] = [];
       let coverageReport: EnvironmentVariableCoverageReport = { complete: true, issues: [] };
       try {
         const projectName = project?.name ?? newProject!.name;
@@ -569,6 +573,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             env.envVarExceptions = [...(env.envVarExceptions ?? []), gap.key];
           }
         }
+        const careCheckout = repositoryRootForProject(projectName);
+        const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
+          ? careCheckout : null;
+        if (newProject && !(careRoot && readRepoSpecFile(careRoot))) {
+          candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
+          if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
+        }
+        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec, repository => projectDefaultBranch(repository, careRoot));
         const before = asRecord(previousSpec) ?? {};
         const beforeEnvironments = previousSpec?.environments ?? {};
         const changedKeys = (old: Record<string, unknown>, next: Record<string, unknown>) =>
@@ -636,6 +648,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         : [];
       const nativeDeploys = providerNativeDeployChanges(result.spec, null);
       const warnings = [
+        ...careWarnings,
         ...environmentResourceWarnings(result.spec),
         ...(nativeDeploys.length > 0 ? [nativeDeployConfirmationHint(nativeDeploys)] : []),
         ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
@@ -734,20 +747,25 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           if ('blocked' in planned) return commandError('VALIDATION', 'Daily bucket backup setup is blocked.',
             { details: { blocked: planned.blocked }, next: ['hv_plan'] });
           const changes = planned.actions.filter(action => action.type !== 'noop');
-          const points = retainedEnvironment && cloud.observeBucketBackup && changes.length === 0
-            ? await Promise.all(buckets.map(async storageName => {
-              const point = await readCloudBucketBackup(project, retainedEnvironment, selected, storageName);
-              return { storageName, ...(point ? { status: point.current ? 'current' : 'overdue', lastBackup: point.latestAt,
-                archive: point.archiveLocation ?? point.archive, recoveryPoints: point.recoveryPoints } : { status: 'No completed backup confirmed' }) };
-            })) : undefined;
+          const nativeBackups = changes.length === 0
+            ? await engineBackupStatus(project, retainedEnvironment, selected) : undefined;
           return commandSuccess({ planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId), environment: routingEnvironment,
             scope, specRevision: planned.specRevision, actions: changes.map(({ metadata: _metadata, ...action }) => action),
-            confirmActions: planned.confirmActions, ...(points && { bucketBackups: points }) }, {
+            confirmActions: planned.confirmActions, ...(nativeBackups && { nativeBackups,
+              bucketBackups: nativeBackups.buckets?.map(row => row.status === 'unknown' ? { ...row, status: 'No completed backup confirmed' } : row) }) }, {
             warnings: planned.warnings, hint: changes.length
               ? 'Review the archive, access and daily copy costs with the user. Apply this exact plan after approval.'
               : 'Daily bucket backup setup is up to date.', next: changes.length ? ['hv_apply'] : [] });
         }
-        if (!selected.backups) return commandError('VALIDATION', 'Set explicit backups.mode in this environment before requesting a backup review.');
+        if (!selected.backups && selected.database?.automatedBackups && cloud) {
+          const nativeBackups = await engineBackupStatus(project, retainedEnvironment, selected);
+          return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', nativeBackups }, {
+            hint: 'Review database backup settings with an infrastructure plan. Periodic isolated restore tests are unavailable on this cloud.',
+          });
+        }
+        if (!selected.backups) return commandError('VALIDATION', cloud
+          ? 'Set database.automatedBackups or storage.<name>.automatedBackups to true on a source to request native backup protection.'
+          : 'Set explicit backups.mode in this environment before requesting a backup review.');
         const evidence = await explicitBackupEvidence(ctx, project, retainedEnvironment, selected);
         return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', ...evidence }, {
           hint: 'Read the policy and recovery evidence for each resource. This review has no executable backup changes.',
@@ -827,7 +845,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           unchanged: planned.actions.length - pending.length,
           confirmActions: planned.confirmActions,
         }, {
-          warnings: planned.warnings,
+          warnings: scope !== 'teardown' && selected && dailyBucketNames(selected).length
+            ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
+            : planned.warnings,
           hint: pending.length === 0
             ? 'No infrastructure changes are needed.'
             : planned.confirmActions.length
@@ -1127,8 +1147,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (envSpec && isEngineManaged(envSpec)) {
         const cloud = envSpec.hosting.provider === 'aws' ? 'AWS' : envSpec.hosting.provider === 'azure' ? 'Azure' : undefined;
         if (cloud) {
-          const databaseEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
-          const database = envSpec.database && databaseEnvironment ? await observeManagedEngineDatabase(project, databaseEnvironment) : undefined;
+          const databaseEnvironment = retainedEnvironment;
+          const database = envSpec.database && databaseEnvironment ? await observeManagedEngineDatabase(project, databaseEnvironment, { recoveryPoint: envSpec.database?.automatedBackups === true }) : undefined;
+          const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec, database);
           const names = Object.keys(envSpec.services).sort();
           const observedProvider = databaseEnvironment?.platformBindings.provider ?? project.defaultPlatform;
           const health = databaseEnvironment && observedProvider === envSpec.hosting.provider ? await collectProjectDeploymentHealth({ project, environments: [databaseEnvironment],
@@ -1144,18 +1165,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
-          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}) }, {
+          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}), ...(nativeBackups && { nativeBackups }) }, {
             warnings: workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`),
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
             next: ['hv_health', 'hv_plan'],
           });
         }
         const edge = await publicEdgeStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
-        const edgeResult = edge ? { edgeDomain: edge } : {};
-        if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', partial: true, workers: 'not read', ...edgeResult },
+        const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec);
+        const observations = { ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
+        if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', partial: true, workers: 'not read', ...observations },
           { warnings: ['The target environment has no local hosting binding yet.'] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && edge) return commandSuccess({ environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained, ...edgeResult }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
           environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained,
         }, { warnings: [engine.blocked] });
@@ -1167,7 +1189,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           // A failed read is not "fresh": say the age is unknown instead of staying silent.
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
-        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...edgeResult }, {
+        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
           warnings: engine.warnings,
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],

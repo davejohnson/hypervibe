@@ -171,7 +171,7 @@ describe('GCP engine public routing', () => {
     const f = fixture('cloudrun');
     new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'backups' });
-    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('explicit backups.mode') } });
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('database.automatedBackups') } });
     expect(f.plan).not.toHaveBeenCalled();
     expect(f.infrastructure).not.toHaveBeenCalled();
   });

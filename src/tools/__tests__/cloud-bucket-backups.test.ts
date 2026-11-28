@@ -83,6 +83,10 @@ it('requires a completed backup of the selected source and archive in the past 2
   const lastBackup = new Date(Date.now() - 3 * 86400000).toISOString(), day = lastBackup.slice(0, 10);
   const files = [{ date: day, manifestKey: 'history/day/manifest.json' }];
   read.mockResolvedValue({ ...point, latestAt: lastBackup, archiveLocation: 'gs://archive', recoveryPoints: files });
+  const status = await commands.execute('hv_status', { project: project.name, env: environment.name });
+  expect(status).toMatchObject({ ok: true, data: { nativeBackups: { scheduledIsolatedRestore: 'unsupported', buckets: [{
+    storageName: 'documents', status: 'overdue', lastBackup, archive: 'gs://archive',
+  }] } } });
   vi.spyOn(gcpEngine, 'planBucketBackups').mockResolvedValue({ planRunId: 'unchanged', specRevision: 2,
     environmentName: environment.name, actions: [], confirmActions: [], warnings: [] });
   const review = await commands.execute('hv_plan', { project: project.name, env: environment.name, scope: 'backups' });

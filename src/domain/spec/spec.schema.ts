@@ -2268,6 +2268,12 @@ export const projectSpecSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
+  projectCare: z.object({
+    runtimeObservation: z.boolean(),
+    backups: z.boolean(),
+    /** Retry branch discovery on the next spec write for these new environments. */
+    pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
+  }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
   runtime: projectRuntimeSpecSchema.optional(),
   /** Canonical provider-neutral code-host and primary application-CI selection. */

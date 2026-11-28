@@ -13,7 +13,7 @@ export function runtimeMonitoringCoverage(spec: ProjectSpec, environmentName: st
   if (env.email.enabled) gaps.push('email delivery');
   if (Object.keys(env.webhooks ?? {}).length) gaps.push('webhooks');
   if (env.payments) gaps.push('payments integrations');
-  if (env.backups?.mode === 'daily' || Object.values(env.storage ?? {}).some(bucket => bucket.automatedBackups)) gaps.push('backup completion');
+  if (env.database?.automatedBackups || env.backups?.mode === 'daily' || Object.values(env.storage ?? {}).some(bucket => bucket.automatedBackups)) gaps.push('backup completion');
   if (env.ios) gaps.push('iOS distribution');
   const support = new Set<string>();
   for (const { id, resource, type } of actions) {
