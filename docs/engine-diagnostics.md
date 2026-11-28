@@ -136,7 +136,7 @@ Azure owner permissions stay available for other enrolled environments.
 
 ## Trace a customer request
 
-Run `hv_logs source="request"` with the project, environment and support reference. The command searches the latest 500 log entries per bound service. The result contains timestamps, service names, stages and attempt numbers. A service whose logs could not be read is marked unavailable.
+Run `hv_logs source="request"` with the project, environment and support reference. The command searches the latest 500 log entries per bound service. The result contains timestamps, service names, stages and attempt numbers. A service whose logs could not be read is marked unavailable. Railway searches the latest deployment of each service. Requests that cross deployments can have missing events. In a shared Azure workspace, matching events require the bound environment or workload resource ID as well as the environment and workload names.
 
 To instrument an app, generate a random UUID for each incoming operation and give the customer that reference. Carry it in the queued message across retries. Log a single line when an event actually happens, for example:
 

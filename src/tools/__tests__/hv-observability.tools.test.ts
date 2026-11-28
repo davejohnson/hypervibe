@@ -51,6 +51,10 @@ async function makeClient() {
       const result = await client.callTool({ name, arguments: args });
       return parseToolEnvelope(result) as Record<string, any>;
     },
+    async text(name: string, args: Record<string, unknown>) {
+      const result = await client.callTool({ name, arguments: args });
+      return (result.content as Array<{type:string;text?:string}>).flatMap(entry => entry.type === 'text' ? [entry.text] : []).join('\n');
+    },
     async close() {
       await client.close();
       await server.close();
@@ -80,6 +84,18 @@ describe('hv_logs', () => {
       expect(result.data.events.map((e: { stage: string }) => e.stage)).toEqual(['received', 'queued', 'worker-failed', 'worker-started', 'provider-accepted']);
       expect(result.data.lastObserved).toMatchObject({ stage: 'provider-accepted', attempt: 2 });
       expect(result.data.delivery).toBe('unknown');
+      const text = await client.text('hv_logs', { source: 'request', project: project.id, env: 'production', reference });
+      const registry = new CommandRegistry();
+      registerHvObservabilityTools(registry, createToolContext());
+      let cli = '';
+      expect(await runCli(['logs','--project',project.name,'--env','production','--source','request','--reference',reference], {
+        registry, initialize: false, io: { stdinIsTTY: false, readStdin: async () => '', confirm: async () => false, writeOut: line => { cli += line; }, writeErr: () => {} },
+      })).toBe(0);
+      for (const output of [cli,text]) {
+        expect(output).toContain('5 request events');
+        expect(output).toContain('provider-accepted');
+        expect(output).not.toContain('0 log entries');
+      }
       expect(JSON.stringify(result.data)).not.toContain('sensitive@example.test');
       expect(JSON.stringify(result.data)).not.toContain(other);
     } finally { await client.close(); }

@@ -70,13 +70,19 @@ it('reads exact Azure native identity and scoped workspace logs, and rejects unh
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
     calls.push({ url, body: init.body ? String(init.body) : '' });
     if (url.includes('/token')) return Response.json({ access_token: 'synthetic-token', expires_in: 3600 });
-    if (url.includes('api.loganalytics')) return Response.json({ tables: [{ name: 'PrimaryResult', columns: [{ name: 'TimeGenerated', type: 'datetime' }, { name: 'Message', type: 'string' }, { name: 'Severity', type: 'string' }], rows: [['2026-01-01T00:00:00Z', 'ERROR synthetic-token', 'error']] }] });
+    if (url.includes('api.loganalytics')) {
+      const query = JSON.parse(String(init.body)).query as string;
+      const sameWorkloadElsewhere = !query.includes("EnvironmentName_s == 'exact-staging'") || !query.includes(managedEnvironmentId);
+      const message = sameWorkloadElsewhere ? 'foreign-same-named-service' : 'ERROR synthetic-token';
+      return Response.json({ tables: [{ name: 'PrimaryResult', columns: [{ name: 'TimeGenerated', type: 'datetime' }, { name: 'Message', type: 'string' }, { name: 'Severity', type: 'string' }], rows: [['2026-01-01T00:00:00Z', message, 'error']] }] });
+    }
     if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
     if (url.includes('/revisions/')) return Response.json({ id: `${appId}/revisions/exact-revision`, properties: { provisioningState: 'Provisioned', healthState: 'Unhealthy', runningState: 'Running' } });
     return Response.json({ id: appId, name: 'exact-staging-web', location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: 'exact-revision', latestReadyRevisionName: 'older-revision' } });
   }));
   const result = await fetchProviderLogs('azure', project, environment, 'web', 1);
   expect(result.logs).toHaveLength(1); expect(result.logs[0]!.message).not.toContain('synthetic-token');
+  expect(result.logs[0]!.message).not.toContain('foreign-same-named-service');
   expect(calls.find((r) => r.url.includes('api.loganalytics'))!.url).toContain(workspaceId);
   expect(JSON.parse(calls.find((r) => r.url.includes('api.loganalytics'))!.body).query).toContain("ContainerAppName_s == 'exact-staging-web'");
   const health = await collectProjectDeploymentHealth({ project, environments: [environment], desiredServiceNamesByEnvironment: { staging: ['web'] } });

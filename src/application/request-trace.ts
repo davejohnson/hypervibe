@@ -28,7 +28,7 @@ export async function traceRequest(project: Project, environment: Environment, r
   events.sort((a, b) => a.at.localeCompare(b.at));
   const terminal = events.filter(e => e.stage === 'delivered' || e.stage === 'delivery-failed');
   const outcomes = new Set(terminal.map(e => e.stage));
-  return { environment: environment.name, reference, events, lastObserved: events.at(-1) ?? null,
+  return { source: 'request', provider, environment: environment.name, reference, events, lastObserved: events.at(-1) ?? null,
     delivery: outcomes.size === 1 ? terminal[0]!.stage : 'unknown', coverage,
     evidence: 'App-reported events for this exact reference in up to 500 recent entries per bound service. Missing events and unlinked provider results are unknown.' };
 }
