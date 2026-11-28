@@ -177,6 +177,17 @@ async function imageFor(ecr: ECRClient, target: AwsReleaseTarget, tag: string): 
   }
 }
 
+/** Provider revision IDs and images change on release. Compare the runtime settings separately, without exporting values. */
+function webRuntimeConfiguration(service: ECSExpressGatewayService): string | undefined {
+  if (service.activeConfigurations?.length !== 1) return;
+  const config = service.activeConfigurations[0]!;
+  if (!config.primaryContainer) return;
+  const { image: _image, ...container } = config.primaryContainer;
+  return canonicalJsonSha256({ container, executionRoleArn: config.executionRoleArn, taskRoleArn: config.taskRoleArn,
+    network: config.networkConfiguration, healthPath: config.healthCheckPath, cpu: config.cpu, memory: config.memory,
+    scaling: config.scalingTarget, ingress: config.ingressPaths });
+}
+
 /** Confirm each historical digest is still in this environment's own ECR repository. */
 export async function awsRollbackImagesAvailable(target: AwsReleaseTarget, images: string[]): Promise<boolean> {
   const repository = registryUrl(target);
@@ -202,17 +213,6 @@ const ecsClient = (target: AwsReleaseTarget) => new ECSClient({ region: target.r
 export function webServiceUrl(service: ECSExpressGatewayService | undefined): string | undefined {
   const endpoint = (service?.activeConfigurations ?? []).flatMap((configuration) => configuration.ingressPaths ?? []).find((path) => path.endpoint && path.accessType !== 'PRIVATE')?.endpoint;
   return endpoint ? (/^https?:\/\//.test(endpoint) ? endpoint : `https://${endpoint}`) : undefined;
-}
-
-/** Provider revision IDs and images change on release. Compare the runtime settings separately, without exporting values. */
-function webRuntimeConfiguration(service: ECSExpressGatewayService): string | undefined {
-  if (service.activeConfigurations?.length !== 1) return;
-  const config = service.activeConfigurations[0]!;
-  if (!config.primaryContainer) return;
-  const { image: _image, ...container } = config.primaryContainer;
-  return canonicalJsonSha256({ container, executionRoleArn: config.executionRoleArn, taskRoleArn: config.taskRoleArn,
-    network: config.networkConfiguration, healthPath: config.healthCheckPath, cpu: config.cpu, memory: config.memory,
-    scaling: config.scalingTarget, ingress: config.ingressPaths });
 }
 
 const ROLLED_BACK = new Set(['ROLLBACK_REQUESTED', 'ROLLBACK_IN_PROGRESS', 'ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', 'STOP_REQUESTED', 'STOPPED']);
