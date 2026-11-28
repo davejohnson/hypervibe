@@ -1,4 +1,3 @@
-import type { Run } from '../domain/entities/run.entity.js';
 import { storedAccess } from '../adapters/engine/opentofu/access-review.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -30,27 +29,17 @@ function accessFacts(actions: PlanAction[]) {
 export function ownerAccessReview(ctx: CommandContext, projectId: string, environment: Environment | null,
   spec: ProjectSpec, name: string, planned?: PlanAction[]) {
   const declared = declaredAccess(spec, name);
-  const runs = environment?.projectId === projectId ? ctx.repos.runs.findByEnvironmentId(environment.id) : [];
+  const history = environment?.projectId === projectId
+    ? ctx.repos.runs.infrastructureAccessHistory(projectId, environment.id, name) : undefined;
   const executor = new ConvergeExecutor();
-  function scopedPlan(id: unknown) {
+  function document(id: unknown) {
     if (typeof id !== 'string') return;
     const loaded = executor.loadPlan(id);
-    if (!('error' in loaded) && loaded.run.projectId === projectId && loaded.run.environmentId === environment?.id
-      && loaded.document.environmentName === name && loaded.document.scope === 'infrastructure-engine') return loaded;
+    if (!('error' in loaded)) return loaded;
   }
-  let latest: ReturnType<typeof scopedPlan>;
-  let lastApplied: ReturnType<typeof scopedPlan>;
-  let apply: Run | undefined;
-  for (const run of runs) {
-    if (!latest && run.type === 'plan') latest = scopedPlan(run.id);
-    if (!apply && run.type === 'apply') {
-      lastApplied = scopedPlan((run.plan as Record<string, unknown>).planRunId);
-      if (lastApplied) apply = run;
-    }
-    if (latest && apply) break;
-  }
-  const beforeSpec = apply?.status === 'succeeded' && lastApplied
-    ? new SpecStore().getRevision(projectId, lastApplied.document.specRevision) : undefined;
+  const latest = document(history?.planId);
+  const applied = document((history?.successful?.plan as { planRunId?: unknown } | undefined)?.planRunId);
+  const beforeSpec = applied && new SpecStore().getRevision(projectId, applied.document.specRevision);
   const before = beforeSpec && declaredAccess(beforeSpec, name);
   const readers = declared?.secretReaders ?? {};
   const changes = before && [...new Set([...Object.keys(before.secretReaders), ...Object.keys(readers)])].flatMap(secret => {
@@ -61,7 +50,8 @@ export function ownerAccessReview(ctx: CommandContext, projectId: string, enviro
   return { declared: declared && { ...declared, secretReaders: Object.entries(readers).map(([name, services]) => ({ name, services })) }, secretReaderChangesSinceAppliedSpec: changes ?? null,
     plannedControls: planned && accessFacts(planned), lastCloudObservation: latest && { at: latest.run.createdAt.toISOString(),
       controls: accessFacts(latest.document.actions).map(({ resource, field, from }) => ({ resource, field, observed: from })) },
-    latestApply: apply && { status: apply.status, at: apply.completedAt?.toISOString(),
-      recordedControls: apply.status === 'succeeded' && lastApplied ? accessFacts(lastApplied.document.actions).map(({ resource, field, to }) => ({ resource, field, applied: to })) : undefined },
+    latestApply: history?.latest && { status: history.latest.status, at: history.latest.completedAt?.toISOString() },
+    lastSuccessfulApply: applied && { at: history?.successful?.completedAt?.toISOString(),
+      recordedControls: accessFacts(applied.document.actions).map(({ resource, field, to }) => ({ resource, field, applied: to })) },
     evidence: 'Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence.' };
 }

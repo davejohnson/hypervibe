@@ -66,13 +66,19 @@ describe('engine hv_plan command boundaries', () => {
     f.ctx.repos.runs.updateStatus(reservation.run.id, 'succeeded');
     const updated = projectSpecSchema.parse({ ...original, secrets: { API_KEY: { ...original.secrets.API_KEY, services: ['web', 'worker'] } } });
     store.insert(f.project.id, 3, updated);
+    const second = recordEnginePlan({ projectId: f.project.id, environmentId: env.id, environmentName: env.name, specRevision: 3,
+      actions: [action], warnings: [], engine: { planId: 'failed' } });
+    const failed = f.ctx.repos.runs.reserveApply({ projectId: f.project.id, environmentId: env.id, environmentName: env.name, specRevision: 3, planRunId: second.planRunId });
+    if (!failed.reserved) throw new Error('Expected another apply');
+    f.ctx.repos.runs.updateStatus(failed.run.id, 'failed');
+    for (let i = 0; i < 51; i++) f.ctx.repos.runs.create({ type: 'diagnostic', projectId: f.project.id, environmentId: env.id });
     f.infrastructure.mockResolvedValue({ ...last, planRunId: 'next', specRevision: 3 });
     const plan = await f.commands.execute('hv_plan', { project: f.project.name, env: env.name, scope: 'infrastructure' });
     expect(plan).toMatchObject({ ok: true, data: { accessReview: { secretReaderChangesSinceAppliedSpec: [
       { name: 'API_KEY', previous: ['web'], current: ['web', 'worker'] }] } } });
     const status = await f.commands.execute('hv_status', { project: f.project.name, env: env.name });
     expect(status).toMatchObject({ ok: true, data: { accessReview: { lastCloudObservation: { controls: [{ observed: 'bucket safeguard enabled' }] },
-      latestApply: { status: 'succeeded', recordedControls: [{ applied: 'bucket safeguard enabled' }] } } } });
+      latestApply: { status: 'failed' }, lastSuccessfulApply: { recordedControls: [{ applied: 'bucket safeguard enabled' }] } } } });
     expect(JSON.stringify(status)).not.toContain('sensitive-value');
   });
   it.each([undefined, false, true])('reaches AWS teardown with deleteFinalSnapshot=%s', async deleteFinalSnapshot => {
