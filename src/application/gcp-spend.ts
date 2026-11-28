@@ -46,7 +46,7 @@ export async function planGcpSpend(ctx: CommandContext, params: EnginePlanParams
   try {
     const { review, reader } = await identify(ctx, params, today);
     const estimate = await reader.preview(review);
-    return saveSpendPlan(ctx, params, review, 'gcp', `Read tagged charges from ${review.table} for ${params.environmentName} in ${review.projectId}, through the last completed UTC day before ${today}. Compare against the prior month. BigQuery will run one query in ${review.location}, estimated at ${estimate} bytes with a hard cap of ${review.maximumBytesBilled} billed bytes. The billing project's BigQuery pricing applies.`);
+    return saveSpendPlan(ctx, params, review, 'gcp', `Read tagged charges from ${review.table} for ${params.environmentName} in ${review.projectId}, through the last completed UTC day before ${today}. Compare against the prior month. BigQuery will run one on-demand query in ${review.location}, estimated at ${estimate} bytes with a hard cap of ${review.maximumBytesBilled} billed bytes. On-demand scan pricing applies. An account that disallows the override will refuse the query.`);
   } catch (error) {
     return { blocked: error instanceof Error && error.name === 'BillingExportError' ? error.message :
       'The billing export preview could not verify the table, its linked billing account, read permissions or scan cap. Check the existing native export and the connected deployment identity’s access.' };

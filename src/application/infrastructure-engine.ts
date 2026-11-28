@@ -1,3 +1,4 @@
+import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { classifyWakerReadError, type WakerReadFailure } from './waker-read-error.js';
@@ -1352,7 +1353,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (input.gcpRuntimeSecretGrants && input.services.some(service => Object.keys(service.secretEnv ?? {}).some(isBuildTokenKey))) {
     return { blocked: ['A workload references a build-only package token. Its runtime identity cannot receive a grant on that token.'] };
   }
-  const configure = (adopt?: { databaseInstance?: string; buckets?: string[] }) => buildCloudRunConfiguration({
+  const retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(project.id, environmentName, 'cloudrun');
+  const configure = (adopt?: { databaseInstance?: string; buckets?: string[] }) => buildCloudRunConfiguration({ retireSpendWarning,
     adopt: { ...adopt, secrets: adoptSecrets },
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,

@@ -144,18 +144,18 @@ const gcp: CloudEngine = {
 
 const aws: CloudEngine = {
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
-  readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
-  planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
-  applySpend: async (ctx, params, review) => {
-    if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
-    return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
-  },
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
   ciWorkflow: async (root, binding) => (await import('./engine-ci-workflow.js')).writeEngineCiWorkflow(root, binding),
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/aws/aws-ci-release.js')).createAwsCiReleaseTarget(binding, context, spec),
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
+  readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
+  planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
+  },
   planTeardown: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
   removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./aws-setup-removal.js')).runAwsSetupRemoval({ project, awsAccountId: cloudProjectId, previewId, confirm }) }),
   projectRemoval: {

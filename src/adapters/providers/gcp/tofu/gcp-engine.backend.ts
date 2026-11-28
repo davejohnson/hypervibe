@@ -108,6 +108,7 @@ export interface GcpCloudRunServiceInput {
 
 export interface GcpCloudRunEngineInput {
   spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
   budgetDisplayName?: string;
   labelForBillingExport?: true;
   projectId: string;
@@ -534,9 +535,11 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   const iam: Record<string, unknown> = {};
   const resources: Record<string, EngineResourceMapping> = {};
   const warning = input.spendWarning;
-  const budget = budgetMapping(warning, 'in the billing account currency');
-  resources['google_billing_budget.environment'] = budget;
-  resources['google_monitoring_notification_channel.budget_owner'] = budget;
+  if (warning || input.retireSpendWarning) {
+    const budget = budgetMapping(warning, 'in the billing account currency');
+    resources['google_billing_budget.environment'] = budget;
+    resources['google_monitoring_notification_channel.budget_owner'] = budget;
+  }
   if (warning && !input.environmentId) throw new Error('The monthly warning requires an environment identity.');
   const seen = new Set<string>();
   const connection = input.workloadDatabase?.connection ?? dedicatedDatabaseConnection(input.projectId, input.database) ?? input.databaseConnection;

@@ -55,6 +55,7 @@ export const AZURE_NETWORK = { space: '10.61.0.0/16', apps: '10.61.0.0/23', endp
 
 export interface AzureEngineInput extends AzurePlacement {
   spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
   observation?: ObserverFederation & { workspaceResourceId: string };
   monitoring?: { project: string; postgresServerId?: string };
@@ -535,7 +536,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     addAzureObserverConfiguration(input, files, resources);
   }
   const warning = input.spendWarning;
-  resources['azurerm_consumption_budget_resource_group.environment'] = budgetMapping(warning, 'in the billing account currency');
+  if (warning || input.retireSpendWarning) resources['azurerm_consumption_budget_resource_group.environment'] = budgetMapping(warning, 'in the billing account currency');
   if (warning) files['budget.tf.json'] = { resource: { azurerm_consumption_budget_resource_group: { environment: {
     resource_group_id: `/subscriptions/${input.subscriptionId}/resourceGroups/${input.resourceGroup}`, name: environmentBudgetName(input.prefix, input.environmentId),
     amount: warning.monthlyAmount, time_grain: 'Monthly',

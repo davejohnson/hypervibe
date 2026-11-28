@@ -29,7 +29,7 @@ function queryConfig(input: Pick<BillingRead, 'table' | 'projectId' | 'environme
 
 interface Job {
   jobReference?: { projectId?: string; jobId?: string; location?: string };
-  configuration?: { query?: ReturnType<typeof queryConfig> };
+  configuration?: { reservation?: string; query?: ReturnType<typeof queryConfig> };
   status?: { state?: string; errorResult?: unknown };
   statistics?: { totalBytesProcessed?: string };
 }
@@ -59,13 +59,13 @@ export class GcpBillingExportReader {
     }
     const query = queryConfig({ ...source, projectId, environmentId, endExclusive });
     return billingReadMetadata.parse({ ...source, projectId, environmentId, endExclusive, operation: 'gcpBillingExportRead',
-      location: table.location, tableCreated: table.creationTime, queryDigest: hash(JSON.stringify(query)) });
+      location: table.location, tableCreated: table.creationTime, queryDigest: hash(JSON.stringify({ reservation: 'none', query })) });
   }
 
   async preview(review: BillingRead): Promise<string> {
     const response = await this.request(`/projects/${review.projectId}/jobs`, { jobReference: { projectId: review.projectId, location: review.location, jobId: 'hv_spend_preview_' + randomUUID().replaceAll('-', '') },
-      configuration: { dryRun: true, query: queryConfig(review) } });
-    if (!response.ok) throw new BillingExportError('BigQuery could not preview the export query. Check table read access, job creation access, the export schema and the byte cap.');
+      configuration: { dryRun: true, reservation: 'none', query: queryConfig(review) } });
+    if (!response.ok) throw new BillingExportError('BigQuery could not preview the export query. Check export and job access, the on-demand reservation override policy and the byte cap.');
     const bytes = ((await response.json()) as Job).statistics?.totalBytesProcessed;
     if (typeof bytes !== 'string' || !/^\d+$/.test(bytes) || BigInt(bytes) > BigInt(review.maximumBytesBilled)) throw new BillingExportError('The estimated scan is unknown or exceeds the selected byte cap.');
     return bytes;
@@ -83,14 +83,14 @@ export class GcpBillingExportReader {
       const missing = await response.json() as { error?: { errors?: { reason?: string }[] } };
       if (!missing.error?.errors?.some(error => error.reason === 'notFound')) throw new BillingExportError('BigQuery could not confirm whether this reviewed query already exists.');
       if (review.endExclusive !== today) throw new BillingExportError('This spend plan is dated and its job does not exist. Review a new spend plan before starting a billed query.');
-      response = await this.request(jobs, { jobReference: jobRef, configuration: { query } });
+      response = await this.request(jobs, { jobReference: jobRef, configuration: { reservation: 'none', query } });
       if (response.status === 409) response = await this.request(jobPath);
     }
     if (!response.ok) throw new BillingExportError('BigQuery did not confirm this query. Reapply the same plan to check its existing job.');
     const job = await response.json() as Job;
     const actual = job.configuration?.query;
     if (job.jobReference?.jobId !== jobId || job.jobReference.projectId !== review.projectId || job.jobReference.location?.toLowerCase() !== review.location.toLowerCase()
-      || actual?.query !== query.query || actual.useLegacySql !== false || actual.maximumBytesBilled !== query.maximumBytesBilled
+      || job.configuration?.reservation !== 'none' || actual?.query !== query.query || actual.useLegacySql !== false || actual.maximumBytesBilled !== query.maximumBytesBilled
       || actual.parameterMode !== 'NAMED' || !isDeepStrictEqual(actual.queryParameters, query.queryParameters)) throw new BillingExportError('The existing BigQuery job does not match the approved query and scan cap.');
     if (job.status?.errorResult) throw new BillingExportError('The approved BigQuery query failed. Check export access and the byte cap before reviewing a new spend plan.');
     if (job.status?.state !== 'DONE') return { pending: true };

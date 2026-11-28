@@ -92,7 +92,8 @@ export function deployPolicyDocument(accountId: string, spendWarnings = false): 
     Statement: [
       ...(spendWarnings ? [{ Sid: 'EnvironmentSpendWarnings', Effect: 'Allow',
         Resource: `arn:aws:budgets::${accountId}:budget/hv-budget-*`,
-        Action: ['budgets:ModifyBudget', 'budgets:TagResource', 'budgets:UntagResource', 'budgets:ListTagsForResource'] }] : []),
+        Action: ['budgets:ModifyBudget', 'budgets:TagResource', 'budgets:UntagResource', 'budgets:ListTagsForResource'] },
+        { Effect: 'Allow', Resource: '*', Action: ['organizations:DescribeOrganization'] }] : []),
       { Sid: 'Workloads', Effect: 'Allow', Resource: '*', Action: [
         'lambda:*', 'ecs:*', 'ecr:*', 'rds:*', 'rds-data:*', 's3:*', 'scheduler:*', 'events:*', 'logs:*', 'cloudwatch:*',
         'application-autoscaling:*', 'elasticloadbalancing:*', 'sqs:*', 'acm:*',

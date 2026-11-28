@@ -18,6 +18,8 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  */
 export interface AwsEngineInput {
   spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
+  payerBudget?: boolean;
   ci?: EngineCiIntent;
   observation?: ObserverFederation;
   nativeMonitoring?: boolean;
@@ -183,11 +185,12 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const files: Record<string, unknown> = checkedProvider(input);
 
   const warning = input.spendWarning;
-  resources['aws_budgets_budget.environment'] = budgetMapping(warning, 'USD');
+  if (warning || input.retireSpendWarning) resources['aws_budgets_budget.environment'] = budgetMapping(warning, 'USD');
   if (warning) files['budget.tf.json'] = { resource: { aws_budgets_budget: { environment: {
     account_id: input.accountId, name: environmentBudgetName(input.prefix, input.environmentId), budget_type: 'COST',
     limit_amount: String(warning.monthlyAmount), limit_unit: 'USD', time_unit: 'MONTHLY',
-    cost_filter: [{ name: 'TagKeyValue', values: [`user:hv-environment$${input.environmentId.toLowerCase()}`] }],
+    cost_filter: [{ name: 'TagKeyValue', values: [`user:hv-environment$${input.environmentId.toLowerCase()}`] },
+      ...(input.payerBudget ? [{ name: 'LinkedAccount', values: [input.accountId] }] : [])],
     notification: ['ACTUAL', 'FORECASTED'].map(notification_type => ({ notification_type, threshold: 100,
       threshold_type: 'PERCENTAGE', comparison_operator: 'GREATER_THAN', subscriber_email_addresses: [warning.ownerEmail] })),
   } } } };

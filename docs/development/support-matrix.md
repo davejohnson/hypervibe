@@ -89,14 +89,16 @@ its scope. Existing specs request no warnings or extra billing grants.
 | Cloud | Amount and access | Spend shown by `hv_status` |
 | --- | --- | --- |
 | Google Cloud | Billing-account currency. Guided launch separately reviews project-level budget and email-channel permissions for the deploy identity. | The last approved query of a configured native BigQuery export supplies dated net tagged charges (including credits), projection and service change. Missing data or access stays unknown. |
-| AWS | USD. Guided connection separately reviews deploy access to `hv-budget-*` budgets. The payer must have activated the `hv-environment` cost allocation tag. Automatic tag activation is unavailable. | AWS Budgets returns actual and forecast tagged spend. Its summary omits the usage cutoff and service breakdown. A separately approved Cost Explorer report supplies dated service charges. A zero budget without confirmed tag activation stays unknown. |
+| AWS | USD. Guided connection separately reviews deploy access to `hv-budget-*` budgets. Setup includes read-only AWS Organizations membership lookup. A payer budget filters by linked account as well as tag. The payer must have activated the `hv-environment` cost allocation tag. Automatic tag activation is unavailable. | AWS Budgets returns actual and forecast tagged spend. Its summary omits the usage cutoff and service breakdown. A separately approved Cost Explorer report supplies dated service charges. A zero budget without confirmed tag activation stays unknown. |
 | Azure | Billing-account currency. The project resource-group connection needs access to Consumption budgets and Cost Management data. | Daily actual pre-tax charges in the reported currency, latest reported usage date, linear projection after three days, and largest service change against the same days last month. Empty, incomplete and mixed-currency responses stay unknown. |
 
 For an existing Google Cloud Billing standard or detailed export, set
 `billingExport.table` to its fully qualified native table and
 `billingExport.maximumBytesBilled` to the owner's per-query byte cap. The
 connection must be authorized to read that table and submit jobs in the
-environment's project. `hv_plan scope="spend"` verifies the linked account,
+environment's project. BigQuery must allow the explicit on-demand reservation
+override (`reservation: none`) so the byte cap bounds scan charges.
+`hv_plan scope="spend"` verifies the linked account,
 environment identity, table generation and location, then performs a no-charge
 BigQuery dry run. Its approved `hv_apply` submits a fixed, parameterized query
 under a stable job ID and saves only aggregate results. `hv_status` reads the

@@ -1,5 +1,3 @@
-import { environmentCostReview } from '../application/environment-costs.js';
-import { environmentSpend } from '../application/environment-spend.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
@@ -50,6 +48,8 @@ import { dailyBucketNames, readCloudBucketBackup } from '../application/cloud-bu
 import { planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
 import { planEmailDns } from '../application/dns-integrations.js';
+import { environmentCostReview } from '../application/environment-costs.js';
+import { statusWithSpend } from '../application/environment-spend.js';
 import { awsEngine, cloudEngineFor, planSharedDatabaseRemoval } from '../application/cloud-engines.js';
 import {
   actionScopedBlocksAllowedDuringApply,
@@ -1141,10 +1141,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const retained = retainedDatabases.length ? { retainedDatabases } : {};
       // OpenTofu-managed environments: infrastructure drift comes from hv_plan scope="infrastructure";
       // status reports what only live observation shows, starting with background workers.
-      if (envSpec && isEngineManaged(envSpec)) {
-        const costs = { spend: await environmentSpend(ctx, project, specResult.spec, envName, retainedEnvironment),
-          costCoverage: 'Provider-attributed environment charges only. Shared and untagged charges are excluded.',
-          ...(envSpec.spendWarning ? { requestedSpendWarning: environmentCostReview(envSpec, envName).warning } : {}) };
+      if (envSpec && isEngineManaged(envSpec)) return statusWithSpend(ctx, project, specResult.spec, envName, retainedEnvironment, async () => {
         const cloud = envSpec.hosting.provider === 'aws' ? 'AWS' : envSpec.hosting.provider === 'azure' ? 'Azure' : undefined;
         if (cloud) {
           const databaseEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
@@ -1164,7 +1161,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
-          return commandSuccess({ ...costs, environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}) }, {
+          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}) }, {
             warnings: workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`),
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
             next: ['hv_health', 'hv_plan'],
@@ -1172,14 +1169,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const edge = await publicEdgeStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
         const edgeResult = edge ? { edgeDomain: edge } : {};
-        if (edge && !retainedEnvironment) return commandSuccess({ ...costs, environment: envName, engine: 'opentofu', partial: true, workers: 'not read', ...edgeResult },
+        if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', partial: true, workers: 'not read', ...edgeResult },
           { warnings: ['The target environment has no local hosting binding yet.'] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && edge) return commandSuccess({ ...costs, environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained, ...edgeResult }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && edge) return commandSuccess({ environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained, ...edgeResult }, { warnings: [engine.blocked] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
-          ...costs, environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained,
+          environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained,
         }, { warnings: [engine.blocked] });
-        if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { details: costs, next: ['hv_connections'] });
+        if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { next: ['hv_connections'] });
         const ages = await secretAges(ctx, project, specResult.spec, envName);
         if (!('blocked' in ages)) {
           const notes = secretAgeNotes(ages);
@@ -1187,12 +1184,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           // A failed read is not "fresh": say the age is unknown instead of staying silent.
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
-        return commandSuccess({ ...costs, environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...edgeResult }, {
+        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...edgeResult }, {
           warnings: engine.warnings,
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],
         });
-      }
+      });
 
       if (lifecycleFailure && envSpec) {
         if (!retainedDatabases.length && !envSpec.backups) validateInstalledProviders(specResult.spec, envName);

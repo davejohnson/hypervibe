@@ -29,9 +29,9 @@ const gcp = { projectId: 'demo-project', region: 'us-central1', environmentId, s
 
 describe('opt-in native monthly warnings', () => {
   const configs = [
-    [buildCloudRunConfiguration(gcp), buildCloudRunConfiguration({ ...gcp, spendWarning }), 'google_billing_budget'],
-    [buildAwsConfiguration(aws), buildAwsConfiguration({ ...aws, spendWarning }), 'aws_budgets_budget'],
-    [buildAzureEnvironmentConfiguration(fullEnvironmentInput), buildAzureEnvironmentConfiguration({ ...fullEnvironmentInput, environmentId, spendWarning }), 'azurerm_consumption_budget_resource_group'],
+    [buildCloudRunConfiguration({ ...gcp, retireSpendWarning: true }), buildCloudRunConfiguration({ ...gcp, spendWarning }), 'google_billing_budget'],
+    [buildAwsConfiguration({ ...aws, retireSpendWarning: true }), buildAwsConfiguration({ ...aws, spendWarning }), 'aws_budgets_budget'],
+    [buildAzureEnvironmentConfiguration({ ...fullEnvironmentInput, retireSpendWarning: true }), buildAzureEnvironmentConfiguration({ ...fullEnvironmentInput, environmentId, spendWarning }), 'azurerm_consumption_budget_resource_group'],
   ] as const;
   it.each(configs)('requires reviewed creation and removal of each native budget', (before, after, type) => {
     expect(before.files['budget.tf.json']).toBeUndefined();
@@ -53,10 +53,16 @@ describe('environment-attributed provider billing', () => {
     CostFilters: { TagKeyValue: ['user:hv-environment$env01'] }, TimePeriod: { Start: new Date('2026-01-01Z') },
     CalculatedSpend: { ActualSpend: { Amount: '12.45', Unit: 'USD' }, ForecastedSpend: { Amount: '41.55', Unit: 'USD' } } };
   it('reads the reported AWS amount and forecast but never invents a reporting date or service breakdown', () => {
-    expect(awsBudgetSpend(budget, aws.prefix, environmentId, now)).toMatchObject({ state: 'reported', currency: 'USD', monthToDate: 12.45,
+    expect(awsBudgetSpend(budget, aws.prefix, environmentId, aws.accountId, 'standalone', now)).toMatchObject({ state: 'reported', currency: 'USD', monthToDate: 12.45,
       projectedTotal: 41.55, through: 'unknown', biggestChange: 'unknown' });
+    expect(awsBudgetSpend(budget, aws.prefix, environmentId, aws.accountId, 'payer', now).state).toBe('unknown');
+    expect(awsBudgetSpend({ ...budget, BillingViewArn: 'arn:aws:billing::123456789012:billingview/custom' }, aws.prefix, environmentId, aws.accountId, 'member', now).state).toBe('unknown');
+    const payerBudget = { ...budget, CostFilters: { ...budget.CostFilters, LinkedAccount: [aws.accountId] } };
+    expect(awsBudgetSpend(payerBudget, aws.prefix, environmentId, aws.accountId, 'payer', now).state).toBe('reported');
+    const payerConfig = buildAwsConfiguration({ ...aws, spendWarning, payerBudget: true });
+    expect(JSON.stringify(payerConfig.files['budget.tf.json'])).toContain('LinkedAccount');
     for (const other of [{ ...budget, CostFilters: {} }, { ...budget, BudgetName: 'another' },
-      { ...budget, CalculatedSpend: { ActualSpend: { Amount: '0', Unit: 'USD' } } }]) expect(awsBudgetSpend(other, aws.prefix, environmentId, now).state).toBe('unknown');
+      { ...budget, CalculatedSpend: { ActualSpend: { Amount: '0', Unit: 'USD' } } }]) expect(awsBudgetSpend(other, aws.prefix, environmentId, aws.accountId, 'standalone', now).state).toBe('unknown');
   });
 
   const access = { tenantId: 'tenant', subscriptionId: 'sub', resourceGroup: 'project', clientId: 'client', clientSecret: 'temporary-test-value' };

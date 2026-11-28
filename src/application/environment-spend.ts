@@ -1,3 +1,5 @@
+import { redactCommandEnvelope, type CommandEnvelope } from './results.js';
+import { environmentCostReview } from './environment-costs.js';
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
@@ -15,6 +17,18 @@ export async function environmentSpend(ctx: CommandContext, project: Project, sp
   if (!engine.readSpend) return unknownSpend('This cloud connection has no spending reader.');
   try { return await engine.readSpend({ ctx, project, environment, spec }); }
   catch { return unknownSpend('The cloud billing report could not be read. Access, reporting delays or a provider error may affect availability.'); }
+}
+
+/** Cost and workload readers are independent. Preserve billing evidence even if a workload read is blocked. */
+export async function statusWithSpend(ctx: CommandContext, project: Project, spec: ProjectSpec, name: string, environment: Environment | null,
+  observe: () => Promise<CommandEnvelope>): Promise<CommandEnvelope> {
+  const [result, spend] = await Promise.all([observe(), environmentSpend(ctx, project, spec, name, environment)]);
+  const desired = spec.environments[name]!;
+  const costs = { spend, costCoverage: 'Provider-attributed environment charges only. Shared and untagged charges are excluded.',
+    ...(desired.spendWarning ? { requestedSpendWarning: environmentCostReview(desired, name).warning } : {}) };
+  return redactCommandEnvelope(result.error
+    ? { ...result, error: { ...result.error, details: { ...costs, ...result.error.details as object } } }
+    : { ...result, data: { ...costs, ...result.data as object } });
 }
 
 export async function awsSpend({ ctx, project, environment, spec }: SpendContext): Promise<BillingReport> {
