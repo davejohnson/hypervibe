@@ -1,12 +1,10 @@
 import { createHash } from 'node:crypto';
 import { CostExplorerClient, GetCostAndUsageCommand, type GetCostAndUsageCommandInput } from '@aws-sdk/client-cost-explorer';
 import type { AwsBillingRead } from '../../../domain/plan/billing-read.contract.js';
-import { summarizeCharges, unknownSpend, type DailyCharge } from '../../../domain/services/billing-report.js';
+import { billingComparisonStart, summarizeCharges, unknownSpend, type DailyCharge } from '../../../domain/services/billing-report.js';
 
 function costQuery(accountId: string, environmentId: string, endExclusive: string): GetCostAndUsageCommandInput {
-  const date = new Date(endExclusive);
-  const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
-  return { TimePeriod: { Start: start, End: endExclusive }, Metrics: ['UnblendedCost'], Granularity: 'DAILY',
+  return { TimePeriod: { Start: billingComparisonStart(new Date(endExclusive)), End: endExclusive }, Metrics: ['UnblendedCost'], Granularity: 'DAILY',
     Filter: { And: [{ Tags: { Key: 'hv-environment', Values: [environmentId.toLowerCase()] } },
       { Dimensions: { Key: 'LINKED_ACCOUNT', Values: [accountId] } }] }, GroupBy: [{ Type: 'DIMENSION', Key: 'SERVICE' }] };
 }
