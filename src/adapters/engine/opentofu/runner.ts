@@ -27,6 +27,7 @@ export interface TofuRunOptions {
   /** Exact values (credentials, passphrases) that must never appear in output. */
   redact: string[];
   timeoutMs?: number;
+  maxStdoutBytes?: number;
   signal?: AbortSignal;
 }
 
@@ -124,10 +125,12 @@ export async function runTofu(command: TofuCommand, options: TofuRunOptions): Pr
   let stdout = '';
   let stderr = '';
   let truncated = false;
-  const append = (current: string, chunk: Buffer) =>
-    current.length >= MAX_CAPTURE_BYTES ? current : current + chunk.toString('utf8');
-  child.stdout.on('data', (chunk: Buffer) => { if (stdout.length >= MAX_CAPTURE_BYTES) truncated = true; stdout = append(stdout, chunk); });
-  child.stderr.on('data', (chunk: Buffer) => { stderr = append(stderr, chunk); });
+  const maximum = options.maxStdoutBytes ?? MAX_CAPTURE_BYTES;
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (stdout.length + chunk.length > maximum) truncated = true;
+    if (stdout.length < maximum) stdout += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < MAX_CAPTURE_BYTES) stderr += chunk.toString('utf8'); });
 
   let interrupted: TofuRunResult['interrupted'];
   // SIGINT lets OpenTofu stop gracefully and persist state for in-flight work.
