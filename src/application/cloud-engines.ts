@@ -66,6 +66,7 @@ export interface CloudEngine {
   /** Reapply an earlier immutable web release and verify the serving target. */
   statelessRestore?: {
     currentImage(environment: Environment, spec: EnvironmentSpec, service: string): string | undefined;
+    pendingImage?(environment: Environment): string | undefined;
     restore(ctx: CommandContext, input: StatelessRestoreInput): Promise<ActionResult>;
   };
   /** OIDC-authenticated, exact-bound image-only release; never provisions infrastructure. */
@@ -142,6 +143,7 @@ const aws: CloudEngine = {
       const binding = environment.platformBindings.aws as { imageUri?: string; webImageUri?: string } | undefined;
       return spec.services[service]?.startCommand ? binding?.webImageUri ?? binding?.imageUri : binding?.imageUri;
     },
+    pendingImage: environment => (environment.platformBindings.aws as { pendingReleaseImage?: string } | undefined)?.pendingReleaseImage,
     restore: async (ctx, input) => (await import('./infrastructure-engine-aws-release.js')).restoreAwsStatelessImage(ctx, input),
   },
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),

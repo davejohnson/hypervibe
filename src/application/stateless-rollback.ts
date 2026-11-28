@@ -27,7 +27,7 @@ export function statelessWebService(env: EnvironmentSpec): string | undefined {
 }
 
 export interface StatelessRestoreInput {
-  project: Project; environmentName: string; spec: ProjectSpec; target: StatelessRelease; expectedImage: string;
+  project: Project; environmentName: string; spec: ProjectSpec; target: StatelessRelease; expectedImage: string; pendingImage?: string;
 }
 
 /** A verified manual release keeps its original scoped apply receipt. A spec revision alone cannot select an image. */
@@ -57,11 +57,12 @@ export async function rollbackStatelessRelease(ctx: CommandContext, project: Pro
   }
   const expectedImage = engine.statelessRestore.currentImage(environment, env, logical);
   if (!image.safeParse(expectedImage).success || !expectedImage) return commandError('VALIDATION', 'The currently bound immutable release image is unknown.');
+  const pendingImage = engine.statelessRestore.pendingImage?.(environment);
+  if (pendingImage !== undefined && !image.safeParse(pendingImage).success) return commandError('VALIDATION', 'The pending release image is unknown.');
   const summary = { environment: name, service: logical, sourceRunId: runId, rollbackToSha: target.commit,
-    imageUri: target.image, url: target.url, expectedImage, dataCompatibility: 'declared-stateless' };
+    imageUri: target.image, url: target.url, expectedImage, ...(pendingImage ? { pendingImage } : {}), dataCompatibility: 'declared-stateless' };
   if (preview) return commandSuccess({ ...summary, mode: 'preview', status: 'evidence-compatible', restoreVerified: false,
     unchecked: ['Current provider identity, registry availability and public readiness'], mutationCounts: { providerWrites: 0, ciDispatches: 0 } });
-  if (expectedImage === target.image) return commandError('VALIDATION', 'The selected immutable image is already the bound release.');
   const action = { id: 'restore:' + logical, type: 'update', verified: true, resource: { kind: 'service', name: logical, provider: engine.id },
     reason: 'Restore the previously healthy immutable image on the same stateless service.', metadata: { operation: 'statelessImageRollback', ...summary } };
   const plan = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: {
@@ -73,14 +74,15 @@ export async function rollbackStatelessRelease(ctx: CommandContext, project: Pro
       const current = ctx.repos.environments.findById(environment.id);
       const fresh = store.getForInspection(project);
       if (!current || fresh?.revision !== settings.revision || canonicalJsonSha256(candidate) !== canonicalJsonSha256(action)
-        || engine.statelessRestore!.currentImage(current, env, logical) !== expectedImage) {
+        || engine.statelessRestore!.currentImage(current, env, logical) !== expectedImage || engine.statelessRestore!.pendingImage?.(current) !== pendingImage) {
         return { success: false, status: 'blocked', message: 'Release settings changed before rollback.' };
       }
-      return engine.statelessRestore!.restore(ctx, { project, spec: settings.spec, environmentName: name, target, expectedImage });
+      return engine.statelessRestore!.restore(ctx, { project, spec: settings.spec, environmentName: name, target, expectedImage, pendingImage });
     },
   });
   const ids = { planId: plan.id, applyRunId: execute.applyRunId };
   if (!execute.success) return commandError('PROVIDER_ERROR', execute.error ?? execute.receipts.find(receipt => receipt.status !== 'succeeded')?.message
     ?? 'The rollback could not be verified.', { details: ids });
-  return commandSuccess({ ...summary, ...ids, status: 'succeeded', restoreVerified: true });
+  const alreadyServing = execute.receipts.find(receipt => receipt.actionId === action.id)?.data?.alreadyServing === true;
+  return commandSuccess({ ...summary, ...ids, status: 'succeeded', restoreVerified: true, alreadyServing });
 }

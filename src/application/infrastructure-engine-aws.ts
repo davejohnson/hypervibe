@@ -67,6 +67,8 @@ export interface AwsEngineBinding {
   imageUri?: string;
   /** Image without an inherited entrypoint, used only by web services with an explicit command. */
   webImageUri?: string;
+  /** Latest immutable web image attempted on an enrolled service, until it passes its public check. */
+  pendingReleaseImage?: string;
   /** True when the ordinary image came from the Dockerfile in its exact source commit. */
   imageHasDockerfile?: boolean;
   /** The app's database login exists and DATABASE_URL is in Parameter Store. */

@@ -184,6 +184,8 @@ export interface EngineReleaseResult {
   imageUri?: string;
   /** Seen on the provider's final workload read. Names alone cannot identify a restored target. */
   releaseIdentity?: { serviceId: string; createdAt: string; configuration: string };
+  /** A recovery operation verified that the target image and command already served before any update. */
+  alreadyServing?: boolean;
   /** Exact registered ECS revision, retained for current-release observations. */
   taskDefinitionArn?: string;
   url?: string;

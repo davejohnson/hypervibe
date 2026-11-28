@@ -83,6 +83,10 @@ and startup command. AWS must show a completed rollout. Then Hypervibe restores
 the digest, verifies the serving configuration and requires HTTP 2xx on the
 original public readiness route. The retained engine image binding changes
 after verification so the next infrastructure plan uses the restored image.
+An enrolled environment records a newly built candidate separately until its
+public readiness check succeeds. If AWS already put the previous image back,
+the command checks the native service and original hostname and reports
+`alreadyServing: true` without issuing another rollout.
 A lost response leaves the outcome unknown; a new request rechecks the live
 state before deciding whether the image already arrived. A change to the
 declared or observed runtime contract blocks the restore. The image may carry
@@ -91,6 +95,9 @@ scope.
 
 Run `npm test -- src/application/__tests__/stateless-rollback.test.ts` to
 rehearse the release and restore locally against recorded provider behavior.
-The public AWS run, Azure and Google Cloud execution and database-compatible
-restoration still need qualification. Engine branch releases use a separate
+A public AWS run still needs a disposable target. Azure and Google Cloud do not
+implement this operation. A successful PostgreSQL backup, HTTP health check
+or matching migration files does not establish that a historical app can read
+the current data. Database-backed restoration stays blocked until that evidence
+exists. Engine branch releases use a separate
 workflow and cannot consume a manual apply run.
