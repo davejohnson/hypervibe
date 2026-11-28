@@ -41,7 +41,7 @@ export async function createAzureCiReleaseTarget(binding: EngineCiBinding, conte
     build: (source) => buildWithAcrTasks(tokens, { registryId: a.registryId, loginServer: a.registryLoginServer, taskId: a.buildTaskId, source, deadlineMs: deadline }),
     releaseWorkload: async ({ name, image }) => {
       await inspect(name); const w = binding.services[name]!;
-      const result = w.workloadKind === 'cron' ? await releaseAzureJob(tokens, { id: w.serviceId, name, image, requireExactIdentity: true })
+      const result = w.workloadKind === 'cron' ? await releaseAzureJob(tokens, { id: w.serviceId, name, image, requireExactIdentity: true, waitMs: Math.max(1, deadline - Date.now()) })
         : await releaseAzureApp(tokens, { id: w.serviceId, name, image, requireExactIdentity: true, waitMs: Math.max(1, deadline - Date.now()), fetchTimeoutMs: Math.max(1, Math.min(3 * 60_000, deadline - Date.now())), web: w.workloadKind === 'web', healthCheckPath: spec.environments[binding.environmentName]!.services[name]!.healthCheckPath, strictHealth: strictHealthCheck(spec.environments[binding.environmentName]!.services[name]!) });
       if (result.status !== 'released') return result;
       for (let attempt = 0; attempt < 60 && Date.now() < deadline; attempt++) {

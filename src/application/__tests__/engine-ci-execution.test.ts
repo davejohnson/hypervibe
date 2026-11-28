@@ -187,11 +187,11 @@ it.each(['ready', 'web-ready', 'web-private', 'worker-ready', 'registry-403', 'r
     if (url.includes('/scheduleRun?')) return Response.json({ name: 'run1', properties: { runId: 'run1' } });
     if (url.includes('/runs/run1?')) return Response.json({ id: `${registry.id}/runs/run1`, properties: { status: 'Succeeded', outputImages: [{ repository: 'app', tag: f.github.sha, digest }] } });
     if (url === 'https://app.example/health') return new Response('ok', { status: condition === 'web-private' ? 403 : 200 });
-    if (url.includes('/revisions/')) return Response.json({ id: `${serviceId}/revisions/current-2`, properties: { healthState: 'Healthy', provisioningState: 'Provisioned' } });
+    if (url.includes('/revisions/')) return Response.json({ id: `${serviceId}/revisions/current-2`, properties: { active: true, healthState: 'Healthy', provisioningState: 'Provisioned', template: { containers: [{ name: 'app', image }] } } });
     if (url.includes(serviceId)) {
       if (method === 'PATCH') { image = body.properties.template.containers[0].image; return Response.json({ id: serviceId }, { status: 202 }); }
       const revision = image === 'old' ? 'current-1' : 'current-2';
-      return Response.json({ id: serviceId, location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { ingress: { fqdn: 'app.example' } }, template: { containers: [{ name: 'app', image, env: [{ name: 'UNCHANGED', secretRef: 'private-ref' }] }] } } });
+      return Response.json({ id: serviceId, location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: 'app.example' } }, template: { containers: [{ name: 'app', image, env: [{ name: 'UNCHANGED', secretRef: 'private-ref' }] }] } } });
     }
     throw new Error('Unexpected Azure operation');
   }));

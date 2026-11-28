@@ -336,7 +336,22 @@ $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
   starts on that request).
   - The gateway's 502/503/504 and the "Container App is stopped or does not exist"
     page count as not started, never as healthy.
-  - Azure must also report the revision healthy.
+  - For web apps in single-revision mode, Hypervibe checks the original app
+    hostname and confirms the exact active revision and image before and after
+    the HTTP check. Azure must report that revision healthy.
+  - A manual build supplies a candidate image. The first build can initialize new
+    workloads. After that, the environment advances its image for new workloads
+    only after the entire release succeeds. Each successful web release also
+    records its hostname, revision, digest and commit.
+  - On failure, the release reports the observed route and HTTP result when
+    available. An unreadable route remains unknown. The last verified release
+    remains historical evidence. An older build that fails its first verification
+    cannot initialize new workloads until a complete release succeeds. When an
+    older installation plans a new or replacement workload first, Hypervibe checks
+    the saved image against the serving web apps. With all web apps absent, it
+    requires a matching first-build receipt. Unchanged workloads need no new
+    release. Scheduled job updates must also reach the requested image in Azure
+    before the environment advances.
 - **Names.** The server, registry, storage account and Key Vault names are global, so
   each gets a 6-character suffix from the subscription and project or environment.
   Plain environment values are written as literals (`${` and `%{` escaped).

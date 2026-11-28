@@ -84,14 +84,32 @@ export function azurePlatformError(status: number, body: string): string | undef
   return undefined;
 }
 
-async function waitForApp(tokens: AzureTokenProvider, id: string, previousRevision: string | undefined, deadline: number): Promise<Record<string, unknown> | undefined> {
-  for (;;) {
-    const app = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`);
-    const properties = (app.body.properties ?? {}) as { provisioningState?: string; latestRevisionName?: string };
-    if (app.status === 200 && properties.provisioningState === 'Succeeded' && properties.latestRevisionName !== previousRevision) return app.body;
-    if (properties.provisioningState === 'Failed' || Date.now() > deadline) return undefined;
-    await new Promise((done) => setTimeout(done, 5000));
-  }
+interface AppProperties {
+  template?: Record<string, unknown>;
+  provisioningState?: string;
+  latestRevisionName?: string;
+  latestReadyRevisionName?: string;
+  configuration?: { activeRevisionsMode?: string; ingress?: { fqdn?: string } };
+}
+
+function exactId(body: Record<string, unknown>, id: string): boolean {
+  return typeof body.id === 'string' && body.id.toLowerCase() === id.toLowerCase();
+}
+
+export interface AzureServingRevision { revisionId: string; image: string; hostname: string }
+
+async function routedRevision(tokens: AzureTokenProvider, id: string, app: AppProperties, hostname: string) {
+  const ready = app.latestReadyRevisionName;
+  if (app.configuration?.activeRevisionsMode !== 'Single' || app.configuration.ingress?.fqdn !== hostname
+    || !ready || !/^[a-z0-9-]+$/i.test(ready)) return;
+  const revisionId = `${id}/revisions/${ready}`;
+  const revision = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${revisionId}?${APPS_API}`);
+  const properties = revision.body.properties as { active?: boolean; trafficWeight?: number; provisioningState?: string; healthState?: string;
+    template?: { containers?: Array<{ name?: string; image?: string }> } } | undefined;
+  const image = properties?.template?.containers?.find(container => container.name === 'app')?.image;
+  if (revision.status !== 200 || !exactId(revision.body, revisionId) || !image || properties?.active !== true
+    || (properties.trafficWeight !== undefined && properties.trafficWeight !== 100)) return;
+  return { revisionId, image, hostname, health: properties.healthState, provisioned: properties.provisioningState === 'Provisioned' };
 }
 
 export function runsImage(template: Record<string, unknown> | undefined, image: string): boolean {
@@ -104,58 +122,134 @@ export function templateWithImage(template: Record<string, unknown>, image: stri
   return { ...rest, containers: ((template.containers ?? []) as Array<Record<string, unknown>>).map((container) => container.name === 'app' ? { ...container, image } : container) };
 }
 
-export async function releaseAzureApp(tokens: AzureTokenProvider, params: { id: string; name: string; image: string; healthCheckPath?: string; strictHealth?: boolean; web: boolean; fetchTimeoutMs?: number; waitMs?: number; retryMs?: number; requireExactIdentity?: boolean }): Promise<EngineReleaseResult> {
-  const current = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
-  if (current.status === 404) return { service: params.name, status: 'failed', message: `${params.name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
-  if (current.status !== 200) return { service: params.name, status: 'unknown', message: `${params.name} could not be read (${azureError(current)}).` };
-  if (params.requireExactIdentity && (typeof current.body.id !== 'string' || current.body.id.toLowerCase() !== params.id.toLowerCase())) return { service: params.name, status: 'unknown', message: 'Azure did not confirm the exact current workload identity.' };
-  const properties = current.body.properties as { template: Record<string, unknown>; latestRevisionName?: string; provisioningState?: string };
-  // Already running this image (for example right after the apply that created it): Azure makes no new revision, so only check it.
-  const running = runsImage(properties.template, params.image) && properties.provisioningState === 'Succeeded';
-  let app: Record<string, unknown> | undefined = current.body;
-  if (!running) {
-    if (typeof current.body.location !== 'string' || !current.body.location) return { service: params.name, status: 'unknown', message: 'Azure did not return the existing app location required for an update.' };
-    const patched = await azureRest(tokens, AZURE_SCOPES.arm, 'PATCH', `${ARM}${params.id}?${APPS_API}`, { location: current.body.location, properties: { template: templateWithImage(properties.template, params.image) } });
-    if (![200, 201, 202].includes(patched.status)) return { service: params.name, imageUri: params.image, status: 'failed', message: `Azure rejected the release (${azureError(patched)}).` };
-    app = await waitForApp(tokens, params.id, properties.latestRevisionName, Date.now() + (params.waitMs ?? 10 * 60_000));
-  }
-  if (!app) return { service: params.name, imageUri: params.image, status: 'unknown', message: `${params.name} did not report a new ready revision.` };
-  const latest = (app.properties as { latestRevisionName?: string; configuration?: { ingress?: { fqdn?: string } } });
-  if (!params.web) return { service: params.name, imageUri: params.image, status: 'released', message: `Released to ${params.name}; it starts with the new image when work is queued.` };
-  const fqdn = latest.configuration?.ingress?.fqdn;
-  const result: EngineReleaseResult = { service: params.name, imageUri: params.image, status: 'released', message: `Released to ${params.name}.`, ...(fqdn ? { url: `https://${fqdn}` } : {}) };
-  if (!fqdn) return result;
+interface AzureAppRelease {
+  id: string; name: string; image: string; healthCheckPath?: string; strictHealth?: boolean; web: boolean;
+  fetchTimeoutMs?: number; waitMs?: number; retryMs?: number; requireExactIdentity?: boolean; originalHostname?: string;
+}
+type AzureAppResult = EngineReleaseResult & { observedServing?: AzureServingRevision };
+
+export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureAppRelease): Promise<AzureAppResult> {
+  const { id, name, image } = params;
+  const endpoint = `${ARM}${id}?${APPS_API}`;
+  const readApp = () => azureRest(tokens, AZURE_SCOPES.arm, 'GET', endpoint);
+  const unknown = (message: string): EngineReleaseResult => ({ service: name, imageUri: image, status: 'unknown', message });
+  const current = await readApp();
+  if (current.status === 404) return { service: name, status: 'failed', message: `${name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
+  if (current.status !== 200 || ((params.web || params.requireExactIdentity) && !exactId(current.body, id))) return unknown('Azure could not confirm the exact current workload.');
+  const before = current.body.properties as AppProperties | undefined;
+  if (!before?.template || !Array.isArray(before.template.containers) || !before.template.containers.some(c => c?.name === 'app')) return unknown('Azure did not return the existing app container.');
+  const hostname = params.originalHostname ?? before.configuration?.ingress?.fqdn;
   const path = params.healthCheckPath ?? '/';
-  // A scaled-to-zero app starts on the first request; the gateway answers 502-504 until a replica is ready.
-  let status = 0; let body = ''; let platform: string | undefined;
-  const until = Date.now() + (params.fetchTimeoutMs ?? 3 * 60_000);
-  for (;;) {
-    try {
-      const response = await tokens.fetchImpl(new URL(path, `https://${fqdn}`), { redirect: 'manual', signal: AbortSignal.timeout(60_000) });
-      status = response.status; body = (await response.text()).slice(0, 4096);
-      platform = azurePlatformError(status, body);
-    } catch { status = 0; platform = 'no answer'; }
-    if (!platform || Date.now() > until) break;
-    await new Promise((done) => setTimeout(done, params.retryMs ?? 10_000));
+  if (params.web && (!hostname || !/^[a-z0-9.-]+$/i.test(hostname) || before.configuration?.ingress?.fqdn !== hostname || before.configuration.activeRevisionsMode !== 'Single'
+    || !path.startsWith('/') || new URL(path, `https://${hostname}`).origin !== `https://${hostname}`)) return unknown('Azure could not confirm single-revision routing on the original app hostname.');
+
+  let app = before;
+  let updateProblem: EngineReleaseResult | undefined;
+  if (!runsImage(before.template, image)) {
+    if (typeof current.body.location !== 'string' || !current.body.location) return unknown('Azure did not return the existing app location required for an update.');
+    const patched = await azureRest(tokens, AZURE_SCOPES.arm, 'PATCH', endpoint, { location: current.body.location, properties: { template: templateWithImage(before.template, image) } }).catch(() => undefined);
+    if (!patched || patched.status >= 500) updateProblem = unknown('Azure could not confirm whether it accepted the update.');
+    else if (![200, 201, 202].includes(patched.status)) updateProblem = { service: name, imageUri: image, status: 'failed', message: `Azure rejected the release (${azureError(patched)}).` };
   }
-  result.health = { status, path };
-  if (platform) return { ...result, status: 'failed', message: `The new release did not start (${platform}): check hv_logs for the app's error.` };
-  // The page was the app's; confirm the platform also counts the revision healthy.
-  const revision = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}/revisions/${latest.latestRevisionName}?${APPS_API}`);
-  const health = (revision.body.properties as { healthState?: string } | undefined)?.healthState;
-  if (health === 'Unhealthy') return { ...result, status: 'failed', message: `Azure reports revision ${latest.latestRevisionName} unhealthy. Check hv_logs.` };
-  if (healthCheckFailed(status, params.strictHealth === true)) return { ...result, status: 'failed', message: `The new release is serving, but ${path} returned HTTP ${status}. Check hv_logs.` };
-  return result;
+  if (updateProblem || !runsImage(before.template, image) || before.provisioningState !== 'Succeeded'
+    || (params.web && before.latestRevisionName !== before.latestReadyRevisionName)) {
+    const deadline = Date.now() + (params.waitMs ?? 10 * 60_000);
+    for (;;) {
+      const observed = await readApp().catch(() => undefined);
+      const properties = observed?.body.properties as AppProperties | undefined;
+      if (observed?.status !== 200 || ((params.web || params.requireExactIdentity) && !exactId(observed.body, id)) || !properties) {
+        return unknown('Azure could not confirm which revision is serving after the release attempt.');
+      }
+      app = properties;
+      if (updateProblem || app.provisioningState === 'Failed' || Date.now() >= deadline
+        || (app.provisioningState === 'Succeeded' && runsImage(app.template, image) && (!params.web || (app.latestRevisionName && app.latestRevisionName === app.latestReadyRevisionName)))) break;
+      await new Promise(done => setTimeout(done, params.retryMs ?? 5000));
+    }
+  }
+  const ready = app.provisioningState === 'Succeeded' && runsImage(app.template, image);
+  if (!params.web) return updateProblem ?? (ready ? { service: name, imageUri: image, status: 'released', message: `Released to ${name}; it starts with the new image when work is queued.` } : unknown('Azure did not confirm the new workload image.'));
+  return checkWebRoute(tokens, params, app, hostname!, updateProblem);
 }
 
-export async function releaseAzureJob(tokens: AzureTokenProvider, params: { id: string; name: string; image: string; requireExactIdentity?: boolean }): Promise<EngineReleaseResult> {
+/** Planning reads an existing web release without issuing an update. */
+export async function inspectAzureWebImage(tokens: AzureTokenProvider, params: AzureAppRelease): Promise<'verified' | 'absent' | 'unknown'> {
+  const current = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+  if (current.status === 404) return 'absent';
+  const app = current.body.properties as AppProperties | undefined;
+  const hostname = app?.configuration?.ingress?.fqdn;
+  if (current.status !== 200 || !exactId(current.body, params.id) || !app || !hostname || !/^[a-z0-9.-]+$/i.test(hostname)
+    || (params.originalHostname && params.originalHostname !== hostname) || !runsImage(app.template, params.image)) return 'unknown';
+  const checked = await checkWebRoute(tokens, { ...params, fetchTimeoutMs: 0 }, app, hostname);
+  return checked.status === 'released' ? 'verified' : 'unknown';
+}
+
+async function checkWebRoute(tokens: AzureTokenProvider, params: AzureAppRelease, app: AppProperties, hostname: string, updateProblem?: EngineReleaseResult): Promise<AzureAppResult> {
+  const { id, name, image } = params;
+  const path = params.healthCheckPath ?? '/';
+  const ready = app.provisioningState === 'Succeeded' && runsImage(app.template, image);
+  const route = await routedRevision(tokens, id, app, hostname).catch(() => undefined);
+  if (!route) return { service: name, imageUri: image, status: 'unknown', message: 'Azure could not confirm which revision receives traffic on the original app hostname.' };
+  const routed = `Azure routes ${hostname} to ${route.revisionId} (${route.image}).`;
+  // Wake a scaled-to-zero revision before asking Azure for its final health.
+  const url = `https://${hostname}`;
+  if (!path.startsWith('/') || new URL(path, url).origin !== url) return { service: name, status: 'unknown', message: 'The health path does not target the original hostname.' };
+  const until = Date.now() + (params.fetchTimeoutMs ?? 3 * 60_000);
+  let status: number; let platform: string | undefined;
+  for (;;) {
+    try {
+      const response = await tokens.fetchImpl(new URL(path, url), { redirect: 'manual', signal: AbortSignal.timeout(60_000) });
+      status = response.status; platform = azurePlatformError(status, (await response.text()).slice(0, 4096));
+    } catch { status = 0; platform = 'no answer'; }
+    if (!platform || Date.now() >= until) break;
+    await new Promise(done => setTimeout(done, params.retryMs ?? 10_000));
+  }
+  const checked = { service: name, imageUri: image, url, health: { status, path } };
+  const after = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`).catch(() => undefined);
+  const final = after?.body.properties as AppProperties | undefined;
+  const observed = after?.status === 200 && exactId(after.body, id) && final ? await routedRevision(tokens, id, final, hostname).catch(() => undefined) : undefined;
+  if (!observed || observed.revisionId !== route.revisionId || observed.image !== route.image) {
+    return { ...checked, status: 'unknown', message: 'Azure could not confirm the same serving revision after the HTTP check.' };
+  }
+  const observedResult = { ...checked, observedServing: { hostname: route.hostname, revisionId: route.revisionId, image: route.image } };
+  const observation = `${routed} ${path} returned ${status ? `HTTP ${status}` : 'no answer'}.`;
+  if (updateProblem) return { ...observedResult, status: updateProblem.status, message: `${updateProblem.message} ${observation}` };
+  if (!ready || route.image !== image || final?.provisioningState !== 'Succeeded' || !runsImage(final.template, image)
+    || app.latestRevisionName !== app.latestReadyRevisionName || final.latestRevisionName !== final.latestReadyRevisionName) {
+    return { ...observedResult, status: app.provisioningState === 'Failed' ? 'failed' : 'unknown', message: `The candidate did not complete rollout. ${observation}${app.provisioningState === 'Failed' ? ' Check hv_logs and deploy a corrected commit.' : ''}` };
+  }
+  if (!status) return { ...observedResult, status: 'unknown', message: `Hypervibe could not reach ${url}${path} to verify the release. ${routed}` };
+  if (platform) return { ...observedResult, status: 'failed', message: `The new release did not start (${platform}). ${routed} Check hv_logs.` };
+  if (observed.health === 'Unhealthy') return { ...observedResult, status: 'failed', message: `Azure reports the routed revision unhealthy. ${routed} Check hv_logs.` };
+  if (status < 200 || healthCheckFailed(status, params.strictHealth === true)) {
+    return { ...observedResult, status: 'failed', message: `${path} returned HTTP ${status}. ${routed} Check hv_logs.` };
+  }
+  if (!observed.provisioned || observed.health !== 'Healthy') return { ...observedResult, status: 'unknown', message: `Azure has not confirmed revision health. ${routed}` };
+  return { ...observedResult, status: 'released', message: `Released to ${name}. ${routed}` };
+}
+
+export async function releaseAzureJob(tokens: AzureTokenProvider, params: { id: string; name: string; image: string; requireExactIdentity?: boolean; waitMs?: number; retryMs?: number }): Promise<EngineReleaseResult> {
   const current = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
   if (current.status === 404) return { service: params.name, status: 'failed', message: `${params.name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
   if (current.status !== 200) return { service: params.name, status: 'unknown', message: `${params.name} could not be read (${azureError(current)}).` };
   if (params.requireExactIdentity && (typeof current.body.id !== 'string' || current.body.id.toLowerCase() !== params.id.toLowerCase())) return { service: params.name, status: 'unknown', message: 'Azure did not confirm the exact current job identity.' };
-  const template = (current.body.properties as { template: Record<string, unknown> }).template;
-  if (runsImage(template, params.image)) return { service: params.name, imageUri: params.image, status: 'released', message: `Scheduled job ${params.name} already runs this image.` };
-  const patched = await azureRest(tokens, AZURE_SCOPES.arm, 'PATCH', `${ARM}${params.id}?${APPS_API}`, { properties: { template: templateWithImage(template, params.image) } });
-  if (![200, 201, 202].includes(patched.status)) return { service: params.name, imageUri: params.image, status: 'failed', message: `Azure rejected the release (${azureError(patched)}).` };
-  return { service: params.name, imageUri: params.image, status: 'released', message: `Released to scheduled job ${params.name}; its next run uses it.` };
+  const before = current.body.properties as AppProperties | undefined;
+  if (!before?.template) return { service: params.name, status: 'unknown', message: 'Azure did not return the existing job template.' };
+  let observed = current;
+  const changed = !runsImage(before.template, params.image);
+  if (changed) {
+    const patched = await azureRest(tokens, AZURE_SCOPES.arm, 'PATCH', `${ARM}${params.id}?${APPS_API}`, { properties: { template: templateWithImage(before.template, params.image) } });
+    if (![200, 201, 202].includes(patched.status)) return { service: params.name, imageUri: params.image, status: patched.status >= 500 ? 'unknown' : 'failed', message: `Azure did not confirm the job update (${azureError(patched)}).` };
+    observed = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+  }
+  const result = { service: params.name, imageUri: params.image };
+  const deadline = Date.now() + (params.waitMs ?? 5 * 60_000);
+  for (;;) {
+    const job = observed.body.properties as AppProperties | undefined;
+    if (observed.status !== 200 || !exactId(observed.body, params.id)) return { ...result, status: 'unknown', message: 'Azure could not confirm the exact scheduled job after release.' };
+    if (job?.provisioningState === 'Failed') return { ...result, status: 'failed', message: 'Azure reports that the scheduled job failed to provision.' };
+    if (job?.provisioningState === 'Succeeded' && runsImage(job.template, params.image)) return { ...result, status: 'released', message: `Released to scheduled job ${params.name}; its next run uses it.` };
+    if (Date.now() >= deadline) return { ...result, status: 'unknown', message: 'Azure has not confirmed the new scheduled job image. Check hv_status before retrying.' };
+    await new Promise(done => setTimeout(done, params.retryMs ?? 5000));
+    observed = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+  }
 }
