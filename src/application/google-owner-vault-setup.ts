@@ -1,16 +1,13 @@
 import { googleOwnerVaultLocation, ownerVaultMarker } from './owner-vault-locations.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { buildGoogleOwnerVault, googleVaultProjectNumber, locateGoogleOwnerVault } from '../adapters/providers/gcp/tofu/gcp-owner-vault.js';
-import type { EnginePlanParams } from './cloud-engines.js';
-import type { CommandContext } from './context.js';
 import { engineGcpAdapter } from './infrastructure-engine.js';
 import { resolveOwnerAuthority } from './owner-vault-access.js';
-import type { PreparedOwnerVault } from './owner-vault-setup.js';
+import type { PrepareOwnerVault } from './owner-vault-setup.js';
 
-export async function prepareGoogleOwnerVault(ctx: CommandContext, params: EnginePlanParams, repository: string, environmentId: string): Promise<PreparedOwnerVault | { blocked: string }> {
+export const prepareGoogleOwnerVault: PrepareOwnerVault = async (ctx, params, repository, environment) => {
   const hosting = params.spec.environments[params.environmentName]?.hosting;
-  const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  if (hosting?.provider !== 'cloudrun' || environment?.id !== environmentId) return { blocked: 'Select the saved Google Cloud environment for this repository.' };
+  if (hosting?.provider !== 'cloudrun') return { blocked: 'Select the saved Google Cloud environment for this repository.' };
   const bound = environment.platformBindings.projectId;
   if (bound !== undefined && typeof bound !== 'string') return { blocked: 'The saved Google Cloud project identity is invalid.' };
   const selected = hosting.gcpProjectId ?? bound;
@@ -33,9 +30,10 @@ export async function prepareGoogleOwnerVault(ctx: CommandContext, params: Engin
   if (!number) return { blocked: 'The signed-in Google owner could not verify the active billing project for the recovery vault.' };
   const marker = ownerVaultMarker(owner.scope.repositoryId, params.project.name);
   const setup = googleOwnerVaultLocation(project, number, region, marker, owner.principal);
-  return { environmentId, repository, ownerId: owner.principalId, configuration: buildGoogleOwnerVault(setup), backend: gcpEngineBackend,
+  return { environmentId: environment.id, repository, ownerId: owner.principalId, configuration: buildGoogleOwnerVault(setup), backend: gcpEngineBackend,
     state: { provider: 'gcp', projectId: params.project.id, environmentId: 'owner-' + marker, partition: 'project-shared' },
     label: `${setup.bucket}, its dedicated KMS key ring and two resource tag bindings in ${project}/${region}, restricted to ${owner.principal}`,
+    additionalCost: 'Google Cloud also charges for the two resource tag bindings.',
     inspect: () => locateGoogleOwnerVault(setup, token),
     administrator: async () => ({ env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: project }, redact: [token] }) };
-}
+};

@@ -1,27 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { awsOwnerVaultLocation, ownerVaultMarker } from './owner-vault-locations.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { parseEnginePlan } from '../adapters/engine/opentofu/plan-mapping.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
-import { AwsEngineCredentialsSchema } from '../adapters/providers/aws/aws-engine.adapter.js';
-import { awsEngineBackend } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
-import { buildAwsOwnerVault, locateAwsOwnerVault } from '../adapters/providers/aws/tofu/aws-owner-vault.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import type { OwnerVault } from '../domain/plan/owner-state.contract.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineConfiguration, type EngineStateIdentity,
   type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import type { CommandContext } from './context.js';
-import type { EngineApplyOutcome, EngineApplyParams, EnginePlanParams } from './cloud-engines.js';
+import { cloudEngineFor, type EngineApplyOutcome, type EngineApplyParams, type EnginePlanParams } from './cloud-engines.js';
 import { openTofuEngine, recordEnginePlan } from './engine-shared.js';
-import { awsOwnerAccess, resolveOwnerAuthority, verifyOwnerVault } from './owner-vault-access.js';
-import { prepareGoogleOwnerVault } from './google-owner-vault-setup.js';
-import { prepareAzureOwnerVault } from './azure-owner-vault-setup.js';
-import { signInToAws } from './aws-sign-in.js';
+import { verifyOwnerVault } from './owner-vault-access.js';
 
 type Blocked = { blocked: string };
 export type PreparedOwnerVault = { backend: InfrastructureEngineBackend; configuration: EngineConfiguration; environmentId: string;
-  state: EngineStateIdentity; label: string; ownerId: string; repository: string;
+  state: EngineStateIdentity; label: string; additionalCost?: string; ownerId: string; repository: string;
   verifyPlan?: (raw: unknown) => boolean; inspect: () => Promise<OwnerVault | 'absent' | 'unknown' | 'pending'>; administrator: () => Promise<EngineAuthentication | Blocked> };
+export type PrepareOwnerVault = (ctx: CommandContext, params: EnginePlanParams, repository: string,
+  environment: Environment) => Promise<PreparedOwnerVault | Blocked>;
+
 const ambiguous = 'Cloud storage or key ownership could not be verified. Existing or partially created resources must be preserved.';
 const changed = 'The owner storage, key, or identity changed since the preview. Request a fresh owner-state plan.';
 
@@ -31,42 +28,9 @@ async function prepare(ctx: CommandContext, params: EnginePlanParams): Promise<P
   const hosting = spec.environments[environmentName]?.hosting;
   const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? spec.gitRemoteUrl);
   if (!environment || !hosting || !repository) return { blocked: 'Select a saved cloud environment linked to its GitHub repository.' };
-  if (hosting.provider === 'cloudrun') return prepareGoogleOwnerVault(ctx, params, repository, environment.id);
-  if (hosting.provider === 'azure') return prepareAzureOwnerVault(ctx, params, repository, environment.id);
-  if (hosting.provider !== 'aws') return { blocked: 'Select a verified private owner vault for this cloud to enroll the project.' };
-  const saved = ctx.repos.connections.findBestVerifiedMatch('aws', repository);
-  if (!saved) return { blocked: 'Connect the project to AWS before setting up owner recovery.' };
-  const credentials = AwsEngineCredentialsSchema.safeParse(ctx.secretStore.decryptObject(saved.credentialsEncrypted));
-  if (!credentials.success) return { blocked: 'Reconnect the project to AWS before setting up owner recovery.' };
-  const account = credentials.data.accountId;
-  const region = hosting.region ?? credentials.data.region;
-  const owner = await resolveOwnerAuthority(ctx, { project: project.name, repository, target: { provider: 'aws', account, region } });
-  if ('blocked' in owner) return owner;
-  const marker = ownerVaultMarker(owner.scope.repositoryId, project.name);
-  const setup = awsOwnerVaultLocation(account, region, marker, owner.principal);
-  const state: EngineStateIdentity = { provider: 'aws', projectId: project.id, environmentId: 'owner-' + marker, partition: 'project-shared' };
-  const local = awsOwnerAccess(owner.auth).credentials;
-  async function signIn() {
-    const signed = await signInToAws({ region, waitMs: 1_000 });
-    if (signed.status !== 'signed_in') return { blocked: signed.status === 'waiting' ? 'Finish AWS owner sign-in at ' + signed.url : signed.message } as const;
-    if (signed.session.accountId !== account) return { blocked: 'The AWS owner signed in to a different account.' } as const;
-    return signed.session;
-  }
-  let reader = local;
-  if (await locateAwsOwnerVault(setup, reader) === 'unknown') {
-    // The local owner has data access through the vault policy only after the vault exists.
-    const signed = await signIn();
-    if ('blocked' in signed) return { blocked: signed.blocked };
-    reader = signed;
-  }
-  return { backend: awsEngineBackend, configuration: buildAwsOwnerVault(setup), environmentId: environment.id, state,
-    ownerId: owner.principalId, label: setup.bucket + ' and ' + setup.alias + ' in AWS account ' + account + ' (' + region + '), accessible to ' + owner.principal,
-    repository, inspect: () => locateAwsOwnerVault(setup, reader), administrator: async () => {
-      const session = await signIn();
-      if ('blocked' in session) return { blocked: session.blocked };
-      return { env: { AWS_ACCESS_KEY_ID: session.accessKeyId, AWS_SECRET_ACCESS_KEY: session.secretAccessKey,
-        AWS_SESSION_TOKEN: session.sessionToken, AWS_REGION: region }, redact: [session.accessKeyId, session.secretAccessKey, session.sessionToken] };
-    } };
+  const engine = cloudEngineFor(spec, environmentName);
+  if (!engine?.prepareOwnerVault) return { blocked: 'Select a verified private owner vault for this cloud to enroll the project.' };
+  return engine.prepareOwnerVault(ctx, params, repository, environment);
 }
 
 /** New setup only. Existing records are enrolled through their full native ownership and access check. */
@@ -100,7 +64,7 @@ export async function planOwnerVaultSetup(ctx: CommandContext, params: EnginePla
   if (planned.blockers.length || planned.unmanagedDeletes.length || planned.actions.length !== 1 || planned.actions[0]?.type !== 'create') return { blocked: ambiguous };
   const actions = planned.actions.map(action => ({ ...action, requiresConfirm: true, billable: true,
     reason: 'Create versioned, private owner storage and an encryption key for ' + target.label + '. The cloud bills for the key, storage and requests.' +
-      (target.backend.provider === 'gcp' ? ' Google Cloud also charges for the two resource tag bindings.' : '') }));
+      (target.additionalCost ? ' ' + target.additionalCost : '') }));
   return { plan: recordEnginePlan({ projectId: params.project.id, environmentId: target.environmentId, environmentName: params.environmentName,
     specRevision: params.specRevision, scope: 'owner-vault', actions, warnings: [], engine: { ownerVault:
       { planId, ownerId: target.ownerId, configurationDigest: configurationDigest(target.configuration) } } }) };
