@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { gcpEngineBackend } from './gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from './gcp-project.backend.js';
-import { CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
+import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
   CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, getCloudPrepareProfile } from '../../../../domain/services/cloud-prepare.js';
 
 export {
@@ -55,6 +55,7 @@ export const gcpSetupBackend: InfrastructureEngineBackend = {
   } },
 };
 export interface GcpPreparationInput {
+  budgetAccess?: true;
   gcpProjectId: string;
   region?: string;
   deployServiceAccountEmail: string;
@@ -105,6 +106,11 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
   const runtimeMember = input.runtimeServiceAccountEmail ? `serviceAccount:${input.runtimeServiceAccountEmail}` : undefined;
   const identityDependencies = bootstrap ? ['google_service_account.deploy', 'google_service_account.runtime'] : [];
   const iamDependencies = [...apiDependencies, ...identityDependencies];
+  if (input.budgetAccess) {
+    add('google_project_iam_custom_role', 'environment_budgets', { project, role_id: 'hypervibeEnvironmentBudgets',
+      title: 'Hypervibe environment budget warnings', permissions: BUDGET_PERMISSIONS, depends_on: apiDependencies }, 'Manage project-scoped budget warnings and their recipients');
+    iamDependencies.push('google_project_iam_custom_role.environment_budgets');
+  }
   for (const [member, roles] of [[deployMember, input.grantRoles], [runtimeMember, input.runtimeGrantRoles]] as const) {
     if (!member) continue;
     for (const role of new Set(roles)) add('google_project_iam_member', iamKey(member, role), {

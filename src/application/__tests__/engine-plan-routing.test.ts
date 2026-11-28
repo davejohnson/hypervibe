@@ -9,6 +9,7 @@ import { PlanService } from '../../domain/plan/plan.service.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
+import { recordEnginePlan } from '../engine-shared.js';
 import * as engine from '../infrastructure-engine.js';
 import * as awsEngine from '../infrastructure-engine-aws.js';
 
@@ -46,6 +47,40 @@ function fixture(provider: 'aws' | 'cloudrun' | 'railway') {
 // (docs/opentofu-engine-aws.md). Terminal planners are replaced to forbid writes;
 // the public command validation, persisted spec selection and dispatch stay real.
 describe('engine hv_plan command boundaries', () => {
+  it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {
+    const f = fixture('aws');
+    const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });
+    const original = projectSpecSchema.parse({ ...f.spec, environments: { staging: { ...f.spec.environments.staging,
+      services: { web: {}, worker: { workloadKind: 'worker' } } } }, secrets: {
+        API_KEY: { principal: 'owner', environments: ['staging'], services: ['web'] } } });
+    const store = new ProjectSpecRepository();
+    store.insert(f.project.id, 2, original);
+    const action = { id: 'storage:uploads', type: 'noop' as const, verified: true, reason: 'Refreshed.',
+      resource: { kind: 'storage' as const, name: 'uploads', provider: 'aws' }, metadata: { access: [
+        { field: 'aws_s3_bucket_public_access_block.uploads.block_public_policy', from: 'bucket safeguard enabled', to: 'bucket safeguard enabled' },
+        { field: 'hidden', from: 'sensitive-value', to: 'sensitive-value' }] } };
+    const last = recordEnginePlan({ projectId: f.project.id, environmentId: env.id, environmentName: env.name, specRevision: 2,
+      actions: [action], warnings: [], engine: { planId: 'old' } });
+    const reservation = f.ctx.repos.runs.reserveApply({ projectId: f.project.id, environmentId: env.id, environmentName: env.name, specRevision: 2, planRunId: last.planRunId });
+    if (!reservation.reserved) throw new Error('Expected a new apply');
+    f.ctx.repos.runs.updateStatus(reservation.run.id, 'succeeded');
+    const updated = projectSpecSchema.parse({ ...original, secrets: { API_KEY: { ...original.secrets.API_KEY, services: ['web', 'worker'] } } });
+    store.insert(f.project.id, 3, updated);
+    const second = recordEnginePlan({ projectId: f.project.id, environmentId: env.id, environmentName: env.name, specRevision: 3,
+      actions: [action], warnings: [], engine: { planId: 'failed' } });
+    const failed = f.ctx.repos.runs.reserveApply({ projectId: f.project.id, environmentId: env.id, environmentName: env.name, specRevision: 3, planRunId: second.planRunId });
+    if (!failed.reserved) throw new Error('Expected another apply');
+    f.ctx.repos.runs.updateStatus(failed.run.id, 'failed');
+    for (let i = 0; i < 51; i++) f.ctx.repos.runs.create({ type: 'diagnostic', projectId: f.project.id, environmentId: env.id });
+    f.infrastructure.mockResolvedValue({ ...last, planRunId: 'next', specRevision: 3 });
+    const plan = await f.commands.execute('hv_plan', { project: f.project.name, env: env.name, scope: 'infrastructure' });
+    expect(plan).toMatchObject({ ok: true, data: { accessReview: { secretReaderChangesSinceAppliedSpec: [
+      { name: 'API_KEY', previous: ['web'], current: ['web', 'worker'] }] } } });
+    const status = await f.commands.execute('hv_status', { project: f.project.name, env: env.name });
+    expect(status).toMatchObject({ ok: true, data: { accessReview: { lastCloudObservation: { controls: [{ observed: 'bucket safeguard enabled' }] },
+      latestApply: { status: 'failed' }, lastSuccessfulApply: { recordedControls: [{ applied: 'bucket safeguard enabled' }] } } } });
+    expect(JSON.stringify(status)).not.toContain('sensitive-value');
+  });
   it.each([undefined, false, true])('reaches AWS teardown with deleteFinalSnapshot=%s', async deleteFinalSnapshot => {
     const f = fixture('aws');
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'teardown',

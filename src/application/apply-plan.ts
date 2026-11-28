@@ -1,3 +1,4 @@
+import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { applyOwnerEnrollment } from './owner-plan.js';
 import { applyOwnerVaultSetup } from './owner-vault-setup.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
@@ -812,6 +813,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
+  if (planScope === 'spend') {
+    const action = billingReadAction.safeParse(loaded.document.actions[0]);
+    const cloud = cloudEngineFor(spec, envName);
+    if (!cloud?.applySpend || !action.success || cloud.id !== action.data.resource.provider || loaded.run.projectId !== project.id || loaded.run.environmentId !== action.data.metadata.environmentId
+      || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
+    return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
+  }
   if (planScope === 'domain-handoff') {
     if (invalidSpec) return invalidSpec;
     const result = await applyDomainHandoff(ctx, { ...params, environmentName: envName });

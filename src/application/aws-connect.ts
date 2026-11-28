@@ -47,11 +47,12 @@ export async function connectAws(params: {
   const repo = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
-  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, params.expectedOwnerAccount);
+  const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
+  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, params.expectedOwnerAccount);
   if (reused) return reused;
   const planFor = async (session: AwsSignInSession) => {
     if (params.expectedOwnerAccount && session.accountId !== params.expectedOwnerAccount) throw new Error('This AWS sign-in belongs to a different account from the selected owner vault.');
-    const plan = await planAwsSetup(session, { project: params.project.name, region, ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}) });
+    const plan = await planAwsSetup(session, { project: params.project.name, region, ...(spendWarnings ? { spendWarnings } : {}), ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}) });
     if (params.expectedOwnerAccount) {
       const change = plan.changes.find(row => row.id === 'local-user');
       if (change) change.change = 'Save an access key for hypervibe-local on this computer. A new key uses one of the two AWS key slots and keeps the other computer’s key active.';
@@ -101,7 +102,7 @@ export function awsConnectionScope(project: Pick<Project, 'name'>, repo?: string
  * change. Only when exactly one AWS account is connected (otherwise the person
  * picks by signing in to it) and its access is current for this Hypervibe.
  */
-async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, expectedAccount?: string): Promise<AwsConnectResult | undefined> {
+async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false, expectedAccount?: string): Promise<AwsConnectResult | undefined> {
   const secretStore = getSecretStore();
   const repository = new ConnectionRepository();
   const saved = repository.findAllByProvider('aws').filter((entry) => entry.status === 'verified').flatMap((connection) => {
@@ -116,7 +117,7 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
   const credentials: AwsEngineCredentials = { ...base, roleArn: `arn:aws:iam::${accountId}:role/hypervibe/${ACCOUNT_DEPLOY_ROLE}` };
   let auth;
   try { auth = await awsEngineAuthentication(credentials); } catch { return undefined; }
-  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation);
+  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings);
   if (access !== 'current') return undefined;
   const scope = awsConnectionScope(project, repo);
   // Save this project's access, and move any project still on a per-project role.

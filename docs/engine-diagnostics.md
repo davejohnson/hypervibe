@@ -63,6 +63,12 @@ The tests live under `src/tools/__tests__/engine-diagnostics.test.ts` and
 `npm test` in `.github/workflows/hypervibe-acceptance.yml`. Shared provider-log,
 health, presentation and provider-roster checks cover the retained callers.
 
+## Review access before launch and after changes
+
+Cloud infrastructure plans show `accessReview` alongside their actions. It lists public-facing web services, bucket configuration supplied to workloads, declared database aliases and secret readers. A change in a supported native access setting appears on the action before approval. For example, enabling anonymous blob reads at the container level still depends on the storage account policy.
+
+`hv_status` shows the recorded cloud settings observed during the latest infrastructure plan and the controls reported by the latest apply. Each has a date. Run a fresh infrastructure plan to check for drift. Inherited account permissions, application login requirements and effective database grants can remain unknown.
+
 ## Scheduled runtime observation
 
 For an existing Cloud Run, AWS ECS or Azure Container Apps environment, set

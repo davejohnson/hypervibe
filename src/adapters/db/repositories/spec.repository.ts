@@ -39,6 +39,15 @@ export class ProjectSpecRepository {
     return row ? this.mapRow(row) : null;
   }
 
+  /** Recognize a removed warning only for an environment that previously requested one on this cloud. */
+  hadSpendWarning(projectId: string, environment: string, provider: string): boolean {
+    return Boolean(getDb().prepare(`
+      SELECT 1 FROM project_specs, json_each(project_specs.document, '$.environments') AS env
+      WHERE project_id = ? AND env.key = ? AND json_extract(env.value, '$.hosting.provider') = ?
+      AND json_type(env.value, '$.spendWarning') = 'object' LIMIT 1
+    `).get(projectId, environment, provider));
+  }
+
   /** Every saved revision's number and document, newest first. */
   findAll(projectId: string): Array<Pick<ProjectSpecRow, 'revision' | 'document'>> {
     const rows = getDb().prepare('SELECT revision, document FROM project_specs WHERE project_id = ? ORDER BY revision DESC').all(projectId) as Array<{ revision: number; document: string }>;
