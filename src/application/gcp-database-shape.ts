@@ -12,6 +12,7 @@ import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
  */
 export interface GcpDatabaseShape {
   tier: string;
+  monthlyUsd: number;
   deletionProtection: boolean;
   retainedBackups: number;
   transactionLogDays: number;
@@ -38,7 +39,7 @@ export function gcpDatabaseShape(environmentName: string, database: NonNullable<
   const retainedBackups = production ? 14 : 7;
   const transactionLogDays = 7;
   return {
-    tier: size.tier, deletionProtection, retainedBackups, transactionLogDays,
+    tier: size.tier, monthlyUsd: size.monthlyUsd, deletionProtection, retainedBackups, transactionLogDays,
     summary: `Database: ${size.label}, about US$${size.monthlyUsd} a month plus storage. `
       + (database.automatedBackups
         ? `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery. Automated backups stay enabled. Existing backup retention, location and point-in-time recovery settings are preserved. `

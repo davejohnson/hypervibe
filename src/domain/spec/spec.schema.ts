@@ -1,3 +1,4 @@
+import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
@@ -1669,6 +1670,13 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }),
   services: z.record(z.string().min(1), serviceSpecSchema).default({}),
   database: databaseSpecSchema.optional(),
+  /** Existing native BigQuery billing export for separately approved, bounded spend reads. */
+  billingExport: billingExportSchema.optional(),
+  /** Email a monthly warning for costs the provider attributes to this environment. */
+  spendWarning: z.object({
+    monthlyAmount: z.number().int().positive().max(1_000_000_000),
+    ownerEmail: z.email().max(254).refine(value => !/[{}]/.test(value)),
+  }).strict().optional(),
   /** A scheduled, read-only observer for this environment on the repository's default branch. */
   runtimeObservation: z.object({
     hostedReview: z.boolean().optional(),
@@ -1742,6 +1750,12 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Kept only to produce an actionable migration error for old specs. */
   autofix: z.unknown().optional(),
 }).strict().superRefine((environment, ctx) => {
+  if (environment.billingExport && environment.hosting.provider !== 'cloudrun') {
+    ctx.addIssue({ code: 'custom', path: ['billingExport'], message: 'BigQuery billing exports require Google Cloud hosting.' });
+  }
+  if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
+    ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
+  }
   if (environment.database?.automatedBackups && (environment.hosting.provider === 'railway'
     || environment.database.provider !== nativeDatabaseProvider(environment.hosting.provider))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['database', 'automatedBackups'],

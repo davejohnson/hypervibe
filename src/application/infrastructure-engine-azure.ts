@@ -1,3 +1,4 @@
+import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { createHash } from 'node:crypto';
@@ -308,6 +309,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   const observation = runtimeObservationIntent(spec, environmentName);
   const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'azure');
   return {
+    ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
     ...(environmentSpec.runtimeObservation ? { monitoring: { project: observation?.repository ?? spec.project, ...(environmentSpec.database ? { postgresServerId: context.shared.serverId } : {}) } } : {}),
@@ -587,6 +589,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   // 4. Everything else, in the environment's own state.
   // An optional key without a value is left out, so no workload references a Key Vault secret that does not exist.
   let input = buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all.filter((key) => !secrets.unset?.includes(key)), ...(image ? { image } : {}) });
+  input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'azure');
   const retirementScope = { provider: 'azure' as const, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix };
   let planId = crypto.randomUUID();
   let planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, retirementScope });
@@ -648,6 +651,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   const keys = azureEnvironmentSecretKeys(spec, environmentName, importedOf(context.environment));
   const input = buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all, image: binding.image ?? `${context.shared.registryLoginServer}/${AZURE_IMAGE_REPOSITORY}:none` });
   const planId = crypto.randomUUID();
+  input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'azure');
   const planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, destroy: true });
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   if (planned.blockers.length) return { blocked: planned.blockers };

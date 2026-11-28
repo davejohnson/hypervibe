@@ -1,3 +1,4 @@
+import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
@@ -267,6 +268,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     ...(environmentSpec.runtimeObservation && services.length && context.observerRepository
       ? { observation: { ...runtimeObservationIntent(spec, environmentName)!, ...context.observerRepository } } : {}),
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
+    ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     environmentId: context.environment.id, parameterPath: context.parameterPath,
     ...(environmentSpec.database ? { database: { clusterArn: context.shared.clusterArn, name: context.database.name } } : {}),
     storage: Object.entries(environmentSpec.storage ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, storage]) => ({
@@ -340,6 +342,13 @@ async function awsEngineConfigurationFor(context: AwsEngineContext, spec: Projec
   // The login is created in the same apply, before anything starts, so workloads are wired to DATABASE_URL from the start.
   const secretKeys = [...ownedSecretKeys, ...(environmentSpec.database ? [ENGINE_DATABASE_URL_KEY] : [])];
   const input = buildAwsEngineInput(spec, environmentName, context, { secretKeys, image, webImage });
+  if (input.spendWarning) {
+    const { awsBudgetAccountScope } = await import('../adapters/providers/aws/aws-environment-spend.js');
+    const scope = await awsBudgetAccountScope(context.connection.accountId, context.credentials);
+    if (scope === 'unknown') return { blocked: ['The AWS connection could not verify the budget account scope. Review AWS monthly warning access including Organizations read access.'] };
+    input.payerBudget = scope === 'payer';
+  }
+  input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'aws');
   return { binding, input, configuration: awsEngineBackend.buildConfiguration(input), buildConfiguration: buildAwsBuildConfiguration(input) };
 }
 
@@ -385,6 +394,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   }
   const imported = engineOutsideKeys(spec, environmentName, (context.environment.platformBindings as { engine?: { importedSecrets?: string[] } }).engine?.importedSecrets);
   const built = await awsEngineConfigurationFor(context, spec, environmentName, [...engineSecretKeys(spec, environmentName), ...imported]);
+  if ('blocked' in built) return { blocked: built.blocked! };
   // The shared cluster goes with the last testing environment that uses it; otherwise only this environment's database is dropped.
   const ownCluster = Boolean(awsBinding(context.environment).databaseLoginAt && !awsBinding(context.environment).sharedDatabase);
   const usesShared = Boolean(spec.environments[environmentName]!.database) && !ownCluster;
@@ -488,7 +498,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent));
+  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent), Boolean(environmentSpec.spendWarning));
   if (setup === 'outdated') {
     return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   }
@@ -534,6 +544,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const webImage = commit && needsWebImage ? `${registry}:${awsImageTag(commit.commitSha, true)}` : undefined;
   // An optional key without a value is left out, so no workload references a parameter that does not exist.
   const built = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], firstImage, webImage);
+  if ('blocked' in built) return { blocked: built.blocked! };
   const { binding, input, configuration } = built;
   if (environmentSpec.database && binding.databaseLoginAt && !binding.sharedDatabase) {
     return { blocked: [`${environmentName} was created with its own database cluster, before testing environments shared one. Tear it down (hv_plan scope="teardown") and launch it again to move it onto the shared cluster.`] };
