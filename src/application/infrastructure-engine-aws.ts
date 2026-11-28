@@ -267,6 +267,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     ...(environmentSpec.runtimeObservation && services.length && context.observerRepository
       ? { observation: { ...runtimeObservationIntent(spec, environmentName)!, ...context.observerRepository } } : {}),
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
+    ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     environmentId: context.environment.id, parameterPath: context.parameterPath,
     ...(environmentSpec.database ? { database: { clusterArn: context.shared.clusterArn, name: context.database.name } } : {}),
     storage: Object.entries(environmentSpec.storage ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, storage]) => ({
@@ -488,7 +489,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent));
+  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent), Boolean(environmentSpec.spendWarning));
   if (setup === 'outdated') {
     return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   }

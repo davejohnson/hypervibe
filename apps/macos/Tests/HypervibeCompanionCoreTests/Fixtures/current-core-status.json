@@ -2,6 +2,11 @@
   "gcp": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
@@ -52,6 +57,11 @@
   "gcpNoWorkers": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
@@ -71,6 +81,11 @@
   "aws": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
@@ -91,6 +106,11 @@
   "azure": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",

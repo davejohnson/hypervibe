@@ -308,6 +308,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   const observation = runtimeObservationIntent(spec, environmentName);
   const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'azure');
   return {
+    ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
     ...(environmentSpec.runtimeObservation ? { monitoring: { project: observation?.repository ?? spec.project, ...(environmentSpec.database ? { postgresServerId: context.shared.serverId } : {}) } } : {}),

@@ -1,3 +1,7 @@
+import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
+import type { SpendReview } from '../domain/plan/billing-read.contract.js';
+import type { SpendContext } from './environment-spend.js';
+import type { BillingReport } from '../domain/services/billing-report.js';
 import type { EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
 import type { ConvergeResult } from '../domain/plan/converge.executor.js';
@@ -69,6 +73,9 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
+  planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
+  applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
+  readSpend?(context: SpendContext): Promise<BillingReport>;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
@@ -111,6 +118,12 @@ export interface CloudEngine {
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
+  readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
+  planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./gcp-spend.js')).applyGcpSpend(ctx, params, review);
+  },
   planBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).planGcpBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).applyGcpBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./gcp-bucket-backups.js')).observeGcpBucketBackups(...params),
@@ -131,6 +144,12 @@ const gcp: CloudEngine = {
 
 const aws: CloudEngine = {
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
+  readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
+  planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
+  },
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
@@ -153,6 +172,7 @@ const aws: CloudEngine = {
 
 const azure: CloudEngine = {
   id: 'azure', hostingProvider: 'azure',
+  readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),

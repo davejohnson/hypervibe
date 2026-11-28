@@ -43,7 +43,7 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
@@ -414,6 +414,9 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
   const primaryName = gcpReleaseServiceName(environmentSpec);
   const primary = services.find(service => service.logicalName === primaryName);
   return {
+    ...(environmentSpec.billingExport ? { labelForBillingExport: true as const } : {}),
+    ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning,
+      budgetDisplayName: `Hypervibe ${spec.project} / ${environmentName}`.slice(0, 60).replace(/[$%]\{/g, '(') } : {}),
     projectId: context.gcpProjectId,
     region: context.region,
     ...(environmentSpec.hosting.gcpRuntimeSecretGrants ? { gcpRuntimeSecretGrants: environmentSpec.hosting.gcpRuntimeSecretGrants } : {}),
@@ -1060,6 +1063,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const preparation = ctx.repos.projects.findById(project.id) ?? project;
   const environmentProjectId = environmentSpec!.hosting.gcpProjectId;
+  if (environmentSpec!.spendWarning && !isCloudPreparedForBudgets(preparation, environmentProjectId)) {
+    return { blocked: ['Review Google project billing warning access with hv_launch, or hv_connections provider="cloudrun" action="prepare" budgetAccess=true.'] };
+  }
   if (Object.keys(environmentSpec!.storage ?? {}).length && !isCloudPreparedForStorage(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_STORAGE_ACCESS_BLOCKER] };
   }
