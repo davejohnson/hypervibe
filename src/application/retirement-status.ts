@@ -7,7 +7,7 @@ import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { publicEdgeStatus, verifyRoute } from './domain-handoff.js';
 import { verifiedFinalCopy } from './migration-cutover-readiness.js';
-import { inspectWebhookReadiness } from '../domain/services/webhook-readiness.service.js';
+import { configuredWebhookDestinations } from '../domain/services/webhook-readiness.service.js';
 import { gcpDatabaseLocation } from './gcp-database-location.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 
@@ -63,7 +63,10 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
     const live = matched && adapter && supportsWorkloadMaintenance(adapter)
       ? await adapter.observeMaintenanceWorkload(source, id, service.workloadKind).catch(() => undefined) : undefined;
     const exact = live && live.serviceId === id && live.environmentId === bindings.environmentId && live.workloadKind === service.workloadKind ? live : undefined;
-    const state = exact?.cronSchedule ? 'scheduled' : exact?.state ?? 'unknown';
+    let state: string = exact?.state ?? 'unknown';
+    if (exact?.cronSchedule) state = 'scheduled';
+    else if (exact?.activeDeploymentCount) state = 'running';
+    else if (state === 'suspended' && exact?.activeDeploymentCount !== 0) state = 'unknown';
     return { name, kind: service.workloadKind, state };
   }));
   for (const workload of workloads) {
@@ -80,10 +83,9 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   const sourceHosts = new Set((scoped?.services ?? []).flatMap(s => [hostname(s.url), ...(s.customDomains ?? [])]).filter(Boolean));
   const callbacks = [source, target].flatMap(env => {
     const spec = saved.spec.environments[env.name]!;
-    const hooks = inspectWebhookReadiness({ environmentSpec: spec, environment: env, observed: null })?.webhooks ?? [];
+    const hooks = configuredWebhookDestinations({ environmentSpec: spec, environment: env, observed: env.id === source.id ? scoped ?? null : null });
     return hooks.map(hook => {
-      const url = hook.url ?? (hook.provider === 'stripe' ? spec.payments?.stripe?.webhooks[hook.name]?.url ?? spec.envVars.STRIPE_WEBHOOK_URL : undefined);
-      const host = hostname(url);
+      const host = hook.hostname;
       const route = host && targetOwns && (host === domain || host === hostname(edge.nativeOrigin)) ? 'target'
         : host && sourceHosts.has(host) ? 'source' : 'unverified';
       return { environment: env.name, name: hook.name, provider: hook.provider, configuredRoute: route };

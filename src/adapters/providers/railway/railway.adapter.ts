@@ -7974,6 +7974,7 @@ export class RailwayAdapter implements
         workloadKind,
         wasRunning: running,
         state: suspended ? 'suspended' : running ? 'running' : 'unknown',
+        activeDeploymentCount: Array.isArray(details.activeDeployments) ? details.activeDeployments.length : undefined,
         deploymentId: details.latestDeployment?.id,
         deploymentStatus,
         numReplicas: details.numReplicas,

@@ -30,18 +30,20 @@ export interface WebhookReadiness {
 }
 const emptyHash = createHash('sha256').update('').digest('hex');
 
-/** Pure, value-free configuration assessment. No endpoint probes or provider writes. */
-export function inspectWebhookReadiness(params: {
+interface WebhookInspection {
   environmentSpec: EnvironmentSpec;
   environment: Environment | null;
   observed: ObservedState | null;
   runtimeValues?: Record<string, string>;
   eventSigningReadiness?: EventSigningReadiness;
   inboundSigningReadiness?: EventSigningReadiness;
-}): WebhookReadiness | undefined {
+}
+
+function inspectWebhookConfiguration(params: WebhookInspection) {
   const { environmentSpec: spec, environment, observed } = params;
   const values = params.runtimeValues ?? spec.envVars;
   const webhooks: WebhookCheck[] = [];
+  const destinations: { provider: string; name: string; hostname?: string }[] = [];
   const material = (service: string, key?: string): WebhookCheck['signingMaterial'] => {
     if (!key) return { status: 'not_managed', evidence: 'unavailable' };
     if (Object.hasOwn(values, key)) return { key, status: values[key].trim() ? 'present' : 'missing', evidence: 'desired' };
@@ -59,12 +61,15 @@ export function inspectWebhookReadiness(params: {
   const add = (provider: WebhookCheck['provider'], name: string, service: string, url: string | undefined,
     urlEvidence: WebhookCheck['urlEvidence'], key?: string, reportUrl = false) => {
     let https: WebhookCheck['https'] = 'unknown';
+    let hostname: string | undefined;
     if (url !== undefined) {
       try {
         const parsed = new URL(url);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') hostname = parsed.hostname;
         https = parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.hash ? 'configured' : 'insecure';
       } catch { https = 'insecure'; }
     }
+    destinations.push({ provider, name, hostname });
     webhooks.push({ provider, name, service, ...(reportUrl && url && https === 'configured' ? { url } : {}), https, urlEvidence, signingMaterial: material(service, key) });
   };
   const boundUrl = (service: string): string | undefined => {
@@ -123,6 +128,17 @@ export function inspectWebhookReadiness(params: {
       }
     }
   }
+  return { webhooks, destinations };
+}
+
+/** Internal routing comparison; callers never need the callback path, query or credentials. */
+export function configuredWebhookDestinations(params: WebhookInspection) {
+  return inspectWebhookConfiguration(params).destinations;
+}
+
+/** Pure, value-free configuration assessment. No endpoint probes or provider writes. */
+export function inspectWebhookReadiness(params: WebhookInspection): WebhookReadiness | undefined {
+  const { webhooks } = inspectWebhookConfiguration(params);
   if (!webhooks.length) return undefined;
   return {
     status: webhooks.some(item => item.https === 'insecure' || item.signingMaterial.status === 'missing') ? 'needs_attention'
