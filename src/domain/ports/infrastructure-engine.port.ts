@@ -67,6 +67,7 @@ export interface EngineResourceChange {
   changedAttributePaths: Array<Array<string | number>>;
   /** True when the engine marked any planned attribute as sensitive. */
   hasSensitiveValues: boolean;
+  access?: import('../plan/plan.types.js').PlanFieldDiff[];
 }
 
 /** Hypervibe meaning of one engine resource address. */

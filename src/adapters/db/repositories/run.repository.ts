@@ -259,6 +259,26 @@ export class RunRepository {
     return rows.map((row) => this.mapRow(row));
   }
 
+  infrastructureAccessHistory(projectId: string, environmentId: string, environmentName: string) {
+    const db = getDb();
+    const scope = `p.type = 'plan' AND p.project_id = ? AND p.environment_id = ?
+      AND json_extract(p.plan, '$.scope') = 'infrastructure-engine'
+      AND json_extract(p.plan, '$.environmentName') = ?`;
+    const args = [projectId, environmentId, environmentName];
+    const plan = db.prepare(`SELECT p.id FROM runs p WHERE ${scope}
+      ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1`).get(...args) as { id: string } | undefined;
+    const apply = db.prepare(`SELECT a.* FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+      AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+      WHERE a.type = 'apply' AND ${scope} AND (? = 0 OR a.status = 'succeeded')
+      ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`);
+    const attempt = (successful: boolean) => {
+      const row = apply.get(...args, Number(successful)) as Record<string, unknown> | undefined;
+      return row && this.mapRow(row);
+    };
+    const latest = attempt(false);
+    return { planId: plan?.id, latest, successful: latest?.status === 'succeeded' ? latest : attempt(true) };
+  }
+
   findSuccessfulApplyForStep(projectId: string, environmentId: string, step: string): Run | null {
     const row = getDb().prepare(`
       SELECT runs.* FROM runs WHERE project_id = ? AND environment_id = ?
