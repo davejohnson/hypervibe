@@ -258,3 +258,5 @@ export class SecretStore {
 export function getSecretStore(): SecretStore {
   return SecretStore.getInstance();
 }
+
+export { deriveProjectSecret, managedSecretDomain, databasePasswordDomain } from './project-derivation.js';

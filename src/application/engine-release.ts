@@ -99,7 +99,7 @@ export async function runLocalCommitRelease(params: {
   const runRepo = new RunRepository();
   const planRun = runRepo.create({ projectId: params.project.id, environmentId: target.environmentId, type: 'plan', plan: {
     kind: 'hv_plan', scope: RELEASE_PLAN_SCOPE, environmentName: params.environmentName, specRevision: params.specRevision,
-    observedFingerprint: null, actions, unmanaged: [], warnings: [], engine: { planId: `release-${crypto.randomUUID()}`, release: true },
+    observedFingerprint: null, actions, unmanaged: [], warnings: [], engine: { planId: `release-${crypto.randomUUID()}`, release: true, sourceCommit: source.commitSha },
   } as unknown as Record<string, unknown> });
   runRepo.updateStatus(planRun.id, 'succeeded');
 

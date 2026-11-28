@@ -1,4 +1,4 @@
-import { deriveProjectSecret, managedSecretDomain } from '../../adapters/secrets/project-derivation.js';
+import { deriveProjectSecret, managedSecretDomain } from '../../adapters/secrets/secret-store.js';
 import type { HypervibeSecretSpec, ProjectSpec } from '../spec/spec.schema.js';
 
 function deriveMaterial(

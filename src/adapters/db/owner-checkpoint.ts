@@ -136,7 +136,7 @@ function verifyScope(snapshot: Snapshot, scope: OwnerScope) {
     const bindings = JSON.parse(String(row.platform_bindings));
     const prefix = scope.cloud + '/' + row.id + '/environment/';
     if ((bindings.provider === hosting && bindings.services && Object.keys(bindings.services).length ||
-      bindings.openTofu || bindings.engine?.provider === scope.cloud) && !bindings.tornDownAt && !files.has(prefix + 'terraform.tfstate'))
+      bindings.openTofu || bindings.engine?.kind === 'opentofu' || bindings.engine?.provider === scope.cloud) && !bindings.tornDownAt && !files.has(prefix + 'terraform.tfstate'))
       throw new Error('A managed environment is missing its original engine state. Restore that state before enrolling it.');
   }
   for (const file of files) if (file.endsWith('/terraform.tfstate') && !files.has(file.replace(/terraform\.tfstate$/, 'passphrase.enc'))) throw new Error('An engine state is missing its own encryption key.');

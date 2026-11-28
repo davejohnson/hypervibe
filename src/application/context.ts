@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -48,6 +49,9 @@ export interface CommandContext {
   /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
 }
+
+const readOnlyResolution = new AsyncLocalStorage<boolean>();
+export function withReadOnlyProjectResolution<T>(read: () => T): T { return readOnlyResolution.run(true, read); }
 
 export function createCommandContext(): CommandContext {
   const repos: Repos = {
@@ -224,7 +228,7 @@ export function createCommandContext(): CommandContext {
 
   const resolve = (opts?: { project?: string; readOnly?: boolean }): Project | null => {
     const ref = opts?.project?.trim();
-    const readOnly = opts?.readOnly === true;
+    const readOnly = opts?.readOnly === true || readOnlyResolution.getStore() === true;
     if (!ref) {
       const resolved = new Map<string, { project: Project; startDir: string }>();
       let repositoryIdentityFound = false;

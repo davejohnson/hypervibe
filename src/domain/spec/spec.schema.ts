@@ -2267,6 +2267,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
 export const projectSpecSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
+  ownerState: z.object({ enabled: z.literal(true) }).strict().optional().describe('Keep this project’s private management records in an approved cloud owner vault.'),
   gitRemoteUrl: z.string().min(1).optional(),
   /** Project-wide build and automation runtime desired state. */
   runtime: projectRuntimeSpecSchema.optional(),

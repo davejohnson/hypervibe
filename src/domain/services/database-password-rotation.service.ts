@@ -5,8 +5,7 @@ import { EnvironmentRepository } from '../../adapters/db/repositories/environmen
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
-import { databasePasswordDomain, deriveProjectSecret } from '../../adapters/secrets/project-derivation.js';
-import { getSecretStore } from '../../adapters/secrets/secret-store.js';
+import { databasePasswordDomain, deriveProjectSecret, getSecretStore } from '../../adapters/secrets/secret-store.js';
 import type { Component } from '../entities/component.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';

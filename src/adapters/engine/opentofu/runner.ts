@@ -16,6 +16,7 @@ export type TofuCommand =
   | { kind: 'apply'; planFile: string }
   | { kind: 'show-plan'; planFile: string }
   | { kind: 'show-state' }
+  | { kind: 'pull-state' }
   | { kind: 'untaint'; address: string }
   | { kind: 'output' };
 
@@ -66,6 +67,7 @@ export function tofuArguments(command: TofuCommand): string[] {
       return ['apply', '-input=false', '-no-color', '-json', '-lock-timeout=60s', '-auto-approve', command.planFile];
     case 'show-plan':
       return ['show', '-json', '-no-color', command.planFile];
+    case 'pull-state': return ['state','pull'];
     case 'show-state':
       return ['show', '-json', '-no-color'];
     case 'untaint':
@@ -96,7 +98,7 @@ export function redactEngineOutput(text: string, exactValues: string[]): string 
 }
 
 /** Commands whose stdout is parsed as JSON; pattern redaction could corrupt it. */
-const MACHINE_READABLE: ReadonlySet<TofuCommand['kind']> = new Set(['version', 'validate', 'apply', 'show-plan', 'show-state', 'output']);
+const MACHINE_READABLE: ReadonlySet<TofuCommand['kind']> = new Set(['version', 'validate', 'apply', 'show-plan', 'show-state', 'pull-state', 'output']);
 
 export function engineProcessEnv(explicit: Record<string, string>, parent: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env: Record<string, string> = {};

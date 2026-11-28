@@ -1,0 +1,98 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { SqliteAdapter, initializeDatabase } from '../../adapters/db/sqlite.adapter.js';
+import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import { ensureEngineBinary } from '../../adapters/engine/opentofu/install.js';
+import { runTofu, type TofuCommand } from '../../adapters/engine/opentofu/runner.js';
+import { engineStatePaths, ensureEngineStateDirectories, loadOrCreateStatePassphrase, encryptionEnvironment } from '../../adapters/engine/opentofu/workspace.js';
+import { createCommandContext } from '../context.js';
+import { createCommandRegistry } from '../commands.js';
+import * as access from '../owner-vault-access.js';
+import * as journals from '../../adapters/engine/opentofu/owner-journal.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
+
+const original = process.env.HYPERVIBE_DATA_DIR;
+const dirs: string[] = [];
+function folder() { const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hv-owner-command-')); dirs.push(dir); return dir; }
+afterEach(() => {
+  vi.restoreAllMocks(); SqliteAdapter.resetInstance(); SecretStore.resetInstance();
+  if (original === undefined) delete process.env.HYPERVIBE_DATA_DIR; else process.env.HYPERVIBE_DATA_DIR=original;
+  for (const dir of dirs) fs.rmSync(dir,{recursive:true,force:true});
+});
+const scope = {project:'site',repository:'example/site',repositoryId:'815',cloud:'aws' as const,account:'111122223333'};
+const vault = {provider:'aws' as const, account:scope.account,region:'us-east-1',bucket:'site-private-state',
+  key:'arn:aws:kms:us-east-1:111122223333:key/00000000-0000-4000-8000-000000000000'};
+function device(dir: string, workspace = dir) {
+  SqliteAdapter.resetInstance(); SecretStore.resetInstance(); process.env.HYPERVIBE_DATA_DIR=dir;
+  initializeDatabase();
+  const ctx=createCommandContext(); const registry=createCommandRegistry(ctx);
+  return {ctx, call: (id:string,input:Record<string,unknown>)=>runWithWorkspaceDirectories([workspace],()=>registry.execute(id,input))};
+}
+
+it('enrolls through plan and apply, restores the exact checkpoint with the first machine offline, and refreshes stale devices before their next write',async()=>{
+  const source=folder(), target=folder(), remote=path.join(folder(),'owner.tfstate');
+  vi.spyOn(access,'verifyOwnerVault').mockResolvedValue({scope,auth:{env:{},redact:[]},nativeId:'immutable-owner-id',principal:'owner',principalId:'identity'});
+  vi.spyOn(journals,'ownerJournalSettings').mockReturnValue({backend:{local:{path:remote}},encryption:encryptionEnvironment('only-the-fixture-backend-knows-this-key').TF_ENCRYPTION!});
+  const checkout=folder();
+  execFileSync('git',['init','--quiet','-b','main'],{cwd:checkout});
+  execFileSync('git',['remote','add','origin','https://github.com/'+scope.repository],{cwd:checkout});
+  const a=device(source,checkout);
+  const project=a.ctx.repos.projects.create({name:scope.project,gitRemoteUrl:'https://github.com/'+scope.repository,defaultPlatform:'aws'});
+  const saved = await a.call('hv_spec',{project:'site',spec:{project:'site',version:1,ownerState:{enabled:true},environments:{production:{hosting:{provider:'aws'},services:{web:{startCommand:'node server.js'}}}}}});
+  expect(saved,JSON.stringify(saved)).toMatchObject({ok:true});
+  const env = a.ctx.repos.environments.create({projectId:project.id, name:'production', platformBindings:{provider:'aws',projectId:scope.account, engine:{kind:'opentofu'}}});
+  const engine = await ensureEngineBinary(); if (!engine.ok) throw new Error(engine.error);
+  const checkResource = async (dir:string,create:boolean) => {
+    const state=engineStatePaths({provider:'aws',projectId:project.id,environmentId:env.id,partition:'environment'},dir);
+    ensureEngineStateDirectories(state);
+    const pass=loadOrCreateStatePassphrase(state,createCommandContext().secretStore);
+    const work=folder();
+    fs.writeFileSync(path.join(work,'main.tf.json'),JSON.stringify({terraform:{backend:{local:{path:state.statePath}}},
+      resource:{terraform_data:{site:{input:'retained-workload'}}}}));
+    const run=(command:TofuCommand)=>runTofu(command,{binary:engine.binary,workingDirectory:work,env:encryptionEnvironment(pass),redact:[pass]});
+    expect((await run({kind:'init'})).exitCode).toBe(0);
+    const plan=await run({kind:'plan',out:'review.tfplan'});expect(plan.exitCode).toBe(create?2:0);
+    if(create) expect((await run({kind:'apply',planFile:'review.tfplan'})).exitCode).toBe(0);
+    return JSON.parse((await run({kind:'show-state'})).stdout).values.root_module.resources[0].values.id;
+  };
+  const originalResource=await checkResource(source,true);
+  const ownerInput={project:'site',ownerVault:vault,scope:'owner-state'};
+  const enroll=await a.call('hv_plan',{...ownerInput,env:'production'});
+  expect(enroll,enroll.error?.message).toMatchObject({ok:true,data:{confirmActions:['owner-state:enroll:site']}});
+  const review=enroll.data as {planId:string;confirmActions:string[]};
+  const applied=await a.call('hv_apply',{project:'site',planId:review.planId,confirmActions:review.confirmActions});
+  expect(applied,JSON.stringify(applied)).toMatchObject({ok:true});
+  const locator=JSON.parse(fs.readFileSync(path.join(checkout,'.hypervibe','owner.json'),'utf8'));
+  expect(Object.keys(locator).sort()).toEqual(['nativeId','scope','vault','version']);
+  const offline=source+'-offline', offlineCheckout=checkout+'-offline';
+  fs.renameSync(source,offline);fs.renameSync(checkout,offlineCheckout);dirs.push(offline,offlineCheckout);
+  const b=device(target);
+  const recover={...ownerInput,repository:scope.repository};
+  const inspect=await b.call('hv_status',recover);
+  expect(inspect,inspect.error?.message).toMatchObject({ok:true,data:{project:'site',activeOperation:null}});
+  expect(b.ctx.repos.projects.findAll()).toHaveLength(0);
+  const restore=async(current:ReturnType<typeof device>)=>{
+    const plan=await current.call('hv_plan',{...recover,intent:'restore'});
+    expect(plan,JSON.stringify(plan)).toMatchObject({ok:true,data:{confirmActions:['owner-state:restore:site']}});
+    const info=plan.data as typeof review;
+    expect(await current.call('hv_apply',{planId:info.planId,confirmActions:[]})).toMatchObject({ok:false});
+    const restored=await current.call('hv_apply',{planId:info.planId,confirmActions:info.confirmActions});
+    expect(restored,JSON.stringify(restored)).toMatchObject({ok:true,data:{restored:true}});
+  };
+  await restore(b);
+  expect(await checkResource(target,false)).toBe(originalResource);
+  expect(b.ctx.repos.projects.findByName('site')?.id).toBe(project.id);
+  // Saving a spec goes through the same command-wide lease as planning, applying and deploying.
+  const changed=await b.call('hv_spec',{project:'site',spec:{environments:{production:{envVars:{APP_MODE:'reviewed'}}}}});
+  expect(changed,JSON.stringify(changed)).toMatchObject({ok:true});
+  fs.renameSync(offline,source);
+  const back=device(source);
+  expect(await back.call('hv_spec',{project:'  site  ',spec:{}})).toMatchObject({ok:false,error:{message:expect.stringMatching(/stale/)}});
+  await restore(back);
+  const next=await back.call('hv_spec',{project:'site',spec:{environments:{production:{envVars:{APP_MODE:'refreshed'}}}}});
+  expect(next,JSON.stringify(next)).toMatchObject({ok:true});
+  await restore(device(target));
+},180_000);

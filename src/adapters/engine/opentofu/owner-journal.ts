@@ -14,7 +14,7 @@ const segment = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 
 export const ownerRecord = z.object({
   version: z.literal(1), scope: ownerScopeSchema, revision: z.uuid(),
-  lease: z.object({ id: z.string().regex(/^[a-f0-9]{64}$/), operation: segment, phase: z.enum(['reserved', 'started']) }).strict().nullable(),
+  lease: z.object({ id: z.string().regex(/^[a-f0-9]{64}$/), operation: segment, planId: z.uuid().optional(), phase: z.enum(['reserved', 'started']) }).strict().nullable(),
   // Base64-compressed, project-scoped records. Raw records only cross the internal, encrypted state boundary.
   archive: z.string().max(8 * 1024 * 1024).regex(/^[A-Za-z0-9+/]+={0,2}$/),
   archiveKey: z.string().regex(/^[a-f0-9]{64}$/),
@@ -59,9 +59,9 @@ export abstract class OwnerLease {
     return this.replace(null, { version: 1, scope: this.scope, revision: randomUUID(), lease: null, archive, archiveKey });
   }
 
-  async acquire(prior: OwnerRecord, operation: string, proof = randomBytes(32).toString('hex')): Promise<{ held: OwnerRecord; proof: string }> {
+  async acquire(prior: OwnerRecord, operation: string, proof = randomBytes(32).toString('hex'), planId?: string): Promise<{ held: OwnerRecord; proof: string }> {
     if (prior.lease) throw new Error('Another operation holds the owner journal. Keep its records until its outcome has been reconciled.');
-    const held = await this.replace(prior, { ...prior, revision: randomUUID(), lease: { id: createHash('sha256').update(proof).digest('hex'), operation, phase: 'reserved' } });
+    const held = await this.replace(prior, { ...prior, revision: randomUUID(), lease: { id: createHash('sha256').update(proof).digest('hex'), operation, ...(planId ? {planId:z.uuid().parse(planId)} : {}), phase: 'reserved' } });
     return { held, proof };
   }
 
