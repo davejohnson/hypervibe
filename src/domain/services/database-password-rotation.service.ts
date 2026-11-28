@@ -5,6 +5,7 @@ import { EnvironmentRepository } from '../../adapters/db/repositories/environmen
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
+import { databasePasswordDomain, deriveProjectSecret } from '../../adapters/secrets/project-derivation.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import type { Component } from '../entities/component.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
@@ -184,7 +185,7 @@ export async function planDatabasePasswordRotation(params: { project: Project; s
     if (descriptor.rotationGeneration && (descriptor.source || params.intent !== 'rotate' || target.inputMode !== 'supplied' || first[1].ownership !== 'delegated')) throw new RotationError('rotationGeneration requires a supplied-mode delegated database rotation without a private source.');
     let generated: string | undefined;
     if (descriptor.rotationGeneration) {
-      const material = getSecretStore().deriveSecret('hypervibe.database-password.v1', { project: project.id, environment: environment.id, component: component.id, role: descriptor.role, generation: String(descriptor.rotationGeneration) });
+      const material = deriveProjectSecret(databasePasswordDomain, { project: project.id, environment: environment.id, component: component.id, role: descriptor.role, generation: String(descriptor.rotationGeneration) });
       try { generated = material.toString('base64url'); } finally { material.fill(0); }
     }
     const value = previousPassword ?? generated ?? (first[1].ownership === 'hypervibe' ? deriveHypervibeSecretValue(project.name, environment.name, first[0], first[1])

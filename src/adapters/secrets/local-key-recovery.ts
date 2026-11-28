@@ -27,7 +27,7 @@ function databaseNeedsKey(file: string): boolean {
   const db = new Database(file, { readonly: true, fileMustExist: true });
   try {
     const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
-    for (const table of ['connections', 'integration_keys']) {
+    for (const table of ['connections', 'integration_keys', 'project_owner_derivations', 'project_owner_journals']) {
       if (hasTable.get(table) && db.prepare('SELECT 1 FROM ' + table + ' LIMIT 1').get()) return true;
     }
     for (const [table, column] of [['components', 'bindings'], ['environments', 'platform_bindings'], ['runs', 'plan']]) {
