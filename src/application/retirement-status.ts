@@ -8,6 +8,7 @@ import { parseEnvironmentMaintenanceBinding } from '../domain/services/environme
 import { publicEdgeStatus, verifyRoute } from './domain-handoff.js';
 import { verifiedFinalCopy } from './migration-cutover-readiness.js';
 import { inspectWebhookReadiness } from '../domain/services/webhook-readiness.service.js';
+import { gcpDatabaseLocation } from './gcp-database-location.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 
 function hostname(url: string | undefined) {
@@ -109,7 +110,7 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   const retained = [...Object.keys(old.storage ?? {}), ...(old.database ? ['PostgreSQL'] : []), ...(old.cache ? ['cache'] : [])];
   return { from, to, decision: blockers.length ? 'keep_source' : unknown.length ? 'unverified' : 'review_external_dependencies',
     routing, workloads, callbacks, blockers, unknown, data: { declaredTargets, finalCopyAt: copy?.copiedAt ?? null,
-      targetDatabase: engine?.database?.instanceName, targetBuckets: engine?.storage ?? [], currentWriters: 'unverified' },
+      targetDatabase: gcpDatabaseLocation(typeof target.platformBindings.projectId === 'string' ? target.platformBindings.projectId : '', engine), targetBuckets: engine?.storage ?? [], currentWriters: 'unverified' },
     remainingCosts: { amount: null, declaredSourceResources: retained, sourceServices: scoped?.services.map(s => s.name),
       guidance: 'Check Railway billing for retained services, volumes, buckets and shared resources before shutdown.' },
     ownerChecks: ['Confirm current writes and uploads use the target, including clients outside this project.',
