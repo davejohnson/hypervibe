@@ -59,3 +59,38 @@ A usable v2 recovery path requires a separate reviewed consumer change:
 
 Database backup and restore validation is a separate prerequisite. A code
 rollback does not restore database contents or reverse schema migrations.
+
+## A single stateless AWS web service
+
+A manual AWS ECS Express web release can retain a rollback target for the
+exact image it built and served. Set `deploy.statelessRollback: true` only if
+the application reads and writes no persistent business data, including
+outside data stores. Declare a public `healthCheckPath`. The initial scope
+is one public web service at its provider hostname. Environments with a
+database, storage, queue, cache, volume, active migration contract or custom
+domain cannot use this path.
+
+Keep the successful deploy's `applyRunId`. After another successful release,
+use `hv_rollback` with the project, environment, `toRunId` set to the earlier
+apply run and `action: "preview"`. Preview inspects local evidence. Use
+`action: "execute"` for the same target, with confirmation for a protected
+environment. CLI callers can pass the same JSON to `hypervibe rollback`.
+Historic runs without a provider-verified recovery receipt cannot be used.
+
+The operation locks this environment, checks the original repository digests,
+workload identity and creation time, hostname, current image, runtime settings
+and startup command. AWS must show a completed rollout. Then Hypervibe restores
+the digest, verifies the serving configuration and requires HTTP 2xx on the
+original public readiness route. The retained engine image binding changes
+after verification so the next infrastructure plan uses the restored image.
+A lost response leaves the outcome unknown; a new request rechecks the live
+state before deciding whether the image already arrived. A change to the
+declared or observed runtime contract blocks the restore. The image may carry
+its own startup command; a changed explicit service command is outside this
+scope.
+
+Run `npm test -- src/application/__tests__/stateless-rollback.test.ts` to
+rehearse the release and restore locally against recorded provider behavior.
+The public AWS run, Azure and Google Cloud execution and database-compatible
+restoration still need qualification. Engine branch releases use a separate
+workflow and cannot consume a manual apply run.

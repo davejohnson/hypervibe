@@ -1,6 +1,8 @@
+import type { StatelessRestoreInput } from './stateless-rollback.js';
+import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
-  AWS_DOCKERFILE, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
+  AWS_DOCKERFILE, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
 } from '../adapters/providers/aws/aws-release.client.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
@@ -71,7 +73,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
     releaseWorkload: async ({ name, kind, resource, image }) => {
       // A private web service is an ordinary ECS service, released like a worker.
       const result = kind === 'web' && (environmentSpec.services[name]!.public ?? true)
-        ? await releaseWebService(target, name, resource, image, environmentSpec.services[name]!.healthCheckPath ?? '/', strictHealthCheck(environmentSpec.services[name]!), undefined, environmentSpec.services[name]!.startCommand)
+        ? await releaseWebService(target, name, resource, image, environmentSpec.services[name]!.healthCheckPath ?? '/', strictHealthCheck(environmentSpec.services[name]!), undefined, environmentSpec.services[name]!.startCommand, ...(environmentSpec.deploy?.statelessRollback ? [{ record: true } as const] : []))
         : await releaseTask(target, name, resource, image, kind !== 'cron', undefined, kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined);
       if (result.status === 'released' && result.taskDefinitionArn) {
         const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
@@ -83,6 +85,48 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
       return result;
     },
   });
+}
+
+/** Restore the observed immutable digest without a build, checkout or change to other workloads. */
+export async function restoreAwsStatelessImage(ctx: CommandContext, input: StatelessRestoreInput): Promise<ActionResult> {
+  const { project, environmentName, spec, target, expectedImage } = input;
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
+  if ('blocked' in context) return { success: false, status: 'blocked', message: context.blocked };
+  const service = spec.environments[environmentName]!.services[target.service]!;
+  const aws = { region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };
+  const applied = context.environment.platformBindings.services as Record<string, { serviceId?: string; resourceType?: string }> | undefined;
+  const exact = applied?.[target.service];
+  const resource = awsResourceName(context.prefix, target.service);
+  const current = awsBinding(context.environment);
+  if (exact?.serviceId !== target.serviceId || exact.resourceType !== 'ecs-express' || awsWebServiceArn(aws, resource) !== target.serviceId
+    || current.database || current.databaseLoginAt
+    || (service.startCommand ? current.webImageUri ?? current.imageUri : current.imageUri) !== expectedImage) {
+    return { success: false, status: 'blocked', message: 'The current AWS service, image or data binding differs from the reviewed stateless release.' };
+  }
+  let available: boolean;
+  try { available = await awsRollbackImagesAvailable(aws, [target.image, target.baseImage]); } catch { available = false; }
+  if (!available) return { success: false, status: 'blocked', message: 'AWS could not verify the historical image digests in this environment’s registry.' };
+  try {
+    const restored = await releaseWebService(aws, target.service, target.serviceId, target.image, service.healthCheckPath!, true, undefined,
+      service.startCommand, { serviceId: target.serviceId, createdAt: target.createdAt, url: target.url, expectedImage, configuration: target.configuration });
+    if (restored.status !== 'released' || restored.imageUri !== target.image || restored.releaseIdentity?.createdAt !== target.createdAt
+      || restored.releaseIdentity.configuration !== target.configuration || restored.releaseIdentity.serviceId !== target.serviceId || restored.url !== target.url
+      || !restored.health || restored.health.status < 200 || restored.health.status >= 300) {
+      return { success: false, ...(restored.status !== 'failed' ? { status: 'pending' as const } : {}),
+        message: 'The previous image, startup configuration and public readiness response could not all be verified. Inspect the serving release before retrying.' };
+    }
+    const latest = ctx.repos.environments.findById(context.environment.id)!;
+    const saved = ctx.repos.environments.updatePlatformBindings(latest.id, { aws: { ...awsBinding(latest), imageUri: target.baseImage,
+      webImageUri: target.image === target.baseImage ? undefined : target.image, imageHasDockerfile: target.hasDockerfile } });
+    if (!saved || awsBinding(saved).imageUri !== target.baseImage
+      || (awsBinding(saved).webImageUri ?? awsBinding(saved).imageUri) !== target.image) {
+      return { success: false, status: 'pending', message: 'The service responded on the original image, but the restored environment binding could not be verified.' };
+    }
+    return { success: true, message: 'Verified the restored immutable image, original startup command and public readiness response.',
+      data: { imageUri: target.image, url: target.url, status: restored.health.status } };
+  } catch {
+    return { success: false, status: 'pending', message: 'The provider outcome is unknown. Inspect the serving release before retrying.' };
+  }
 }
 
 /**

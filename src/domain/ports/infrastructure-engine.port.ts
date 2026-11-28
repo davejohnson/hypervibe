@@ -182,6 +182,8 @@ export interface EngineReleaseResult {
   logs?: { command: 'hv_logs'; arguments: { project: string; env: string; source: 'release-command'; execution: string } };
   status: 'released' | 'failed' | 'unknown';
   imageUri?: string;
+  /** Seen on the provider's final workload read. Names alone cannot identify a restored target. */
+  releaseIdentity?: { serviceId: string; createdAt: string; configuration: string };
   /** Exact registered ECS revision, retained for current-release observations. */
   taskDefinitionArn?: string;
   url?: string;

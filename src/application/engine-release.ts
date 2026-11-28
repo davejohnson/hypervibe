@@ -82,7 +82,7 @@ export interface LocalCommitReleaseTarget {
  */
 export async function runLocalCommitRelease(params: {
   project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
-}, source: LocalCommitSource, selected: string[], target: LocalCommitReleaseTarget): Promise<
+}, source: LocalCommitSource & { hasDockerfile?: boolean }, selected: string[], target: LocalCommitReleaseTarget): Promise<
   { results: EngineReleaseResult[]; applyRunId: string; source: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }
 > {
   const environmentSpec = params.spec.environments[params.environmentName]!;
@@ -130,7 +130,13 @@ export async function runLocalCommitRelease(params: {
           name: action.resource.name, kind: String(action.metadata?.workloadKind), resource: String(action.metadata?.resource), image: imagesByService?.[action.resource.name] ?? image!,
         });
         results.push(result);
-        const data = { ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
+        const rollback = result.status === 'released' && result.releaseIdentity && result.health && result.health.status >= 200 && result.health.status < 300
+          && environmentSpec.deploy?.statelessRollback && typeof source.hasDockerfile === 'boolean' && result.url && image && result.imageUri ? {
+            version: 1, service: action.resource.name, provider: target.provider, ...result.releaseIdentity, url: result.url,
+            image: result.imageUri, baseImage: image, hasDockerfile: source.hasDockerfile,
+            commit: source.commitSha, specRevision: params.specRevision,
+          } : undefined;
+        const data = { ...(rollback ? { rollback } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
         if (result.status === 'released') return { success: true, message: result.message, data };
         return { success: false, ...(result.status === 'unknown' ? { status: 'pending' as const } : {}), message: result.message, error: result.message, data };
       } catch (error) {

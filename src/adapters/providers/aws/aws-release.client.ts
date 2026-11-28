@@ -1,3 +1,4 @@
+import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { isDeepStrictEqual } from 'node:util';
 import { awsImageBuildspec } from './aws-buildspec.js';
 import { healthCheckFailed } from '../../../domain/services/release-health.js';
@@ -176,6 +177,21 @@ async function imageFor(ecr: ECRClient, target: AwsReleaseTarget, tag: string): 
   }
 }
 
+/** Confirm each historical digest is still in this environment's own ECR repository. */
+export async function awsRollbackImagesAvailable(target: AwsReleaseTarget, images: string[]): Promise<boolean> {
+  const repository = registryUrl(target);
+  const digests = [...new Set(images)].map(image => {
+    const [scope, digest] = image.split('@');
+    return scope === repository && /^sha256:[a-f0-9]{64}$/.test(digest ?? '') ? digest : undefined;
+  });
+  if (!digests.every((digest): digest is string => Boolean(digest))) return false;
+  const client = new ECRClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
+  const result = await client.send(new DescribeImagesCommand({ registryId: target.accountId, repositoryName: target.prefix,
+    imageIds: digests.map(imageDigest => ({ imageDigest })) }), { abortSignal: AbortSignal.timeout(30_000) });
+  return !result.nextToken && result.imageDetails?.length === digests.length && digests.every(digest => result.imageDetails!.some(detail =>
+    detail.registryId === target.accountId && detail.repositoryName === target.prefix && detail.imageDigest === digest));
+}
+
 /** The ARN of an environment's web service: its cluster is named after the environment prefix. */
 export const awsWebServiceArn = (target: Pick<AwsReleaseTarget, 'region' | 'accountId' | 'prefix'>, resource: string): string =>
   resource.startsWith('arn:') ? resource : `arn:aws:ecs:${target.region}:${target.accountId}:service/${target.prefix}/${resource}`;
@@ -188,6 +204,17 @@ export function webServiceUrl(service: ECSExpressGatewayService | undefined): st
   return endpoint ? (/^https?:\/\//.test(endpoint) ? endpoint : `https://${endpoint}`) : undefined;
 }
 
+/** Provider revision IDs and images change on release. Compare the runtime settings separately, without exporting values. */
+function webRuntimeConfiguration(service: ECSExpressGatewayService): string | undefined {
+  if (service.activeConfigurations?.length !== 1) return;
+  const config = service.activeConfigurations[0]!;
+  if (!config.primaryContainer) return;
+  const { image: _image, ...container } = config.primaryContainer;
+  return canonicalJsonSha256({ container, executionRoleArn: config.executionRoleArn, taskRoleArn: config.taskRoleArn,
+    network: config.networkConfiguration, healthPath: config.healthCheckPath, cpu: config.cpu, memory: config.memory,
+    scaling: config.scalingTarget, ingress: config.ingressPaths });
+}
+
 const ROLLED_BACK = new Set(['ROLLBACK_REQUESTED', 'ROLLBACK_IN_PROGRESS', 'ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', 'STOP_REQUESTED', 'STOPPED']);
 
 /**
@@ -196,7 +223,8 @@ const ROLLED_BACK = new Set(['ROLLBACK_REQUESTED', 'ROLLBACK_IN_PROGRESS', 'ROLL
  * checks, and rolls the release back by itself if they fail. The release is
  * reported only when AWS confirms the rollout finished on the new image.
  */
-export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string): Promise<EngineReleaseResult> {
+export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string,
+  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; url: string; configuration: string }): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const serviceArn = awsWebServiceArn(target, resource);
   const read = async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
@@ -214,6 +242,23 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
     await new Promise((resolve) => setTimeout(resolve, pollMs));
     current = await read();
     if (current?.serviceArn !== serviceArn) return { service: name, status: 'unknown', message: 'AWS did not confirm the exact active web service before release.' };
+  }
+  if (recovery && !('record' in recovery)) {
+    const deployment = current.currentDeployment;
+    const history = deployment ? await ecs.send(new DescribeServiceDeploymentsCommand({ serviceDeploymentArns: [deployment] })) : undefined;
+    const prior = history?.serviceDeployments?.[0];
+    if (!deployment || history?.failures?.length || history?.serviceDeployments?.length !== 1 || prior?.serviceArn !== serviceArn
+      || prior.serviceDeploymentArn !== deployment || !['SUCCESSFUL', 'ROLLBACK_SUCCESSFUL'].includes(prior.status ?? '')) {
+      return { service: name, status: 'unknown', message: 'AWS could not confirm a completed rollout for this workload.' };
+    }
+    const active = current.activeConfigurations;
+    const container = active?.[0]?.primaryContainer;
+    if (current.serviceArn !== recovery.serviceId || current.createdAt?.toISOString() !== recovery.createdAt
+      || webRuntimeConfiguration(current) !== recovery.configuration || current.status?.statusCode !== 'ACTIVE' || webServiceUrl(current) !== recovery.url || active?.length !== 1
+      || !container || (container.image !== recovery.expectedImage && container.image !== imageUri)
+      || JSON.stringify(container.command ?? []) !== JSON.stringify(command)) {
+      return { service: name, status: 'unknown', message: 'The active workload, image, hostname or startup command changed before rollback.' };
+    }
   }
   if (!running(current)) {
     const configurations = current.activeConfigurations ?? [];
@@ -246,6 +291,10 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
   }
   const url = webServiceUrl(current);
   const result: EngineReleaseResult = { service: name, imageUri, status: 'released', message: `Released to ${name}.`, ...(url ? { url } : {}) };
+  const configuration = recovery ? webRuntimeConfiguration(current) : undefined;
+  if (configuration && current.createdAt && current.serviceArn === serviceArn && running(current)) {
+    result.releaseIdentity = { serviceId: serviceArn, createdAt: current.createdAt.toISOString(), configuration };
+  }
   if (!url) return result;
   try {
     const response = await fetchWithRetry(new URL(healthCheckPath, url), { redirect: 'manual', signal: AbortSignal.timeout(60_000) });
