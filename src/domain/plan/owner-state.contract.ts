@@ -17,7 +17,9 @@ export const ownerVaultSchema = z.discriminatedUnion('provider', [
 export type OwnerVault = z.infer<typeof ownerVaultSchema>;
 export type OwnerScope = z.infer<typeof ownerScopeSchema>;
 
-
-export const ownerEnrollmentSchema = z.object({
-  version: z.literal(1), scope: ownerScopeSchema, vault: ownerVaultSchema, checkpointDigest: z.string().regex(/^[a-f0-9]{64}$/),
-}).strict();
+export const ownerTargetSchema = z.discriminatedUnion('provider', [
+  z.object({provider:z.literal('aws'), account:z.string().regex(/^\d{12}$/), region:z.string().regex(/^[a-z]{2}-[a-z0-9-]+-\d+$/)}).strict(),
+  z.object({provider:z.literal('gcp'), project:z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/), region:z.string().regex(/^[a-z0-9-]{2,32}$/)}).strict(),
+  z.object({provider:z.literal('azure'), subscription:z.uuid(), tenant:z.uuid()}).strict(),
+]);
+export type OwnerTarget = z.infer<typeof ownerTargetSchema>;

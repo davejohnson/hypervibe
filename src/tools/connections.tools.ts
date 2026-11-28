@@ -194,6 +194,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       migrationSourceEnvironment: z.string().min(1).optional().describe('Existing source environment in the selected project for migration access preparation.'),
       purpose: z.string().max(160).optional().describe('action="connect": what Hypervibe will do with this access, as a short phrase that follows "so it can", for example "move staging.example.com to Google Cloud". Shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements" by environment or select the environment for setup guidance. For GCP bootstrap and prepare, this selects the declared hosting.gcpProjectId and default region. For connect, the environment appears on the connect page.'),
+      awsOwnerAccount: z.string().regex(/^\d{12}$/).optional().describe('Recover AWS access on an empty device: supply the account from the owner vault, project name and scope=GitHub owner/repository. The account alone authorizes no setup.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('provider="aws" action="connect": the exact accountId from the preview, passed only after the user approves its changes. action="remove-project": the exact account to remove Hypervibe\'s setup from.'),
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
@@ -236,7 +237,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         secretScopeAccess,
         purpose,
         environment,
-        awsAccountId,
+        awsAccountId, awsOwnerAccount,
         azureSubscriptionId,
         azureApproved,
         adminAuth,
@@ -386,12 +387,22 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
       const requestedAction = action ?? 'add';
       const connecting = requestedAction === 'connect' ? cloudEngineForConnection(provider) : undefined;
+      if (awsOwnerAccount && (provider !== 'aws' || requestedAction !== 'connect' || !projectRef || !scope ||
+        !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(scope) || !/^[a-zA-Z0-9_-]{1,128}$/.test(projectRef))) {
+        return commandError('VALIDATION', 'Connecting a replacement device requires provider="aws", action="connect", project, repository scope and the owner vault’s AWS account.');
+      }
       if (connecting?.connect) {
-        const { project: connectProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const { project: recordedProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const connectProject = recordedProject ?? (awsOwnerAccount && scope && projectRef ? {
+          id:'recover-owner-access', name:projectRef, defaultPlatform:'aws', policies:{}, gitRemoteUrl:'https://github.com/'+scope,
+          createdAt:new Date(0), updatedAt:new Date(0),
+        } : null);
+        if (awsOwnerAccount && recordedProject && parseGitHubRepoFromRemote(recordedProject.gitRemoteUrl)?.toLowerCase() !== scope?.toLowerCase())
+          return commandError('VALIDATION', 'The selected project and repository differ from the AWS owner scope.');
         if (!connectProject) return commandError('VALIDATION', `provider="${provider}" action="connect" needs the project (run it from the app repository or pass project).`, { next: ['hv_connections'] });
-        const specResult = new SpecStore().get(connectProject);
-        const step = await connecting.connect({ project: connectProject, ...(specResult ? { spec: specResult.spec } : {}),
-          input: { awsAccountId, azureSubscriptionId, azureApproved } });
+        const specResult = recordedProject ? new SpecStore().preview(connectProject) : undefined;
+        const step = await connecting.connect({ project: connectProject, ...(specResult ? { spec: specResult } : {}),
+          input: { awsAccountId, awsOwnerAccount, azureSubscriptionId, azureApproved } });
         if (step.status === 'invalid') return commandError('VALIDATION', step.message ?? 'The connection input is invalid.', { next: ['hv_connections'] });
         if (step.status === 'failed') return commandError('PROVIDER_ERROR', step.message ?? 'The connection did not complete.', { next: ['hv_connections'] });
         if (step.status === 'connected') return commandSuccess(step.result, { ...(step.next ? { next: step.next } : {}) });

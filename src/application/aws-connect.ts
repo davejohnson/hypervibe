@@ -39,6 +39,7 @@ export async function connectAws(params: {
   spec?: ProjectSpec;
   /** The exact account from a chat preview; present only after the person approves there. */
   approveAccountId?: string;
+  expectedOwnerAccount?: string;
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<AwsConnectResult> {
@@ -46,9 +47,17 @@ export async function connectAws(params: {
   const repo = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
-  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation);
+  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, params.expectedOwnerAccount);
   if (reused) return reused;
-  const planFor = (session: AwsSignInSession) => planAwsSetup(session, { project: params.project.name, region, ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}) });
+  const planFor = async (session: AwsSignInSession) => {
+    if (params.expectedOwnerAccount && session.accountId !== params.expectedOwnerAccount) throw new Error('This AWS sign-in belongs to a different account from the selected owner vault.');
+    const plan = await planAwsSetup(session, { project: params.project.name, region, ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}) });
+    if (params.expectedOwnerAccount) {
+      const change = plan.changes.find(row => row.id === 'local-user');
+      if (change) change.change = 'Save an access key for hypervibe-local on this computer. A new key uses one of the two AWS key slots and keeps the other computer’s key active.';
+    }
+    return plan;
+  };
   let finished: AwsConnectResult | undefined;
   const signedIn = await signInToAws({
     region, ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}), ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
@@ -92,12 +101,13 @@ export function awsConnectionScope(project: Pick<Project, 'name'>, repo?: string
  * change. Only when exactly one AWS account is connected (otherwise the person
  * picks by signing in to it) and its access is current for this Hypervibe.
  */
-async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false): Promise<AwsConnectResult | undefined> {
+async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, expectedAccount?: string): Promise<AwsConnectResult | undefined> {
   const secretStore = getSecretStore();
   const repository = new ConnectionRepository();
   const saved = repository.findAllByProvider('aws').filter((entry) => entry.status === 'verified').flatMap((connection) => {
     try { return [{ connection, credentials: AwsEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)) }]; } catch { return []; }
   });
+  if (expectedAccount && saved.some(row => row.credentials.accountId !== expectedAccount)) return undefined;
   const accounts = [...new Set(saved.map((entry) => entry.credentials.accountId))];
   if (accounts.length !== 1) return undefined;
   const accountId = accounts[0]!;
@@ -154,7 +164,7 @@ async function finishSetup(project: Project, session: AwsSignInSession, plan: Aw
 /** AWS's guided connection as one engine step; `input.awsAccountId` approves the previewed account. */
 export async function connectAwsStep(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep> {
   const accountId = typeof params.input.awsAccountId === 'string' ? params.input.awsAccountId : undefined;
-  const result = await connectAws({ project: params.project, ...(params.spec ? { spec: params.spec } : {}), ...(accountId ? { approveAccountId: accountId } : {}) });
+  const result = await connectAws({ project: params.project, ...(typeof params.input.awsOwnerAccount === 'string' ? {expectedOwnerAccount:params.input.awsOwnerAccount} : {}), ...(params.spec ? { spec: params.spec } : {}), ...(accountId ? { approveAccountId: accountId } : {}) });
   if (result.status === 'needs_approval') {
     return { status: 'needs_approval', result,
       hint: 'Show the user the account, region and each change in one short list, then ask them to approve. On approval call again with awsAccountId set to this accountId.',
