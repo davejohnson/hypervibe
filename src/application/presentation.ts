@@ -604,7 +604,8 @@ function logsPresentation(data: DataRecord): CommandPresentation {
     sections.push({ title: '🚀  DEPLOYMENTS', lines: deploymentRows(deployments) });
   } else if (source === 'request') {
     const events = arrayValue(data.events);
-    summary = plural(events.length, 'request event') + ' · App-reported delivery ' + (stringValue(data.delivery) ?? 'unknown');
+    summary = [plural(events.length, 'request event'), 'App-reported delivery ' + (stringValue(data.appReportedDelivery) ?? 'unknown'),
+      'Provider-confirmed delivery ' + (stringValue(data.delivery) ?? 'unknown')].join(' · ');
     const lines = events.slice(-25).flatMap(item => {
       const event = record(item);
       return event ? [[event.at, event.service, event.stage, 'attempt ' + event.attempt].join(' · ')] : [];
@@ -619,7 +620,7 @@ function logsPresentation(data: DataRecord): CommandPresentation {
 
   const details = genericLines(data, new Set([
     'source', 'provider', 'environment', 'service', 'deploymentStatus', 'deploymentId',
-    'count', 'logs', 'execution', 'buildLogs', 'lineCount', 'returnedLines', 'truncated', 'deployments', 'webhooks', ...(source === 'request' ? ['events', 'delivery'] : []),
+    'count', 'logs', 'execution', 'buildLogs', 'lineCount', 'returnedLines', 'truncated', 'deployments', 'webhooks', ...(source === 'request' ? ['events', 'appReportedDelivery', 'delivery'] : []),
   ]));
   if (details.length > 0) sections.push({ title: '📎  DETAILS', lines: details });
   return {

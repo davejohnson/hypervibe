@@ -63,6 +63,70 @@ async function makeClient() {
 }
 
 describe('hv_logs', () => {
+  it('keeps application delivery separate from a provider-confirmed receipt for the same request', async () => {
+    const project = new ProjectRepository().create({ name: 'receipt-trace', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/receipt-trace' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'production',
+      platformBindings: { provider: 'railway', services: { worker: { serviceId: 'worker-id' } } } });
+    new ConnectionRepository().create({ provider: 'sendgrid', scope: 'example/receipt-trace',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-project-key' }) });
+    const reference = 'b45ae515-422b-45e2-8aa5-60aaeb6f6c8f';
+    const other = '5ce8bb38-c7f3-4905-8501-b5aad65a2ad9';
+    const nonce = '9f34772a-bd77-4f21-8e21-70016fc2ff94';
+    const messageId = 'synthetic-full-message-id';
+    const markers = [`hv.trace ${other} sendgrid-receipt 1 other-message ${other}`, `hv.trace ${reference} delivered 2`];
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: { readProviderLogs: async () => ({
+      logs: markers.map((message, second) => ({ timestamp: new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString(), severity: 'info', message })),
+    }) } as never });
+    const args = { hv_reference: reference, hv_receipt_nonce: nonce, hv_project: project.name, hv_environment: 'production' };
+    const receipt = { sg_message_id: messageId, custom_args: args, to_email: 'recipient@example.test', status: 'delivered',
+      events: [{ event: 'delivered', timestamp: 1767225610, sg_message_id: messageId }] };
+    const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+      expect(url).toBe('https://api.sendgrid.com/v3/logs/' + messageId);
+      expect(init.method).toBe('GET');
+      return Response.json(receipt);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = await makeClient();
+    const lookup = (verifyReceipt?: boolean) => client.call('hv_logs', {
+      project: project.id, env: 'production', source: 'request', reference, ...(verifyReceipt && { verifyReceipt }),
+    });
+    try {
+      expect((await lookup()).data).toMatchObject({ delivery: 'unknown', appReportedDelivery: 'delivered' });
+      expect((await lookup(true)).data).toMatchObject({ delivery: 'unknown', receiptStatus: 'no_link' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      markers.push(`hv.trace ${reference} sendgrid-receipt 2 ${messageId} ${nonce}`);
+      expect((await lookup()).data.delivery).toBe('unknown');
+      expect(fetchMock).not.toHaveBeenCalled();
+      const linked = await lookup(true);
+      expect(linked.data).toMatchObject({ delivery: 'delivered', appReportedDelivery: 'delivered',
+        receipt: { provider: 'sendgrid', stage: 'delivered', at: '2026-01-01T00:00:10.000Z' } });
+      expect(JSON.stringify(linked)).not.toMatch(/synthetic-full-message-id|recipient@|other-message|9f34772a/);
+      receipt.status = 'processed';
+      receipt.events[0]!.event = 'processed';
+      expect((await lookup(true)).data).toMatchObject({ delivery: 'unknown', receipt: { stage: 'provider-accepted' } });
+      receipt.status = 'bounced';
+      receipt.events[0]!.event = 'bounce';
+      expect((await lookup(true)).data).toMatchObject({ delivery: 'delivery-failed', receipt: { stage: 'delivery-failed' } });
+      receipt.status = 'delivered';
+      receipt.events[0]!.event = 'delivered';
+      args.hv_reference = other;
+      expect((await lookup(true)).data).toMatchObject({ delivery: 'unknown', receiptStatus: 'unverified' });
+      args.hv_reference = reference;
+      args.hv_receipt_nonce = other;
+      expect((await lookup(true)).data.delivery).toBe('unknown');
+      args.hv_receipt_nonce = nonce;
+      args.hv_environment = 'staging';
+      expect((await lookup(true)).data.delivery).toBe('unknown');
+      args.hv_environment = 'production';
+      receipt.events.push({ event: 'bounce', timestamp: 1767225611, sg_message_id: messageId });
+      expect((await lookup(true)).data.delivery).toBe('unknown');
+      markers.push(`hv.trace ${reference} sendgrid-receipt 3 second-message ${nonce}`);
+      fetchMock.mockClear();
+      expect((await lookup(true)).data).toMatchObject({ delivery: 'unknown', receiptStatus: 'ambiguous' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally { await client.close(); }
+  });
+
   it('follows only the supplied support reference across a retry and preserves unknown delivery', async () => {
     const project = new ProjectRepository().create({ name: 'trace-test', defaultPlatform: 'railway' });
     const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'production',

@@ -228,7 +228,7 @@ infrastructure. Present the exact observed resources and mappings, then use its
 required confirmation. Do not use import as a repair shortcut that replaces
 accepted desired state, or as a way to perform read-only discovery.
 
-When the app supplies a support reference, use `hv_logs source="request"` with its exact project, environment and reference. Report the last observed step and any missing delivery evidence. The [request marker format](https://github.com/davejohnson/hypervibe/blob/main/docs/engine-diagnostics.md#trace-a-customer-request) explains how to carry the reference through queued work.
+When the app supplies a support reference, use `hv_logs source="request"` with its exact project, environment and reference. Use `verifyReceipt=true` to check a linked SendGrid message. Report the last observed step, app-reported delivery and provider-confirmed delivery separately. The [request marker format](https://github.com/davejohnson/hypervibe/blob/main/docs/engine-diagnostics.md#trace-a-customer-request) explains how to carry the reference through queued work and link a receipt.
 
 Keep diagnostics value-free. Configuration-key presence does not prove active
 usage, credential validity, monitoring access, or runtime health. A successful

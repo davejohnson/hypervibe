@@ -147,4 +147,12 @@ console.info(`hv.trace ${reference} received 1`);
 console.info(`hv.trace ${reference} queued 1`);
 ```
 
-Workers use the same reference and a positive attempt number. Supported stages are `received`, `queued`, `worker-started`, `worker-failed`, `worker-completed`, `provider-accepted`, `provider-rejected`, `delivered` and `delivery-failed`. Keep one reference per independently delivered operation. Record provider acceptance only after an acknowledgement. Record delivery only from a verified provider callback or receipt linked to the exact operation, using provider metadata or the application's stored receipt mapping. If that link is missing, delivery stays unknown. Keep customer details and message contents out of markers.
+Workers use the same reference and a positive attempt number. Supported stages are `received`, `queued`, `worker-started`, `worker-failed`, `worker-completed`, `provider-accepted`, `provider-rejected`, `delivered` and `delivery-failed`. Keep one reference per independently delivered operation. Record acceptance after an acknowledgement and app-reported delivery after observing a linked receipt. These markers populate `events` and `appReportedDelivery`. Keep customer details and message contents out of markers.
+
+For independent SendGrid verification, generate a fresh random UUID with `crypto.randomUUID()` for each send. Save that value with the operation. Include four string fields in the send's `custom_args`: `hv_reference` (the support reference), `hv_receipt_nonce` (the fresh UUID), `hv_project` and `hv_environment` (the exact Hypervibe names). When the app receives and validates SendGrid's signed Event Webhook, match its metadata to the saved operation and log the full event message ID:
+
+```js
+console.info(`hv.trace ${reference} sendgrid-receipt ${attempt} ${event.sg_message_id} ${nonce}`);
+```
+
+Run the same request lookup with `verifyReceipt=true`. Hypervibe reads at most one exact message. It reports the provider's timestamp and outcome only when the returned ID and metadata match and the timeline has consistent evidence. A missing link, competing receipts, denied access or an incomplete history leaves `delivery` unknown. A delivered event confirms acceptance by the recipient's mail server. The Mail Send response's `X-Message-ID` can differ from the full event ID. [SendGrid message timeline](https://www.twilio.com/docs/sendgrid/api-reference/email-logs/filter-messages-by-id)
