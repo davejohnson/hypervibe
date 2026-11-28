@@ -1,3 +1,4 @@
+import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
 import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
@@ -244,6 +245,7 @@ export const planRunDocumentSchema = z.object({
   /** Omitted by plans created before scoped planning; those remain full plans. */
   scope: z.enum([
     'full',
+    'repository',
     'secrets',
     'credentials',
     'api-policy',
@@ -299,6 +301,16 @@ export const planRunDocumentSchema = z.object({
     delegatedSecretVarsEncrypted: z.string().optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  if (document.scope === 'repository') {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewBlockers'];
+    const invalidAction = document.actions.some(action => action.resource.kind !== 'repo' || action.resource.provider !== 'github'
+      || action.resource.name !== action.metadata?.repository
+      || !(isGitHubInfrastructureAction(action) || isGitHubNativeSettingAction(action))
+      || (action.type !== 'noop' && !['github.infrastructure.sync', 'github.setting.sync'].includes(resolvePlanActionAuthority(action)?.capability ?? '')));
+    if (invalidAction || Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null) {
+      ctx.addIssue({ code: 'custom', message: 'A repository plan may contain only GitHub file publication and native repository settings.' });
+    }
+  }
   const bucketBackup = (document.engine as { bucketBackup?: unknown } | undefined)?.bucketBackup;
   if (document.scope === 'bucket-backups') {
     if (!validBucketBackupActions(bucketBackup, document.actions) || document.dns || document.overrides || document.inputRequired?.length

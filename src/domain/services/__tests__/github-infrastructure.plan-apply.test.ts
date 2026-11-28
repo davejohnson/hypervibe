@@ -139,7 +139,7 @@ describe('GitHub infrastructure plan/apply', () => {
       environments: { production: { hosting: { provider: 'railway' }, services: {} } } }, project.gitRemoteUrl, null));
   }
 
-  it('preserves a repository-owned Dependabot file and proposes only the new workflow and tracking file', async () => {
+  it('preserves a repository-owned Dependabot file and proposes the managed workflows, reviewer and tracking file', async () => {
     const spec = newGitHubProject();
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, path) =>
       path === '.github/dependabot.yml' ? 'version: 2\n# existing repository schedule' : null);
@@ -148,15 +148,16 @@ describe('GitHub infrastructure plan/apply', () => {
     expect(publication).toMatchObject({ type: 'update', verified: true, requiresConfirm: true, billable: true });
     expect(publication.metadata?.blockedReason).toBeUndefined();
     const files = publication.metadata?.desiredFiles as Array<{path: string; content: string}>;
-    expect(files.map(file => file.path)).toEqual(['.github/hypervibe/manifest.json', '.github/workflows/hypervibe-dependabot-patches.yml']);
-    expect(JSON.parse(files[0].content).files).toEqual([files[1].path]);
+    const paths = ['.github/hyperteam/backlog-review.mjs', '.github/workflows/hyperteam-backlog.yml', '.github/workflows/hypervibe-dependabot-patches.yml'];
+    expect(files.map(file => file.path)).toEqual([...paths, '.github/hypervibe/manifest.json'].sort());
+    expect(JSON.parse(files.find(file => file.path === '.github/hypervibe/manifest.json')!.content).files).toEqual(paths);
     expect(plan.warnings.join(' ')).toMatch(/existing Dependabot/);
   });
 
   it.each([false, true])('reconciles eligible settings for private=%s and verifies the reviewed changes', async privateRepo => {
     const spec = newGitHubProject();
     const github = GitHubAdapter.prototype;
-    const files = compileManagedGitHubFiles(spec.github!);
+    const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], REPOSITORY);
     vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, file) => files.find(f => f.path === file)?.content ?? null);
     vi.spyOn(github, 'listLabels').mockResolvedValue([]);
     const state = { default_branch: 'main', private: privateRepo, visibility: privateRepo ? 'private' as const : 'public' as const, delete_branch_on_merge: false, security_and_analysis: {
@@ -205,7 +206,7 @@ describe('GitHub infrastructure plan/apply', () => {
     const spec = newGitHubProject();
     spec.github!.security.secretScanning = true;
     const github = GitHubAdapter.prototype;
-    const files = compileManagedGitHubFiles(spec.github!);
+    const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], REPOSITORY);
     vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, name) => files.find(f => f.path === name)?.content ?? null);
     let enabled = false;
     vi.spyOn(github, 'getRepository').mockImplementation(async () => ({
@@ -226,7 +227,7 @@ describe('GitHub infrastructure plan/apply', () => {
   it('runs private CodeQL only within an enabled product and confirms the configured state', async () => {
     const spec = newGitHubProject();
     const github = GitHubAdapter.prototype;
-    const files = compileManagedGitHubFiles(spec.github!);
+    const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], REPOSITORY);
     vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, name) => files.find(f => f.path === name)?.content ?? null);
     vi.spyOn(github, 'getRepository').mockResolvedValue({ default_branch: 'main', private: true, visibility: 'private', delete_branch_on_merge: true,
       security_and_analysis: { code_security: { status: 'enabled' }, dependabot_security_updates: { status: 'enabled' } } });

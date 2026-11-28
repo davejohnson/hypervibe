@@ -396,6 +396,7 @@ describe('hv_spec', () => {
       expect(initialized.data.revision).toBe(1);
       const saved = JSON.parse(readFileSync(path.join(repoDir, '.hypervibe', 'spec.json'), 'utf8'));
       expect(saved.github).toMatchObject({
+        backlogReview:true,
         dependencies: { alerts: true, securityUpdates: true, autoMergePatches: true, majorVersionUpdates: false,
           versionUpdates: [{ ecosystem: 'npm' }, { ecosystem: 'github-actions' }] },
         security: { codeScanning: 'whenAvailable', secretScanning: 'whenAvailable', pushProtection: 'whenAvailable' },
@@ -1881,7 +1882,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(setup.ok).toBe(true);
     verifyConnection('github', {apiToken: 'fixture', login: 'davejohnson'});
     const current = await t.call('hv_spec', { project: name });
-    const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime);
+    const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime, [], 'davejohnson/' + name);
     const workflow = files.find(f => f.path === '.github/workflows/hypervibe-tests.yml')!;
     let live: string | Error = workflow.content.replace('hv_spec;', 'hv_spec_set;');
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, filePath) => {

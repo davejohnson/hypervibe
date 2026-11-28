@@ -1182,7 +1182,8 @@ export function unresolvedGitHubCheckRuntimeIssues(
 export function compileManagedGitHubFiles(
   github: GitHubSpec,
   projectRuntime?: ProjectRuntimeSpec,
-  databaseRestoreDrillFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = []
+  databaseRestoreDrillFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
+  repository = github.repository
 ): ManagedGitHubFile[] {
   const runtimeIssues = unresolvedGitHubCheckRuntimeIssues(github, projectRuntime);
   if (runtimeIssues.length > 0) {
@@ -1251,6 +1252,15 @@ export function compileManagedGitHubFiles(
         title: 'Dependabot patch merges', summary: 'Checks open Dependabot patches daily using GitHub Actions.',
         details: ['Merges signed patch updates on the default branch after its required checks and review rules pass.'],
       }));
+  }
+  if (github.backlogReview) {
+    if (!repository || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) throw new Error('The backlog review requires a GitHub repository.');
+    const review = { title: 'Daily backlog maintenance', summary: 'Closes completed and obsolete work and raises priority on aging, relevant issues.',
+      details: ['Runs on the default branch, records evidence on each changed item, and uses GitHub Actions runner time.'] };
+    const workflow = readFileSync(new URL('../../../templates/hyperteam/backlog.yml', import.meta.url), 'utf8').replace('{{REPOSITORY}}', repository);
+    files.push(managedFile('.github/workflows/hyperteam-backlog.yml', workflow, review));
+    files.push(managedFile('.github/hyperteam/backlog-review.mjs',
+      readFileSync(new URL('../../../templates/hyperteam/backlog-review.mjs', import.meta.url), 'utf8'), review));
   }
   for (const file of databaseRestoreDrillFiles) {
     files.push(managedFile(file.path, file.content, file.review));
@@ -1784,6 +1794,8 @@ export async function planGitHubInfrastructure(params: {
   spec: ProjectSpec;
   environmentName: string;
   suppliedSecretValues?: Record<string, string>;
+  /** Isolated repository file and settings reviews leave delegated secret operations to their own plan. */
+  includeDelegatedSecrets?: boolean;
   /** Explicit backup lifecycle only; ordinary repository changes preserve backup programs. */
   backupEnvironment?: string;
 }): Promise<{
@@ -1793,7 +1805,7 @@ export async function planGitHubInfrastructure(params: {
   inputRequired: DelegatedSecretInputRequirement[];
 }> {
   const plansInfrastructure = shouldPlanGitHubInfrastructure(params.spec, params.environmentName);
-  const plansDelegatedSecrets = shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
+  const plansDelegatedSecrets = params.includeDelegatedSecrets !== false && shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
   if (!plansInfrastructure && !plansDelegatedSecrets && !params.backupEnvironment) {
     return { actions: [], warnings: [], blocked: [], inputRequired: [] };
   }
@@ -1822,10 +1834,10 @@ export async function planGitHubInfrastructure(params: {
         listEnvironmentSecrets: async () => { throw new Error(adapterResult.error); },
       }
     : adapterResult.adapter;
-  const delegatedSecrets = await planGitHubDelegatedSecrets({
+  const delegatedSecrets = params.includeDelegatedSecrets !== false ? await planGitHubDelegatedSecrets({
     adapter: observationAdapter, ...parts, spec: params.spec, environmentName: params.environmentName, environment,
     suppliedValues: params.suppliedSecretValues ?? {},
-  });
+  }) : { actions: [], warnings: [], inputRequired: [] };
   if ('error' in adapterResult) {
     delegatedSecrets.actions = delegatedSecrets.actions.map(action => action.type === 'noop' ? action : {
       ...action, metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
@@ -1853,7 +1865,7 @@ export async function planGitHubInfrastructure(params: {
     };
   }
   const restoreDrills = compileDatabaseRestoreDrillFiles({ project: params.project, spec: params.spec });
-  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, restoreDrills.files);
+  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, restoreDrills.files, repository);
   if ('error' in adapterResult) {
     return {
       actions: [infrastructureAction({
@@ -1972,6 +1984,8 @@ export async function planGitHubInfrastructure(params: {
     : restoreDrillBlockedReason ?? backupPreservationBlockedReason ?? taskPrerequisites.blockedReason ?? (unownedFile ? 'github_repository_file_ownership_unknown' : undefined);
   const restoreDrillPaths = new Set(restoreDrills.files.map((file) => file.path));
   const taskWorkflowDrift = drift.some((path) => taskPrerequisites.paths.has(path));
+  const backlogWorkflowDrift = Boolean(githubSpec.backlogReview) && drift.some(path =>
+    path === '.github/workflows/hyperteam-backlog.yml' || path === '.github/hyperteam/backlog-review.mjs');
   const patchWorkflowDrift = drift.includes(PATCH_WORKFLOW) && files.some(file => file.path === PATCH_WORKFLOW);
   const publicationAction = infrastructureAction({
     repository,
@@ -1979,8 +1993,8 @@ export async function planGitHubInfrastructure(params: {
     type: drift.length > 0 || Boolean(infrastructureBlockedReason) ? 'update' : 'noop',
     verified,
     drift, fileDiff, reviewedFileHashes,
-    billable: !infrastructureBlockedReason && (patchWorkflowDrift || taskWorkflowDrift || drift.some((path) => restoreDrillPaths.has(path))),
-    requiresConfirm: !infrastructureBlockedReason && (taskWorkflowDrift || patchWorkflowDrift),
+    billable: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift || taskWorkflowDrift || drift.some((path) => restoreDrillPaths.has(path))),
+    requiresConfirm: !infrastructureBlockedReason && (backlogWorkflowDrift || taskWorkflowDrift || patchWorkflowDrift),
     preservedManagedPaths: [...deferredBackupPaths].sort(),
     ...(infrastructureBlockedReason ? { blockedReason: infrastructureBlockedReason } : {}),
   });

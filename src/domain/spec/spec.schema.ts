@@ -665,6 +665,8 @@ export const githubSpecSchema = z.object({
   enabled: z.boolean().default(true),
   /** GitHub repository owner/name. Defaults to the project gitRemoteUrl. */
   repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'repository must be owner/name').optional(),
+  /** Run autonomous daily issue and pull request maintenance. */
+  backlogReview: z.boolean().optional(),
   /** Environment whose hv_plan owns project-level GitHub infrastructure. */
   canonicalEnvironment: z.string().min(1).optional(),
   collaboration: githubCollaborationSpecSchema,
@@ -2517,7 +2519,7 @@ export const projectSpecSchema = z.object({
   }
   if (spec.github && spec.devops && (
     spec.devops.code.provider !== 'github' || spec.github.repository !== undefined || spec.github.canonicalEnvironment !== undefined
-    || (Object.keys(spec.github.actions).length > 0 || spec.github.dependencies.autoMergePatches === true)
+    || (Object.keys(spec.github.actions).length > 0 || spec.github.dependencies.autoMergePatches === true || spec.github.backlogReview === true)
       && spec.devops.ci?.provider !== 'github-actions'
   )) {
     ctx.addIssue({

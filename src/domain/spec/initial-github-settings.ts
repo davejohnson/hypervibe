@@ -30,6 +30,7 @@ export function initialGitHubSettings(input: unknown, remote: string | undefined
   const security = record(github?.security);
   const wantsAlerts = record(github?.dependencies)?.alerts !== false;
   return deepMergeSpec({ github: {
+    backlogReview: actionsSelected,
     collaboration: {
       ...(!github ? { issues: { enabled: false } } : {}),
       pullRequests: { ...(!github ? { requirePr: false } : {}), deleteBranchOnMerge: true },

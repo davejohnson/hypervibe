@@ -343,3 +343,11 @@ The former environment-level `environments.<env>.autofix` runtime repair agent
 has been removed. Existing specs that contain it fail validation with migration
 guidance instead of silently losing intent. Scheduled runtime-error alerts or a
 desktop error inbox can be added later as a separate desired-state capability.
+
+## Daily issue and pull request maintenance
+
+New GitHub Actions projects include `github.backlogReview`. Run `hv_plan scope="repository"` and review the proposed daily workflow and standalone, licensed Hyperteam reviewer. Apply the saved plan to open the repository infrastructure PR. Merging the generated files enables the schedule. Set the field to false to retire the managed files. Existing projects can opt in with `hv_spec`.
+
+The workflow checks current repository evidence, closes completed or obsolete work and applies priority labels to relevant issues and ready pull requests as they age. Each changed item has a reason, an evidence link and an undo instruction. The Actions run records completed changes for the daily email. Optionally configuring the repository Actions secret `HYPERTEAM_ANTHROPIC_API_KEY` allows bounded assessment of repository excerpts through that Anthropic account.
+
+The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/533eeb171bb0139d171ccbea3aab397ed27543b9). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.

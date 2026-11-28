@@ -1,0 +1,41 @@
+# Managed by Hypervibe. Generated from Hyperteam backlog --install.
+name: Backlog review
+on:
+  schedule:
+    - cron: '37 9 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+concurrency:
+  group: hyperteam-backlog-review
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.repository == '{{REPOSITORY}}' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/hyperteam/backlog-review.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Maintain open issues and pull requests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HYPERTEAM_ANTHROPIC_API_KEY: ${{ secrets.HYPERTEAM_ANTHROPIC_API_KEY }}
+        run: node .github/hyperteam/backlog-review.mjs
+      - name: Save completed changes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ runner.temp }}/hyperteam-backlog-actions-${{ github.run_id }}-${{ github.run_attempt }}.json
+          if-no-files-found: error
+          retention-days: 7
