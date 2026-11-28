@@ -1,5 +1,6 @@
 import { azureEnvironmentSpend } from '../../adapters/providers/azure/azure-environment-spend.js';
-import { awsBudgetSpend } from '../../adapters/providers/aws/aws-environment-spend.js';
+import { OrganizationsClient } from '@aws-sdk/client-organizations';
+import { awsBudgetAccountScope, awsBudgetSpend } from '../../adapters/providers/aws/aws-environment-spend.js';
 import { buildAwsConfiguration } from '../../adapters/providers/aws/tofu/aws-engine.config.js';
 import { buildCloudRunConfiguration } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { buildAzureEnvironmentConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
@@ -65,6 +66,20 @@ describe('environment-attributed provider billing', () => {
       { ...budget, CalculatedSpend: { ActualSpend: { Amount: '0', Unit: 'USD' } } }]) expect(awsBudgetSpend(other, aws.prefix, environmentId, aws.accountId, 'standalone', now).state).toBe('unknown');
   });
 
+  it('distinguishes a payer, member, standalone account and denied membership read', async () => {
+    const inactive = Object.assign(new Error(), { name: 'AWSOrganizationsNotInUseException' });
+    const denied = Object.assign(new Error(), { name: 'AccessDeniedException' });
+    const send = vi.spyOn(OrganizationsClient.prototype, 'send')
+      .mockResolvedValueOnce({ Organization: { MasterAccountId: aws.accountId } })
+      .mockResolvedValueOnce({ Organization: { MasterAccountId: '222233334444' } })
+      .mockRejectedValueOnce(inactive).mockRejectedValueOnce(denied);
+    try {
+      const credentials = { accessKeyId: 'example', secretAccessKey: 'synthetic', sessionToken: 'temporary' };
+      for (const result of ['payer', 'member', 'standalone', 'unknown']) {
+        await expect(awsBudgetAccountScope(aws.accountId, credentials)).resolves.toBe(result);
+      }
+    } finally { send.mockRestore(); }
+  });
   const access = { tenantId: 'tenant', subscriptionId: 'sub', resourceGroup: 'project', clientId: 'client', clientSecret: 'temporary-test-value' };
   const rows = [[20, 20260301, 'Compute', 'EUR'], [5, 20260310, 'Storage', 'EUR'], [25, 20260401, 'Storage', 'EUR'], [8, 20260410, 'Compute', 'EUR']];
   async function read(charges: unknown[][], properties: Record<string, unknown> = {}) {

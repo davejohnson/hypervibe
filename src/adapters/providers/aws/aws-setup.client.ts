@@ -233,7 +233,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const spendsAlreadyEnabled = await policyMatches(iam, deployArn, deployPolicyDocument(account, true));
   const spendWarnings = params.spendWarnings === true || spendsAlreadyEnabled === true;
   const deploy = spendWarnings ? spendsAlreadyEnabled : await policyMatches(iam, deployArn, deployPolicyDocument(account));
-  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes creating, changing and removing hv-budget-* email warnings in this account" : ""}` });
+  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}` });
   const webRole = await webInfrastructureRoleReady(iam);
   changes.push({ id: 'web-infrastructure-role', state: webRole === undefined ? 'create' : webRole ? 'ok' : 'update',
     change: `Role ${AWS_WEB_INFRASTRUCTURE_ROLE}: lets Amazon ECS (and nothing else) manage the load balancer, HTTPS certificate and scaling of your web services` });
