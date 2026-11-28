@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { withRollbackSchemaFixture } from './rollback-schema.fixture.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -158,11 +159,21 @@ it.each([undefined, 'node start.js'])('rehearses a previous immutable release th
     expect(writes).toEqual([newer, original, newer]);
     if ('blocked' in failed) throw new Error(failed.blocked);
     expect(await commands.execute('hv_rollback', { ...args, toRunId: failed.applyRunId })).toMatchObject({ ok: false });
-    new ProjectSpecRepository().insert(project.id, 3, { ...raw, environments: { testing: { ...raw.environments.testing, database: { provider: 'rds' } } } });
-    expect(await commands.execute('hv_rollback', args)).toMatchObject({ ok: false, error: { message: expect.stringContaining('schema compatibility') } });
-    expect(writes).toEqual([newer, original, newer]);
+    await withRollbackSchemaFixture(new URL(url).hostname, () => serving === original ? 'A' : 'B', async ({ record, read, migrate }) => {
+      expect(await read()).toEqual({ status: 200, release: 'A', record });
+      await migrate();
+      expect(await read()).toEqual({ status: 503, release: 'A', record: null });
+      expect(await release(newer, '4')).toMatchObject({ results: [{ status: 'released' }] });
+      const before = await read();
+      expect(before).toEqual({ status: 200, release: 'B', record });
+      const writesBeforeRollback = [...writes];
+      new ProjectSpecRepository().insert(project.id, 3, { ...raw, environments: { testing: { ...raw.environments.testing, database: { provider: 'rds' } } } });
+      expect(await commands.execute('hv_rollback', args)).toMatchObject({ ok: false, error: { message: expect.stringContaining('schema compatibility') } });
+      expect(writes).toEqual(writesBeforeRollback);
+      expect(await read()).toEqual(before);
+    });
   } finally {
     vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance();
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 60_000);
