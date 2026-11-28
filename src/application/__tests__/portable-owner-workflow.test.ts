@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { SqliteAdapter, initializeDatabase } from '../../adapters/db/sqlite.adapter.js';
@@ -37,7 +38,15 @@ function device(dir: string, workspace = dir) {
 it('enrolls through plan and apply, restores the exact checkpoint with the first machine offline, and refreshes stale devices before their next write',async()=>{
   const source=folder(), target=folder(), remote=path.join(folder(),'owner.tfstate');
   vi.spyOn(access,'verifyOwnerVault').mockResolvedValue({scope,auth:{env:{},redact:[]},nativeId:'immutable-owner-id',principal:'owner',principalId:'identity'});
-  vi.spyOn(journals,'ownerJournalSettings').mockReturnValue({backend:{local:{path:remote}},encryption:encryptionEnvironment('only-the-fixture-backend-knows-this-key').TF_ENCRYPTION!});
+  // A random test key stands in for the cloud KMS key. Both devices use real encrypted state and plans.
+  const journalEncryption = [
+    'key_provider "pbkdf2" "fixture" {', `  passphrase = "${randomBytes(32).toString('hex')}"`,
+    '  iterations = 200000', '}',
+    'method "aes_gcm" "fixture" { keys = key_provider.pbkdf2.fixture }',
+    'state {', '  method = method.aes_gcm.fixture', '  enforced = true', '}',
+    'plan {', '  method = method.aes_gcm.fixture', '  enforced = true', '}',
+  ].join('\n');
+  vi.spyOn(journals, 'ownerJournalSettings').mockReturnValue({backend: {local: {path: remote}}, encryption: journalEncryption});
   const checkout=folder();
   execFileSync('git',['init','--quiet','-b','main'],{cwd:checkout});
   execFileSync('git',['remote','add','origin','https://github.com/'+scope.repository],{cwd:checkout});
@@ -75,7 +84,7 @@ it('enrolls through plan and apply, restores the exact checkpoint with the first
   expect(enroll,enroll.error?.message).toMatchObject({ok:true,data:{confirmActions:['owner-state:enroll:site']}});
   const review=enroll.data as {planId:string;confirmActions:string[]};
   const applied=await a.call('hv_apply',{project:'site',planId:review.planId,confirmActions:review.confirmActions});
-  expect(applied,JSON.stringify(applied)).toMatchObject({ok:true});
+  expect(applied,JSON.stringify(applied)).toMatchObject({ok:true,data:{applied:true}});
   const locator=JSON.parse(fs.readFileSync(path.join(checkout,'.hypervibe','owner.json'),'utf8'));
   expect(Object.keys(locator).sort()).toEqual(['nativeId','scope','vault','version']);
   const offline=source+'-offline', offlineCheckout=checkout+'-offline';
@@ -123,4 +132,4 @@ it('enrolls through plan and apply, restores the exact checkpoint with the first
   const next=await back.call('hv_spec',{project:'site',spec:{environments:{production:{envVars:{APP_MODE:'refreshed'}}}}});
   expect(next,JSON.stringify(next)).toMatchObject({ok:true});
   await restore(device(target));
-},180_000);
+}, 360_000);
