@@ -228,6 +228,8 @@ infrastructure. Present the exact observed resources and mappings, then use its
 required confirmation. Do not use import as a repair shortcut that replaces
 accepted desired state, or as a way to perform read-only discovery.
 
+When the app supplies a support reference, use `hv_trace` with its exact project, environment and reference. Report the last observed step and any missing delivery evidence. The [request marker format](../../../docs/engine-diagnostics.md#trace-a-customer-request) explains how to carry the reference through queued work.
+
 Keep diagnostics value-free. Configuration-key presence does not prove active
 usage, credential validity, monitoring access, or runtime health. A successful
 administrative database connection does not prove the application uses the same

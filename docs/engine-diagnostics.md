@@ -133,3 +133,18 @@ To retire the observer, remove the environment’s `runtimeObservation` option
 with `hv_spec`, then run the same infrastructure review and apply. Commit the
 updated bindings and removal of the generated workflow. The shared AWS and
 Azure owner permissions stay available for other enrolled environments.
+
+## Trace a customer request
+
+Run `hv_trace` with the project, environment and support reference. The command searches the latest 500 log entries per bound service. The result contains timestamps, service names, stages and attempt numbers. A service whose logs could not be read is marked unavailable.
+
+To instrument an app, generate a random UUID for each incoming operation and give the customer that reference. Carry it in the queued message across retries. Log a single line when an event actually happens, for example:
+
+```js
+const reference = crypto.randomUUID();
+console.info(`hv.trace ${reference} received 1`);
+// Include reference in the queued work. After the queue acknowledges the write:
+console.info(`hv.trace ${reference} queued 1`);
+```
+
+Workers use the same reference and a positive attempt number. Supported stages are `received`, `queued`, `worker-started`, `worker-failed`, `worker-completed`, `provider-accepted`, `provider-rejected`, `delivered` and `delivery-failed`. Keep one reference per independently delivered operation. Record provider acceptance only after an acknowledgement. Record delivery only from a verified provider callback or receipt linked to the exact operation, using provider metadata or the application's stored receipt mapping. If that link is missing, delivery stays unknown. Keep customer details and message contents out of markers.

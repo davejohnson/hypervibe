@@ -1,3 +1,4 @@
+import { traceRequest } from '../application/request-trace.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
@@ -92,6 +93,12 @@ async function readProviderLogs<T>(
 }
 
 export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: CommandContext): void {
+  commands.register('hv_trace', 'Follow an app-supplied support reference through the bound services of one environment.',
+    { project: z.string().min(1), env: z.string().min(1), reference: z.uuid().toLowerCase() },
+    wrapCommandHandler(async ({ project: ref, env, reference }) => {
+      const project = ctx.resolveProjectOrThrow({ project: ref, readOnly: true });
+      return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference));
+    }));
   const emailLogEvidence = providerRegistry.getMetadata('sendgrid')?.maturity?.integration?.emailLogs?.summary;
   commands.register(
     'hv_logs',

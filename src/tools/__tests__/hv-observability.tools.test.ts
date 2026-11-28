@@ -59,6 +59,31 @@ async function makeClient() {
 }
 
 describe('hv_logs', () => {
+  it('follows only the supplied support reference across a retry and preserves unknown delivery', async () => {
+    const project = new ProjectRepository().create({ name: 'trace-test', defaultPlatform: 'railway' });
+    const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'production',
+      platformBindings: { provider: 'railway', services: { web: { serviceId: 'w' }, worker: { serviceId: 'j' } } } });
+    const reference = 'b45ae515-422b-45e2-8aa5-60aaeb6f6c8f';
+    const other = '5ce8bb38-c7f3-4905-8501-b5aad65a2ad9';
+    const readProviderLogs = vi.fn(async ({ serviceName, environment: scope }) => {
+      expect(scope.id).toBe(environment.id);
+      const rows = serviceName === 'web' ? [[reference, 'received', 1], [other, 'received', 1], [reference, 'queued', 1]] :
+        [[reference, 'worker-failed', 1], [reference, 'worker-started', 2], [other, 'delivered', 1],
+          [reference, 'provider-accepted', 2], [reference, 'delivered sensitive@example.test', 2]];
+      return { logs: rows.map(([id, stage, attempt], i) => ({ timestamp: new Date(Date.UTC(2026, 0, 1, 1, serviceName === 'web' ? 1 : 2, i)).toISOString(),
+        severity: 'info', message: ['hv.trace', id, stage, attempt].join(' ') })) };
+    });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: { readProviderLogs } as never });
+    const client = await makeClient();
+    try {
+      const result = await client.call('hv_trace', { project: project.id, env: 'production', reference });
+      expect(result.data.events.map((e: { stage: string }) => e.stage)).toEqual(['received', 'queued', 'worker-failed', 'worker-started', 'provider-accepted']);
+      expect(result.data.lastObserved).toMatchObject({ stage: 'provider-accepted', attempt: 2 });
+      expect(result.data.delivery).toBe('unknown');
+      expect(JSON.stringify(result.data)).not.toContain('sensitive@example.test');
+      expect(JSON.stringify(result.data)).not.toContain(other);
+    } finally { await client.close(); }
+  });
   it('keeps the reviewed email provider roster explicit for delivery diagnostics', () => {
     expect(providerRegistry.getByCategory('email').map((provider) => provider.metadata.name).sort()).toEqual(['sendgrid']);
   });
