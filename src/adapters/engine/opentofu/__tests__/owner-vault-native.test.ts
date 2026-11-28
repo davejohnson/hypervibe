@@ -7,7 +7,7 @@ import { expect, it, vi } from 'vitest';
 import { OpenTofuEngine } from '../engine.js';
 import { ensureEngineBinary } from '../install.js';
 import type { EngineStateIdentity } from '../../../../domain/ports/infrastructure-engine.port.js';
-import { azureOwnerBackend, buildAzureOwnerVault, exactAzureOwnerDeployment } from '../../../../application/azure-owner-vault-setup.js';
+import { azureOwnerBackend, buildAzureOwnerVault, exactAzureOwnerDeployment } from '../../../providers/azure/tofu/azure-owner-vault.js';
 import { planOwnerVaultSetup, applyOwnerVaultSetup } from '../../../../application/owner-vault-setup.js';
 import * as azureSetup from '../../../../application/azure-owner-vault-setup.js';
 import * as vaultAccess from '../../../../application/owner-vault-access.js';

@@ -28,7 +28,9 @@ export function buildAwsOwnerVault(setup: AwsVaultSetup): EngineConfiguration {
       Condition: { ArnNotEquals: { 'aws:PrincipalArn': principal } } },
   ] };
   const resource = {
-    aws_kms_key: { owner: { description: 'Hypervibe owner journal', enable_key_rotation: true, tags, policy: JSON.stringify(keyPolicy), lifecycle: protect } },
+    aws_kms_key: { owner: { description: 'Hypervibe owner journal', enable_key_rotation: true, tags, policy: JSON.stringify(keyPolicy), lifecycle: protect,
+      // A partial apply must leave the deterministic bucket visible before AWS can allocate a new key ID.
+      depends_on: ['aws_s3_bucket_versioning.owner', 'aws_s3_bucket_public_access_block.owner'] } },
     aws_kms_alias: { owner: { name: alias, target_key_id: '${aws_kms_key.owner.key_id}', lifecycle: protect } },
     aws_s3_bucket: { owner: { bucket, force_destroy: false, tags, lifecycle: protect } },
     aws_s3_bucket_versioning: { owner: { bucket: bucketRef, versioning_configuration: [{ status: 'Enabled' }] } },

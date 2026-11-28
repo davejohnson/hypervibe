@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildAwsOwnerVault } from '../../adapters/providers/aws/tofu/aws-owner-vault.js';
-import { buildAzureOwnerVault, exactAzureOwnerDeployment, locateAzureOwnerVault } from '../azure-owner-vault-setup.js';
+import { buildAzureOwnerVault, exactAzureOwnerDeployment, locateAzureOwnerVault } from '../../adapters/providers/azure/tofu/azure-owner-vault.js';
 import { exactVaultCreates } from '../owner-vault-setup.js';
 import type { OwnerVault } from '../../domain/plan/owner-state.contract.js';
 
@@ -55,6 +55,7 @@ describe('owner storage setup', () => {
     const principal = 'arn:aws:iam::123456789012:user/hypervibe/hypervibe-local';
     const cfg = buildAwsOwnerVault({account:'123456789012',region:'us-east-1',bucket:'hv-owner-project',alias:'alias/hv-owner-example',marker,principal});
     const file = cfg.files['owner.tf.json'] as {resource:{aws_s3_bucket_policy:{owner:{policy:string}},aws_kms_key:{owner:{policy:string}}}};
+    expect(file.resource.aws_kms_key.owner).toMatchObject({ depends_on: expect.arrayContaining(['aws_s3_bucket_versioning.owner']) });
     const policies = [file.resource.aws_s3_bucket_policy.owner,file.resource.aws_kms_key.owner].map(x=>JSON.parse(x.policy).Statement);
     for (const statements of policies) expect(statements.find((row: {Effect:string})=>row.Effect === 'Deny')).toMatchObject({ Principal:'*',Condition:{ArnNotEquals:{'aws:PrincipalArn':principal}} });
     expect(policies[0].find((row: {Effect:string})=>row.Effect==='Deny').Action).toContain('s3:Delete*');
