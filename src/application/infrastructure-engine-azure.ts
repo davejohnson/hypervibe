@@ -32,7 +32,7 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
@@ -499,28 +499,42 @@ function initializesAzureWorkload(actions: PlanAction[]): boolean {
   return actions.some(action => action.id.startsWith('service:') && (action.type === 'create' || action.type === 'replace'));
 }
 
+/** The spec selects releases. Previously applied workloads also count when deciding whether an image can seed new services. */
+export function azureImageWorkloads(context: AzureEngineContext, services: EnvironmentSpec['services']) {
+  const group = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.App`;
+  const target = (name: string, kind: string, originalHostname?: string) => {
+    const type = kind === 'cron' ? 'jobs' : 'containerApps';
+    return { name, kind, originalHostname, id: `${group}/${type}/${azureResourceName(context.prefix, name, context.legacyNames)}` };
+  };
+  const desired = Object.fromEntries(Object.entries(services).map(([name, service]) => [name, target(name, service.workloadKind ?? 'web')]));
+  const known = new Map(Object.values(desired).map(workload => [workload.id, workload]));
+  const retained = context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined;
+  for (const [name, saved] of Object.entries(retained ?? {})) {
+    const hostname = saved.url?.match(/^https:\/\/([a-z0-9.-]+)\/?$/i)?.[1];
+    const workload = target(name, saved.workloadKind ?? desired[name]?.kind ?? 'web', hostname);
+    if (saved.serviceId?.toLowerCase() !== workload.id.toLowerCase()
+      || saved.resourceType !== (workload.kind === 'cron' ? 'container-job' : 'container-app') || (saved.url && !hostname)) {
+      return { blocked: `The retained Azure binding for ${name} does not match this workload. Run hv_plan and review the binding before deploying.` } as const;
+    }
+    known.set(workload.id, workload);
+  }
+  return { desired, known } as const;
+}
+
 async function azureWorkloadImageBlocker(ctx: CommandContext, context: AzureEngineContext, spec: ProjectSpec, actions: PlanAction[]): Promise<string | undefined> {
   const binding = azureBinding(context.environment);
   const image = binding.image;
   if (!image || binding.imageEvidence === 'release' || binding.imageEvidence === 'bootstrap'
     || !initializesAzureWorkload(actions)) return;
   const desired = spec.environments[context.environmentName]!.services;
-  const retained = (context.environment.platformBindings as { services?: Record<string, EngineWorkloadBinding> }).services ?? {};
   const blocked = 'The saved Azure image has an incomplete web release. Run hv_deploy with a healthy commit, selecting the existing services, before creating or replacing workloads.';
   if (binding.imageEvidence === 'unverified') return blocked;
 
-  // A new spec can remove the web app that actually received the old release. Retained state identifies it until apply.
+  const workloads = azureImageWorkloads(context, desired);
+  if (workloads.blocked) return workloads.blocked;
   let found = false;
-  for (const name of new Set([...Object.keys(retained), ...Object.keys(desired)])) {
-    const saved = retained[name];
+  for (const { id, name, kind, originalHostname } of workloads.known.values()) {
     const service = desired[name];
-    const kind = saved?.workloadKind ?? service?.workloadKind ?? 'web';
-    const resource = azureResourceName(context.prefix, name, context.legacyNames);
-    const type = kind === 'cron' ? 'jobs' : 'containerApps';
-    const id = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.App/${type}/${resource}`;
-    if (saved && (saved.serviceId?.toLowerCase() !== id.toLowerCase() || saved.resourceType !== (kind === 'cron' ? 'container-job' : 'container-app'))) return blocked;
-    const originalHostname = saved?.url?.match(/^https:\/\/([a-z0-9.-]+)\/?$/i)?.[1];
-    if (saved?.url && !originalHostname) return blocked;
     const state = await inspectAzureWorkloadImage(context.tokens, { id, name, image, web: kind === 'web', originalHostname,
       strictHealth: service ? strictHealthCheck(service) : true, healthCheckPath: service?.healthCheckPath }).catch(() => 'unknown');
     if (state === 'unknown') return blocked;

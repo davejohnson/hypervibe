@@ -341,7 +341,8 @@ $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
     the HTTP check. Azure must report that revision healthy.
   - A manual build supplies a candidate image. The first build can initialize new
     workloads. After that, the environment advances its image for new workloads
-    only after the entire release succeeds. Each successful web release also
+    only after the entire release succeeds. Workloads removed from the spec
+    still count until Azure confirms their absence. Each successful web release
     records its hostname, revision, digest and commit.
   - On failure, the release reports the observed route and HTTP result when
     available. An unreadable route remains unknown. The last verified release
@@ -351,8 +352,10 @@ $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
     the saved image against current and previously recorded workloads, including
     a web app the new spec removes. With all known workloads absent, it
     requires a matching first-build receipt. Unchanged workloads need no new
-    release. Scheduled job updates must also reach the requested image in Azure
-    before the environment advances.
+    release. For a worker, manual releases, CI releases and checks on older
+    images verify the requested image on the same active, healthy revision.
+    A scheduled job must finish provisioning with the requested image.
+    [Azure Container Apps revision lifecycle](https://learn.microsoft.com/en-us/azure/container-apps/revisions#lifecycle)
 - **Names.** The server, registry, storage account and Key Vault names are global, so
   each gets a 6-character suffix from the subscription and project or environment.
   Plain environment values are written as literals (`${` and `%{` escaped).

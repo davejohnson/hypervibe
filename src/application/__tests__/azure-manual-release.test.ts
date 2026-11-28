@@ -272,3 +272,40 @@ it('can verify an older worker-only seed without requiring public web ingress', 
   expect(f.state.hosts).toEqual([]);
   expect(f.state.patches).toBe(0);
 });
+
+it('requires every retained workload to be absent before building a first image', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId } },
+  });
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  commit('replacement worker');
+  await expect(f.run()).rejects.toThrow(/absent/i);
+  expect(f.build).not.toHaveBeenCalled();
+  expect(f.binding().image).toBe(a);
+  f.state.exists = false;
+  await f.run();
+  expect(f.binding()).toMatchObject({ image: b, imageEvidence: 'bootstrap' });
+});
+
+it('verifies the applied hostname on the first release after an upgrade', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId, url: 'https://original.azurecontainerapps.io' } },
+  });
+  commit('new web version');
+  expect(await f.run()).toMatchObject({ status: 'unknown' });
+  expect(f.state.patches).toBe(0);
+  expect(f.binding()).toMatchObject({ image: a, imageEvidence: 'unverified' });
+});
+
+it('does not advance the environment image after releasing only the desired services while a retained job exists', async () => {
+  const f = fixture(true);
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    services: { nightly: { workloadKind: 'cron', resourceType: 'container-job', serviceId: jobId } },
+  });
+  delete f.spec.environments.testing!.services.nightly;
+  commit('new web version');
+  expect(await f.run()).toMatchObject({ status: 'released' });
+  expect(f.binding()).toMatchObject({ image: a, verifiedWebReleases: { web: { image: b } } });
+});

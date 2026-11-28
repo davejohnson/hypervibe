@@ -164,17 +164,18 @@ function replaceCommitted(f: ReturnType<typeof fixture>, rawSpec: any, binding: 
   const sha = execFileSync('git', ['-C', directory, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   return { ...f, rawSpec, bindings, binding, github: { ...f.github, sha } };
 }
-it.each(['ready', 'web-ready', 'web-private', 'worker-ready', 'registry-403', 'registry-404', 'registry-owner', 'registry-abac', 'registry-unknown-mode', 'task-404'])('requires exact Azure dedicated registry/task/workload IDs before a federated build: %s', async (condition) => {
+it.each(['ready', 'web-ready', 'web-private', 'web-moved', 'web-no-health-path', 'worker-ready', 'registry-403', 'registry-404', 'registry-owner', 'registry-abac', 'registry-unknown-mode', 'task-404'])('requires exact Azure dedicated registry/task/workload IDs before a federated build: %s', async (condition) => {
   const { azureCiRegistry } = await import('../../adapters/providers/azure/azure-ci-registry.js');
   const base = fixture(); const subscriptionId = '11111111-1111-4111-8111-111111111111'; const resourceGroup = 'hv-app';
   const registry = azureCiRegistry({ subscriptionId, resourceGroup, environmentId: 'env1' });
   const group = `/subscriptions/${subscriptionId}/resourceGroups/${resourceGroup}`;
-  const kind = condition === 'web-ready' || condition === 'web-private' ? 'web' : condition === 'worker-ready' ? 'worker' : 'cron';
+  const kind = condition.startsWith('web-') ? 'web' : condition === 'worker-ready' ? 'worker' : 'cron';
   const serviceId = `${group}/providers/Microsoft.App/${kind === 'cron' ? 'jobs' : 'containerApps'}/${prefix}-nightly`; const managedEnvironmentId = `${group}/providers/Microsoft.App/managedEnvironments/${prefix}-apps`;
   const binding = { ...base.binding, provider: 'azure', region: 'northeurope', aws: undefined,
     azure: { subscriptionId, resourceGroup, tenantId: subscriptionId, clientId: '22222222-2222-4222-8222-222222222222', registryId: registry.id, registryLoginServer: registry.loginServer, buildTaskId: `${registry.id}/tasks/${prefix}-images` },
     services: { nightly: { serviceId, workloadKind: kind, resourceType: kind === 'cron' ? 'container-job' : 'container-app', region: 'northeurope', managedEnvironmentId } } };
-  const rawSpec = { ...base.rawSpec, environments: { preview: { hosting: { provider: 'azure', region: 'northeurope' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { nightly: { workloadKind: kind, ...(kind === 'cron' ? { cronSchedule: '0 1 * * *' } : kind === 'web' ? { public: condition !== 'web-private', healthCheckPath: '/health' } : {}), startCommand: 'npm run nightly' } } } } };
+  const webSettings = { public: condition !== 'web-private', ...(condition !== 'web-no-health-path' ? { healthCheckPath: '/health' } : {}) };
+  const rawSpec = { ...base.rawSpec, environments: { preview: { hosting: { provider: 'azure', region: 'northeurope' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { nightly: { workloadKind: kind, ...(kind === 'cron' ? { cronSchedule: '0 1 * * *' } : kind === 'web' ? webSettings : {}), startCommand: 'npm run nightly' } } } } };
   const f = replaceCommitted(base, rawSpec, binding); const calls: Array<{ method: string; url: string; body: any }> = []; let image = 'old';
   vi.stubGlobal('fetch', vi.fn(async (raw: string | URL, init: RequestInit = {}) => {
     const url = String(raw); const method = init.method ?? 'GET'; const text = String(init.body ?? ''); const body = text.startsWith('{') ? JSON.parse(text) : text; calls.push({ method, url, body });
@@ -187,15 +188,22 @@ it.each(['ready', 'web-ready', 'web-private', 'worker-ready', 'registry-403', 'r
     if (url.includes('/scheduleRun?')) return Response.json({ name: 'run1', properties: { runId: 'run1' } });
     if (url.includes('/runs/run1?')) return Response.json({ id: `${registry.id}/runs/run1`, properties: { status: 'Succeeded', outputImages: [{ repository: 'app', tag: f.github.sha, digest }] } });
     if (url === 'https://app.example/health') return new Response('ok', { status: condition === 'web-private' ? 403 : 200 });
+    if (url === 'https://app.example/') return new Response('not found', { status: 404 });
     if (url.includes('/revisions/')) return Response.json({ id: `${serviceId}/revisions/current-2`, properties: { active: true, healthState: 'Healthy', provisioningState: 'Provisioned', template: { containers: [{ name: 'app', image }] } } });
     if (url.includes(serviceId)) {
       if (method === 'PATCH') { image = body.properties.template.containers[0].image; return Response.json({ id: serviceId }, { status: 202 }); }
       const revision = image === 'old' ? 'current-1' : 'current-2';
-      return Response.json({ id: serviceId, location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: 'app.example' } }, template: { containers: [{ name: 'app', image, env: [{ name: 'UNCHANGED', secretRef: 'private-ref' }] }] } } });
+      const moved = condition === 'web-moved' && calls.some(call => call.url === 'https://app.example/health');
+      return Response.json({ id: serviceId, location: 'northeurope', properties: { environmentId: moved ? managedEnvironmentId + '-other' : managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: 'app.example' } }, template: { containers: [{ name: 'app', image, env: [{ name: 'UNCHANGED', secretRef: 'private-ref' }] }] } } });
     }
     throw new Error('Unexpected Azure operation');
   }));
   const result = await executeEngineCiRelease(f);
+  if (condition === 'web-moved' || condition === 'web-no-health-path') {
+    expect(result.status).toBe(condition === 'web-moved' ? 'unknown' : 'failed');
+    expect(calls.some(call => call.url.startsWith('https://app.example/'))).toBe(true);
+    return;
+  }
   if (!['ready', 'web-ready', 'worker-ready'].includes(condition)) {
     if (condition === 'web-private') expect(calls).toEqual([]);
     expect(result.status).toBe('blocked'); expect(calls.some((r) => r.url.includes('listBuildSourceUploadUrl') || r.url.includes('scheduleRun') || r.method === 'PATCH')).toBe(false);

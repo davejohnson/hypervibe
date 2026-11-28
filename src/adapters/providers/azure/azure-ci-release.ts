@@ -1,11 +1,10 @@
-import { strictHealthCheck } from '../../../domain/services/release-health.js';
 import { azureCiRegistry } from './azure-ci-registry.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../../../domain/ports/engine-ci.port.js';
 import type { EngineCiBinding } from '../../../domain/spec/engine-ci-binding.js';
 import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
 import { AzureCiTokens } from './azure-ci-auth.js';
 import { ARM, AZURE_SCOPES, azureRest } from './azure-ops.client.js';
-import { APPS_API, AZURE_DOCKERFILE, azureReleaseDockerfile, buildWithAcrTasks, releaseAzureApp, releaseAzureJob, runsImage } from './azure-release.client.js';
+import { APPS_API, AZURE_DOCKERFILE, azureReleaseDockerfile, buildWithAcrTasks, releaseAzureApp, releaseAzureJob } from './azure-release.client.js';
 
 export async function createAzureCiReleaseTarget(binding: EngineCiBinding, context: GitHubOidcContext, spec: ProjectSpec): Promise<EngineCiReleaseTarget> {
   const a = binding.azure!; const deadline = context.deadlineMs ?? Date.now() + 35 * 60_000;
@@ -20,7 +19,7 @@ export async function createAzureCiReleaseTarget(binding: EngineCiBinding, conte
       || String(r.body.location).toLowerCase() !== w.region.toLowerCase() || !w.managedEnvironmentId
       || (p?.environmentId ?? p?.managedEnvironmentId)?.toLowerCase() !== w.managedEnvironmentId.toLowerCase()
       || !Array.isArray(p?.template?.containers) || !(p.template.containers as Array<{ name?: string }>).some((c) => c.name === 'app')) throw new Error('Azure did not confirm the exact workload and its managed environment before release.');
-    return r.body;
+    return r;
   };
   return { cloudName: 'Azure', buildPhrase: 'with ACR Tasks', format: 'tar.gz', dockerfileName: AZURE_DOCKERFILE,
     dockerfileFor: azureReleaseDockerfile, redact: tokens.redact,
@@ -40,29 +39,12 @@ export async function createAzureCiReleaseTarget(binding: EngineCiBinding, conte
     },
     build: (source) => buildWithAcrTasks(tokens, { registryId: a.registryId, loginServer: a.registryLoginServer, taskId: a.buildTaskId, source, deadlineMs: deadline }),
     releaseWorkload: async ({ name, image }) => {
-      await inspect(name); const w = binding.services[name]!;
-      const result = w.workloadKind === 'cron' ? await releaseAzureJob(tokens, { id: w.serviceId, name, image, requireExactIdentity: true, waitMs: Math.max(1, deadline - Date.now()) })
-        : await releaseAzureApp(tokens, { id: w.serviceId, name, image, requireExactIdentity: true, waitMs: Math.max(1, deadline - Date.now()), fetchTimeoutMs: Math.max(1, Math.min(3 * 60_000, deadline - Date.now())), web: w.workloadKind === 'web', healthCheckPath: spec.environments[binding.environmentName]!.services[name]!.healthCheckPath, strictHealth: strictHealthCheck(spec.environments[binding.environmentName]!.services[name]!) });
-      if (result.status !== 'released') return result;
-      for (let attempt = 0; attempt < 60 && Date.now() < deadline; attempt++) {
-        const current = await inspect(name); const p = current.properties as { provisioningState?: string; template?: Record<string, unknown>; latestRevisionName?: string; latestReadyRevisionName?: string };
-        if (p.provisioningState === 'Failed') return { ...result, status: 'failed', message: 'Azure reports that the released workload failed to provision.' };
-        if (p.provisioningState === 'Succeeded' && runsImage(p.template, image)) {
-          if (w.workloadKind === 'cron') return result;
-          if (p.latestRevisionName && p.latestRevisionName === p.latestReadyRevisionName) {
-            const id = `${w.serviceId}/revisions/${p.latestRevisionName}`;
-            const revision = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`);
-            const health = revision.body.properties as { healthState?: string; provisioningState?: string } | undefined;
-            if (revision.status === 200 && typeof revision.body.id === 'string' && revision.body.id.toLowerCase() === id.toLowerCase() && health?.healthState === 'Healthy' && health.provisioningState === 'Provisioned') {
-              if (w.workloadKind === 'web' && (!result.health || result.health.status < 200 || result.health.status >= 400)) return { ...result, status: 'failed', message: 'The current Azure revision did not pass its application HTTP check.' };
-              return result;
-            }
-            if (health?.healthState === 'Unhealthy') return { ...result, status: 'failed', message: 'Azure reports that the released revision is unhealthy.' };
-          }
-        }
-        if (attempt < 59) await new Promise((done) => setTimeout(done, 5000));
-      }
-      return { ...result, status: 'unknown', message: 'Azure did not confirm the exact current image and ready revision before the observation deadline.' };
+      const workload = binding.services[name]!;
+      const waitMs = Math.max(1, deadline - Date.now());
+      const params = { id: workload.serviceId, name, image, waitMs, readCurrent: () => inspect(name) };
+      if (workload.workloadKind === 'cron') return releaseAzureJob(tokens, params);
+      return releaseAzureApp(tokens, { ...params, web: workload.workloadKind === 'web', fetchTimeoutMs: Math.min(3 * 60_000, waitMs),
+        healthCheckPath: spec.environments[binding.environmentName]!.services[name]!.healthCheckPath, strictHealth: true });
     },
   };
 }

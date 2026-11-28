@@ -3,7 +3,7 @@ import { azureBuildTaskContent } from './azure-build-task.js';
 import type { EngineReleaseResult } from '../../../domain/ports/infrastructure-engine.port.js';
 import { generatedContainerDockerfile } from '../../../domain/services/generated-container.js';
 import type { ProjectRuntime } from '../../../domain/spec/project-runtime.js';
-import { ARM, AZURE_SCOPES, azureError, azureRest, type AzureTokenProvider } from './azure-ops.client.js';
+import { ARM, AZURE_SCOPES, azureError, azureRest, type AzureTokenProvider, type RestResult } from './azure-ops.client.js';
 
 /**
  * Azure calls a release makes: build an image with ACR Tasks, then point a
@@ -98,18 +98,30 @@ function exactId(body: Record<string, unknown>, id: string): boolean {
 
 export interface AzureServingRevision { revisionId: string; image: string; hostname: string }
 
-async function routedRevision(tokens: AzureTokenProvider, id: string, app: AppProperties, hostname: string) {
-  const ready = app.latestReadyRevisionName;
-  if (app.configuration?.activeRevisionsMode !== 'Single' || app.configuration.ingress?.fqdn !== hostname
-    || !ready || !/^[a-z0-9-]+$/i.test(ready)) return;
+async function activeRevision(tokens: AzureTokenProvider, id: string, ready?: string) {
+  if (!ready || !/^[a-z0-9-]+$/i.test(ready)) return;
   const revisionId = `${id}/revisions/${ready}`;
   const revision = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${revisionId}?${APPS_API}`);
   const properties = revision.body.properties as { active?: boolean; trafficWeight?: number; provisioningState?: string; healthState?: string;
     template?: { containers?: Array<{ name?: string; image?: string }> } } | undefined;
   const image = properties?.template?.containers?.find(container => container.name === 'app')?.image;
-  if (revision.status !== 200 || !exactId(revision.body, revisionId) || !image || properties?.active !== true
-    || (properties.trafficWeight !== undefined && properties.trafficWeight !== 100)) return;
-  return { revisionId, image, hostname, health: properties.healthState, provisioned: properties.provisioningState === 'Provisioned' };
+  if (revision.status !== 200 || !exactId(revision.body, revisionId) || !image || properties?.active !== true) return;
+  return { revisionId, image, trafficWeight: properties.trafficWeight, health: properties.healthState, provisioned: properties.provisioningState === 'Provisioned' };
+}
+
+async function routedRevision(tokens: AzureTokenProvider, id: string, app: AppProperties, hostname: string) {
+  if (app.configuration?.activeRevisionsMode !== 'Single' || app.configuration.ingress?.fqdn !== hostname) return;
+  const revision = await activeRevision(tokens, id, app.latestReadyRevisionName);
+  if (revision && (revision.trafficWeight === undefined || revision.trafficWeight === 100)) return { ...revision, hostname };
+}
+
+async function workerReleaseStatus(tokens: AzureTokenProvider, id: string, app: AppProperties, image: string): Promise<EngineReleaseResult['status']> {
+  if (app.provisioningState === 'Failed') return 'failed';
+  if (app.provisioningState !== 'Succeeded' || !runsImage(app.template, image) || app.latestRevisionName !== app.latestReadyRevisionName) return 'unknown';
+  const revision = await activeRevision(tokens, id, app.latestReadyRevisionName);
+  if (!revision || revision.image !== image) return 'unknown';
+  if (revision.health === 'Unhealthy') return 'failed';
+  return revision.provisioned && revision.health === 'Healthy' ? 'released' : 'unknown';
 }
 
 export function runsImage(template: Record<string, unknown> | undefined, image: string): boolean {
@@ -122,20 +134,26 @@ export function templateWithImage(template: Record<string, unknown>, image: stri
   return { ...rest, containers: ((template.containers ?? []) as Array<Record<string, unknown>>).map((container) => container.name === 'app' ? { ...container, image } : container) };
 }
 
-interface AzureAppRelease {
-  id: string; name: string; image: string; healthCheckPath?: string; strictHealth?: boolean; web: boolean;
-  fetchTimeoutMs?: number; waitMs?: number; retryMs?: number; requireExactIdentity?: boolean; originalHostname?: string;
+interface AzureWorkloadRelease {
+  id: string; name: string; image: string; waitMs?: number; retryMs?: number;
+  /** CI also checks the bound region and managed environment on each workload read. */
+  readCurrent?: () => Promise<RestResult>;
+}
+function readCurrent(tokens: AzureTokenProvider, params: AzureWorkloadRelease): Promise<RestResult> {
+  return params.readCurrent?.() ?? azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+}
+interface AzureAppRelease extends AzureWorkloadRelease {
+  healthCheckPath?: string; strictHealth?: boolean; web: boolean; fetchTimeoutMs?: number; originalHostname?: string;
 }
 type AzureAppResult = EngineReleaseResult & { observedServing?: AzureServingRevision };
 
 export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureAppRelease): Promise<AzureAppResult> {
   const { id, name, image } = params;
   const endpoint = `${ARM}${id}?${APPS_API}`;
-  const readApp = () => azureRest(tokens, AZURE_SCOPES.arm, 'GET', endpoint);
   const unknown = (message: string): EngineReleaseResult => ({ service: name, imageUri: image, status: 'unknown', message });
-  const current = await readApp();
+  const current = await readCurrent(tokens, params);
   if (current.status === 404) return { service: name, status: 'failed', message: `${name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
-  if (current.status !== 200 || ((params.web || params.requireExactIdentity) && !exactId(current.body, id))) return unknown('Azure could not confirm the exact current workload.');
+  if (current.status !== 200 || !exactId(current.body, id)) return unknown('Azure could not confirm the exact current workload.');
   const before = current.body.properties as AppProperties | undefined;
   if (!before?.template || !Array.isArray(before.template.containers) || !before.template.containers.some(c => c?.name === 'app')) return unknown('Azure did not return the existing app container.');
   const hostname = params.originalHostname ?? before.configuration?.ingress?.fqdn;
@@ -151,41 +169,38 @@ export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureA
     if (!patched || patched.status >= 500) updateProblem = unknown('Azure could not confirm whether it accepted the update.');
     else if (![200, 201, 202].includes(patched.status)) updateProblem = { service: name, imageUri: image, status: 'failed', message: `Azure rejected the release (${azureError(patched)}).` };
   }
-  if (updateProblem || !runsImage(before.template, image) || before.provisioningState !== 'Succeeded'
-    || (params.web && before.latestRevisionName !== before.latestReadyRevisionName)) {
-    const deadline = Date.now() + (params.waitMs ?? 10 * 60_000);
-    for (;;) {
-      const observed = await readApp().catch(() => undefined);
+  const deadline = Date.now() + (params.waitMs ?? 10 * 60_000);
+  let refresh = !runsImage(before.template, image);
+  for (;;) {
+    if (refresh) {
+      const observed = await readCurrent(tokens, params).catch(() => undefined);
       const properties = observed?.body.properties as AppProperties | undefined;
-      if (observed?.status !== 200 || ((params.web || params.requireExactIdentity) && !exactId(observed.body, id)) || !properties) {
-        return unknown('Azure could not confirm which revision is serving after the release attempt.');
-      }
+      if (observed?.status !== 200 || !exactId(observed.body, id) || !properties) return unknown('Azure could not confirm the workload after the release attempt.');
       app = properties;
-      if (updateProblem || app.provisioningState === 'Failed' || Date.now() >= deadline
-        || (app.provisioningState === 'Succeeded' && runsImage(app.template, image) && (!params.web || (app.latestRevisionName && app.latestRevisionName === app.latestReadyRevisionName)))) break;
-      await new Promise(done => setTimeout(done, params.retryMs ?? 5000));
     }
+    if (!params.web) {
+      if (updateProblem) return updateProblem;
+      const status = await workerReleaseStatus(tokens, id, app, image).catch(() => 'unknown');
+      if (status === 'released') return { service: name, imageUri: image, status, message: `Azure verified the active worker revision for ${name}.` };
+      if (status === 'failed') return { service: name, imageUri: image, status, message: `Azure reported a failed or unhealthy worker revision for ${name}.` };
+      if (Date.now() >= deadline) return unknown('Azure did not confirm a healthy active worker revision on the requested image.');
+    } else if (updateProblem || app.provisioningState === 'Failed' || Date.now() >= deadline
+      || (app.provisioningState === 'Succeeded' && runsImage(app.template, image) && app.latestRevisionName && app.latestRevisionName === app.latestReadyRevisionName)) break;
+    refresh = true;
+    await new Promise(done => setTimeout(done, params.retryMs ?? 5000));
   }
-  const ready = app.provisioningState === 'Succeeded' && runsImage(app.template, image);
-  if (!params.web) return updateProblem ?? (ready ? { service: name, imageUri: image, status: 'released', message: `Released to ${name}; it starts with the new image when work is queued.` } : unknown('Azure did not confirm the new workload image.'));
   return checkWebRoute(tokens, params, app, hostname!, updateProblem);
 }
 
 /** Planning reads an existing web release without issuing an update. */
 export async function inspectAzureWorkloadImage(tokens: AzureTokenProvider, params: AzureAppRelease): Promise<'verified' | 'absent' | 'unknown'> {
-  const current = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+  const current = await readCurrent(tokens, params);
   if (current.status === 404) return 'absent';
   const app = current.body.properties as AppProperties | undefined;
   if (current.status !== 200 || !exactId(current.body, params.id) || app?.provisioningState !== 'Succeeded' || !runsImage(app.template, params.image)) return 'unknown';
   if (!params.web) {
     if (params.id.includes('/jobs/')) return 'verified';
-    const ready = app.latestReadyRevisionName;
-    if (!ready || ready !== app.latestRevisionName || !/^[a-z0-9-]+$/i.test(ready)) return 'unknown';
-    const id = `${params.id}/revisions/${ready}`;
-    const response = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`);
-    const revision = response.body.properties as (AppProperties & { active?: boolean; healthState?: string }) | undefined;
-    return response.status === 200 && exactId(response.body, id) && revision?.active === true && revision.healthState === 'Healthy'
-      && revision.provisioningState === 'Provisioned' && runsImage(revision.template, params.image) ? 'verified' : 'unknown';
+    return await workerReleaseStatus(tokens, params.id, app, params.image) === 'released' ? 'verified' : 'unknown';
   }
   const hostname = app.configuration?.ingress?.fqdn;
   if (!hostname || !/^[a-z0-9.-]+$/i.test(hostname)
@@ -215,7 +230,7 @@ async function checkWebRoute(tokens: AzureTokenProvider, params: AzureAppRelease
     await new Promise(done => setTimeout(done, params.retryMs ?? 10_000));
   }
   const checked = { service: name, imageUri: image, url, health: { status, path } };
-  const after = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`).catch(() => undefined);
+  const after = await readCurrent(tokens, params).catch(() => undefined);
   const final = after?.body.properties as AppProperties | undefined;
   const observed = after?.status === 200 && exactId(after.body, id) && final ? await routedRevision(tokens, id, final, hostname).catch(() => undefined) : undefined;
   if (!observed || observed.revisionId !== route.revisionId || observed.image !== route.image) {
@@ -238,11 +253,11 @@ async function checkWebRoute(tokens: AzureTokenProvider, params: AzureAppRelease
   return { ...observedResult, status: 'released', message: `Released to ${name}. ${routed}` };
 }
 
-export async function releaseAzureJob(tokens: AzureTokenProvider, params: { id: string; name: string; image: string; requireExactIdentity?: boolean; waitMs?: number; retryMs?: number }): Promise<EngineReleaseResult> {
-  const current = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+export async function releaseAzureJob(tokens: AzureTokenProvider, params: AzureWorkloadRelease): Promise<EngineReleaseResult> {
+  const current = await readCurrent(tokens, params);
   if (current.status === 404) return { service: params.name, status: 'failed', message: `${params.name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
   if (current.status !== 200) return { service: params.name, status: 'unknown', message: `${params.name} could not be read (${azureError(current)}).` };
-  if (params.requireExactIdentity && (typeof current.body.id !== 'string' || current.body.id.toLowerCase() !== params.id.toLowerCase())) return { service: params.name, status: 'unknown', message: 'Azure did not confirm the exact current job identity.' };
+  if (!exactId(current.body, params.id)) return { service: params.name, status: 'unknown', message: 'Azure did not confirm the exact current job identity.' };
   const before = current.body.properties as AppProperties | undefined;
   if (!before?.template) return { service: params.name, status: 'unknown', message: 'Azure did not return the existing job template.' };
   let observed = current;
@@ -250,7 +265,7 @@ export async function releaseAzureJob(tokens: AzureTokenProvider, params: { id: 
   if (changed) {
     const patched = await azureRest(tokens, AZURE_SCOPES.arm, 'PATCH', `${ARM}${params.id}?${APPS_API}`, { properties: { template: templateWithImage(before.template, params.image) } });
     if (![200, 201, 202].includes(patched.status)) return { service: params.name, imageUri: params.image, status: patched.status >= 500 ? 'unknown' : 'failed', message: `Azure did not confirm the job update (${azureError(patched)}).` };
-    observed = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+    observed = await readCurrent(tokens, params);
   }
   const result = { service: params.name, imageUri: params.image };
   const deadline = Date.now() + (params.waitMs ?? 5 * 60_000);
@@ -261,6 +276,6 @@ export async function releaseAzureJob(tokens: AzureTokenProvider, params: { id: 
     if (job?.provisioningState === 'Succeeded' && runsImage(job.template, params.image)) return { ...result, status: 'released', message: `Released to scheduled job ${params.name}; its next run uses it.` };
     if (Date.now() >= deadline) return { ...result, status: 'unknown', message: 'Azure has not confirmed the new scheduled job image. Check hv_status before retrying.' };
     await new Promise(done => setTimeout(done, params.retryMs ?? 5000));
-    observed = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+    observed = await readCurrent(tokens, params);
   }
 }

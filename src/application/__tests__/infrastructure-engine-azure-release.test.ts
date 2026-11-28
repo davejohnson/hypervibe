@@ -126,6 +126,24 @@ describe('Container Apps releases', () => {
     expect(running.calls.some((call) => call.method === 'PATCH')).toBe(false);
   });
 
+  it.each([
+    ['Healthy', 'old', 'unknown'],
+    ['Unhealthy', 'candidate', 'failed'],
+    ['Healthy', 'candidate', 'released'],
+  ])('checks the active worker revision with health %s and image %s', async (healthState, revisionImage, status) => {
+    const azure = fake((_method, url) => {
+      const revision = appId + '/revisions/worker-b';
+      if (url.includes('/revisions/')) return json(200, { id: revision, properties: {
+        active: true, healthState, provisioningState: 'Provisioned', template: { containers: [{ name: 'app', image: revisionImage }] },
+      } });
+      return json(200, { id: appId, properties: { provisioningState: 'Succeeded', latestReadyRevisionName: 'worker-b',
+        latestRevisionName: 'worker-b', template: { containers: [{ name: 'app', image: 'candidate' }] } } });
+    });
+    const result = await releaseAzureApp(azure.tokens, { id: appId, name: 'worker', image: 'candidate', web: false, waitMs: 0 });
+    expect(result.status).toBe(status);
+    expect(azure.calls.some(call => call.method === 'PATCH')).toBe(false);
+  });
+
   it('fails a release whose app never answers, or that Azure reports unhealthy', async () => {
     const down = release(() => new Response('upstream connect error', { status: 503 }));
     await expect(releaseAzureApp(down.tokens, { id: appId, name: 'web', image: 'img', web: true, waitMs: 1000, fetchTimeoutMs: 1, retryMs: 1 })).resolves.toMatchObject({ status: 'failed', message: expect.stringMatching(/did not start/) });
