@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { azureOwnerVaultLocation, ownerVaultMarker } from './owner-vault-locations.js';
 import { AzureEngineCredentialsSchema } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { azureEngineBackend } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
 import { AZURE_ROLES, roleAssignmentName } from '../adapters/providers/azure/azure-setup.client.js';
@@ -95,10 +95,8 @@ Promise<PreparedOwnerVault | { blocked: string }> {
   const owner = await resolveOwnerAuthority(ctx, { project: params.project.name, repository,
     target: { provider: 'azure', subscription, tenant, resourceGroup: credentials.data.resourceGroup } });
   if ('blocked' in owner) return owner;
-  const marker = createHash('sha256').update(owner.scope.repositoryId + '/' + params.project.name).digest('hex').slice(0,24);
-  const suffix = createHash('sha256').update(subscription + '/' + marker).digest('hex');
-  const v: Vault = { provider: 'azure', subscription, tenant, resourceGroup: 'hv-owner-' + marker, storageAccount: 'hvowner' + suffix.slice(0,17),
-    container: 'owner-state', vault: 'hv-owner-' + suffix.slice(0,15), key: 'owner-state' };
+  const marker = ownerVaultMarker(owner.scope.repositoryId, params.project.name);
+  const v = azureOwnerVaultLocation(subscription, tenant, marker);
   if (v.resourceGroup.toLowerCase() === credentials.data.resourceGroup.toLowerCase()) return { blocked: 'The Azure owner vault needs its own resource group.' };
   const token = async () => (await owner.azureCredential!.getToken(arm + '/.default'))!.token;
   const configuration = buildAzureOwnerVault(v, marker, location, owner.principalId);

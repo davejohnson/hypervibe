@@ -19,7 +19,7 @@ describe('Google owner-vault preparation', () => {
     vi.stubGlobal('fetch', read);
     const prepared = await prepareGoogleOwnerVault(ctx as never, params as never, 'owner/app', 'ENV');
     if ('blocked' in prepared) throw new Error(prepared.blocked);
-    expect(owner).toHaveBeenCalledWith(ctx, { repository: 'owner/app', project: 'app', target: { provider: 'gcp', project: 'demo-project' } });
+    expect(owner).toHaveBeenCalledWith(ctx, { repository: 'owner/app', project: 'app', target: { provider: 'gcp', project: 'demo-project', region: 'us-central1' } });
     expect(prepared.ownerId).toBe('12345');
     await expect(prepared.administrator()).resolves.toMatchObject({ env: { GOOGLE_PROJECT: 'demo-project', GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic-human-token' } });
     expect(JSON.stringify(prepared.configuration)).not.toContain('synthetic-');

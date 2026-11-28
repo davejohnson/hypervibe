@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { awsOwnerVaultLocation, ownerVaultMarker } from './owner-vault-locations.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { parseEnginePlan } from '../adapters/engine/opentofu/plan-mapping.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
@@ -41,8 +42,8 @@ async function prepare(ctx: CommandContext, params: EnginePlanParams): Promise<P
   const region = hosting.region ?? credentials.data.region;
   const owner = await resolveOwnerAuthority(ctx, { project: project.name, repository, target: { provider: 'aws', account, region } });
   if ('blocked' in owner) return owner;
-  const marker = createHash('sha256').update(owner.scope.repositoryId + '/' + project.name).digest('hex').slice(0, 24);
-  const setup = { marker, account, region, bucket: 'hv-owner-' + account + '-' + marker, alias: 'alias/hv-owner-' + marker, principal: owner.principal };
+  const marker = ownerVaultMarker(owner.scope.repositoryId, project.name);
+  const setup = awsOwnerVaultLocation(account, region, marker, owner.principal);
   const state: EngineStateIdentity = { provider: 'aws', projectId: project.id, environmentId: 'owner-' + marker, partition: 'project-shared' };
   const local = awsOwnerAccess(owner.auth).credentials;
   async function signIn() {
