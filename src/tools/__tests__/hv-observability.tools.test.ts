@@ -76,7 +76,7 @@ describe('hv_logs', () => {
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: { readProviderLogs } as never });
     const client = await makeClient();
     try {
-      const result = await client.call('hv_trace', { project: project.id, env: 'production', reference });
+      const result = await client.call('hv_logs', { source: 'request', project: project.id, env: 'production', reference });
       expect(result.data.events.map((e: { stage: string }) => e.stage)).toEqual(['received', 'queued', 'worker-failed', 'worker-started', 'provider-accepted']);
       expect(result.data.lastObserved).toMatchObject({ stage: 'provider-accepted', attempt: 2 });
       expect(result.data.delivery).toBe('unknown');

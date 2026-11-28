@@ -93,12 +93,6 @@ async function readProviderLogs<T>(
 }
 
 export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: CommandContext): void {
-  commands.register('hv_trace', 'Follow an app-supplied support reference through the bound services of one environment.',
-    { project: z.string().min(1), env: z.string().min(1), reference: z.uuid().toLowerCase() },
-    wrapCommandHandler(async ({ project: ref, env, reference }) => {
-      const project = ctx.resolveProjectOrThrow({ project: ref, readOnly: true });
-      return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference));
-    }));
   const emailLogEvidence = providerRegistry.getMetadata('sendgrid')?.maturity?.integration?.emailLogs?.summary;
   commands.register(
     'hv_logs',
@@ -111,18 +105,29 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       project: projectField,
       env: envField,
       service: z.string().optional().describe('Service name. Defaults to the first bound service for source=service/build.'),
-      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid']).describe('What to fetch'),
+      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request']).describe('What to fetch'),
       limit: z.number().int().min(1).max(500).optional().describe('Max entries, or tail lines for build logs (default 100 service logs, 10 deployments, 50 SendGrid messages/events; build logs are unbounded when omitted)'),
       errorsOnly: z.boolean().optional().describe('source=service or release-command: error-like lines; source=sendgrid search: deferred, dropped, bounced or blocked messages'),
       execution: z.string().min(1).max(512).optional().describe('source=release-command only: full Cloud Run execution name from hv_deploy. Omit to view the bound job across executions.'),
       deploymentId: z.string().optional().describe('source=build only: specific deployment (defaults to latest)'),
       mode: z.enum(['sandbox', 'live']).optional().describe('source=stripe-webhooks only: optional assertion against the selected environment-scoped connection mode'),
+      reference: z.uuid().toLowerCase().optional().describe('source=request: opaque support reference supplied by the app.'),
       messageId: z.string().max(512).optional().describe('source=sendgrid only: exact SendGrid sg_message_id from a prior log search, with event details. Cannot combine with search filters.'),
       recipient: z.string().max(254).optional().describe('source=sendgrid search only: exact recipient email; never returned or persisted. Quotes, backslashes and whitespace are unsupported.'),
       since: z.string().max(40).optional().describe('source=sendgrid search only: ISO timestamp within the last 30 days; default 24 hours before until. Filters message creation time.'),
       until: z.string().max(40).optional().describe('source=sendgrid search only: ISO timestamp, no later than now; defaults to now'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until }) => {
+    wrapCommandHandler(async (input) => {
+      if (input.source === 'request') {
+        const { project: ref, env, reference, source: _source, ...other } = input;
+        if (!ref || !env || !reference || Object.values(other).some(value => value !== undefined)) {
+          throw new HvError('VALIDATION', 'Request tracing takes an explicit project, environment and support reference only.');
+        }
+        const project = ctx.resolveProjectOrThrow({ project: ref, readOnly: true });
+        return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference));
+      }
+      if (input.reference !== undefined) throw new HvError('VALIDATION', 'A support reference requires source="request".');
+      const { project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until } = input;
       if (execution !== undefined && source !== 'release-command') {
         throw new HvError('VALIDATION', 'An execution selector requires source="release-command".');
       }

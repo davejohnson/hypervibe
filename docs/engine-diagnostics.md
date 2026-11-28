@@ -136,7 +136,7 @@ Azure owner permissions stay available for other enrolled environments.
 
 ## Trace a customer request
 
-Run `hv_trace` with the project, environment and support reference. The command searches the latest 500 log entries per bound service. The result contains timestamps, service names, stages and attempt numbers. A service whose logs could not be read is marked unavailable.
+Run `hv_logs source="request"` with the project, environment and support reference. The command searches the latest 500 log entries per bound service. The result contains timestamps, service names, stages and attempt numbers. A service whose logs could not be read is marked unavailable.
 
 To instrument an app, generate a random UUID for each incoming operation and give the customer that reference. Carry it in the queued message across retries. Log a single line when an event actually happens, for example:
 
