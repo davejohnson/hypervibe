@@ -67,18 +67,7 @@ export async function createAwsCiReleaseTarget(binding: EngineCiBinding, context
       if (result.status !== 'released') return result;
       if (w.resourceType === 'ecs-express') return result.health && result.health.status >= 200 && result.health.status < 400 ? result
         : { ...result, status: 'failed', message: 'The released web service did not pass its application HTTP check.' };
-      if (w.resourceType !== 'ecs-service') return result;
-      for (let attempt = 0; attempt < 60 && Date.now() < target.deadlineMs!; attempt++) {
-        const observed = await ecs.send(new DescribeServicesCommand({ cluster: w.clusterArn!, services: [w.serviceId] }));
-        const service = observed.services?.[0]; const primary = service?.deployments?.filter((d) => d.status === 'PRIMARY');
-        if (observed.failures?.length || observed.services?.length !== 1 || service?.serviceArn !== w.serviceId || service.clusterArn !== w.clusterArn) return { ...result, status: 'unknown', message: 'AWS did not confirm the exact service after release.' };
-        if (primary?.length === 1 && primary[0]?.taskDefinition === result.taskDefinitionArn) {
-          if (primary[0].rolloutState === 'FAILED') return { ...result, status: 'failed', message: 'The current ECS rollout failed.' };
-          if (primary[0].rolloutState === 'COMPLETED' && service.taskDefinition === result.taskDefinitionArn && service.pendingCount === 0 && typeof service.desiredCount === 'number' && service.runningCount === service.desiredCount) return result;
-        }
-        if (attempt < 59) await new Promise((done) => setTimeout(done, 5000));
-      }
-      return { ...result, status: 'unknown', message: 'AWS did not confirm the exact current ECS rollout before the observation deadline.' };
+      return result;
     },
   };
 }

@@ -1,6 +1,7 @@
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { isDeepStrictEqual } from 'node:util';
 import { awsImageBuildspec } from './aws-buildspec.js';
+import { ecsWorkerRolloutStatus, taskDefinitionIdentity } from './aws-task-identity.js';
 import { healthCheckFailed } from '../../../domain/services/release-health.js';
 import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient, StartBuildCommand, type CodeBuildClientConfig } from '@aws-sdk/client-codebuild';
 import { DescribeImagesCommand, ECRClient } from '@aws-sdk/client-ecr';
@@ -342,6 +343,11 @@ export async function releaseTask(target: AwsReleaseTarget, name: string, resour
   const latest = described.taskDefinition;
   if (exact && latest?.taskDefinitionArn !== exact.taskDefinitionArn) return { service: name, status: 'unknown', message: 'AWS did not confirm the exact bound task definition before release.' };
   if (!latest?.containerDefinitions?.length) return { service: name, status: 'failed', message: `Task family ${resource} was not found. Run hv_plan scope="infrastructure" and hv_apply.` };
+  const prior = taskDefinitionIdentity(latest.taskDefinitionArn);
+  const family = exact ? latest.family : resource;
+  if (!prior || prior.family !== latest.family || prior.familyArn !== `arn:aws:ecs:${target.region}:${target.accountId}:task-definition/${family}`) {
+    return { service: name, status: 'unknown', message: 'AWS did not confirm the current task definition in this environment.' };
+  }
   const app = latest.containerDefinitions.find(container => container.name === 'app');
   if (!app) return { service: name, status: 'unknown', message: 'AWS did not confirm the application container in the task definition.' };
   const { entryPoint: _entryPoint, command: _command, ...imageDefaults } = app;
@@ -358,14 +364,29 @@ export async function releaseTask(target: AwsReleaseTarget, name: string, resour
   };
   const registered = (await ecs.send(new RegisterTaskDefinitionCommand(input))).taskDefinition?.taskDefinitionArn;
   if (!registered) return { service: name, status: 'unknown', message: `Registering the new ${resource} revision had an unknown outcome.` };
-  if (exact && (!registered.startsWith(`arn:aws:ecs:${target.region}:${target.accountId}:task-definition/${latest.family}:`) || !/:\d+$/.test(registered))) return { service: name, status: 'unknown', message: 'AWS returned a task revision outside the bound family.' };
+  const next = taskDefinitionIdentity(registered);
+  if (next?.familyArn !== prior.familyArn || next.revision <= prior.revision) return { service: name, status: 'unknown', message: 'AWS did not return a new revision in the bound task family.' };
   if (!worker) return { service: name, imageUri, taskDefinitionArn: registered, status: 'released', message: `Released to scheduled job ${resource}; its next run uses it.` };
-  await ecs.send(new UpdateServiceCommand({ cluster: exact?.clusterArn ?? target.prefix, service: exact?.serviceArn ?? resource, taskDefinition: registered }));
-  const service = (await ecs.send(new DescribeServicesCommand({ cluster: exact?.clusterArn ?? target.prefix, services: [exact?.serviceArn ?? resource] }))).services?.[0];
-  if (service?.taskDefinition !== registered || exact && (service?.serviceArn !== exact.serviceArn || service.clusterArn !== exact.clusterArn)) return { service: name, imageUri, status: 'unknown', message: `${resource} did not report the new revision.` };
-  return { service: name, imageUri, taskDefinitionArn: registered, status: 'released', message: service.desiredCount === 0
-    ? `Released to ${resource} at zero desired tasks. The next task will use the new image.`
-    : `Updated the task definition for ${resource}.` };
+  const serviceArn = exact?.serviceArn ?? awsWebServiceArn(target, resource);
+  const cluster = exact?.clusterArn ?? `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;
+  const deadline = target.deadlineMs ?? Date.now() + 5 * 60_000;
+  const result = { service: name, imageUri, taskDefinitionArn: registered };
+  if (Date.now() >= deadline) return { ...result, status: 'unknown', message: 'The release deadline elapsed before updating the ECS service.' };
+  await ecs.send(new UpdateServiceCommand({ cluster, service: serviceArn, taskDefinition: registered }));
+  for (let attempt = 0; attempt < 60 && Date.now() < deadline; attempt++) {
+    const observed = await ecs.send(new DescribeServicesCommand({ cluster, services: [serviceArn] }));
+    const service = observed.services?.[0];
+    if (observed.failures?.length || observed.services?.length !== 1 || service?.serviceArn !== serviceArn || service.clusterArn !== cluster) return { ...result, status: 'unknown', message: 'AWS did not confirm the exact service after release.' };
+    const primary = service.deployments?.filter(d => d.status === 'PRIMARY');
+    if (primary?.length === 1 && primary[0]?.taskDefinition === registered) {
+      const status = ecsWorkerRolloutStatus(service, primary[0]);
+      if (status === 'failed') return { ...result, status, message: 'The current ECS rollout failed.' };
+      if (status === 'ready' && service.taskDefinition === registered) return { ...result, status: 'released', message: service.desiredCount === 0
+        ? `Released to ${resource} at zero desired tasks. The next task will use the new image.` : `AWS completed the rollout for ${resource}.` };
+    }
+    if (attempt < 59) await new Promise(done => setTimeout(done, Math.min(5000, Math.max(0, deadline - Date.now()))));
+  }
+  return { ...result, status: 'unknown', message: 'AWS did not confirm the exact current ECS rollout before the observation deadline.' };
 }
 
 /** Whether a web service exists: a public one through Express Mode, a private one as an ordinary service. */
