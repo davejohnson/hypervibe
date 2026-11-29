@@ -1,13 +1,13 @@
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { ProviderRuntimeLogsRequest, ProviderRuntimeLogsResult } from '../../../domain/ports/provider-logs.port.js';
-import { stateResources, stateString, workloadBinding, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
+import { stateResources, stateString, workloadBinding, workloadOwnerTag, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
 import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 import type { AzureEngineCredentials } from './azure-engine.adapter.js';
 import { ARM, AZURE_SCOPES, AzureTokens, azureRest } from './azure-ops.client.js';
 const APPS_API = 'api-version=2025-01-01';
 
 import { azureKey } from './tofu/azure-engine.config.js';
-export function projectAzureWorkloadBindings(state: unknown, services: Record<string, { workloadKind?: string }>, scope: { subscriptionId: string; resourceGroup: string; location: string },
+export function projectAzureWorkloadBindings(state: unknown, services: Record<string, { workloadKind?: string }>, scope: { subscriptionId: string; resourceGroup: string; location: string; includeReleaseOwner?: true },
   /** The shared app environment and its log workspace, read from the shared state. */
   shared: { managedEnvironmentId?: string; workspaceId?: string } = {}): Record<string, EngineWorkloadBinding> {
   const resources = stateResources(state); const result: Record<string, EngineWorkloadBinding> = {};
@@ -20,7 +20,8 @@ export function projectAzureWorkloadBindings(state: unknown, services: Record<st
     // Only the environment the workload actually runs in is recorded for it.
     const managedEnvironmentId = shared.managedEnvironmentId && (stateString(resource?.container_app_environment_id) ?? '').toLowerCase() === shared.managedEnvironmentId.toLowerCase() ? shared.managedEnvironmentId : undefined;
     const ingress = resource?.ingress as Array<{ fqdn?: string }> | undefined;
-    result[name] = { serviceId, workloadKind: kind, resourceType: kind === 'cron' ? 'container-job' : 'container-app', region: scope.location,
+    const owner = scope.includeReleaseOwner && workloadOwnerTag(resource?.tags);
+    result[name] = { ...(owner ? { ownerEnvironmentId: owner } : {}), serviceId, workloadKind: kind, resourceType: kind === 'cron' ? 'container-job' : 'container-app', region: scope.location,
       ...(managedEnvironmentId ? { managedEnvironmentId, ...(workspaceId ? { workspaceId } : {}) } : {}), ...(ingress?.[0]?.fqdn ? { url: `https://${ingress[0].fqdn}` } : {}) };
   }
   return result;

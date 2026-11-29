@@ -802,7 +802,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
     const recorded = await recordEngineWorkloadBindings(ctx, engine, { environment: context.environment, backend: awsEngineBackend,
       auth: context.auth, state: context.state, provider: 'aws', projectId: context.connection.accountId, environmentId: context.connection.region,
       desiredServices: result.success ? Object.keys(environmentSpec.services) : undefined,
-      project: (state) => projectAwsWorkloadBindings(state, params.spec.environments[environmentName]!.services, { accountId: context.connection.accountId, region: context.connection.region }) });
+      project: (state) => projectAwsWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, accountId: context.connection.accountId, region: context.connection.region }) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
   }
   if (result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown && monitorWorkloads) {

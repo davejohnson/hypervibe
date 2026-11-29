@@ -964,7 +964,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     const recorded = await recordEngineWorkloadBindings(ctx, engine, { environment: context.environment, backend: azureEngineBackend,
       auth: context.auth, state: context.state, provider: 'azure', projectId: context.connection.subscriptionId, environmentId: context.connection.resourceGroup,
       desiredServices: result.success ? services : undefined,
-      project: (state) => projectAzureWorkloadBindings(state, params.spec.environments[environmentName]!.services, { subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, location: azureLocationFor(params.spec, environmentName, context.connection) }, apps) });
+      project: (state) => projectAzureWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, location: azureLocationFor(params.spec, environmentName, context.connection) }, apps) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
   }
   if (result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown && observerServices) {

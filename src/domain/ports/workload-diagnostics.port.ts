@@ -23,6 +23,8 @@ export function hasWorkloadDiagnostics(value: unknown): value is WorkloadDiagnos
 export interface EngineWorkloadBinding {
   serviceId: string;
   workloadKind: string;
+  /** Original owner tag observed on this exact applied resource. */
+  ownerEnvironmentId?: string;
   resourceType: 'ecs-express' | 'ecs-service' | 'ecs-task' | 'container-app' | 'container-job';
   region: string;
   url?: string;
@@ -32,6 +34,12 @@ export interface EngineWorkloadBinding {
   taskDefinitionArn?: string;
   managedEnvironmentId?: string;
   workspaceId?: string;
+}
+/** Only a confirmed native tag is portable. Private state may also contain unrelated credential data. */
+export function workloadOwnerTag(tags: unknown): string | undefined {
+  const t = tags as Record<string, unknown> | undefined;
+  const id = t?.['hv-environment'];
+  return t?.['managed-by'] === 'hypervibe' && typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ? id : undefined;
 }
 export function workloadBinding(environment: Environment, name: string): EngineWorkloadBinding {
   const binding = (environment.platformBindings as { services?: Record<string, EngineWorkloadBinding> }).services?.[name];

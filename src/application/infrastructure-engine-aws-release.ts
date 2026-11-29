@@ -1,14 +1,16 @@
+import { CodeBuildClient } from '@aws-sdk/client-codebuild';
+import { inspectAwsManualWorkload } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { statelessWebService, type StatelessRestoreInput } from './stateless-rollback.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
-  AWS_DOCKERFILE, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
+  AWS_DOCKERFILE, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, inspectAwsBuildProject, type AwsBuildTarget, type AwsBuildResult,
 } from '../adapters/providers/aws/aws-release.client.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import { packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads } from './engine-release.js';
+import { appliedReleaseOwner, checkoutRequiresReleaseBindings, packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads } from './engine-release.js';
 import { awsBinding, awsResourceName, resolveAwsEngineContext } from './infrastructure-engine-aws.js';
 import { presentBuildTokenKey } from './engine-secrets.js';
 import { parameterExists } from '../adapters/providers/aws/aws-engine.client.js';
@@ -28,8 +30,6 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
   if (!params.sourceDirectory) return { blocked: 'AWS releases build from this project\'s local git repository; run Hypervibe from the repository.' };
   const context = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
   if ('blocked' in context) return context;
-  const token = await presentBuildTokenKey(params.spec, params.environmentName, (key) => parameterExists({ region: context.connection.region, credentials: context.credentials }, `${context.parameterPath}${key}`));
-  if ('error' in token) return { blocked: token.error };
   const workloads = selectReleaseWorkloads(environmentSpec, params.services);
   if ('blocked' in workloads) return workloads;
   const { selected, web } = workloads;
@@ -38,8 +38,36 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
   const startCommand = ('blocked' in all ? undefined : all.startCommand) ?? workloads.startCommand;
   const buildServices = firstImage ? Object.keys(environmentSpec.services) : selected;
   const webOverrides = buildServices.filter(name => usesAwsWebCommand(environmentSpec.services[name]!));
-  const target: AwsBuildTarget = { ...(token.key ? { packageTokenParameter: `${context.parameterPath}${token.key}` } : {}),
-    environmentId: context.environment.id, webCommands: webOverrides.length > 0, region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };
+  const binding = context.environment.platformBindings;
+  const engine = binding.engine as { kind?: string } | undefined;
+  const needsBindings = checkoutRequiresReleaseBindings(params.sourceDirectory, context.state, context.buildState);
+  const boundRelease = needsBindings || (engine?.kind === 'opentofu' && (!firstImage || Object.keys(binding.services ?? {}).length > 0));
+  const target: AwsBuildTarget = { environmentId: context.environment.id, webCommands: webOverrides.length > 0,
+    region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };
+  const inspect = (name: string, expectedOwner?: string) => inspectAwsManualWorkload({ target, environment: context.environment,
+    spec: params.spec, name, resource: awsResourceName(context.prefix, name), expectedOwner });
+  let buildProject: { webCommands: boolean } | undefined;
+  if (boundRelease) {
+    if (firstImage || binding.provider !== 'aws' || engine?.kind !== 'opentofu' || binding.projectId !== target.accountId || binding.environmentId !== target.region
+      || !awsBinding(context.environment).imageUri?.startsWith(`${target.accountId}.dkr.ecr.${target.region}.amazonaws.com/${target.prefix}@sha256:`)) {
+      return { blocked: 'The recorded AWS service and image do not match this release target. Check the committed bindings and AWS connection.' };
+    }
+    const applied = appliedReleaseOwner(params.project, context.environment, context.prefix);
+    if ('blocked' in applied) return applied;
+    let owner = applied.owner;
+    try {
+      for (const name of selected) owner = (await inspect(name, owner)).owner;
+    } catch { return { blocked: 'AWS could not confirm the exact bound workloads and their environment ownership. Check the committed bindings and AWS access.' }; }
+    target.environmentId = owner!;
+    const verified = await inspectAwsBuildProject(target, new CodeBuildClient({ region: target.region, credentials: target.credentials }));
+    if ('error' in verified) return { blocked: verified.error };
+    if (target.webCommands && !verified.webCommands) return { blocked: 'The installed AWS build project does not support the selected web start command.' };
+    buildProject = verified;
+  }
+  const parameterPath = boundRelease ? `/hypervibe/${target.environmentId}/` : context.parameterPath;
+  const token = await presentBuildTokenKey(params.spec, params.environmentName, key => parameterExists({ region: target.region, credentials: target.credentials }, parameterPath + key));
+  if ('error' in token) return { blocked: token.error };
+  if (token.key) target.packageTokenParameter = parameterPath + token.key;
   const source = await packageLocalCommit(params.sourceDirectory, {
     format: 'zip', dockerfileName: AWS_DOCKERFILE, missingDockerfileMessage: awsRequiredDockerfile(buildServices.map(name => environmentSpec.services[name]!)),
     dockerfileFor: (repositoryDockerfile) => awsReleaseDockerfile({
@@ -49,7 +77,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
   if ('blocked' in source) return source;
 
   // Workloads exist only once an image does; until then this release only builds.
-  if (!firstImage && web) {
+  if (!boundRelease && !firstImage && web) {
     const exists = await webServiceExists(target, awsResourceName(context.prefix, web), environmentSpec.services[web]!.public ?? true);
     if (exists === 'unknown') return { blocked: 'Hypervibe could not read the web service on AWS; try again.' };
     if (!exists) return { blocked: `Create the infrastructure first: ${web} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
@@ -61,7 +89,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
     cloudName: 'AWS', provider: 'aws', environmentId: context.environment.id, buildPhrase: 'in CodeBuild', firstImage, createdNoun: 'services',
     resourceOf: (name) => awsResourceName(context.prefix, name),
     build: async (packaged) => {
-      const built = await buildImage(target, packaged);
+      const built = await buildImage(target, packaged, {}, buildProject);
       if ('error' in built) return built;
       webImageUri = built.webImageUri;
       baseImage = built.imageUri;
@@ -79,9 +107,20 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
     },
     releaseWorkload: async ({ name, kind, resource, image }) => {
       // A private web service is an ordinary ECS service, released like a worker.
-      const result = kind === 'web' && (environmentSpec.services[name]!.public ?? true)
-        ? await releaseWebService(target, name, resource, image, environmentSpec.services[name]!.healthCheckPath ?? '/', strictHealthCheck(environmentSpec.services[name]!), undefined, environmentSpec.services[name]!.startCommand, ...(enrolled === name ? [{ record: true } as const] : []))
-        : await releaseTask(target, name, resource, image, kind !== 'cron', undefined, kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined);
+      let result: EngineReleaseResult;
+      if (kind === 'web' && (environmentSpec.services[name]!.public ?? true)) {
+        const readVerified = boundRelease ? async () => (await inspect(name, target.environmentId)).web : undefined;
+        result = await releaseWebService(target, name, resource, image, environmentSpec.services[name]!.healthCheckPath ?? '/',
+          strictHealthCheck(environmentSpec.services[name]!), undefined, environmentSpec.services[name]!.startCommand,
+          enrolled === name ? { record: true } : undefined, readVerified);
+      } else {
+        let checked: Awaited<ReturnType<typeof inspect>> | undefined;
+        if (boundRelease) {
+          try { checked = await inspect(name, target.environmentId); }
+          catch { return { service: name, status: 'unknown', message: 'AWS could not reverify this workload before switching the image.' }; }
+        }
+        result = await releaseTask(target, name, resource, image, kind !== 'cron', checked?.exact, kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined);
+      }
       if (enrolled === name && result.status === 'released') {
         if (!baseImage || !result.releaseIdentity || result.imageUri !== image || !result.health || result.health.status < 200 || result.health.status >= 300) {
           return { ...result, status: 'unknown', message: 'The new image, workload identity and public readiness response could not all be verified.' };

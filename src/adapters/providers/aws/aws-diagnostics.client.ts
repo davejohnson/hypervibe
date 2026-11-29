@@ -2,7 +2,7 @@ import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cl
 import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ListTasksCommand, ECSClient, type Service, type Task } from '@aws-sdk/client-ecs';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { ProviderRuntimeLogsRequest, ProviderRuntimeLogsResult } from '../../../domain/ports/provider-logs.port.js';
-import { stateResources, stateString, workloadBinding, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
+import { stateResources, stateString, workloadBinding, workloadOwnerTag, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
 import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 import type { AwsEngineCredentials } from './aws-engine.adapter.js';
 import { awsEngineAuthentication } from './tofu/aws-engine.backend.js';
@@ -24,7 +24,7 @@ function serviceActivity(service: Service, failed: boolean): NonNullable<Workloa
     : desired === 0 && pending === 0 ? 'idle' : 'starting' };
 }
 
-export function projectAwsWorkloadBindings(state: unknown, services: Record<string, { workloadKind?: string }>, scope: { accountId: string; region: string }): Record<string, EngineWorkloadBinding> {
+export function projectAwsWorkloadBindings(state: unknown, services: Record<string, { workloadKind?: string }>, scope: { accountId: string; region: string; includeReleaseOwner?: true }): Record<string, EngineWorkloadBinding> {
   const resources = stateResources(state); const result: Record<string, EngineWorkloadBinding> = {};
   for (const [name, spec] of Object.entries(services)) {
     const key = awsKey(name); const kind = spec.workloadKind ?? 'web';
@@ -35,6 +35,8 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
     if (!serviceId) continue;
     if (!serviceId.startsWith(`arn:aws:ecs:${scope.region}:${scope.accountId}:`)) throw new Error('Engine workload identity is outside the reviewed account or region.');
     const binding: EngineWorkloadBinding = { serviceId, workloadKind: kind, resourceType: express ? 'ecs-express' : kind === 'cron' ? 'ecs-task' : 'ecs-service', region: scope.region };
+    const owner = scope.includeReleaseOwner && workloadOwnerTag(resource?.tags_all);
+    if (owner) binding.ownerEnvironmentId = owner;
     if (express) {
       const container = (Array.isArray(express.primary_container) ? express.primary_container[0] : undefined) as { aws_logs_configuration?: Array<{ log_group?: string; log_stream_prefix?: string }> } | undefined;
       const logs = container?.aws_logs_configuration?.[0];

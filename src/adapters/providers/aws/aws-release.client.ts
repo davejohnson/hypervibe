@@ -226,10 +226,11 @@ const INTERRUPTED_RELEASE = new Set(['ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', '
  * reported only when AWS confirms the rollout finished on the new image.
  */
 export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string,
-  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }): Promise<EngineReleaseResult> {
+  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string },
+  readVerified?: () => Promise<ECSExpressGatewayService | undefined>): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const serviceArn = awsWebServiceArn(target, resource);
-  const read = async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
+  const read = readVerified ?? (async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service);
   const command = startCommand ? ['sh', '-c', startCommand] : [];
   const running = (service: ECSExpressGatewayService | undefined) => {
     const configurations = service?.activeConfigurations ?? [];
