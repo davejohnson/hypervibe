@@ -1,7 +1,5 @@
-import { getSecretStore } from '../../adapters/secrets/secret-store.js';
+import { deriveProjectSecret, managedSecretDomain } from '../../adapters/secrets/secret-store.js';
 import type { HypervibeSecretSpec, ProjectSpec } from '../spec/spec.schema.js';
-
-const RANDOM_SECRET_DOMAIN = 'hypervibe.managed-secret.random-base64url-32-v1';
 
 function deriveMaterial(
   domain: string,
@@ -10,7 +8,7 @@ function deriveMaterial(
   key: string,
   generation: number
 ): Buffer {
-  return getSecretStore().deriveSecret(domain, {
+  return deriveProjectSecret(domain, {
     environment: environmentName,
     generation: String(generation),
     key,
@@ -30,7 +28,7 @@ export function deriveHypervibeSecretValue(
   spec: HypervibeSecretSpec
 ): string {
   const material = deriveMaterial(
-    RANDOM_SECRET_DOMAIN,
+    managedSecretDomain,
     projectName,
     spec.credential ? "credential-role" : environmentName,
     spec.credential?.role ?? key,

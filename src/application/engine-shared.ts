@@ -185,7 +185,7 @@ export function recordEnginePlan(params: {
   actions: PlanAction[]; warnings: string[];
   /** Engine-specific plan identity: plan id, state, and the cloud's own target. */
   engine: Record<string, unknown>;
-  scope?: 'bucket-backups';
+  scope?: 'bucket-backups' | 'owner-enroll' | 'owner-vault';
   confirm?: 'consequential' | 'all';
 }): InfrastructurePlanResult {
   const { environmentName, specRevision, actions, warnings } = params;

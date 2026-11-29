@@ -245,6 +245,12 @@ For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
 requires explicit intent to adopt and the exact reviewed mapping.
 
+## Moving to another computer
+
+When the owner wants a portable project, enable `ownerState.enabled` with `hv_spec` on the original machine. Use `hv_plan scope="owner-state"` and show the owner which cloud account, storage and encryption key will be used. After approved vault setup succeeds, plan again and review the separate transfer of the project’s private records. Save the returned recovery locator with the repository.
+
+On the replacement computer, connect GitHub and the owning cloud. Inspect `hv_status scope="owner-state"` using the locator or explicit project, repository and vault. Report the recorded resources, last known workload release and any active operation. Review `hv_plan scope="owner-state" intent="restore"` and confirm the saved action before importing private records. Use the same restore workflow to refresh an older computer after another one writes. Check the live environment with `hv_health` and a fresh plan. Preserve an active operation whose provider outcome is unknown.
+
 ## Domains and DNS
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,

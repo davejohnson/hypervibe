@@ -1,3 +1,4 @@
+import { isReadOnlyWorkspace } from '../../lib/workspace-context.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
 import { HvError } from '../../application/results.js';
 import type { Project } from '../entities/project.entity.js';
@@ -330,6 +331,7 @@ export class SpecStore {
    * blob into revision 1 the first time a project is read.
    */
   get(project: Project): SpecResult | null {
+    if (isReadOnlyWorkspace()) return this.getForInspection(project);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);

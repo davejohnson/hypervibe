@@ -264,6 +264,8 @@ export const planRunDocumentSchema = z.object({
     'backup-readiness',
     'backup-program-publication',
     'bucket-backups',
+    'owner-enroll',
+    'owner-vault',
     'managed-ci-publication',
     'managed-ci-credentials',
     'infrastructure-engine',
@@ -314,6 +316,16 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A paid billing report requires its own spend plan.' });
   }
   const bucketBackup = (document.engine as { bucketBackup?: unknown } | undefined)?.bucketBackup;
+  if (document.scope === 'owner-enroll' || document.scope === 'owner-vault') {
+    const stage = document.engine as Record<string, unknown> | undefined;
+    const expected = document.scope === 'owner-enroll' ? 'ownerEnrollment' : 'ownerVault';
+    if (!stage || Object.keys(stage).length !== 1 || !Object.hasOwn(stage, expected) || document.overrides || document.dns ||
+      !document.actions.length || document.actions.some(action => !action.id.startsWith('owner-state:') || !action.verified
+        || (action.type !== 'noop' && action.requiresConfirm !== true))) ctx.addIssue({ code: 'custom', message: 'Owner state requires its isolated, exactly reviewed actions.' });
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('owner-state:')) || (document.engine as Record<string, unknown> | undefined)?.ownerEnrollment
+    || (document.engine as Record<string, unknown> | undefined)?.ownerVault) ctx.addIssue({ code: 'custom', message: 'Owner journal actions require a separate plan.' });
   if (document.scope === 'bucket-backups') {
     if (!validBucketBackupActions(bucketBackup, document.actions) || document.dns || document.overrides || document.inputRequired?.length
       || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.observedFingerprint !== null) {

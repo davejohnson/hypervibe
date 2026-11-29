@@ -1,3 +1,5 @@
+import { withOwnerSession } from './owner-vault-access.js';
+import { withOwnerOperation } from './owner-workspace.js';
 import { appCheckouts, behindMessage, checkoutFreshness } from '../lib/checkout-freshness.js';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
 import { withCommandReview } from './command-review.js';
@@ -171,6 +173,7 @@ export function cliPathForCommand(id: string): string[] {
 
 export class CommandRegistry implements CommandRegistrar {
   private readonly definitions = new Map<string, CommandDefinition>();
+  constructor(private readonly context?: CommandContext) {}
 
   register<Args extends CommandInputShape>(
     name: string,
@@ -241,8 +244,9 @@ export class CommandRegistry implements CommandRegistrar {
     }
 
     try {
-      const result = await definition.execute(parsed.data);
-      return withCommandReview(id, parsed.data, result);
+      const execute = async () => withCommandReview(id, parsed.data, await definition.execute(parsed.data));
+      const context = this.context;
+      return context ? await withOwnerSession(() => withOwnerOperation(context, id, parsed.data, definition.access === 'read', execute)) : await execute();
     } catch (error) {
       return commandErrorFromUnknown(error);
     }
@@ -250,7 +254,7 @@ export class CommandRegistry implements CommandRegistrar {
 }
 
 export function createCommandRegistry(ctx: CommandContext): CommandRegistry {
-  const registry = new CommandRegistry();
+  const registry = new CommandRegistry(ctx);
 
   registerCoreTools(registry, ctx);
   registerLifecycleTools(registry, ctx);
