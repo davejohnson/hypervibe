@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { OpenTofuEngine } from '../../engine/opentofu/engine.js';
 import type { EngineAuthentication } from '../../../domain/ports/infrastructure-engine.port.js';
 
 /** The pinned Google provider deletes by name. Keep its saved plan and restrict its OAuth access to
@@ -138,4 +139,28 @@ export async function observeReviewedCloudRunService(token: string, name: string
 
 export async function confirmServiceAbsent(token: string, nativeName: string): Promise<boolean> {
   return (await observeReviewedCloudRunService(token, nativeName)) === 'absent';
+}
+
+/** All apply calls in this project-manager request must stay inside the single reviewed deletion. */
+export function restrictToServiceRemoval(
+  engine: Pick<OpenTofuEngine, 'apply' | 'inspectState'>,
+  target: { nativeName: string; etag: string; verifySavedPlan: (shown: unknown) => boolean },
+  token: string,
+): Pick<OpenTofuEngine, 'apply' | 'inspectState'> {
+  return {
+    inspectState: engine.inspectState.bind(engine),
+    apply: async input => {
+      const wire = await withConditionalServiceDeletion({ nativeName: target.nativeName, etag: target.etag, token }, auth =>
+        engine.apply({ ...input, auth, verifySavedPlan: shown => target.verifySavedPlan(shown) && (input.verifySavedPlan?.(shown) ?? true) }));
+      if (!wire.accepted && (!wire.attempted || wire.rejected)) return {
+        outcomes: Object.fromEntries(input.approvedAddresses.map(address => [address, 'not_started' as const])),
+        diagnostics: ['The reviewed conditional deletion did not take effect.'],
+      };
+      if (!wire.accepted || !await confirmServiceAbsent(token, target.nativeName)) return {
+        outcomes: Object.fromEntries(input.approvedAddresses.map(address => [address, 'unknown' as const])),
+        diagnostics: ['Google has not confirmed removal of the reviewed service. Preserve its identity.'],
+      };
+      return wire.result;
+    },
+  };
 }

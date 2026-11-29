@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
-import { withConditionalServiceDeletion } from '../../../providers/gcp/conditional-service-removal.js';
+import { restrictToServiceRemoval, withConditionalServiceDeletion } from '../../../providers/gcp/conditional-service-removal.js';
 import { ensureEngineBinary } from '../install.js';
 import { runTofu } from '../runner.js';
 import { materializeWorkingDirectory } from '../workspace.js';
@@ -148,3 +148,27 @@ it('the pinned Google provider deletes only the reviewed incarnation and cannot 
     rmSync(directory, { recursive: true, force: true });
   }
 }, 260_000);
+
+it.each([[true, false], [false, true]])('requires both the project approval and the caller’s saved-plan check', async (approved, originalCheck) => {
+  const readPlan = vi.fn(() => originalCheck);
+  const projectReview = vi.fn(() => approved);
+  const fake = {
+    inspectState: vi.fn(),
+    apply: vi.fn(async (input: { verifySavedPlan?: (raw: unknown) => boolean }) => {
+      expect(input.verifySavedPlan?.('saved-plan')).toBe(false);
+      return { outcomes: {}, diagnostics: [] };
+    }),
+  };
+  const engine = restrictToServiceRemoval(fake, {
+    nativeName: 'projects/sample-team-project/locations/us-central1/services/old', etag: 'v1', verifySavedPlan: projectReview,
+  }, 'test-only-token');
+  const result = await engine.apply({
+    backend: gcpEngineBackend, auth: { env: {}, redact: [] }, state: { provider: 'gcp', projectId: 'project', environmentId: 'environment', partition: 'environment' },
+    planId: 'saved-plan', approvedAddresses: ['google_cloud_run_v2_service.old'],
+    segment: { id: 'review', engine: 'opentofu', planDigest: 'fixture', configurationDigest: 'fixture', engineVersion: 'fixture', providerVersions: {}, addresses: ['google_cloud_run_v2_service.old'] },
+    verifySavedPlan: readPlan,
+  });
+  expect(projectReview).toHaveBeenCalledOnce();
+  expect(readPlan).toHaveBeenCalledTimes(approved ? 1 : 0);
+  expect(result.outcomes['google_cloud_run_v2_service.old']).toBe('not_started');
+});

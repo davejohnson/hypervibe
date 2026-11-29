@@ -3,7 +3,7 @@ import { ProjectSpecRepository } from '../adapters/db/repositories/spec.reposito
 import { engineBucketName } from '../domain/services/resource-names.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { classifyWakerReadError, type WakerReadFailure } from './waker-read-error.js';
-import { confirmServiceAbsent, withConditionalServiceDeletion } from '../adapters/providers/gcp/conditional-service-removal.js';
+import { restrictToServiceRemoval } from '../adapters/providers/gcp/conditional-service-removal.js';
 import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '../adapters/providers/gcp/gcp-hmac-key.js';
 import { repositorySourceArchive } from './repository-source.js';
 import { healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
@@ -1825,9 +1825,10 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       return { kind: 'blocked', reason: 'Run hv_plan again to review the current target database aliases and their secret references before applying.' };
     }
   }
-  const engine = await openTofuEngine();
-  if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
+  const baseEngine = await openTofuEngine();
+  if ('blocked' in baseEngine) return { kind: 'blocked', reason: baseEngine.blocked };
   const token = await context.adapter.engineAccessToken();
+  const engine = params.conditionalRemoval ? restrictToServiceRemoval(baseEngine, params.conditionalRemoval, token) : baseEngine;
 
   if (document.actions.some(action => action.type !== 'noop' && action.metadata?.operation === ENGINE_STORAGE_S3_KEY_OPERATION)) {
     const access = await checkHmacCreateAccess(token, context.gcpProjectId);
@@ -2033,23 +2034,10 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding, secretMetadata,
           secrets: [...new Set([...(binding.secrets ?? []), ...secretMembers.map((member) => member.resource.name)])].sort() } });
       }
-      const applySegment = (auth: EngineAuthentication) => engine.apply({
-        backend: gcpEngineBackend, auth, state: context.state, planId: reviewed.planId,
-        segment: { ...segment, addresses }, approvedAddresses: addresses, verifySavedPlan: params.conditionalRemoval?.verifySavedPlan,
+      const outcome = await engine.apply({
+        backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
+        segment: { ...segment, addresses }, approvedAddresses: addresses,
       });
-      const removal = params.conditionalRemoval;
-      let outcome;
-      if (removal) {
-        const wire = await withConditionalServiceDeletion({ nativeName: removal.nativeName, etag: removal.etag, token }, applySegment);
-        if (!wire.accepted && (!wire.attempted || wire.rejected)) return stop('The reviewed conditional deletion did not take effect.');
-        if (!wire.accepted || !await confirmServiceAbsent(token, removal.nativeName)) return {
-          outcomes: Object.fromEntries(addresses.map(address => [address, 'unknown' as const])),
-          diagnostics: ['Google has not confirmed removal of the reviewed service. Preserve its identity.'],
-        };
-        outcome = wire.result;
-      } else {
-        outcome = await applySegment(context.auth);
-      }
       await recordServiceBindings(ctx, context, environmentName, members, outcome.outcomes, token, reviewedDatabase?.instanceName, reviewed.runtimeGrants);
       if (reviewed.scopeWorkloads) recordAppliedWorkloads(params.project.id, context.environment.id, scopeRecordsAfterApply(reviewed.scopeWorkloads, members, outcome.outcomes));
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
