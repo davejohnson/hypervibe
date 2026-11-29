@@ -22,7 +22,7 @@ export async function engineBackupStatus(project: Project, environment: Environm
   ]);
   const age = point ? Date.now() - Date.parse(point.latestAt) : NaN;
   const database = point && Number.isFinite(age) && age >= 0
-    ? { status: age <= 86_400_000 ? 'current' : 'overdue', source: point.source, kind: point.kind, latestRecoveryPoint: point.latestAt }
+    ? { status: age <= 86_400_000 ? 'current' : 'overdue', source: point.source, kind: point.kind, latestRecoveryPoint: point.latestAt, ...(point.backupRunId && { backupRunId: point.backupRunId }) }
     : { status: 'unknown' };
   return { ...(spec.database?.automatedBackups && { database: { scope: 'server or cluster', ...database } }),
     ...(buckets.length && { buckets }), scheduledIsolatedRestore: 'unsupported' as const };

@@ -167,6 +167,27 @@ files awaiting user review may still need preservation: the application must
 place those bytes in durable storage or account for them in its recovery plan.
 Hypervibe cannot infer that a directory called `tmp` is disposable.
 
+### Restore a PostgreSQL copy
+
+Choose a time when the data was good. Ask Hypervibe to restore a separate copy
+for the environment. It saves `database.restoreCopy: { at: "2026-05-01T12:30:00Z" }`
+in the app settings. Use a time the cloud still retains. On Google Cloud, a
+standard automated backup can also be selected with `{ backupRunId: "123456" }`.
+`hv_status` shows the ID when that backup is the latest available recovery point.
+
+Review the named source and destination in `hv_plan`, then approve `hv_apply`.
+The provider creates a separate billable server or cluster. A shared server
+includes its other databases. App connections still point to the original.
+Use the restored server from the project's existing network and database access
+to inspect or recover the data you need. On AWS the copy includes a private
+Aurora writer. On Azure it includes a private endpoint. Google Cloud retains
+the source network placement. The generated destination name starts with
+`hv-recovery-` and appears in the plan.
+
+Remove `restoreCopy` from the settings and review and approve the deletion when
+finished. Keeping the copy incurs provider charges. Selecting another recovery
+point while a copy exists replaces it. The plan names both copies. Both can incur charges during the replacement.
+
 ## What a status means
 
 Keep these facts separate in receipts and operator guidance:

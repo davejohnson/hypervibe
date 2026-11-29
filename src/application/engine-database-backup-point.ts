@@ -11,6 +11,7 @@ interface NativeBackupPoint {
   source: string;
   kind: 'point-in-time' | 'automatic-full-backup' | 'automatic-backup';
   latestAt: string;
+  backupRunId?: string;
 }
 
 async function readCloudSqlBackupPoint(project: Project, environment: Environment, spec: EnvironmentSpec): Promise<NativeBackupPoint | undefined> {
@@ -29,7 +30,7 @@ async function readCloudSqlBackupPoint(project: Project, environment: Environmen
   }
   const backup = await readCloudSqlBackupRun(read, database.gcpProjectId, database.instanceName, instance.createdAt).catch(() => undefined);
   const source = database.connectionName;
-  if (backup && (!pitr || backup > pitr)) return { source, kind: 'automatic-backup', latestAt: backup };
+  if (backup && (!pitr || backup.at > pitr)) return { source, kind: 'automatic-backup', latestAt: backup.at, backupRunId: backup.id };
   if (pitr) return { source, kind: 'point-in-time', latestAt: pitr };
 }
 

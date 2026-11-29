@@ -24,6 +24,25 @@ interface RawResourceChange {
   };
 }
 
+// These provider attributes identify the same database copy and contain only its generated name.
+const copyNameFields: Record<string, string> = {
+  google_sql_database_instance: 'name', aws_rds_cluster: 'cluster_identifier', aws_rds_cluster_instance: 'identifier',
+  azurerm_postgresql_flexible_server: 'name', azurerm_private_endpoint: 'name',
+  azurerm_postgresql_flexible_server_active_directory_administrator: 'server_name',
+};
+function previousRecoveryCopy(raw: RawResourceChange): string | undefined {
+  const field = typeof raw.type === 'string' && copyNameFields[raw.type];
+  if (!field || raw.address !== raw.type + '.restore_copy') return;
+  const before = raw.change?.before;
+  const sensitive = raw.change?.before_sensitive;
+  if (!before || typeof before !== 'object' || sensitive === true
+    || (sensitive && typeof sensitive === 'object' && containsSensitive((sensitive as Record<string, unknown>)[field]))) return;
+  const value = (before as Record<string, unknown>)[field];
+  if (typeof value !== 'string') return;
+  const pattern = raw.type === 'aws_rds_cluster_instance' ? /^(hv-recovery-[a-f0-9]{16})-writer$/ : /^(hv-recovery-[a-f0-9]{16})$/;
+  return pattern.exec(value)?.[1];
+}
+
 function classify(actions: unknown): EngineChangeAction | 'unsupported' {
   if (!Array.isArray(actions)) return 'unsupported';
   const key = actions.join(',');
@@ -93,7 +112,9 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
     if (raw.mode === 'data' || action === 'read') continue;
     const paths = action === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
     const access = reviewedAccess(raw.type, raw.change ?? {});
+    const oldCopy = (action === 'delete' || action === 'replace') && previousRecoveryCopy(raw);
     changes.push({
+      ...(oldCopy && { previousRecoveryCopy: oldCopy }),
       ...(access.length ? { access } : {}),
       address: raw.address,
       type: raw.type,
@@ -155,6 +176,15 @@ export function translateEnginePlan(params: {
     const succession = changes.some((change) => change.action === 'delete') && changes.some((change) => change.action === 'create');
     const type = succession ? ENGINE_ACTION_TYPE.replace : ENGINE_ACTION_TYPE[dominant.action as Exclude<EngineChangeAction, 'read'>];
     const destructive = changes.some((change) => change.action === 'delete' || change.action === 'replace');
+    let removal = '';
+    if (actionId === 'database:restore-copy' && destructive) {
+      const oldCopies = new Set(changes.filter(c => c.action === 'delete' || c.action === 'replace').map(c => c.previousRecoveryCopy));
+      if (oldCopies.size !== 1 || oldCopies.has(undefined)) {
+        blockers.push('The database copy selected for removal could not be identified.');
+        continue;
+      }
+      removal = ' This removes the existing database copy ' + [...oldCopies][0] + '.';
+    }
     const adopting = changes.some((change) => change.action === 'import');
     // A database major-version change is irreversible and needs its own explicit approval.
     // Resizing in place changes the bill without creating anything.
@@ -184,7 +214,7 @@ export function translateEnginePlan(params: {
       reason: type === 'noop'
         ? 'OpenTofu reports no changes.'
         : `OpenTofu will ${changes.filter((c) => c.action !== 'noop').map((c) => c.action === 'import'
-          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.`,
+          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
       ...(diff.length ? { diff } : {}),
       ...(changes.some(change => (change.action === 'delete' || change.action === 'replace')
         && params.configuration.resources[change.address]?.dataBearing) ? { dataBearing: true } : {}),

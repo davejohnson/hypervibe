@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { readCloudSqlBackupRun } from '../cloud-sql-backup-run.js';
+import { readCloudSqlBackupRun, retainedCloudSqlBackup } from '../cloud-sql-backup-run.js';
 
 const project = 'app-project', instance = 'hv-production';
 const created = '2025-01-01T00:00:00Z';
@@ -10,7 +10,7 @@ const run = { id: '12345', instance, type: 'AUTOMATED', status: 'SUCCESSFUL',
 it('reads the retained successful automatic point across pages and dates it from the data capture', async () => {
   const read = vi.fn().mockResolvedValueOnce(Response.json({ items: [{ ...run, status: 'RUNNING' }], nextPageToken: 'older' }))
     .mockResolvedValueOnce(Response.json({ items: [run] }));
-  expect(await readCloudSqlBackupRun(read, project, instance, created)).toBe('2025-06-01T12:00:00.000Z');
+  expect(await readCloudSqlBackupRun(read, project, instance, created)).toEqual({ id: run.id, at: '2025-06-01T12:00:00.000Z' });
   expect(read.mock.calls.map(([path, query]) => [path, query.get('pageToken')])).toEqual([['/backupRuns', null], ['/backupRuns', 'older']]);
 });
 
@@ -29,4 +29,16 @@ it('keeps unreadable or incomplete inventory unknown', async () => {
   const read = vi.fn(async () => Response.json({ items: [run], nextPageToken: 'repeated' }));
   expect(await readCloudSqlBackupRun(read, project, instance, created)).toBeUndefined();
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('confirms the exact completed backup of the present instance before creating a paid server', async () => {
+  const read = (record: unknown, createTime = created) => vi.fn().mockResolvedValueOnce(Response.json({ createTime }))
+    .mockResolvedValueOnce(Response.json(record));
+  const selected = read(run);
+  expect(await retainedCloudSqlBackup(selected, project, instance, run.id)).toBe(true);
+  expect(selected.mock.calls.map(([url]) => url)).toEqual(['?fields=createTime', '/backupRuns/12345']);
+  for (const invalid of [{ ...run, id: '67890' }, { ...run, instance: 'other' }, { ...run, status: 'RUNNING' }]) {
+    expect(await retainedCloudSqlBackup(read(invalid), project, instance, run.id)).toBe(false);
+  }
+  expect(await retainedCloudSqlBackup(read(run, '2025-07-01T00:00:00Z'), project, instance, run.id)).toBe(false);
 });

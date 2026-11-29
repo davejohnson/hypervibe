@@ -17,6 +17,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { reviewDedicatedBackupPlan } from '../../../providers/gcp/tofu/gcp-dedicated-database.js';
 import { buildAwsSharedConfiguration } from '../../../providers/aws/tofu/aws-engine.config.js';
+import { addAwsRecoveryCopy } from '../../../providers/aws/tofu/aws-recovery-copy.js';
+import { addAzureRecoveryCopy } from '../../../providers/azure/tofu/azure-recovery-copy.js';
+import { addGoogleRecoveryCopy } from '../../../providers/gcp/tofu/gcp-recovery-copy.js';
+import type { EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { awsEngineBackend } from '../../../providers/aws/tofu/aws-engine.backend.js';
 import { buildAzureSharedConfiguration } from '../../../providers/azure/tofu/azure-engine.config.js';
 import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.backend.js';
@@ -79,6 +83,52 @@ run "ordinary_plan" {
         (error: { code: number; stdout: string; stderr: string }) => ({ exitCode: error.code, output: error.stdout + error.stderr }));
     expect(result.exitCode, result.output).toBe(0);
   }
+
+  it.each(['google', 'google-backup', 'aws', 'azure'])('validates an isolated recovery copy with the pinned %s provider', async provider => {
+    const config: EngineConfiguration = { files: {}, resources: {} };
+    const base = { database: 'app', point: { at: '2026-05-01T12:30:00Z' } };
+    const group = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/hv-demo';
+    const tenantId = '00000000-0000-0000-0000-000000000002';
+    let backend: InfrastructureEngineBackend;
+    if (provider.startsWith('google')) {
+      backend = gcpEngineBackend;
+      addGoogleRecoveryCopy(config, { ...base, owner: { tag: 'hv-environment', value: 'env1' }, point: provider === 'google' ? base.point : { backupRunId: '1234' }, source: 'demo-project:us-central1:demo-postgres' });
+    } else if (provider === 'aws') {
+      backend = awsEngineBackend;
+      addAwsRecoveryCopy(config, { ...base, source: 'arn:aws:rds:us-east-1:111122223333:cluster:demo-postgres' });
+    } else {
+      backend = azureEngineBackend;
+      config.files['azure.tf.json'] = { provider: { azurerm: [{ features: [{}], subscription_id: group.split('/')[2] }] } };
+      addAzureRecoveryCopy(config, { tenantId, location: 'eastus', resourceGroup: 'hv-demo' }, { ...base,
+        source: group + '/providers/Microsoft.DBforPostgreSQL/flexibleServers/demo-postgres',
+        sharedLabel: 'testing', privateSubnetId: group + '/providers/Microsoft.Network/virtualNetworks/demo-net/subnets/endpoints',
+        dnsZoneId: group + '/providers/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com',
+        principalId: tenantId, principalName: 'deploy' });
+    }
+    const work = materializeWorkingDirectory({ parent: directory, requirements: backend.providerRequirements, configuration: config });
+    const env: Record<string, string> = process.env.TF_PLUGIN_CACHE_DIR ? { TF_PLUGIN_CACHE_DIR: process.env.TF_PLUGIN_CACHE_DIR } : {};
+    const options = { binary, workingDirectory: work, env, redact: [], timeoutMs: 300_000 };
+    const init = await runTofu({ kind: 'init' }, options);
+    expect(init.exitCode, init.stderr || init.stdout).toBe(0);
+    const validate = await runTofu({ kind: 'validate' }, options);
+    expect(validate.exitCode, validate.stderr || validate.stdout).toBe(0);
+    // Exercise real OpenTofu conditions with a stand-in for the native data source.
+    if (provider.startsWith('google')) return; // The Google REST fixture below exercises both source ownership outcomes.
+    const native = provider === 'aws' ? 'aws_rds_cluster' : 'azurerm_postgresql_flexible_server';
+    const providerName = provider === 'aws' ? 'aws' : 'azurerm';
+    const sourceFields = (owner: string) => provider === 'aws' ? {
+      arn: 'arn:aws:rds:us-east-1:111122223333:cluster:demo-postgres', engine: 'aurora-postgresql', db_subnet_group_name: 'demo-subnets',
+      vpc_security_group_ids: ['sg-0123456789abcdef0'], tags: { 'managed-by': 'hypervibe', 'hv-environment': owner },
+    } : { id: group + '/providers/Microsoft.DBforPostgreSQL/flexibleServers/demo-postgres', tags: { 'managed-by': 'hypervibe', 'hv-shared': owner } };
+    const expectedOwner = provider === 'aws' ? 'shared-testing' : 'testing';
+    fs.writeFileSync(path.join(work, 'recovery.tftest.hcl'), 'mock_provider "' + providerName + '" {\n'
+      + (provider === 'azure' ? 'mock_resource "azurerm_postgresql_flexible_server" { defaults = { id = "' + group + '/providers/Microsoft.DBforPostgreSQL/flexibleServers/demo-copy" } }\n' : '') + '}\n' +
+      [expectedOwner, 'another-owner'].map((owner, index) => 'run "source_' + index + '" {\n command = plan\n override_data {\n target = data.'
+        + native + '.restore_source\n values = ' + JSON.stringify(sourceFields(owner)) + '\n }\n'
+        + (index ? 'expect_failures = [' + native + '.restore_copy]\n' : '') + '}').join('\n'));
+    await execFileAsync(binary, ['test', '-no-color'], { cwd: work, env: engineProcessEnv(env), timeout: 300_000 });
+
+  }, 300_000);
 
   function gcpConfiguration(size?: 'medium', automatedBackups?: true, adopt?: boolean) {
     const shape = gcpDatabaseShape('production', { provider: 'cloudsql', engine: 'postgres', ...(size ? { size } : {}) });
@@ -185,6 +235,21 @@ run "ordinary_plan" {
       fs.writeFileSync(path.join(work, 'imports.tf.json'), '{}');
       fs.writeFileSync(path.join(work, 'database.tf.json'), JSON.stringify({ resource: { google_sql_database_instance: { db: gcpInstance(undefined, true) } } }));
       expect(reviewDedicatedBackupPlan(await planDocument(), name, scope)).toEqual({ instance: 'create' });
+      // A same-name SQL server from another owner cannot be used to make a copy.
+      fs.writeFileSync(path.join(work, 'database.tf.json'), '{}');
+      const copy: EngineConfiguration = { files: {}, resources: {} };
+      addGoogleRecoveryCopy(copy, { source: project + ':' + region + ':' + name, database: 'app', point: { at: '2026-05-01T12:30:00Z' },
+        owner: { tag: 'hv-environment', value: 'env-1' } });
+      fs.writeFileSync(path.join(work, 'restore-copy.tf.json'), JSON.stringify(copy.files['restore-copy.tf.json']));
+      enabled = true;
+      delete ownerLabels['hv-shared-database'];
+      const restored = await planDocument();
+      expect(restored.resource_changes.find((r: { address: string }) => r.address === 'google_sql_database_instance.restore_copy')?.change.actions).toEqual(['create']);
+      ownerLabels['hv-environment'] = 'other';
+      const wrongSource = await runTofu({ kind: 'plan', out: 'foreign.tfplan' }, { ...options, env });
+      expect(wrongSource.exitCode).toBe(1);
+      expect(wrongSource.stderr).toMatch(/source database/i);
+
     } finally {
       server.close();
     }

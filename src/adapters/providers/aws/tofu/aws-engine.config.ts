@@ -1,3 +1,5 @@
+import type { DatabaseRecoverySource } from '../../database-restore-copy.js';
+import { addAwsRecoveryCopy } from './aws-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAwsMonitoring } from './aws-monitoring.config.js';
 import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
@@ -17,6 +19,7 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  * RDS itself, so no secret ever enters engine state.
  */
 export interface AwsEngineInput {
+  recoveryCopy?: DatabaseRecoverySource;
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
   payerBudget?: boolean;
@@ -344,7 +347,9 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   files['outputs.tf.json'] = { output: {
     runtime_role_arn: { value: '${aws_iam_role.runtime.arn}' },
   } };
-  return { files, resources };
+  const configuration = { files, resources };
+  addAwsRecoveryCopy(configuration, input.recoveryCopy);
+  return configuration;
 }
 
 /** The cluster ARN a shared prefix names. */

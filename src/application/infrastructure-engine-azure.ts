@@ -1,3 +1,4 @@
+import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
@@ -313,7 +314,19 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   const secretServices = azureSecretServices(spec, environmentName);
   const observation = runtimeObservationIntent(spec, environmentName);
   const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'azure');
+  const point = environmentSpec.database?.restoreCopy;
+  const saved = point && azureBinding({ platformBindings: context.environment.platformBindings ?? {} }).database;
+  if (point && (!saved || saved.serverId.toLowerCase() !== context.shared.serverId.toLowerCase()
+    || saved.name !== azureDatabaseNames(environmentName).database
+    || saved.subscriptionId !== context.connection.subscriptionId || saved.resourceGroup.toLowerCase() !== context.connection.resourceGroup.toLowerCase())) {
+    throw new HvError('VALIDATION', 'Restoring a database requires its existing PostgreSQL server binding in this Azure subscription and resource group.');
+  }
+  const group = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}`;
   return {
+    ...(point && saved ? { recoveryCopy: { point, source: saved.serverId, database: saved.name, sharedLabel: context.shared.label,
+      privateSubnetId: group + '/providers/Microsoft.Network/virtualNetworks/' + context.shared.prefix + '-net/subnets/endpoints',
+      dnsZoneId: group + '/providers/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com',
+      principalId: context.connection.deployPrincipalId, principalName: azureDeployAppName(spec.project) } } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),

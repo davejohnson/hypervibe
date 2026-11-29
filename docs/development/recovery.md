@@ -31,6 +31,12 @@ daily program requires fresh evidence for the destination database and a review
 that explains the change in independent copies and restore tests. Require
 separate recovery coverage for each protected bucket, volume or retained database.
 
+Use the normal infrastructure plan and exact billable approval for an explicitly
+requested PostgreSQL recovery copy. Show the cloud server or cluster and the
+selected recovery point. The provider restores the whole physical server,
+including sibling databases on a shared server. Keep the app on its original
+database. Removing the requested copy requires a reviewed deletion.
+
 Create each bucket's backup archive on the environment's hosting provider. Plan a
 separate Cloud Storage bucket on Google Cloud, an S3 bucket on AWS, or a Blob
 Storage container on Azure. Show the destination and cost in the backup plan.

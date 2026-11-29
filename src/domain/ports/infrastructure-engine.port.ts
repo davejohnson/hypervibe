@@ -61,6 +61,8 @@ export interface EngineResourceChange {
   /** Engine resource type, e.g. `google_cloud_run_v2_service`. */
   type: string;
   action: EngineChangeAction;
+  /** Validated generated PostgreSQL copy name for a reviewed removal. */
+  previousRecoveryCopy?: string;
   /** Top-level attribute paths whose planned values differ (never values). */
   changedAttributes: string[];
   /** Changed/unknown leaf paths for precise approval checks. Numeric steps index lists; an unknown ancestor covers all its descendants. Never includes values. */

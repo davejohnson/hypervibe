@@ -225,7 +225,7 @@ it.each([undefined, '2025-05-30T00:00:00Z'])('reports a later automatic backup o
   const requests = transport(Response.json({ ...f.instance, createTime: '2024-01-01T00:00:00Z' }), Response.json(database),
     latestRecoveryTime ? Response.json({ ...recoveryTime, latestRecoveryTime }) : new Response(null, { status: 400 }), Response.json({ items: [run] }));
   expect(await readEngineDatabaseBackupPoint(f.project, f.destination, f.target)).toEqual({
-    source: f.instance.connectionName, kind: 'automatic-backup', latestAt: run.startTime,
+    source: f.instance.connectionName, kind: 'automatic-backup', latestAt: run.startTime, backupRunId: run.id,
   });
   expect(requests.map(r => r.path)).toEqual([instancePath, instancePath + '/getLatestRecoveryTime', instancePath + '/backupRuns']);
 });
