@@ -56,9 +56,12 @@ a provider console to force a restart. If the deploy workflow needs a sync first
 the tools say so: complete that reviewed `hv_plan`/`hv_apply` before dispatching.
 
 For a manual AWS deployment with one public stateless web service, an owner can
-declare `deploy.statelessRollback: true` and a public readiness route. Keep the
-successful deploy's `applyRunId`. Preview the earlier run with `hv_rollback`,
-`action: "preview"` and `toRunId`. Execution checks the exact service, image,
+declare `deploy.statelessRollback: true` and a public readiness route. When the
+owner asks to roll back, use `hv_runs` for that project and environment. Inspect
+the earlier successful apply with `action: "get"`, then preview its run ID with
+`hv_rollback action="preview" toRunId=…`. Describe the release and time in the
+approval. If several releases match, ask which one the owner meant. Execution
+checks the exact service, image,
 startup settings and the same public readiness endpoint. Stateful apps, historic
 runs without this evidence and changed runtime contracts remain blocked. The
 path has offline coverage; a live AWS restore is still outstanding.
