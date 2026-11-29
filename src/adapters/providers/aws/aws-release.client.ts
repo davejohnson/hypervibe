@@ -1,3 +1,4 @@
+import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { isDeepStrictEqual } from 'node:util';
 import { awsImageBuildspec } from './aws-buildspec.js';
 import { healthCheckFailed } from '../../../domain/services/release-health.js';
@@ -176,6 +177,32 @@ async function imageFor(ecr: ECRClient, target: AwsReleaseTarget, tag: string): 
   }
 }
 
+/** Provider revision IDs and images change on release. Compare the runtime settings separately, without exporting values. */
+function webRuntimeConfiguration(service: ECSExpressGatewayService): string | undefined {
+  if (service.activeConfigurations?.length !== 1) return;
+  const config = service.activeConfigurations[0]!;
+  if (!config.primaryContainer) return;
+  const { image: _image, ...container } = config.primaryContainer;
+  return canonicalJsonSha256({ container, executionRoleArn: config.executionRoleArn, taskRoleArn: config.taskRoleArn,
+    network: config.networkConfiguration, healthPath: config.healthCheckPath, cpu: config.cpu, memory: config.memory,
+    scaling: config.scalingTarget, ingress: config.ingressPaths });
+}
+
+/** Confirm each historical digest is still in this environment's own ECR repository. */
+export async function awsRollbackImagesAvailable(target: AwsReleaseTarget, images: string[]): Promise<boolean> {
+  const repository = registryUrl(target);
+  const digests = [...new Set(images)].map(image => {
+    const [scope, digest] = image.split('@');
+    return scope === repository && /^sha256:[a-f0-9]{64}$/.test(digest ?? '') ? digest : undefined;
+  });
+  if (!digests.every((digest): digest is string => Boolean(digest))) return false;
+  const client = new ECRClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
+  const result = await client.send(new DescribeImagesCommand({ registryId: target.accountId, repositoryName: target.prefix,
+    imageIds: digests.map(imageDigest => ({ imageDigest })) }), { abortSignal: AbortSignal.timeout(30_000) });
+  return !result.nextToken && result.imageDetails?.length === digests.length && digests.every(digest => result.imageDetails!.some(detail =>
+    detail.registryId === target.accountId && detail.repositoryName === target.prefix && detail.imageDigest === digest));
+}
+
 /** The ARN of an environment's web service: its cluster is named after the environment prefix. */
 export const awsWebServiceArn = (target: Pick<AwsReleaseTarget, 'region' | 'accountId' | 'prefix'>, resource: string): string =>
   resource.startsWith('arn:') ? resource : `arn:aws:ecs:${target.region}:${target.accountId}:service/${target.prefix}/${resource}`;
@@ -197,7 +224,8 @@ const INTERRUPTED_RELEASE = new Set(['ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', '
  * checks, and rolls the release back by itself if they fail. The release is
  * reported only when AWS confirms the rollout finished on the new image.
  */
-export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string): Promise<EngineReleaseResult> {
+export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string,
+  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const serviceArn = awsWebServiceArn(target, resource);
   const read = async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
@@ -216,7 +244,37 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
     current = await read();
     if (current?.serviceArn !== serviceArn) return { service: name, status: 'unknown', message: 'AWS did not confirm the exact active web service before release.' };
   }
-  if (!running(current)) {
+  if (recovery && !('record' in recovery)) {
+    const deployment = current.currentDeployment;
+    let completed = false;
+    if (deployment) {
+      const history = await ecs.send(new DescribeServiceDeploymentsCommand({ serviceDeploymentArns: [deployment] }));
+      const prior = history.serviceDeployments?.[0];
+      completed = !history.failures?.length && history.serviceDeployments?.length === 1 && prior?.serviceArn === serviceArn
+        && prior.serviceDeploymentArn === deployment && ['SUCCESSFUL', 'ROLLBACK_SUCCESSFUL'].includes(prior.status ?? '');
+    } else {
+      // Express omits currentDeployment after retiring the previous configuration. Confirm the sole native ECS deployment instead.
+      const cluster = `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;
+      const native = await ecs.send(new DescribeServicesCommand({ cluster, services: [serviceArn] }));
+      const service = native.services?.[0];
+      const primary = service?.deployments?.[0];
+      const definition = current.activeConfigurations?.[0]?.taskDefinitionArn;
+      completed = !native.failures?.length && native.services?.length === 1 && service?.serviceArn === serviceArn && service.clusterArn === cluster
+        && service.status === 'ACTIVE' && Boolean(definition) && service.taskDefinition === definition && service.deployments?.length === 1
+        && primary?.status === 'PRIMARY' && primary.taskDefinition === definition && primary.rolloutState === 'COMPLETED';
+    }
+    if (!completed) return { service: name, status: 'unknown', message: 'AWS could not confirm a completed rollout for this workload.' };
+    const active = current.activeConfigurations;
+    const container = active?.[0]?.primaryContainer;
+    if (current.serviceArn !== recovery.serviceId || current.createdAt?.toISOString() !== recovery.createdAt
+      || webRuntimeConfiguration(current) !== recovery.configuration || current.status?.statusCode !== 'ACTIVE' || webServiceUrl(current) !== recovery.url || active?.length !== 1
+      || !container || (container.image !== recovery.expectedImage && container.image !== imageUri && (!recovery.pendingImage || container.image !== recovery.pendingImage))
+      || JSON.stringify(container.command ?? []) !== JSON.stringify(command)) {
+      return { service: name, status: 'unknown', message: 'The active workload, image, hostname or startup command changed before rollback.' };
+    }
+  }
+  const alreadyRunning = running(current);
+  if (!alreadyRunning) {
     const configurations = current.activeConfigurations ?? [];
     if (configurations.length !== 1 || !configurations[0]!.primaryContainer) return { service: name, status: 'unknown', message: `${name} is still rolling out an earlier release; try again when it finishes.` };
     if (Date.now() + 30_000 >= deadline) return { service: name, status: 'unknown', message: 'The release deadline elapsed before updating the web service.' };
@@ -257,6 +315,11 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
   }
   const url = webServiceUrl(current);
   const result: EngineReleaseResult = { service: name, imageUri, status: 'released', message: `Released to ${name}.`, ...(url ? { url } : {}) };
+  if (recovery && !('record' in recovery)) result.alreadyServing = alreadyRunning;
+  const configuration = recovery ? webRuntimeConfiguration(current) : undefined;
+  if (configuration && current.createdAt && current.serviceArn === serviceArn && running(current)) {
+    result.releaseIdentity = { serviceId: serviceArn, createdAt: current.createdAt.toISOString(), configuration };
+  }
   if (!url) return result;
   try {
     const response = await fetchWithRetry(new URL(healthCheckPath, url), { redirect: 'manual', signal: AbortSignal.timeout(60_000) });

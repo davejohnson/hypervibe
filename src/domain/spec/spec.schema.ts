@@ -327,6 +327,8 @@ export const cacheSpecSchema = z.object({
 export const deploySpecSchema = z.object({
   strategy: z.enum(['branch', 'manual']).default('manual'),
   trigger: z.enum(['ci', 'native']).optional(),
+  /** The owner declares this release reads and writes no persistent application data, including external stores. */
+  statelessRollback: z.literal(true).optional(),
   /** Git branch used as the source ref. Defaults to main for staging and production. */
   branch: z.string().min(1).optional(),
   /** CI branch deploys default to true for staging and false for production. */

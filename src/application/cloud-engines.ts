@@ -6,7 +6,8 @@ import type { SpendContext } from './environment-spend.js';
 import type { BillingReport } from '../domain/services/billing-report.js';
 import type { EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
-import type { ConvergeResult } from '../domain/plan/converge.executor.js';
+import type { StatelessRestoreInput } from './stateless-rollback.js';
+import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
@@ -68,6 +69,12 @@ export interface CloudEngine {
    * data; 'settings' copies runtime settings only. Absent: not built yet.
    */
   migration?: 'full' | 'settings';
+  /** Reapply an earlier immutable web release and verify the serving target. */
+  statelessRestore?: {
+    currentImage(environment: Environment, spec: EnvironmentSpec, service: string): string | undefined;
+    pendingImage?(environment: Environment): string | undefined;
+    restore(ctx: CommandContext, input: StatelessRestoreInput): Promise<ActionResult>;
+  };
   /** OIDC-authenticated, exact-bound image-only release; never provisions infrastructure. */
   ciRelease?(binding: EngineCiBinding, context: GitHubOidcContext, spec: ProjectSpec): Promise<EngineCiReleaseTarget>;
   /**
@@ -152,6 +159,14 @@ const aws: CloudEngine = {
   prepareOwnerVault: async (...args) => (await import('./aws-owner-vault-setup.js')).prepareAwsOwnerVault(...args),
   costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
+  statelessRestore: {
+    currentImage: (environment, spec, service) => {
+      const binding = environment.platformBindings.aws as { imageUri?: string; webImageUri?: string } | undefined;
+      return spec.services[service]?.startCommand ? binding?.webImageUri ?? binding?.imageUri : binding?.imageUri;
+    },
+    pendingImage: environment => (environment.platformBindings.aws as { pendingReleaseImage?: string } | undefined)?.pendingReleaseImage,
+    restore: async (ctx, input) => (await import('./infrastructure-engine-aws-release.js')).restoreAwsStatelessImage(ctx, input),
+  },
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
