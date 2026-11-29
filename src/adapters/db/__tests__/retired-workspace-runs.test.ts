@@ -53,3 +53,36 @@ it('retires imported plans and releases only running applies for retired operati
   expect(db.prepare('SELECT encrypted FROM project_owner_derivations').pluck().get()).toBe('saved ciphertext');
   expect(adapter.migrate()).toEqual([]);
 });
+
+it('retires reviews committed by an interrupted restore before their imported-plan markers were written', () => {
+  directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-interrupted-restore-'));
+  const file = path.join(directory, 'state.db');
+  const db = initializeDatabase(file).getDb();
+  db.exec('DELETE FROM schema_migrations WHERE version = 17');
+  const statuses = ['restoring', 'active', 'enrolling', 'writing'];
+  for (const status of statuses) {
+    db.prepare('INSERT INTO projects(id, name) VALUES (?, ?)').run(status, status);
+    db.prepare('INSERT INTO environments(id, project_id, name) VALUES (?, ?, ?)').run(status, status, 'production');
+    db.prepare('INSERT INTO project_owner_journals(project_id, project_name, locator, status) VALUES (?, ?, ?, ?)')
+      .run(status, status, 'original locator', status);
+    db.prepare("INSERT INTO runs(id, project_id, environment_id, type, status, plan) VALUES (?, ?, ?, 'plan', 'succeeded', ?)")
+      .run(status + '-plan', status, status, '{"kind":"hv_plan","scope":"infrastructure-engine"}');
+  }
+  db.prepare("INSERT INTO runs(id, project_id, environment_id, type, status, plan) VALUES (?, ?, ?, 'apply', 'succeeded', ?)")
+    .run('completed', 'restoring', 'restoring', '{"planRunId":"restoring-plan"}');
+  expect(db.prepare('SELECT count(*) FROM restored_owner_plans').pluck().get()).toBe(0);
+  SqliteAdapter.resetInstance();
+
+  const upgraded = initializeDatabase(file).getDb();
+  const runStatus = upgraded.prepare('SELECT status FROM runs WHERE id = ?').pluck();
+  expect(runStatus.get('restoring-plan')).toBe('cancelled');
+  for (const status of ['active', 'enrolling', 'writing']) expect(runStatus.get(status + '-plan')).toBe('succeeded');
+  expect(runStatus.get('completed')).toBe('succeeded');
+  expect(upgraded.prepare('SELECT locator FROM project_owner_journals ORDER BY project_id').pluck().all())
+    .toEqual(statuses.map(() => 'original locator'));
+  upgraded.exec(`INSERT INTO runs(id, project_id, environment_id, type, status, plan)
+    VALUES ('fresh-local-plan', 'restoring', 'restoring', 'plan', 'succeeded', '{"kind":"hv_plan"}')`);
+  SqliteAdapter.resetInstance();
+  expect(initializeDatabase(file).getDb().prepare("SELECT status FROM runs WHERE id = 'fresh-local-plan'").pluck().get())
+    .toBe('succeeded');
+});

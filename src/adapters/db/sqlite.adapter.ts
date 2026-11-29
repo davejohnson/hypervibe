@@ -435,7 +435,11 @@ migrations.push({
   version: 17,
   name: 'retire_portable_workspace_runs',
   up: `UPDATE runs SET status = 'cancelled'
-    WHERE type = 'plan' AND (project_id, id) IN (SELECT project_id, plan_id FROM restored_owner_plans);
+    WHERE type = 'plan' AND (
+      (project_id, id) IN (SELECT project_id, plan_id FROM restored_owner_plans)
+      -- A restore committed the imported runs before verifying them and recording their plan IDs.
+      OR project_id IN (SELECT project_id FROM project_owner_journals WHERE status = 'restoring')
+    );
 
     UPDATE runs AS a SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     WHERE a.type = 'apply' AND a.status = 'running' AND EXISTS (
