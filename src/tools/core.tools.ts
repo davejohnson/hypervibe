@@ -1,3 +1,4 @@
+import { ownerAccessReview } from '../application/owner-access-review.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
@@ -823,6 +824,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           scope,
           environment: planned.environmentName,
           specRevision: planned.specRevision,
+          ...(scope !== 'teardown' && { accessReview: ownerAccessReview(ctx, project.id,
+            ctx.repos.environments.findByProjectAndName(project.id, environmentName), specResult.spec, environmentName, planned.actions) }),
           actions: pending.map(({ metadata: _metadata, ...action }) => action),
           unchanged: planned.actions.length - pending.length,
           confirmActions: planned.confirmActions,
@@ -1118,6 +1121,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const envName = commandEnvironment(specResult.spec, env);
       const envSpec = specResult.spec.environments[envName];
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+      const access = () => ownerAccessReview(ctx, project.id, retainedEnvironment, specResult.spec, envName);
       const lifecycleFailure = envSpec ? firstProviderSpecValidationFailure(specResult.spec, envName) : undefined;
       const retainedDatabases = envSpec && (isEngineManaged(envSpec) || lifecycleFailure)
         ? await retainedDatabaseStatus(ctx, project, retainedEnvironment) : [];
@@ -1144,7 +1148,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
-          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}) }, {
+          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}) }, {
             warnings: workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`),
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
             next: ['hv_health', 'hv_plan'],
@@ -1152,14 +1156,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const edge = await publicEdgeStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
         const edgeResult = edge ? { edgeDomain: edge } : {};
-        if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', partial: true, workers: 'not read', ...edgeResult },
+        if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), partial: true, workers: 'not read', ...edgeResult },
           { warnings: ['The target environment has no local hosting binding yet.'] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && edge) return commandSuccess({ environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained, ...edgeResult }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && edge) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...edgeResult }, { warnings: [engine.blocked] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
-          environment: envName, engine: 'opentofu', workers: 'not read', partial: true, ...retained,
+          environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained,
         }, { warnings: [engine.blocked] });
-        if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { next: ['hv_connections'] });
+        if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { details: { accessReview: access() }, next: ['hv_connections'] });
         const ages = await secretAges(ctx, project, specResult.spec, envName);
         if (!('blocked' in ages)) {
           const notes = secretAgeNotes(ages);
@@ -1167,7 +1171,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           // A failed read is not "fresh": say the age is unknown instead of staying silent.
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
-        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...edgeResult }, {
+        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...edgeResult }, {
           warnings: engine.warnings,
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],

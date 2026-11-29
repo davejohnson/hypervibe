@@ -229,6 +229,29 @@ function commandPresentation(commandId: string, value: unknown): CommandPresenta
   };
 }
 
+function launchPresentation(data: DataRecord): CommandPresentation {
+  if (data.status !== 'needs_confirmation') return commandPresentation('hv_launch', data);
+  const { accessChanges, ...details } = data;
+  const presentation = commandPresentation('hv_launch', details);
+  const changes = record(accessChanges);
+  const lines: string[] = [];
+  for (const entry of arrayValue(changes?.plannedControls)) {
+    const control = record(entry);
+    if (!control) continue;
+    const setting = stringValue(control.field)?.split('.').at(-1)?.replaceAll('_', ' ');
+    lines.push(`• Planned cloud access for ${control.resource} (${setting}) would change from ${control.from} to ${control.to}.`);
+  }
+  for (const entry of arrayValue(changes?.secretReaderChangesSinceAppliedSpec)) {
+    const reader = record(entry);
+    if (!reader) continue;
+    const previous = arrayValue(reader.previous).join(', ') || 'no services';
+    const current = arrayValue(reader.current).join(', ') || 'no services';
+    lines.push(`• ${reader.name} declared recipients changed from ${previous} to ${current} since the last applied spec.`);
+  }
+  if (lines.length) presentation.sections.unshift({ title: 'ACCESS CHANGES', lines });
+  return { ...presentation, title: 'LAUNCH NEEDS APPROVAL', tone: 'info', icon: '📋' };
+}
+
 function planPresentation(data: DataRecord): CommandPresentation {
   const actions = arrayValue(data.actions);
   const blocked = arrayValue(data.blocked);
@@ -830,6 +853,7 @@ function inspectionPresentation(data: DataRecord): CommandPresentation {
 }
 
 const PRESENTERS: Record<string, (data: DataRecord) => CommandPresentation> = {
+  hv_launch: launchPresentation,
   hv_inspect: inspectionPresentation,
   hv_rollback: rollbackPresentation,
   hv_spec: specPresentation,
