@@ -69,6 +69,28 @@ export interface ConnectionSetupDetails {
   notes?: string[];
 }
 
+export function githubCiInspectionSetup(project: string, scope: string, supportsBranchProtection: boolean) {
+  const form = new URL('https://github.com/settings/personal-access-tokens/new');
+  form.searchParams.set('name', limitLabel(`Hypervibe CI: ${scope}`, 40));
+  form.searchParams.set('target_name', scope.split('/')[0]);
+  form.searchParams.set('contents', 'read');
+  form.searchParams.set('actions', 'read');
+  const requiredPermissions = ['Metadata read', 'Contents read', 'Actions read'];
+  const notes = [`Select only ${scope} under Repository access.`];
+  if (supportsBranchProtection) notes.push('To inspect branch protection, also grant Administration read.');
+  const credentialExample = `hv_connections action="add" provider="github" scope="${scope}" credentialsRef="env:HYPERVIBE_GITHUB_TOKEN"`;
+  const connectionSetup: ConnectionSetupDetails = {
+    provider: 'github', project, scope, displayName: 'GitHub',
+    tokenType: 'fine-grained personal access token', recommendedSetupUrl: form.href, setupUrls: [form.href],
+    requiredPermissions, notes, credentialExample,
+  };
+  return {
+    details: { connectionSetup },
+    hint: `Create a fine-grained personal access token at ${form.href} with ${requiredPermissions.join(', ')}. ${notes.join(' ')} Save it locally as HYPERVIBE_GITHUB_TOKEN and run ${credentialExample}.`,
+    next: ['hv_connections'],
+  };
+}
+
 export type CredentialInputKind = 'text' | 'secret' | 'multilineSecret' | 'choice';
 
 /**

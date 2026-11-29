@@ -13,7 +13,7 @@ import type { CommandContext } from '../application/context.js';
 import { sourceBranchSchema } from '../application/cloud-source-branch.js';
 import { portableCiRepository } from '../application/portable-ci.js';
 import { projectField } from './schemas.js';
-import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandError, commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
@@ -302,6 +302,25 @@ function ciStatusOptionWarnings(
   });
 }
 
+function ciStatusResult(data: Record<string, unknown>, warnings: string[], sections: string[], portable: boolean) {
+  if (portable) {
+    const hasError = (value: unknown) => value !== null && typeof value === 'object' && 'error' in value;
+    const unavailable = sections.filter(section => {
+      const value = data[section === 'branch-protection' ? 'branchProtection' : section];
+      return hasError(value) || section === 'logs' && Array.isArray(value) && value.length > 0 && value.every(hasError);
+    });
+    if (unavailable.length === sections.length) {
+      const permission = sections.includes('branch-protection') ? ' Inspecting branch protection also requires Administration read.' : '';
+      return commandError('PROVIDER_ERROR', `The requested CI information is unavailable (${unavailable.join(', ')}).`, {
+        details: data, warnings,
+        hint: `Check the section errors and confirm the repository connection has Actions read.${permission} Retry hv_ci_status.`,
+      });
+    }
+    if (unavailable.length) warnings.push(`CI information is unavailable for ${unavailable.join(', ')}. See the section errors.`);
+  }
+  return commandSuccess(data, { warnings });
+}
+
 export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_ci_status',
@@ -396,7 +415,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             }
           } catch (error) {
             if (error instanceof HvError) throw error;
-            data[section === 'workflows' ? 'definitions' : section] = {
+            data[section === 'workflows' && !portable ? 'definitions' : section] = {
               error: error instanceof Error ? error.message : String(error),
             };
           }
@@ -410,7 +429,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             catch { warnings.push('Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.'); }
           }
         }
-        return commandSuccess(data, { warnings });
+        return ciStatusResult(data, warnings, sections, !!portable);
       }
       const repoRef = portable ?? resolveRepoOrThrow(ctx, projectRef, repoOverride);
       const { owner, repo } = repoRef;
@@ -573,7 +592,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         }
       }
 
-      return commandSuccess(data, { warnings });
+      return ciStatusResult(data, warnings, sections, !!portable);
     })
   );
 

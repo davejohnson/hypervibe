@@ -7,7 +7,7 @@ import { GitHubCodeHostIdentityAdapter, GitHubActionsOperationsAdapter } from '.
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
 import { GitHubAdapter, type GitHubCredentials } from '../adapters/providers/github/github.adapter.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { githubCiInspectionSetup } from '../domain/services/connection-guidance.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity, resolveGitHeadCommitSha } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
 import { HvError } from './results.js';
@@ -48,16 +48,23 @@ export async function portableCiRepository(ctx: CommandContext, repoOverride?: s
     selection.ci?.provider !== 'github-actions')
     throw new HvError('VALIDATION', 'The checked-out project, Git origin, enrolled repository and reviewed GitHub Actions selection must agree.');
   const connection = ctx.repos.connections.findByProviderAndScope('github', repository);
-  if (connection?.status !== 'verified') throw new HvError('MISSING_CONNECTION', 'Connect your GitHub account for ' + repository + ' to inspect its CI.', {
-    ...connectionSetupOptions('github', { project, scope: repository }),
-  });
+  if (connection?.status !== 'verified') {
+    throw new HvError('MISSING_CONNECTION', 'Connect your GitHub account for ' + repository + ' to inspect its CI.',
+      githubCiInspectionSetup(project, repository, !spec.devops));
+  }
   const adapter = new GitHubAdapter();
   adapter.connect(ctx.secretStore.decryptObject<GitHubCredentials>(connection.credentialsEncrypted));
   const observed = await new GitHubCodeHostIdentityAdapter(adapter).observeRepository(repository, repositoryId);
   if (observed.state !== 'present') throw new HvError('VALIDATION', 'GitHub could not verify the enrolled repository identity.');
   const [owner, repo] = repository.split('/') as [string, string];
   const branch = await adapter.getRef(owner, repo, 'heads/' + observed.value.defaultBranch).catch(() => null);
-  if (branch?.ref !== 'refs/heads/' + observed.value.defaultBranch || branch.object?.type !== 'commit' || branch.object.sha !== sha)
+  if (branch?.ref !== 'refs/heads/' + observed.value.defaultBranch || branch.object?.type !== 'commit' ||
+      typeof branch.object.sha !== 'string' || !/^[0-9a-f]{40}$/i.test(branch.object.sha)) {
+    throw new HvError('PROVIDER_ERROR', `The default-branch commit for ${repository} is unavailable.`, {
+      hint: `Check that your GitHub connection for ${repository} has Contents read and retry hv_ci_status.`,
+    });
+  }
+  if (branch.object.sha.toLowerCase() !== sha)
     throw new HvError('VALIDATION', 'Check out the exact commit currently on the enrolled repository’s default branch, then retry.');
   return { owner, repo, project, adapter,
     canonical: spec.devops ? { project: undefined, repository: observed.value, ci: new GitHubActionsOperationsAdapter(adapter), ciProvider: 'github-actions' } : undefined };

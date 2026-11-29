@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
+import { GitHubAdapter, GitHubApiError } from '../../adapters/providers/github/github.adapter.js';
 import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
@@ -71,6 +71,68 @@ it.each([false, true])('inspects installed workflows from an enrolled clean clon
   expect(f.openVault).not.toHaveBeenCalled();
   expect(f.ctx.repos.projects.findAll()).toEqual([]);
   expect((await f.call('hv_deploy', { project: 'site', env: 'staging' })).ok).toBe(false);
+});
+it('guides a teammate through adding their own read-only repository connection', async () => {
+  const f = setup();
+  const result = await f.call('hv_ci_status');
+  expect(result).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION', details: {
+    connectionSetup: { scope: repository, requiredPermissions: ['Metadata read', 'Contents read', 'Actions read'] },
+  } } });
+  const { connectionSetup } = result.error!.details as { connectionSetup: { recommendedSetupUrl: string; credentialExample: string } };
+  const form = new URL(connectionSetup.recommendedSetupUrl);
+  expect(form.pathname).toBe('/settings/personal-access-tokens/new');
+  expect(form.searchParams.get('contents')).toBe('read');
+  expect(form.searchParams.get('actions')).toBe('read');
+  expect(JSON.stringify(result)).not.toMatch(/repo,workflow|=write|read\/write|read:packages/i);
+  expect(connectionSetup.credentialExample).toContain(`scope="${repository}"`);
+  expect(connectionSetup.credentialExample).toContain('credentialsRef="env:HYPERVIBE_GITHUB_TOKEN"');
+  vi.stubEnv('HYPERVIBE_GITHUB_TOKEN', 'fixture-only');
+  vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'teammate' });
+  const added = await f.call('hv_connections', { action: 'add', provider: 'github', scope: repository, credentialsRef: 'env:HYPERVIBE_GITHUB_TOKEN' });
+  expect(added, added.error?.message).toMatchObject({ ok: true });
+  expect(await f.call('hv_ci_status')).toMatchObject({ ok: true, data: { workflows: [{ id: 91 }] } });
+  expect(f.ctx.repos.projects.findAll()).toEqual([]);
+  expect(f.openVault).not.toHaveBeenCalled();
+});
+it('suggests changing commits only after observing a different commit at the exact default branch', async () => {
+  const f = setup(); f.connect(repository);
+  f.branch.mockRejectedValueOnce(new GitHubApiError('Resource not accessible by personal access token', 403));
+  f.branch.mockResolvedValueOnce(null);
+  f.branch.mockResolvedValueOnce({ ref: 'refs/heads/other', object: { type: 'commit', sha: 'e'.repeat(40) } });
+  f.branch.mockResolvedValueOnce({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'incomplete' } });
+  for (let i = 0; i < 4; i++) {
+    const result = await f.call('hv_ci_status');
+    expect(result).toMatchObject({ ok: false, error: { code: 'PROVIDER_ERROR', message: expect.stringMatching(/unavailable/i) } });
+    expect(result.hint).toContain('Contents read');
+    expect(result.error?.message).not.toMatch(/check out/i);
+  }
+  f.branch.mockResolvedValueOnce({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'e'.repeat(40) } });
+  expect(await f.call('hv_ci_status')).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/check out/i) } });
+  expect(f.list).not.toHaveBeenCalled();
+});
+it.each([false, true])('reports inaccessible sections while preserving readable evidence (canonical=%s)', async canonical => {
+  const f = setup(canonical); f.connect(repository);
+  const options = { include: ['workflows', 'artifacts'] };
+  const denied = new GitHubApiError('Resource not accessible by personal access token', 403);
+  f.list.mockRejectedValue(denied);
+  const artifacts = vi.spyOn(GitHubAdapter.prototype, 'listArtifacts').mockRejectedValue(denied);
+  expect(await f.call('hv_ci_status', options)).toMatchObject({
+    ok: false, error: { code: 'PROVIDER_ERROR', message: expect.stringMatching(/unavailable/i) }, hint: expect.stringContaining('Actions read'),
+  });
+  artifacts.mockResolvedValue({ artifacts: [], total_count: 0 });
+  expect(await f.call('hv_ci_status', options)).toMatchObject({
+    ok: true, data: { artifacts: [], workflows: { error: denied.message } }, warnings: expect.arrayContaining([expect.stringContaining('workflows')]),
+  });
+});
+it.each([false, true])('reports unavailable logs when GitHub can list jobs but denies every log read (canonical=%s)', async canonical => {
+  const f = setup(canonical); f.connect(repository);
+  vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({ total_count: 1, jobs: [
+    { id: 34, run_id: 27, name: 'Build', status: 'completed', conclusion: 'failure', started_at: null, completed_at: null, html_url: '' },
+  ] });
+  vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockRejectedValue(new Error('Resource not accessible by personal access token'));
+  expect(await f.call('hv_ci_status', { include: ['logs'], runId: '27' })).toMatchObject({
+    ok: false, error: { code: 'PROVIDER_ERROR', message: expect.stringMatching(/unavailable/i) },
+  });
 });
 it.each(['missing connection', 'unverified scope', 'global connection', 'replaced repository', 'unknown repository', 'stale commit', 'wrong origin', 'dirty locator', 'cross-repo override', 'ambiguous workspace'] as const)(
   'stops before inspecting CI on %s', async problem => {
