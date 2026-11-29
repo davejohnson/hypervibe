@@ -48,7 +48,11 @@ On Google Cloud, check both project and bucket permissions for application
 or public write access before trusting the archive or publishing the file.
 Stream the selected revision to a private local file, verify its byte length and
 SHA-256, and publish at the chosen path only if that path is still vacant.
-The download uses read-only cloud operations.
+The download uses read-only cloud operations. After verified setup, export the
+archive enrollment in repository bindings. A fresh installation uses the original
+environment identity and checks the live archive against that enrollment before
+reading dated copies. Older installations can still use their private enrollment
+evidence. An archive name or a newly observed marker cannot establish enrollment.
 
 ## DG-076
 

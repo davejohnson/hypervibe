@@ -1,3 +1,5 @@
+import type { Environment } from '../domain/entities/environment.entity.js';
+import { mergeBucketArchiveBindings, type BucketArchiveBinding } from '../domain/spec/bucket-archive-bindings.js';
 import { randomUUID } from 'node:crypto';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { parseEnginePlan } from '../adapters/engine/opentofu/plan-mapping.js';
@@ -31,6 +33,14 @@ interface PreparedBucketBackup {
 export type PrepareBucketBackup = (ctx: CommandContext, params: Omit<EnginePlanParams, 'specRevision'> & {
   storageName: string;
 }) => Promise<PreparedBucketBackup | { blocked: string }>;
+
+export function saveVerifiedBucketArchive(ctx: CommandContext, environment: Environment, storageName: string,
+  receipt: BucketArchiveBinding, additionalBindings: Record<string, unknown> = {}): boolean {
+  const bucketArchives = mergeBucketArchiveBindings(environment.platformBindings.bucketArchives, { [storageName]: receipt });
+  const saved = ctx.repos.environments.replacePlatformBindingsIfUnchanged(environment, { ...environment.platformBindings, ...additionalBindings, bucketArchives });
+  if (saved) ctx.repos.environments.syncRepoBindingsForId(environment.id);
+  return saved;
+}
 
 function selectedStorage(spec: EnginePlanParams['spec'], environmentName: string): string[] {
   return Object.entries(spec.environments[environmentName]?.storage ?? {})

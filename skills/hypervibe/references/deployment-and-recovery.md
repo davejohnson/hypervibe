@@ -84,7 +84,12 @@ UTC dates, then list the files for one date. If the response has a `nextOffset`,
 pass it as `offset` to see the next page. To download, supply the exact
 `objectKey` and an absolute `outputFile` path on the computer running Hypervibe.
 
-For example, to recover one invoice from the production uploads bucket:
+After backup setup, commit the updated `.hypervibe/bindings.json` so teammates
+can recover files from their own checkout using the project’s cloud connection.
+For a backup created by an older version, use the original installation to
+review and apply its existing backup setup, then commit the updated bindings.
+
+These commands recover one invoice from the production uploads bucket.
 
 ```sh
 hypervibe backup file --env production --storage-name uploads

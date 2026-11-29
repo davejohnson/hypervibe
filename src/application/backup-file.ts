@@ -86,7 +86,7 @@ export function registerBackupFile(commands: CommandRegistrar, ctx: CommandConte
     }
     const project = ctx.resolveProjectOrThrow({ project: input.project, readOnly: 'existing' });
     const environment = ctx.resolveEnvironmentOrThrow(project, input.env);
-    const spec = new SpecStore().getForInspection(project)?.spec.environments[environment.name];
+    const spec = new SpecStore().inspect(project)?.environments[environment.name];
     if (!spec?.storage || !Object.hasOwn(spec.storage, input.storageName)) throw new HvError('NOT_FOUND', 'This environment has no bucket with that name.');
     const engine = cloudEngines.find(candidate => candidate.hostingProvider === spec.hosting.provider);
     if (!engine?.openBucketArchive) throw new HvError('UNSUPPORTED', 'Daily file recovery is unavailable on this cloud.');

@@ -4,6 +4,7 @@ import { serviceInstanceIntentsSchema } from '../ports/service-instance.port.js'
 import { serviceInstanceHistory, serviceInstanceIntentFingerprint } from '../services/service-instance-recovery.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { reconcileRuntimeObservationWorkflow } from '../services/runtime-observation-workflow.js';
+import { bucketArchiveBindings, mergeBucketArchiveBindings } from './bucket-archive-bindings.js';
 import { runtimeObservationIntent, runtimeObserverSchema } from './runtime-observation.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
 import type { Environment } from '../entities/environment.entity.js';
@@ -230,6 +231,9 @@ export function mergeRepoPlatformBindings(
       merged[key] = mergeSanitizedBindingObject(existingRecord, repoRecord);
     }
   }
+  if (existing.bucketArchives !== undefined || repoBindings.bucketArchives !== undefined) {
+    merged.bucketArchives = mergeBucketArchiveBindings(existing.bucketArchives, repoBindings.bucketArchives);
+  }
   retainDomainRecovery(existing, repoBindings, merged);
   // The repository can still hold the pre-dispatch marker after a failed
   // export. Only an exact, privately archived attempt with active local replacement
@@ -332,6 +336,7 @@ function presentStorageInstanceScopes(platformBindings: Record<string, unknown>)
 
 function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, unknown> {
   const sanitized = sanitize(raw) as Record<string, unknown>;
+  if (raw.bucketArchives !== undefined) sanitized.bucketArchives = bucketArchiveBindings.parse(raw.bucketArchives);
   if (raw.runtimeObserver) {
     const observer = runtimeObserverSchema.parse(raw.runtimeObserver);
     sanitized.runtimeObserver = observer;
