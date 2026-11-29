@@ -1,12 +1,10 @@
-import type { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
+import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../ports/github-scanning.port.js';
 
-type Repository = Awaited<ReturnType<GitHubAdapter['getRepository']>>;
-
-export function publiclyVisible(repository: Repository | null): boolean {
+export function publiclyVisible(repository: GitHubRepositoryInfo | null): boolean {
   return repository?.private === false && repository.visibility === 'public';
 }
 
-export function scanningAvailable(repository: Repository | null, product: 'code' | 'secret'): boolean {
+export function scanningAvailable(repository: GitHubRepositoryInfo | null, product: 'code' | 'secret'): boolean {
   if (publiclyVisible(repository)) return true;
   const security = repository?.security_and_analysis;
   return security?.advanced_security?.status === 'enabled' || (product === 'code'
@@ -14,7 +12,7 @@ export function scanningAvailable(repository: Repository | null, product: 'code'
 }
 
 /** GitHub's default setup replaces advanced setup. Preserve existing workflows and external uploads. */
-export async function hasCustomCodeQL(adapter: GitHubAdapter, owner: string, repo: string): Promise<boolean> {
+export async function hasCustomCodeQL(adapter: GitHubCodeScanningReader, owner: string, repo: string): Promise<boolean> {
   if (await adapter.hasCodeQLAnalysis(owner, repo)) return true;
   const observed = new Set<number>();
   let total: number | undefined;

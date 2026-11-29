@@ -1,3 +1,4 @@
+import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
 import type { ReleaseArtifact, ReleaseRun, RollbackHistoryReader, WorkflowAttemptJob, WorkflowHistory } from '../../../domain/ports/github-workflow-history.port.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { z } from 'zod';
@@ -92,7 +93,7 @@ function isGitHubNotFound(error: unknown): error is GitHubApiError {
 
 const GITHUB_REQUEST_TIMEOUT_MS = 60_000;
 
-export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHistoryReader {
+export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHistoryReader, GitHubCodeScanningReader {
   readonly name = 'github';
   private credentials: GitHubCredentials | null = null;
 
@@ -267,25 +268,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     return (await this.getFile(owner, repo, path, ref))?.content ?? null;
   }
 
-  async getRepository(owner: string, repo: string): Promise<{
-    id?: number;
-    owner?: { id?: number };
-    full_name?: string;
-    default_branch: string;
-    html_url?: string;
-    clone_url?: string;
-    ssh_url?: string;
-    private?: boolean;
-    visibility?: 'private' | 'internal' | 'public';
-    delete_branch_on_merge?: boolean;
-    security_and_analysis?: {
-      advanced_security?: { status: 'enabled' | 'disabled' };
-      code_security?: { status: 'enabled' | 'disabled' };
-      secret_scanning?: { status: 'enabled' | 'disabled' };
-      secret_scanning_push_protection?: { status: 'enabled' | 'disabled' };
-      dependabot_security_updates?: { status: 'enabled' | 'disabled' };
-    };
-  }> {
+  async getRepository(owner: string, repo: string): Promise<GitHubRepositoryInfo> {
     return this.request('GET', `/repos/${owner}/${repo}`);
   }
 
