@@ -284,6 +284,8 @@ function planPresentation(data: DataRecord): CommandPresentation {
     compactId(data.planId) ? `plan ${compactId(data.planId)}` : undefined,
   ].filter(Boolean).join(' · ');
   const sections: PresentationSection[] = [];
+  if (data.afterRemoval) sections.push({ title: 'COSTS AFTER REMOVAL', lines: formatCommandDataLines(data.afterRemoval) });
+  if (data.costReview) sections.push({ title: 'COST AT ZERO TRAFFIC', lines: formatCommandDataLines({ costReview: data.costReview }) });
   if (actions.length > 0) sections.push({ title: '🛠️  CHANGES', lines: actionRows(actions) });
   if (blocked.length > 0 || actionScopedBlocked.length > 0) {
     const blockerData = {
@@ -344,6 +346,7 @@ function statusPresentation(data: DataRecord): CommandPresentation {
     verified ? 'provider verified' : 'verification incomplete',
   ].filter(Boolean).join(' · ');
   const sections: PresentationSection[] = [];
+  if (data.spend) sections.push({ title: 'MONTH-TO-DATE SPEND', lines: formatCommandDataLines({ spend: data.spend, coverage: data.costCoverage, requestedWarning: data.requestedSpendWarning }) });
   if (apiPolicy) sections.push({ title: 'API RELEASE POLICY', lines: formatCommandDataLines({ apiReleasePolicy: apiPolicy }) });
   if (drift.length > 0) sections.push({ title: '🛠️  DRIFT', lines: actionRows(drift) });
   if (blocked.length > 0) {

@@ -1,3 +1,4 @@
+import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAwsMonitoring } from './aws-monitoring.config.js';
 import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
 import { awsImageBuildspec } from '../aws-buildspec.js';
@@ -16,6 +17,9 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  * RDS itself, so no secret ever enters engine state.
  */
 export interface AwsEngineInput {
+  spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
+  payerBudget?: boolean;
   ci?: EngineCiIntent;
   observation?: ObserverFederation;
   nativeMonitoring?: boolean;
@@ -180,6 +184,16 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const resources: Record<string, EngineResourceMapping> = {};
   const files: Record<string, unknown> = checkedProvider(input);
 
+  const warning = input.spendWarning;
+  if (warning || input.retireSpendWarning) resources['aws_budgets_budget.environment'] = budgetMapping(warning, 'USD');
+  if (warning) files['budget.tf.json'] = { resource: { aws_budgets_budget: { environment: {
+    account_id: input.accountId, name: environmentBudgetName(input.prefix, input.environmentId), budget_type: 'COST',
+    limit_amount: String(warning.monthlyAmount), limit_unit: 'USD', time_unit: 'MONTHLY',
+    cost_filter: [{ name: 'TagKeyValue', values: [`user:hv-environment$${input.environmentId.toLowerCase()}`] },
+      ...(input.payerBudget ? [{ name: 'LinkedAccount', values: [input.accountId] }] : [])],
+    notification: ['ACTUAL', 'FORECASTED'].map(notification_type => ({ notification_type, threshold: 100,
+      threshold_type: 'PERCENTAGE', comparison_operator: 'GREATER_THAN', subscriber_email_addresses: [warning.ownerEmail] })),
+  } } } };
   const runtimeSecretKeys = (input.secretKeys ?? []).filter((key) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key));
   // The app's runtime role (capped by the setup boundary).
   const runtime = { actionId: 'identity:runtime', kind: 'service' as const, name: 'runtime' };

@@ -33,11 +33,12 @@ export type AzureDeployAccess = Pick<AzureEngineCredentials, 'tenantId' | 'subsc
 type Fetch = typeof fetch;
 
 /** A Resource Manager token for the deploy app (client credentials). */
-export async function azureDeployToken(access: Pick<AzureDeployAccess, 'tenantId' | 'clientId' | 'clientSecret'>, fetchImpl: Fetch = fetch): Promise<string> {
+export async function azureDeployToken(access: Pick<AzureDeployAccess, 'tenantId' | 'clientId' | 'clientSecret'>, fetchImpl: Fetch = fetch,
+  signal = AbortSignal.timeout(20_000)): Promise<string> {
   const response = await fetchImpl(`https://login.microsoftonline.com/${access.tenantId}/oauth2/v2.0/token`, {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ client_id: access.clientId, client_secret: access.clientSecret, grant_type: 'client_credentials', scope: 'https://management.azure.com/.default' }).toString(),
-    signal: AbortSignal.timeout(20_000),
+    signal,
   });
   const body = (await response.json().catch(() => ({}))) as { access_token?: string; error?: string };
   if (!response.ok || !body.access_token) throw new Error(`Microsoft did not issue a deploy token (HTTP ${response.status}${body.error ? `, ${body.error}` : ''}).`);

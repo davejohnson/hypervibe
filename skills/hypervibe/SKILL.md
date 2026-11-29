@@ -137,6 +137,22 @@ change needed, before deploying:
 These are changes to the app's code, so make them only with the user's
 agreement. Do not present the deployment as complete while one remains.
 
+Before launch, show the zero-traffic estimate in `hv_plan` or `hv_launch`, its
+reference region, shared charges and unknown costs. On Google Cloud, AWS and
+Azure, an owner can set `spendWarning: { monthlyAmount, ownerEmail }` on an
+environment. Confirm the amount, recipient and native billing access with the
+owner. The warning emails on actual or forecast monthly spend attributed to the
+environment tag. It cannot stop spending. AWS requires that cost allocation tag
+to be active. Shared and untagged charges can continue separately. After launch
+use `hv_status` for the reported spend, usage cutoff, projection and change
+where available. On Google Cloud, a connected native BigQuery export uses
+`billingExport.table` and `billingExport.maximumBytesBilled`. Preview its
+query with `hv_plan scope="spend"`, show the scan cap, and apply only the
+approved plan. Reapply that same plan if its query is pending. Status reads
+the saved result. For a dated AWS report, use the same spend plan to review
+up to four paid Cost Explorer requests. Show the account, tag and USD 0.04
+maximum before approval. An unknown amount must be shown as unknown.
+
 Keep running costs low by default. A background worker that polls a database
 queue should be on demand: set `onDemand.pendingWorkQuery` to one read-only
 `SELECT count(*)` of queued plus in-progress work, read from the app's own

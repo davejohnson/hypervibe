@@ -1,3 +1,4 @@
+import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
 import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
@@ -257,6 +258,7 @@ export const planRunDocumentSchema = z.object({
     'database-initialization',
     'database-bootstrap',
     'migration-source-version',
+    'spend',
     'backup-policy',
     'backup-provisioning',
     'backup-readiness',
@@ -299,6 +301,18 @@ export const planRunDocumentSchema = z.object({
     delegatedSecretVarsEncrypted: z.string().optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  if (document.scope === 'spend') {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
+    if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
+      || document.actions.length !== 1 || !billingReadAction.safeParse(document.actions[0]).success
+      || !Array.isArray(document.reviewConfirmActions) || document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== document.actions[0]?.id) {
+      ctx.addIssue({ code: 'custom', message: 'A spend plan must contain only the reviewed billing query.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.metadata?.operation === 'gcpBillingExportRead' || action.metadata?.operation === 'awsCostExplorerRead' || action.id.startsWith('billing:report:'))) {
+    ctx.addIssue({ code: 'custom', message: 'A paid billing report requires its own spend plan.' });
+  }
   const bucketBackup = (document.engine as { bucketBackup?: unknown } | undefined)?.bucketBackup;
   if (document.scope === 'bucket-backups') {
     if (!validBucketBackupActions(bucketBackup, document.actions) || document.dns || document.overrides || document.inputRequired?.length
