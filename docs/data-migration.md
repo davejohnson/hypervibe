@@ -322,6 +322,11 @@ remains unverified. Removing the permanent edge is currently unavailable, and
 target teardown is blocked while the target owns it. Hypervibe also protects
 the local project, environment and service records that hold the active route.
 
+Before shutting down Railway, run `hv_migrate retirementStatus=true` with the project,
+`from` and `to`. It reads the public route, source workload inventory and
+recorded copy, then lists callback, write, shared-resource and billing checks
+that still need evidence. A shutdown requires its own reviewed plan.
+
 ### Resume the source
 
 With no `domainTarget` configured, set
