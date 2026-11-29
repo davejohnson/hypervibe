@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
 // One file, four roles. `node server.mjs` serves HTTP; `worker` writes a heartbeat for as long as it runs;
@@ -16,6 +17,8 @@ function pool() {
 }
 
 const database = process.env.DATABASE_URL ? pool() : undefined;
+const releaseId = process.env.CONFORMANCE_RELEASE_ID;
+const failedCandidate = process.env.CONFORMANCE_FAIL_READINESS === '1';
 
 async function beat(who) {
   await database.query('CREATE TABLE IF NOT EXISTS conformance_heartbeat (role text PRIMARY KEY, at timestamptz NOT NULL)');
@@ -95,7 +98,19 @@ if (role === 'worker') {
   http.createServer(async (request, response) => {
     response.setHeader('content-type', 'application/json');
     if (request.url === '/health') {
-      response.end(JSON.stringify({ ok: true }));
+      response.statusCode = failedCandidate ? 503 : 200;
+      response.end(JSON.stringify({ ok: !failedCandidate }));
+      return;
+    }
+    if (releaseId && request.url.split('?')[0] === '/release-proof') {
+      response.setHeader('cache-control', 'no-store');
+      try {
+        // This route only reads. It cannot recreate a row lost during recovery.
+        const { rows } = await database.query('SELECT marker FROM conformance_release_record WHERE id = 1');
+        if (rows.length !== 1) throw new Error();
+        response.end(JSON.stringify({ releaseId, record: rows[0].marker,
+          entrypoint: process.env.CONFORMANCE_ENTRYPOINT === '1', startedWith: process.argv[2] ?? null }));
+      } catch { response.statusCode = 503; response.end('{}'); }
       return;
     }
     const body = { service: 'hypervibe-provider-conformance', revision: process.env.CONFORMANCE_APP_REVISION || 'unknown',
@@ -105,6 +120,10 @@ if (role === 'worker') {
     // Errors can carry connection details; the booleans are the whole answer.
     try {
       await beat('web');
+      if (releaseId && !failedCandidate) {
+        await database.query('CREATE TABLE IF NOT EXISTS conformance_release_record (id integer PRIMARY KEY, marker uuid NOT NULL)');
+        await database.query('INSERT INTO conformance_release_record VALUES (1, $1) ON CONFLICT DO NOTHING', [randomUUID()]);
+      }
       body.database = true;
       body.worker = await recent('worker', 2);
       body.scheduled = await recent('scheduled', 5);

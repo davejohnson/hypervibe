@@ -188,7 +188,8 @@ export function webServiceUrl(service: ECSExpressGatewayService | undefined): st
   return endpoint ? (/^https?:\/\//.test(endpoint) ? endpoint : `https://${endpoint}`) : undefined;
 }
 
-const ROLLED_BACK = new Set(['ROLLBACK_REQUESTED', 'ROLLBACK_IN_PROGRESS', 'ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', 'STOP_REQUESTED', 'STOPPED']);
+const INTERRUPTING_RELEASE = new Set(['ROLLBACK_REQUESTED', 'ROLLBACK_IN_PROGRESS', 'STOP_REQUESTED']);
+const INTERRUPTED_RELEASE = new Set(['ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', 'STOPPED']);
 
 /**
  * Moves a public web service (ECS Express Mode) to a new image. AWS starts the
@@ -224,6 +225,7 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
     let deployment: string | undefined;
     let finished = false;
     let succeeded = false;
+    let observedInterruption: string | undefined;
     for (let attempt = 0; !finished && Date.now() < deadline; attempt += 1) {
       if (attempt) await new Promise((resolve) => setTimeout(resolve, pollMs));
       current = await read();
@@ -234,12 +236,21 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
       if (succeeded) { finished = running(current); continue; }
       const observed = (await ecs.send(new DescribeServiceDeploymentsCommand({ serviceDeploymentArns: [deployment] }))).serviceDeployments?.[0];
       if (observed?.serviceDeploymentArn !== deployment) continue;
-      if (ROLLED_BACK.has(String(observed.status))) {
-        return { service: name, imageUri, status: 'failed', message: `The new release of ${name} did not become healthy, so AWS kept the previous one running${observed.statusReason ? ` (${observed.statusReason})` : ''}. Check hv_logs.` };
+      const state = String(observed.status);
+      if (INTERRUPTING_RELEASE.has(state)) {
+        observedInterruption = state;
+        continue;
+      }
+      if (INTERRUPTED_RELEASE.has(state)) {
+        const health = /unhealthy|health checks? fail|fail.{0,30}health/i.test(observed.statusReason ?? '') ? ' The new release did not become healthy.' : '';
+        return { service: name, imageUri, status: 'failed',
+          message: `AWS reported ${state} for the new release of ${name}.${health} Check the public hostname to verify which release is serving.` };
       }
       succeeded = observed.status === 'SUCCESSFUL';
       finished = succeeded && running(current);
     }
+    if (!finished && observedInterruption) return { service: name, imageUri, status: 'unknown',
+      message: `AWS last reported ${observedInterruption} for ${name}. The serving release remains unverified. Check hv_status and the public hostname.` };
     if (!finished) return { service: name, imageUri, status: 'unknown', message: succeeded
       ? `AWS finished deploying ${name} but had not retired the previous version before the deadline; check hv_status in a few minutes.`
       : `${name} did not report the new image as fully rolled out before the deadline; it may still be starting.` };
