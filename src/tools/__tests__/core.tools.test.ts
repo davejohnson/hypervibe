@@ -5,6 +5,7 @@ import '../../application/providers.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as careBranch from '../../application/project-care-defaults.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -217,6 +218,45 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('persists native backups and source-aware monitoring on a fresh cloud project and respects later exclusions', async () => {
+    const t = await makeClient();
+    const name = 'first-cloud-care';
+    try {
+      const repository = 'invoices/' + name;
+      const branch = vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue('trunk');
+      const result = await t.call('hv_spec', { project: name, spec: {
+        gitRemoteUrl: 'https://github.com/' + repository + '.git',
+        environments: {
+          production: {hosting: {provider:'aws'}, database: {}},
+          testing: {hosting: {provider:'aws'}, database: {}},
+        }
+      }});
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const saved = (await t.call('hv_spec', {project:name})).data.spec;
+      expect(saved.projectCare).toEqual({runtimeObservation:true, backups:true});
+      expect(branch).toHaveBeenCalledWith(repository, null);
+      expect(saved.environments.production.runtimeObservation.branch).toBe('trunk');
+      expect(saved.environments.production.database.automatedBackups).toBe(true);
+      // The supported Aurora testing profile reaches cloud connection setup with its native backup intent intact.
+      const plan = await t.call('hv_plan', {project: name, env: 'testing'});
+      expect(plan).toMatchObject({ok: false, error: {details: {blocked: [expect.stringContaining('no AWS access yet')]}}});
+      expect(saved.environments.production.backups).toBeUndefined();
+      const review = await t.call('hv_plan', {project: name, env: 'production', scope: 'backups'});
+      expect(review).toMatchObject({ok: true, data: {mode: 'observation', nativeBackups: {
+        database: {status: 'unknown'}, scheduledIsolatedRestore: 'unsupported',
+      }}});
+      const status = await t.call('hv_status', {project: name, env: 'production'});
+      expect(status.data.nativeBackups).toEqual(review.data.nativeBackups);
+      const disabled = await t.call('hv_spec', {project:name, spec:{environments:{production:{
+        backups:{mode:'disabled', reason:'Managed separately.'}, runtimeObservation:null
+      }}}});
+      expect(disabled.ok).toBe(true);
+      const next = (await t.call('hv_spec', {project:name})).data.spec;
+      expect(next.environments.production.runtimeObservation).toBeUndefined();
+      expect(next.environments.production.backups.mode).toBe('disabled');
+    } finally { vi.restoreAllMocks(); await t.close(); }
+  });
+
   it.each(['railway', 'fixture-hosting'])(
     'warns about resource differences on spec write/read without copying them for %s', async (provider) => {
       const t = await makeClient();

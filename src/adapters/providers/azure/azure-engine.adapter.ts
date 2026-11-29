@@ -1,5 +1,5 @@
 import type { Project } from '../../../domain/entities/project.entity.js';
-import type { IEngineDatabaseAccess } from '../../../domain/ports/engine-database-access.port.js';
+import type { EngineDatabaseObservationOptions, IEngineDatabaseAccess } from '../../../domain/ports/engine-database-access.port.js';
 import { AzureWorkloadDiagnostics } from './azure-diagnostics.client.js';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { ProviderRuntimeLogsRequest } from '../../../domain/ports/provider-logs.port.js';
@@ -93,10 +93,10 @@ export class AzureEngineAdapter implements IEngineDatabaseAccess {
     return acquireNativeEngineDatabaseAccess(project, environment, { provider: 'azure', credentials: this.credentials });
   }
 
-  async observeManagedDatabase(project: Project, environment: Environment) {
+  async observeManagedDatabase(project: Project, environment: Environment, options?: EngineDatabaseObservationOptions) {
     if (!this.credentials) throw new Error('Not connected.');
     const { observeNativeEngineDatabase } = await import('../database/engine-database-access.js');
-    return observeNativeEngineDatabase(project, environment, { provider: 'azure', credentials: this.credentials });
+    return observeNativeEngineDatabase(project, environment, { provider: 'azure', credentials: this.credentials }, options);
   }
 
   async recoverManagedDatabaseBinding(project: Project, environment: Environment) {

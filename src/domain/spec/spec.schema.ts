@@ -2294,6 +2294,12 @@ export const projectSpecSchema = z.object({
   project: z.string().min(1),
   ownerState: z.object({ enabled: z.literal(true) }).strict().optional().describe('Keep this project’s private management records in an approved cloud owner vault.'),
   gitRemoteUrl: z.string().min(1).optional(),
+  projectCare: z.object({
+    runtimeObservation: z.boolean(),
+    backups: z.boolean(),
+    /** Retry branch discovery on the next spec write for these new environments. */
+    pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
+  }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
   runtime: projectRuntimeSpecSchema.optional(),
   /** Canonical provider-neutral code-host and primary application-CI selection. */
