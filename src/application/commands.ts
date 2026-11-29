@@ -25,6 +25,7 @@ import { registerHvDevxTools } from '../tools/hv-devx.tools.js';
 import { registerHvCloudTools } from '../tools/hv-cloud.tools.js';
 import { registerHvCloudConnectionsTools } from '../tools/hv-cloud-connections.tools.js';
 import { registerHvCloudSecretsTools } from '../tools/hv-cloud-secrets.tools.js';
+import { registerBackupFile } from './backup-file.js';
 import { registerCloudRequestCommands } from './cloud-requests.js';
 
 /** Commands use the classic public schema API for CLI parsing and guidance. */
@@ -259,6 +260,7 @@ export function createCommandRegistry(ctx: CommandContext): CommandRegistry {
   registerHvMigrateTools(registry, ctx);
   registerHvObservabilityTools(registry, ctx);
   registerHvDbTools(registry, ctx);
+  registerBackupFile(registry, ctx);
   registerHvSecretsTools(registry, ctx);
   registerHvCiTools(registry, ctx);
   registerHvAppstoreTools(registry, ctx);

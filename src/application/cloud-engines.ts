@@ -1,3 +1,4 @@
+import type { DailyBucketArchive } from '../domain/services/daily-bucket-backup.service.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
 import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
 import type { SpendReview } from '../domain/plan/billing-read.contract.js';
@@ -88,6 +89,7 @@ export interface CloudEngine {
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
+  openBucketArchive?(ctx: CommandContext, project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<DailyBucketArchive | undefined>;
   observeBucketBackup?(project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<
     { source: string; archive: string; latestAt: string; startedAt?: string; archiveLocation?: string; recoveryPoints?: Array<{ date: string; manifestKey: string }> } | undefined>;
   /** Removes the app's shared database server, which belongs to no single environment, as a reviewed plan of its own. */
@@ -134,6 +136,7 @@ const gcp: CloudEngine = {
     if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
     return (await import('./gcp-spend.js')).applyGcpSpend(ctx, params, review);
   },
+  openBucketArchive: async (...params) => (await import('./gcp-bucket-backups.js')).openGcpBucketArchive(...params),
   planBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).planGcpBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).applyGcpBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./gcp-bucket-backups.js')).observeGcpBucketBackups(...params),
@@ -163,6 +166,7 @@ const aws: CloudEngine = {
     pendingImage: environment => (environment.platformBindings.aws as { pendingReleaseImage?: string } | undefined)?.pendingReleaseImage,
     restore: async (ctx, input) => (await import('./infrastructure-engine-aws-release.js')).restoreAwsStatelessImage(ctx, input),
   },
+  openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAwsBucketArchive(...params),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
@@ -193,6 +197,7 @@ const azure: CloudEngine = {
   costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
+  openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAzureBucketArchive(...params),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),

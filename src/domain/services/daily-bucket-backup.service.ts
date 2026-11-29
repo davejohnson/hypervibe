@@ -26,31 +26,31 @@ const markerSchema = reservationSchema.extend({
 });
 const retirementSchema = z.object({ point: markerSchema, pointRevision: storedObjectRevisionSchema }).strict();
 type Retirement = z.infer<typeof retirementSchema>;
-type Archive = {
+export type DailyBucketArchive = {
   archive: StorageObjectClient; sourceIdentity: ObjectRecoveryIdentity; destinationIdentity: ObjectRecoveryIdentity; now?: Date;
   verifyIdentity?: () => Promise<void>;
 };
-export type DailyBucketBackupClients = Omit<Archive, 'now'> & { source: StorageObjectClient };
+export type DailyBucketBackupClients = Omit<DailyBucketArchive, 'now'> & { source: StorageObjectClient };
 export interface DailyBucketBackupPoint {
   date: string; createdAt: string; completedAt: string; objectCount: number;
   totalBytes: string; manifestSha256: string; manifestKey: string;
 }
 const same = (a: unknown, b: unknown) => canonicalJsonSha256(a) === canonicalJsonSha256(b);
 
-function root(input: Archive) {
+function root(input: DailyBucketArchive) {
   const source = objectRecoveryIdentitySchema.parse(input.sourceIdentity);
   const destination = objectRecoveryIdentitySchema.parse(input.destinationIdentity);
   if (source.provider !== destination.provider || same(source, destination)) throw new Error('Daily backups require separate storage on the same cloud.');
   return 'hypervibe-bucket-backups/v1/' + canonicalJsonSha256({ source, destination }) + '/';
 }
-function keys(input: Archive, date: string, attemptId?: string) {
+function keys(input: DailyBucketArchive, date: string, attemptId?: string) {
   const prefix = root(input), setId = 'daily-' + dateSchema.parse(date) + (attemptId ? '-' + z.uuid().parse(attemptId) : '');
   return {
     setId, reservation: prefix + 'runs/' + date + '.json', point: prefix + 'points/' + date + '.json',
     retirement: prefix + 'retiring/' + date + '.json', manifest: objectRecoveryManifestKey(input.sourceIdentity, setId),
   };
 }
-function copyInput(input: Archive, setId: string, expectedManifestRevision?: StoredObjectRevision) {
+function copyInput(input: DailyBucketArchive, setId: string, expectedManifestRevision?: StoredObjectRevision) {
   return { destination: input.archive, sourceIdentity: input.sourceIdentity, destinationIdentity: input.destinationIdentity,
     setId, limits: RECOVERY_LIMITS, expectedManifestRevision };
 }
@@ -71,7 +71,7 @@ async function writeMarker(client: StorageObjectClient, key: string, value: unkn
   if (!same(await readMarker(client, key, revision), value)) throw new Error('Backup evidence read-back failed.');
   return revision;
 }
-function reservation(input: Archive, raw: unknown, date: string) {
+function reservation(input: DailyBucketArchive, raw: unknown, date: string) {
   const value = reservationSchema.parse(raw);
   if (value.date !== date || value.createdAt.slice(0, 10) !== date || Date.parse(value.createdAt) > (input.now ?? new Date()).getTime()
     || !same(value.sourceIdentity, input.sourceIdentity) || !same(value.destinationIdentity, input.destinationIdentity)) {
@@ -79,7 +79,7 @@ function reservation(input: Archive, raw: unknown, date: string) {
   }
   return value;
 }
-async function inventory(input: Archive, directory: 'points' | 'retiring' | 'runs') {
+async function inventory(input: DailyBucketArchive, directory: 'points' | 'retiring' | 'runs') {
   const prefix = root(input) + directory + '/';
   const records = await input.archive.list({ prefix, maxObjects: maxMarkers });
   if (records.length > maxMarkers) throw new Error('Backup evidence inventory exceeds its size limit.');
@@ -91,7 +91,7 @@ async function inventory(input: Archive, directory: 'points' | 'retiring' | 'run
   }
   return result;
 }
-async function inspectPoint(input: Archive, date: string, pointRevision: StoredObjectRevision) {
+async function inspectPoint(input: DailyBucketArchive, date: string, pointRevision: StoredObjectRevision) {
   const point = markerSchema.parse(await readMarker(input.archive, keys(input, date).point, pointRevision));
   const path = keys(input, date, point.attemptId);
   const { manifestSha256, manifestRevision, reservationRevision, ...recorded } = point;
@@ -109,7 +109,7 @@ async function inspectPoint(input: Archive, date: string, pointRevision: StoredO
   };
   return { summary, retirement: { point, pointRevision } };
 }
-async function inspectHistory(input: Archive) {
+async function inspectHistory(input: DailyBucketArchive) {
   const points = await inventory(input, 'points');
   const retiring = new Map<string, { operation: Retirement; revision: StoredObjectRevision }>();
   for (const [date, revision] of await inventory(input, 'retiring')) {
@@ -130,19 +130,34 @@ async function inspectHistory(input: Archive) {
 }
 
 /** Only completed dates with the exact independently verified archive object revisions are returned. */
-export async function observeDailyBucketBackups(input: Archive): Promise<{ points: DailyBucketBackupPoint[] }> {
+export async function observeDailyBucketBackups(input: DailyBucketArchive): Promise<{ points: DailyBucketBackupPoint[] }> {
   await input.verifyIdentity?.();
   const { completed } = await inspectHistory(input);
   await input.verifyIdentity?.();
   return { points: completed.map(set => set.summary) };
 }
 
+/** Open only the requested date. A damaged or unavailable copy on another date
+ * does not prevent retrieving this one. Never select a partial or retiring set. */
+export async function readDailyBucketManifest(input: DailyBucketArchive, date: string) {
+  await input.verifyIdentity?.();
+  const path = keys(input, date);
+  const record = await exactRecord(input.archive, path.point);
+  if (!record || await exactRecord(input.archive, path.retirement)) return;
+  const { retirement, summary } = await inspectPoint(input, date, normalizeStoredObjectRevision(record.revision));
+  const setId = keys(input, date, retirement.point.attemptId).setId;
+  const read = await readObjectRecoveryManifest(copyInput(input, setId, retirement.point.manifestRevision));
+  if (read.manifestSha256 !== summary.manifestSha256) throw new Error('The completed backup manifest changed.');
+  await input.verifyIdentity?.();
+  return read.manifest;
+}
+
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const witnessSchema = z.object({ attemptId: z.uuid(), reservationRevision: storedObjectRevisionSchema,
   keyHash: sha256, size: z.number().int().nonnegative().safe(), revision: storedObjectRevisionSchema }).strict();
-const witnessPrefix = (input: Archive, attemptId: string) => root(input) + 'receipts/' + z.uuid().parse(attemptId) + '/verified/';
+const witnessPrefix = (input: DailyBucketArchive, attemptId: string) => root(input) + 'receipts/' + z.uuid().parse(attemptId) + '/verified/';
 
-async function writePoint(input: Archive, reserved: Reservation, reservationRevision: StoredObjectRevision, manifestSha256: string) {
+async function writePoint(input: DailyBucketArchive, reserved: Reservation, reservationRevision: StoredObjectRevision, manifestSha256: string) {
   const path = keys(input, reserved.date, reserved.attemptId);
   const manifest = await exactRecord(input.archive, path.manifest);
   if (!same(await readMarker(input.archive, path.reservation, reservationRevision), reserved)) throw new Error('The daily backup reservation changed.');
@@ -154,14 +169,14 @@ async function writePoint(input: Archive, reserved: Reservation, reservationRevi
   }
 }
 
-async function finishCommittedCopy(input: Archive, reserved: Reservation, revision: StoredObjectRevision) {
+async function finishCommittedCopy(input: DailyBucketArchive, reserved: Reservation, revision: StoredObjectRevision) {
   const path = keys(input, reserved.date, reserved.attemptId);
   const recovered = await verifyObjectRecoverySet(copyInput(input, path.setId));
   if (recovered.manifest.createdAt !== reserved.createdAt) throw new Error('The retained copy belongs to another reservation.');
   await writePoint(input, reserved, revision, recovered.receipt.manifestSha256);
 }
 
-async function publish(input: Archive & { source: StorageObjectClient }, date: string, started: string) {
+async function publish(input: DailyBucketArchive & { source: StorageObjectClient }, date: string, started: string) {
   const day = keys(input, date);
   if (await exactRecord(input.archive, day.retirement)) throw new Error('The selected backup date is being retired.');
   if (await exactRecord(input.archive, day.point)) return;
@@ -209,7 +224,7 @@ export class DailyBucketPartialLimitError extends Error {
   }
 }
 
-async function clearWitnesses(input: Archive, reserved: Reservation, reservationRevision: StoredObjectRevision,
+async function clearWitnesses(input: DailyBucketArchive, reserved: Reservation, reservationRevision: StoredObjectRevision,
   partialObjects?: Map<string, StorageObjectRecord>) {
   if (!reserved.attemptId) return;
   const objectPrefix = objectRecoverySetPrefix(input.sourceIdentity, keys(input, reserved.date, reserved.attemptId).setId) + 'objects/';
@@ -234,11 +249,11 @@ async function clearWitnesses(input: Archive, reserved: Reservation, reservation
   }
 }
 
-async function assertNoWitnesses(input: Archive, attemptId: string) {
+async function assertNoWitnesses(input: DailyBucketArchive, attemptId: string) {
   if ((await input.archive.list({ prefix: witnessPrefix(input, attemptId), maxObjects: 1 })).length) throw new Error('Partial copy evidence cleanup is unconfirmed.');
 }
 
-async function reconcileAbandoned(input: Archive, reserved: Reservation, revision: StoredObjectRevision, age: number) {
+async function reconcileAbandoned(input: DailyBucketArchive, reserved: Reservation, revision: StoredObjectRevision, age: number) {
   const path = keys(input, reserved.date, reserved.attemptId);
   const fence = { version: 1, state: 'abandoned', attemptId: reserved.attemptId, reservationRevision: revision };
   const fenceSize = Buffer.byteLength(JSON.stringify(fence));
@@ -296,7 +311,7 @@ async function reconcilePreviousAttempts(input: DailyBucketBackupClients & { now
   return unknown;
 }
 
-async function finishRetirement(input: Archive, date: string, operation: Retirement, journalRevision: StoredObjectRevision) {
+async function finishRetirement(input: DailyBucketArchive, date: string, operation: Retirement, journalRevision: StoredObjectRevision) {
   const { point, pointRevision } = operation;
   const path = keys(input, date, point.attemptId);
   const { manifestRevision, manifestSha256, reservationRevision, ...reserved } = point;

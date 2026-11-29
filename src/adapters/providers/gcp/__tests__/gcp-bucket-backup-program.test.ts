@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { googleBackupOwnershipFromState, googleBackupSourceFromState, observeGoogleBackupProgram } from '../gcp-bucket-backup-evidence.js';
 import { backupAddresses as address, backupBucketRoles, gcpBucketBackupProgram, GCP_BACKUP_CRON } from '../tofu/gcp-bucket-backups.js';
-import { applyGcpBucketBackups, observeGcpBucketBackups, planGcpBucketBackups, reviewGoogleBucketBackupPlan } from '../../../../application/gcp-bucket-backups.js';
+import { applyGcpBucketBackups, openGcpBucketArchive, observeGcpBucketBackups, planGcpBucketBackups, reviewGoogleBucketBackupPlan } from '../../../../application/gcp-bucket-backups.js';
 import { googleBackupTeardownWarnings } from '../../../../application/gcp-bucket-backup-records.js';
 import * as engineAccess from '../../../../application/infrastructure-engine.js';
 import * as shared from '../../../../application/engine-shared.js';
@@ -338,6 +338,32 @@ describe('Google Cloud daily bucket backups', () => {
     const [warning] = googleBackupTeardownWarnings(env as never);
     expect(warning).toContain(p.archiveName); expect(warning).toContain(p.jobName); expect(warning).toContain('charges');
     expect(googleBackupTeardownWarnings({ platformBindings: {} } as never)).toEqual([]);
+  });
+
+  it('opens the original archive with the app connection after loss of source files or scheduler and rejects another incarnation', async () => {
+    const f = fixture(true);
+    const fetchArchive = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe(archiveUrl);
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer read-token');
+      return f.request(url, init);
+    });
+    vi.stubGlobal('fetch', fetchArchive);
+    vi.spyOn(engineAccess, 'engineGcpAdapter').mockResolvedValue({ engineConnection, engineAccessToken: async () => 'read-token' } as never);
+    const inspectState = vi.fn(async (r: { state: { environmentId: string }; project: (v: unknown) => unknown }) => ({
+      ok: true, present: true, value: r.project(r.state.environmentId === source.environmentId ? sourceState() : state(f.resources)),
+    }));
+    vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ inspectState } as never);
+    const target = { id: source.environmentId, name: 'staging', projectId: 'hv-app',
+      platformBindings: { projectId: source.projectId, environmentId: source.region, provider: 'cloudrun', engine: { kind: 'opentofu', storage: ['files'] } } };
+    const spec = { hosting: { provider: 'cloudrun', region: source.region }, storage: { files: { provider: 'gcs', region: source.region } } };
+    const open = () => openGcpBucketArchive({} as never, { id: 'hv-app' } as never, target as never, spec as never, 'files');
+    const read = await open();
+    expect(read?.destinationIdentity).toMatchObject({ externalId: p.archiveName, instanceScope: { projectNumber: source.projectNumber, timeCreated: archiveTime } });
+    f.replies.set(archiveUrl, bucketMetadata(p.archiveName, '2026-07-15T00:00:00Z', p.labels));
+    await expect(read?.verifyIdentity()).rejects.toThrow(/replaced/);
+    f.replies.set(archiveUrl, { ...bucketMetadata(p.archiveName, archiveTime, p.labels), projectNumber: '999' });
+    await expect(open()).rejects.toThrow(/ownership/);
+    read?.archive.destroy();
   });
 
   it('reports the newest complete point only after observing the owned live program with the connected environment identity', async () => {

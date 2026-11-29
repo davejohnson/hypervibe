@@ -148,6 +148,18 @@ function assertBucket(raw: unknown, program: GcpBucketBackupProgram, archive: bo
   return birth(v.timeCreated);
 }
 
+export async function verifyGoogleRecoveryArchive(program: GcpBucketBackupProgram, created: string, token: string) {
+  const response = await fetch('https://storage.googleapis.com/storage/v1/b/' + encodeURIComponent(program.archiveName), {
+    headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new GoogleBucketBackupError('Google Cloud could not read the recorded backup archive.');
+  }
+  requireMatch(assertBucket(await response.json(), program, true) === created,
+    'The Google Cloud archive was replaced after the original backup setup.');
+}
+
 function liveJob(raw: Record<string, unknown>, p: GcpBucketBackupProgram, archiveCreated: string | undefined) {
   const v = z.object({ name: text, uid: z.uuid(), generation: numeric, observedGeneration: numeric, deleteTime: z.never().optional(),
     reconciling: z.literal(false).optional(), terminalCondition: z.object({ type: z.literal('Ready'), state: z.literal('CONDITION_SUCCEEDED') }),

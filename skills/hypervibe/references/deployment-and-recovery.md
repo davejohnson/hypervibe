@@ -76,6 +76,29 @@ Independent daily backup programs use `hv_plan scope="backups"` and their own
 confirmations. Explicit destructive-operation checkpoints retain their separate
 prerequisite and confirmation rules.
 
+### Recover a file from a daily bucket backup
+
+Use `hv_backup_file` on Google Cloud, AWS or Azure. Choose the environment and
+its application bucket name from the spec (`storageName`). List the available
+UTC dates, then list the files for one date. If the response has a `nextOffset`,
+pass it as `offset` to see the next page. To download, supply the exact
+`objectKey` and an absolute `outputFile` path on the computer running Hypervibe.
+
+For example, to recover one invoice from the production uploads bucket:
+
+```sh
+hypervibe backup file --env production --storage-name uploads
+hypervibe backup file --env production --storage-name uploads --date 2026-11-01
+hypervibe backup file --env production --storage-name uploads --date 2026-11-01 \
+  --action download --object-key 'invoices/42.pdf' --output-file /tmp/recovered-invoice.pdf
+```
+
+The containing directory must exist. Hypervibe creates a new private file
+after its length and SHA-256 match the retained copy. It preserves existing
+files and reports the saved path. Cloud storage reads and outbound transfer
+can incur the provider's usual charges. Access requires the original
+environment and archive records and a working connection to that cloud.
+
 Ordinary repository changes preserve existing backup programs and never publish
 a new one. Plan backup publication for the environment whose backups are
 requested, even when the canonical GitHub environment differs or has backups

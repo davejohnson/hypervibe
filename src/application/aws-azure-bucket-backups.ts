@@ -234,3 +234,66 @@ export async function observeAwsAzureBucketBackups(project: Project, environment
       recoveryPoints: evidence.points.map(({ date, manifestKey }) => ({ date, manifestKey })) } : undefined;
   } finally { clients.source.destroy(); clients.archive.destroy(); }
 }
+
+/** A private backup partition belongs to one environment and one logical bucket.
+ * Its immutable enrollment identifies the original pair even when the source is gone. */
+async function archivedEnrollment(engine: OpenTofuEngine, state: StateAccess, cloud: Cloud, archive: string) {
+  return stateValue(engine, state, rows => {
+    const source = (rows.get('terraform_data.enrollment')?.input as { source?: unknown } | undefined)?.source;
+    if (typeof source !== 'string') return;
+    const enrollment = retainedEnrollment(rows, cloud, source, archive);
+    if (enrollment?.witness) return { source, id: enrollment.id, witness: enrollment.witness };
+  });
+}
+
+function enrolledArchive(clients: ReturnType<typeof awsDailyBucketClients> | ReturnType<typeof azureDailyBucketClients>,
+  enrollment: NonNullable<Awaited<ReturnType<typeof archivedEnrollment>>>) {
+  clients.source.destroy();
+  // Reconstruct the worker’s persisted identities from both original witnesses.
+  // The source witness comes from enrollment state and needs no live source read.
+  const identity = (side: 'source' | 'archive') => {
+    const base = side === 'source' ? clients.sourceIdentity : clients.destinationIdentity;
+    return { ...base, instanceScope: { ...base.instanceScope, enrollmentId: enrollment.id,
+      enrollmentRevisionSha256: canonicalJsonSha256(enrollment.witness[side]) } };
+  };
+  return { archive: clients.archive, sourceIdentity: identity('source'), destinationIdentity: identity('archive'),
+    verifyIdentity: async () => { await checkBucketEnrollment(clients.archive, enrollment.id, enrollment.witness.archive); } };
+}
+
+export async function openAwsBucketArchive(ctx: CommandContext, project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
+  const storage = spec.storage?.[storageName];
+  if (project.id !== env.projectId || spec.hosting.provider !== 'aws' || storage?.provider !== 's3') return;
+  const context = await resolveAwsEngineContext(ctx, project, env.name);
+  if ('blocked' in context || context.environment.id !== env.id || storage.region !== context.connection.region) return;
+  const engine = await openTofuEngine();
+  if ('blocked' in engine) return;
+  const { accountId, region } = context.connection;
+  const target = cloudBucketBackupNames(context.state, storageName, context.prefix);
+  const archiveBucket = 'hv-backup-' + target.suffix + '-' + accountId;
+  const enrollment = await archivedEnrollment(engine, { auth: context.auth, backend: withBackupEnrollmentProvider(awsEngineBackend), state: target.state }, 'aws', archiveBucket);
+  if (!enrollment) return;
+  // Every S3 GET and LIST pins ExpectedBucketOwner to the selected account.
+  return enrolledArchive(awsDailyBucketClients({ version: 1, provider: 's3', accountId, region, archiveBucket,
+    sourceBucket: enrollment.source }, context.credentials), enrollment);
+}
+
+export async function openAzureBucketArchive(ctx: CommandContext, project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
+  if (project.id !== env.projectId || spec.hosting.provider !== 'azure' || spec.storage?.[storageName]?.provider !== 'azureblob') return;
+  const context = await resolveAzureEngineContext(ctx, project, env.name);
+  if ('blocked' in context || context.environment.id !== env.id) return;
+  const engine = await openTofuEngine();
+  if ('blocked' in engine) return;
+  const { subscriptionId, resourceGroup } = context.connection;
+  const target = cloudBucketBackupNames(context.state, storageName, context.prefix);
+  const archiveAccount = 'hvb' + target.suffix, archiveContainer = 'archive';
+  const archiveId = azureBucketId(subscriptionId, resourceGroup, archiveAccount, archiveContainer);
+  const enrollment = await archivedEnrollment(engine, { auth: context.auth, backend: withBackupEnrollmentProvider(azureEngineBackend), state: target.state }, 'azure', archiveId);
+  if (!enrollment) return;
+  const match = /\/storageAccounts\/([a-z0-9]+)\/blobServices\/default\/containers\/([a-z0-9-]+)$/.exec(enrollment.source);
+  if (!match || azureBucketId(subscriptionId, resourceGroup, match[1]!, match[2]!) !== enrollment.source) return;
+  if (!await azureResource(context.tokens, archiveId, '2025-08-01')) return;
+  const clients = azureDailyBucketClients({ version: 1, provider: 'azure-blob', subscriptionId, resourceGroup, archiveAccount, archiveContainer,
+    sourceAccount: match[1], sourceContainer: match[2] }, { getToken: async () => ({
+    token: await context.tokens.get(AZURE_SCOPES.storage), expiresOnTimestamp: Date.now() + 5 * 60_000 }) });
+  return enrolledArchive(clients, enrollment);
+}

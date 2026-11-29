@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -11,6 +11,10 @@ import { observeCloudBucketBackup } from '../../application/cloud-bucket-backups
 import { ConvergeExecutor, planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
+
+import { runDailyBucketBackup } from '../../domain/services/daily-bucket-backup.service.js';
+import { openGcsDailyBucketBackup } from '../../adapters/providers/gcp/gcp-daily-bucket-backup.js';
+import { config, google, original, userKey } from '../../test/gcs-daily-bucket-fixture.js';
 
 let directory: string;
 beforeEach(() => {
@@ -100,4 +104,53 @@ it('requires a completed backup of the selected source and archive in the past 2
   }
   read.mockRejectedValue(new Error('unavailable'));
   expect(await observe()).toBeUndefined();
+});
+
+it('exposes the same backup file command to MCP and the CLI, and refuses downloads without an explicit local path', async () => {
+  const { commands, project } = fixture();
+  expect(commands.get('hv_backup_file')?.cliPath).toEqual(['backup', 'file']);
+  expect(await commands.execute('hv_backup_file', {
+    project: project.name, env: 'production', storageName: 'documents', action: 'download',
+    date: '2026-11-01', objectKey: 'notes.txt',
+  })).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('outputFile') } });
+});
+
+it('recovers an exact date and original file through the public command and conditional GCS reads into a private local file', async () => {
+  const { commands, project } = fixture();
+  const cloud = google();
+  const backup = await openGcsDailyBucketBackup(config, { fetch: cloud.request });
+  const first = await runDailyBucketBackup({ ...backup, now: new Date('2026-11-01T04:00:00Z') });
+  cloud.objects.delete(config.sourceBucket + '/' + userKey);
+  await runDailyBucketBackup({ ...backup, now: new Date('2026-11-02T04:00:00Z') });
+  vi.spyOn(gcpEngine, 'openBucketArchive').mockResolvedValue(backup);
+  cloud.request.mockClear();
+  const run = (input = {}) => commands.execute('hv_backup_file', { project: project.name, env: 'production', storageName: 'documents', ...input });
+  const date = first.point.date;
+  expect(await run()).toMatchObject({ ok: true, data: { dates: [{ date: '2026-11-02', objectCount: 0 }, { date, objectCount: 1 }] } });
+  expect(await run({ date })).toMatchObject({ ok: true, data: { files: [{ objectKey: userKey, bytes: original.length }] } });
+  const outputFile = join(directory, 'my-restored-file.pdf');
+  const request = { action: 'download', date, objectKey: userKey, outputFile };
+  expect(await run({ ...request, date: '2026-11-02' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  expect(existsSync(outputFile)).toBe(false);
+  const results = await Promise.all([run(request), run(request)]);
+  expect(results.filter(result => result.ok)).toHaveLength(1);
+  expect(results.find(result => !result.ok)?.error?.message).toMatch(/already exists/);
+  expect(JSON.stringify(results)).not.toContain(original.toString());
+  expect(readFileSync(outputFile)).toEqual(original);
+  expect(statSync(outputFile).mode & 0o777).toBe(0o600);
+  const protectedFile = join(directory, 'protected');
+  writeFileSync(protectedFile, 'keep');
+  const existingLink = join(directory, 'shortcut');
+  symlinkSync(protectedFile, existingLink);
+  expect(await run({ ...request, outputFile: existingLink })).toMatchObject({ ok: false });
+  expect(readFileSync(protectedFile, 'utf8')).toBe('keep');
+
+  // Simulate a damaged stream of identical length even though the provider reports the original generation.
+  const retainedManifest = JSON.parse(cloud.objects.get(config.archiveBucket + '/' + first.point.manifestKey)!.bytes.toString());
+  cloud.objects.get(config.archiveBucket + '/' + retainedManifest.entries[0].backupKey)!.bytes.fill(0);
+  const damaged = join(directory, 'damaged');
+  expect(await run({ ...request, outputFile: damaged })).toMatchObject({ ok: false, error: { message: expect.stringContaining('downloaded bytes') } });
+  expect(existsSync(damaged)).toBe(false);
+  expect(readdirSync(directory).some(name => name.startsWith('.hypervibe-download-'))).toBe(false);
+  expect(cloud.request.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
 });

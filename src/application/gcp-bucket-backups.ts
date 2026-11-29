@@ -9,8 +9,9 @@ import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { gcpSetupBackend } from '../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { backupAddresses, gcpBucketBackupProgram } from '../adapters/providers/gcp/tofu/gcp-bucket-backups.js';
-import { GoogleBucketBackupError, GoogleBackupRuntimeExposure, readGoogleBackupApplicationAccount, googleBackupOwnershipFromState, googleBackupSourceFromState, observeGoogleBackupProgram, type GoogleBackupOwnership } from '../adapters/providers/gcp/gcp-bucket-backup-evidence.js';
-import { readGcsDailyBucketBackups } from '../adapters/providers/gcp/gcp-daily-bucket-backup.js';
+import { GoogleBucketBackupError, GoogleBackupRuntimeExposure, readGoogleBackupApplicationAccount, googleBackupOwnershipFromState, googleBackupSourceFromState, observeGoogleBackupProgram, verifyGoogleRecoveryArchive, type GoogleBackupOwnership } from '../adapters/providers/gcp/gcp-bucket-backup-evidence.js';
+import { GcsObjectClient, rawGcsMediaFetch } from '../adapters/providers/gcp/gcs-object-client.js';
+import { gcsBucketBackupIdentity, readGcsDailyBucketBackups } from '../adapters/providers/gcp/gcp-daily-bucket-backup.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { engineBucketName, engineGcpAdapter } from './infrastructure-engine.js';
@@ -34,10 +35,10 @@ function connectionAccounts(connection: { projectId: string; credentials: string
   if (!key.success || !connection.runtimeServiceAccountEmail) throw new GoogleBucketBackupError('Reconnect the original Google Cloud application and deployment identities before setting up daily file backups.');
   return { deployEmail: key.data.client_email, runtimeEmail: connection.runtimeServiceAccountEmail };
 }
-function selectedTarget(project: Project, env: Environment, declared: EnvironmentSpec, storageName: string) {
+function selectedTarget(project: Project, env: Environment, declared: EnvironmentSpec, storageName: string, requireDaily = true) {
   const storage = declared.storage?.[storageName], binding = bindingSchema.safeParse(env.platformBindings).data;
   if (project.id !== env.projectId || declared?.hosting.provider !== 'cloudrun' || storage?.provider !== 'gcs'
-    || storage.purpose === 'backup' || !storage.automatedBackups || !binding || binding.engine.storage.filter(name => name === storageName).length !== 1
+    || storage.purpose === 'backup' || (requireDaily && !storage.automatedBackups) || !binding || binding.engine.storage.filter(name => name === storageName).length !== 1
     || (declared.hosting.gcpProjectId && declared.hosting.gcpProjectId !== binding.projectId)
     || (declared.hosting.region && declared.hosting.region !== binding.environmentId)) {
     throw new GoogleBucketBackupError('Apply the declared Google Cloud data bucket in this environment before reviewing its daily backups.');
@@ -275,4 +276,32 @@ export async function observeGcpBucketBackups(project: Project, env: Environment
       archive: 'gs://' + identity.archive + '#' + program.source.projectNumber + '/' + identity.archiveCreated, latestAt: latest.completedAt,
       archiveLocation: 'gs://' + identity.archive, recoveryPoints: points.map(({ date, manifestKey }) => ({ date, manifestKey })) };
   } catch { return; }
+}
+
+/** Recover against the original archive even if the source bucket or scheduler is offline. */
+export async function openGcpBucketArchive(_ctx: CommandContext, project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
+  const selected = selectedTarget(project, env, spec, storageName, false);
+  const adapter = await engineGcpAdapter(project, selected.projectId);
+  if (!adapter || adapter.engineConnection().projectId !== selected.projectId) return;
+  const engine = await openTofuEngine();
+  if ('blocked' in engine) return;
+  const getToken = () => adapter.engineAccessToken();
+  const token = await getToken();
+  const auth = { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: selected.projectId }, redact: [token] };
+  const target = { ...selected, ...connectionAccounts(adapter.engineConnection()) };
+  const source = await inspect(engine, auth, { provider: 'gcp', projectId: project.id, environmentId: env.id, partition: 'environment' },
+    raw => googleBackupSourceFromState(raw, target));
+  if (!source) return;
+  const program = gcpBucketBackupProgram(source);
+  const ownership = await inspect(engine, auth, program.state(project.id), raw => googleBackupOwnershipFromState(raw, program));
+  const created = ownership?.[backupAddresses.archive];
+  if (!created) return;
+  const saved = savedRecords.parse(env.platformBindings.gcpBucketBackups ?? {})[storageName];
+  if (saved && (saved.projectId !== source.projectId || saved.source !== source.bucket || saved.sourceCreated !== source.timeCreated ||
+    saved.archive !== program.archiveName || ('archiveCreated' in saved && saved.archiveCreated !== created))) return;
+  const verifyIdentity = async () => verifyGoogleRecoveryArchive(program, created, await getToken());
+  await verifyIdentity();
+  return { sourceIdentity: gcsBucketBackupIdentity(source.projectId, source.projectNumber, source.bucket, source.timeCreated),
+    destinationIdentity: gcsBucketBackupIdentity(source.projectId, source.projectNumber, program.archiveName, created),
+    archive: new GcsObjectClient(program.archiveName, fetch, getToken, rawGcsMediaFetch), verifyIdentity };
 }

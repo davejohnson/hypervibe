@@ -41,6 +41,13 @@ Database queries and application restore drills belong to the combined
 database/files policy. Retain the source archive through migration so its
 earlier recovery points remain available.
 
+A user can browse retained daily dates, list original file names and download a
+selected file through `hv_backup_file` on GCS, S3 and Azure Blob Storage. Bind
+reads to the original archive and the exact completed source/date manifest.
+Stream the selected revision to a private local file, verify its byte length and
+SHA-256, and publish at the chosen path only if that path is still vacant.
+The download uses read-only cloud operations.
+
 ## DG-076
 
 Before replacing a release-evidence format, preserve a read-only way to inspect an existing recovery baseline. Keep original artifact/run/source provenance; never synthesize missing historical fingerprints from current desired state. Evidence compatibility, image availability, and a successful restore are separate claims.

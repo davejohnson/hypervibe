@@ -198,9 +198,10 @@ accept this setting after checking the actual Cloud SQL database. Explain that
 the destination gets native backups without an independent database copy or
 Hypervibe restore tests. For uploaded files, set `automatedBackups: true` on
 each application storage entry and review `hv_plan scope="backups"`. A
-completed daily copy protects that bucket. Keep the old archive for its
-earlier dates. Volumes and retained databases still need coverage. Preserve required staging
-promotion. When `needs_cutover_approval` returns a `backupReviewId`, pass it
+completed daily copy protects that bucket. Recover an individual file with
+`hv_backup_file` by listing dates and choosing the original file and a new
+local destination. Keep the old archive for its earlier dates. Volumes and
+retained databases still need coverage. Preserve required staging promotion. When `needs_cutover_approval` returns a `backupReviewId`, pass it
 with `confirmCutover: true` after the user approves those steps.
 
 For supported operations the workflow also stops at
