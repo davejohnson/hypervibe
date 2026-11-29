@@ -14,9 +14,9 @@ import Database from 'better-sqlite3';
 import { ensurePrivateDirectory } from '../adapters/storage/paths.js';
 import { SqliteAdapter, getDb } from '../adapters/db/sqlite.adapter.js';
 import { getDataDir } from '../adapters/storage/paths.js';
-import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity } from '../domain/spec/repo-spec-file.js';
+import { findRepoRoot, readRepoSpecFile, repoSpecPath, repositoryMatchesProjectIdentity, type RepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { currentWorkspaceDirectories, withReadOnlyWorkspace } from '../lib/workspace-context.js';
+import { currentWorkspaceDirectories, withCheckoutSpec, withReadOnlyWorkspace } from '../lib/workspace-context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { discoverOwnerVault } from './owner-vault-discovery.js';
 import type { OwnerTarget, OwnerVault } from '../domain/plan/owner-state.contract.js';
@@ -187,6 +187,38 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
   const db = SqliteAdapter.currentDatabase();
   const workspaces = currentWorkspaceDirectories() ?? [process.cwd()];
   const checkoutLocators = workspaces.map(directory => checkoutOwnerLocator(directory));
+  if (name === 'hv_spec') {
+    const selected = typeof input.project === 'string' ? input.project.trim() : undefined;
+    const matching = new Set<string>();
+    let checkout: RepoSpecFile | undefined;
+    let otherPortableCheckout = false;
+    for (const [index, directory] of workspaces.entries()) {
+      const root = findRepoRoot(directory);
+      if (!root || matching.has(root)) continue;
+      const settings = repoSpecPath(root);
+      if (!fs.lstatSync(path.dirname(settings), { throwIfNoEntry: false })?.isDirectory()
+        || !fs.lstatSync(settings, { throwIfNoEntry: false })?.isFile()) continue;
+      const locator = checkoutLocators[index];
+      let file;
+      try { file = readRepoSpecFile(root); } catch (error) {
+        if (locator) throw error;
+        continue; // Keep invalid documents on the ordinary spec command’s validation path.
+      }
+      if (!file) continue;
+      if (selected && selected !== file.spec.project) {
+        otherPortableCheckout ||= Boolean(locator || file.spec.ownerState?.enabled);
+        continue;
+      }
+      matching.add(root);
+      if (locator && locator.scope.project !== file.spec.project) return commandError('VALIDATION', 'The settings and recovery locator name different projects.');
+      if (locator || file.spec.ownerState?.enabled) checkout = file;
+    }
+    if (!matching.size && otherPortableCheckout && !db?.prepare('SELECT 1 FROM projects WHERE name=? OR id=?').get(selected, selected)) {
+      return commandError('NOT_FOUND', 'The selected project does not match this checkout. Open the intended project or omit the project name to edit this branch’s settings.');
+    }
+    if (checkout && matching.size > 1) return commandError('VALIDATION', 'Select one project checkout to read or edit its settings.');
+    if (checkout && !db?.prepare('SELECT 1 FROM projects WHERE name=?').get(checkout.spec.project)) return withCheckoutSpec(checkout, execute);
+  }
   const hints = checkoutLocators.filter((v): v is OwnerLocator => !!v);
   const locations = db ? registrations(db) : [];
   if (name === 'hv_connections' && input.provider === 'github' && (input.action ?? 'add') === 'add' && typeof input.scope === 'string') {

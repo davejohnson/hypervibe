@@ -216,20 +216,7 @@ export function writePreflightedRepoSpecFile(
     ensureRepoEnvironmentLocalEnv(preflight.root, name, specLocalEnvRequirements(spec, name))
   );
 
-  const dir = path.join(preflight.root, HYPERVIBE_DIR);
-  mkdirSync(dir, { recursive: true });
-  const specPath = repoSpecPath(preflight.root);
-  const stagedSpecPath = path.join(dir, `.${SPEC_FILE}.${process.pid}.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(stagedSpecPath, `${JSON.stringify(spec, null, 2)}\n`, {
-      encoding: 'utf8',
-      flag: 'wx',
-      mode: 0o644,
-    });
-    renameSync(stagedSpecPath, specPath);
-  } finally {
-    rmSync(stagedSpecPath, { force: true });
-  }
+  const specPath = writeRepoSpecDocument(spec, preflight.root);
 
   return {
     root: preflight.root,
@@ -242,6 +229,25 @@ export function writePreflightedRepoSpecFile(
       gitignoreUpdated: preflight.gitignore.updated,
     },
   };
+}
+
+export function writeRepoSpecDocument(spec: ProjectSpec, root: string): string {
+  const dir = path.join(root, HYPERVIBE_DIR);
+  mkdirSync(dir, { recursive: true });
+  const specPath = repoSpecPath(root);
+  const stagedSpecPath = path.join(dir, `.${SPEC_FILE}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(stagedSpecPath, `${JSON.stringify(spec, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o644,
+    });
+    renameSync(stagedSpecPath, specPath);
+  } finally {
+    rmSync(stagedSpecPath, { force: true });
+  }
+
+  return specPath;
 }
 
 export function writeRepoSpecFile(spec: ProjectSpec, startDir = primaryWorkspaceDirectory()): RepoSpecWrite | null {

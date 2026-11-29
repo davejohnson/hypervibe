@@ -1,12 +1,12 @@
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
 import { ownerTargetSchema, ownerVaultSchema } from '../domain/plan/owner-state.contract.js';
-import { applyOwnerRestore, inspectSelectedOwner } from '../application/owner-workspace.js';
+import { applyOwnerRestore, checkoutOwnerLocator, inspectSelectedOwner } from '../application/owner-workspace.js';
 import { planOwnerState } from '../application/owner-plan.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
-import { applyProjectCareDefaults } from '../domain/spec/project-care.js';
+import { applyProjectCareDefaults, checkoutDefaultBranch } from '../domain/spec/project-care.js';
 import { projectDefaultBranch } from '../application/project-care-defaults.js';
 import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
@@ -79,6 +79,7 @@ import {
 import {
   findRepoRoot,
   readRepoSpecFile,
+  writeRepoSpecDocument,
   repositoryMatchesProjectIdentity,
   repositoryProjectIdentity,
 } from '../domain/spec/repo-spec-file.js';
@@ -101,6 +102,7 @@ import { firstProviderSpecValidationFailure, introducedProviderSpecValidationFai
 import { buildManagedDatabaseEnvVars } from '../domain/services/database-env.js';
 import { buildCacheEnvVarsFromComponent } from '../domain/services/cache-env.js';
 import type { ObservedState } from '../domain/ports/observe.port.js';
+import { currentCheckoutSpec } from '../lib/workspace-context.js';
 import { environmentResourceWarnings } from '../domain/services/environment-resource-parity.service.js';
 import {
   environmentVariableCoverage,
@@ -438,12 +440,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       confirmNativeDeploy: z.boolean().optional().describe('Required when introducing deploy.trigger="native"; acknowledges provider-native deploys are provider-specific and may require external repository-app access.'),
     },
     wrapCommandHandler(async ({ project: projectRef, spec, replace, confirmNativeDeploy }) => {
+      const file = currentCheckoutSpec();
+      const checkoutSource = file && { kind: 'repo', path: file.path };
       if (!spec) {
         if (replace !== undefined || confirmNativeDeploy !== undefined) {
           return commandError('VALIDATION', 'replace and confirmNativeDeploy require spec input.', {
             hint: 'Pass spec to update desired state, or omit mutation fields to read it.',
           });
         }
+        if (file) return commandSuccess({ project: { name: file.spec.project }, revision: null, specSource: checkoutSource, spec: file.spec });
         const project = ctx.resolveProject({ project: projectRef });
         if (!project) {
           const candidate = freshProjectCandidate(projectRef);
@@ -517,7 +522,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const specProject = typeof spec.project === 'string' && spec.project.trim()
         ? spec.project.trim()
         : undefined;
-      let project = ctx.resolveProject({ project: projectRef });
+      let project = file ? null : ctx.resolveProject({ project: projectRef });
       let newProject: { name: string; gitRemoteUrl?: string } | null = null;
       if (project && specProject && specProject !== project.name) {
         throw new HvError('VALIDATION', `Spec project "${specProject}" does not match selected project "${project.name}".`, {
@@ -525,7 +530,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: 'Remove spec.project from the patch or make it match the selected Hypervibe project.',
         });
       }
-      if (!project) {
+      if (!file && !project) {
         const requestedProject = projectRef?.trim();
         if (requestedProject && specProject && requestedProject !== specProject) {
           throw new HvError('VALIDATION', `Spec project "${specProject}" does not match selected project "${requestedProject}".`, {
@@ -553,9 +558,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let careWarnings: string[] = [];
       let coverageReport: EnvironmentVariableCoverageReport = { complete: true, issues: [] };
       try {
-        const projectName = project?.name ?? newProject!.name;
+        const projectName = file?.spec.project ?? project?.name ?? newProject!.name;
         // Replacing the setup outright is never refused for the checkout holding an older copy of it: this is the way out of that refusal.
-        const previousSpec = project ? specStore.preview(project, replace ? 'use-saved' : 'refuse') : null;
+        const previousSpec = file?.spec ?? (project ? specStore.preview(project, replace ? 'use-saved' : 'refuse') : null);
         const baseSpec = previousSpec ?? { version: 1 as const, project: projectName, environments: {} };
         const mergedInput = replace
           ? {
@@ -566,7 +571,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           : deepMergeSpec(baseSpec, spec);
         const repositoryRuntime = analyzeRepositoryRuntime(repositoryRootForProject(projectName));
         const mergedRecord = asRecord(mergedInput);
-        const repositoryMatchesProject = !project
+        const repositoryMatchesProject = !file && !project
           && freshProjectCandidate(projectName)?.name === projectName;
         const candidateInput = !previousSpec
           && repositoryMatchesProject
@@ -582,6 +587,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? initialGitHubSettings(canonicalInput, newProject.gitRemoteUrl, initialRoot)
           : canonicalInput;
         const candidateSpec = projectSpecSchema.parse(initialInput);
+        if (file && candidateSpec.project !== file.spec.project) {
+          throw new HvError('VALIDATION', 'The proposed settings must name the project in this checkout.');
+        }
         if (!replace && previousSpec) {
           const patches = asRecord(spec.environments);
           for (const gap of environmentVariableCoverage(candidateSpec).issues) {
@@ -600,7 +608,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
           if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
         }
-        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec, repository => projectDefaultBranch(repository, careRoot));
+        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec, async repository =>
+          file ? checkoutDefaultBranch(file.root, repository) : projectDefaultBranch(repository, careRoot));
         const before = asRecord(previousSpec) ?? {};
         const beforeEnvironments = previousSpec?.environments ?? {};
         const changedKeys = (old: Record<string, unknown>, next: Record<string, unknown>) =>
@@ -625,6 +634,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           });
         }
         throwProviderValidationFailure(introducedProviderSpecValidationFailure(previousSpec, candidateSpec));
+        if (file) {
+          if (file.spec.ownerState?.enabled && !candidateSpec.ownerState?.enabled && !checkoutOwnerLocator(file.root)) {
+            throw new HvError('VALIDATION', 'This checkout has no recovery locator. Keep ownerState enabled when editing settings here so cloud operations continue to use the project’s private records.');
+          }
+          writeRepoSpecDocument(candidateSpec, file.root);
+          return commandSuccess({ project: { name: projectName }, revision: null, specSource: checkoutSource, changed,
+            environmentVariableCoverage: coverageReport }, { warnings: careWarnings, hint: 'Review and commit the changes to .hypervibe/spec.json on this branch.' });
+        }
         if (!project) {
           const initialHostingProvider = Object.values(candidateSpec.environments)[0]?.hosting.provider;
           project = ctx.repos.projects.create({

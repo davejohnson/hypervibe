@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
+import type { RepoSpecFile } from '../domain/spec/repo-spec-file.js';
 
 interface WorkspaceContext {
   directories: readonly string[];
   selectedDirectory?: string;
+  checkoutSpec?: RepoSpecFile;
 }
 
 const workspaceStorage = new AsyncLocalStorage<WorkspaceContext>();
@@ -32,6 +34,15 @@ export function runWithWorkspaceDirectories<T>(
 ): Promise<T> {
   const normalized = [...new Set(directories.map((directory) => path.resolve(directory)))];
   return workspaceStorage.run({ directories: normalized }, operation);
+}
+
+/** A teammate can edit the checked-out settings without opening a personal project record. */
+export function withCheckoutSpec<T>(file: RepoSpecFile, operation: () => T): T {
+  return workspaceStorage.run({ directories: [file.root], checkoutSpec: file }, operation);
+}
+
+export function currentCheckoutSpec(): RepoSpecFile | undefined {
+  return workspaceStorage.getStore()?.checkoutSpec;
 }
 
 /** An enrolled project's inspection must not import checkout edits into its private records. */

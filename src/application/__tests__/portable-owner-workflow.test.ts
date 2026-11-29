@@ -36,6 +36,60 @@ function device(dir: string, workspace = dir) {
   return {ctx, call: (id:string,input:Record<string,unknown>)=>runWithWorkspaceDirectories([workspace],()=>registry.execute(id,input))};
 }
 
+it.each([true, false])('reads and edits a feature branch without restoring personal records (locator present: %s)', async withLocator => {
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  try {
+    const checkout = folder();
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: checkout });
+    git('init', '--quiet', '-b', 'main');
+    git('remote', 'add', 'origin', 'https://github.com/' + scope.repository);
+    const settings = path.join(checkout, '.hypervibe/spec.json');
+    fs.mkdirSync(path.dirname(settings));
+    const spec = { version: 1, project: 'site', ownerState: { enabled: true },
+      environments: { production: { hosting: { provider: 'aws' }, services: { web: { startCommand: 'node server.js' } } } } };
+    fs.writeFileSync(settings, JSON.stringify(spec));
+    if (withLocator) fs.writeFileSync(path.join(checkout, '.hypervibe/owner.json'), JSON.stringify({ version: 1, scope, vault, nativeId: 'fixture-vault' }));
+    git('add', '.hypervibe');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--quiet', '-m', 'Project settings');
+    git('switch', '--quiet', '-c', 'feature/app');
+    const local = device(folder(), checkout);
+    const projects = withLocator ? [local.ctx.repos.projects.create({ name: 'neighbor' })] : [];
+    const privateVault = vi.spyOn(access, 'verifyOwnerVault');
+    const read = await local.call('hv_spec', {});
+    expect(read, read.error?.message).toMatchObject({ ok: true, data: { revision: null, specSource: { kind: 'repo', path: settings }, spec } });
+
+    const edit = await local.call('hv_spec', { project: 'site', spec: { environments: { production: { envVars: { APP_MODE: 'preview' } } } } });
+    expect(edit, edit.error?.message).toMatchObject({ ok: true, data: { revision: null, changed: { environments: ['production'] } } });
+    expect(JSON.parse(fs.readFileSync(settings, 'utf8'))).toMatchObject({ ...spec,
+      environments: { production: { ...spec.environments.production, envVars: { APP_MODE: 'preview' } } } });
+    const reviewed = fs.readFileSync(settings, 'utf8');
+    const wrongCheckout = await local.call('hv_spec', { project: 'unrelated', spec: { project: 'unrelated', environments: {} } });
+    expect(wrongCheckout.ok).toBe(false);
+    for (const invalid of [
+      { project: 'other' },
+      { project: ' site ' },
+      ...(!withLocator ? [{ ownerState: null }] : []),
+      { secrets: { API_KEY: { principal: 'owner', value: 'fixture-private-value' } } },
+    ]) {
+      const rejected = await local.call('hv_spec', { project: 'site', spec: invalid });
+      expect(rejected.ok).toBe(false);
+      expect(JSON.stringify(rejected)).not.toContain('fixture-private-value');
+    }
+    expect(fs.readFileSync(settings, 'utf8')).toBe(reviewed);
+    expect(git('status', '--short', '--untracked-files=all').toString().trim()).toBe('M .hypervibe/spec.json');
+    if (withLocator) {
+      expect(await local.call('hv_spec', { spec: { ownerState: null } })).toMatchObject({ ok: true });
+    }
+    expect((await local.call('hv_deploy', { project: 'site', env: 'production' })).ok).toBe(false);
+    expect(local.ctx.repos.projects.findAll()).toEqual(projects);
+    if (withLocator) {
+      fs.writeFileSync(settings, '{');
+      expect((await local.call('hv_spec', {})).error?.message).toContain('is not valid JSON');
+    }
+    expect(privateVault).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it.each(['replacement', 'original'] as const)('connects GitHub from the %s checkout before opening its owner vault', async machine => {
   const checkout = folder();
   execFileSync('git', ['init', '--quiet'], { cwd: checkout });
@@ -86,7 +140,7 @@ it.each(['replacement', 'original'] as const)('connects GitHub from the %s check
     expect((await ownerReview()).error?.message).toContain('awsOwnerAccount');
     expect(repository).toHaveBeenCalledWith('example', 'site');
     expect((await local.call('hv_deploy', { project: scope.project, env: 'production' })).error?.message).toContain('portable project');
-    expect(await local.call('hv_spec', { project: scope.project, spec })).toMatchObject({ ok: false });
+    expect(await local.call('hv_spec', { project: scope.project, spec })).toMatchObject({ ok: machine === 'replacement' });
     expect(local.ctx.repos.projects.findAll()).toEqual(projects);
   } finally { vi.unstubAllEnvs(); }
 });
