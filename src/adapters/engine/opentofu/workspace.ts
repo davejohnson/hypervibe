@@ -14,7 +14,6 @@ import { ensurePrivateDirectory, getDataDir, hardenPrivateFile, PRIVATE_FILE_MOD
  *
  *   <dataDir>/engine/<provider>/<project>/<environment>/<partition>/
  *     terraform.tfstate      encrypted by OpenTofu (state.enforced)
- *     backups/               encrypted copies taken before every apply
  *     plans/<id>.tfplan      encrypted saved plans (plan.enforced)
  *     plans/<id>.config.json generated configuration reviewed with the plan
  *     passphrase.enc         state/plan passphrase, encrypted by Hypervibe's secret key
@@ -30,7 +29,6 @@ export interface EngineSecretCipher {
 export interface EngineStatePaths {
   root: string;
   statePath: string;
-  backups: string;
   plans: string;
   passphraseFile: string;
 }
@@ -40,14 +38,13 @@ export function engineStatePaths(identity: EngineStateIdentity, dataDir = getDat
   return {
     root,
     statePath: path.join(root, 'terraform.tfstate'),
-    backups: path.join(root, 'backups'),
     plans: path.join(root, 'plans'),
     passphraseFile: path.join(root, 'passphrase.enc'),
   };
 }
 
 export function ensureEngineStateDirectories(paths: EngineStatePaths): void {
-  for (const directory of [paths.root, paths.backups, paths.plans]) ensurePrivateDirectory(directory);
+  for (const directory of [paths.root, paths.plans]) ensurePrivateDirectory(directory);
 }
 
 /**
@@ -62,7 +59,7 @@ export function loadOrCreateStatePassphrase(paths: EngineStatePaths, cipher: Eng
   }
   if (fs.existsSync(paths.statePath)) {
     throw new Error(
-      'Engine state exists but its encryption key is missing. Restore passphrase.enc from backup; Hypervibe will not create a new key or recreate resources.'
+      'Engine state exists but its encryption key is missing. Supply the original passphrase.enc for this state before continuing.'
     );
   }
   const passphrase = crypto.randomBytes(32).toString('base64url');
@@ -151,13 +148,4 @@ export function materializeWorkingDirectory(params: {
   }
   write('.terraform.lock.hcl', renderLockFile(params.requirements));
   return directory;
-}
-
-/** Copies the current encrypted state aside before an apply can modify it. */
-export function backupState(paths: EngineStatePaths, label: string): string | undefined {
-  if (!hardenPrivateFile(paths.statePath)) return undefined;
-  const target = path.join(paths.backups, `${new Date().toISOString().replace(/[:.]/g, '-')}-${label}.tfstate`);
-  fs.copyFileSync(paths.statePath, target, fs.constants.COPYFILE_EXCL);
-  fs.chmodSync(target, PRIVATE_FILE_MODE);
-  return target;
 }

@@ -14,7 +14,8 @@ import { transferSlot } from '../../../adapters/providers/gcp/tofu/transfer-slot
 import { buildCiReleaseConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
 import type { EnginePlanResult } from '../../../adapters/engine/opentofu/engine.js';
-import { backupState, configurationDigest, engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
+import { configurationDigest, engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
+import { recordStateWrite, stateWriteReceiptPath } from '../../../adapters/engine/opentofu/state-write.js';
 import { findSavedSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
 
 let directory: string;
@@ -105,7 +106,7 @@ describe('one saved project setup plan', () => {
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId: id });
     expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
   });
-  it.each(['normal', 'failed', 'running', 'interrupted terminal write'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
+  it.each(['normal', 'failed', 'running', 'interrupted terminal write', 'legacy failed'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
     const target = { projectId: 'example-project', targetRegion: 'us-central1', sourceEnvironmentId: 'source',
       sourceRailwayEnvironmentId: 'rail-env', sourceRailwayProjectId: 'rail-project', targetEnvironmentId: 'dest' };
     const scope = { target, storageName: 'documents', sourceBucketId: 'native-source', sourceBucketName: 'source-documents',
@@ -189,7 +190,16 @@ describe('one saved project setup plan', () => {
       managed.apply.mockImplementation(async input => {
         // Preserve exactly the running record that would survive a process exit after the native state write.
         if (status === 'running') fs.copyFileSync(journal, interrupted);
-        backupState(paths, planId);
+        expect(input).toMatchObject({ recordPriorStateDigest: true });
+        if (status === 'legacy failed') {
+          // Exact historical layout used by releases before digest receipts.
+          const copies = path.join(paths.root, 'backups');
+          fs.mkdirSync(copies);
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          fs.copyFileSync(paths.statePath, path.join(copies, stamp + '-' + planId + '.tfstate'));
+        } else {
+          recordStateWrite(paths, planId);
+        }
         fs.writeFileSync(paths.statePath, 'resulting encrypted state');
         return apply(input);
       });
@@ -227,19 +237,61 @@ describe('one saved project setup plan', () => {
         expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
         fs.writeFileSync(artifact, bytes);
       }
-      const laterBackup = path.join(paths.backups, '2099-01-01T00-00-00-000Z-another-setup.tfstate');
+      const copies = path.join(paths.root, 'backups');
+      fs.mkdirSync(copies, { recursive: true });
+      const laterBackup = path.join(copies, '2099-01-01T00-00-00-000Z-another-setup.tfstate');
       fs.writeFileSync(laterBackup, 'a later pre-apply snapshot');
       expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
       fs.unlinkSync(laterBackup);
+      const currentState = path.join(directory, 'unchanged-test-state');
+      fs.renameSync(paths.statePath, currentState);
+      try {
+        // Use the native result's timestamp so digest equality alone rejects a state that did not change.
+        fs.writeFileSync(paths.statePath, 'original encrypted state');
+        const mtime = fs.statSync(currentState).mtime;
+        fs.utimesSync(paths.statePath, mtime, mtime);
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        fs.writeFileSync(paths.statePath, 'resulting encrypted state');
+        fs.utimesSync(paths.statePath, 1, 1);
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+      } finally {
+        fs.renameSync(currentState, paths.statePath);
+      }
+      const receipt = stateWriteReceiptPath(paths);
+      if (status !== 'legacy failed') {
+        const originalReceipt = fs.readFileSync(receipt);
+        const evidence = JSON.parse(originalReceipt.toString());
+        expect(evidence).toEqual({ planId, startedAt: expect.any(String), checksum: expect.stringMatching(/^[0-9a-f]{64}$/),
+          priorDigest: createHash('sha256').update('original encrypted state').digest('hex') });
+        for (const invalid of ['not JSON', '{}', JSON.stringify({ ...evidence, priorDigest: createHash('sha256').update('resulting encrypted state').digest('hex') }),
+          JSON.stringify({ ...evidence, startedAt: '2000-01-01T00:00:00.000Z' }),
+          JSON.stringify({ ...evidence, startedAt: '2099-01-01T00:00:00.000Z' })]) {
+          fs.writeFileSync(receipt, invalid);
+          expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        }
+        recordStateWrite(paths, 'another-reviewed-setup');
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        recordStateWrite(paths);
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        fs.writeFileSync(receipt, originalReceipt);
+      }
       params.observeBucketJobAfterApply.mockResolvedValueOnce({ ...after, creator: false });
       expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
       expect(readReviewHistory(directory).setups).toEqual([original]);
       const result = await runGcpProjectSetup(retry, deps);
       expect(result, result.error).toMatchObject({ success: true, planId, actions: [] });
-      const receipt = readReviewHistory(directory).setups;
-      expect(receipt).toEqual([{ ...original, verification: { jobUid: after.jobUid, verifiedAt: expect.any(String) } }]);
+      const verifiedHistory = readReviewHistory(directory).setups;
+      expect(verifiedHistory).toEqual([{ ...original, verification: { jobUid: after.jobUid, verifiedAt: expect.any(String) } }]);
       expect((await runGcpProjectSetup(retry, deps)).success).toBe(true);
-      expect(readReviewHistory(directory).setups).toEqual(receipt);
+      expect(readReviewHistory(directory).setups).toEqual(verifiedHistory);
+      if (status === 'legacy failed') {
+        // A later write invalidates earlier snapshots, even if its receipt is subsequently lost.
+        recordStateWrite(paths);
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        fs.unlinkSync(receipt);
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        expect(fs.readdirSync(copies)).toHaveLength(1);
+      }
       expect(managed.apply).toHaveBeenCalledOnce();
       expect(managed.plan).toHaveBeenCalledOnce();
       return;

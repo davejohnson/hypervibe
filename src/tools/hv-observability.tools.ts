@@ -35,12 +35,12 @@ import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
-import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { verifyCredentialOperations } from '../application/credential-operation-verification.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
-  const project = ctx.resolveProjectOrThrow({ project: projectRef });
+  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
   const environment = ctx.resolveEnvironmentOrThrow(project, envName);
   const bindings = environment.platformBindings as { provider?: string; services?: Record<string, { serviceId: string }> };
   const provider = detectProviderName(project.defaultPlatform, bindings.provider);
@@ -161,7 +161,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           messageId, recipient, since, until,
         });
         const { project, environment } = resolveEnvOrThrow(ctx, projectRef, env);
-        const environmentSpec = new SpecStore().get(project)?.spec.environments[environment.name];
+        const environmentSpec = new SpecStore().inspect(project)?.environments[environment.name];
         const stripeEnvironment = environmentSpec?.payments?.stripe
           ? stripeEnvironmentName(environment.name, environmentSpec.payments.stripe)
           : environment.name;
@@ -291,7 +291,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
     wrapCommandHandler(async ({ project: projectRef, env, service, url, path, credential, timeoutMs = 20000 }) => {
       if (credential) {
         if (url || path || service) throw new HvError('VALIDATION', 'Credential operation verification uses only its reviewed app/task targets; omit url, path and service.');
-        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
         const stored = new SpecStore().getForInspection(project);
         if (!stored) throw new HvError('NOT_FOUND', 'Declare credential operation checks through hv_spec first.');
         return commandSuccess(await verifyCredentialOperations(ctx, project, stored.spec, credential, timeoutMs));
@@ -305,11 +305,12 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       let resolvedProject: ReturnType<CommandContext['resolveProjectOrThrow']> | undefined;
       let resolvedEnvironment: Environment | undefined;
       let resolvedEnvironmentSpec: EnvironmentSpec | undefined;
+      let projectSpec: ProjectSpec | null = null;
 
       if (url) {
         baseUrl = normalizeBaseUrl(url);
       } else {
-        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
         resolvedProject = project;
         const environment = env
           ? ctx.resolveEnvironmentOrThrow(project, env)
@@ -319,7 +320,8 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         }
         resolvedEnvironment = environment;
         const storedService = resolveHealthService(project.id, service);
-        const environmentSpec = new SpecStore().get(project)?.spec.environments[environment.name];
+        projectSpec = new SpecStore().inspect(project);
+        const environmentSpec = projectSpec?.environments[environment.name];
         resolvedEnvironmentSpec = environmentSpec;
         const desiredServiceName = service
           ?? Object.entries(environmentSpec?.services ?? {}).find(([, value]) => value.workloadKind === 'web')?.[0]
@@ -394,9 +396,6 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         bodyPreviewBytes: 2048,
       }) : undefined;
 
-      const projectSpec = resolvedProject
-        ? new SpecStore().get(resolvedProject)?.spec
-        : undefined;
       const specEnvironmentNames = Object.keys(projectSpec?.environments ?? {});
       const deploymentHealth = resolvedProject
         ? await collectProjectDeploymentHealth({

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { HYPERVIBE_VERSION } from '../../version.js';
-import { projectSpecSchema } from './spec.schema.js';
+import { currentProjectSpecSchema } from './spec.schema.js';
 
 /**
  * Identity of the Hypervibe build that wrote a stored spec revision.
@@ -18,7 +18,7 @@ export interface SpecWriterIdentity {
 
 let current: SpecWriterIdentity | undefined;
 
-export function specSchemaFingerprint(schema: z.ZodType = projectSpecSchema): string {
+export function specSchemaFingerprint(schema: z.ZodType = currentProjectSpecSchema): string {
   const shape = JSON.stringify(z.toJSONSchema(schema, { unrepresentable: 'any', io: 'input' }));
   return createHash('sha256').update(shape).digest('hex').slice(0, 16);
 }

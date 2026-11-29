@@ -15,7 +15,7 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { initializeDatabase, SqliteAdapter } from '../../db/sqlite.adapter.js';
-import { SecretStore, getSecretStore } from '../secret-store.js';
+import { SecretStore, databasePasswordDomain, deriveProjectSecret, getSecretStore, managedSecretDomain } from '../secret-store.js';
 import {
   PRIVATE_DIRECTORY_MODE,
   PRIVATE_FILE_MODE,
@@ -140,6 +140,33 @@ describe('SecretStore stored ciphertext compatibility', () => {
 });
 
 describe('SecretStore deterministic secret derivation', () => {
+  it('preserves existing app secrets and database password generations across an upgrade', () => {
+    SqliteAdapter.resetInstance();
+    try {
+      const db = initializeDatabase().getDb();
+      const cipher = getSecretStore();
+      // A previous release stored a scoped seed and the credentials generated before that seed existed.
+      const retainedKey = '7002ad092b7eb0076536ffa0c14a8125edf15be7a6985f5d9a95db0ba2d04695';
+      const encrypted = cipher.encryptObject({ seed: '11'.repeat(32), legacy: { [retainedKey]: '22'.repeat(32) } });
+      db.prepare('INSERT INTO projects(id, name) VALUES (?, ?)').run('project-id', 'site');
+      db.prepare('INSERT INTO project_owner_derivations(project_id, project_name, encrypted) VALUES (?, ?, ?)')
+        .run('project-id', 'site', encrypted);
+      const app = { project: 'site', environment: 'production', key: 'COOKIE_KEY', generation: '1' };
+      const database = { project: 'project-id', environment: 'env-id', component: 'database-id', role: 'writer', generation: '2' };
+      expect(deriveProjectSecret(managedSecretDomain, app).toString('hex')).toBe('22'.repeat(32));
+      expect(deriveProjectSecret(databasePasswordDomain, database).toString('hex'))
+        .toBe('3031d46e73590e68cb0978c8b1a88391e611c17a20d368ed2feae2d37abd0912');
+      const other = { ...app, project: 'project-id' };
+      expect(deriveProjectSecret(managedSecretDomain, other)).toEqual(cipher.deriveSecret(managedSecretDomain, other));
+
+      db.prepare('DELETE FROM projects WHERE id = ?').run('project-id');
+      db.prepare('INSERT INTO projects(id, name) VALUES (?, ?)').run('replacement-id', 'site');
+      expect(deriveProjectSecret(managedSecretDomain, app).equals(cipher.deriveSecret(managedSecretDomain, app))).toBe(true);
+    } finally {
+      SqliteAdapter.resetInstance();
+    }
+  });
+
   it('matches the pinned version-one derivation vector', () => {
     process.env.HYPERVIBE_SECRET_KEY = '00'.repeat(32);
 

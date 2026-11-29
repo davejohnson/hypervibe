@@ -1,8 +1,7 @@
-import { isReadOnlyWorkspace } from '../../lib/workspace-context.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
 import { HvError } from '../../application/results.js';
 import type { Project } from '../entities/project.entity.js';
-import { projectSpecSchema, type ProjectSpec, type EnvironmentSpec, type ServiceSpec } from './spec.schema.js';
+import { currentProjectSpecSchema, projectSpecSchema, type ProjectSpec, type EnvironmentSpec, type ServiceSpec } from './spec.schema.js';
 import {
   preflightRepoSpecWrite,
   readRepoSpecFile,
@@ -311,6 +310,11 @@ export class SpecStore {
     return latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project);
   }
 
+  /** Read settings for observation. A new checkout may preview settings before its first recorded revision. */
+  inspect(project: Project): ProjectSpec | null {
+    return this.getForInspection(project)?.spec ?? this.preview(project);
+  }
+
   /** Inspect already recorded desired state without adopting edits or bootstrapping legacy projects. */
   getForInspection(project: Project): SpecResult | null {
     const latest = this.repo.findLatest(project.id);
@@ -331,7 +335,6 @@ export class SpecStore {
    * blob into revision 1 the first time a project is read.
    */
   get(project: Project): SpecResult | null {
-    if (isReadOnlyWorkspace()) return this.getForInspection(project);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);
@@ -382,7 +385,7 @@ export class SpecStore {
 
   /** Replace the spec wholesale. Returns the new revision. */
   replace(project: Project, spec: unknown): SpecResult {
-    const parsed = projectSpecSchema.parse(spec);
+    const parsed = currentProjectSpecSchema.parse(spec);
     if (parsed.project !== project.name) {
       throw new Error(`Spec project "${parsed.project}" does not match target project "${project.name}".`);
     }

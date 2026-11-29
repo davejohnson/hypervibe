@@ -12,7 +12,6 @@ import { buildGcpObserverConfiguration, googleObserverBinding, observerKey } fro
 import { buildGcpPreparationConfiguration, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { BUDGET_APIS, environmentBudgetRole } from '../../../../domain/services/cloud-prepare.js';
-import { buildGoogleOwnerVault } from '../../../providers/gcp/tofu/gcp-owner-vault.js';
 import { OpenTofuEngine } from '../engine.js';
 import { ensureEngineBinary } from '../install.js';
 
@@ -73,10 +72,4 @@ describe('CI identity graphs with pinned provider binaries', () => {
       [...(['database', 'cache', 'storage', 'queue'] as const).map(kind => ({ kind, name: kind, native: 'demo-' + kind, region: 'us-central1' })),
         { kind: 'database', name: 'tenant', native: 'demo-shared-pg', region: 'us-central1', tenantDatabase: 'demo_app' }]))).toEqual({ ok: true });
   }, 300_000);
-  it('validates private Google journal storage, key ring tags and the human-only deny', async () => {
-    const configuration = buildGoogleOwnerVault({ project: 'demo-project', number: '123456789', region: 'us-central1',
-      marker: 'abc123', bucket: 'hv-owner-123456789-abc123', ring: 'hv-owner-abc123', ownerEmail: 'owner@example.org' });
-    expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
-  }, 300_000);
-
 });
