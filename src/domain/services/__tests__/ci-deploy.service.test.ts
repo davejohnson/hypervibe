@@ -823,6 +823,12 @@ describe('ci-deploy.service', () => {
         binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
       const params = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
       expect(workflow.content).not.toContain('Verify promotion release evidence');
+      const installed = resolveManagedWorkflowContract(params);
+      if (!installed.ok) throw new Error(installed.error);
+      expect(installed.inputHash).toBe(oldHash);
+      expect(installed.workflow.promoteFromEnvironment).toBe('staging');
+      const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
+      expect(observed.acceptance).toBe('pinned');
 
       const plan = await planGitHubActionsDeploy(params);
       expect(plan.action).toMatchObject({ type: 'update', verified: true, reason: expect.stringContaining('staging release'),
@@ -858,7 +864,7 @@ describe('ci-deploy.service', () => {
       const inspect = async () => {
         const contract = resolveManagedWorkflowContract(selection);
         if (!contract.ok) throw new Error(contract.error);
-        const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'davejohnson', repo: 'billforge', contract });
+        const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract });
         return { supported: contract.workflow.supportsImmutableRollback, inputHash: contract.inputHash, acceptance: observed.acceptance };
       };
       expect(await inspect()).toEqual({ supported: true, inputHash: protectedContract.inputHash, acceptance: 'pinned' });
