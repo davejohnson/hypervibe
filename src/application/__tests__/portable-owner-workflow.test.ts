@@ -14,6 +14,7 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
 import * as access from '../owner-vault-access.js';
+import * as published from '../production-git.js';
 import * as journals from '../../adapters/engine/opentofu/owner-journal.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
@@ -46,6 +47,10 @@ it.each(['replacement', 'original'] as const)('connects GitHub from the %s check
   const verify = vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'fixture-owner' });
   const repository = vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({
     full_name: scope.repository, id: Number(scope.repositoryId), default_branch: 'main',
+  });
+  // This case begins with a current production checkout and tests the independent private recovery boundary.
+  vi.spyOn(published, 'verifyProductionCheckout').mockResolvedValue({
+    repository: 'github.com/' + scope.repository, environment: 'production', branch: 'main', commit: 'a'.repeat(40),
   });
   const reference = path.join(folder(), '.env');
   fs.writeFileSync(reference, 'HYPERVIBE_GITHUB_TOKEN=fixture-only\n');
