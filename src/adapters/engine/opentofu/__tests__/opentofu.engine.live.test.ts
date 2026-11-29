@@ -27,6 +27,7 @@ import { ensureEngineBinary } from '../install.js';
 import { buildCiReleaseConfiguration } from '../../../providers/gcp/tofu/gcp-ci.backend.js';
 import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration, defaultGcpPreparationInput, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { composeGcpProjectConfiguration } from '../../../../domain/services/gcp-project-setup.service.js';
+import { recordStateWrite, stateBeforeReviewedWrite, stateWriteReceiptPath } from '../state-write.js';
 import { engineProcessEnv, runTofu } from '../runner.js';
 import { engineStatePaths, fileDigest, loadOrCreateStatePassphrase, materializeWorkingDirectory } from '../workspace.js';
 
@@ -434,7 +435,12 @@ describe('OpenTofu engine (real binary, no cloud writes)', () => {
     expect(second.actions.map((a) => a.type)).toEqual(['noop']);
     expect(second.actions[0]!.metadata).toBeUndefined();
 
-    const replay = await engine.apply({ backend: builtinBackend, auth, state, planId: 'plan-1', segment, approvedAddresses: segment.addresses });
+    const priorDigest = fileDigest(paths.statePath);
+    const replay = await engine.apply({ backend: builtinBackend, auth, state, planId: 'plan-1', segment,
+      recordPriorStateDigest: true, approvedAddresses: segment.addresses });
+    const receipt = JSON.parse(fs.readFileSync(stateWriteReceiptPath(paths), 'utf8'));
+    expect(receipt).toMatchObject({ planId: 'plan-1', priorDigest });
+    expect(JSON.stringify(receipt)).not.toContain(SECRET);
     expect(replay.outcomes['terraform_data.app']).not.toBe('succeeded');
     expect(replay.diagnostics.join('\n')).toMatch(/stale|plan/i);
     expect(replay.diagnostics.join('\n')).not.toContain(SECRET);
@@ -561,10 +567,12 @@ describe('OpenTofu engine (real binary, no cloud writes)', () => {
       row.address === address && row.values.id === owned.id && (row.tainted === true) === expectedTainted);
     const stateDigest = fileDigest(recoveryPaths.statePath);
     const recovery = { ...params, address, stateDigest, verifyResource };
+    recordStateWrite(recoveryPaths, 'previous-setup');
     expect(await engine.recoverTaintedResource({ ...recovery, stateDigest: '0'.repeat(64) })).toMatchObject({ ok: false });
     expect(await engine.recoverTaintedResource({ ...recovery, address: 'terraform_data.sibling' })).toMatchObject({ ok: false });
     expect(await engine.recoverTaintedResource({ ...recovery, verifyResource: () => false })).toMatchObject({ ok: false });
     expect(fileDigest(recoveryPaths.statePath)).toBe(stateDigest);
+    expect(stateBeforeReviewedWrite(recoveryPaths, 'previous-setup')?.digest).toBe(stateDigest);
     // A failed process response after the native write is settled by reading the same object.
     const shim = path.join(dataDir, 'tofu-interrupted-response');
     fs.symlinkSync(binary, path.join(dataDir, 'pinned-tofu'));
@@ -579,6 +587,7 @@ describe('OpenTofu engine (real binary, no cloud writes)', () => {
     fs.writeFileSync(refuseWrite, '');
     expect(await interrupted.recoverTaintedResource(recovery)).toMatchObject({ ok: false, error: expect.stringContaining('state is locked') });
     expect(fileDigest(recoveryPaths.statePath)).toBe(stateDigest);
+    expect(stateBeforeReviewedWrite(recoveryPaths, 'previous-setup')).toBeUndefined();
     fs.unlinkSync(refuseWrite);
     expect(await interrupted.recoverTaintedResource(recovery)).toEqual({ ok: true });
     expect(fs.existsSync(path.join(recoveryPaths.root, 'backups'))).toBe(false);

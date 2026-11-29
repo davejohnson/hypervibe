@@ -83,6 +83,9 @@ real binary (no cloud account needed except the provider download):
 - With three resources where one fails, receipts are `succeeded`/`failed` per address.
 - A representative secret passed as a sensitive input never appears in the saved
   plan, the state file or diagnostics; the state file contains no plaintext at all.
+- For interrupted Google Cloud bucket-copy job setup, Hypervibe records the reviewed plan ID,
+  timestamp and SHA-256 digest of the prior encrypted state. The next apply or repair invalidates
+  that evidence. Earlier installations can verify an interrupted setup using their existing files.
 - Removing the key for existing state blocks instead of creating a new key.
 
 Read-only auth probe through the saved `cloudrun` connection for

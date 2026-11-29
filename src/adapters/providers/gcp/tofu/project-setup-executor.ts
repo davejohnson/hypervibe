@@ -616,6 +616,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       // Keep approved intent after a partial apply so retry cannot orphan completed resources.
       writeJson(manifestFile, saved.manifest);
       const applied = await engine.apply({ backend, auth: params.auth, state, planId: saved.planId,
+        ...(bucketJob && { recordPriorStateDigest: true }),
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
         ...(archiveGuards.length && { verifySavedPlan: (raw: unknown) => (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses)) && preservesBackupAccess(raw, configuration, archiveGuards) }) });
       if (addresses.some((address) => applied.outcomes[address] !== 'succeeded')) {

@@ -1,3 +1,4 @@
+import { recordStateWrite } from './state-write.js';
 import { environmentRetirementMappings, type AppliedDeclarations } from './environment-retirement.js';
 import fs from 'fs';
 import path from 'path';
@@ -205,6 +206,8 @@ export class OpenTofuEngine {
         const before = await this.projectState(prepared, state => resourceId(state, true));
         if (!before.ok || !before.value) return fail('The approved resource and its failed-create marker could not be verified.');
         if (!matchesReview()) return fail(changed);
+        recordStateWrite(paths);
+        if (!matchesReview()) return fail(changed);
         // A lost response can follow a successful state write. Settle from the durable state.
         const cleared = await this.run({ kind: 'untaint', address: params.address }, prepared.directory, prepared.env, prepared.redact).catch(() => undefined);
         if (!hardenPrivateFile(paths.statePath)) return fail('OpenTofu could not find the state after the repair. Check the resource in the cloud before retrying.');
@@ -356,6 +359,8 @@ export class OpenTofuEngine {
     state: EngineStateIdentity;
     planId: string;
     segment: EngineActionSegment;
+    /** Retain the prior state digest for read-only verification of an interrupted apply. */
+    recordPriorStateDigest?: boolean;
     /** Every address the approved actions authorize. */
     approvedAddresses: string[];
     /** Inspect the saved plan itself, as read back at this moment, before anything is applied. Anything but `true` applies nothing. */
@@ -407,6 +412,7 @@ export class OpenTofuEngine {
       }
       const before = await this.run({ kind: 'show-state' }, prepared.directory, prepared.env, prepared.redact);
       const inStateBefore = before.exitCode === 0 && !before.truncated ? stateAddresses(before.stdout) : undefined;
+      recordStateWrite(paths, params.recordPriorStateDigest ? params.planId : undefined);
       const applied = await this.run({ kind: 'apply', planFile: 'saved.tfplan' }, prepared.directory, prepared.env, prepared.redact);
       const outcomes = interpretApplyEvents(applied.stdout, params.approvedAddresses);
       const diagnostics: string[] = [];
