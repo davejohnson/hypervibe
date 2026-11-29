@@ -278,6 +278,10 @@ function engineKey(logicalName: string): string {
   return key;
 }
 
+export function gcpWorkloadLabel(logicalName: string): string {
+  return engineKey(logicalName).replace(/_/g, '-');
+}
+
 type CloudRunPlanRow = {
   address: string;
   deposed?: string;
@@ -396,7 +400,7 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     ingress: isWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
     // Hypervibe's approval gate governs deletion; provider-side protection would block approved teardown.
     deletion_protection: false,
-    labels: { 'managed-by': 'hypervibe', 'hv-service': engineKey(service.logicalName).replace(/_/g, '-'),
+    labels: { 'managed-by': 'hypervibe', 'hv-service': gcpWorkloadLabel(service.logicalName),
       ...((input.spendWarning || input.labelForBillingExport) && input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
     template: [{
       service_account: service.runtimeServiceAccountEmail,

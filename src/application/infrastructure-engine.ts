@@ -36,7 +36,7 @@ import { registerEngineWebServiceResolver } from '../domain/services/domain-targ
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
-import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { iamDatabaseUser, reviewDedicatedBackupPlan } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
 import { googleSharedDatabaseCloud, sharedDatabase, type SharedDatabaseEngine } from './shared-database/index.js';
@@ -2127,7 +2127,9 @@ async function recordServiceBindings(
     const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource).catch(() => undefined);
     const url = observed?.state === 'present' && typeof observed.value.uri === 'string' ? observed.value.uri
       : previous?.serviceId === resource && typeof previous.url === 'string' ? previous.url : undefined;
-    services[name] = { serviceId: resource, ...(url ? { url } : {}) };
+    const resourceUid = observed?.state === 'present' && typeof observed.value.uid === 'string' ? observed.value.uid
+      : member.type === 'noop' && previous?.serviceId === resource ? previous.resourceUid : undefined;
+    services[name] = { serviceId: resource, ...(url ? { url } : {}), ...(resourceUid ? { resourceUid } : {}) };
   }
   ctx.repos.environments.updatePlatformBindings(current.id, {
     engine: JSON.parse(JSON.stringify(engine)) as EngineBinding,
@@ -2193,6 +2195,27 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
   const releaseCommand = releaseCommandFor(environmentSpec!);
   const releaseJob = (context.environment.platformBindings as { engine?: EngineBinding }).engine?.releaseJob;
   if (releaseCommand && !releaseJob) return { blocked: 'The release-command job does not exist yet. Run hv_plan scope="infrastructure" and hv_apply first.' };
+  // Verify every destination before a paid build or a migration changes another workload.
+  // Keep the observed etag through the image update so a concurrent replacement cannot receive it.
+  const token = await context.adapter.engineAccessToken();
+  const reviewed = new Map<string, Record<string, any>>();
+  const bindings = context.environment.platformBindings.services as Record<string, { resourceUid?: string }> | undefined;
+  const targets = selected.map(name => ({ ...workloads.get(name)!, uid: bindings?.[name]?.resourceUid }));
+  if (releaseCommand && releaseJob) targets.push({ name: 'release', kind: 'jobs', resource: releaseJob, uid: undefined });
+  for (const target of targets) {
+    const { name, kind, resource } = target;
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(resource)) return { blocked: 'The bound Cloud Run workload name is invalid.' };
+    const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);
+    if (observed.state !== 'present') return { blocked: observed.state === 'unknown' ? observed.reason : `Cloud Run could not find the bound workload ${resource}.` };
+    const value = observed.value;
+    if (!value || value.name !== `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}` ||
+      typeof value.uid !== 'string' || !value.uid || typeof value.etag !== 'string' || !value.etag ||
+      (target.uid !== undefined && value.uid !== target.uid) || value.labels?.['managed-by'] !== 'hypervibe' ||
+      value.labels?.['hv-service'] !== gcpWorkloadLabel(name)) {
+      return { blocked: `Cloud Run could not verify the identity and ownership of the bound workload ${resource}.` };
+    }
+    reviewed.set(`${kind}/${resource}`, value);
+  }
   const primaryService = selected.find((name) => environmentSpec!.services[name]?.workloadKind === 'web' || environmentSpec!.services[name]?.workloadKind === undefined) ?? selected[0]!;
   const actions: PlanAction[] = [
     ...(releaseCommand ? [{
@@ -2227,7 +2250,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
     handler: async (action) => {
       const name = action.resource.name;
       if (action.metadata?.workloadKind === 'release-command') {
-        const outcome = await runReleaseCommand(context, params.project, spec, environmentName, name, String(action.metadata.resource), source, builtImages);
+        const outcome = await runReleaseCommand(context, params.project, spec, environmentName, name, String(action.metadata.resource), source, builtImages, reviewed.get(`jobs/${action.metadata.resource}`)!);
         return {
           success: outcome.status === 'released',
           message: outcome.message,
@@ -2237,7 +2260,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
         };
       }
       const result = await releaseOne(context, params.project, spec, environmentName, name, String(action.metadata?.resource), source,
-        (['jobs', 'workerPools'] as const).find((kind) => kind === action.metadata?.workloadKind) ?? 'services', builtImages);
+        (['jobs', 'workerPools'] as const).find((kind) => kind === action.metadata?.workloadKind) ?? 'services', builtImages, reviewed.get(`${action.metadata?.workloadKind}/${action.metadata?.resource}`)!);
       results.push(result);
       const data = { ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.url ? { url: result.url } : {}), ...(result.health ? { health: result.health } : {}) };
       if (result.status === 'released') return { success: true, message: result.message, data };
@@ -2345,19 +2368,19 @@ async function buildServiceImage(
  */
 async function runReleaseCommand(
   context: EngineContext, project: Project, spec: ProjectSpec, environmentName: string, primaryService: string,
-  job: string, source: ReleaseSource, builtImages: Map<string, { imageUri: string; logsUrl?: string }>
+  job: string, source: ReleaseSource, builtImages: Map<string, { imageUri: string; logsUrl?: string }>, reviewed: Record<string, any>
 ): Promise<JobRunResult> {
   const build = await buildServiceImage(context, project, spec, environmentName, primaryService, source, builtImages);
   if (!build.success) return { status: 'failed', message: build.error };
   const token = await context.adapter.engineAccessToken();
-  const updated = await releaseJobImage(token, context, job, build.imageUri);
+  const updated = await releaseJobImage(token, context, job, build.imageUri, reviewed);
   if (updated.status !== 'released') return updated;
   const environments = new EnvironmentRepository();
   const binding = (): EngineBinding => ((environments.findById(context.environment.id) ?? context.environment).platformBindings as { engine?: EngineBinding }).engine ?? {};
   return runCloudRunJobOnce(() => context.adapter.engineAccessToken(), context, job, build.imageUri, binding().releaseRun, (next) => {
     const { releaseRun: _previous, ...rest } = binding();
     environments.updatePlatformBindings(context.environment.id, { engine: { ...rest, ...(next ? { releaseRun: next } : {}) } });
-  });
+  }, { etag: updated.etag });
 }
 
 async function releaseOne(
@@ -2369,14 +2392,14 @@ async function releaseOne(
   resource: string,
   source: ReleaseSource,
   kind: WorkloadKind = 'services',
-  builtImages: Map<string, { imageUri: string; logsUrl?: string }> = new Map()
+  builtImages: Map<string, { imageUri: string; logsUrl?: string }>, reviewed: Record<string, any>
 ): Promise<EngineReleaseResult> {
   const serviceSpec = spec.environments[environmentName]!.services[name]!;
   const build = await buildServiceImage(context, project, spec, environmentName, name, source, builtImages);
   if (!build.success) return { service: name, status: 'failed', message: build.error, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}) };
   // Scheduled jobs keep their command in infrastructure; services and workers get theirs with the image.
   const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, build.imageUri, kind,
-    kind === 'jobs' ? undefined : { startCommand: serviceSpec.startCommand });
+    kind === 'jobs' ? undefined : { startCommand: serviceSpec.startCommand }, reviewed);
   const result: EngineReleaseResult = { service: name, imageUri: build.imageUri, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}), ...released };
   if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
     const path = serviceSpec.healthCheckPath ?? '/';

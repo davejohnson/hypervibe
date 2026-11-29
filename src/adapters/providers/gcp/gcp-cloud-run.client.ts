@@ -41,9 +41,9 @@ export async function googleErrorMessage(response: Response): Promise<string> {
 }
 
 /** Image-only, etag-guarded update of a scheduled job's task template; the next scheduled run uses it. */
-export async function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string): Promise<Pick<EngineReleaseResult, 'status' | 'message' | 'url'>> {
+export async function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string, reviewed?: Record<string, any>): Promise<Pick<EngineReleaseResult, 'status' | 'message' | 'url'> & { etag?: string }> {
   const url = `${API}/projects/${target.gcpProjectId}/locations/${target.region}/jobs/${resource}`;
-  const observed = await cloudRunGet(token, target.gcpProjectId, target.region, resource, 'jobs');
+  const observed = reviewed ? { state: 'present' as const, value: reviewed } : await cloudRunGet(token, target.gcpProjectId, target.region, resource, 'jobs');
   if (observed.state !== 'present') return { status: 'failed', message: observed.state === 'absent' ? `Job ${resource} does not exist.` : observed.reason };
   const containers = workloadContainers('jobs', observed.value).map((container) => ({ ...container }));
   if (containers.length !== 1) return { status: 'failed', message: `Job ${resource} must have exactly one container for an image release.` };
@@ -68,10 +68,10 @@ export async function releaseJobImage(token: string, target: CloudRunTarget, res
   if (!operation.done) return { status: 'unknown', message: `The job release for ${resource} did not finish in time.` };
   if (operation.error) return { status: 'failed', message: `Cloud Run could not update job ${resource}: ${operation.error.message ?? 'unknown error'}` };
   const after = await cloudRunGet(token, target.gcpProjectId, target.region, resource, 'jobs');
-  if (after.state !== 'present' || workloadContainers('jobs', after.value)[0]?.image !== imageUri) {
+  if (after.state !== 'present' || (reviewed && (after.value.uid !== reviewed.uid || !after.value.etag)) || workloadContainers('jobs', after.value)[0]?.image !== imageUri) {
     return { status: 'unknown', message: `Job ${resource} did not report the new image.` };
   }
-  return { status: 'released', message: `Released ${imageUri.split('@')[0]} to scheduled job ${resource}; its next run uses it.` };
+  return { status: 'released', etag: after.value.etag, message: `Released ${imageUri.split('@')[0]} to scheduled job ${resource}; its next run uses it.` };
 }
 
 /** The container command for a declared start command; undefined means the image's own. */
@@ -82,12 +82,12 @@ export function startCommandFields(startCommand: string | undefined): { command?
 export async function releaseImage(
   token: string, target: CloudRunTarget, resource: string, imageUri: string, kind: WorkloadKind = 'services',
   /** Services and workers: the declared start command travels with the image (absent: the image's own). */
-  start?: { startCommand: string | undefined },
+  start?: { startCommand: string | undefined }, reviewed?: Record<string, any>,
 ): Promise<Pick<EngineReleaseResult, 'status' | 'message' | 'url'>> {
-  if (kind === 'jobs') return releaseJobImage(token, target, resource, imageUri);
+  if (kind === 'jobs') return releaseJobImage(token, target, resource, imageUri, reviewed);
   // Services and worker pools share the template shape and the masked image PATCH.
   const url = `${API}/projects/${target.gcpProjectId}/locations/${target.region}/${kind}/${resource}`;
-  const observed = await cloudRunGet(token, target.gcpProjectId, target.region, resource, kind);
+  const observed = reviewed ? { state: 'present' as const, value: reviewed } : await cloudRunGet(token, target.gcpProjectId, target.region, resource, kind);
   if (observed.state !== 'present') {
     return { status: 'failed', message: observed.state === 'absent' ? `Service ${resource} does not exist. Re-run hv_plan scope="infrastructure".` : observed.reason };
   }
@@ -125,7 +125,7 @@ export async function releaseImage(
   if (!done) return { status: 'unknown', message: `The release of ${resource} did not finish in time. Check hv_status before retrying.` };
   if (error) return { status: 'failed', message: `Cloud Run could not roll out the new image: ${error.message ?? 'unknown error'}` };
   const after = await cloudRunGet(token, target.gcpProjectId, target.region, resource, kind);
-  if (after.state !== 'present') return { status: 'unknown', message: 'The release finished but the service could not be observed.' };
+  if (after.state !== 'present' || (reviewed && after.value.uid !== reviewed.uid)) return { status: 'unknown', message: 'The released workload identity could not be verified.' };
   const running = after.value.template?.containers?.[0]?.image;
   const ready = after.value.terminalCondition?.state === 'CONDITION_SUCCEEDED' && after.value.latestReadyRevision === after.value.latestCreatedRevision;
   if (running !== imageUri || !ready) return { status: 'unknown', message: 'The service did not report the new image as ready.' };
@@ -133,9 +133,9 @@ export async function releaseImage(
 }
 
 /** Starts one execution of a job. Attempted once: a thrown error means the outcome is unknown. */
-export function startCloudRunJob(token: string, target: CloudRunTarget, job: string): Promise<Response> {
+export function startCloudRunJob(token: string, target: CloudRunTarget, job: string, etag?: string): Promise<Response> {
   return fetch(`${API}/projects/${target.gcpProjectId}/locations/${target.region}/jobs/${job}:run`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ etag }),
   });
 }
 
@@ -165,7 +165,7 @@ const START_VISIBILITY_MS = 2 * 60_000;
 export async function runCloudRunJobOnce(
   token: () => Promise<string>, target: CloudRunTarget, job: string, imageUri: string,
   pending: PendingJobRun | undefined, save: (next: PendingJobRun | undefined) => void,
-  options: { pollMs?: number; deadlineMs?: number; now?: () => number } = {},
+  options: { pollMs?: number; deadlineMs?: number; now?: () => number; etag?: string } = {},
 ): Promise<JobRunResult> {
   const now = options.now ?? Date.now;
   const pollMs = options.pollMs ?? 5000;
@@ -240,7 +240,7 @@ export async function runCloudRunJobOnce(
   save(record);
   let started: Response;
   try {
-    started = await startCloudRunJob(await token(), target, job);
+    started = await startCloudRunJob(await token(), target, job, options.etag);
   } catch {
     return { status: 'unknown', message: 'Starting the release command had an unknown outcome. Run hv_deploy again: it looks for that run before starting another. No service was switched.' };
   }
