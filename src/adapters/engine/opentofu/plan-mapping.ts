@@ -1,3 +1,4 @@
+import { reviewedAccess } from './access-review.js';
 import {
   ENGINE_ACTION_TYPE,
   type EngineActionSegment,
@@ -91,7 +92,9 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
     }
     if (raw.mode === 'data' || action === 'read') continue;
     const paths = action === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
+    const access = reviewedAccess(raw.type, raw.change ?? {});
     changes.push({
+      ...(access.length ? { access } : {}),
       address: raw.address,
       type: raw.type,
       action,
@@ -170,6 +173,9 @@ export function translateEnginePlan(params: {
       && changes.some(change => ['create', 'update', 'import', 'replace'].includes(change.action))
       ? Object.fromEntries(changes.filter(change => change.action !== 'noop').map(change => [change.address, change.action]))
       : undefined;
+    const access = changes.flatMap(change => (change.access ?? []).map(fact => ({ ...fact, field: change.address + '.' + fact.field })));
+    const accessChanges = access.filter(fact => fact.from !== fact.to);
+    diff.push(...accessChanges);
     actions.push({
       id: actionId,
       type,
@@ -184,9 +190,9 @@ export function translateEnginePlan(params: {
         && params.configuration.resources[change.address]?.dataBearing) ? { dataBearing: true } : {}),
       ...(costChange || (mapping.billable && (dominant.action === 'create' || dominant.action === 'replace')) ? { billable: true } : {}),
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
-      ...(destructive || adopting || majorUpgrade || costChange || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
-      ...(type === 'noop' ? {} : {
-        metadata: { engineSegment: { ...params.segment, addresses: mutating, ...(operations ? { operations } : {}) } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
+      ...(destructive || adopting || majorUpgrade || costChange || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent') || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
+      ...(type === 'noop' ? (access.length ? { metadata: { access } } : {}) : {
+        metadata: { ...(access.length ? { access } : {}), engineSegment: { ...params.segment, addresses: mutating, ...(operations ? { operations } : {}) } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
       }),
     });
   }

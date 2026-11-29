@@ -3,7 +3,7 @@ import { localConnectionRoleInputs } from '../../../domain/services/connection-r
 import { z } from 'zod';
 import { createPublicKey } from 'node:crypto';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { readSendGridEmailLogs, SendGridLogsError, type SendGridEmailLogsInput } from './sendgrid-email-logs.js';
+import { readSendGridEmailLogs, readSendGridTraceReceipt, SendGridLogsError, type SendGridEmailLogsInput, type SendGridTraceLink } from './sendgrid-email-logs.js';
 
 const SENDGRID_API_URL = 'https://api.sendgrid.com/v3';
 
@@ -259,6 +259,11 @@ export class SendGridAdapter {
   async readEmailLogs(input: SendGridEmailLogsInput) {
     if (!this.credentials?.apiKey) throw new SendGridLogsError('access_denied');
     return readSendGridEmailLogs(this.credentials.apiKey, input);
+  }
+
+  async readTraceReceipt(link: SendGridTraceLink) {
+    if (!this.credentials?.apiKey) throw new SendGridLogsError('access_denied');
+    return readSendGridTraceReceipt(this.credentials.apiKey, link);
   }
 
   private async request<T>(

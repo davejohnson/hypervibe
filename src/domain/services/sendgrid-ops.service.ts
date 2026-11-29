@@ -12,6 +12,13 @@ import type { Project } from '../entities/project.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import { getProjectScopeHints } from './project-scope.js';
 
+export async function fetchSendGridTraceReceipt(project: Project, environment: Environment, reference: string, messageId: string, nonce: string) {
+  try {
+    const resolved = getSendGridAdapter(getProjectScopeHints(project));
+    if ('adapter' in resolved) return await resolved.adapter.readTraceReceipt({ project: project.name, environment: environment.name, reference, messageId, nonce });
+  } catch { /* Missing access and incomplete reads leave delivery unknown. */ }
+}
+
 const connectionRepo = new ConnectionRepository();
 
 function missingScopeGroups(permissions: SendGridPermissionAudit, requireWebhook = false): Record<string, string[]> {

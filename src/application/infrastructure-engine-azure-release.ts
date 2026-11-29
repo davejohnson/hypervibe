@@ -12,7 +12,7 @@ import { azureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { presentBuildTokenKey } from './engine-secrets.js';
 import { azureBuildTaskName } from '../adapters/providers/azure/azure-build-task.js';
-import { azureEnvironmentSecretStore, azureBinding, azureBindingToSave, azureResourceName, resolveAzureEngineContext, type AzureEngineContext } from './infrastructure-engine-azure.js';
+import { azureEnvironmentSecretStore, azureBinding, azureBindingToSave, azureImageWorkloads, resolveAzureEngineContext, type AzureEngineBinding, type AzureEngineContext } from './infrastructure-engine-azure.js';
 import { packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads, type LocalCommitSource } from './engine-release.js';
 import { releaseCommandFor, type EngineReleaseResult } from './infrastructure-engine.js';
 
@@ -74,20 +74,48 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
   const workloads = selectReleaseWorkloads(environmentSpec, params.services);
   if ('blocked' in workloads) return workloads;
   const { selected, startCommand } = workloads;
+  if (!selected.length) return { blocked: 'There are no Azure workloads to release in this environment.' };
   const source = await azureLocalSource(params.sourceDirectory, (repositoryDockerfile) => azureReleaseDockerfile({
     ...(repositoryDockerfile ? { repositoryDockerfile } : {}), ...(params.spec.runtime ? { runtime: params.spec.runtime as ProjectRuntime } : {}), ...(startCommand ? { startCommand } : {}),
   }));
   if ('blocked' in source) return source;
-  const group = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}`;
-  const idOf = (name: string) => `${group}/providers/Microsoft.App/${environmentSpec.services[name]!.workloadKind === 'cron' ? 'jobs' : 'containerApps'}/${azureResourceName(context.prefix, name, context.legacyNames)}`;
-  // Workloads exist only once an image does; until then this release only builds.
-  let firstImage = !azureBinding(context.environment).image;
-  if (!firstImage) {
-    const probe = await azureRest(context.tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${idOf(selected[0]!)}?${APPS_API}`);
-    if (probe.status === 404) firstImage = true;
-    else if (probe.status !== 200) return { blocked: `Hypervibe could not read ${selected[0]} on Azure (${azureError(probe)}); try again.` };
+  const targets = azureImageWorkloads(context, environmentSpec.services);
+  if (targets.blocked) return { blocked: targets.blocked };
+  const idOf = (name: string) => targets.desired[name]!.id;
+  const binding = azureBinding(context.environment);
+  const probe = (id: string) => azureRest(context.tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`);
+  const othersAbsent = async (included: string[]) => {
+    const includedIds = new Set(included.map(idOf));
+    for (const id of targets.known.keys()) {
+      if (includedIds.has(id)) continue;
+      const observed = await probe(id).catch(() => undefined);
+      if (observed?.status !== 404) return false;
+    }
+    return true;
+  };
+  if (selected.some(name => targets.known.get(idOf(name))?.kind !== targets.desired[name]!.kind)) {
+    return { blocked: 'A selected Azure workload has changed kind. Apply its infrastructure plan before deploying.' };
   }
-  return runLocalCommitRelease(params, source, selected, {
+  const first = await probe(idOf(selected[0]!));
+  if (first.status !== 200 && first.status !== 404) return { blocked: `Hypervibe could not read ${selected[0]} on Azure (${azureError(first)}); try again.` };
+  const firstImage = first.status === 404;
+  if (firstImage) {
+    // An absent selected service does not make an existing environment a first-image build.
+    if (binding.imageEvidence === 'release' || binding.imageEvidence === 'bootstrap') return { blocked: `${selected[0]} does not exist. Run hv_plan scope="infrastructure" and hv_apply to create the workload from the saved image.` };
+    if (binding.imageEvidence === 'unverified' && binding.imageCommit === source.commitSha) return { blocked: 'The saved image failed verification. Select a corrected commit before building a new first image.' };
+    if (!await othersAbsent([selected[0]!])) return { blocked: 'Azure did not confirm that all workloads are absent. Run hv_deploy selecting the existing services before creating the missing workloads.' };
+  }
+  const save = (patch: (previous: AzureEngineBinding) => Partial<AzureEngineBinding>) => {
+    const current = ctx.repos.environments.findById(context.environment.id)!;
+    const previous = azureBindingToSave(current);
+    ctx.repos.environments.updatePlatformBindings(current.id, { azure: { ...previous, kind: 'opentofu', ...patch(previous) } });
+  };
+  if (!firstImage && binding.image && binding.imageEvidence !== 'release' && selected.some(name => (environmentSpec.services[name]!.workloadKind ?? 'web') === 'web'
+    && binding.verifiedWebReleases?.[name]?.image !== binding.image)) {
+    // Older installations saved a build before rollout. Fence that seed even when today's candidate is different.
+    save(() => ({ imageEvidence: 'unverified' }));
+  }
+  const released = await runLocalCommitRelease(params, source, selected, {
     cloudName: 'Azure', provider: 'azure', environmentId: context.environment.id, buildPhrase: 'with ACR Tasks', firstImage, createdNoun: 'workloads',
     resourceOf: idOf,
     build: (packaged) => {
@@ -97,11 +125,25 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
       return buildWithAcrTasks(context.tokens, { ...task, source: packaged });
     },
     recordImage: (image, packaged) => {
-      const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-      ctx.repos.environments.updatePlatformBindings(current.id, { azure: { ...azureBindingToSave(current), kind: 'opentofu', image, imageCommit: packaged.commitSha } });
+      if (firstImage) save(() => ({ image, imageCommit: packaged.commitSha, imageEvidence: 'bootstrap' }));
     },
-    releaseWorkload: ({ name, kind, resource, image }) => kind === 'cron'
-      ? releaseAzureJob(context.tokens, { id: resource, name, image })
-      : releaseAzureApp(context.tokens, { id: resource, name, image, web: kind === 'web', strictHealth: strictHealthCheck(environmentSpec.services[name]!), ...(environmentSpec.services[name]!.healthCheckPath ? { healthCheckPath: environmentSpec.services[name]!.healthCheckPath } : {}) }),
+    releaseWorkload: async ({ name, kind, resource, image }) => {
+      if (kind === 'cron') return releaseAzureJob(context.tokens, { id: resource, name, image });
+      const result = await releaseAzureApp(context.tokens, { id: resource, name, image, web: kind === 'web',
+        healthCheckPath: environmentSpec.services[name]!.healthCheckPath, strictHealth: strictHealthCheck(environmentSpec.services[name]!),
+        originalHostname: binding.verifiedWebReleases?.[name]?.hostname ?? targets.known.get(resource)?.originalHostname });
+      const revision = result.observedServing;
+      if (result.status === 'released' && revision) save(previous => ({
+        verifiedWebReleases: { ...previous.verifiedWebReleases, [name]: { ...revision, commit: source.commitSha } },
+      }));
+      return result;
+    },
   });
+  // This image initializes *new* workloads. A partial release must not advance the whole environment.
+  if (!firstImage && 'results' in released
+    && released.results.length === selected.length && released.results.every(result => result.status === 'released' && result.imageUri === released.results[0]?.imageUri)) {
+    const image = released.results[0]?.imageUri;
+    if (image && await othersAbsent(selected)) save(() => ({ image, imageCommit: source.commitSha, imageEvidence: 'release' }));
+  }
+  return released;
 }

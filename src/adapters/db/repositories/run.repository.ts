@@ -259,6 +259,26 @@ export class RunRepository {
     return rows.map((row) => this.mapRow(row));
   }
 
+  infrastructureAccessHistory(projectId: string, environmentId: string, environmentName: string) {
+    const db = getDb();
+    const scope = `p.type = 'plan' AND p.project_id = ? AND p.environment_id = ?
+      AND json_extract(p.plan, '$.scope') = 'infrastructure-engine'
+      AND json_extract(p.plan, '$.environmentName') = ?`;
+    const args = [projectId, environmentId, environmentName];
+    const plan = db.prepare(`SELECT p.id FROM runs p WHERE ${scope}
+      ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1`).get(...args) as { id: string } | undefined;
+    const apply = db.prepare(`SELECT a.* FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+      AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+      WHERE a.type = 'apply' AND ${scope} AND (? = 0 OR a.status = 'succeeded')
+      ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`);
+    const attempt = (successful: boolean) => {
+      const row = apply.get(...args, Number(successful)) as Record<string, unknown> | undefined;
+      return row && this.mapRow(row);
+    };
+    const latest = attempt(false);
+    return { planId: plan?.id, latest, successful: latest?.status === 'succeeded' ? latest : attempt(true) };
+  }
+
   findSuccessfulApplyForStep(projectId: string, environmentId: string, step: string): Run | null {
     const row = getDb().prepare(`
       SELECT runs.* FROM runs WHERE project_id = ? AND environment_id = ?
@@ -294,6 +314,28 @@ export class RunRepository {
     const db = getDb();
     const rows = db.prepare('SELECT * FROM runs WHERE status = ? ORDER BY created_at DESC').all(status) as Record<string, unknown>[];
     return rows.map((row) => this.mapRow(row));
+  }
+
+  /** Complete a submitted owner-vault setup after the cloud independently confirms the exact destination and access. */
+  confirmPendingOwnerVault(projectId: string, environmentId: string, configDigest: string, ownerId: string, nativeId: string): void {
+    const db = getDb();
+    db.transaction(() => {
+      const pending = db.prepare(`SELECT a.id FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+        AND a.environment_id = p.environment_id AND a.project_id = p.project_id
+        WHERE a.type = 'apply' AND a.status = 'pending' AND a.project_id = ? AND a.environment_id = ?
+        AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'owner-vault'
+        AND json_extract(p.plan, '$.engine.ownerVault.configurationDigest') = ?
+        AND json_extract(p.plan, '$.engine.ownerVault.ownerId') = ?
+        AND EXISTS (SELECT 1 FROM json_each(a.receipts) WHERE json_extract(value,'$.step') = 'owner-state:setup-vault'
+          AND json_extract(value,'$.status') = 'pending'
+          AND json_extract(value,'$.result.engineSegment') = 'opentofu:' || json_extract(p.plan,'$.engine.ownerVault.planId'))`)
+        .all(projectId, environmentId, configDigest, ownerId) as Array<{ id: string }>;
+      for (const row of pending) {
+        this.addReceipt(row.id, { step: 'owner-state:verify-vault', status: 'success', timestamp: new Date().toISOString(),
+          result: { nativeId, message: 'The cloud confirmed the submitted owner storage and its access.' } });
+        this.updateStatus(row.id, 'succeeded');
+      }
+    }).immediate();
   }
 
   updateStatus(id: string, status: RunStatus, error?: string): Run | null {

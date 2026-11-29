@@ -2,9 +2,23 @@
   "gcp": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -52,9 +66,23 @@
   "gcpNoWorkers": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -71,9 +99,23 @@
   "aws": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -91,9 +133,23 @@
   "azure": {
     "ok": true,
     "data": {
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",

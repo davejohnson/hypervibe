@@ -1,3 +1,4 @@
+import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
 import { CLOUD_RUN_RESERVED_ENV, type GcpStorageEnv, type GcpS3StorageEnv } from '../../../../domain/services/gcp-runtime-env.js';
 import type {
@@ -106,6 +107,10 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
+  spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
+  budgetDisplayName?: string;
+  labelForBillingExport?: true;
   projectId: string;
   region: string;
   services: GcpCloudRunServiceInput[];
@@ -391,7 +396,8 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     ingress: isWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
     // Hypervibe's approval gate governs deletion; provider-side protection would block approved teardown.
     deletion_protection: false,
-    labels: { 'managed-by': 'hypervibe', 'hv-service': engineKey(service.logicalName).replace(/_/g, '-') },
+    labels: { 'managed-by': 'hypervibe', 'hv-service': engineKey(service.logicalName).replace(/_/g, '-'),
+      ...((input.spendWarning || input.labelForBillingExport) && input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
     template: [{
       service_account: service.runtimeServiceAccountEmail,
       ...(configureScaling ? { scaling: [{
@@ -528,6 +534,13 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   const services: Record<string, unknown> = {};
   const iam: Record<string, unknown> = {};
   const resources: Record<string, EngineResourceMapping> = {};
+  const warning = input.spendWarning;
+  if (warning || input.retireSpendWarning) {
+    const budget = budgetMapping(warning, 'in the billing account currency');
+    resources['google_billing_budget.environment'] = budget;
+    resources['google_monitoring_notification_channel.budget_owner'] = budget;
+  }
+  if (warning && !input.environmentId) throw new Error('The monthly warning requires an environment identity.');
   const seen = new Set<string>();
   const connection = input.workloadDatabase?.connection ?? dedicatedDatabaseConnection(input.projectId, input.database) ?? input.databaseConnection;
   const onDemand = input.services.some((service) => service.workload === 'worker' && service.pendingWorkQuery);
@@ -808,6 +821,22 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     ...(Object.keys(imports).length ? { imports } : {}),
     files: {
       ...(Object.keys(imports).length ? { 'imports.tf.json': { import: Object.entries(imports).map(([to, id]) => ({ to, id })) } } : {}),
+      ...(warning ? { 'budget.tf.json': {
+        data: { google_project: { budget_scope: { project_id: input.projectId } } },
+        resource: {
+          google_monitoring_notification_channel: { budget_owner: { project: input.projectId, display_name: input.budgetDisplayName ?? `Hypervibe budget ${input.environmentId}`,
+            type: 'email', labels: { email_address: warning.ownerEmail } } },
+          google_billing_budget: { environment: {
+            billing_account: '${data.google_project.budget_scope.billing_account}', display_name: input.budgetDisplayName ?? `Hypervibe ${input.environmentId}`,
+            lifecycle: [{ precondition: [{ condition: '${try(length(data.google_project.budget_scope.billing_account), 0) > 0}',
+              error_message: 'The linked Google billing account could not be verified. Review billing access for this project.' }] }],
+            budget_filter: [{ projects: ['projects/${data.google_project.budget_scope.number}'], labels: { 'hv-environment': input.environmentId!.toLowerCase() }, calendar_period: 'MONTH' }],
+            amount: [{ specified_amount: [{ units: String(warning.monthlyAmount) }] }],
+            threshold_rules: [{ threshold_percent: 1, spend_basis: 'CURRENT_SPEND' }, { threshold_percent: 1, spend_basis: 'FORECASTED_SPEND' }],
+            all_updates_rule: [{ monitoring_notification_channels: ['${google_monitoring_notification_channel.budget_owner.id}'], disable_default_iam_recipients: true }],
+          } },
+        },
+      } } : {}),
       'secrets.tf.json': Object.keys(secretContainers).length ? { resource: { google_secret_manager_secret: secretContainers,
         ...(Object.keys(runtimeGrants).length ? { google_secret_manager_secret_iam_member: runtimeGrants } : {}) } } : {},
       'provider.tf.json': { provider: { google: [{ project: input.projectId, region: input.region }] } },

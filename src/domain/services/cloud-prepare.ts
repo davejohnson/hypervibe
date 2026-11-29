@@ -307,3 +307,17 @@ function asStringArray(value: unknown): string[] {
     ? value.filter((entry): entry is string => typeof entry === 'string')
     : [];
 }
+
+export const BUDGET_APIS = ['billingbudgets.googleapis.com', 'cloudbilling.googleapis.com', 'monitoring.googleapis.com'];
+export const BUDGET_PERMISSIONS = [
+  'billing.resourcebudgets.read', 'billing.resourcebudgets.write', 'resourcemanager.projects.get',
+  'monitoring.notificationChannels.get', 'monitoring.notificationChannels.list', 'monitoring.notificationChannels.create',
+  'monitoring.notificationChannels.update', 'monitoring.notificationChannels.delete',
+  'monitoring.notificationChannelDescriptors.get', 'monitoring.notificationChannelDescriptors.list',
+];
+export const environmentBudgetRole = (projectId: string) => `projects/${projectId}/roles/hypervibeEnvironmentBudgets`;
+export function isCloudPreparedForBudgets(project: Pick<Project, 'policies'> | null | undefined, environmentProjectId?: string): boolean {
+  const record = project && getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  return Boolean(record?.gcpProjectId && record.requiredRoles.includes(environmentBudgetRole(record.gcpProjectId))
+    && BUDGET_APIS.every(api => record.requiredApis.includes(api)));
+}

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
+import { retirementStatus } from '../application/retirement-status.js';
 import { migrateEnvironment } from '../application/migrate.js';
 import { commandError, commandSuccess, wrapCommandHandler } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -16,6 +17,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
     'Inspect a supported private PostgreSQL source before choosing or preparing a cloud destination, or guide a migration between named environments. A new migration destination defaults to Google Cloud. An existing AWS destination supports runtime settings only. Guided migration to Azure is unavailable. For the Google Cloud migration, review each request for access, infrastructure, runtime settings and data copying. The source keeps serving during preparation. Private source data is copied by a temporary job in the Google Cloud project, built and tested offline and not yet run on a live migration: the access that job needs to the source (a signed link to the database export, a source database URL, the access keys of a source bucket) is held in a temporary secret in that project while the job runs, which the app there could read, and is deleted when the job ends. A fresh comparison of a private source database after the copy is not available. Resume pending work with the same plan. After a verified copy, use refreshData to request a new copy, verifyOnly to compare the data or cutover to review moving traffic.',
     {
       project: projectField,
+      retirementStatus: z.boolean().optional().describe('Read the dependencies that still need the source. Use only with project, from and to.'),
       from: z.string().min(1).describe('Source environment name, for example "staging".'),
       to: z.string().min(1).describe('Destination environment name. Source inspection binds its receipt to this name and does not access or create the destination.'),
       gcpProjectId: z.string().regex(GCP_PROJECT_ID_PATTERN).optional().describe('Google Cloud project ID for a new target environment. Saved on the target for subsequent calls. Omit to use the repository connection.'),
@@ -36,7 +38,13 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       verifyOnly: z.boolean().optional().describe('Read-only: compare the source and the copy (row counts, per-table content checksums and downloaded file contents) without copying or releasing anything. Returns verified, differs, or blocked when required access or verification jobs are unavailable.'),
       refreshData: z.boolean().optional().describe('true only after the user approved copying the data again over an earlier verified copy. Without it, a re-run releases using the existing copy.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, from, to, gcpProjectId, region, domain, billingAccountName, gcpSetupPlanId, browserAccess, approveAccess, planId, confirmActions, inspectSource, importSecrets, copyData, refreshData, verifyOnly, cutover, confirmCutover, backupReviewId }) => {
+    wrapCommandHandler(async (input) => {
+      if (input.retirementStatus) {
+        const { project, from, to, retirementStatus: _inspect, ...other } = input;
+        if (Object.values(other).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
+        return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project, readOnly: true }), from, to));
+      }
+      const { project: projectRef, from, to, gcpProjectId, region, domain, billingAccountName, gcpSetupPlanId, browserAccess, approveAccess, planId, confirmActions, inspectSource, importSecrets, copyData, refreshData, verifyOnly, cutover, confirmCutover, backupReviewId } = input;
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
       if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
         return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');

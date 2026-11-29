@@ -24,9 +24,10 @@ const stop = (message: string): never => { throw new DomainHandoffBlocked(messag
 const blocked = (error: unknown) => ({ blocked: [error instanceof DomainHandoffBlocked || typeof error === 'string' ? String(error instanceof Error ? error.message : error)
   : 'The hostname transfer could not verify its saved identities or provider observations. Preserve the live route.'] });
 
-async function verifyRoute(params: Params, target: Environment, edge: HandoffReview['edge']) {
+export async function verifyRoute(params: Params, target: Environment, edge: HandoffReview['edge'],
+  route = params.spec.environments[target.name]?.edgeDomain) {
   const spec = params.spec.environments[target.name]!;
-  const route = spec.edgeDomain!;
+  if (!route) return stop('The target route is unknown.');
   const observed = await observeEngineDomainOrigin(params.project, target, spec, route.hostname, route.service);
   if (!observed.target || observed.target.targetFingerprint !== edge.targetFingerprint || observed.target.origin !== edge.origin) {
     stop('The exact target web service or its provider HTTPS endpoint has changed or is unavailable.');

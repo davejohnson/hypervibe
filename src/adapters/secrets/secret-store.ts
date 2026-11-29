@@ -1,4 +1,5 @@
 import sodium from 'sodium-native';
+import { assertNewLocalKeyIsSafe } from './local-key-recovery.js';
 import fs from 'fs';
 import path from 'path';
 import { createHmac, randomUUID, type Hmac } from 'crypto';
@@ -137,21 +138,12 @@ export class SecretStore {
       return this.readStoredKey();
     }
 
+    assertNewLocalKeyIsSafe(this.dataDir);
     const key = Buffer.alloc(sodium.crypto_secretbox_KEYBYTES);
     sodium.randombytes_buf(key);
     if (!this.publishNewKey(key)) {
       key.fill(0);
       return this.readStoredKey();
-    }
-
-    // A fresh key alongside an existing database means previously encrypted
-    // data (connections, component bindings) can never be decrypted again.
-    if (fs.existsSync(path.join(this.dataDir, 'hypervibe.db'))) {
-      console.error(
-        `[hypervibe] WARNING: ${this.keyFile} was missing but ${this.dataDir}/hypervibe.db exists. `
-        + 'A new encryption key was generated: previously encrypted connections and bindings are unrecoverable. '
-        + 'Restore .secret-key from backup (or set HYPERVIBE_SECRET_KEY) and restart, or reconnect providers with hv_connections.'
-      );
     }
 
     return key;
@@ -266,3 +258,5 @@ export class SecretStore {
 export function getSecretStore(): SecretStore {
   return SecretStore.getInstance();
 }
+
+export { deriveProjectSecret, managedSecretDomain, databasePasswordDomain } from './project-derivation.js';

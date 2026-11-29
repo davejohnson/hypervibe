@@ -1,3 +1,4 @@
+import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAzureMonitoring, addAzureSharedDatabaseMonitoring } from './azure-monitoring.config.js';
 import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
 import { azureCiRegistry, azureSelectedBuildRegistry, type AzureBuildRegistry } from '../azure-ci-registry.js';
@@ -53,6 +54,8 @@ export const azureAppsEnvironmentName = (sharedPrefix: string): string => `${sha
 export const AZURE_NETWORK = { space: '10.61.0.0/16', apps: '10.61.0.0/23', endpoints: '10.61.2.0/27' } as const;
 
 export interface AzureEngineInput extends AzurePlacement {
+  spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
   observation?: ObserverFederation & { workspaceResourceId: string };
   monitoring?: { project: string; postgresServerId?: string };
@@ -532,6 +535,17 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   if (input.observation || input.previousObserverServices) {
     addAzureObserverConfiguration(input, files, resources);
   }
+  const warning = input.spendWarning;
+  if (warning || input.retireSpendWarning) resources['azurerm_consumption_budget_resource_group.environment'] = budgetMapping(warning, 'in the billing account currency');
+  if (warning) files['budget.tf.json'] = { resource: { azurerm_consumption_budget_resource_group: { environment: {
+    resource_group_id: `/subscriptions/${input.subscriptionId}/resourceGroups/${input.resourceGroup}`, name: environmentBudgetName(input.prefix, input.environmentId),
+    amount: warning.monthlyAmount, time_grain: 'Monthly',
+    // Azure requires the first of this month on creation. Preserve the original start on later plans.
+    time_period: [{ start_date: '${formatdate("YYYY-MM", plantimestamp())}-01T00:00:00Z' }], lifecycle: [{ ignore_changes: ['time_period'] }],
+    filter: [{ tag: [{ name: 'hv-environment', values: [input.environmentId.toLowerCase()] }] }],
+    notification: ['Actual', 'Forecasted'].map(threshold_type => ({ threshold_type, threshold: 100,
+      operator: 'GreaterThanOrEqualTo', contact_emails: [warning.ownerEmail], enabled: true })),
+  } } } };
   if (input.monitoring || input.observation || input.previousObserverServices) addAzureMonitoring(input, files, resources);
 
   files['outputs.tf.json'] = { output: {

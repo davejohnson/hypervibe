@@ -7965,15 +7965,19 @@ export class RailwayAdapter implements
         return { serviceId, workloadKind, wasRunning: false, state: 'unknown', reason: 'maintenance_workload_missing' };
       }
       const deploymentStatus = details.latestDeployment?.status;
-      const suspended = !details.latestDeployment
-        || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? '');
-      const running = ['SUCCESS', 'SLEEPING'].includes(deploymentStatus ?? '');
+      const active = details.activeDeployments;
+      const suspended = active?.length === 0 && !details.cronSchedule
+        && (details.latestDeployment === null || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? ''));
+      // Only one exact, ready deployment can be snapshotted for a later pause or resume.
+      const running = active?.length === 1 && active[0]?.id === details.latestDeployment?.id
+        && ['SUCCESS', 'SLEEPING'].includes(deploymentStatus ?? '');
       return {
         serviceId,
         environmentId: bindings.environmentId,
         workloadKind,
         wasRunning: running,
         state: suspended ? 'suspended' : running ? 'running' : 'unknown',
+        activeDeploymentCount: active?.length,
         deploymentId: details.latestDeployment?.id,
         deploymentStatus,
         numReplicas: details.numReplicas,
@@ -7991,10 +7995,13 @@ export class RailwayAdapter implements
   ): Promise<Receipt> {
     if (!this.client) throw new Error('Not connected. Call connect() first.');
     const current = await this.observeMaintenanceWorkload(environment, expected.serviceId, expected.workloadKind);
+    if (expected.environmentId && expected.environmentId !== current.environmentId) {
+      return { success: false, message: 'Railway workload was not suspended', error: 'The reviewed environment changed.' };
+    }
     if (current.state === 'suspended') {
       return { success: true, message: `Railway workload ${expected.serviceId} is already suspended`, data: { applied: 0, skipped: 1 } };
     }
-    if (current.state !== 'running' || !current.environmentId || !current.deploymentId) {
+    if (current.state !== 'running' || !current.environmentId || !current.deploymentId || current.deploymentId !== expected.deploymentId) {
       return { success: false, message: 'Railway workload was not suspended', error: 'The exact bound workload deployment could not be verified.' };
     }
     try {

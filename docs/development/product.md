@@ -61,6 +61,7 @@ CLI/MCP explanations, approvals and errors:
 - **Have the agent do routine work.** Infer safe defaults from the repository,
   reuse verified access within its authorized scope and ask only for information
   or consent the person must supply. Missing automation is a product gap.
+  Return the app’s status promptly when an optional service such as billing is slow.
 - **Use familiar words and focused choices.** Say “app's API key” instead of
   “credential request.” Give each step one primary action. Put IDs, exact IAM
   permissions and internal stages in optional details unless needed for consent.

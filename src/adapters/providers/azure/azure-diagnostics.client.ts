@@ -73,10 +73,14 @@ export class AzureWorkloadDiagnostics {
       const config = record(record(record(env?.properties).appLogsConfiguration).logAnalyticsConfiguration);
       if (config.customerId !== b.workspaceId) throw new Error('Azure did not confirm the bound Log Analytics workspace.');
       const scope = 'https://api.loganalytics.io/.default'; const token = await this.tokens.get(scope); this.secrets.push(token);
-      // The project's testing environments share this workspace, so the query names the
-      // exact workload. The GET above proves its native name; it is never a discovery/adoption fallback.
-      const name = b.serviceId.split('/').at(-1)!; const limit = Math.max(1, Math.min(500, request.limit));
-      const query = `ContainerAppConsoleLogs_CL | where ${b.resourceType === 'container-job' ? 'ContainerJobName_s' : 'ContainerAppName_s'} == '${name}' | top ${limit} by TimeGenerated desc | project TimeGenerated, Message=Log_s, Severity=tostring(column_ifexists('LogLevel_s', ''))`;
+      // A workspace may receive the same native workload name from several Azure environments.
+      const name = b.serviceId.split('/').at(-1)!;
+      const environmentName = b.managedEnvironmentId!.split('/').at(-1)!;
+      const limit = Math.max(1, Math.min(500, request.limit));
+      const workload = b.resourceType === 'container-job' ? 'ContainerJobName_s' : 'ContainerAppName_s';
+      const query = ['ContainerAppConsoleLogs_CL', `where EnvironmentName_s == '${environmentName}' and ${workload} == '${name}'`,
+        `where _ResourceId in~ ('${b.managedEnvironmentId}', '${b.serviceId}')`, `top ${limit} by TimeGenerated desc`,
+        "project TimeGenerated, Message=Log_s, Severity=tostring(column_ifexists('LogLevel_s', ''))"].join(' | ');
       const until = new Date().toISOString(); const since = new Date(Date.parse(until) - 24 * 60 * 60_000).toISOString();
       const response = await this.tokens.fetchImpl(`https://api.loganalytics.azure.com/v1/workspaces/${b.workspaceId}/query`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ query, timespan: `${since}/${until}` }), signal: AbortSignal.timeout(30_000) });
       const body = await response.json() as { error?: unknown; tables?: Array<{ name?: string; columns?: Array<{ name: string }>; rows?: unknown[][] }> };

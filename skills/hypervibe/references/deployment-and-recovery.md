@@ -55,6 +55,17 @@ the one already running. Do not push a commit, re-run a provider deployment or u
 a provider console to force a restart. If the deploy workflow needs a sync first,
 the tools say so: complete that reviewed `hv_plan`/`hv_apply` before dispatching.
 
+For a manual AWS deployment with one public stateless web service, an owner can
+declare `deploy.statelessRollback: true` and a public readiness route. When the
+owner asks to roll back, use `hv_runs` for that project and environment. Inspect
+the earlier successful apply with `action: "get"`, then preview its run ID with
+`hv_rollback action="preview" toRunId=…`. Describe the release and time in the
+approval. If several releases match, ask which one the owner meant. Execution
+checks the exact service, image,
+startup settings and the same public readiness endpoint. Stateful apps, historic
+runs without this evidence and changed runtime contracts remain blocked. The
+path has offline coverage; a live AWS restore is still outstanding.
+
 Ordinary deployment does not require backup setup, an archive bucket or fresh
 recovery evidence. Read backup coverage through `hv_status` or an explicit backup
 plan; ordinary plans do not run recurring-backup health checks or read recovery
@@ -212,6 +223,8 @@ observer command before enrolling an application.
 
 ## Diagnose, inspect, and adopt
 
+Before retiring a Railway source after a Google Cloud move, use `hv_migrate retirementStatus=true` with the project, source and target names. Report remaining source dependencies and checks the owner needs to resolve.
+
 Use `hv_status`, `hv_health`, `hv_logs`, `hv_ci_status`, or the appropriate current
 read-only capability for the user's question. Preserve known public URLs and
 their environment/source even when DNS is unmanaged. Do not infer a domain or
@@ -227,6 +240,8 @@ Use `hv_import` only when the user explicitly wants to adopt existing provider
 infrastructure. Present the exact observed resources and mappings, then use its
 required confirmation. Do not use import as a repair shortcut that replaces
 accepted desired state, or as a way to perform read-only discovery.
+
+When the app supplies a support reference, use `hv_logs source="request"` with its exact project, environment and reference. Use `verifyReceipt=true` to check a linked SendGrid message. Report the last observed step, app-reported delivery and provider-confirmed delivery separately. The [request marker format](https://github.com/davejohnson/hypervibe/blob/main/docs/engine-diagnostics.md#trace-a-customer-request) explains how to carry the reference through queued work and link a receipt.
 
 Keep diagnostics value-free. Configuration-key presence does not prove active
 usage, credential validity, monitoring access, or runtime health. A successful

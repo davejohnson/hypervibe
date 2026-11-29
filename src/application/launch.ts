@@ -1,3 +1,5 @@
+import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
+export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { effectiveBranchCiAutoDeploy } from '../domain/spec/spec.schema.js';
@@ -7,6 +9,7 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, collectOutsideKeys } from './engine-secrets.js';
+import { accessChangesForApproval, ownerAccessReview } from './owner-access-review.js';
 import { isNetworkError } from '../utils/fetch-retry.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec, EnvironmentSpec } from '../domain/spec/spec.schema.js';
@@ -37,14 +40,13 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import {
   applyInfrastructureEngine,
   gcpUnboundStateConflict,
   observeStorageS3Access,
   ENGINE_PLAN_SCOPE,
   type InfrastructurePlanResult,
-  isEngineManaged,
   planInfrastructureEngine,
   releaseCommandFor,
   releaseEngineServices,
@@ -66,7 +68,8 @@ export type LaunchResult =
   | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
   | { status: 'needs_connection'; provider: string; url?: string; message: string }
-  | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[] }
+  | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[]; costReview?: EnvironmentCostReview }
+    & ReturnType<typeof accessChangesForApproval>
   | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
   /** Returned only when a caller asked to stop after a phase (for example migration). */
@@ -75,90 +78,9 @@ export type LaunchResult =
   | { status: 'live'; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: { path: string; changed: boolean; branch: string } };
 
-export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
+export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
 export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
-
-export interface CostLine { item: string; estimate: string }
-
-/** Approximate list prices for an AWS testing environment (us-east-1). Never a quote. */
-export function estimateAwsMonthlyCost(environment: EnvironmentSpec): CostLine[] {
-  const lines: CostLine[] = [];
-  const workloads = Object.values(environment.services);
-  const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
-  if (web) lines.push({ item: `${web} web service(s) on Fargate, always running`, estimate: 'about $15 a month each (a quarter CPU, 1 GB and a public address), plus about $25 a month for one load balancer shared by every web service in the AWS account' });
-  for (const [name, service] of Object.entries(environment.services)) {
-    if (service.workloadKind !== 'worker') continue;
-    if (service.workerPaused) lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute after all its tasks stop' });
-    else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: '$0 for worker compute while idle, about 1–2 cents per hour while working' });
-    else lines.push({ item: `Worker ${name} (always on)`, estimate: 'one Fargate task running around the clock at about 1–2 cents per hour' });
-  }
-  const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
-  if (cron) lines.push({ item: `${cron} scheduled job(s) on Fargate`, estimate: '$0 between runs; a few cents a month for short runs' });
-  if (environment.database) lines.push({ item: 'Aurora Serverless Postgres that pauses when idle', estimate: '$0 compute while paused, plus about $0.10 per GB stored per month; about 6–12 cents per hour while in use' });
-  const buckets = Object.keys(environment.storage ?? {}).length;
-  if (buckets) lines.push({ item: `${buckets} S3 bucket(s)`, estimate: 'about $0.023 per GB stored per month' });
-  lines.push({ item: 'Image registry, builds, settings, logs', estimate: 'usually under $1 per month' });
-  return lines;
-}
-
-/** Approximate list prices for an Azure testing environment (East US 2). Never a quote. */
-export function estimateAzureMonthlyCost(environment: EnvironmentSpec): CostLine[] {
-  const lines: CostLine[] = [];
-  const workloads = Object.values(environment.services);
-  const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
-  if (web) lines.push({ item: `${web} Container App(s) that scale to zero`, estimate: '$0 while idle; the first 2 million requests and 180,000 vCPU-seconds a month are free, then about $0.40 per million requests plus CPU time' });
-  for (const [name, service] of Object.entries(environment.services)) {
-    if (service.workloadKind !== 'worker') continue;
-    if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: '$0 for worker compute at zero replicas, about 3 cents per hour while working (0.25 vCPU)' });
-    else lines.push({ item: `Worker ${name} (always on)`, estimate: 'one replica running around the clock, subject to Container Apps active and idle rates and the monthly free grant' });
-  }
-  const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
-  if (cron) lines.push({ item: `${cron} scheduled job(s)`, estimate: '$0 between runs; a few cents a month for short runs' });
-  lines.push({ item: 'Private network for the apps (load balancer and two public addresses), shared by all of the project\'s testing environments', estimate: 'about $26 per month for the project' });
-  if (environment.database) lines.push({ item: 'Postgres (Burstable B1ms, 32 GB) that the internet cannot reach, shared by all of the project\'s testing environments', estimate: 'about $24 per month for the project, including its private endpoint' });
-  lines.push({ item: 'Container Registry (Basic), shared by the project', estimate: 'about $5 per month for the project' });
-  if (environment.deploy?.strategy === 'branch') lines.push({ item: 'Dedicated Container Registry (Basic) for this CI environment', estimate: 'an additional registry charge; shown in the reviewed infrastructure plan' });
-  const buckets = Object.keys(environment.storage ?? {}).length;
-  if (buckets) lines.push({ item: `${buckets} Blob storage container(s)`, estimate: 'about $0.02 per GB stored per month' });
-  lines.push({ item: 'Key Vault, logs, image builds', estimate: 'usually under $1 per month' });
-  return lines;
-}
-
-/** Approximate list prices for the resources this path creates (us-central1). Never a quote. */
-export function estimateMonthlyCost(environment: EnvironmentSpec): CostLine[] {
-  const lines: CostLine[] = [];
-  const services = Object.values(environment.services).filter((service) => service.workloadKind !== 'worker').length;
-  if (services) lines.push({ item: `${services} Cloud Run service(s)`, estimate: '$0 while idle; roughly $0.40 per million requests plus CPU time while serving' });
-  // Workers run one always-on instance (us-central1 instance pricing: ~$0.0000180/vCPU-s, ~$0.0000020/GiB-s).
-  for (const [name, service] of Object.entries(environment.services)) {
-    if (service.workloadKind !== 'worker') continue;
-    if (service.workerPaused) {
-      lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute while paused' });
-      continue;
-    }
-    const cpu = Number(service.cpu ?? '1');
-    const memory = service.memory ?? '512Mi';
-    const memoryGiB = memory.endsWith('Gi') ? parseInt(memory, 10) : parseInt(memory, 10) / 1024;
-    const monthly = Math.round((cpu * 0.000018 + memoryGiB * 0.000002) * 2_628_000);
-    if (service.onDemand) {
-      // Workflows: ~43,200 checks a month at ~4 steps, $0.01 per 1,000 steps after 5,000 free.
-      lines.push({ item: `Worker ${name} (on demand, ${cpu} vCPU, ${memory}; checks for work every minute)`, estimate: `about $2 per month for the checks, plus about $${(monthly / 730).toFixed(2)} per hour while working` });
-      continue;
-    }
-    lines.push({ item: `Worker ${name} (always on, ${cpu} vCPU, ${memory})`, estimate: `about $${monthly} per month` });
-  }
-  if (environment.database?.placement === 'app') lines.push({ item: 'Its own Postgres database on the app\'s one shared Cloud SQL server (db-f1-micro, 10 GB, daily backups)', estimate: 'about $10–12 per month for the server, charged once for the whole app, not per environment' });
-  else if (environment.database) lines.push({ item: 'Cloud SQL Postgres (db-f1-micro, 10 GB, daily backups)', estimate: 'about $10–12 per month' });
-  if (environment.cache) lines.push({ item: `Memorystore Redis (${environment.cache.tier ?? 'BASIC'}, ${environment.cache.size ?? '1gb'})`, estimate: environment.cache.tier === 'STANDARD_HA' ? 'about $90 per month' : 'about $35 per month' });
-  const queues = Object.keys(environment.queues ?? {}).length;
-  if (queues) lines.push({ item: `${queues} Pub/Sub queue(s)`, estimate: 'free up to 10 GB of messages per month, then about $40 per TB' });
-  const buckets = Object.keys(environment.storage ?? {}).length;
-  if (buckets) lines.push({ item: `${buckets} Cloud Storage bucket(s)`, estimate: 'about $0.02 per GB stored per month, plus small per-request charges' });
-  lines.push({ item: 'Secret Manager, Artifact Registry, Cloud Build', estimate: 'usually under $1 per month for a small app' });
-  for (const { domain } of environmentDomains(environment)) lines.push({ item: `Custom domain ${domain}`, estimate: '$0 for the Google-managed certificate. DNS uses your existing zone.' });
-  return lines;
-}
 
 /**
  * What a person approves. Creating something is approved by its id; replacing,
@@ -173,7 +95,7 @@ export function approvalToken(action: PlanAction): string {
 }
 
 function summarize(action: PlanAction): { id: string; change: string } {
-  return { id: action.id, change: action.reason };
+  return { id: action.id, change: action.id === 'billing:monthly-warning' ? action.resource.name + '. ' + action.reason : action.reason };
 }
 
 /** Add-on access the environment's resources need, in the order hv_launch grants it. */
@@ -181,6 +103,7 @@ export function neededResourceAccess(environment: EnvironmentSpec): Array<{ id: 
   const needed: Array<{ id: string; label: string }> = [];
   if (Object.keys(environment.storage ?? {}).length) needed.push({ id: 'storage', label: 'create and manage the app\'s storage buckets' });
   if (Object.values(environment.storage ?? {}).some((storage) => storage.access === 's3')) needed.push({ id: 'storage-s3', label: 'create S3-style access keys for the app' });
+  if (environment.spendWarning) needed.push({ id: 'budgets', label: 'manage budget warnings and their recipients for this Google project' });
   if (environment.cache) needed.push({ id: 'memorystore', label: 'create a private Redis cache' });
   if (Object.values(environment.services).some((service) => service.onDemand)) needed.push({ id: 'workers', label: 'start and stop background workers when they have work' });
   if (Object.keys(environment.queues ?? {}).length) needed.push({ id: 'queues', label: 'create Pub/Sub queues the app can use' });
@@ -224,7 +147,8 @@ async function runLaunch(ctx: CommandContext, params: {
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { status: 'blocked', message: handoff };
-  if (!isEngineManaged(environmentSpec)) {
+  const engine = cloudEngineFor(params.spec, params.environmentName);
+  if (!engine) {
     return { status: 'blocked', message: 'hv_launch runs environments managed by the OpenTofu engine. Choose hosting.provider="cloudrun" with hv_spec first.' };
   }
   // Each cloud has its own access; never fall through to Google Cloud setup.
@@ -318,13 +242,15 @@ async function runLaunch(ctx: CommandContext, params: {
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
     const approvedExactly = usingReviewedPlan && JSON.stringify([...(params.confirmActions ?? [])].sort()) === JSON.stringify([...tokens].sort());
     if (tokens.length && !approvedExactly) {
+      const costReview = engine.costReview(environmentSpec, params.environmentName);
       return {
         status: 'needs_confirmation',
         planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId),
+        ...accessChangesForApproval(ownerAccessReview(ctx, params.project.id,
+          ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName), params.spec, params.environmentName, pending)),
         confirmActions: tokens,
         changes: pending.map(summarize),
-        estimatedMonthlyCost: environmentSpec.hosting.provider === 'azure' ? estimateAzureMonthlyCost(environmentSpec)
-          : environmentSpec.hosting.provider === 'aws' ? estimateAwsMonthlyCost(environmentSpec) : estimateMonthlyCost(environmentSpec),
+        estimatedMonthlyCost: costReview.items, costReview,
       };
     }
     let applied: Awaited<ReturnType<typeof applyInfrastructureEngine>>;
@@ -490,6 +416,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   // Each access approval applies its saved engine preview; never refresh that
   // preview between the user's approval and application.
   const accessRequests = [
+    { id: 'budgets' as const, needed: Boolean(environmentSpec.spendWarning),
+      ready: isCloudPreparedForBudgets, options: { budgetAccess: true as const },
+      description: 'Let the deployment identity manage monthly warnings and email channels for this Google project.' },
     { id: 'storage' as const, needed: Object.keys(environmentSpec.storage ?? {}).length > 0,
       ready: isCloudPreparedForStorage, options: { gcsAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage the app storage buckets and let the app read and write its files.' },
@@ -542,8 +471,9 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   const existing = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
   if (!('blocked' in existing)) {
     const env = params.spec.environments[params.environmentName];
-    if (!env?.runtimeObservation || !Object.keys(env.services).length) return undefined;
-    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, true);
+    const observation = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
+    if (!observation && !env?.spendWarning) return undefined;
+    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, observation, Boolean(env?.spendWarning));
     if (readiness === 'current') return undefined;
     if (typeof readiness === 'object') return { status: 'blocked', message: readiness.unknown };
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };

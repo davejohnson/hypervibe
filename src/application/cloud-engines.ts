@@ -1,6 +1,13 @@
+import type { PrepareOwnerVault } from './owner-vault-setup.js';
+import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
+import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
+import type { SpendReview } from '../domain/plan/billing-read.contract.js';
+import type { SpendContext } from './environment-spend.js';
+import type { BillingReport } from '../domain/services/billing-report.js';
 import type { EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
-import type { ConvergeResult } from '../domain/plan/converge.executor.js';
+import type { StatelessRestoreInput } from './stateless-rollback.js';
+import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
@@ -62,6 +69,12 @@ export interface CloudEngine {
    * data; 'settings' copies runtime settings only. Absent: not built yet.
    */
   migration?: 'full' | 'settings';
+  /** Reapply an earlier immutable web release and verify the serving target. */
+  statelessRestore?: {
+    currentImage(environment: Environment, spec: EnvironmentSpec, service: string): string | undefined;
+    pendingImage?(environment: Environment): string | undefined;
+    restore(ctx: CommandContext, input: StatelessRestoreInput): Promise<ActionResult>;
+  };
   /** OIDC-authenticated, exact-bound image-only release; never provisions infrastructure. */
   ciRelease?(binding: EngineCiBinding, context: GitHubOidcContext, spec: ProjectSpec): Promise<EngineCiReleaseTarget>;
   /**
@@ -69,6 +82,11 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
+  prepareOwnerVault?: PrepareOwnerVault;
+  costReview(environment: EnvironmentSpec, environmentName: string): EnvironmentCostReview;
+  planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
+  applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
+  readSpend?(context: SpendContext): Promise<BillingReport>;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
@@ -110,7 +128,15 @@ export interface CloudEngine {
 // Engine modules load on first use: they import shared code from each other's
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
+  prepareOwnerVault: async (...args) => (await import('./google-owner-vault-setup.js')).prepareGoogleOwnerVault(...args),
+  costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
+  readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
+  planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./gcp-spend.js')).applyGcpSpend(ctx, params, review);
+  },
   planBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).planGcpBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).applyGcpBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./gcp-bucket-backups.js')).observeGcpBucketBackups(...params),
@@ -130,13 +156,29 @@ const gcp: CloudEngine = {
 };
 
 const aws: CloudEngine = {
+  prepareOwnerVault: async (...args) => (await import('./aws-owner-vault-setup.js')).prepareAwsOwnerVault(...args),
+  costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
+  statelessRestore: {
+    currentImage: (environment, spec, service) => {
+      const binding = environment.platformBindings.aws as { imageUri?: string; webImageUri?: string } | undefined;
+      return spec.services[service]?.startCommand ? binding?.webImageUri ?? binding?.imageUri : binding?.imageUri;
+    },
+    pendingImage: environment => (environment.platformBindings.aws as { pendingReleaseImage?: string } | undefined)?.pendingReleaseImage,
+    restore: async (ctx, input) => (await import('./infrastructure-engine-aws-release.js')).restoreAwsStatelessImage(ctx, input),
+  },
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
   ciWorkflow: async (root, binding) => (await import('./engine-ci-workflow.js')).writeEngineCiWorkflow(root, binding),
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/aws/aws-ci-release.js')).createAwsCiReleaseTarget(binding, context, spec),
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
+  readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
+  planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
+  },
   planTeardown: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
   removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./aws-setup-removal.js')).runAwsSetupRemoval({ project, awsAccountId: cloudProjectId, previewId, confirm }) }),
   projectRemoval: {
@@ -152,7 +194,10 @@ const aws: CloudEngine = {
 };
 
 const azure: CloudEngine = {
+  prepareOwnerVault: async (...args) => (await import('./azure-owner-vault-setup.js')).prepareAzureOwnerVault(...args),
+  costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
+  readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),

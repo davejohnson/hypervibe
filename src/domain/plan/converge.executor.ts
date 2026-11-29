@@ -1,4 +1,5 @@
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
+import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
 import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
@@ -259,11 +260,14 @@ export const planRunDocumentSchema = z.object({
     'database-initialization',
     'database-bootstrap',
     'migration-source-version',
+    'spend',
     'backup-policy',
     'backup-provisioning',
     'backup-readiness',
     'backup-program-publication',
     'bucket-backups',
+    'owner-enroll',
+    'owner-vault',
     'managed-ci-publication',
     'managed-ci-credentials',
     'infrastructure-engine',
@@ -311,7 +315,29 @@ export const planRunDocumentSchema = z.object({
       ctx.addIssue({ code: 'custom', message: 'A repository plan may contain only GitHub file publication and native repository settings.' });
     }
   }
+  if (document.scope === 'spend') {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
+    if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
+      || document.actions.length !== 1 || !billingReadAction.safeParse(document.actions[0]).success
+      || !Array.isArray(document.reviewConfirmActions) || document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== document.actions[0]?.id) {
+      ctx.addIssue({ code: 'custom', message: 'A spend plan must contain only the reviewed billing query.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.metadata?.operation === 'gcpBillingExportRead' || action.metadata?.operation === 'awsCostExplorerRead' || action.id.startsWith('billing:report:'))) {
+    ctx.addIssue({ code: 'custom', message: 'A paid billing report requires its own spend plan.' });
+  }
   const bucketBackup = (document.engine as { bucketBackup?: unknown } | undefined)?.bucketBackup;
+  if (document.scope === 'owner-enroll' || document.scope === 'owner-vault') {
+    const stage = document.engine as Record<string, unknown> | undefined;
+    const expected = document.scope === 'owner-enroll' ? 'ownerEnrollment' : 'ownerVault';
+    if (!stage || Object.keys(stage).length !== 1 || !Object.hasOwn(stage, expected) || document.overrides || document.dns ||
+      !document.actions.length || document.actions.some(action => !action.id.startsWith('owner-state:') || !action.verified
+        || (action.type !== 'noop' && action.requiresConfirm !== true))) ctx.addIssue({ code: 'custom', message: 'Owner state requires its isolated, exactly reviewed actions.' });
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('owner-state:')) || (document.engine as Record<string, unknown> | undefined)?.ownerEnrollment
+    || (document.engine as Record<string, unknown> | undefined)?.ownerVault) ctx.addIssue({ code: 'custom', message: 'Owner journal actions require a separate plan.' });
   if (document.scope === 'bucket-backups') {
     if (!validBucketBackupActions(bucketBackup, document.actions) || document.dns || document.overrides || document.inputRequired?.length
       || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.observedFingerprint !== null) {
