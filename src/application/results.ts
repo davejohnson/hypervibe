@@ -7,6 +7,7 @@
 
 import { HYPERVIBE_VERSION } from '../version.js';
 import { NotSupportedError } from '../domain/errors/not-supported.error.js';
+import { RepoSpecConflictError } from '../domain/errors/repo-spec-conflict.error.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 
 export type ErrorCode =
@@ -936,6 +937,7 @@ export function commandErrorFromUnknown(error: unknown): CommandEnvelope {
   if (error instanceof HvError) {
     return commandError(error.code, error.message, error.extras);
   }
+  if (error instanceof RepoSpecConflictError) return commandError('VALIDATION', error.message);
   if (error instanceof NotSupportedError) {
     return commandError('UNSUPPORTED', error.message, error.hint ? { hint: error.hint } : undefined);
   }

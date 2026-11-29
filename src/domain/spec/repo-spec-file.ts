@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
-import { HvError } from '../../application/results.js';
+import { RepoSpecConflictError } from '../errors/repo-spec-conflict.error.js';
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
@@ -242,7 +242,7 @@ export function writePreflightedRepoSpecFile(
 export function writeRepoSpecDocument(spec: ProjectSpec, root: string, original?: RepoSpecFile): string {
   const specPath = repoSpecPath(root);
   const dir = path.dirname(specPath);
-  const changed = () => new HvError('VALIDATION', 'The checked-out settings changed before this edit was saved. Read the latest settings and retry your change.');
+  const changed = () => new RepoSpecConflictError('The checked-out settings changed before this edit was saved. Read the latest settings and retry your change.');
   if (original) {
     if (original.path !== specPath || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()
       || realpathSync(dir) !== path.dirname(original.realPath)) throw changed();
@@ -255,7 +255,7 @@ export function writeRepoSpecDocument(spec: ProjectSpec, root: string, original?
   try { fd = openSync(lock, 'wx', 0o644); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new HvError('VALIDATION', 'A settings save holds .hypervibe/spec.json.lock. Wait for it to finish. If an interrupted save left the lock behind, confirm that no settings save is running and move the lock file aside. Read the latest settings and retry your change.');
+      throw new RepoSpecConflictError('A settings save holds .hypervibe/spec.json.lock. Wait for it to finish. If an interrupted save left the lock behind, confirm that no settings save is running and move the lock file aside. Read the latest settings and retry your change.');
     }
     throw error;
   }
