@@ -149,8 +149,21 @@ it('the pinned Google provider deletes only the reviewed incarnation and cannot 
   }
 }, 260_000);
 
-it.each([[true, false], [false, true]])('requires both the project approval and the caller’s saved-plan check', async (approved, originalCheck) => {
-  const readPlan = vi.fn(() => originalCheck);
+const request: Parameters<ReturnType<typeof restrictToServiceRemoval>['apply']>[0] = {
+  backend: gcpEngineBackend,
+  auth: { env: {}, redact: [] },
+  state: { provider: 'gcp', projectId: 'project', environmentId: 'environment', partition: 'environment' },
+  planId: 'saved-plan',
+  approvedAddresses: ['google_cloud_run_v2_service.old'],
+  segment: {
+    id: 'review', engine: 'opentofu', planDigest: 'fixture', configurationDigest: 'fixture',
+    engineVersion: 'fixture', providerVersions: {}, addresses: ['google_cloud_run_v2_service.old'],
+  },
+};
+
+it.each([[true, false], [false, true], [true, undefined], [true, null]] as const)('requires both the project approval and the caller’s saved-plan check', async (approved, originalCheck) => {
+  // A runtime validator must explicitly approve, including validators from JavaScript callers.
+  const readPlan = vi.fn(() => originalCheck as boolean);
   const projectReview = vi.fn(() => approved);
   const fake = {
     inspectState: vi.fn(),
@@ -162,13 +175,31 @@ it.each([[true, false], [false, true]])('requires both the project approval and 
   const engine = restrictToServiceRemoval(fake, {
     nativeName: 'projects/sample-team-project/locations/us-central1/services/old', etag: 'v1', verifySavedPlan: projectReview,
   }, 'test-only-token');
-  const result = await engine.apply({
-    backend: gcpEngineBackend, auth: { env: {}, redact: [] }, state: { provider: 'gcp', projectId: 'project', environmentId: 'environment', partition: 'environment' },
-    planId: 'saved-plan', approvedAddresses: ['google_cloud_run_v2_service.old'],
-    segment: { id: 'review', engine: 'opentofu', planDigest: 'fixture', configurationDigest: 'fixture', engineVersion: 'fixture', providerVersions: {}, addresses: ['google_cloud_run_v2_service.old'] },
-    verifySavedPlan: readPlan,
-  });
+  const result = await engine.apply({ ...request, verifySavedPlan: readPlan });
   expect(projectReview).toHaveBeenCalledOnce();
   expect(readPlan).toHaveBeenCalledTimes(approved ? 1 : 0);
   expect(result.outcomes['google_cloud_run_v2_service.old']).toBe('not_started');
+});
+
+it('keeps the service outcome unknown if the post-delete observation cannot be read', async () => {
+  const nativeName = 'projects/sample-team-project/locations/us-central1/services/old';
+  const localFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+    if (init?.method === 'DELETE') return Response.json({ name: 'projects/sample-team-project/locations/us-central1/operations/done', done: true });
+    throw new Error('Post-delete verification unavailable');
+  }));
+  try {
+    const engine = restrictToServiceRemoval({
+      inspectState: vi.fn(),
+      apply: async input => {
+        expect(input.verifySavedPlan?.('saved')).toBe(true);
+        const response = await localFetch(input.auth.env.GOOGLE_CLOUD_RUN_V2_CUSTOM_ENDPOINT + nativeName, {
+          method: 'DELETE', headers: { authorization: 'Bearer ' + input.auth.env.GOOGLE_OAUTH_ACCESS_TOKEN },
+        });
+        expect(response.ok).toBe(true);
+        return { outcomes: { 'google_cloud_run_v2_service.old': 'succeeded' }, diagnostics: [] };
+      },
+    }, { nativeName, etag: 'v1', verifySavedPlan: () => true }, 'test-only-token');
+    expect(await engine.apply(request)).toMatchObject({ outcomes: { 'google_cloud_run_v2_service.old': 'unknown' } });
+  } finally { vi.unstubAllGlobals(); }
 });

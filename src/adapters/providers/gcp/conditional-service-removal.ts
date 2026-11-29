@@ -138,7 +138,7 @@ export async function observeReviewedCloudRunService(token: string, name: string
 }
 
 export async function confirmServiceAbsent(token: string, nativeName: string): Promise<boolean> {
-  return (await observeReviewedCloudRunService(token, nativeName)) === 'absent';
+  return (await observeReviewedCloudRunService(token, nativeName).catch(() => 'unknown')) === 'absent';
 }
 
 /** All apply calls in this project-manager request must stay inside the single reviewed deletion. */
@@ -151,7 +151,8 @@ export function restrictToServiceRemoval(
     inspectState: engine.inspectState.bind(engine),
     apply: async input => {
       const wire = await withConditionalServiceDeletion({ nativeName: target.nativeName, etag: target.etag, token }, auth =>
-        engine.apply({ ...input, auth, verifySavedPlan: shown => target.verifySavedPlan(shown) && (input.verifySavedPlan?.(shown) ?? true) }));
+        engine.apply({ ...input, auth, verifySavedPlan: shown => target.verifySavedPlan(shown) === true &&
+          (input.verifySavedPlan === undefined || input.verifySavedPlan(shown) === true) }));
       if (!wire.accepted && (!wire.attempted || wire.rejected)) return {
         outcomes: Object.fromEntries(input.approvedAddresses.map(address => [address, 'not_started' as const])),
         diagnostics: ['The reviewed conditional deletion did not take effect.'],

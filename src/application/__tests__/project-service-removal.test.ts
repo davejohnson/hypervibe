@@ -54,6 +54,7 @@ it.each(['success', 'lost-response', 'etag-conflict'] as const)(
       checkoutDirectory,
     };
     const owner = ctx.repos.projects.create({ name: 'team-app', gitRemoteUrl: 'https://github.com/' + repository + '.git' });
+    const surviving = { serviceId: 'keep-native', resourceUid: 'd97801bf-ea74-48a1-a6e1-0a073f260713' };
     const bound = ctx.repos.environments.create({
       projectId: owner.id,
       name: environment,
@@ -63,7 +64,7 @@ it.each(['success', 'lost-response', 'etag-conflict'] as const)(
         environmentId: region,
         region,
         engine: { kind: 'opentofu' },
-        services: { old: { serviceId: 'old-native' }, keep: { serviceId: 'keep-native' } },
+        services: { old: { serviceId: 'old-native' }, keep: surviving },
       },
     });
     const original = {
@@ -337,7 +338,7 @@ it.each(['success', 'lost-response', 'etag-conflict'] as const)(
     expect(new ProjectSpecRepository().findLatest(owner.id)?.revision).toBe(2);
     expect([...resources]).toEqual(['keep-native']);
     expect(ctx.repos.environments.findById(bound.id)?.platformBindings.services).toEqual({
-      keep: { serviceId: 'keep-native' },
+      keep: surviving,
     });
     expect(JSON.stringify([review, result])).not.toMatch(/executor-only|private_key|secretStore|engineSegment/);
   },
