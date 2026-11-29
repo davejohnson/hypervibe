@@ -310,6 +310,11 @@ export class SpecStore {
     return latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project);
   }
 
+  /** Read settings for observation. A new checkout may preview settings before its first recorded revision. */
+  inspect(project: Project): ProjectSpec | null {
+    return this.getForInspection(project)?.spec ?? this.preview(project);
+  }
+
   /** Inspect already recorded desired state without adopting edits or bootstrapping legacy projects. */
   getForInspection(project: Project): SpecResult | null {
     const latest = this.repo.findLatest(project.id);

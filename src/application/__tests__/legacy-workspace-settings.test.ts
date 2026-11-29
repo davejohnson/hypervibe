@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
@@ -52,7 +53,7 @@ function freshClone(legacy: boolean) {
   const registry = createCommandRegistry(ctx);
   const call = (id: string, input: Record<string, unknown> = {}) =>
     runWithWorkspaceDirectories([checkout], () => registry.execute(id, { project, ...input }));
-  return { ctx, call };
+  return { ctx, call, checkout };
 }
 
 it.each([false, true])('uses ordinary settings, planning and release on a fresh clone (legacy backup settings: %s)', async legacy => {
@@ -64,6 +65,44 @@ it.each([false, true])('uses ordinary settings, planning and release on a fresh 
     error: { details: { blocked: [expect.stringContaining('no AWS access')] } } });
   expect(await call('hv_deploy', { env: 'staging' })).toMatchObject({ ok: false,
     error: { message: expect.stringContaining('no AWS access') } });
+});
+
+it.each([
+  ['hv_health', { env: 'staging' }],
+  ['hv_logs', { env: 'staging', source: 'stripe-webhooks' }],
+  ['hv_ci_status', {}],
+] as const)('%s cannot adopt changed checkout settings on an already recorded project', async (command, input) => {
+  const { ctx, call, checkout } = freshClone(true);
+  expect(await call('hv_spec')).toMatchObject({ ok: true });
+  const project = ctx.repos.projects.findByName('site')!;
+  ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+  const revisions = new ProjectSpecRepository();
+  const saved = revisions.findLatest(project.id);
+  const settings = path.join(checkout, '.hypervibe/spec.json');
+  const changed = JSON.parse(readFileSync(settings, 'utf8'));
+  changed.environments.staging.envVars = { APP_MODE: 'unreviewed' };
+  writeFileSync(settings, JSON.stringify(changed));
+
+  const result = await call(command, input);
+  expect.soft(revisions.findLatest(project.id)).toEqual(saved);
+  expect(result.error?.message).toContain('differs from its recorded revision');
+});
+
+it('can read logs on a fresh checkout and preserves the recorded bindings on later inspections', async () => {
+  const { ctx, call, checkout } = freshClone(true);
+  const bindingsFile = path.join(checkout, '.hypervibe/bindings.json');
+  const bindings = (region: string) => ({ version: 1, project: 'site',
+    environments: { staging: { platformBindings: { provider: 'aws', environmentId: region } } } });
+  writeFileSync(bindingsFile, JSON.stringify(bindings('us-east-1')));
+  const input = { env: 'staging', source: 'stripe-webhooks' };
+  expect(await call('hv_logs', input)).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION' } });
+  const project = ctx.repos.projects.findByName('site')!;
+  const saved = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
+  expect(saved.platformBindings).toMatchObject({ environmentId: 'us-east-1' });
+  writeFileSync(bindingsFile, JSON.stringify(bindings('us-west-2')));
+  const result = await call('hv_logs', input);
+  expect.soft(ctx.repos.environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual(saved.platformBindings);
+  expect(result.error?.message).toContain('bindings differ');
 });
 
 it('refuses an explicit request to enable the retired backup on an ordinary project', async () => {
