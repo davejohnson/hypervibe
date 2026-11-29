@@ -1,4 +1,4 @@
-import { switchedProductionCheckout } from './production-archive.fixture.js';
+import { retainLocalEngineState, switchedProductionCheckout } from './production-archive.fixture.js';
 import { releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -29,10 +29,6 @@ const a = image('a'), b = image('b');
 const host = 'example.azurecontainerapps.io';
 const uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const group = '/subscriptions/' + uuid + '/resourceGroups/hv-example/providers/Microsoft.App';
-const prefix = azure.azurePrefix('azure-release', 'testing', true);
-const appId = group + '/containerApps/' + azure.azureResourceName(prefix, 'web', true);
-const workerId = group + '/containerApps/' + azure.azureResourceName(prefix, 'worker', true);
-const jobId = group + '/jobs/' + azure.azureResourceName(prefix, 'nightly', true);
 
 function commit(message: string) {
   const git = (...args: string[]) => execFileSync('git', ['-C', directory, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
@@ -40,11 +36,16 @@ function commit(message: string) {
   return git('rev-parse', 'HEAD');
 }
 
-function fixture(withJob = false) {
+function fixture(withJob = false, environmentName = 'testing') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'azure-release', defaultPlatform: 'azure' });
-  const environment = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
-  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: {
+  const environment = ctx.repos.environments.create({ projectId: project.id, name: environmentName });
+  const connection = { subscriptionId: uuid, resourceGroup: 'hv-example' };
+  const layout = azure.azureEngineLayout(project, environmentName, environment.id, connection, true);
+  const appId = group + '/containerApps/' + azure.azureResourceName(layout.prefix, 'web', true);
+  const workerId = group + '/containerApps/' + azure.azureResourceName(layout.prefix, 'worker', true);
+  const jobId = group + '/jobs/' + azure.azureResourceName(layout.prefix, 'nightly', true);
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { [environmentName]: {
     hosting: { provider: 'azure', engine: 'opentofu' }, services: { web: { healthCheckPath: '/health' }, ...(withJob ? { nightly: { workloadKind: 'cron', startCommand: 'node scheduled.js', cronSchedule: '0 1 * * *' } } : {}) },
   } } });
   writeFileSync(path.join(directory, 'Dockerfile'), 'FROM scratch\n');
@@ -95,9 +96,9 @@ function fixture(withJob = false) {
       configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: invalid('changed-host') ? 'other.example' : host, traffic: [{ latestRevision: true, weight: 100 }] } },
     } });
   });
-  vi.spyOn(azure, 'resolveAzureEngineContext').mockImplementation(async () => ({ project, environmentName: 'testing',
-    environment: ctx.repos.environments.findById(environment.id)!, tokens, shared: { registryId: 'registry', registryLoginServer: 'registry.azurecr.io' },
-    connection: { subscriptionId: uuid, resourceGroup: 'hv-example' }, prefix, legacyNames: true, vault: { uri: 'https://example.vault.azure.net/' },
+  vi.spyOn(azure, 'resolveAzureEngineContext').mockImplementation(async () => ({ ...layout, project, environmentName,
+    environment: ctx.repos.environments.findById(environment.id)!, tokens, connection,
+    shared: { ...layout.shared, registryId: 'registry', registryLoginServer: 'registry.azurecr.io' },
   } as azure.AzureEngineContext));
   const build = vi.spyOn(acr, 'buildWithAcrTasks').mockImplementation(async (_tokens, params) => ({ image: params.source.commitSha === original ? a : b }));
   const plan = async (change: 'create' | 'noop' = 'create') => {
@@ -120,23 +121,24 @@ function fixture(withJob = false) {
       });
       return { ok: true, blockers: [], actions };
     } } as never);
-    const result = await azure.planAzureInfrastructureEngine(ctx, { project, spec, environmentName: 'testing', specRevision: 1 });
+    const result = await azure.planAzureInfrastructureEngine(ctx, { project, spec, environmentName, specRevision: 1 });
     return { result, initialImage };
   };
   const run = async (services?: string[]) => {
-    const result = await releaseAzureEngineServices(ctx, { project, spec, environmentName: 'testing', specRevision: 1, sourceDirectory: directory, services });
+    const result = await releaseAzureEngineServices(ctx, { project, spec, environmentName, specRevision: 1, sourceDirectory: directory, services });
     if ('blocked' in result) throw new Error(result.blocked);
     return result.results[0]!;
   };
-  return { ctx, project, spec, environment, state, original, build, binding, run, plan };
+  return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan };
 }
 
 it('builds the admitted production archive on Azure after the checkout changes', async () => {
-  const f = fixture();
-  f.spec.environments.production = f.spec.environments.testing!;
+  const f = fixture(false, 'production');
+  retainLocalEngineState(directory, f.layout.state);
   const selected = await switchedProductionCheckout(directory, f.spec);
   await selected.run(() => releaseEngineServices(f.ctx, {project: f.project, spec: f.spec, environmentName: 'production',
     specRevision: 1, sourceDirectory: selected.checkout}));
+  expect(f.build).toHaveBeenCalledOnce();
   const request = f.build.mock.calls[0]![1].source;
   expect(execFileSync('tar', ['xzOf', '-', 'version.txt'], {input: request.archive, encoding: 'utf8'})).toBe('published');
   expect(request.commitSha).toBe(selected.source.commit);
@@ -152,10 +154,10 @@ it.each(['prior', 'unhealthy', 'lost'])('preserves the verified image for planni
   expect(failed.status).not.toBe('released');
   expect(f.binding()).toEqual(previous);
   expect(f.binding().image).toBe(a);
-  expect(previous).toMatchObject({ verifiedWebReleases: { web: { image: a, commit: f.original, revisionId: appId + '/revisions/rev-a', hostname: host } } });
+  expect(previous).toMatchObject({ verifiedWebReleases: { web: { image: a, commit: f.original, revisionId: f.appId + '/revisions/rev-a', hostname: host } } });
   if (mode === 'lost') expect(failed.message).toMatch(/unknown|could not confirm/i);
   else expect(failed).toMatchObject({
-    observedServing: { revisionId: appId + '/revisions/' + (mode === 'prior' ? 'rev-a' : 'rev-b'), image: mode === 'prior' ? a : b, hostname: host },
+    observedServing: { revisionId: f.appId + '/revisions/' + (mode === 'prior' ? 'rev-a' : 'rev-b'), image: mode === 'prior' ? a : b, hostname: host },
     health: { status: mode === 'prior' ? 200 : 500, path: '/health' },
   });
   expect(f.state.hosts).toContain('https://' + host + '/health');
@@ -265,7 +267,7 @@ it.each([a, b])('checks a removed web app before planning a new worker from a le
   const f = fixture();
   f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
     azure: { image: seed, imageCommit: seed === a ? f.original : 'b'.repeat(40) },
-    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId, region: 'northeurope', url: 'https://' + host } },
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: f.appId, region: 'northeurope', url: 'https://' + host } },
   });
   f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
   const planned = await f.plan();
@@ -289,7 +291,7 @@ it('can verify an older worker-only seed without requiring public web ingress', 
 it('requires every retained workload to be absent before building a first image', async () => {
   const f = fixture();
   f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
-    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId } },
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: f.appId } },
   });
   f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
   commit('replacement worker');
@@ -304,7 +306,7 @@ it('requires every retained workload to be absent before building a first image'
 it('verifies the applied hostname on the first release after an upgrade', async () => {
   const f = fixture();
   f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
-    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId, url: 'https://original.azurecontainerapps.io' } },
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: f.appId, url: 'https://original.azurecontainerapps.io' } },
   });
   commit('new web version');
   expect(await f.run()).toMatchObject({ status: 'unknown' });
@@ -315,7 +317,7 @@ it('verifies the applied hostname on the first release after an upgrade', async 
 it('does not advance the environment image after releasing only the desired services while a retained job exists', async () => {
   const f = fixture(true);
   f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
-    services: { nightly: { workloadKind: 'cron', resourceType: 'container-job', serviceId: jobId } },
+    services: { nightly: { workloadKind: 'cron', resourceType: 'container-job', serviceId: f.jobId } },
   });
   delete f.spec.environments.testing!.services.nightly;
   commit('new web version');
