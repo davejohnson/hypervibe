@@ -16,6 +16,9 @@ import { createCommandRegistry } from '../commands.js';
 import * as access from '../owner-vault-access.js';
 import * as journals from '../../adapters/engine/opentofu/owner-journal.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
+import { AzureEngineAdapter } from '../../adapters/providers/azure/azure-engine.adapter.js';
+import { AwsEngineAdapter } from '../../adapters/providers/aws/aws-engine.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 
 const original = process.env.HYPERVIBE_DATA_DIR;
@@ -89,6 +92,40 @@ it.each(['replacement', 'original'] as const)('connects GitHub from the %s check
     expect(await local.call('hv_spec', { project: scope.project, spec })).toMatchObject({ ok: false });
     expect(local.ctx.repos.projects.findAll()).toEqual(projects);
   } finally { vi.unstubAllEnvs(); }
+});
+
+it.each(['aws', 'azure', 'cloudrun'] as const)('lets a teammate save and inspect their own %s deploy connection from an enrolled checkout', async provider => {
+  const checkout = folder();
+  execFileSync('git', ['init', '--quiet'], {cwd: checkout});
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/' + scope.repository], {cwd: checkout});
+  fs.mkdirSync(path.join(checkout, '.hypervibe'));
+  fs.writeFileSync(path.join(checkout, '.hypervibe/owner.json'), JSON.stringify({version: 1, scope, vault, nativeId: 'fixture-vault'}));
+  const local = device(folder(), checkout);
+  const secret = 'b'.repeat(32), id = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+  const credentials = {
+    aws: {accountId: scope.account, region: vault.region, accessKeyId: 'a'.repeat(16), secretAccessKey: secret,
+      roleArn: 'arn:aws:iam::' + scope.account + ':role/hypervibe/hypervibe-deploy'},
+    azure: {tenantId: id, subscriptionId: id, clientId: id, deployPrincipalId: id, clientSecret: secret,
+      clientSecretExpiresAt: '2099-01-01T00:00:00Z', resourceGroup: 'hv-site', location: 'eastus'},
+    cloudrun: {projectId: 'site-project', credentials: JSON.stringify({private_key: secret})},
+  }[provider];
+  const verify = {
+    aws: vi.spyOn(AwsEngineAdapter.prototype, 'verify').mockResolvedValue({success: true}),
+    azure: vi.spyOn(AzureEngineAdapter.prototype, 'verify').mockResolvedValue({success: true}),
+    cloudrun: vi.spyOn(CloudRunAdapter.prototype, 'verify').mockResolvedValue({success: true}),
+  }[provider];
+  const archive = vi.spyOn(access, 'verifyOwnerVault');
+  const add = {provider, action: 'add', scope: scope.repository, credentials};
+  expect((await local.call('hv_connections', {...add, scope: 'example/other'})).ok).toBe(false);
+  expect(verify).not.toHaveBeenCalled();
+  const saved = await local.call('hv_connections', add);
+  expect(saved, saved.error?.message).toMatchObject({ok: true, data: {provider, scope: scope.repository, status: 'verified'}});
+  const listed = await local.call('hv_connections', {});
+  expect(listed).toMatchObject({ok: true, data: {connections: expect.arrayContaining([expect.objectContaining({provider, scope: scope.repository})])}});
+  expect(JSON.stringify([saved, listed])).not.toContain(secret);
+  expect(await local.call('hv_connections', {provider, action: 'remove', scope: scope.repository})).toMatchObject({ok: false});
+  expect(archive).not.toHaveBeenCalled();
+  expect(local.ctx.repos.projects.findAll()).toEqual([]);
 });
 
 it('enrolls through plan and apply, restores the exact checkpoint with the first machine offline, and refreshes stale devices before their next write',async()=>{

@@ -182,6 +182,8 @@ const independent = new Set(['hv_capabilities']);
  * its lease in the journal. A different machine cannot take over an uncertain provider mutation. */
 export async function withOwnerOperation(ctx: CommandContext, name: string, input: Record<string, unknown>, readOnly: boolean,
   execute: () => Promise<CommandEnvelope>): Promise<CommandEnvelope> {
+  // The catalog and operator access live on this device, outside the project's private checkpoint.
+  if (name === 'hv_connections' && input.provider === undefined && input.action === undefined && (input.view ?? 'catalog') === 'catalog') return withReadOnlyWorkspace(execute);
   if (independent.has(name) || name === 'hv_connections' && (['describe','verify'].includes(String(input.action)) || input.action === 'connect' && input.provider === 'aws' && !!input.awsOwnerAccount) ||
     ['hv_plan', 'hv_status'].includes(name) && input.scope === 'owner-state' || name === 'hv_apply' && typeof input.planId === 'string' && input.planId.startsWith('owner-restore-')) return execute();
   const db = SqliteAdapter.currentDatabase();
@@ -189,10 +191,11 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
   const checkoutLocators = workspaces.map(directory => checkoutOwnerLocator(directory));
   const hints = checkoutLocators.filter((v): v is OwnerLocator => !!v);
   const locations = db ? registrations(db) : [];
-  if (name === 'hv_connections' && input.provider === 'github' && (input.action ?? 'add') === 'add' && typeof input.scope === 'string') {
+  if (name === 'hv_connections' && ['github', 'aws', 'azure', 'cloudrun'].includes(String(input.provider))
+    && (input.action ?? 'add') === 'add' && typeof input.scope === 'string') {
     const repository = input.scope.trim();
     const matchesOwner = [...hints, ...locations].some(owner => owner.scope.repository === repository);
-    // A device needs its own verified GitHub connection before it can open the journal.
+    // Saving an existing deploy credential updates local connection storage. Account setup uses separate actions.
     if (matchesOwner || /^[\w.-]+\/[\w.-]+$/.test(repository) && workspaces.some((directory, index) =>
       !checkoutLocators[index] && declaredPortableProject(directory) && parseGitHubRepoFromRemote(detectGitRemoteUrl(directory) ?? undefined) === repository)) {
       return withReadOnlyWorkspace(execute);
