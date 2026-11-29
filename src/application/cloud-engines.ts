@@ -21,6 +21,8 @@ export interface EngineApplyParams { project: Project; spec: ProjectSpec; specRe
 export interface EngineReleaseParams {
   project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
   services?: string[]; revision?: string; sourceDirectory?: string;
+  /** Immutable application commit verified at the production command boundary. */
+  reviewedCommit?: string;
 }
 export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] };
 export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string };

@@ -1,3 +1,5 @@
+import { switchedProductionCheckout } from './production-archive.fixture.js';
+import { releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -128,6 +130,17 @@ function fixture(withJob = false) {
   };
   return { ctx, project, spec, environment, state, original, build, binding, run, plan };
 }
+
+it('builds the admitted production archive on Azure after the checkout changes', async () => {
+  const f = fixture();
+  f.spec.environments.production = f.spec.environments.testing!;
+  const selected = await switchedProductionCheckout(directory, f.spec);
+  await selected.run(() => releaseEngineServices(f.ctx, {project: f.project, spec: f.spec, environmentName: 'production',
+    specRevision: 1, sourceDirectory: selected.checkout}));
+  const request = f.build.mock.calls[0]![1].source;
+  expect(execFileSync('tar', ['xzOf', '-', 'version.txt'], {input: request.archive, encoding: 'utf8'})).toBe('published');
+  expect(request.commitSha).toBe(selected.source.commit);
+});
 
 it.each(['prior', 'unhealthy', 'lost'])('preserves the verified image for planning after B rolls out with outcome %s', async mode => {
   const f = fixture();

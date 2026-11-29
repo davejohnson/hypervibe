@@ -4,7 +4,7 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
   AWS_DOCKERFILE, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
 } from '../adapters/providers/aws/aws-release.client.js';
-import type { Project } from '../domain/entities/project.entity.js';
+import type { EngineReleaseParams } from './cloud-engines.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
@@ -20,9 +20,7 @@ import { releaseCommandFor, type EngineReleaseResult } from './infrastructure-en
  * engine creates workloads from an existing image; the next infrastructure plan
  * creates them. Never creates infrastructure itself.
  */
-export async function releaseAwsEngineServices(ctx: CommandContext, params: {
-  project: Project; spec: ProjectSpec; environmentName: string; specRevision: number; services?: string[]; sourceDirectory?: string;
-}): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }> {
+export async function releaseAwsEngineServices(ctx: CommandContext, params: EngineReleaseParams): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }> {
   const environmentSpec = params.spec.environments[params.environmentName]!;
   if (releaseCommandFor(environmentSpec)) return { blocked: 'Release commands are not available on AWS yet; run migrations when the app starts instead.' };
   if (!params.sourceDirectory) return { blocked: 'AWS releases build from this project\'s local git repository; run Hypervibe from the repository.' };
@@ -41,6 +39,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
   const target: AwsBuildTarget = { ...(token.key ? { packageTokenParameter: `${context.parameterPath}${token.key}` } : {}),
     environmentId: context.environment.id, webCommands: webOverrides.length > 0, region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };
   const source = await packageLocalCommit(params.sourceDirectory, {
+    commitSha: params.reviewedCommit,
     format: 'zip', dockerfileName: AWS_DOCKERFILE, missingDockerfileMessage: awsRequiredDockerfile(buildServices.map(name => environmentSpec.services[name]!)),
     dockerfileFor: (repositoryDockerfile) => awsReleaseDockerfile({
       ...(repositoryDockerfile ? { repositoryDockerfile } : {}), ...(params.spec.runtime ? { runtime: params.spec.runtime as ProjectRuntime } : {}), ...(startCommand ? { startCommand } : {}),

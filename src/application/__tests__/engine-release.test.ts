@@ -1,3 +1,5 @@
+import { switchedProductionCheckout } from './production-archive.fixture.js';
+import { releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -62,6 +64,22 @@ describe('shared engine release', () => {
     ]);
     expect(result.results.map(({ service, status }) => [service, status])).toEqual([['web', 'released'], ['worker', 'released']]);
     expect(result.source).toEqual({ kind: 'local-commit', revision: source.commitSha, commitSha: source.commitSha, uncommittedChangesExcluded: true });
+  });
+
+  it('builds the admitted production archive on AWS after the checkout changes', async () => {
+    const {ctx, project, spec, environment} = fixture();
+    spec.environments.production = spec.environments.testing!;
+    const selected = await switchedProductionCheckout(directory, spec);
+    vi.spyOn(awsEngine, 'resolveAwsEngineContext').mockResolvedValue({environment,
+      connection: {region: 'us-west-2', accountId: '111122223333'}, prefix: 'hv-test', parameterPath: '/hypervibe/test/',
+      credentials: {accessKeyId: 'test', secretAccessKey: 'test', sessionToken: 'test'}} as awsEngine.AwsEngineContext);
+    const build = vi.spyOn(awsRelease, 'buildImage').mockResolvedValue({error: 'Stopped at the build boundary.'});
+    await selected.run(() => releaseEngineServices(ctx, {project, spec, environmentName: 'production', specRevision: 1, sourceDirectory: selected.checkout}));
+    const request = build.mock.calls[0]![1];
+    const file = path.join(directory, 'uploaded.zip');
+    writeFileSync(file, request.archive);
+    expect(execFileSync('unzip', ['-p', file, 'version.txt'], {encoding: 'utf8'})).toBe('published');
+    expect(request.commitSha).toBe(selected.source.commit);
   });
 
   it.each([{ selected: ['worker'] }, { selected: ['web'] }, { selected: ['web', 'worker'] }])('scopes a local AWS release to its selected workloads ($selected)', async ({ selected }) => {

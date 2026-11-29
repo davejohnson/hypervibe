@@ -13,7 +13,8 @@ import '../../adapters/providers/github/github.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
-import { releaseGcpEngineServices } from '../infrastructure-engine.js';
+import { switchedProductionCheckout } from './production-archive.fixture.js';
+import { releaseEngineServices, releaseGcpEngineServices } from '../infrastructure-engine.js';
 import { formatCommandResult } from '../presentation.js';
 import { CommandRegistry } from '../commands.js';
 import { registerHvObservabilityTools } from '../../tools/hv-observability.tools.js';
@@ -73,6 +74,35 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
 }
 
 describe('GCP release without a local checkout', () => {
+  it('builds the admitted production archive after the checkout changes', async () => {
+    const f = fixture('owner/app');
+    f.spec.environments.production = f.spec.environments.staging!;
+    const existing = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.create({projectId: f.project.id, name: 'production', platformBindings: existing.platformBindings});
+    const selected = await switchedProductionCheckout(directory, f.spec);
+    await selected.run(() => releaseEngineServices(f.ctx, {project: f.project, spec: f.spec, environmentName: 'production',
+      specRevision: 1, sourceDirectory: selected.checkout}));
+    const request = f.uploadBuild.mock.calls[0]![2];
+    expect(execFileSync('tar', ['xzOf', '-', 'version.txt'], {input: request.archive, encoding: 'utf8'})).toBe('published');
+    expect(request.commitSha).toBe(selected.source.commit);
+  });
+
+  it('requests the admitted commit when the checkout disappears and rejects a different GitHub response', async () => {
+    const f = fixture('owner/app');
+    f.spec.environments.production = f.spec.environments.staging!;
+    const existing = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.create({projectId: f.project.id, name: 'production', platformBindings: existing.platformBindings});
+    const selected = await switchedProductionCheckout(directory, f.spec);
+    const result = await selected.run(() => {
+      rmSync(selected.checkout, {recursive: true, force: true});
+      return releaseEngineServices(f.ctx, {project: f.project, spec: f.spec, environmentName: 'production',
+        specRevision: 1, sourceDirectory: selected.checkout});
+    });
+    expect(f.fetch.mock.calls[0]?.[0]).toBe('https://api.github.com/repos/owner/app/commits/' + selected.source.commit);
+    expect(result).toHaveProperty('blocked');
+    expect(f.uploadBuild).not.toHaveBeenCalled();
+  });
+
   it('authenticates GitHub once, freezes the commit, and uploads its archive without giving the token to the build', async () => {
     const f = fixture('owner/app');
     const result = await f.release();

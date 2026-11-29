@@ -2,7 +2,7 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
   APPS_API, AZURE_DOCKERFILE, azureReleaseDockerfile, buildWithAcrTasks, releaseAzureApp, releaseAzureJob,
 } from '../adapters/providers/azure/azure-release.client.js';
-import type { Project } from '../domain/entities/project.entity.js';
+import type { EngineReleaseParams } from './cloud-engines.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -61,9 +61,7 @@ export async function buildAzureImage(context: AzureEngineContext, source: { dir
  * each workload switches to it. When the workloads do not exist yet this only
  * builds; the next infrastructure plan creates them from that image.
  */
-export async function releaseAzureEngineServices(ctx: CommandContext, params: {
-  project: Project; spec: ProjectSpec; environmentName: string; specRevision: number; services?: string[]; sourceDirectory?: string;
-}): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }> {
+export async function releaseAzureEngineServices(ctx: CommandContext, params: EngineReleaseParams): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }> {
   const environmentSpec = params.spec.environments[params.environmentName]!;
   if (releaseCommandFor(environmentSpec)) return { blocked: 'Release commands are not available on Azure yet; run migrations when the app starts instead.' };
   if (!params.sourceDirectory) return { blocked: 'Azure releases build from this project\'s local git repository; run Hypervibe from the repository.' };
@@ -77,7 +75,7 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
   if (!selected.length) return { blocked: 'There are no Azure workloads to release in this environment.' };
   const source = await azureLocalSource(params.sourceDirectory, (repositoryDockerfile) => azureReleaseDockerfile({
     ...(repositoryDockerfile ? { repositoryDockerfile } : {}), ...(params.spec.runtime ? { runtime: params.spec.runtime as ProjectRuntime } : {}), ...(startCommand ? { startCommand } : {}),
-  }));
+  }), params.reviewedCommit);
   if ('blocked' in source) return source;
   const targets = azureImageWorkloads(context, environmentSpec.services);
   if (targets.blocked) return { blocked: targets.blocked };

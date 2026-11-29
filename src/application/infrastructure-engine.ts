@@ -18,7 +18,9 @@ import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js'
 import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.js';
 export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { createCommandContext } from './context.js';
-import { cloudEngineFor, cloudEngineForPlan } from './cloud-engines.js';
+import { productionSource } from '../lib/production-source.js';
+import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
+import { cloudEngineFor, cloudEngineForPlan, type EngineReleaseParams } from './cloud-engines.js';
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
@@ -2155,19 +2157,14 @@ export async function releaseEngineServices(ctx: CommandContext, params: {
 }): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) return { blocked: 'Environment is not managed by the OpenTofu engine.' };
-  return engine.release(ctx, params) as Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }>;
+  const reviewed = productionSource.getStore();
+  const release = reviewed && classifyManagedCiEnvironment(params.environmentName) === 'production'
+    ? { ...params, reviewedCommit: reviewed.commit } : params;
+  return engine.release(ctx, release) as Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }>;
 }
 
 /** Releases code to Cloud Run services, worker pools and jobs. */
-export async function releaseGcpEngineServices(ctx: CommandContext, params: {
-  project: Project;
-  spec: ProjectSpec;
-  environmentName: string;
-  specRevision: number;
-  services?: string[];
-  revision?: string;
-  sourceDirectory?: string;
-}): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
+export async function releaseGcpEngineServices(ctx: CommandContext, params: EngineReleaseParams): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
   const { spec, environmentName } = params;
   const environmentSpec = spec.environments[environmentName];
   const context = await resolveEngineContext(ctx, params.project, spec, environmentName);
@@ -2273,16 +2270,16 @@ interface ReleaseSource {
 }
 
 /**
- * Prefers the user's local repository: the exact HEAD commit is archived and
+ * Prefers the user's local repository: the reviewed commit (or current HEAD) is archived and
  * uploaded, so private repositories and unpushed commits deploy without any
  * git credentials. Without a checkout, a verified repository connection fetches
  * the exact commit archive; the cloud build never receives repository credentials.
  */
-async function resolveReleaseSource(params: { project: Project; spec: ProjectSpec; revision?: string; sourceDirectory?: string }): Promise<ReleaseSource | { blocked: string }> {
+async function resolveReleaseSource(params: Pick<EngineReleaseParams, 'project' | 'spec' | 'revision' | 'sourceDirectory' | 'reviewedCommit'>): Promise<ReleaseSource | { blocked: string }> {
   if (params.sourceDirectory) {
     try {
       const git = async (args: string[]) => String((await execFileAsync('git', ['-C', params.sourceDirectory!, ...args])).stdout);
-      const commitSha = (await git(['rev-parse', 'HEAD'])).trim();
+      const commitSha = params.reviewedCommit ?? (await git(['rev-parse', 'HEAD'])).trim();
       if (/^[0-9a-f]{40}$/.test(commitSha)) {
         const archive = (await execFileAsync('git', ['-C', params.sourceDirectory, 'archive', '--format=tar.gz', commitSha], { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 })).stdout as Buffer;
         const dirty = (await git(['status', '--porcelain', '--untracked-files=no'])).trim().length > 0;
@@ -2292,7 +2289,7 @@ async function resolveReleaseSource(params: { project: Project; spec: ProjectSpe
       // Not a usable git checkout; fall back to the remote.
     }
   }
-  const revision = params.revision ?? 'main';
+  const revision = params.reviewedCommit ?? params.revision ?? 'main';
   const remote = await repositorySourceArchive({ projectRemote: params.project.gitRemoteUrl, specRemote: params.spec.gitRemoteUrl, revision });
   if ('blocked' in remote) return remote;
   return { archive: remote.archive, sourceDirectory: remote.sourceDirectory,
