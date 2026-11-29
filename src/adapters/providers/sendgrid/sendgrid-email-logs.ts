@@ -142,6 +142,46 @@ async function requestLogs(apiKey: string, endpoint: string, body?: Record<strin
   }
 }
 
+export interface SendGridTraceLink {
+  messageId: string;
+  reference: string;
+  nonce: string;
+  project: string;
+  environment: string;
+}
+
+const traceArgs = z.object({ hv_reference: z.string(), hv_receipt_nonce: z.string(), hv_project: z.string(), hv_environment: z.string() });
+const traceFields = traceArgs.keyof().options;
+const traceMessage = messageSchema.extend({
+  custom_args: traceArgs,
+  events: z.array(eventSchema.extend({ custom_args: traceArgs.partial().optional() })).max(100),
+});
+
+/** Return only a linked event and its provider timestamp. The lookup cannot search account history. */
+export async function readSendGridTraceReceipt(apiKey: string, link: SendGridTraceLink) {
+  if (!messageIdSchema.safeParse(link.messageId).success || link.messageId.includes(apiKey)) return;
+  const row = traceMessage.safeParse(await requestLogs(apiKey, `/logs/${encodeURIComponent(link.messageId)}`));
+  if (!row.success) return;
+  const { sg_message_id, custom_args, status, events } = row.data;
+  const expected = { hv_reference: link.reference, hv_receipt_nonce: link.nonce, hv_project: link.project, hv_environment: link.environment };
+  if (sg_message_id !== link.messageId || events.length === 100 || traceFields.some(key => custom_args[key] !== expected[key])) return;
+  if (events.some(e => (e.sg_message_id !== undefined && e.sg_message_id !== sg_message_id)
+    || traceFields.some(key => e.custom_args?.[key] !== undefined && e.custom_args[key] !== expected[key]))) return;
+  const delivered = events.filter(e => e.event === 'delivered');
+  const failed = events.filter(e => e.event === 'bounce' || e.event === 'dropped' || e.event === 'cancel_drop');
+  if (delivered.length && failed.length) return;
+  let stage: 'delivered' | 'delivery-failed' | 'provider-accepted';
+  let candidates;
+  if (status === 'delivered' && delivered.length) { stage = 'delivered'; candidates = delivered; }
+  else if ((status === 'dropped' || status === 'bounced') && failed.length) { stage = 'delivery-failed'; candidates = failed; }
+  else if (status === 'processed' && !delivered.length && !failed.length) {
+    stage = 'provider-accepted';
+    candidates = events.filter(e => e.event === 'processed');
+  } else return;
+  if (!candidates.length || candidates.some(e => e.sg_message_id !== sg_message_id || e.timestamp === undefined)) return;
+  return { provider: 'sendgrid' as const, stage, at: new Date(Math.max(...candidates.map(e => e.timestamp!)) * 1000).toISOString() };
+}
+
 /** Email Logs is a read API even though the search endpoint uses POST. No legacy paid API fallback. */
 export async function readSendGridEmailLogs(apiKey: string, input: SendGridEmailLogsInput): Promise<SendGridEmailLogs> {
   const parsed = inputSchema.safeParse(input);

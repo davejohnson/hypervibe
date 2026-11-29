@@ -194,9 +194,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       migrationSourceEnvironment: z.string().min(1).optional().describe('Existing source environment in the selected project for migration access preparation.'),
       purpose: z.string().max(160).optional().describe('action="connect": what Hypervibe will do with this access, as a short phrase that follows "so it can", for example "move staging.example.com to Google Cloud". Shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements" by environment or select the environment for setup guidance. For GCP bootstrap and prepare, this selects the declared hosting.gcpProjectId and default region. For connect, the environment appears on the connect page.'),
+      awsOwnerAccount: z.string().regex(/^\d{12}$/).optional().describe('Recover AWS access on an empty device: supply the account from the owner vault, project name and scope=GitHub owner/repository. The account alone authorizes no setup.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('provider="aws" action="connect": the exact accountId from the preview, passed only after the user approves its changes. action="remove-project": the exact account to remove Hypervibe\'s setup from.'),
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
+      budgetAccess: z.literal(true).optional().describe('Prepare project-scoped Google billing warning and notification channel access for the deploy identity.'),
       workerAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly grant on-demand worker access: Google Workflows for the deployment identity, plus permission for the app runtime to run the worker waker and read pending work through the Cloud SQL Data API.'),
       secretScopeAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun, with environment: make secrets limited to named services (secret "services" in the spec) an access boundary. Creates one Google service identity per named service and narrows Secret Manager access so other identities cannot read those secrets. Needs a Google Cloud administrator sign-in (adminAuth="default" or adminAccessTokenRef). Preview, then confirm; hv_plan says when to run it again.'),
       adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap or confirmed ordinary prepare. Migration access preparation uses these credentials automatically.'),
@@ -232,11 +234,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         migrationAccess,
         migrationSourceEnvironment,
         migrationStorage,
-        workerAccess,
+        workerAccess, budgetAccess,
         secretScopeAccess,
         purpose,
         environment,
-        awsAccountId,
+        awsAccountId, awsOwnerAccount,
         azureSubscriptionId,
         azureApproved,
         adminAuth,
@@ -354,7 +356,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           || gcsAccess !== undefined
           || memorystoreAccess !== undefined
           || queueAccess !== undefined
-          || workerAccess !== undefined
+          || workerAccess !== undefined || budgetAccess !== undefined
           || secretScopeAccess !== undefined
           || adminAuth !== undefined
           || adminCredentialsJson !== undefined
@@ -386,12 +388,22 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
       const requestedAction = action ?? 'add';
       const connecting = requestedAction === 'connect' ? cloudEngineForConnection(provider) : undefined;
+      if (awsOwnerAccount && (provider !== 'aws' || requestedAction !== 'connect' || !projectRef || !scope ||
+        !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(scope) || !/^[a-zA-Z0-9_-]{1,128}$/.test(projectRef))) {
+        return commandError('VALIDATION', 'Connecting a replacement device requires provider="aws", action="connect", project, repository scope and the owner vault’s AWS account.');
+      }
       if (connecting?.connect) {
-        const { project: connectProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const { project: recordedProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const connectProject = recordedProject ?? (awsOwnerAccount && scope && projectRef ? {
+          id:'recover-owner-access', name:projectRef, defaultPlatform:'aws', policies:{}, gitRemoteUrl:'https://github.com/'+scope,
+          createdAt:new Date(0), updatedAt:new Date(0),
+        } : null);
+        if (awsOwnerAccount && recordedProject && parseGitHubRepoFromRemote(recordedProject.gitRemoteUrl)?.toLowerCase() !== scope?.toLowerCase())
+          return commandError('VALIDATION', 'The selected project and repository differ from the AWS owner scope.');
         if (!connectProject) return commandError('VALIDATION', `provider="${provider}" action="connect" needs the project (run it from the app repository or pass project).`, { next: ['hv_connections'] });
-        const specResult = new SpecStore().get(connectProject);
-        const step = await connecting.connect({ project: connectProject, ...(specResult ? { spec: specResult.spec } : {}),
-          input: { awsAccountId, azureSubscriptionId, azureApproved } });
+        const specResult = recordedProject ? new SpecStore().preview(connectProject) : undefined;
+        const step = await connecting.connect({ project: connectProject, ...(specResult ? { spec: specResult } : {}),
+          input: { awsAccountId, awsOwnerAccount, azureSubscriptionId, azureApproved } });
         if (step.status === 'invalid') return commandError('VALIDATION', step.message ?? 'The connection input is invalid.', { next: ['hv_connections'] });
         if (step.status === 'failed') return commandError('PROVIDER_ERROR', step.message ?? 'The connection did not complete.', { next: ['hv_connections'] });
         if (step.status === 'connected') return commandSuccess(step.result, { ...(step.next ? { next: step.next } : {}) });
@@ -425,7 +437,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'describe') {
         const incompatible = suppliedOptionNames({ credentials, credentialsRef, credentialsKey, credentialsMap,
           gcpProjectId, region, billingAccountName, deployServiceAccountEmail,
-          gcsAccess, memorystoreAccess, queueAccess, workerAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
+          gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
         if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
         const { context: repositoryGuidance } = await resolveGuidanceContext();
@@ -450,7 +462,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         gcsAccess,
         memorystoreAccess,
         queueAccess,
-        workerAccess,
+        workerAccess, budgetAccess,
         secretScopeAccess,
         adminCredentialsJson,
         adminCredentialsJsonRef,
@@ -505,12 +517,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && memorystoreAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'memorystoreAccess is supported only when preparing the shared cloudrun connection.');
       }
+      if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || migrationAccess || secretScopeAccess)) {
+        return commandError('VALIDATION', 'Review Google project billing warning access separately with action="prepare" and provider="cloudrun".');
+      }
       if (requestedAction === 'prepare' && workerAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'workerAccess is supported only when preparing the shared cloudrun connection.');
       }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
-        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, queueAccess, workerAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
+        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
         if (other.length) return commandError('VALIDATION', `secretScopeAccess is reviewed on its own and signs in with adminAuth="default" or an access token; remove: ${other.join(', ')}.`);
       }
       if (requestedAction === 'prepare' && queueAccess && provider !== 'cloudrun') {
@@ -672,7 +687,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcsAccess,
           memorystoreAccess,
           queueAccess,
-          workerAccess,
+          workerAccess, budgetAccess,
           ...(migrationAccess ? { migrationAccess, migrationSourceEnvironment, ...(migrationStorage && { migrationStorage }) } : {}),
           ...(gcpSetupPlanId && { gcpSetupPlanId }),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
@@ -777,7 +792,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         let credentialsToSave: Record<string, unknown>;
         const credentialsResolution: Record<string, ResolvedCredentialSource> = {};
         try {
-          const projectForSecretRef = project ?? ctx.resolveProject({});
+          // Only a secret-manager lookup needs project context to select its connection.
+          const projectForSecretRef = credentialsRef && parseSecretRef(credentialsRef.trim()) ? project ?? ctx.resolveProject({}) : null;
           credentialsToSave = credentialsRef
             ? await parseCredentialRef(provider, credentialsRef, credentialsKey, credentialsMap, {
               ...(projectForSecretRef ? { projectId: projectForSecretRef.id } : {}),

@@ -7,7 +7,7 @@ import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 import type { AwsEngineCredentials } from './aws-engine.adapter.js';
 import { awsEngineAuthentication } from './tofu/aws-engine.backend.js';
 import { awsKey } from './tofu/aws-engine.config.js';
-import { taskDefinitionIdentity, matchesTaskDefinitionFamily } from './aws-task-identity.js';
+import { ecsWorkerRolloutStatus, taskDefinitionIdentity, matchesTaskDefinitionFamily } from './aws-task-identity.js';
 
 /** Parses an ECS service ARN into its cluster ARN. */
 const clusterOfService = (serviceArn: string): string | undefined => {
@@ -163,7 +163,8 @@ export class AwsWorkloadDiagnostics {
       const latest = primary[0]!;
       const current = taskDefinitionIdentity(service.taskDefinition);
       if (!current || current.familyArn !== recorded.familyArn || current.revision < recorded.revision || latest.taskDefinition !== service.taskDefinition) return { presence: 'present', status: 'unknown', reason: 'The current service and primary revision do not confirm the bound task family release.' };
-      return { presence: 'present', runtime: serviceActivity(service, latest.rolloutState === 'FAILED'), status: latest.rolloutState === 'FAILED' ? 'failed' : latest.rolloutState === 'COMPLETED' && service.status === 'ACTIVE' && service.pendingCount === 0 && typeof service.desiredCount === 'number' && service.runningCount === service.desiredCount ? 'ready' : 'unknown' };
+      const status = ecsWorkerRolloutStatus(service, latest);
+      return { presence: 'present', runtime: serviceActivity(service, status === 'failed'), status };
     } catch (error) {
       throw new Error(redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
     }

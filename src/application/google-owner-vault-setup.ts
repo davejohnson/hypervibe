@@ -1,0 +1,39 @@
+import { googleOwnerVaultLocation, ownerVaultMarker } from './owner-vault-locations.js';
+import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { buildGoogleOwnerVault, googleVaultProjectNumber, locateGoogleOwnerVault } from '../adapters/providers/gcp/tofu/gcp-owner-vault.js';
+import { engineGcpAdapter } from './infrastructure-engine.js';
+import { resolveOwnerAuthority } from './owner-vault-access.js';
+import type { PrepareOwnerVault } from './owner-vault-setup.js';
+
+export const prepareGoogleOwnerVault: PrepareOwnerVault = async (ctx, params, repository, environment) => {
+  const hosting = params.spec.environments[params.environmentName]?.hosting;
+  if (hosting?.provider !== 'cloudrun') return { blocked: 'Select the saved Google Cloud environment for this repository.' };
+  const bound = environment.platformBindings.projectId;
+  if (bound !== undefined && typeof bound !== 'string') return { blocked: 'The saved Google Cloud project identity is invalid.' };
+  const selected = hosting.gcpProjectId ?? bound;
+  const adapter = await engineGcpAdapter(params.project, selected) ?? (selected ? await engineGcpAdapter(params.project) : undefined);
+  const connection = adapter?.engineConnection();
+  if (!connection || (selected && connection.projectId !== selected) || (bound && connection.projectId !== bound)) {
+    return { blocked: 'Connect the repository to its verified Google Cloud project before setting up recovery.' };
+  }
+  const project = connection.projectId;
+  const boundRegion = environment.platformBindings.environmentId;
+  const region = hosting.region ?? (typeof boundRegion === 'string' ? boundRegion : 'us-central1');
+  if (!/^[a-z]+-[a-z]+[0-9]+$/.test(region)) return { blocked: 'Choose a supported Google region for the recovery vault.' };
+  const owner = await resolveOwnerAuthority(ctx, { project: params.project.name, repository, target: { provider: 'gcp', project, region } });
+  if ('blocked' in owner) return owner;
+  if (!owner.googleToken || !/^[^@\s]+@[^@\s]+$/.test(owner.principal) || owner.principal.endsWith('.gserviceaccount.com')) {
+    return { blocked: 'Sign in with the Google account that will own the private journal.' };
+  }
+  const token = owner.googleToken;
+  const number = await googleVaultProjectNumber(project, token).catch(() => undefined);
+  if (!number) return { blocked: 'The signed-in Google owner could not verify the active billing project for the recovery vault.' };
+  const marker = ownerVaultMarker(owner.scope.repositoryId, params.project.name);
+  const setup = googleOwnerVaultLocation(project, number, region, marker, owner.principal);
+  return { environmentId: environment.id, repository, ownerId: owner.principalId, configuration: buildGoogleOwnerVault(setup), backend: gcpEngineBackend,
+    state: { provider: 'gcp', projectId: params.project.id, environmentId: 'owner-' + marker, partition: 'project-shared' },
+    label: `${setup.bucket}, its dedicated KMS key ring and two resource tag bindings in ${project}/${region}, restricted to ${owner.principal}`,
+    additionalCost: 'Google Cloud also charges for the two resource tag bindings.',
+    inspect: () => locateGoogleOwnerVault(setup, token),
+    administrator: async () => ({ env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: project }, redact: [token] }) };
+};

@@ -74,12 +74,16 @@
     "prepublishOnly": "npm run build && npm run prepublish-check"
   },
   "dependencies": {
+    "@aws-sdk/client-budgets": "^3.1167.0",
     "@aws-sdk/client-cloudwatch-logs": "^3.1167.0",
     "@aws-sdk/client-codebuild": "^3.1106.0",
+    "@aws-sdk/client-cost-explorer": "^3.1167.0",
     "@aws-sdk/client-ec2": "^3.1092.0",
     "@aws-sdk/client-ecr": "^3.1106.0",
     "@aws-sdk/client-ecs": "^3.1106.0",
     "@aws-sdk/client-iam": "^3.1106.0",
+    "@aws-sdk/client-kms": "3.1167.0",
+    "@aws-sdk/client-organizations": "^3.1167.0",
     "@aws-sdk/client-rds": "^3.1092.0",
     "@aws-sdk/client-rds-data": "^3.1106.0",
     "@aws-sdk/client-route-53": "3.1167.0",

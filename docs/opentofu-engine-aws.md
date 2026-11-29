@@ -163,7 +163,9 @@ not current quotes.
   both images in one job and reuses each existing immutable tag. The first
   infrastructure apply builds the images before creating workloads. Later
   releases update the web service and register task revisions for workers and
-  jobs. Scheduled jobs reference the family and run its latest revision.
+  jobs. Manual and CI worker releases wait for ECS to complete the rollout of
+  the newly registered task revision. A paused worker remains at zero tasks.
+  Scheduled jobs reference the family and run its latest revision.
   The web override path has offline Docker and AWS request coverage. Live
   qualification remains open. [#717](https://github.com/davejohnson/hypervibe/issues/717)
 

@@ -416,6 +416,17 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 15,
+    name: 'record_portable_project_owners',
+    up: `CREATE TABLE project_owner_journals (
+      project_name TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE, locator TEXT NOT NULL,
+      revision TEXT, checkpoint_digest TEXT, pending_proof TEXT, status TEXT NOT NULL
+    );
+    CREATE TABLE owner_restore_reviews (id TEXT PRIMARY KEY, locator TEXT NOT NULL, revision TEXT NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE TABLE project_owner_derivations (project_id TEXT PRIMARY KEY, project_name TEXT NOT NULL UNIQUE, encrypted TEXT NOT NULL);
+    CREATE TABLE restored_owner_plans (project_id TEXT NOT NULL, plan_id TEXT NOT NULL, PRIMARY KEY(project_id,plan_id))`,
+  },
 ];
 
 export class SqliteAdapter {

@@ -59,6 +59,7 @@ explicit message. Capabilities no engine builds yet are refused by one shared li
 | Buying a domain | reviewed Cloudflare purchase followed by Cloudflare DNS and Cloud Run attachment; offline coverage (#627) | blocked (#627) | blocked (#627) |
 | Generated and outside secrets | yes | yes | yes |
 | Secret limited to named services (`secrets.<KEY>.services`) | yes, as an access boundary: named services run as their own service accounts and other identities' project-wide Secret Accessor grants exclude the secret. Needs one administrator setup step before the plan, and a second after the apply when the secret already exists in the environment; until then it is reported as not enforced. Refused for an on-demand worker and with `gcpRuntimeSecretGrants`. Offline verification, no live run. | yes, as an access boundary: per-service IAM roles and a scheduler-only control role, in the environment plan. Offline verification, no live run. | yes, as an access boundary: per-service managed identities with per-secret Key Vault roles, in the environment plan. Offline verification, no live run. |
+| Manual rollback of a stateless web service | unavailable | one opted-in ECS Express web service, exact retained digest and unchanged configuration, offline rehearsal; live run pending | unavailable |
 | Branch CI releases | implemented GitHub OIDC path; existing evidence retained | implemented, offline verification; live OIDC/build/release unverified | implemented with a dedicated environment build registry, offline verification; live OIDC/build/release unverified |
 | Private package build token (`npm_token`) | implemented; private-package live run unverified | implemented; native request, generated command and configuration verified; live run unverified | implemented; ACR task request and configuration verified; live run unverified |
 | Manual release without a local checkout | implemented for a verified GitHub repository connection; exact-commit archive and build request checked offline, live unverified | unavailable; local checkout required | unavailable; local checkout required |
@@ -71,6 +72,55 @@ explicit message. Capabilities no engine builds yet are refused by one shared li
 | Database resilience, seed command, credential aliases | blocked | blocked | blocked |
 | Spend alerts | not built (#629) | not built (#629) | not built (#629) |
 | Remove Hypervibe's setup after every environment is torn down (`hv_connections action="remove-project"`) | deletes the Google project that setup created; offline verification | removes Hypervibe's user, roles, policies and GitHub sign-in from the account, keeps database snapshots; offline verification, not yet run live ([#827](https://github.com/davejohnson/hypervibe/issues/827)) | removes the project's resource group, Key Vault (purged), deploy app and roles; offline verification, not yet run live ([#828](https://github.com/davejohnson/hypervibe/issues/828)) |
+
+## Costs and spending warnings
+
+`hv_plan` and `hv_launch` show a 730-hour zero-traffic scenario with priced
+fixed items, shared resources and usage-based costs. Totals without reliable
+inputs remain unknown. The provider region and the price reference region can
+differ. Teardown plans also report their observed retained resources.
+
+An optional per-environment `spendWarning` takes a positive whole-number
+`monthlyAmount` and the owner's `ownerEmail`. The saved infrastructure plan
+reviews the native monthly budget, actual and forecast notifications, amount
+and recipient. The budget sends email. It cannot cap spending. Only usage with
+the environment's billing tag counts. Shared and untagged costs remain outside
+its scope. Existing specs request no warnings or extra billing grants.
+
+| Cloud | Amount and access | Spend shown by `hv_status` |
+| --- | --- | --- |
+| Google Cloud | Billing-account currency. Guided launch separately reviews project-level budget and email-channel permissions for the deploy identity. | The last approved query of a configured native BigQuery export supplies dated net tagged charges (including credits), projection and service change. Missing data or access stays unknown. |
+| AWS | USD. Guided connection separately reviews deploy access to `hv-budget-*` budgets. Setup includes read-only AWS Organizations membership lookup. A payer budget filters by linked account as well as tag. The payer must have activated the `hv-environment` cost allocation tag. Automatic tag activation is unavailable. | AWS Budgets returns actual and forecast tagged spend. Its summary omits the usage cutoff and service breakdown. A separately approved Cost Explorer report supplies dated service charges. A zero budget without confirmed tag activation stays unknown. |
+| Azure | Billing-account currency. The project resource-group connection needs access to Consumption budgets and Cost Management data. | Daily actual pre-tax charges in the reported currency, latest reported usage date, linear projection after three days, and largest service change against the same days last month. Empty, incomplete and mixed-currency responses stay unknown. |
+
+For an existing Google Cloud Billing standard or detailed export, set
+`billingExport.table` to its fully qualified native table and
+`billingExport.maximumBytesBilled` to the owner's per-query byte cap. The
+connection must be authorized to read that table and submit jobs in the
+environment's project. BigQuery must allow the explicit on-demand reservation
+override (`reservation: none`) so the byte cap bounds scan charges.
+`hv_plan scope="spend"` verifies the linked account,
+environment identity, table generation and location, then performs a no-charge
+BigQuery dry run. Its approved `hv_apply` submits a fixed, parameterized query
+under a stable job ID and saves only aggregate results. `hv_status` reads the
+last current-month result without submitting another query. Review another
+spend plan to refresh it. Shared charges and usage before the environment
+label was attached cannot be allocated reliably. See Google's [native export schema](https://cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/standard-usage)
+and [query pricing controls](https://cloud.google.com/bigquery/docs/best-practices-costs).
+
+For AWS, `hv_plan scope="spend"` reviews daily unblended charges from the
+primary billing view, filtered by account and environment cost allocation tag.
+An approved apply makes at most four requests with SDK retries disabled. At
+USD 0.01 per request this costs up to USD 0.04. An incomplete or uncertain
+response requires a new approval for further reads. Status can reuse the
+dated report without querying Cost Explorer. [AWS Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/)
+
+The ordinary tests cover provider contracts, scoped reads and generated
+configuration against pinned OpenTofu providers. Live budget creation, email
+delivery and invoice reconciliation have not been verified. Provider contracts
+are documented by [Google Cloud](https://cloud.google.com/billing/docs/how-to/budget-api-access-control),
+[AWS Budgets](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-create-filters.html)
+and [Azure Cost Management](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage).
 
 ## Read-only workload diagnostics
 

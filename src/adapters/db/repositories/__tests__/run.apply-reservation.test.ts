@@ -90,13 +90,14 @@ describe('apply-run reservation persistence', () => {
 
   it('rejects newer local state before running any missing migration', () => {
     const db = getDb();
+    const supportedVersion = db.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get() as number;
     db.exec('DELETE FROM schema_migrations WHERE version = 11');
     db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)')
       .run(999, 'future-schema');
     const before = db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
 
     expect(() => SqliteAdapter.getInstance().migrate()).toThrow(
-      /state uses schema 999.*supports schema 14.*Update Hypervibe/
+      new RegExp(`state uses schema 999.*supports schema ${supportedVersion}\\. Update Hypervibe`)
     );
     expect(db.prepare('SELECT * FROM schema_migrations ORDER BY version').all()).toEqual(before);
     expect(new EnvironmentRepository().findById(environmentId)?.projectId).toBe(projectId);

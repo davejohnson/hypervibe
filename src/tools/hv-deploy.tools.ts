@@ -20,6 +20,7 @@ import {
   planBlockRecovery,
 } from '../application/apply-plan.js';
 import { projectField, envField, confirmField } from './schemas.js';
+import { rollbackStatelessRelease } from '../application/stateless-rollback.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
 import { resolveReviewedBranchDeployTargets } from '../domain/services/managed-ci-targets.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -352,26 +353,32 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
 
   commands.register(
     'hv_rollback',
-    'Preview one exact recovery candidate read-only with action=preview, toSha, sourceWorkflowRunId and sourceArtifactId; preview never dispatches or requires confirmation. Original legacy v2 evidence is inspected without upgrading it or enabling unsupported legacy execution. Otherwise rollback a managed-CI environment through one plan-authorized command. Providers with a verified release-evidence implementation restore the previous exact-SHA release (or toSha) and return pending until verified with hv_ci_status; unsupported CI providers and direct-provider deployments fail closed without deploying current source. Database migrations and provider-side manual configuration are never reversed implicitly. Not a restart: the release already running is refused. To apply saved settings without new commits use hv_deploy redeployCurrent=true. Protected environments require confirm=true.',
+    'Restore a previously verified release. An enrolled manual stateless AWS web service accepts a successful toRunId to restore the exact image and verify public readiness. Use action="preview" with that run to inspect the candidate. Managed CI uses toSha and its verified release evidence and returns pending while the workflow runs. Managed CI preview needs exact sourceWorkflowRunId and sourceArtifactId. Rollback cannot reverse migrations. An unknown data contract blocks stateless rollback. Protected environments require confirm=true.',
     {
       project: projectField,
       env: envField,
       action: z.enum(['preview', 'execute']).optional().describe('Default execute. Preview reads exact original evidence and reports blockers without dispatching, including for the currently running SHA.'),
       sourceWorkflowRunId: z.string().regex(/^[1-9][0-9]*$/).optional().describe('Exact successful source workflow run; required only for preview.'),
       sourceArtifactId: z.string().regex(/^[1-9][0-9]*$/).optional().describe('Exact unexpired release artifact from that run; required only for preview.'),
-      toRunId: z.string().uuid().optional().describe('Legacy compatibility selector. Direct-provider runs lack verified immutable release evidence, so this input fails closed; managed CI uses toSha. Mutually exclusive with toSha.'),
+      toRunId: z.string().uuid().optional().describe('Exact successful manual apply run for an enrolled stateless web deployment. Historical runs without a verified image/target receipt cannot be restored. Managed CI uses toSha.'),
       toSha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe('Specific previously verified exact Git SHA for a managed CI rollback. Mutually exclusive with toRunId.'),
-      services: z.array(z.string()).optional().describe('Legacy direct-provider selector. Managed CI restores the complete verified release and rejects per-service rollback; direct-provider rollback is unsupported.'),
+      services: z.array(z.string()).optional().describe('Legacy service selector. Both managed CI and verified stateless restoration require the complete release.'),
       confirm: confirmField,
     },
     wrapCommandHandler(async ({ project: projectRef, env, toRunId, toSha, services, confirm, action, sourceWorkflowRunId, sourceArtifactId }) => {
       if (toRunId && toSha) {
         throw new HvError('VALIDATION', 'Pass either toRunId or toSha, not both.', {
-          hint: 'Use toSha for a managed-CI release. toRunId is retained only for compatibility and cannot authorize a direct-provider rollback.',
+          hint: 'Use toSha for a managed CI release or toRunId for an enrolled manual stateless web service.',
         });
       }
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: action === 'preview' });
       const environment = ctx.resolveEnvironmentOrThrow(project, env);
+
+      if (toRunId && !services?.length && !sourceWorkflowRunId && !sourceArtifactId) {
+        if (action !== 'preview') assertConfirmed(project, environment, confirm, 'hv_rollback');
+        const manual = await rollbackStatelessRelease(ctx, project, environment, toRunId, action === 'preview');
+        if (manual) return manual;
+      }
 
       if (action === 'preview') {
         if (!toSha || toRunId || services?.length || !sourceWorkflowRunId || !sourceArtifactId

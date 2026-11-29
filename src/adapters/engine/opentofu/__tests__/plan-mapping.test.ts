@@ -23,6 +23,28 @@ function plan(changes: Array<{ address: string; type: string; actions: string[];
 }
 
 describe('Cloud Run engine configuration', () => {
+  it.each([
+    ['aws_s3_bucket_public_access_block', { block_public_policy: true }, { block_public_policy: false }, 'bucket safeguard enabled', 'bucket safeguard disabled'],
+    ['google_sql_database_instance', { settings: [{ ip_configuration: [{ ipv4_enabled: false }] }] },
+      { settings: [{ ip_configuration: [{ ipv4_enabled: true }] }] }, 'public IPv4 address disabled', 'public database address enabled'],
+  ] as const)('reports the exact observed and proposed setting for %s', (type, before, after, from, to) => {
+    const raw = { address: type + '.resource', type, actions: ['update'], before, after };
+    expect(parseEnginePlan(plan([raw])).changes[0]?.access).toEqual([expect.objectContaining({ from, to })]);
+    const masked = JSON.parse(plan([raw]));
+    masked.resource_changes[0].change.after_sensitive = true;
+    expect(parseEnginePlan(JSON.stringify(masked)).changes[0]?.access?.[0]?.to).toBe('unknown');
+  });
+
+  it('explains a change in anonymous container reads without leaking other attributes', () => {
+    const address = 'azurerm_storage_container.uploads';
+    const parsed = parseEnginePlan(plan([{ address, type: 'azurerm_storage_container', actions: ['update'],
+      before: { container_access_type: 'private' }, after: { container_access_type: 'blob', unrelated: 'sensitive-value' } }]));
+    const { actions } = translateEnginePlan({ provider: 'azure', segment, parsed,
+      configuration: { files: {}, resources: { [address]: { actionId: 'storage:uploads', name: 'uploads', kind: 'storage' } } } });
+    expect(actions[0]?.diff).toContainEqual(expect.objectContaining({ from: 'anonymous reads disabled', to: 'anonymous blob reads permitted at container level' }));
+    expect(actions[0]?.requiresConfirm).toBe(true);
+    expect(JSON.stringify(actions)).not.toContain('sensitive-value');
+  });
   it('wires secrets by reference, keeps image ownership narrow and never embeds values', () => {
     const service = (configuration.files['cloudrun.tf.json'] as any).resource.google_cloud_run_v2_service.web;
     const env = service.template[0].containers[0].env;
