@@ -1099,6 +1099,21 @@ describe('github tools', () => {
     expect(githubActionsWorkflowInputHash(input)).not.toBe(canonicalJsonSha256({version: 1, rendererRevision: 8, ...input}));
   });
 
+  it('requires a reviewed production workflow upgrade and retains the previous staging contract', () => {
+    const migration = {includeStep: false};
+    for (const kind of ['production', 'staging'] as const) {
+      const target: BranchDeployTarget = {environmentName: kind, kind, branch: 'main', autoDeployOnPush: false,
+        serviceNames: ['web'], providerServiceIds: ['web-1']};
+      const input = {provider: 'railway', target, migration};
+      const previous = canonicalJsonSha256({version: 1, rendererRevision: 9, ...input});
+      const current = githubActionsWorkflowInputHash(input);
+      if (kind === 'production') {
+        expect(previous).toBe('f50b21fad0504ec65d5d41f6d5eba650a12c883c8c7c8afe78c6765a28575666');
+        expect(current).not.toBe(previous);
+      } else expect(current).toBe(previous);
+    }
+  });
+
   it('requires review of the iOS provenance repair without migrating server-only workflows', () => {
     const target: BranchDeployTarget = {
       environmentName: 'production', kind: 'production', branch: 'main',
@@ -1117,7 +1132,7 @@ describe('github tools', () => {
     // The previously accepted semantic contract had no iOS renderer revision.
     // Keeping that hash would silently retain the unsafe embedded runtime.
     const previousContract = {
-      version: 1, rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
+      version: 1, rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, productionSourceRevision: 1,
       provider: 'railway', target, migration,
     };
     const input = { provider: 'railway', target, migration };

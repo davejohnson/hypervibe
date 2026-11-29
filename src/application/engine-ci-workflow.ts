@@ -1,3 +1,4 @@
+import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
 import YAML from 'yaml';
 import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import { writeReleaseWorkflow } from './infrastructure-engine-ci.js';
@@ -20,7 +21,8 @@ export function renderEngineCiWorkflow(value: unknown, version = HYPERVIBE_VERSI
         { uses: 'actions/checkout@v7', with: { 'persist-credentials': false } },
         { uses: 'actions/setup-node@v6', with: { 'node-version': '22' } },
         { name: 'Install the pinned Hypervibe release runner', run: `npm install --prefix "$RUNNER_TEMP/hypervibe-ci" --no-audit --no-fund @hypervibe/hypervibe@${version}` },
-        { name: 'Release the applied environment', run: 'node --input-type=module -e \'const {pathToFileURL}=await import("node:url"); const m=await import(pathToFileURL(process.env.RUNNER_TEMP+"/hypervibe-ci/node_modules/@hypervibe/hypervibe/dist/ci/engine-release.js").href); await m.runEngineCiReleaseFromProcess();\'' },
+        { name: 'Release the applied environment', ...(classifyManagedCiEnvironment(binding.environmentName) === 'production'
+          ? {env: {GITHUB_TOKEN: '${{ github.token }}'}} : {}), run: 'node --input-type=module -e \'const {pathToFileURL}=await import("node:url"); const m=await import(pathToFileURL(process.env.RUNNER_TEMP+"/hypervibe-ci/node_modules/@hypervibe/hypervibe/dist/ci/engine-release.js").href); await m.runEngineCiReleaseFromProcess();\'' },
         { name: 'Save release evidence', if: 'always()', uses: 'actions/upload-artifact@v7', with: { name: `hypervibe-release-${binding.environmentName}`, path: '${{ runner.temp }}/hypervibe-release.json', 'if-no-files-found': 'warn', 'retention-days': 14 } },
       ],
     } },

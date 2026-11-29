@@ -1,0 +1,45 @@
+# Managed by Hypervibe. Native resources must already exist in the applied binding.
+name: Hypervibe release (production)
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: hypervibe-release-production
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'owner/app' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HYPERVIBE_CI_ENVIRONMENT: production
+      HYPERVIBE_CI_RECEIPT_PATH: ${{ runner.temp }}/hypervibe-release.json
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install the pinned Hypervibe release runner
+        run: npm install --prefix "$RUNNER_TEMP/hypervibe-ci" --no-audit --no-fund
+          @hypervibe/hypervibe@0.1.52
+      - name: Release the applied environment
+        run: node --input-type=module -e 'const {pathToFileURL}=await
+          import("node:url"); const m=await
+          import(pathToFileURL(process.env.RUNNER_TEMP+"/hypervibe-ci/node_modules/@hypervibe/hypervibe/dist/ci/engine-release.js").href);
+          await m.runEngineCiReleaseFromProcess();'
+      - name: Save release evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hypervibe-release-production
+          path: ${{ runner.temp }}/hypervibe-release.json
+          if-no-files-found: warn
+          retention-days: 14
