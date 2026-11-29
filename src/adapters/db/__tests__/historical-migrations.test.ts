@@ -20,6 +20,8 @@ beforeEach(() => {
   adapter = initializeDatabase(path.join(directory, 'state.db'));
   const db = adapter.getDb();
   db.exec(`
+    DROP TRIGGER invalidate_binding_source;
+    DROP TABLE environment_binding_sources;
     DROP TABLE project_owner_journals;
     DROP TABLE owner_restore_reviews;
     DROP TABLE project_owner_derivations;
@@ -89,6 +91,7 @@ describe('historical migration reconciliation', () => {
       { version: 13, name: 'reconcile_historical_apply_serialization' },
       { version: 14, name: 'record_spec_writer_identity' },
       { version: 15, name: 'record_portable_project_owners' },
+      { version: 16, name: 'record_binding_source_commits' },
     ]);
     expect(db.prepare('SELECT * FROM schema_migrations WHERE version <= 12 ORDER BY version').all()).toEqual(history);
     expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(historicalRows);

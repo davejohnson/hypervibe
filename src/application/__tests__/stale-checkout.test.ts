@@ -259,28 +259,79 @@ describe('repository setup and recorded provider bindings', () => {
     }
   });
 
-  it('hydrates a teammate and takes their committed change from the recorded bindings regardless of file time', () => {
-    const { current } = repositories(0);
-    process.chdir(current);
+  const bindingsFile = '.hypervibe/bindings.json';
+  function publishService(checkout: string, serviceId: string) {
+    const platformBindings = { projectId: 'host-project', services: { api: { serviceId } } };
+    writeFileSync(path.join(checkout, bindingsFile), JSON.stringify({
+      version: 1, project: 'app', environments: { staging: { platformBindings } },
+    }));
+    git(checkout, 'add', bindingsFile);
+    git(checkout, 'commit', '-qm', 'Bind ' + serviceId);
+    git(checkout, 'push', '-q');
+    return platformBindings;
+  }
+
+  it('hydrates a teammate offline and accepts a published update after pulling, regardless of file time', () => {
+    const { current, stale } = repositories(0);
+    const initial = publishService(current, 'svc-1');
+    git(stale, 'pull', '-q');
+    git(stale, 'config', 'remote.origin.uploadpack', 'false');
+    process.chdir(stale);
     const ctx = createCommandContext();
-    const file = path.join(current, '.hypervibe/bindings.json');
-    const initial = { version: 1, project: 'app', environments: { staging: { platformBindings: {
-      projectId: 'host-project', services: { api: { serviceId: 'svc-1' } },
-    } } } };
-    writeFileSync(file, JSON.stringify(initial));
-    git(current, 'add', '.hypervibe/bindings.json');
-    git(current, 'commit', '-qm', 'record initial provider bindings');
     const project = ctx.resolveProjectOrThrow({ project: 'app' });
     const env = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
-    expect(env.platformBindings).toEqual(initial.environments.staging.platformBindings);
-    const next = structuredClone(initial);
-    next.environments.staging.platformBindings.services.api.serviceId = 'svc-2';
-    writeFileSync(file, JSON.stringify(next));
-    git(current, 'add', '.hypervibe/bindings.json');
-    git(current, 'commit', '-qm', 'publish changed provider bindings');
+    expect(env.platformBindings).toEqual(initial);
+    git(stale, 'config', '--unset', 'remote.origin.uploadpack');
+    const next = publishService(current, 'svc-2');
+    git(stale, 'pull', '-q');
     const oldTime = new Date(env.updatedAt.getTime() - 60_000);
-    utimesSync(file, oldTime, oldTime);
+    utimesSync(path.join(stale, bindingsFile), oldTime, oldTime);
     expect(ctx.resolveProjectOrThrow({ project: project.id }).id).toBe(project.id);
-    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(next.environments.staging.platformBindings);
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(next);
+  });
+
+  it('keeps the published A after A → B → A when a second checkout still contains B', () => {
+    const { current, stale } = repositories(0);
+    const initial = publishService(current, 'svc-A');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const env = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
+    const next = publishService(current, 'svc-B');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(next);
+    git(stale, 'pull', '-q');
+    publishService(current, 'svc-A');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(initial);
+    process.chdir(stale);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(initial);
+  });
+
+  it('preserves a newer provider change even when a checkout still matches the published export', () => {
+    const { current, stale } = repositories(0);
+    const initial = publishService(current, 'svc-A');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const env = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
+    const next = publishService(current, 'svc-B');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(next);
+    git(stale, 'pull', '-q');
+    ctx.repos.environments.update(env.id, { platformBindings: initial });
+    process.chdir(stale);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(initial);
+
+    // Once the owner publishes the verified local change, the next published
+    // replacement can again be received by this device.
+    process.chdir(current);
+    publishService(current, 'svc-A');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    const latest = publishService(current, 'svc-C');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(latest);
   });
 });

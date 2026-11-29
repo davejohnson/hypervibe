@@ -442,37 +442,43 @@ export function readRepoBindingsFile(projectName?: string, startDir = primaryWor
   return { path: file, document };
 }
 
-/**
- * A changed export may replace recorded bindings when it is committed and descends
- * from the version this device has. Inspect only the local history of this file.
- */
-export function committedBindingsAdvance(
-  file: { path: string; document: RepoBindingsFile },
-  recorded: Map<string, Record<string, unknown>>,
-): boolean {
-  const cwd = path.dirname(path.dirname(file.path));
-  const relative = `${HYPERVIBE_DIR}/${BINDINGS_FILE}`;
-  const deadline = Date.now() + 5_000;
-  const git = (args: string[]) => {
-    const remaining = deadline - Date.now();
-    if (remaining < 1) throw new Error('Local binding history could not be read in time.');
-    return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: remaining, maxBuffer: 4 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' } });
-  };
-  const documentAt = (revision: string) =>
-    parseDocument(JSON.parse(git(['show', `${revision}:${relative}`])), file.path, file.document.project);
+// Read committed objects by ID. A missing object, offline origin or dirty export
+// cannot establish that a file replaces previously recorded provider identities.
+function bindingGit(root: string, args: string[]): string {
+  return execFileSync('git', ['--no-replace-objects', ...args], {
+    cwd: root, encoding: 'utf8', timeout: 5_000, maxBuffer: 4 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1',
+      GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', SSH_ASKPASS: 'true', GCM_INTERACTIVE: 'never' },
+  }).trim();
+}
+
+type BindingExport = { path: string; document: RepoBindingsFile };
+
+function bindingsAt(file: BindingExport, commit: string): RepoBindingsFile {
+  const root = path.dirname(path.dirname(file.path));
+  const raw = bindingGit(root, ['show', commit + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
+  return parseDocument(parseBindingsJson(raw, file.path), file.path, file.document.project);
+}
+
+export function bindingSourceCommit(file: BindingExport, published = false): string | null {
+  const root = path.dirname(path.dirname(file.path));
   try {
-    // Compare the parsed documents so ordinary changes in formatting have no effect.
-    const head = git(['rev-parse', '--verify', 'HEAD']).trim();
-    if (!isDeepStrictEqual(documentAt(head), file.document)) return false;
-    const revisions = git(['log', '--first-parent', '--format=%H', head, '--', relative]).trim().split('\n');
-    for (const revision of revisions.slice(1)) {
-      const previous = documentAt(revision);
-      if ([...recorded].every(([name, bindings]) =>
-        isDeepStrictEqual(previous.environments[name]?.platformBindings, bindings))) return true;
-    }
-  } catch { /* Missing or incomplete local history cannot establish an update. */ }
-  return false;
+    const commit = published
+      ? bindingGit(root, ['ls-remote', '--exit-code', '--', 'origin', 'HEAD']).split('\t')[0]!
+      : bindingGit(root, ['rev-parse', '--verify', 'HEAD']);
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return null;
+    return isDeepStrictEqual(bindingsAt(file, commit), file.document) ? commit : null;
+  } catch { return null; }
+}
+
+export function bindingSourceAdvances(
+  file: BindingExport, previous: string, published: string, environment: string, recorded: Record<string, unknown>,
+): boolean {
+  if (previous === published) return false;
+  try {
+    bindingGit(path.dirname(path.dirname(file.path)), ['merge-base', '--is-ancestor', previous, published]);
+    return isDeepStrictEqual(bindingsAt(file, previous).environments[environment]?.platformBindings, recorded);
+  } catch { return false; }
 }
 
 export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {

@@ -1,6 +1,7 @@
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
+import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../adapters/db/repositories/service.repository.js';
 import { ComponentRepository } from '../adapters/db/repositories/component.repository.js';
@@ -13,9 +14,9 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
-import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, normalizeGitRemoteIdentity, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { committedBindingsAdvance, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, isReadOnlyWorkspace, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
@@ -90,7 +91,20 @@ export function createCommandContext(): CommandContext {
   ): void => {
     if (!bindings) return;
 
-    const replacements = new Map<string, Record<string, unknown>>();
+    let local: string | null | undefined;
+    let published: string | null | undefined;
+    const localCommit = () => local === undefined ? (local = bindingSourceCommit(bindings)) : local;
+    const publishedCommit = () => {
+      if (published !== undefined) return published;
+      const root = path.dirname(path.dirname(bindings.path));
+      const actual = detectGitRemoteUrl(root);
+      const expected = project.gitRemoteUrl;
+      const identity = normalizeGitRemoteIdentity(actual ?? undefined);
+      const matches = !!expected && (identity ? identity === normalizeGitRemoteIdentity(expected)
+        : path.isAbsolute(expected) && actual === expected);
+      return published = matches && localCommit() ? bindingSourceCommit(bindings, true) : null;
+    };
+    const verify: Array<() => boolean> = [];
     const take: Array<() => void> = [];
     const readOnlyConflict = () => new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
       hint: 'Reconcile the reviewed bindings before read-only inspection. Preview uses recorded provider identities.',
@@ -99,28 +113,53 @@ export function createCommandContext(): CommandContext {
       const existing = repos.environments.findByProjectAndName(project.id, envName);
       if (!existing) {
         if (readOnly) throw readOnlyConflict();
-        take.push(() => { repos.environments.create({ projectId: project.id, name: envName, platformBindings }); });
+        const commit = localCommit();
+        verify.push(() => !repos.environments.findByProjectAndName(project.id, envName));
+        take.push(() => {
+          const env = repos.environments.create({ projectId: project.id, name: envName, platformBindings });
+          if (commit) repos.environments.rememberBindingSource(env.id, commit);
+        });
         continue;
       }
       const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
-      if (isDeepStrictEqual(existing.platformBindings, merged)) continue;
-      // Exports can include public data derived from other records, e.g. database
-      // recovery coordinates. Compare against what this device would export.
+      const unchanged = isDeepStrictEqual(existing.platformBindings, merged);
+      const previous = repos.environments.bindingSource(existing.id);
+      if (unchanged && (previous || readOnly)) continue;
+      // The public export may include data derived from component records.
       const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
         ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
       const recorded = publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id));
-      if (!isDeepStrictEqual(recorded, platformBindings)) {
-        if (readOnly) throw readOnlyConflict();
-        if (Object.keys(recorded).length) replacements.set(envName, recorded);
+      const differs = !isDeepStrictEqual(recorded, platformBindings);
+      if (readOnly) {
+        if (differs) throw readOnlyConflict();
+        continue;
       }
-      if (!readOnly) take.push(() => { repos.environments.update(existing.id, { platformBindings: merged }); });
-    }
-    if (replacements.size && !committedBindingsAdvance(bindings, replacements)) {
-      throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${[...replacements.keys()].join(', ')}.`, {
-        hint: 'Use the checkout containing the latest committed provider bindings. If a provider resource was replaced, restore the matching owner checkpoint or reconcile the verified provider identity before continuing.',
+      let source: string | null;
+      if (Object.keys(recorded).length && differs) {
+        if (unchanged) continue; // This device already retains the newer recovery receipt.
+        source = previous && publishedCommit();
+        if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
+          throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
+            hint: 'Pull the latest provider bindings from the default branch. If this device has newer resource IDs, publish its verified bindings or restore the matching owner checkpoint before continuing.',
+          });
+        }
+      } else {
+        // A provider write clears the previous commit. Before re-establishing its
+        // baseline, verify that the published export agrees with the recorded IDs.
+        source = Object.keys(recorded).length ? previous ?? publishedCommit() : localCommit();
+      }
+      if (unchanged && !source) continue;
+      verify.push(() => repos.environments.bindingSource(existing.id) === previous
+        && isDeepStrictEqual(repos.environments.findById(existing.id)?.platformBindings, existing.platformBindings));
+      take.push(() => {
+        if (!unchanged) repos.environments.update(existing.id, { platformBindings: merged });
+        if (source) repos.environments.rememberBindingSource(existing.id, source);
       });
     }
-    for (const save of take) save();
+    if (take.length) getDb().transaction(() => {
+      if (!verify.every(matches => matches())) throw new HvError('VALIDATION', 'The recorded provider bindings changed during import. Retry from the latest checkout.');
+      for (const save of take) save();
+    }).immediate();
   };
 
   const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly = false): Project | null => {
