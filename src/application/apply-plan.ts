@@ -1,6 +1,4 @@
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
-import { applyOwnerEnrollment } from './owner-plan.js';
-import { applyOwnerVaultSetup } from './owner-vault-setup.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
@@ -829,13 +827,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
       (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
     if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };
-  }
-  if (planScope === 'owner-enroll' || planScope === 'owner-vault') {
-    if (invalidSpec) return invalidSpec;
-    const apply = planScope === 'owner-enroll' ? applyOwnerEnrollment : applyOwnerVaultSetup;
-    const outcome = await apply(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] });
-    return outcome.kind === 'blocked' ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
-      : { kind: outcome.kind, envName: outcome.envName, result: outcome.result, actionScopedWarnings: [] };
   }
   if (planScope === 'bucket-backups') {
     if (invalidSpec) return invalidSpec;

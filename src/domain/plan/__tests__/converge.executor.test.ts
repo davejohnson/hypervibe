@@ -111,6 +111,17 @@ describe('ConvergeExecutor staleness', () => {
     expect(result.error).toContain('not found');
   });
 
+  it('requires a fresh review for a cancelled plan before reserving an apply', async () => {
+    const planRunId = storePlan([action({ id: 'service:web' })]);
+    runRepo().updateStatus(planRunId, 'cancelled');
+    const handler = vi.fn().mockResolvedValue({ success: true });
+    const result = await new ConvergeExecutor().execute({ planRunId, currentSpecRevision: 1, handler });
+
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('Run hv_plan again') });
+    expect(handler).not.toHaveBeenCalled();
+    expect(runRepo().findByProjectId(projectId).map(run => run.type)).toEqual(['plan']);
+  });
+
   it('rejects malformed persisted actions before reserving an apply', async () => {
     const plan = runRepo().create({
       projectId,
