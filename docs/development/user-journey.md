@@ -19,6 +19,12 @@ Hypervibe does the routine setup and explains each remaining action. It does not
 ask the user to choose an engine, design cloud resources, install cloud CLIs or
 Docker, or manually repeat a sequence of infrastructure rounds.
 
+The project owns its cloud resources. An authorized teammate can clone the repository,
+sign in with their own account, release a commit, and review and apply changes to
+resources another teammate created. Removing one resource must identify it in the
+plan and leave its siblings in place. The person who created it can be offline.
+Project management access does not grant recovery of anyone else's private keys.
+
 The current npm installation requires Node.js and npm. Removing those prerequisites
 is separate work. Hypervibe must manage its pinned, private OpenTofu dependencies.
 No part of this target authorizes live spending, data copies or deletion without
