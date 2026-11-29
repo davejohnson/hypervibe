@@ -1,3 +1,4 @@
+import { commandEnvironment } from '../application/command-environment.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
 import { ownerTargetSchema, ownerVaultSchema } from '../domain/plan/owner-state.contract.js';
@@ -43,7 +44,7 @@ import { withReceiptValidatedManagedSecretBindings } from '../domain/services/ma
 import { runtimeRolloutRequirements } from '../domain/services/runtime-rollout.service.js';
 import { databaseConsumerReadiness, databaseConsumerRolloutRequirements, databaseConsumersUnknown } from '../domain/services/database-consumer-readiness.service.js';
 import { planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
-import { githubActionsCanonicalEnvironment, resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
+import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { retainedDatabaseStatus, explicitBackupEvidence } from '../application/retained-diagnostics.js';
 import { requiredConnectionChecklist } from '../application/spec-connections.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -331,14 +332,6 @@ function repositoryPlanHint(spec: ProjectSpec): string | undefined {
     return 'Review GitHub files and settings with hv_plan scope="repository". Use hv_plan without a scope to review cloud infrastructure.';
   }
   return undefined;
-}
-
-function commandEnvironment(spec: ProjectSpec, requested: string | undefined): string {
-  const explicit = requested?.trim();
-  if (explicit) return explicit;
-  return Object.keys(spec.environments).length === 0
-    ? githubActionsCanonicalEnvironment(spec) ?? 'staging'
-    : 'staging';
 }
 
 function mergeLocalEnvWrites(
@@ -765,8 +758,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
         return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
-      const defaultRepoEnv = repositoryOnly && routingSpec ? githubCanonicalEnvironment(routingSpec.spec) : undefined;
-      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env?.trim() || defaultRepoEnv) : env?.trim() || 'staging';
+      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || 'staging';
       if (scope === 'owner-state') {
         if (!routingSpec) return commandError('VALIDATION', 'The project has no recorded desired state.');
         const reviewed = await planOwnerState(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment, ownerVault });

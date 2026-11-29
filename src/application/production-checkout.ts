@@ -1,3 +1,4 @@
+import { commandEnvironment } from './command-environment.js';
 import path from 'node:path';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
 import { repositoryIdentity, verifyProductionCheckout } from './production-git.js';
@@ -45,8 +46,10 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
       ];
     })];
   }
-  if (command === 'hv_launch') return [input.env ?? envs[0]?.[0]];
-  return [input.env ?? (spec && !envs.length && githubActionsCanonicalEnvironment(spec))];
+  const requested = typeof input.env === 'string' ? input.env.trim() : undefined;
+  if (command === 'hv_launch') return [requested || envs[0]?.[0]];
+  if (command === 'hv_plan' && spec) return [commandEnvironment(spec, requested, String(input.scope))];
+  return [requested];
 }
 
 // Inspect only commands that consume checkout inputs for a production operation.
