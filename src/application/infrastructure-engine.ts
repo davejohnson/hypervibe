@@ -3,7 +3,7 @@ import { engineBucketName } from '../domain/services/resource-names.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { classifyWakerReadError, type WakerReadFailure } from './waker-read-error.js';
 import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '../adapters/providers/gcp/gcp-hmac-key.js';
-import { repositorySourceArchive } from './repository-source.js';
+import { releaseRepository, repositorySourceArchive } from './repository-source.js';
 import { healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { statSync } from 'node:fs';
@@ -2157,6 +2157,8 @@ export async function releaseEngineServices(ctx: CommandContext, params: {
 }): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) return { blocked: 'Environment is not managed by the OpenTofu engine.' };
+  const source = releaseRepository({ projectRemote: params.project.gitRemoteUrl, specRemote: params.spec.gitRemoteUrl });
+  if (source.blocked) return { blocked: source.blocked };
   return engine.release(ctx, params) as Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }>;
 }
 
