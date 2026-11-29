@@ -6086,9 +6086,9 @@ function sameSnapshot(original, current) {
 	]);
 	return snapshot(original) === snapshot(current);
 }
-function canApply(item, finding, mutation) {
+function canApply(item, finding, mutation, now) {
 	const at = Date.parse(mutation.evidenceAt);
-	if (!Number.isFinite(at) || item.kind !== finding.kind) return false;
+	if (!Number.isFinite(at) || at > now.getTime() || item.kind !== finding.kind) return false;
 	if (mutation.operation === "prioritize") {
 		if (item.draft || finding.action !== "prioritize") return false;
 		const lastDecision = mutation.sourceSha ? Date.parse(item.reconfirmedAt ?? "") : at;
@@ -6098,6 +6098,19 @@ function canApply(item, finding, mutation) {
 	if (item.reopenedAt && (mutation.sourceSha || at <= Date.parse(item.reopenedAt))) return false;
 	if (item.kind === "pr") return finding.action === "close-superseded" && mutation.operation === "close-pr";
 	return mutation.operation === "completed" && finding.action === "close-completed" || mutation.operation === "not_planned" && ["close-not-planned", "close-superseded"].includes(finding.action);
+}
+function proposedBacklogActions(items, findings, now) {
+	const byNumber = new Map(items.map((item) => [item.number, item]));
+	return findings.flatMap((finding) => {
+		const item = byNumber.get(finding.number);
+		const { mutation, ...change } = finding;
+		if (!item || !mutation || !canApply(item, finding, mutation, now)) return [];
+		return [{
+			...change,
+			...mutation,
+			item
+		}];
+	});
 }
 async function ensureLabel(github, repo, tier) {
 	const name = label(tier);
@@ -6199,24 +6212,22 @@ async function recover(github, repo, journal, page, entry, now) {
 	if (entry.status === "applied") await finishEntry(github, repo, journal, page, entry, now);
 }
 /** The bot journal is a write-ahead record. Retry from it even when the changed item is already closed. */
-async function applyBacklogActions(github, repo, items, findings, now, journalNumber, runId = now.toISOString(), runAttempt) {
+async function applyBacklogActions(github, repo, changes, now, journalNumber, runId = now.toISOString(), runAttempt) {
 	const pages = await readPages(github, repo, journalNumber);
 	for (const page of pages) for (const entry of page.entries) if (entry.status === "pending" || entry.status === "applied") await recover(github, repo, journalNumber, page, entry, now);
 	const done = new Set(pages.flatMap((p) => p.entries.filter((e) => e.status === "done").map((e) => e.key)));
-	const byNumber = new Map(items.map((i) => [i.number, i]));
 	let page;
-	for (const f of findings) {
-		const m = f.mutation;
-		const item = byNumber.get(f.number);
-		if (!m || !item || item.number === journalNumber || !canApply(item, f, m) || Date.parse(m.evidenceAt) > now.getTime()) continue;
-		const evidenceUrl = safeLink(repo, m.evidenceUrl);
+	for (const change of changes) {
+		const { item, operation, priority, sourceSha } = change;
+		if (item.number === journalNumber) continue;
+		const evidenceUrl = safeLink(repo, change.evidenceUrl);
 		const key = createHash("sha256").update(JSON.stringify([
 			repo.id,
 			item.number,
-			m.operation,
-			f.priority,
+			operation,
+			priority,
 			evidenceUrl,
-			m.evidenceAt
+			change.evidenceAt
 		])).digest("hex");
 		if (done.has(key)) continue;
 		const fresh = () => loadBacklogItem(github, repo.id, repo, item.kind, item.number);
@@ -6224,21 +6235,21 @@ async function applyBacklogActions(github, repo, items, findings, now, journalNu
 		const record = recordSchema.parse({
 			number: item.number,
 			kind: item.kind,
-			title: publicText(f.title, 180),
-			operation: m.operation,
-			priority: f.priority,
-			reason: f.priority ? `Open ${f.ageDays} days. ${publicText(f.reason, 355)}` : publicText(f.reason, 400),
+			title: publicText(change.title, 180),
+			operation,
+			priority,
+			reason: priority ? `Open ${change.ageDays} days. ${publicText(change.reason, 355)}` : publicText(change.reason, 400),
 			evidenceUrl,
 			at: now.toISOString(),
 			runId
 		});
-		if (f.priority) await ensureLabel(github, repo, f.priority);
+		if (priority) await ensureLabel(github, repo, priority);
 		const entry = {
 			key,
 			status: "pending",
 			record,
 			priorEvent: (await eventsFor(github, repo, record)).at(-1)?.id ?? null,
-			priorTiers: f.priority ? tiers.filter((t) => tiers.indexOf(t) < tiers.indexOf(f.priority) && item.labels.some((n) => n.toLowerCase() === label(t))) : []
+			priorTiers: priority ? tiers.filter((t) => tiers.indexOf(t) < tiers.indexOf(priority) && item.labels.some((n) => n.toLowerCase() === label(t))) : []
 		};
 		if (!page || page.entries.length >= pageSize$1 || Buffer.byteLength(pageBody(repo, [...page.entries, entry])) > 6e4) {
 			page = { entries: [] };
@@ -6247,7 +6258,7 @@ async function applyBacklogActions(github, repo, items, findings, now, journalNu
 		page.entries.push(entry);
 		await savePage(github, repo, journalNumber, page);
 		let tipMatches = true;
-		if (m.sourceSha) tipMatches = (await github.request("GET", repositoryPath(repo.id, "/git/ref/heads/" + repo.default_branch.split("/").map(encodeURIComponent).join("/"))))?.object?.sha === m.sourceSha;
+		if (sourceSha) tipMatches = (await github.request("GET", repositoryPath(repo.id, "/git/ref/heads/" + repo.default_branch.split("/").map(encodeURIComponent).join("/"))))?.object?.sha === sourceSha;
 		if (!tipMatches || !sameSnapshot(item, await fresh())) {
 			entry.status = "skipped";
 			await savePage(github, repo, journalNumber, page);
@@ -6753,16 +6764,12 @@ async function backlogReview(github, id, now, publisher, modelKey) {
 	const items = (await loadBacklog(github, id, repository)).filter((item) => !item.systemItem);
 	const matches = await addMergedTitleEvidence(github, repository.node_id, repository.default_branch, items, now);
 	const { judgments, coverage } = await judgeBacklog(github, repository, items, now, modelKey);
-	const findings = reviewBacklog(items, now, judgments);
-	const proposed = findings.flatMap((finding) => finding.mutation ? [{
-		...finding,
-		operation: finding.mutation.operation
-	}] : []);
+	const proposed = proposedBacklogActions(items, reviewBacklog(items, now, judgments), now);
 	const notes = [matches, coverage].filter(Boolean).join(" ");
 	let actions = [];
 	if (publisher) {
-		const journal = await findBacklogJournal(github, id) ?? (proposed.length ? await ensureBacklogJournal(github, id) : void 0);
-		if (journal) actions = await applyBacklogActions(github, repository, items, findings, now, journal, publisher.runId, publisher.runAttempt);
+		const journal = proposed.length ? await ensureBacklogJournal(github, id) : await findBacklogJournal(github, id);
+		if (journal) actions = await applyBacklogActions(github, repository, proposed, now, journal, publisher.runId, publisher.runAttempt);
 	}
 	return {
 		actions,
