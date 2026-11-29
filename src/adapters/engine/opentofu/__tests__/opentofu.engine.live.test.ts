@@ -534,7 +534,7 @@ describe('OpenTofu engine (real binary, no cloud writes)', () => {
   }, 300_000);
 
   it('refuses to mint a new key for existing state', () => {
-    const existing = engineStatePaths({ ...state, environment: 'missing-key' }, dataDir);
+    const existing = engineStatePaths({ ...state, environmentId: 'missing-key' }, dataDir);
     fs.mkdirSync(existing.root, { recursive: true });
     fs.writeFileSync(existing.statePath, 'existing state');
     expect(() => loadOrCreateStatePassphrase(existing, cipher)).toThrow(/original passphrase\.enc/);
