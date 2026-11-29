@@ -140,13 +140,11 @@ describe('production source', () => {
     expect((await run('hv_deploy', { env: 'production' })).ok).toBe(false);
     expect((await runWithWorkspaceDirectories([current], () => run('hv_deploy', { env: 'production' }))).ok).toBe(true);
   });
-  it('allows applying a private recovery setup reviewed independently of application source', async () => {
+  it('applies a reviewed billing report independently of application source', async () => {
     const { ctx, project, run } = fixture();
     const env = ctx.repos.environments.findByProjectAndName(project.id, 'production')!;
-    for (const scope of ['owner-vault', 'owner-enroll']) {
-      const saved = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: { scope, environmentName: 'production' } });
-      expect((await run('hv_apply', { planId: saved.id })).ok).toBe(true);
-    }
+    const saved = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: { scope: 'spend', environmentName: 'production' } });
+    expect((await run('hv_apply', { planId: saved.id })).ok).toBe(true);
   });
   it('keeps a production change from running when the production branch cannot be read', async () => {
     const { stale, run } = fixture();

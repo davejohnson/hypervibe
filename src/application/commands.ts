@@ -9,6 +9,7 @@ import {
   commandError,
   commandErrorFromUnknown,
   redactCommandEnvelope,
+  wrapCommandHandler,
   type CommandEnvelope,
 } from './results.js';
 import { registerCoreTools } from '../tools/core.tools.js';
@@ -148,6 +149,10 @@ export class CommandRegistry implements CommandRegistrar {
     // arguments disappear before a handler could report them. Keep the
     // canonical application boundary strict so every adapter rejects typos.
     const inputSchema = z.object(inputShape).strict();
+    const execute = async (input: Record<string, unknown>) => addConfirmationMetadata(
+      name, inputShape, redactCommandEnvelope(await handler(input as z.infer<z.ZodObject<Args>>))
+    );
+    const context = this.context;
     this.definitions.set(name, {
       id: name,
       cliPath: cliPathForCommand(name),
@@ -157,11 +162,9 @@ export class CommandRegistry implements CommandRegistrar {
       // Anything not proven read-only is classified as write so future
       // interfaces cannot accidentally grant mutation through a loose policy.
       access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
-      execute: async (input) => addConfirmationMetadata(
-        name,
-        inputShape,
-        redactCommandEnvelope(await handler(input as z.infer<z.ZodObject<Args>>))
-      ),
+      execute: context
+        ? wrapCommandHandler(input => withProductionCheckout(context, name, input, () => execute(input)))
+        : execute,
     });
   }
 
@@ -170,11 +173,7 @@ export class CommandRegistry implements CommandRegistrar {
   }
 
   get(id: string): CommandDefinition | undefined {
-    const definition = this.definitions.get(id);
-    const context = this.context;
-    // A migration may invoke another plan or apply under its existing owner session.
-    if (!definition || !context) return definition;
-    return { ...definition, execute: input => withProductionCheckout(context, id, input, () => definition.execute(input)) };
+    return this.definitions.get(id);
   }
 
   findByCliPath(path: string[]): CommandDefinition | undefined {
@@ -185,7 +184,7 @@ export class CommandRegistry implements CommandRegistrar {
   }
 
   async execute(id: string, input: unknown): Promise<CommandEnvelope> {
-    const definition = this.definitions.get(id);
+    const definition = this.get(id);
     if (!definition) {
       return commandError('NOT_FOUND', `Unknown Hypervibe command "${id}".`);
     }
@@ -201,9 +200,7 @@ export class CommandRegistry implements CommandRegistrar {
     try {
       const execute = async () => withCommandReview(id, parsed.data, await definition.execute(parsed.data));
       const context = this.context;
-      if (!context) return await execute();
-      return await withProductionCheckout(context, id, parsed.data, () =>
-        withOwnerSession(() => withOwnerOperation(context, id, parsed.data, definition.access === 'read', execute)));
+      return context ? await withOwnerSession(() => withOwnerOperation(context, id, parsed.data, definition.access === 'read', execute)) : await execute();
     } catch (error) {
       return commandErrorFromUnknown(error);
     }
