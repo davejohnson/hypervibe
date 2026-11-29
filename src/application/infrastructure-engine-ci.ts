@@ -191,6 +191,24 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
       `          node release.mjs ${service.resource} ${service.image}@\${{ steps.build_${id}.outputs.digest }} ${service.healthPath ? `'${service.healthPath}'` : '""'} ${service.kind ?? 'services'}${service.kind === 'jobs' ? '' : ` "${Buffer.from(service.startCommand?.trim() ?? '').toString('base64')}"`}`,
     );
   }
+  const evidence = input.services.map(service => ({
+    service: service.name, serviceId: `projects/${input.gcpProjectId}/locations/${input.region}/${service.kind ?? 'services'}/${service.resource}`,
+    status: 'released', imageUri: service.image + '@${{ steps.build_' + stepId(service.name) + '.outputs.digest }}',
+  }));
+  lines.push(
+    '      - name: Record released images', '        continue-on-error: true', '        env:',
+    `          RELEASE_ENVIRONMENT: ${JSON.stringify(input.environmentName)}`,
+    `          RELEASE_RESULTS: ${JSON.stringify(JSON.stringify(evidence))}`,
+    '        run: |', "          node <<'HYPERVIBE_EVIDENCE'",
+    '          const results = JSON.parse(process.env.RELEASE_RESULTS);',
+    '          if (!results.length || results.some(r => !/@sha256:[0-9a-f]{64}$/.test(r.imageUri))) throw new Error("Release digests unavailable");',
+    '          const {GITHUB_REPOSITORY: repository, RELEASE_ENVIRONMENT: environment, GITHUB_SHA: revision, GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: runAttempt} = process.env;',
+    '          require("node:fs").writeFileSync(process.env.RUNNER_TEMP + "/hypervibe-release.json", JSON.stringify({version: 1, status: "released", repository, environment, revision, runId, runAttempt, results}));',
+    '          HYPERVIBE_EVIDENCE',
+    '      - uses: actions/upload-artifact@v7', '        continue-on-error: true', '        with:',
+    `          name: hypervibe-release-${input.environmentName}`, '          path: ${{ runner.temp }}/hypervibe-release.json',
+    '          retention-days: 14', '          if-no-files-found: warn',
+  );
   return lines.join('\n') + '\n';
 }
 

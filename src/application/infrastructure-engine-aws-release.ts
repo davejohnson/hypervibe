@@ -1,3 +1,7 @@
+import { DescribeServicesCommand, DescribeTaskDefinitionCommand, ECSClient } from '@aws-sdk/client-ecs';
+import { taskDefinitionIdentity } from '../adapters/providers/aws/aws-task-identity.js';
+import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
+import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { statelessWebService, type StatelessRestoreInput } from './stateless-rollback.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
@@ -60,6 +64,10 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
   return runLocalCommitRelease(params, source, selected, {
     cloudName: 'AWS', provider: 'aws', environmentId: context.environment.id, buildPhrase: 'in CodeBuild', firstImage, createdNoun: 'services',
     resourceOf: (name) => awsResourceName(context.prefix, name),
+    rollbackResourceOf: name => {
+      const bound = (context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined)?.[name];
+      return bound?.resourceType === 'ecs-task' ? taskDefinitionIdentity(bound.serviceId)?.familyArn : bound?.serviceId;
+    },
     build: async (packaged) => {
       const built = await buildImage(target, packaged);
       if ('error' in built) return built;
@@ -165,4 +173,63 @@ export async function buildAwsCommitImage(target: AwsBuildTarget, spec: ProjectS
   if ('blocked' in source) return { error: source.blocked };
   const built = await buildImage({ ...target, webCommands: Object.values(spec.environments[environmentName]!.services).some(usesAwsWebCommand) }, source);
   return 'error' in built ? built : { ...built, hasDockerfile: source.hasDockerfile };
+}
+
+export async function prepareAwsRollback(ctx: CommandContext, params: EngineRollbackParams): Promise<PreparedRollback | { blocked: string }> {
+  const { project, spec, environmentName, candidate } = params;
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
+  if ('blocked' in context) return context;
+  const target = { region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };
+  const services = spec.environments[environmentName]!.services;
+  const bindings = context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined;
+  const scope = `arn:aws:ecs:${target.region}:${target.accountId}`;
+  const clusterArn = `${scope}:cluster/${context.prefix}`;
+  const familyOf = (name: string) => `${scope}:task-definition/${awsResourceName(context.prefix, name)}`;
+  for (const w of candidate.workloads) {
+    const bound = bindings?.[w.name];
+    const expected = w.kind === 'cron' ? familyOf(w.name) : awsWebServiceArn(target, awsResourceName(context.prefix, w.name));
+    if (!bound || w.resource !== expected || (w.kind === 'cron' ? taskDefinitionIdentity(bound.serviceId)?.familyArn : bound.serviceId) !== expected
+      || bound.resourceType !== (w.kind === 'cron' ? 'ecs-task' : w.kind === 'web' && services[w.name]!.public !== false ? 'ecs-express' : 'ecs-service'))
+      return { blocked: `The current ECS binding for ${w.name} differs from the released workload.` };
+  }
+  const images = candidate.workloads.map(w => w.image);
+  if (candidate.baseImage) images.push(candidate.baseImage);
+  if (!await awsRollbackImagesAvailable(target, images).catch(() => false)) return { blocked: 'AWS could not verify the selected image digests in this environment’s registry.' };
+  const ecs = new ECSClient({ region: target.region, credentials: target.credentials });
+  return {
+    release: async w => {
+      const bound = bindings![w.name]!;
+      if (bound.resourceType === 'ecs-express') {
+        const result = await releaseWebService(target, w.name, bound.serviceId, w.image, services[w.name]!.healthCheckPath ?? '/', strictHealthCheck(services[w.name]!), undefined, null);
+        if (result.status === 'released' && !result.health) return { ...result, status: 'unknown', message: 'AWS did not confirm the restored public endpoint.' };
+        return result;
+      }
+      let definition: string | undefined;
+      if (w.kind === 'cron') {
+        definition = (await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: awsResourceName(context.prefix, w.name) }))).taskDefinition?.taskDefinitionArn;
+      } else {
+        const found = await ecs.send(new DescribeServicesCommand({ cluster: clusterArn, services: [w.resource] }));
+        const service = found.services?.[0];
+        if (!found.failures?.length && found.services?.length === 1 && service?.serviceArn === w.resource && service.clusterArn === clusterArn && service.status === 'ACTIVE')
+          definition = service.taskDefinition;
+      }
+      if (!definition || taskDefinitionIdentity(definition)?.familyArn !== familyOf(w.name))
+        return { service: w.name, status: 'unknown', message: 'AWS did not confirm the exact current task family.' };
+      const result = await releaseTask(target, w.name, w.resource, w.image, w.kind !== 'cron', { clusterArn, taskDefinitionArn: definition,
+        ...(w.kind !== 'cron' ? { serviceArn: w.resource } : {}) });
+      if (result.status === 'released' && result.taskDefinitionArn) {
+        const latest = ctx.repos.environments.findById(context.environment.id)!;
+        const current = latest.platformBindings.services as Record<string, EngineWorkloadBinding>;
+        ctx.repos.environments.updatePlatformBindings(latest.id, { services: { ...current, [w.name]: { ...current[w.name],
+          taskDefinitionArn: result.taskDefinitionArn, ...(w.kind === 'cron' ? { serviceId: result.taskDefinitionArn } : {}) } } });
+      }
+      return result;
+    },
+    completed: () => {
+      const base = candidate.baseImage ?? candidate.workloads.find(w => !usesAwsWebCommand(services[w.name]!))?.image;
+      const web = candidate.workloads.find(w => usesAwsWebCommand(services[w.name]!))?.image;
+      const latest = ctx.repos.environments.findById(context.environment.id)!;
+      ctx.repos.environments.updatePlatformBindings(latest.id, { aws: { ...awsBinding(latest), ...(base ? { imageUri: base, imageHasDockerfile: candidate.hasDockerfile } : {}), webImageUri: web, pendingReleaseImage: undefined } });
+    },
+  };
 }

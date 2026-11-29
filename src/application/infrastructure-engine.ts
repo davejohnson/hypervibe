@@ -1,3 +1,4 @@
+import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
@@ -2207,13 +2208,14 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
     resource: { kind: 'service', name, provider: 'gcp' },
     verified: true,
     reason: `Build ${source.summary.revision} (${source.summary.commitSha}) and release it to ${name}; only the running image changes.`,
-    metadata: { operation: ENGINE_RELEASE_OPERATION, gcpProjectId: context.gcpProjectId, resource: workloads.get(name)!.resource, workloadKind: workloads.get(name)!.kind },
+    metadata: { operation: ENGINE_RELEASE_OPERATION, gcpProjectId: context.gcpProjectId, resource: workloads.get(name)!.resource, workloadKind: workloads.get(name)!.kind,
+      rollbackResource: `projects/${context.gcpProjectId}/locations/${context.region}/${workloads.get(name)!.kind}/${workloads.get(name)!.resource}` },
     ...(releaseCommand ? { dependsOn: ['release-command:migrations'] } : {}),
   }))];
   const document = {
     kind: 'hv_plan', scope: ENGINE_PLAN_SCOPE, environmentName, specRevision: params.specRevision,
     observedFingerprint: null, actions, unmanaged: [], warnings: [],
-    engine: { planId: `release-${crypto.randomUUID()}`, release: true },
+    engine: { planId: `release-${crypto.randomUUID()}`, release: true, sourceCommit: source.summary.commitSha },
   } as PlanRunDocument;
   const runRepo = new RunRepository();
   const planRun = runRepo.create({ projectId: params.project.id, environmentId: context.environment.id, type: 'plan', plan: document as unknown as Record<string, unknown> });
@@ -2374,10 +2376,16 @@ async function releaseOne(
   const serviceSpec = spec.environments[environmentName]!.services[name]!;
   const build = await buildServiceImage(context, project, spec, environmentName, name, source, builtImages);
   if (!build.success) return { service: name, status: 'failed', message: build.error, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}) };
-  // Scheduled jobs keep their command in infrastructure; services and workers get theirs with the image.
-  const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, build.imageUri, kind,
-    kind === 'jobs' ? undefined : { startCommand: serviceSpec.startCommand });
-  const result: EngineReleaseResult = { service: name, imageUri: build.imageUri, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}), ...released };
+  const released = await releaseGcpImage(context, name, serviceSpec, resource, kind, build.imageUri, { startCommand: serviceSpec.startCommand });
+  return { ...released, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}) };
+}
+
+async function releaseGcpImage(context: EngineContext, name: string, serviceSpec: EnvironmentSpec['services'][string],
+  resource: string, kind: WorkloadKind, imageUri: string, start?: { startCommand?: string }): Promise<EngineReleaseResult> {
+  // Scheduled jobs always keep their current command. Rollback also preserves the serving service/worker command.
+  const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, imageUri, kind,
+    kind === 'jobs' || !start ? undefined : { startCommand: start.startCommand });
+  const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
     const path = serviceSpec.healthCheckPath ?? '/';
     try {
@@ -2394,6 +2402,36 @@ async function releaseOne(
     }
   }
   return result;
+}
+
+export async function prepareGcpRollback(ctx: CommandContext, params: EngineRollbackParams): Promise<PreparedRollback | { blocked: string }> {
+  const { project, spec, environmentName, candidate } = params;
+  const context = await resolveEngineContext(ctx, project, spec, environmentName);
+  if ('blocked' in context) return context;
+  const bound = new Map(boundWorkloads(context.environment).map(w => [w.name, w]));
+  const nativeId = (kind: WorkloadKind, resource: string) => `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}`;
+  for (const w of candidate.workloads) {
+    const target = bound.get(w.name);
+    if (!target || w.resource !== nativeId(target.kind, target.resource)) return { blocked: `The current Cloud Run binding for ${w.name} differs from the released workload.` };
+  }
+  return { release: async w => {
+    const { resource, kind } = bound.get(w.name)!;
+    const token = await context.adapter.engineAccessToken();
+    const before = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);
+    if (before.state !== 'present' || before.value.name !== w.resource || !before.value.etag)
+      return { service: w.name, status: 'unknown', message: 'Cloud Run could not verify the current workload identity.' };
+    const result = await releaseGcpImage(context, w.name, spec.environments[environmentName]!.services[w.name]!, resource, kind, w.image);
+    if (result.status !== 'released' || kind !== 'services') return result;
+    const active = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);
+    const routes = active.state === 'present' ? active.value.trafficStatuses as Array<{ percent?: number; revision?: string }> | undefined : undefined;
+    const ready = active.state === 'present' && active.value.latestReadyRevision?.split('/').at(-1);
+    if (active.state !== 'present' || active.value.name !== w.resource || !ready || active.value.template?.containers?.[0]?.image !== w.image
+      || !Array.isArray(routes) || routes.reduce((sum, r) => sum + (r.percent ?? 0), 0) !== 100
+      || routes.some(r => (r.percent ?? 0) > 0 && r.revision?.split('/').at(-1) !== ready)) {
+      return { ...result, status: 'unknown', message: 'Cloud Run could not confirm the restored revision receives all application traffic.' };
+    }
+    return result;
+  } };
 }
 
 // ---------------------------------------------------------------- Status

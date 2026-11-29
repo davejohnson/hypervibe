@@ -299,7 +299,7 @@ async function runLaunch(ctx: CommandContext, params: {
   // 4. Keyless CI releases on push, when the spec asks for branch deploys.
   let ciWorkflow: { path: string; changed: boolean; branch: string } | undefined;
   if (environmentSpec.deploy?.strategy === 'branch') {
-    const ci = await ensureCiRelease(ctx, params, environmentSpec);
+    const ci = await ensureCiRelease(ctx, params);
     if ('status' in ci) return ci;
     ciWorkflow = ci;
   }
@@ -559,7 +559,7 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
   });
 }
 
-async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1], environmentSpec: EnvironmentSpec): Promise<{ path: string; changed: boolean; branch: string } | LaunchResult> {
+async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<{ path: string; changed: boolean; branch: string } | LaunchResult> {
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
   if (!repository) return { status: 'blocked', message: 'CI releases need this project on GitHub (set gitRemoteUrl with hv_spec).' };
   if (!params.sourceDirectory) return { status: 'blocked', message: 'CI releases need the local repository so Hypervibe can add the workflow file.' };
@@ -612,22 +612,31 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     }
     ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
   }
-  const runtime = params.spec.runtime as ProjectRuntime | undefined;
+  const release = gcpBoundRelease(params.spec, params.environmentName, binding, { region: context.region, gcpProjectId: context.gcpProjectId }, ci);
+  if ('blocked' in release) return { status: 'blocked', message: release.blocked };
+  return { ...writeReleaseWorkflow(params.sourceDirectory, params.environmentName, renderReleaseWorkflow(release)), branch: release.branch };
+}
+
+/** Reconstructs the exact workflow from the committed spec and the applied release identities. */
+export function gcpBoundRelease(spec: ProjectSpec, environmentName: string,
+  binding: { engine?: EngineBinding; services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> },
+  context: { region: string; gcpProjectId: string }, ci: NonNullable<EngineBinding['ci']>) {
+  const environmentSpec = spec.environments[environmentName]!;
+  const runtime = spec.runtime as ProjectRuntime | undefined;
   // Each service gets its own generated Dockerfile, since web and workers start differently.
-  const services = ciReleaseTargets(environmentSpec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName: params.environmentName })
+  const services = ciReleaseTargets(environmentSpec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName })
     .map((target) => {
       if (!runtime) return target;
       try { return { ...target, generatedDockerfile: generatedContainerDockerfile(runtime, environmentSpec.services[target.name]?.startCommand) }; } catch { return target; }
     });
   const branch = environmentSpec.deploy?.branch ?? 'main';
-  const packageTokenSecret = buildTokenKey(params.spec, params.environmentName);
+  const packageTokenSecret = buildTokenKey(spec, environmentName);
   const releaseCommand = ciReleaseCommand(environmentSpec, binding.engine?.releaseJob, services);
-  if (releaseCommand && 'blocked' in releaseCommand) return { status: 'blocked', message: releaseCommand.blocked };
-  const content = renderReleaseWorkflow({
-    environmentName: params.environmentName, branch, autoDeploy: environmentSpec.deploy?.autoDeploy, gcpProjectId: context.gcpProjectId, region: context.region,
+  if (releaseCommand && 'blocked' in releaseCommand) return releaseCommand;
+  return {
+    environmentName, branch, autoDeploy: environmentSpec.deploy?.autoDeploy, gcpProjectId: context.gcpProjectId, region: context.region,
     provider: ci.provider, releaseIdentity: ci.releaseIdentity, services,
     ...(packageTokenSecret ? { packageTokenSecret } : {}),
     ...(releaseCommand ? { releaseCommand } : {}),
-  });
-  return { ...writeReleaseWorkflow(params.sourceDirectory, params.environmentName, content), branch };
+  };
 }

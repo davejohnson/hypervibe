@@ -1,3 +1,7 @@
+import { ciRollbackCandidate } from '../engine-ci-rollback.js';
+import { renderEngineCiWorkflow } from '../engine-ci-workflow.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { serveReleaseArtifact } from './engine-ci-rollback.fixture.js';
 import { awsImageBuildspec } from '../../adapters/providers/aws/aws-buildspec.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -92,6 +96,11 @@ it.each([{ path: '//untrusted.example/' }, { serviceCommand: 'npm run migrate' }
 it('authenticates with the exact OIDC role, verifies native identity before build, then releases only the digest image', async () => {
   const f = fixture(); const calls = transport(f.github); const result = await executeEngineCiRelease(f);
   expect(result).toMatchObject({ status: 'released', revision: f.github.sha, results: [{ service: 'web', serviceId: webArn, status: 'released', imageUri: expect.stringContaining(`@${digest}`) }] });
+  serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings,
+    workflow: renderEngineCiWorkflow(f.binding), receipt: result });
+  expect(await ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha)).toMatchObject({
+    commit: f.github.sha, workloads: [{ resource: webArn, image: result.results![0]!.imageUri }],
+  });
   const build = calls.findIndex((r) => r.target.endsWith('StartBuild')); expect(build).toBeGreaterThan(calls.findIndex((r) => r.target.endsWith('DescribeExpressGatewayService')));
   expect(calls[build]!.body.projectName).toBe(f.binding.aws.buildProjectArn);
   const roleRequest = new URLSearchParams(calls.find((r) => r.host.startsWith('sts.'))!.body);
@@ -211,6 +220,11 @@ it.each(['ready', 'web-ready', 'web-private', 'web-moved', 'web-no-health-path',
     return;
   }
   expect(result).toMatchObject({ status: 'released', results: [{ service: 'nightly', serviceId, imageUri: `${registry.loginServer}/app@${digest}` }] });
+  serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings,
+    workflow: renderEngineCiWorkflow(f.binding), receipt: result });
+  expect(await ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha)).toMatchObject({
+    commit: f.github.sha, workloads: [{ resource: serviceId, image: result.results![0]!.imageUri }],
+  });
   const schedule = calls.find((r) => r.url.includes('/scheduleRun?'))!;
   expect(schedule.url).toContain(registry.id); expect(schedule.body).toMatchObject({ type: 'TaskRunRequest', taskId: binding.azure.buildTaskId });
   expect(calls.findIndex((r) => r.url.includes(serviceId))).toBeLessThan(calls.findIndex((r) => r.url.includes('/listBuildSourceUploadUrl?')));

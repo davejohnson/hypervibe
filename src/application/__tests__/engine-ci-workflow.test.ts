@@ -66,7 +66,7 @@ describe('keyless release workflow', () => {
       ],
     }));
     const names = withMigrations.jobs.release.steps.map((step: { name?: string }) => step.name).filter(Boolean);
-    expect(names).toEqual(['Build web', 'Build worker', 'Run release command', 'Release web', 'Release worker']);
+    expect(names).toEqual(['Build web', 'Build worker', 'Run release command', 'Release web', 'Release worker', 'Record released images']);
     const migrate = withMigrations.jobs.release.steps.find((step: { name?: string }) => step.name === 'Run release command');
     expect(migrate.env.HYPERVIBE_RUN_JOB).toBe('1');
     expect(migrate.run).toContain('node release.mjs release-command-abc us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@${{ steps.build_web.outputs.digest }} "" jobs');

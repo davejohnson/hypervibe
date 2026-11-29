@@ -21,6 +21,7 @@ const exec = promisify(execFile);
 export interface EngineCiReleaseReceipt {
   version: 1; status: 'skipped' | 'blocked' | 'released' | 'failed' | 'unknown'; message: string;
   repository?: string; environment?: string; revision?: string; runId?: string; runAttempt?: string;
+  baseImage?: string; hasDockerfile?: boolean;
   results?: Array<{ service: string; status: EngineReleaseResult['status']; serviceId: string; imageUri?: string; taskDefinitionArn?: string; url?: string }>;
 }
 export interface EngineCiReleaseInput { sourceDirectory: string; rawSpec: unknown; bindings: unknown; environmentName: string; github: GitHubOidcContext }
@@ -79,6 +80,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
       const project = new ProjectRepository().create({ name: spec.project, gitRemoteUrl: spec.gitRemoteUrl, defaultPlatform: binding.provider });
       const localEnvironment = new EnvironmentRepository().create({ projectId: project.id, name: binding.environmentName, platformBindings: { services: binding.services } });
       let stopped = false;
+      let baseImage: string | undefined;
       const execution = await runLocalCommitRelease({ project, spec, environmentName: binding.environmentName, specRevision: 1 }, source, workloads.selected, {
         cloudName: target.cloudName, provider: binding.provider, environmentId: localEnvironment.id, buildPhrase: target.buildPhrase, firstImage: false, createdNoun: 'workloads',
         resourceOf: (name) => binding.services[name]!.serviceId,
@@ -88,6 +90,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
             const built = await target.build(packaged);
             if ('error' in built) { stopped = true; return { error: 'The cloud image build did not finish successfully. Inspect its managed build logs before retrying.', ...(built.unknown ? { unknown: true } : {}) }; }
             if ([built.image, ...Object.values(built.imagesByService ?? {})].some(image => !/@sha256:[a-f0-9]{64}$/.test(image))) { stopped = true; return { error: 'The cloud did not confirm an immutable image digest.', unknown: true }; }
+            baseImage = built.image;
             return { image: built.image, imagesByService: built.imagesByService };
           } catch { stopped = true; return { error: 'The cloud build outcome could not be verified. Inspect its managed build logs before retrying.', unknown: true }; }
         },
@@ -108,7 +111,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
       const results = execution.results.map((result) => ({ service: result.service, status: result.status, serviceId: binding.services[result.service]?.serviceId ?? 'image',
         ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) }));
       const status = results.some((r) => r.status === 'unknown') ? 'unknown' : results.some((r) => r.status === 'failed') ? 'failed' : 'released';
-      return { version: 1, ...context, status, results, message: status === 'released' ? 'The admitted commit was released to the exact applied workloads.' : 'The release did not finish successfully. Inspect the returned workload states before retrying.' };
+      return { version: 1, ...context, status, results, ...(status === 'released' && baseImage ? { baseImage, hasDockerfile: source.hasDockerfile } : {}), message: status === 'released' ? 'The admitted commit was released to the exact applied workloads.' : 'The release did not finish successfully. Inspect the returned workload states before retrying.' };
     } finally {
       SqliteAdapter.resetInstance(); SecretStore.resetInstance();
       for (const [key, value] of Object.entries({ HYPERVIBE_DATA_DIR: previous.data, HYPERVIBE_SECRET_KEY: previous.key, HYPERVIBE_DISABLE_REPO_SPEC: previous.repo })) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

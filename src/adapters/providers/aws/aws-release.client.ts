@@ -225,12 +225,12 @@ const INTERRUPTED_RELEASE = new Set(['ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', '
  * checks, and rolls the release back by itself if they fail. The release is
  * reported only when AWS confirms the rollout finished on the new image.
  */
-export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string,
+export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string | null,
   recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const serviceArn = awsWebServiceArn(target, resource);
   const read = async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
-  const command = startCommand ? ['sh', '-c', startCommand] : [];
+  let command = startCommand ? ['sh', '-c', startCommand] : [];
   const running = (service: ECSExpressGatewayService | undefined) => {
     const configurations = service?.activeConfigurations ?? [];
     const container = configurations[0]?.primaryContainer;
@@ -245,6 +245,8 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
     current = await read();
     if (current?.serviceArn !== serviceArn) return { service: name, status: 'unknown', message: 'AWS did not confirm the exact active web service before release.' };
   }
+  // An image-only restore preserves the command read from the serving configuration.
+  if (startCommand === null) command = current.activeConfigurations?.[0]?.primaryContainer?.command ?? [];
   if (recovery && !('record' in recovery)) {
     const deployment = current.currentDeployment;
     let completed = false;

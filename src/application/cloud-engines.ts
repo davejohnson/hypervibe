@@ -5,6 +5,7 @@ import type { SpendContext } from './environment-spend.js';
 import type { BillingReport } from '../domain/services/billing-report.js';
 import type { EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
+import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import type { StatelessRestoreInput } from './stateless-rollback.js';
 import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -68,6 +69,7 @@ export interface CloudEngine {
    * data; 'settings' copies runtime settings only. Absent: not built yet.
    */
   migration?: 'full' | 'settings';
+  prepareRollback(ctx: CommandContext, params: EngineRollbackParams): Promise<PreparedRollback | { blocked: string }>;
   /** Reapply an earlier immutable web release and verify the serving target. */
   statelessRestore?: {
     currentImage(environment: Environment, spec: EnvironmentSpec, service: string): string | undefined;
@@ -126,6 +128,7 @@ export interface CloudEngine {
 // Engine modules load on first use: they import shared code from each other's
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
+  prepareRollback: async (ctx, params) => (await import('./infrastructure-engine.js')).prepareGcpRollback(ctx, params),
   costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
@@ -153,6 +156,7 @@ const gcp: CloudEngine = {
 };
 
 const aws: CloudEngine = {
+  prepareRollback: async (ctx, params) => (await import('./infrastructure-engine-aws-release.js')).prepareAwsRollback(ctx, params),
   costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
   statelessRestore: {
@@ -190,6 +194,7 @@ const aws: CloudEngine = {
 };
 
 const azure: CloudEngine = {
+  prepareRollback: async (ctx, params) => (await import('./infrastructure-engine-azure-release.js')).prepareAzureRollback(ctx, params),
   costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),

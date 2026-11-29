@@ -34,6 +34,25 @@ identities and a program fingerprint. The preview compares historical repository
 bindings and program settings with the current target, reports changes, and
 always blocks v2 execution. It does not fill missing fields using current state.
 
+## Restore application code by Git SHA
+
+For an engine-managed app on Google Cloud, AWS or Azure, use
+`hv_rollback action="preview" toSha=<full-sha>` and inspect its source run
+and per-workload images. Executing the selected SHA restores each image on the
+current cloud workload. The operation leaves databases, buckets and release
+commands alone. Verify application compatibility with current data, including
+any migrations the application itself runs at startup. A failed or uncertain
+rollout stops subsequent workloads and reports the partial result.
+
+The selector prefers successful local `hv_deploy` receipts for the whole app.
+For branch releases it can read the original GitHub Actions receipt, verify the
+producer against the committed workflow, spec and bindings, and match the
+recorded workloads. A Google Cloud release workflow generated before image
+receipts were added has no artifact to select. Existing AWS and Azure engine
+CI receipts already contain the required digests. Current workflows request
+14 days of artifact retention. A deleted artifact, missing image, different
+workload or changed startup command can prevent restoration.
+
 ## Remaining legacy execution boundary
 
 A usable v2 recovery path requires a separate reviewed consumer change:
@@ -98,6 +117,5 @@ rehearse the release and restore locally against recorded provider behavior.
 A public AWS run still needs a disposable target. Azure and Google Cloud do not
 implement this operation. A successful PostgreSQL backup, HTTP health check
 or matching migration files does not establish that a historical app can read
-the current data. Database-backed restoration stays blocked until that evidence
-exists. Engine branch releases use a separate
+the current data. Verifying database recovery needs separate evidence. Engine branch releases use a separate
 workflow and cannot consume a manual apply run.

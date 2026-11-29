@@ -9,6 +9,9 @@ import * as engine from '../engine-shared.js';
 import * as acr from '../../adapters/providers/azure/azure-release.client.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { CommandRegistry } from '../commands.js';
+import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { createCommandContext } from '../context.js';
 import * as azure from '../infrastructure-engine-azure.js';
 import { releaseAzureEngineServices } from '../infrastructure-engine-azure-release.js';
@@ -52,6 +55,8 @@ function fixture(withJob = false) {
   const binding = () => azure.azureBinding(ctx.repos.environments.findById(environment.id)!);
   const state = { mode: 'healthy', patched: false, exists: true, patches: 0, missingStatus: 404, hosts: [] as string[] };
   let jobImage = a;
+  let requestedImage: string | undefined;
+  const currentImage = () => state.patched ? (requestedImage ?? b) : a;
   const tokens = new AzureTokens({ tenantId: 't', clientId: 'c', clientSecret: 's' }, async (input, init) => {
     const url = new URL(String(input));
     if (url.host === 'login.microsoftonline.com') return Response.json({ access_token: 'token', expires_in: 3600 });
@@ -73,6 +78,7 @@ function fixture(withJob = false) {
     if (url.host !== 'management.azure.com' || !url.pathname.startsWith(appId)) throw new Error('Unexpected Azure destination');
     if (!state.exists) return Response.json({}, { status: 404 });
     if (init?.method === 'PATCH') {
+      requestedImage = JSON.parse(String(init.body)).properties.template.containers[0].image;
       state.patches++; state.patched = true;
       if (state.mode === 'lost') throw new Error('Response lost after Azure accepted the update');
       return Response.json({}, { status: 202 });
@@ -80,7 +86,7 @@ function fixture(withJob = false) {
     if (state.patched && state.mode === 'lost') return Response.json({}, { status: 503 });
     const prior = state.patched && state.mode === 'prior';
     const invalid = (mode: string) => state.patched && state.mode === mode;
-    const routed = state.patched && !prior ? 'rev-b' : 'rev-a';
+    const routed = currentImage() === b && !prior ? 'rev-b' : 'rev-a';
     const template = (img: string) => ({ containers: [{ name: 'app', image: img }] });
     if (url.pathname.includes('/revisions/')) {
       const rev = url.pathname.split('/').at(-1)!;
@@ -88,8 +94,8 @@ function fixture(withJob = false) {
         provisioningState: 'Provisioned', healthState: invalid('unknown-health') ? 'None' : 'Healthy', template: template(rev === 'rev-b' && !invalid('wrong-image') ? b : a) } });
     }
     return Response.json({ id: invalid('wrong-app') ? appId + '-other' : appId, location: 'northeurope', properties: {
-      template: template(state.patched ? b : a), provisioningState: prior ? 'Failed' : 'Succeeded',
-      latestRevisionName: state.patched ? 'rev-b' : 'rev-a', latestReadyRevisionName: routed,
+      template: template(currentImage()), provisioningState: prior ? 'Failed' : 'Succeeded',
+      latestRevisionName: currentImage() === b ? 'rev-b' : 'rev-a', latestReadyRevisionName: routed,
       configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: invalid('changed-host') ? 'other.example' : host, traffic: [{ latestRevision: true, weight: 100 }] } },
     } });
   });
@@ -128,6 +134,24 @@ function fixture(withJob = false) {
   };
   return { ctx, project, spec, environment, state, original, build, binding, run, plan };
 }
+
+it('rolls back the exact Azure image by Git SHA and verifies the routed revision', async () => {
+  const f = fixture();
+  f.spec.environments.testing!.database = { provider: 'azure-postgres', engine: 'postgres' };
+  new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+  expect(await f.run()).toMatchObject({ status: 'released', imageUri: a });
+  commit('release B');
+  expect(await f.run()).toMatchObject({ status: 'released', imageUri: b });
+  const commands = new CommandRegistry();
+  registerHvDeployTools(commands, f.ctx);
+  const input = { project: f.project.name, env: 'testing', toSha: f.original };
+  const builds = f.build.mock.calls.length;
+  const result = await commands.execute('hv_rollback', input);
+  expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true, data: { rollbackToSha: f.original,
+    results: [{ service: 'web', imageUri: a, status: 'released' }] } });
+  expect(f.binding()).toMatchObject({ image: a, imageCommit: f.original, verifiedWebReleases: { web: { image: a, hostname: host } } });
+  expect(f.build.mock.calls).toHaveLength(builds);
+});
 
 it.each(['prior', 'unhealthy', 'lost'])('preserves the verified image for planning after B rolls out with outcome %s', async mode => {
   const f = fixture();
