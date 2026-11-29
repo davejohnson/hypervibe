@@ -6,7 +6,7 @@ import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '
 import { releaseRepository, repositorySourceArchive } from './repository-source.js';
 import { healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
-import { retainedReleaseIdentities, releaseAddress, type GcpReleaseIdentity } from './gcp-release-identities.js';
+import { releaseWorkloadChanges, retainedReleaseIdentities, unknownReleaseIdentity, releaseAddress, type GcpReleaseIdentity } from './gcp-release-identities.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { statSync } from 'node:fs';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
@@ -2018,11 +2018,17 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding, secretMetadata,
           secrets: [...new Set([...(binding.secrets ?? []), ...secretMembers.map((member) => member.resource.name)])].sort() } });
       }
+      // Applying a saved plan can refresh retained state for unchanged resources too.
+      await preserveLegacyReleaseIdentities(ctx, context, params.spec.environments[environmentName]!.services, engine);
+      let changes: ReturnType<typeof releaseWorkloadChanges> = new Map();
       const outcome = await engine.apply({
         backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses,
+        ...(members.some(m => m.id.startsWith('service:') || m.id === 'release-job:migrations') ? {
+          verifySavedPlan: (shown: unknown) => { changes = releaseWorkloadChanges(shown); return true; },
+        } : {}),
       });
-      await recordServiceBindings(ctx, context, environmentName, members, outcome.outcomes, token, engine, reviewedDatabase?.instanceName, reviewed.runtimeGrants);
+      await recordServiceBindings(ctx, context, environmentName, members, outcome.outcomes, token, engine, changes, reviewedDatabase?.instanceName, reviewed.runtimeGrants);
       if (reviewed.scopeWorkloads) recordAppliedWorkloads(params.project.id, context.environment.id, scopeRecordsAfterApply(reviewed.scopeWorkloads, members, outcome.outcomes));
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
     },
@@ -2044,6 +2050,35 @@ function originalSecretRequired(id: string): string {
   return `The local record does not identify the original secret for the existing grant on ${id}. Its access must be preserved.`;
 }
 
+/** Preserve a legacy pin before a refresh can overwrite the only evidence of the original workload. */
+async function preserveLegacyReleaseIdentities(ctx: CommandContext, context: EngineContext, specs: Record<string, { workloadKind?: string }>, tofu: Pick<OpenTofuEngine, 'inspectState'>) {
+  const environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+  const services = { ...(environment.platformBindings.services ?? {}) } as Record<string, Partial<GcpReleaseIdentity> & Record<string, unknown>>;
+  const engine = environment.platformBindings.engine as EngineBinding | undefined;
+  const legacy = boundWorkloads(environment).filter(w => specs[w.name] && services[w.name]?.resourceUid === undefined && !services[w.name]?.releaseIdentityUnknown);
+  const job = engine?.releaseJobIdentity?.resourceUid === undefined && !engine?.releaseJobIdentity?.releaseIdentityUnknown ? engine?.releaseJob : undefined;
+  if (!legacy.length && !job) return;
+  const before = await retainedReleaseIdentities(tofu, context).catch(() => undefined);
+  const original = (kind: WorkloadKind, name: string, resource: string, releaseJob = false) => {
+    const row = before?.get(releaseAddress(kind, name, releaseJob));
+    return row?.id === `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}` ? row.identity : undefined;
+  };
+  for (const w of legacy) {
+    const prior = original(w.kind, w.name, w.resource);
+    const worker = !prior && w.kind === 'services' && specs[w.name]?.workloadKind === 'worker' ? original('workerPools', w.name, w.resource) : undefined;
+    const label = services[w.name]?.environmentLabel;
+    const candidate = prior ?? worker;
+    const identity = candidate && (label === undefined || candidate.environmentLabel === label) ? candidate : unknownReleaseIdentity;
+    services[w.name] = worker && identity === worker ? { workerPoolName: w.resource, ...worker } : { ...services[w.name], ...identity };
+  }
+  const jobIdentity = job ? original('jobs', 'release', job, true) : undefined;
+  const previousJobLabel = engine?.releaseJobIdentity?.environmentLabel;
+  ctx.repos.environments.updatePlatformBindings(environment.id, {
+    ...(legacy.length ? { services } : {}),
+    ...(job ? { engine: { ...engine, releaseJobIdentity: jobIdentity && (previousJobLabel === undefined || previousJobLabel === jobIdentity.environmentLabel) ? jobIdentity : unknownReleaseIdentity } } : {}),
+  });
+}
+
 async function recordServiceBindings(
   ctx: CommandContext,
   context: EngineContext,
@@ -2051,18 +2086,19 @@ async function recordServiceBindings(
   members: PlanAction[],
   outcomes: Record<string, string>,
   token: string,
-  tofu: OpenTofuEngine,
+  tofu: Pick<OpenTofuEngine, 'inspectState'>,
+  changes: ReturnType<typeof releaseWorkloadChanges>,
   databaseInstanceName?: string,
   runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>
 ): Promise<void> {
   const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
   const services = { ...((current.platformBindings as { services?: Record<string, Record<string, unknown>> }).services ?? {}) };
   let engine: EngineBinding = { ...((current.platformBindings as { engine?: EngineBinding }).engine ?? {}), kind: 'opentofu' };
-  const retained = members.some(action => action.type !== 'destroy' && (action.id.startsWith('service:') || action.id === 'release-job:migrations'))
-    ? await retainedReleaseIdentities(tofu, context) : undefined;
-  const identityFor = (address: string, kind: WorkloadKind, resource: string) => {
-    const saved = retained?.get(address);
-    return saved?.id === `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}` ? saved.identity : undefined;
+  const retained = [...changes.values()].includes('created') ? await retainedReleaseIdentities(tofu, context).catch(() => undefined) : undefined;
+  const identityFor = (member: PlanAction, address: string, kind: WorkloadKind, resource: string, previous?: Partial<GcpReleaseIdentity>) => {
+    const saved = (member.type === 'create' || member.type === 'replace') && changes.get(address) === 'created' && outcomes[address] === 'succeeded' ? retained?.get(address) : undefined;
+    if (saved?.id === `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}`) return saved.identity;
+    return previous?.resourceUid ? { resourceUid: previous.resourceUid, ...(previous.environmentLabel !== undefined ? { environmentLabel: previous.environmentLabel } : {}) } : unknownReleaseIdentity;
   };
   for (const member of members) {
     const addresses = engineSegmentOf(member)?.addresses ?? [];
@@ -2105,8 +2141,13 @@ async function recordServiceBindings(
     }
     if (member.id === 'release-job:migrations') {
       const resource = serviceResourceName(context, environmentName, 'release-command');
-      engine = member.type === 'destroy' ? { ...engine, releaseJob: undefined, releaseJobIdentity: undefined } : { ...engine, releaseJob: resource,
-        releaseJobIdentity: identityFor(releaseAddress('jobs', 'release', true), 'jobs', resource) };
+      const address = releaseAddress('jobs', 'release', true);
+      if (!addresses.includes(address)) continue;
+      if (member.type === 'destroy') {
+        if (changes.get(address) === 'deleted') engine = { ...engine, releaseJob: undefined, releaseJobIdentity: undefined };
+      } else {
+        engine = { ...engine, releaseJob: resource, releaseJobIdentity: identityFor(member, address, 'jobs', resource, engine.releaseJob === resource ? engine.releaseJobIdentity : undefined) };
+      }
       continue;
     }
     if (member.id === 'cache:redis') {
@@ -2117,29 +2158,34 @@ async function recordServiceBindings(
       engine = member.type === 'destroy' ? { ...engine, database: gcpRecordWithoutOwnInstance(engine) } : { ...engine, database: gcpOwnInstanceRecord(engine, databaseInstanceName!) };
       continue;
     }
+    if (!member.id.startsWith('service:')) continue;
     const name = member.resource.name;
     if (member.type === 'destroy') {
-      delete services[name];
+      const existing = services[name];
+      const kind = existing?.jobName ? 'jobs' : existing?.workerPoolName ? 'workerPools' : 'services';
+      const address = releaseAddress(kind, name);
+      if (addresses.includes(address) && changes.get(address) === 'deleted') delete services[name];
       continue;
     }
     const resource = serviceResourceName(context, environmentName, name);
-    if (addresses.some((address) => address.startsWith('google_cloud_run_v2_job.'))) {
-      services[name] = { jobName: resource, ...identityFor(releaseAddress('jobs', name), 'jobs', resource) };
+    const previous = services[name] as (Partial<GcpReleaseIdentity> & Record<string, unknown>) | undefined;
+    if (addresses.includes(releaseAddress('jobs', name)) && changes.get(releaseAddress('jobs', name)) !== 'deleted') {
+      services[name] = { jobName: resource, ...identityFor(member, releaseAddress('jobs', name), 'jobs', resource, previous?.jobName === resource ? previous : undefined) };
       continue;
     }
-    if (addresses.some((address) => address.startsWith('google_cloud_run_v2_worker_pool.'))) {
-      services[name] = { workerPoolName: resource, ...identityFor(releaseAddress('workerPools', name), 'workerPools', resource) };
+    if (addresses.includes(releaseAddress('workerPools', name)) && changes.get(releaseAddress('workerPools', name)) !== 'deleted') {
+      services[name] = { workerPoolName: resource, ...identityFor(member, releaseAddress('workerPools', name), 'workerPools', resource, previous?.workerPoolName === resource ? previous : undefined) };
       continue;
     }
     // A change to only a workload's companions (for example a worker's waker) keeps its binding.
-    if (!addresses.some((address) => address.startsWith('google_cloud_run_v2_service.'))) continue;
+    if (!addresses.includes(releaseAddress('services', name))) continue;
     // A failed read of the address must not stop the record of what the engine created (live 2026-11-20: the network
     // dropped here, nothing was recorded, and later plans refused to remove what the apply had created).
-    const previous = services[name];
+    const identity = identityFor(member, releaseAddress('services', name), 'services', resource, previous?.serviceId === resource ? previous : undefined);
     const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource).catch(() => undefined);
-    const url = observed?.state === 'present' && typeof observed.value.uri === 'string' ? observed.value.uri
+    const url = observed?.state === 'present' && observed.value.uid === identity.resourceUid && typeof observed.value.uri === 'string' ? observed.value.uri
       : previous?.serviceId === resource && typeof previous.url === 'string' ? previous.url : undefined;
-    services[name] = { serviceId: resource, ...(url ? { url } : {}), ...identityFor(releaseAddress('services', name), 'services', resource) };
+    services[name] = { serviceId: resource, ...(url ? { url } : {}), ...identity };
   }
   ctx.repos.environments.updatePlatformBindings(current.id, {
     engine: JSON.parse(JSON.stringify(engine)) as EngineBinding,
@@ -2209,12 +2255,12 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
   const bindings = (context.environment.platformBindings.services ?? {}) as Record<string, Partial<GcpReleaseIdentity> & Record<string, unknown>>;
   const targets = selected.map(name => {
     const workload = workloads.get(name)!;
-    return { ...workload, identity: (workload.repair ? undefined : bindings[name]) as Partial<GcpReleaseIdentity> | undefined, releaseJob: false };
+    return { ...workload, identity: bindings[name] as GcpReleaseIdentity | undefined, releaseJob: false };
   });
   if (releaseCommand && releaseJob) targets.push({ name: 'release', kind: 'jobs', resource: releaseJob, repair: false, releaseJob: true,
     identity: (context.environment.platformBindings.engine as EngineBinding).releaseJobIdentity });
   let retained: Awaited<ReturnType<typeof retainedReleaseIdentities>>;
-  if (targets.some(target => !target.identity?.resourceUid) && statSync(engineStatePaths(context.state).statePath, { throwIfNoEntry: false })) {
+  if (targets.some(target => !target.identity?.releaseIdentityUnknown && (target.identity?.resourceUid === undefined || target.repair)) && statSync(engineStatePaths(context.state).statePath, { throwIfNoEntry: false })) {
     const engine = await openTofuEngine();
     if (!('blocked' in engine)) retained = await retainedReleaseIdentities(engine, context);
   }
@@ -2225,7 +2271,11 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
     if (!/^[a-z][a-z0-9-]{0,62}$/.test(resource)) return { blocked: 'The bound Cloud Run workload name is invalid.' };
     const expected = `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}`;
     const saved = retained?.get(releaseAddress(kind, name, target.releaseJob));
-    const recovered = !target.identity?.resourceUid && saved?.id === expected ? saved.identity : undefined;
+    if (target.identity?.releaseIdentityUnknown) return { blocked: `Hypervibe lost the original Cloud Run identity for ${resource}. Restore its verified bindings from a backup before releasing.` };
+    const needsRecovery = target.repair || target.identity?.resourceUid === undefined;
+    const recovered = needsRecovery && saved?.id === expected && (target.identity?.environmentLabel === undefined || target.identity.environmentLabel === saved.identity.environmentLabel) ? saved.identity : undefined;
+    if (target.repair && (!recovered || target.identity?.resourceUid && (target.identity.resourceUid !== recovered.resourceUid
+      || target.identity.environmentLabel !== recovered.environmentLabel))) return { blocked: `The retained worker pool identity does not match the binding for ${resource}. Check its original infrastructure state.` };
     const identity = recovered ?? target.identity;
     if (!identity?.resourceUid) return { blocked: `The binding for ${resource} lacks its original Cloud Run resource ID. Run this release from the workspace holding the original infrastructure state, then commit its refreshed bindings.` };
     const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);

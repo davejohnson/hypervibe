@@ -186,6 +186,30 @@ describe('GCP release without a local checkout', () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it.each(['unverified binding', 'pinned historical worker'])('refuses legacy recovery after a %s', async mode => {
+    const f = fixture('owner/app'), worker = mode === 'pinned historical worker';
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { services: { web: { serviceId: 'web-staging', ...(worker ? { resourceUid: 'original-worker' } : { releaseIdentityUnknown: true }) } } });
+    if (worker) f.spec.environments.staging!.services.web!.workloadKind = 'worker';
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    try {
+      const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: env.id, partition: 'environment' });
+      mkdirSync(paths.root, { recursive: true }); writeFileSync(paths.statePath, '{}');
+      const tofu = Object.create(OpenTofuEngine.prototype) as OpenTofuEngine;
+      vi.spyOn(sharedEngine, 'openTofuEngine').mockResolvedValue(tofu);
+      const kind = worker ? 'workerPools' : 'services', type = 'google_cloud_run_v2_' + (worker ? 'worker_pool' : 'service');
+      const id = 'projects/demo-project/locations/us-central1/' + kind + '/web-staging';
+      vi.spyOn(tofu, 'inspectState').mockImplementation(async input => ({ ok: true, present: true, value: input.project({
+        values: { root_module: { resources: [{ address: type + '.web', type, mode: 'managed', values: { id, uid: 'replacement' } }] } },
+      }) }));
+      const originalFetch = f.fetch.getMockImplementation()!;
+      f.fetch.mockImplementation(async (url, init) => url.endsWith('/' + kind + '/web-staging') ? Response.json({ name: id, uid: 'replacement', etag: 'current',
+        labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' } }) : originalFetch(url, init));
+      expect(await f.release()).toHaveProperty('blocked');
+      expect(f.uploadBuild).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('authenticates GitHub once, freezes the commit, and uploads its archive without giving the token to the build', async () => {
     const f = fixture('owner/app');
     const result = await f.release();
