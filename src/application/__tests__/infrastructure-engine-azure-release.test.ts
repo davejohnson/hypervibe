@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AzureTokens } from '../../adapters/providers/azure/azure-ops.client.js';
-import { azurePlatformError, buildWithAcrTasks, releaseAzureApp, templateWithImage } from '../../adapters/providers/azure/azure-release.client.js';
+import { azurePlatformError, buildWithAcrTasks, releaseAzureApp, releaseAzureJob, templateWithImage } from '../../adapters/providers/azure/azure-release.client.js';
 
 const json = (status: number, body: unknown = {}) => new Response(JSON.stringify(body), { status });
 function fake(route: (method: string, url: string, body?: string) => Response) {
@@ -92,17 +92,25 @@ describe('Container Apps releases', () => {
     expect(azurePlatformError(200, 'ok')).toBeUndefined();
   });
 
-  const release = (health: () => Response, revisionHealth = 'Healthy') => fake((method, url) => {
-    if (url.startsWith('https://hv-app-test-web.example.azurecontainerapps.io/')) return health();
-    if (url.includes('/revisions/')) return json(200, { properties: { healthState: revisionHealth } });
-    if (method === 'PATCH') return json(202);
-    return json(200, { location: 'northeurope', properties: { provisioningState: 'Succeeded', template, latestRevisionName: method === 'GET' && releaseCalls++ ? 'rev-2' : 'rev-1',
-      configuration: { ingress: { fqdn: 'hv-app-test-web.example.azurecontainerapps.io' } } } });
-  });
-  let releaseCalls = 0;
+  const release = (health: () => Response, revisionHealth = 'Healthy', initialImage = 'old') => {
+    let image = initialImage;
+    let revision = 'rev-1';
+    return fake((method, url, body) => {
+      if (url.startsWith('https://hv-app-test-web.example.azurecontainerapps.io/')) return health();
+      const updated = { ...template, containers: [{ ...template.containers[0], image }] };
+      if (url.includes('/revisions/')) return json(200, { id: appId + '/revisions/' + revision, properties: {
+        active: true, healthState: revisionHealth, provisioningState: 'Provisioned', template: updated } });
+      if (method === 'PATCH') {
+        image = JSON.parse(body!).properties.template.containers[0].image; revision = 'rev-2';
+        return json(202);
+      }
+      return json(200, { id: appId, location: 'northeurope', properties: { provisioningState: 'Succeeded', template: updated,
+        latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { activeRevisionsMode: 'Single',
+          ingress: { fqdn: 'hv-app-test-web.example.azurecontainerapps.io' } } } });
+    });
+  };
 
   it('waits for the new revision, then checks health through the app\'s own answer', async () => {
-    releaseCalls = 0;
     const azure = release(() => new Response('ok', { status: 200 }));
     const result = await releaseAzureApp(azure.tokens, { id: appId, name: 'web', image: 'img@sha256:1', healthCheckPath: '/health', web: true, waitMs: 1000, fetchTimeoutMs: 1, retryMs: 1 });
     expect(result).toMatchObject({ status: 'released', url: 'https://hv-app-test-web.example.azurecontainerapps.io', health: { status: 200, path: '/health' } });
@@ -112,33 +120,62 @@ describe('Container Apps releases', () => {
   });
 
   it('only checks an app that already runs the image, since Azure makes no new revision for it', async () => {
-    const running = fake((_method, url) => {
-      if (url.startsWith('https://hv-app-test-web.example.azurecontainerapps.io/')) return new Response('ok', { status: 200 });
-      if (url.includes('/revisions/')) return json(200, { properties: { healthState: 'Healthy' } });
-      return json(200, { properties: { provisioningState: 'Succeeded', latestRevisionName: 'rev-1',
-        template: { containers: [{ name: 'app', image: 'img@sha256:1' }] }, configuration: { ingress: { fqdn: 'hv-app-test-web.example.azurecontainerapps.io' } } } });
-    });
+    const running = release(() => new Response('ok'), 'Healthy', 'img@sha256:1');
     const result = await releaseAzureApp(running.tokens, { id: appId, name: 'web', image: 'img@sha256:1', web: true, waitMs: 1, fetchTimeoutMs: 1, retryMs: 1 });
     expect(result).toMatchObject({ status: 'released', health: { status: 200 } });
     expect(running.calls.some((call) => call.method === 'PATCH')).toBe(false);
   });
 
+  it.each([
+    ['Healthy', 'old', 'unknown'],
+    ['Unhealthy', 'candidate', 'failed'],
+    ['Healthy', 'candidate', 'released'],
+  ])('checks the active worker revision with health %s and image %s', async (healthState, revisionImage, status) => {
+    const azure = fake((_method, url) => {
+      const revision = appId + '/revisions/worker-b';
+      if (url.includes('/revisions/')) return json(200, { id: revision, properties: {
+        active: true, healthState, provisioningState: 'Provisioned', template: { containers: [{ name: 'app', image: revisionImage }] },
+      } });
+      return json(200, { id: appId, properties: { provisioningState: 'Succeeded', latestReadyRevisionName: 'worker-b',
+        latestRevisionName: 'worker-b', template: { containers: [{ name: 'app', image: 'candidate' }] } } });
+    });
+    const result = await releaseAzureApp(azure.tokens, { id: appId, name: 'worker', image: 'candidate', web: false, waitMs: 0 });
+    expect(result.status).toBe(status);
+    expect(azure.calls.some(call => call.method === 'PATCH')).toBe(false);
+  });
+
   it('fails a release whose app never answers, or that Azure reports unhealthy', async () => {
-    releaseCalls = 0;
     const down = release(() => new Response('upstream connect error', { status: 503 }));
     await expect(releaseAzureApp(down.tokens, { id: appId, name: 'web', image: 'img', web: true, waitMs: 1000, fetchTimeoutMs: 1, retryMs: 1 })).resolves.toMatchObject({ status: 'failed', message: expect.stringMatching(/did not start/) });
-    releaseCalls = 0;
     const unhealthy = release(() => new Response('ok', { status: 200 }), 'Unhealthy');
     await expect(releaseAzureApp(unhealthy.tokens, { id: appId, name: 'web', image: 'img', web: true, waitMs: 1000, fetchTimeoutMs: 1, retryMs: 1 })).resolves.toMatchObject({ status: 'failed', message: expect.stringMatching(/unhealthy/) });
   });
 
+  it('waits for an accepted scheduled update to reach the exact job and image', async () => {
+    const id = appId.replace('/containerApps/', '/jobs/');
+    let reads = 0;
+    const azure = fake((method) => {
+      if (method === 'PATCH') return json(202);
+      reads++;
+      return json(200, { id, properties: { provisioningState: reads === 2 ? 'Updating' : 'Succeeded',
+        template: { containers: [{ name: 'app', image: reads > 2 ? 'candidate' : 'old' }] } } });
+    });
+    expect(await releaseAzureJob(azure.tokens, { id, name: 'scheduled', image: 'candidate', waitMs: 1000, retryMs: 1 })).toMatchObject({ status: 'released' });
+    expect(reads).toBe(3);
+    expect(azure.calls.filter(call => call.method === 'PATCH')).toHaveLength(1);
+  });
+
+  it('returns unknown when HTTP transport fails on the healthy original revision', async () => {
+    const azure = release(() => { throw new Error('TLS connection was interrupted'); });
+    const result = await releaseAzureApp(azure.tokens, { id: appId, name: 'web', image: 'img', web: true, fetchTimeoutMs: 0 });
+    expect(result).toMatchObject({ status: 'unknown', url: 'https://hv-app-test-web.example.azurecontainerapps.io' });
+  });
+
   // #557: a declared health check that answers 4xx is not a healthy release; the "/" fallback keeps the lenient rule.
   it.each([401, 404])('fails a release whose declared health check answers HTTP %s', async (status) => {
-    releaseCalls = 0;
     const strict = release(() => new Response('no', { status }));
     await expect(releaseAzureApp(strict.tokens, { id: appId, name: 'web', image: 'img', web: true, healthCheckPath: '/health', strictHealth: true, waitMs: 1000, fetchTimeoutMs: 1, retryMs: 1 }))
       .resolves.toMatchObject({ status: 'failed', health: { status, path: '/health' }, message: expect.stringContaining(`HTTP ${status}`) });
-    releaseCalls = 0;
     const lenient = release(() => new Response('no', { status }));
     await expect(releaseAzureApp(lenient.tokens, { id: appId, name: 'web', image: 'img', web: true, waitMs: 1000, fetchTimeoutMs: 1, retryMs: 1 })).resolves.toMatchObject({ status: 'released', health: { status, path: '/' } });
   });

@@ -1,0 +1,311 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { AzureTokens } from '../../adapters/providers/azure/azure-ops.client.js';
+import * as engine from '../engine-shared.js';
+import * as acr from '../../adapters/providers/azure/azure-release.client.js';
+import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { createCommandContext } from '../context.js';
+import * as azure from '../infrastructure-engine-azure.js';
+import { releaseAzureEngineServices } from '../infrastructure-engine-azure-release.js';
+
+let directory: string;
+beforeEach(() => {
+  directory = mkdtempSync(path.join(tmpdir(), 'hv-azure-release-'));
+  SqliteAdapter.resetInstance();
+  SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  execFileSync('git', ['init', '-q', directory]);
+});
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+
+const image = (letter: string) => 'registry.azurecr.io/app@sha256:' + letter.repeat(64);
+const a = image('a'), b = image('b');
+const host = 'example.azurecontainerapps.io';
+const uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const group = '/subscriptions/' + uuid + '/resourceGroups/hv-example/providers/Microsoft.App';
+const prefix = azure.azurePrefix('azure-release', 'testing', true);
+const appId = group + '/containerApps/' + azure.azureResourceName(prefix, 'web', true);
+const workerId = group + '/containerApps/' + azure.azureResourceName(prefix, 'worker', true);
+const jobId = group + '/jobs/' + azure.azureResourceName(prefix, 'nightly', true);
+
+function commit(message: string) {
+  const git = (...args: string[]) => execFileSync('git', ['-C', directory, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  git('commit', '-q', '--allow-empty', '-m', message);
+  return git('rev-parse', 'HEAD');
+}
+
+function fixture(withJob = false) {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create({ name: 'azure-release', defaultPlatform: 'azure' });
+  const environment = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: {
+    hosting: { provider: 'azure', engine: 'opentofu' }, services: { web: { healthCheckPath: '/health' }, ...(withJob ? { nightly: { workloadKind: 'cron', startCommand: 'node scheduled.js', cronSchedule: '0 1 * * *' } } : {}) },
+  } } });
+  writeFileSync(path.join(directory, 'Dockerfile'), 'FROM scratch\n');
+  execFileSync('git', ['-C', directory, 'add', 'Dockerfile']);
+  const original = commit('release A');
+  ctx.repos.environments.updatePlatformBindings(environment.id, { azure: { kind: 'opentofu', image: a, imageCommit: original } });
+  const binding = () => azure.azureBinding(ctx.repos.environments.findById(environment.id)!);
+  const state = { mode: 'healthy', patched: false, exists: true, patches: 0, missingStatus: 404, hosts: [] as string[] };
+  let jobImage = a;
+  const tokens = new AzureTokens({ tenantId: 't', clientId: 'c', clientSecret: 's' }, async (input, init) => {
+    const url = new URL(String(input));
+    if (url.host === 'login.microsoftonline.com') return Response.json({ access_token: 'token', expires_in: 3600 });
+    if (url.host === host) {
+      state.hosts.push(url.href);
+      return new Response('application response', { status: state.patched && state.mode === 'unhealthy' ? 500 : state.patched && state.mode === 'redirect' ? 302 : 200 });
+    }
+    if (url.host === 'management.azure.com' && url.pathname === jobId) {
+      if (init?.method === 'PATCH') { jobImage = b; return Response.json({}, { status: 202 }); }
+      return Response.json({ id: jobId, properties: { provisioningState: jobImage === b ? 'Failed' : 'Succeeded',
+        template: { containers: [{ name: 'app', image: jobImage }] } } });
+    }
+    if (url.host === 'management.azure.com' && (url.pathname === workerId || url.pathname === workerId + '/revisions/worker-a')) {
+      if (state.missingStatus !== 200) return Response.json({}, { status: state.missingStatus });
+      const revision = url.pathname !== workerId;
+      return Response.json({ id: url.pathname, properties: { provisioningState: revision ? 'Provisioned' : 'Succeeded', healthState: 'Healthy', active: true,
+        latestRevisionName: 'worker-a', latestReadyRevisionName: 'worker-a', template: { containers: [{ name: 'app', image: a }] } } });
+    }
+    if (url.host !== 'management.azure.com' || !url.pathname.startsWith(appId)) throw new Error('Unexpected Azure destination');
+    if (!state.exists) return Response.json({}, { status: 404 });
+    if (init?.method === 'PATCH') {
+      state.patches++; state.patched = true;
+      if (state.mode === 'lost') throw new Error('Response lost after Azure accepted the update');
+      return Response.json({}, { status: 202 });
+    }
+    if (state.patched && state.mode === 'lost') return Response.json({}, { status: 503 });
+    const prior = state.patched && state.mode === 'prior';
+    const invalid = (mode: string) => state.patched && state.mode === mode;
+    const routed = state.patched && !prior ? 'rev-b' : 'rev-a';
+    const template = (img: string) => ({ containers: [{ name: 'app', image: img }] });
+    if (url.pathname.includes('/revisions/')) {
+      const rev = url.pathname.split('/').at(-1)!;
+      return Response.json({ id: (invalid('wrong-revision') ? appId + '-other' : appId) + '/revisions/' + rev, properties: { active: routed === rev, trafficWeight: invalid('split') ? 50 : routed === rev ? 100 : 0,
+        provisioningState: 'Provisioned', healthState: invalid('unknown-health') ? 'None' : 'Healthy', template: template(rev === 'rev-b' && !invalid('wrong-image') ? b : a) } });
+    }
+    return Response.json({ id: invalid('wrong-app') ? appId + '-other' : appId, location: 'northeurope', properties: {
+      template: template(state.patched ? b : a), provisioningState: prior ? 'Failed' : 'Succeeded',
+      latestRevisionName: state.patched ? 'rev-b' : 'rev-a', latestReadyRevisionName: routed,
+      configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: invalid('changed-host') ? 'other.example' : host, traffic: [{ latestRevision: true, weight: 100 }] } },
+    } });
+  });
+  vi.spyOn(azure, 'resolveAzureEngineContext').mockImplementation(async () => ({ project, environmentName: 'testing',
+    environment: ctx.repos.environments.findById(environment.id)!, tokens, shared: { registryId: 'registry', registryLoginServer: 'registry.azurecr.io' },
+    connection: { subscriptionId: uuid, resourceGroup: 'hv-example' }, prefix, legacyNames: true, vault: { uri: 'https://example.vault.azure.net/' },
+  } as azure.AzureEngineContext));
+  const build = vi.spyOn(acr, 'buildWithAcrTasks').mockImplementation(async (_tokens, params) => ({ image: params.source.commitSha === original ? a : b }));
+  const plan = async (change: 'create' | 'noop' = 'create') => {
+    vi.stubGlobal('fetch', tokens.fetchImpl);
+    if (!ctx.repos.connections.findBestVerifiedMatch('azure', project.name)) {
+      const connection = ctx.repos.connections.create({ provider: 'azure', scope: project.name, credentialsEncrypted: ctx.secretStore.encryptObject({
+        tenantId: uuid, subscriptionId: uuid, clientId: uuid, deployPrincipalId: uuid, resourceGroup: 'hv-example', location: 'northeurope',
+        clientSecret: 'fixture-only-secret', clientSecretExpiresAt: '2099-01-01T00:00:00Z',
+      }) });
+      ctx.repos.connections.updateStatus(connection.id, 'verified');
+    }
+    let initialImage: string | undefined;
+    vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async ({ configuration }: { configuration: { files: Record<string, unknown> } }) => {
+      const apps = configuration.files['apps.tf.json'] as { resource: { azurerm_container_app?: Record<string, { template: Array<{ container: Array<{ image: string }> }> }> } } | undefined;
+      const entries = Object.entries(apps?.resource.azurerm_container_app ?? {});
+      const actions = entries.map(([name, app]) => {
+        initialImage = app.template[0]!.container[0]!.image;
+        return { id: 'service:' + name, type: change, verified: true, reason: 'Review workload creation.', resource: { kind: 'service', provider: 'azure', name },
+          metadata: { engineSegment: { engine: 'opentofu', id: 'opentofu:preview', planDigest: 'd', configurationDigest: 'c', engineVersion: '1', providerVersions: {}, addresses: ['azurerm_container_app.' + name] } } };
+      });
+      return { ok: true, blockers: [], actions };
+    } } as never);
+    const result = await azure.planAzureInfrastructureEngine(ctx, { project, spec, environmentName: 'testing', specRevision: 1 });
+    return { result, initialImage };
+  };
+  const run = async (services?: string[]) => {
+    const result = await releaseAzureEngineServices(ctx, { project, spec, environmentName: 'testing', specRevision: 1, sourceDirectory: directory, services });
+    if ('blocked' in result) throw new Error(result.blocked);
+    return result.results[0]!;
+  };
+  return { ctx, project, spec, environment, state, original, build, binding, run, plan };
+}
+
+it.each(['prior', 'unhealthy', 'lost'])('preserves the verified image for planning after B rolls out with outcome %s', async mode => {
+  const f = fixture();
+  expect(await f.run()).toMatchObject({ service: 'web', status: 'released' });
+  const previous = f.binding();
+  commit('release B');
+  f.state.mode = mode;
+  const failed = await f.run();
+  expect(failed.status).not.toBe('released');
+  expect(f.binding()).toEqual(previous);
+  expect(f.binding().image).toBe(a);
+  expect(previous).toMatchObject({ verifiedWebReleases: { web: { image: a, commit: f.original, revisionId: appId + '/revisions/rev-a', hostname: host } } });
+  if (mode === 'lost') expect(failed.message).toMatch(/unknown|could not confirm/i);
+  else expect(failed).toMatchObject({
+    observedServing: { revisionId: appId + '/revisions/' + (mode === 'prior' ? 'rev-a' : 'rev-b'), image: mode === 'prior' ? a : b, hostname: host },
+    health: { status: mode === 'prior' ? 200 : 500, path: '/health' },
+  });
+  expect(f.state.hosts).toContain('https://' + host + '/health');
+  const planned = await f.plan();
+  expect(planned.result).not.toHaveProperty('blocked');
+  expect(planned.initialImage).toBe(a);
+  if (mode === 'prior') {
+    expect(await f.run()).toMatchObject({ status: 'failed', message: expect.stringMatching(/deploy a corrected commit/i) });
+    expect(f.binding()).toEqual(previous);
+    expect(f.state.patches).toBe(1);
+  }
+  // A retry needs fresh provider and HTTP evidence, even for the exact same commit.
+  f.state.mode = 'healthy';
+  const retried = await f.run();
+  expect(retried).toMatchObject({ status: 'released', observedServing: { image: b, hostname: host } });
+  expect(f.binding()).toMatchObject({ image: b, verifiedWebReleases: { web: { image: b } } });
+  expect(f.state.patches).toBe(1);
+});
+
+it.each([true, false])('blocks a failed legacy image for a new workload (retrying the original commit = %s)', async sameCommit => {
+  const f = fixture();
+  const broken = commit('historical B');
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { image: b, imageCommit: broken } });
+  f.state.patched = true;
+  const before = (await f.plan()).result;
+  if ('blocked' in before) throw new Error(before.blocked.join(' '));
+  planRunDocumentSchema.parse(f.ctx.repos.runs.findById(before.planRunId)?.plan);
+  f.state.patched = false;
+  if (!sameCommit) { commit('try another candidate'); f.build.mockResolvedValue({ image: image('c') }); }
+  f.state.mode = 'prior';
+  expect(await f.run()).toMatchObject({ status: 'failed' });
+  expect(f.build).toHaveBeenCalledTimes(sameCommit ? 0 : 1);
+  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: before.planRunId, confirmActions: [] }))
+    .toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/incomplete web release/i) });
+  expect(f.binding().verifiedWebReleases).toBeUndefined();
+  expect((await f.plan()).result).toMatchObject({ blocked: [expect.stringMatching(/incomplete web release/i)] });
+  expect((await f.plan('noop')).result).not.toHaveProperty('blocked');
+});
+
+it('only builds the first image after confirmed absence and leaves the serving history empty', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: {} });
+  f.state.exists = false;
+  expect(await f.run()).toMatchObject({ status: 'released', service: 'image' });
+  expect(f.binding()).toMatchObject({ image: a, imageCommit: f.original, naming: 2 });
+  expect(f.binding().verifiedWebReleases).toBeUndefined();
+  expect(f.state.patches).toBe(0);
+  expect((await f.plan()).initialImage).toBe(a);
+  // A historical first-build-only run has no explicit imageEvidence field.
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { image: a, imageCommit: f.original } });
+  expect((await f.plan()).result).not.toHaveProperty('blocked');
+});
+
+it.each(['wrong-app', 'wrong-revision', 'split', 'changed-host', 'unknown-health', 'wrong-image'])('does not promote B with %s evidence', async mode => {
+  const f = fixture();
+  expect((await f.run()).status).toBe('released');
+  const previous = f.binding();
+  commit('release B'); f.state.mode = mode;
+  expect((await f.run()).status).not.toBe('released');
+  expect(f.binding()).toEqual(previous);
+  expect(f.state.hosts.every(url => url === 'https://' + host + '/health')).toBe(true);
+});
+
+it('preserves the declared HTTP policy for a redirect answered by the exact original hostname', async () => {
+  const f = fixture();
+  await f.run(); commit('release B'); f.state.mode = 'redirect';
+  expect(await f.run()).toMatchObject({ status: 'released', health: { status: 302 }, observedServing: { hostname: host, image: b } });
+});
+
+it('does not seed from an older failed build when planning is the first upgraded command', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { image: b, imageCommit: 'b'.repeat(40) } });
+  expect((await f.plan()).result).toMatchObject({ blocked: [expect.stringMatching(/saved Azure image/i)] });
+  expect((await f.plan('noop')).result).not.toHaveProperty('blocked');
+  expect(f.state.patches).toBe(0);
+});
+
+it('keeps the environment seed when the scheduled job fails after Azure accepted its update', async () => {
+  const f = fixture(true);
+  await f.run(); commit('release B');
+  await f.run();
+  expect(f.binding()).toMatchObject({ image: a, verifiedWebReleases: { web: { image: b } } });
+});
+
+it('can recover the seed by releasing to all existing workloads before a new worker is created', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { image: a, imageCommit: f.original, imageEvidence: 'unverified' } });
+  f.spec.environments.testing!.services.worker = { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' };
+  commit('healthy update');
+  f.state.missingStatus = 403;
+  await f.run(['web']);
+  expect(f.binding().image).toBe(a);
+  f.state.missingStatus = 404;
+  await f.run(['web']);
+  expect(f.binding()).toMatchObject({ imageEvidence: 'release', image: b });
+  expect((await f.plan()).result).not.toHaveProperty('blocked');
+});
+
+it('keeps a known failed web image out of plans that replace the web service with a worker', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { image: a, imageCommit: f.original, imageEvidence: 'unverified' } });
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  expect((await f.plan()).result).toMatchObject({ blocked: [expect.stringMatching(/incomplete web release/i)] });
+});
+
+it.each([a, b])('checks a removed web app before planning a new worker from a legacy seed', async seed => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    azure: { image: seed, imageCommit: seed === a ? f.original : 'b'.repeat(40) },
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId, region: 'northeurope', url: 'https://' + host } },
+  });
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  const planned = await f.plan();
+  if (seed === b) expect(planned.result).toMatchObject({ blocked: [expect.stringMatching(/saved Azure image/i)] });
+  else {
+    expect(planned.result).not.toHaveProperty('blocked');
+    expect(f.state.hosts).toContain('https://' + host + '/');
+  }
+  expect(f.state.patches).toBe(0);
+});
+
+it('can verify an older worker-only seed without requiring public web ingress', async () => {
+  const f = fixture();
+  f.state.missingStatus = 200;
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  expect((await f.plan()).result).not.toHaveProperty('blocked');
+  expect(f.state.hosts).toEqual([]);
+  expect(f.state.patches).toBe(0);
+});
+
+it('requires every retained workload to be absent before building a first image', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId } },
+  });
+  f.spec.environments.testing!.services = { worker: { ...f.spec.environments.testing!.services.web!, workloadKind: 'worker', startCommand: 'node worker.js' } };
+  commit('replacement worker');
+  await expect(f.run()).rejects.toThrow(/absent/i);
+  expect(f.build).not.toHaveBeenCalled();
+  expect(f.binding().image).toBe(a);
+  f.state.exists = false;
+  await f.run();
+  expect(f.binding()).toMatchObject({ image: b, imageEvidence: 'bootstrap' });
+});
+
+it('verifies the applied hostname on the first release after an upgrade', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    services: { web: { workloadKind: 'web', resourceType: 'container-app', serviceId: appId, url: 'https://original.azurecontainerapps.io' } },
+  });
+  commit('new web version');
+  expect(await f.run()).toMatchObject({ status: 'unknown' });
+  expect(f.state.patches).toBe(0);
+  expect(f.binding()).toMatchObject({ image: a, imageEvidence: 'unverified' });
+});
+
+it('does not advance the environment image after releasing only the desired services while a retained job exists', async () => {
+  const f = fixture(true);
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    services: { nightly: { workloadKind: 'cron', resourceType: 'container-job', serviceId: jobId } },
+  });
+  delete f.spec.environments.testing!.services.nightly;
+  commit('new web version');
+  expect(await f.run()).toMatchObject({ status: 'released' });
+  expect(f.binding()).toMatchObject({ image: a, verifiedWebReleases: { web: { image: b } } });
+});

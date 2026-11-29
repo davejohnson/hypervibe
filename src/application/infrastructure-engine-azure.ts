@@ -15,7 +15,7 @@ import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEng
 import crypto from 'crypto';
 import { ARM, AZURE_SCOPES, azureRest, azureVaultUri } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureSelectedBuildRegistry, projectAzureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
-import { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
+import { AZURE_IMAGE_REPOSITORY, inspectAzureWorkloadImage } from '../adapters/providers/azure/azure-release.client.js';
 export { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
 import { AzureEngineCredentialsSchema, type AzureEngineCredentials } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { azureEngineAuthentication, azureEngineBackend } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
@@ -29,9 +29,11 @@ import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor, type ActionResult, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import { strictHealthCheck } from '../domain/services/release-health.js';
+import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
@@ -73,9 +75,12 @@ export function isAzureEngineEnvironment(spec: ProjectSpec, environmentName: str
 export interface AzureEngineBinding {
   database?: import('../domain/services/engine-database-access.service.js').AzureDatabaseBinding;
   kind?: 'opentofu';
-  /** Digest-pinned image of the last build; new workloads are created from it. */
+  /** Image for new workloads: the bootstrap build or the last complete release. Older bindings can contain just a build. */
   image?: string;
   imageCommit?: string;
+  imageEvidence?: 'bootstrap' | 'release' | 'unverified';
+  /** Last verified HTTP release per web service. Current routing requires a fresh Azure read. */
+  verifiedWebReleases?: Record<string, import('../adapters/providers/azure/azure-release.client.js').AzureServingRevision & { commit: string }>;
   /** Persisted from exact build state; retained on switch back to manual deploys. */
   buildRegistry?: AzureBuildRegistry;
   /** The app's database login exists and DATABASE_URL is in Key Vault. */
@@ -492,6 +497,63 @@ async function localCommit(project: Project): Promise<{ directory: string; commi
   }
 }
 
+function initializesAzureWorkload(actions: PlanAction[]): boolean {
+  return actions.some(action => action.id.startsWith('service:') && (action.type === 'create' || action.type === 'replace'));
+}
+
+/** The spec selects releases. Previously applied workloads also count when deciding whether an image can seed new services. */
+export function azureImageWorkloads(context: AzureEngineContext, services: EnvironmentSpec['services']) {
+  const group = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.App`;
+  const target = (name: string, kind: string, originalHostname?: string) => {
+    const type = kind === 'cron' ? 'jobs' : 'containerApps';
+    return { name, kind, originalHostname, id: `${group}/${type}/${azureResourceName(context.prefix, name, context.legacyNames)}` };
+  };
+  const desired = Object.fromEntries(Object.entries(services).map(([name, service]) => [name, target(name, service.workloadKind ?? 'web')]));
+  const known = new Map(Object.values(desired).map(workload => [workload.id, workload]));
+  const retained = context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined;
+  for (const [name, saved] of Object.entries(retained ?? {})) {
+    const hostname = saved.url?.match(/^https:\/\/([a-z0-9.-]+)\/?$/i)?.[1];
+    const workload = target(name, saved.workloadKind ?? desired[name]?.kind ?? 'web', hostname);
+    if (saved.serviceId?.toLowerCase() !== workload.id.toLowerCase()
+      || saved.resourceType !== (workload.kind === 'cron' ? 'container-job' : 'container-app') || (saved.url && !hostname)) {
+      return { blocked: `The retained Azure binding for ${name} does not match this workload. Run hv_plan and review the binding before deploying.` } as const;
+    }
+    known.set(workload.id, workload);
+  }
+  return { desired, known } as const;
+}
+
+async function azureWorkloadImageBlocker(ctx: CommandContext, context: AzureEngineContext, spec: ProjectSpec, actions: PlanAction[]): Promise<string | undefined> {
+  const binding = azureBinding(context.environment);
+  const image = binding.image;
+  if (!image || binding.imageEvidence === 'release' || binding.imageEvidence === 'bootstrap'
+    || !initializesAzureWorkload(actions)) return;
+  const desired = spec.environments[context.environmentName]!.services;
+  const blocked = 'The saved Azure image has an incomplete web release. Run hv_deploy with a healthy commit, selecting the existing services, before creating or replacing workloads.';
+  if (binding.imageEvidence === 'unverified') return blocked;
+
+  const workloads = azureImageWorkloads(context, desired);
+  if (workloads.blocked) return workloads.blocked;
+  let found = false;
+  for (const { id, name, kind, originalHostname } of workloads.known.values()) {
+    const service = desired[name];
+    const state = await inspectAzureWorkloadImage(context.tokens, { id, name, image, web: kind === 'web', originalHostname,
+      strictHealth: service ? strictHealthCheck(service) : true, healthCheckPath: service?.healthCheckPath }).catch(() => 'unknown');
+    if (state === 'unknown') return blocked;
+    if (state === 'verified') found = true;
+  }
+  if (found) return;
+
+  // All known workloads are absent. Only a successful, scoped first-image plan can establish that this was a bootstrap build.
+  const apply = ctx.repos.runs.findSuccessfulApplyForStep(context.project.id, context.environment.id, 'build:image');
+  if (!apply?.plan || !('planRunId' in apply.plan) || typeof apply.plan.planRunId !== 'string'
+    || !apply.receipts.some(receipt => receipt.step === 'build:image' && receipt.status === 'success' && receipt.result?.imageUri === image)) return blocked;
+  const planned = new ConvergeExecutor().loadPlan(apply.plan.planRunId);
+  if ('error' in planned || planned.run.environmentId !== context.environment.id || planned.run.projectId !== context.project.id) return blocked;
+  const build = planned.document.actions.find(action => action.id === 'build:image' && action.resource.provider === 'azure');
+  if (!build || !(build.metadata?.operation === AZURE_IMAGE_BUILD_OPERATION || (planned.document.actions.length === 1 && build.metadata?.workloadKind === 'build'))) return blocked;
+}
+
 export async function planAzureInfrastructureEngine(ctx: CommandContext, params: {
   project: Project; spec: ProjectSpec; specRevision: number; environmentName: string;
 }): Promise<InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] }> {
@@ -605,6 +667,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
     if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
   }
+  const imageBlocker = await azureWorkloadImageBlocker(ctx, context, spec, planned.actions);
+  if (imageBlocker) return { blocked: [imageBlocker] };
   // A limited secret is a boundary only if the shared identity holds nothing that reaches it.
   if (Object.keys(input.secretServices ?? {}).length) {
     const held = await sharedIdentityAssignments(context);
@@ -624,7 +688,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(Object.keys(input.secretServices ?? {}).length ? [`Limited secrets (${Object.entries(input.secretServices!).map(([key, services]) => `${key}: ${services.join(', ') || 'no service'}`).join('; ')}): each named service runs as its own identity, and the shared runtime identity is given no role on them. Hypervibe checked the shared identity's built-in role assignments in Azure and found none that reaches them; custom roles and roles held through a group are not checked. A value that other services held before this apply stays known to them; rotate it afterwards.`] : []),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
-  return recordPlan(project, context, params, actions, warnings, { planId, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
+  return recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
 }
 
 /**
@@ -765,7 +829,7 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
       const build = deps.buildImage ?? (await import('./infrastructure-engine-azure-release.js')).buildAzureImage;
       const built = await build(context, { directory: String(metadata.directory), commitSha: String(metadata.commitSha) });
       if ('error' in built) return { success: false, ...(built.unknown ? { status: 'pending' as const } : {}), message: built.error, error: built.error, ...(built.logsUrl ? { data: { buildLogsUrl: built.logsUrl } } : {}) };
-      updateBinding(ctx, context, { image: built.image, imageCommit: String(metadata.commitSha) });
+      updateBinding(ctx, context, { image: built.image, imageCommit: String(metadata.commitSha), imageEvidence: 'bootstrap' });
       return { success: true, message: `Built ${built.image}.`, data: { imageUri: built.image, ...(built.logsUrl ? { buildLogsUrl: built.logsUrl } : {}) } };
     }
     case AZURE_DATABASE_LOGIN_OPERATION: {
@@ -829,7 +893,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  type Reviewed = { observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
+  type Reviewed = { initialImage?: string | null; observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
   const document = loaded.document as PlanRunDocument & { engine?: Reviewed };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
@@ -840,6 +904,11 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     || reviewed.azure.subscriptionId !== context.connection.subscriptionId || reviewed.azure.resourceGroup !== context.connection.resourceGroup || reviewed.azure.prefix !== context.prefix) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different Azure subscription, resource group or environment. Re-run hv_plan.' };
   }
+  if (initializesAzureWorkload(document.actions) && reviewed.initialImage !== (azureBinding(context.environment).image ?? null)) {
+    return { kind: 'blocked', reason: 'The saved plan does not confirm the current image for new Azure workloads. Re-run hv_plan.' };
+  }
+  const imageBlocker = await azureWorkloadImageBlocker(ctx, context, params.spec, document.actions);
+  if (imageBlocker) return { kind: 'blocked', reason: imageBlocker };
   context.observerRepository = reviewed.observerRepository;
   clearEngineCiBinding(ctx, context.environment);
   const engine = await engineFor();
