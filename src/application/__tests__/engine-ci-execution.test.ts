@@ -99,7 +99,7 @@ it('authenticates with the exact OIDC role, verifies native identity before buil
   serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings,
     workflow: renderEngineCiWorkflow(f.binding), receipt: result });
   expect(await ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha)).toMatchObject({
-    commit: f.github.sha, workloads: [{ resource: webArn, image: result.results![0]!.imageUri }],
+    commit: f.github.sha, runStartedAt: '2026-07-10T10:00:00Z', workloads: [{ resource: webArn, image: result.results![0]!.imageUri }],
   });
   const build = calls.findIndex((r) => r.target.endsWith('StartBuild')); expect(build).toBeGreaterThan(calls.findIndex((r) => r.target.endsWith('DescribeExpressGatewayService')));
   expect(calls[build]!.body.projectName).toBe(f.binding.aws.buildProjectArn);
@@ -223,7 +223,7 @@ it.each(['ready', 'web-ready', 'web-private', 'web-moved', 'web-no-health-path',
   serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings,
     workflow: renderEngineCiWorkflow(f.binding), receipt: result });
   expect(await ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha)).toMatchObject({
-    commit: f.github.sha, workloads: [{ resource: serviceId, image: result.results![0]!.imageUri }],
+    commit: f.github.sha, runStartedAt: '2026-07-10T10:00:00Z', workloads: [{ resource: serviceId, image: result.results![0]!.imageUri }],
   });
   const schedule = calls.find((r) => r.url.includes('/scheduleRun?'))!;
   expect(schedule.url).toContain(registry.id); expect(schedule.body).toMatchObject({ type: 'TaskRunRequest', taskId: binding.azure.buildTaskId });

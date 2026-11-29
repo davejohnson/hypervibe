@@ -113,6 +113,14 @@ it.each([undefined, 'node start.js'])('rehearses a previous immutable release th
     const dataSpec = { ...legacySpec, environments: { testing: { ...legacySpec.environments.testing!, database: { provider: 'rds', engine: 'postgres' as const } } } };
     new ProjectSpecRepository().insert(project.id, 2, dataSpec);
     serving = newer;
+    createdAt = new Date('2026-07-01T00:00:00Z');
+    expect((await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) })).ok).toBe(false);
+    expect(writes).toEqual([]);
+    createdAt = incarnation;
+    http.mockImplementationOnce(async () => { createdAt = new Date('2026-07-01T00:00:00Z'); return new Response(null, { status: 200 }); });
+    expect((await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) })).ok).toBe(false);
+    expect(writes.splice(0)).toEqual([original]);
+    createdAt = incarnation; serving = newer;
     const digestRestore = await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) });
     expect(digestRestore, JSON.stringify(digestRestore.error)).toMatchObject({ ok: true,
       data: { results: [{ service: 'web', status: 'released', imageUri: original }] } });

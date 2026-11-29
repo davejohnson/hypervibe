@@ -22,7 +22,7 @@ export interface EngineCiReleaseReceipt {
   version: 1; status: 'skipped' | 'blocked' | 'released' | 'failed' | 'unknown'; message: string;
   repository?: string; environment?: string; revision?: string; runId?: string; runAttempt?: string;
   baseImage?: string; hasDockerfile?: boolean;
-  results?: Array<{ service: string; status: EngineReleaseResult['status']; serviceId: string; imageUri?: string; taskDefinitionArn?: string; url?: string }>;
+  results?: Array<{ service: string; status: EngineReleaseResult['status']; serviceId: string; imageUri?: string; taskDefinitionArn?: string; url?: string; resourceCreatedAt?: string }>;
 }
 export interface EngineCiReleaseInput { sourceDirectory: string; rawSpec: unknown; bindings: unknown; environmentName: string; github: GitHubOidcContext }
 
@@ -108,7 +108,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
         },
       });
       if ('blocked' in execution) return { version: 1, ...context, status: 'blocked', message: 'The image-only release could not start.' };
-      const results = execution.results.map((result) => ({ service: result.service, status: result.status, serviceId: binding.services[result.service]?.serviceId ?? 'image',
+      const results = execution.results.map((result) => ({ ...(result.resourceCreatedAt ? { resourceCreatedAt: result.resourceCreatedAt } : {}), service: result.service, status: result.status, serviceId: binding.services[result.service]?.serviceId ?? 'image',
         ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) }));
       const status = results.some((r) => r.status === 'unknown') ? 'unknown' : results.some((r) => r.status === 'failed') ? 'failed' : 'released';
       return { version: 1, ...context, status, results, ...(status === 'released' && baseImage ? { baseImage, hasDockerfile: source.hasDockerfile } : {}), message: status === 'released' ? 'The admitted commit was released to the exact applied workloads.' : 'The release did not finish successfully. Inspect the returned workload states before retrying.' };

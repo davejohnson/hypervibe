@@ -1,3 +1,4 @@
+import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
 import { taskDefinitionIdentity } from '../adapters/providers/aws/aws-task-identity.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
@@ -5,7 +6,7 @@ import { statelessWebService, type StatelessRestoreInput } from './stateless-rol
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
-  AWS_DOCKERFILE, currentAwsReleaseTask, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
+  AWS_DOCKERFILE, awsReleaseCreationTime, currentAwsReleaseTask, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
 } from '../adapters/providers/aws/aws-release.client.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
@@ -183,13 +184,20 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
   const bindings = context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined;
   const scope = `arn:aws:ecs:${target.region}:${target.accountId}`;
   const clusterArn = `${scope}:cluster/${context.prefix}`;
+  const verified = new Map<string, string>();
   const familyOf = (name: string) => `${scope}:task-definition/${awsResourceName(context.prefix, name)}`;
   for (const w of candidate.workloads) {
     const bound = bindings?.[w.name];
     const expected = w.kind === 'cron' ? familyOf(w.name) : awsWebServiceArn(target, awsResourceName(context.prefix, w.name));
+    const type = w.kind === 'cron' ? 'ecs-task' : w.kind === 'web' && services[w.name]!.public !== false ? 'ecs-express' : 'ecs-service';
     if (!bound || w.resource !== expected || (w.kind === 'cron' ? taskDefinitionIdentity(bound.serviceId)?.familyArn : bound.serviceId) !== expected
-      || bound.resourceType !== (w.kind === 'cron' ? 'ecs-task' : w.kind === 'web' && services[w.name]!.public !== false ? 'ecs-express' : 'ecs-service'))
-      return { blocked: `The current ECS binding for ${w.name} differs from the released workload.` };
+      || bound.resourceType !== type)
+      return { blocked: `The original ECS binding for ${w.name} could not be verified from the selected release.` };
+    const createdAt = await awsReleaseCreationTime(target, type, awsResourceName(context.prefix, w.name)).catch(() => undefined);
+    if (!createdAt || (w.resourceCreatedAt ? createdAt !== w.resourceCreatedAt : !existedBeforeRelease(createdAt, candidate.runStartedAt))) {
+      return { blocked: `AWS could not verify the original ${w.name} workload and its target.` };
+    }
+    verified.set(w.name, createdAt);
   }
   const images = candidate.workloads.map(w => w.image);
   if (candidate.baseImage) images.push(candidate.baseImage);
@@ -198,7 +206,7 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
     release: async w => {
       const bound = bindings![w.name]!;
       if (bound.resourceType === 'ecs-express') {
-        const result = await releaseWebService(target, w.name, bound.serviceId, w.image, services[w.name]!.healthCheckPath ?? '/', strictHealthCheck(services[w.name]!), undefined, null);
+        const result = await releaseWebService(target, w.name, bound.serviceId, w.image, services[w.name]!.healthCheckPath ?? '/', strictHealthCheck(services[w.name]!), undefined, null, undefined, verified.get(w.name)!);
         if (result.status === 'released' && !result.health) return { ...result, status: 'unknown', message: 'AWS did not confirm the restored public endpoint.' };
         return result;
       }
@@ -206,7 +214,7 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
         w.kind === 'cron' ? undefined : w.resource);
       if (!definition || taskDefinitionIdentity(definition)?.familyArn !== familyOf(w.name))
         return { service: w.name, status: 'unknown', message: 'AWS did not confirm the exact current task family.' };
-      const result = await releaseTask(target, w.name, w.resource, w.image, w.kind !== 'cron', { clusterArn, taskDefinitionArn: definition,
+      const result = await releaseTask(target, w.name, w.resource, w.image, w.kind !== 'cron', { clusterArn, taskDefinitionArn: definition, expectedCreatedAt: verified.get(w.name)!,
         ...(w.kind !== 'cron' ? { serviceArn: w.resource } : {}) });
       if (result.status === 'released' && result.taskDefinitionArn) {
         const latest = ctx.repos.environments.findById(context.environment.id)!;

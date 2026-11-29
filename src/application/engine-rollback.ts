@@ -8,13 +8,15 @@ import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
 import type { EngineReleaseResult } from '../domain/ports/infrastructure-engine.port.js';
-import { rollbackStatelessRelease } from './stateless-rollback.js';
+import { rollbackStatelessRelease, statelessReleaseSchema } from './stateless-rollback.js';
 import { commandError, commandSuccess } from './results.js';
 
-export interface RollbackWorkload { name: string; kind: 'web' | 'worker' | 'cron'; resource: string; image: string }
+export interface RollbackWorkload { name: string; kind: 'web' | 'worker' | 'cron'; resource: string; image: string; resourceUid?: string; resourceCreatedAt?: string }
 export interface EngineRollbackCandidate {
   commit: string;
   sourceRunId: string;
+  /** Attempt start reported by GitHub, independent of the operator’s computer clock. */
+  runStartedAt?: string;
   workloads: RollbackWorkload[];
   /** AWS builds a separate entrypoint-free image for some web workloads. */
   baseImage?: string;
@@ -79,7 +81,16 @@ function localCandidate(ctx: CommandContext, project: Project, environment: Envi
       if (typeof image !== 'string' || !immutableImage.test(image)) break;
       const resource = historicalResource(provider, action, kind, image, historical);
       if (!resource) break;
-      workloads.push({ name, kind, resource, image });
+      const evidence = receipts[0]!.result;
+      const uid = evidence?.resourceUid ?? action.metadata?.resourceUid;
+      const stateless = statelessReleaseSchema.safeParse(evidence?.rollback);
+      const original = stateless.success && stateless.data;
+      const originalCreation = original && original.provider === provider && original.service === name && original.serviceId === resource
+        && original.commit === commit && original.image === image && original.specRevision === document.specRevision ? original.createdAt : undefined;
+      const createdAt = evidence?.resourceCreatedAt ?? action.metadata?.resourceCreatedAt ?? originalCreation;
+      if (provider === 'gcp' ? typeof uid !== 'string' || !uid : typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt))) break;
+      workloads.push({ name, kind, resource, image, ...(typeof uid === 'string' ? { resourceUid: uid } : {}),
+        ...(typeof createdAt === 'string' ? { resourceCreatedAt: createdAt } : {}) });
     }
     if (workloads.length !== names.length) continue;
     const build = run.receipts.find(r => r.step === 'build:image' && r.status === 'success')?.result;

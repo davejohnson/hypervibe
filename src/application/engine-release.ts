@@ -138,7 +138,7 @@ export async function runLocalCommitRelease(params: {
             image: result.imageUri, baseImage: image, hasDockerfile: source.hasDockerfile,
             commit: source.commitSha, specRevision: params.specRevision,
           } : undefined;
-        const data = { ...(rollback ? { rollback } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
+        const data = { ...(result.resourceCreatedAt ? { resourceCreatedAt: result.resourceCreatedAt } : {}), ...(rollback ? { rollback } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
         if (result.status === 'released') return { success: true, message: result.message, data };
         return { success: false, ...(result.status === 'unknown' ? { status: 'pending' as const } : {}), message: result.message, error: result.message, data };
       } catch (error) {

@@ -49,7 +49,14 @@ For branch releases it can read the original GitHub Actions receipt, verify the
 producer against the committed workflow, spec and bindings, and match the
 recorded workloads. A Google Cloud release workflow generated before image
 receipts were added has no artifact to select. Existing AWS and Azure engine
-CI receipts already contain the required digests. Current workflows request
+CI receipts already contain the required digests. Rollback also checks the
+original Cloud Run UID or the AWS or Azure workload creation time. For an
+older GitHub receipt, the original resource at that exact cloud path can be
+verified if the provider reports that it was created before the recorded
+workflow attempt started. ECS scheduled work also requires the original
+schedule to target the intended cluster and unversioned task family.
+Older local receipts without an instance identifier cannot establish which
+workload received the release. Current workflows request
 14 days of artifact retention. A deleted artifact, missing image, different
 workload or changed startup command can prevent restoration.
 

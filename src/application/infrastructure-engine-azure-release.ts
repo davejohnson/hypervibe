@@ -1,7 +1,8 @@
+import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
-  APPS_API, AZURE_DOCKERFILE, azureReleaseDockerfile, buildWithAcrTasks, releaseAzureApp, releaseAzureJob,
+  APPS_API, AZURE_DOCKERFILE, azureWorkloadCreatedAt, azureReleaseDockerfile, buildWithAcrTasks, releaseAzureApp, releaseAzureJob,
 } from '../adapters/providers/azure/azure-release.client.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
@@ -144,14 +145,22 @@ export async function prepareAzureRollback(ctx: CommandContext, params: EngineRo
   const targets = azureImageWorkloads(context, services);
   if (targets.blocked) return { blocked: targets.blocked };
   const binding = azureBinding(context.environment);
+  const verified = new Map<string, string>();
   for (const w of candidate.workloads) {
     if (targets.desired[w.name]?.id.toLowerCase() !== w.resource.toLowerCase() || targets.desired[w.name]?.kind !== w.kind)
-      return { blocked: `The current Azure target for ${w.name} differs from the selected release.` };
+      return { blocked: `The original Azure workload identity for ${w.name} could not be verified from the selected release.` };
+    const observed = await azureRest(context.tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${w.resource}?${APPS_API}`);
+    const createdAt = azureWorkloadCreatedAt(observed.body);
+    if (observed.status !== 200 || String(observed.body.id).toLowerCase() !== w.resource.toLowerCase() || !createdAt
+      || (w.resourceCreatedAt ? createdAt !== w.resourceCreatedAt : !existedBeforeRelease(createdAt, candidate.runStartedAt))) {
+      return { blocked: `Azure did not confirm the creation time of the released ${w.name} workload.` };
+    }
+    verified.set(w.name, createdAt);
   }
   const images = azureReleaseState(ctx, context);
   return {
     release: w => images.release(w, services[w.name]!, candidate.commit,
-      binding.verifiedWebReleases?.[w.name]?.hostname ?? targets.known.get(w.resource)?.originalHostname),
+      binding.verifiedWebReleases?.[w.name]?.hostname ?? targets.known.get(w.resource)?.originalHostname, verified.get(w.name)!),
     completed: () => {
       const image = candidate.workloads[0]!.image;
       if (targets.known.size === candidate.workloads.length && candidate.workloads.every(w => w.image === image))
@@ -168,11 +177,11 @@ function azureReleaseState(ctx: CommandContext, context: AzureEngineContext) {
     ctx.repos.environments.updatePlatformBindings(current.id, { azure: { ...previous, kind: 'opentofu', ...patch(previous) } });
   };
   const release = async (workload: { name: string; resource: string; image: string; kind: string }, service: EnvironmentSpec['services'][string],
-    commit: string, originalHostname?: string) => {
+    commit: string, originalHostname?: string, expectedCreatedAt?: string) => {
     const { name, resource, kind, image } = workload;
-    if (kind === 'cron') return releaseAzureJob(context.tokens, { name, id: resource, image });
+    if (kind === 'cron') return releaseAzureJob(context.tokens, { name, id: resource, image, expectedCreatedAt });
     const result = await releaseAzureApp(context.tokens, { id: resource, name, image, web: kind === 'web', healthCheckPath: service.healthCheckPath,
-      strictHealth: strictHealthCheck(service), originalHostname });
+      strictHealth: strictHealthCheck(service), originalHostname, expectedCreatedAt });
     const revision = result.observedServing;
     if (result.status === 'released' && revision) save(previous => ({
       verifiedWebReleases: { ...previous.verifiedWebReleases, [name]: { ...revision, commit } },

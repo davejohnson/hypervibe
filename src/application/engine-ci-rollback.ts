@@ -16,12 +16,12 @@ import { immutableImage, type EngineRollbackCandidate, type RollbackWorkload } f
 const receipt = z.object({
   version: z.literal(1), status: z.literal('released'), revision: z.string(), environment: z.string(), repository: z.string(),
   runId: z.string(), runAttempt: z.string(), baseImage: z.string().regex(immutableImage).optional(), hasDockerfile: z.boolean().optional(), results: z.array(z.object({
-    service: z.string(), status: z.literal('released'), imageUri: z.string().regex(immutableImage), serviceId: z.string(),
+    service: z.string(), status: z.literal('released'), imageUri: z.string().regex(immutableImage), serviceId: z.string(), resourceCreatedAt: z.string().min(1).optional(), resourceUid: z.string().min(1).optional(),
   })).min(1),
 });
 const gcpBindings = z.object({ projectId: z.string(), environmentId: z.string(), engine: z.object({
   kind: z.literal('opentofu'), releaseJob: z.string().optional(), ci: z.object({ repository: z.string(), provider: z.string(), releaseIdentity: z.string() }),
-}), services: z.record(z.string(), z.object({ serviceId: z.string().optional(), jobName: z.string().optional(), workerPoolName: z.string().optional() })) });
+}), services: z.record(z.string(), z.object({ resourceUid: z.string().min(1).optional(), serviceId: z.string().optional(), jobName: z.string().optional(), workerPoolName: z.string().optional() })) });
 
 /** Derive the producing workflow and exact workload/registry identities from its own commit. */
 function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string }) {
@@ -30,14 +30,14 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
   const env = spec.environments[name];
   if (!env || engineCiIntent(spec, name)?.repository !== repository || (env.deploy?.branch ?? 'main') !== branch)
     throw new Error('The source spec points to a different release target.');
-  const expected = new Map<string, { resource: string; registry: string }>();
+  const expected = new Map<string, { resource: string; registry: string; resourceUid?: string; resourceCreatedAt?: string }>();
   if (env.hosting.provider === 'cloudrun') {
     const envelope = repoBindingsFileSchema.parse(input.bindings);
     const bound = gcpBindings.parse(envelope.environments[name]?.platformBindings);
     if (envelope.project !== spec.project || bound.engine.ci.repository.toLowerCase() !== repository.toLowerCase()) throw new Error('Different source repository.');
     const config = gcpBoundRelease(spec, name, bound, { gcpProjectId: bound.projectId, region: bound.environmentId }, bound.engine.ci);
     if ('blocked' in config || input.workflow !== renderReleaseWorkflow(config)) throw new Error('The producing Google Cloud workflow is not recognized.');
-    for (const w of config.services) expected.set(w.name, { resource: `projects/${bound.projectId}/locations/${bound.environmentId}/${w.kind}/${w.resource}`, registry: w.image });
+    for (const w of config.services) expected.set(w.name, { resource: `projects/${bound.projectId}/locations/${bound.environmentId}/${w.kind}/${w.resource}`, registry: w.image, resourceUid: bound.services[w.name]?.resourceUid });
   } else {
     const admitted = admitEngineCiRelease({ ...input, environmentName: name, ref: 'refs/heads/' + branch });
     if (admitted.status !== 'ready') throw new Error('The original CI environment is not applied.');
@@ -45,7 +45,12 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const version = /@hypervibe\/hypervibe@(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/.exec(input.workflow)?.[1];
     if (!version || input.workflow !== renderEngineCiWorkflow(binding, version)) throw new Error('The producing workflow is not recognized.');
     const registry = binding.aws?.repositoryUrl ?? binding.azure!.registryLoginServer + '/' + AZURE_IMAGE_REPOSITORY;
-    for (const [name, w] of Object.entries(binding.services)) expected.set(name, { resource: w.serviceId, registry });
+    const bound = z.object({ services: z.record(z.string(), z.object({ serviceId: z.string(), resourceCreatedAt: z.string().min(1).optional() })).optional() })
+      .parse(repoBindingsFileSchema.parse(input.bindings).environments[name]?.platformBindings);
+    for (const [name, w] of Object.entries(binding.services)) {
+      const local = bound.services?.[name];
+      expected.set(name, { resource: w.serviceId, registry, resourceCreatedAt: local?.serviceId === w.serviceId ? local.resourceCreatedAt : undefined });
+    }
   }
   return { spec, env, expected };
 }
@@ -90,16 +95,21 @@ export async function ciRollbackCandidate(current: ProjectSpec, name: string, sh
       const w = contract.expected.get(r.service);
       const service = currentEnv.services[r.service];
       const historical = contract.env.services[r.service];
-      if (!w || !historical || !service || r.serviceId !== w.resource || r.imageUri.split('@')[0] !== w.registry
+      if (!w || !historical || !service || (r.resourceUid && w.resourceUid && r.resourceUid !== w.resourceUid)
+        || (r.resourceCreatedAt && w.resourceCreatedAt && r.resourceCreatedAt !== w.resourceCreatedAt) || r.serviceId !== w.resource || r.imageUri.split('@')[0] !== w.registry
         || service.workloadKind !== historical.workloadKind || service.startCommand !== historical.startCommand || service.public !== historical.public)
         throw new Error('Different release workload.');
       const resource = currentEnv.hosting.provider === 'aws' && service.workloadKind === 'cron' ? taskDefinitionIdentity(w.resource)?.familyArn : w.resource;
       if (!resource) throw new Error('Missing task family.');
-      return { name: r.service, kind: service.workloadKind ?? 'web', image: r.imageUri, resource };
+      const resourceUid = r.resourceUid ?? w.resourceUid, resourceCreatedAt = r.resourceCreatedAt ?? w.resourceCreatedAt;
+      return { name: r.service, kind: service.workloadKind ?? 'web', image: r.imageUri, resource,
+        ...(resourceUid ? { resourceUid } : {}), ...(resourceCreatedAt ? { resourceCreatedAt } : {}) };
     });
-    assertSameReleaseAttempt(run, await adapter.getWorkflowRun(owner!, repo!, run.id), 'refs/heads/' + branch);
+    const currentRun = await adapter.getWorkflowRun(owner!, repo!, run.id);
+    assertSameReleaseAttempt(run, currentRun, 'refs/heads/' + branch);
+    const runStartedAt = run.run_started_at === currentRun.run_started_at && Date.parse(run.run_started_at ?? '') <= Date.parse(artifact.created_at) ? run.run_started_at : undefined;
     if (released.baseImage && !workloads.every(w => w.image.split('@')[0] === released.baseImage!.split('@')[0])) throw new Error('Different base image registry.');
-    return { commit: sha, sourceRunId: String(run.id), workloads, baseImage: released.baseImage, hasDockerfile: released.hasDockerfile };
+    return { commit: sha, sourceRunId: String(run.id), ...(runStartedAt ? { runStartedAt } : {}), workloads, baseImage: released.baseImage, hasDockerfile: released.hasDockerfile };
   } catch {
     return { blocked: 'Hypervibe could not verify the original release workflow, commit, image receipt and workload identities for this SHA.' };
   }

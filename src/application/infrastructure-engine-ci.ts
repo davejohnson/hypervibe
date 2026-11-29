@@ -183,6 +183,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     const id = stepId(service.name);
     lines.push(
       `      - name: Release ${service.name}`,
+      `        id: release_${id}`,
       '        env:',
       ...(service.strictHealth ? ["          HYPERVIBE_HEALTH_STRICT: '1'"] : []),
       '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
@@ -193,7 +194,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   }
   const evidence = input.services.map(service => ({
     service: service.name, serviceId: `projects/${input.gcpProjectId}/locations/${input.region}/${service.kind ?? 'services'}/${service.resource}`,
-    status: 'released', imageUri: service.image + '@${{ steps.build_' + stepId(service.name) + '.outputs.digest }}',
+    status: 'released', resourceUid: '${{ steps.release_' + stepId(service.name) + '.outputs.uid }}', imageUri: service.image + '@${{ steps.build_' + stepId(service.name) + '.outputs.digest }}',
   }));
   lines.push(
     '      - name: Record released images', '        continue-on-error: true', '        env:',
@@ -201,7 +202,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     `          RELEASE_RESULTS: ${JSON.stringify(JSON.stringify(evidence))}`,
     '        run: |', "          node <<'HYPERVIBE_EVIDENCE'",
     '          const results = JSON.parse(process.env.RELEASE_RESULTS);',
-    '          if (!results.length || results.some(r => !/@sha256:[0-9a-f]{64}$/.test(r.imageUri))) throw new Error("Release digests unavailable");',
+    '          if (!results.length || results.some(r => !/@sha256:[0-9a-f]{64}$/.test(r.imageUri) || !/^[0-9a-f-]{36}$/i.test(r.resourceUid))) throw new Error("Release digests unavailable");',
     '          const {GITHUB_REPOSITORY: repository, RELEASE_ENVIRONMENT: environment, GITHUB_SHA: revision, GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: runAttempt} = process.env;',
     '          require("node:fs").writeFileSync(process.env.RUNNER_TEMP + "/hypervibe-release.json", JSON.stringify({version: 1, status: "released", repository, environment, revision, runId, runAttempt, results}));',
     '          HYPERVIBE_EVIDENCE',

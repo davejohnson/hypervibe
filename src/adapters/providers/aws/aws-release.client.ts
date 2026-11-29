@@ -9,6 +9,7 @@ import {
   DescribeExpressGatewayServiceCommand, DescribeServiceDeploymentsCommand, DescribeServicesCommand, DescribeTaskDefinitionCommand, ECSClient, RegisterTaskDefinitionCommand,
   UpdateExpressGatewayServiceCommand, UpdateServiceCommand, type ECSExpressGatewayService, type RegisterTaskDefinitionCommandInput,
 } from '@aws-sdk/client-ecs';
+import { GetScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import type { EngineReleaseResult } from '../../../domain/ports/infrastructure-engine.port.js';
 import { generatedContainerDockerfile } from '../../../domain/services/generated-container.js';
@@ -226,10 +227,16 @@ const INTERRUPTED_RELEASE = new Set(['ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', '
  * reported only when AWS confirms the rollout finished on the new image.
  */
 export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string | null,
-  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }): Promise<EngineReleaseResult> {
+  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }, expectedCreatedAt?: string): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const serviceArn = awsWebServiceArn(target, resource);
-  const read = async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
+  let createdAt = expectedCreatedAt ?? (recovery && !('record' in recovery) ? recovery.createdAt : undefined);
+  const read = async () => {
+    const service = (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
+    if (service?.serviceArn !== serviceArn || createdAt && service.createdAt?.toISOString() !== createdAt) return undefined;
+    createdAt ??= service.createdAt?.toISOString();
+    return service;
+  };
   let command = startCommand ? ['sh', '-c', startCommand] : [];
   const running = (service: ECSExpressGatewayService | undefined) => {
     const configurations = service?.activeConfigurations ?? [];
@@ -317,7 +324,7 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
       : `${name} did not report the new image as fully rolled out before the deadline; it may still be starting.` };
   }
   const url = webServiceUrl(current);
-  const result: EngineReleaseResult = { service: name, imageUri, status: 'released', message: `Released to ${name}.`, ...(url ? { url } : {}) };
+  const result: EngineReleaseResult = { service: name, imageUri, ...(createdAt ? { resourceCreatedAt: createdAt } : {}), status: 'released', message: `Released to ${name}.`, ...(url ? { url } : {}) };
   if (recovery && !('record' in recovery)) result.alreadyServing = alreadyRunning;
   const configuration = recovery ? webRuntimeConfiguration(current) : undefined;
   if (configuration && current.createdAt && current.serviceArn === serviceArn && running(current)) {
@@ -331,7 +338,35 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
   } catch {
     Object.assign(result, { health: { status: 0, path: healthCheckPath }, status: 'unknown', message: `The new release is ready, but ${healthCheckPath} could not be reached to verify health.` });
   }
+  if (result.status === 'released' && (expectedCreatedAt || recovery) && !running(await read().catch(() => undefined))) {
+    return { ...result, status: 'unknown', message: 'AWS could not confirm the same workload and image after its health check.' };
+  }
   return result;
+}
+
+/** For scheduled work it is the live schedule, including its cluster and
+ * unversioned task family, that determines what actually runs. */
+export async function awsReleaseCreationTime(target: AwsReleaseTarget, type: 'ecs-express' | 'ecs-service' | 'ecs-task', resource: string) {
+  const cluster = `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;
+  const serviceArn = awsWebServiceArn(target, resource);
+  if (type === 'ecs-express') {
+    const value = (await ecsClient(target).send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
+    return value?.serviceArn === serviceArn && value.status?.statusCode === 'ACTIVE' ? value.createdAt?.toISOString() : undefined;
+  }
+  if (type === 'ecs-service') {
+    const read = await ecsClient(target).send(new DescribeServicesCommand({ cluster, services: [serviceArn] }));
+    const value = read.services?.[0];
+    return !read.failures?.length && read.services?.length === 1 && value?.serviceArn === serviceArn && value.status === 'ACTIVE' && value.clusterArn === cluster
+      ? value.createdAt?.toISOString() : undefined;
+  }
+  const scheduler = new SchedulerClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
+  try {
+    const schedule = await scheduler.send(new GetScheduleCommand({ GroupName: 'default', Name: resource }));
+    const arn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${resource}`;
+    const family = `arn:aws:ecs:${target.region}:${target.accountId}:task-definition/${resource}`;
+    return schedule.Arn === arn && schedule.State === 'ENABLED' && schedule.Target?.Arn === cluster && schedule.Target.EcsParameters?.TaskDefinitionArn === family
+      ? schedule.CreationDate?.toISOString() : undefined;
+  } finally { scheduler.destroy(); }
 }
 
 export async function currentAwsReleaseTask(target: AwsReleaseTarget, cluster: string, family: string, serviceArn?: string): Promise<string | undefined> {
@@ -353,7 +388,7 @@ export async function activeServiceTask(ecs: ECSClient, cluster: string, service
  * engine-managed settings of the latest revision) and moves the worker to it.
  * Scheduled jobs reference the family, so their next run uses the new revision.
  */
-export async function releaseTask(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, worker: boolean, exact?: { clusterArn: string; taskDefinitionArn: string; serviceArn?: string }, web?: { startCommand?: string }): Promise<EngineReleaseResult> {
+export async function releaseTask(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, worker: boolean, exact?: { clusterArn: string; taskDefinitionArn: string; serviceArn?: string; expectedCreatedAt?: string }, web?: { startCommand?: string }): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const described = await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: exact?.taskDefinitionArn ?? resource, include: ['TAGS'] }));
   const latest = described.taskDefinition;
@@ -369,35 +404,46 @@ export async function releaseTask(target: AwsReleaseTarget, name: string, resour
   const { entryPoint: _entryPoint, command: _command, ...imageDefaults } = app;
   const releasedApp = web ? { ...imageDefaults, image: imageUri, ...(web.startCommand ? { command: ['sh', '-c', web.startCommand] } : {}) }
     : { ...app, image: imageUri };
+  // DescribeTaskDefinition adds provider-owned fields that RegisterTaskDefinition does not accept.
+  const { taskDefinitionArn, revision, status, requiresAttributes, compatibilities, registeredAt, registeredBy,
+    deregisteredAt, deleteRequestedAt, ...configuration } = latest;
   const input: RegisterTaskDefinitionCommandInput = {
-    family: latest.family!, containerDefinitions: latest.containerDefinitions.map((container) => container.name === 'app' ? releasedApp : container),
-    ...(latest.taskRoleArn ? { taskRoleArn: latest.taskRoleArn } : {}), ...(latest.executionRoleArn ? { executionRoleArn: latest.executionRoleArn } : {}),
-    ...(latest.networkMode ? { networkMode: latest.networkMode } : {}), ...(latest.requiresCompatibilities ? { requiresCompatibilities: latest.requiresCompatibilities } : {}),
-    ...(latest.cpu ? { cpu: latest.cpu } : {}), ...(latest.memory ? { memory: latest.memory } : {}), ...(latest.runtimePlatform ? { runtimePlatform: latest.runtimePlatform } : {}),
-    ...(latest.volumes?.length ? { volumes: latest.volumes } : {}), ...(latest.ephemeralStorage ? { ephemeralStorage: latest.ephemeralStorage } : {}),
-    // The engine's tags carry over, so a released revision is not drift.
+    ...configuration, family: latest.family!,
+    containerDefinitions: latest.containerDefinitions.map(container => container.name === 'app' ? releasedApp : container),
     ...(described.tags?.length ? { tags: described.tags } : {}),
   };
+  const type = worker ? 'ecs-service' : 'ecs-task';
+  const readTime = () => awsReleaseCreationTime(target, type, prior.family).catch(() => undefined);
+  const createdAt = exact?.expectedCreatedAt ?? (!exact && !worker ? await readTime() : undefined);
+  if (exact?.expectedCreatedAt && await readTime() !== createdAt) {
+    return { service: name, status: 'unknown', message: 'AWS could not verify the original workload before registering the task revision.' };
+  }
   const registered = (await ecs.send(new RegisterTaskDefinitionCommand(input))).taskDefinition?.taskDefinitionArn;
   if (!registered) return { service: name, status: 'unknown', message: `Registering the new ${resource} revision had an unknown outcome.` };
   const next = taskDefinitionIdentity(registered);
   if (next?.familyArn !== prior.familyArn || next.revision <= prior.revision) return { service: name, status: 'unknown', message: 'AWS did not return a new revision in the bound task family.' };
-  if (!worker) return { service: name, imageUri, taskDefinitionArn: registered, status: 'released', message: `Released to scheduled job ${resource}; its next run uses it.` };
+  if (!worker) {
+    if (createdAt && (await readTime() !== createdAt || await currentAwsReleaseTask(target, exact?.clusterArn ?? target.prefix, prior.family) !== registered)) {
+      return { service: name, imageUri, taskDefinitionArn: registered, status: 'unknown', message: 'AWS could not verify the schedule still targets the restored task revision.' };
+    }
+    return { service: name, imageUri, taskDefinitionArn: registered, ...(createdAt ? { resourceCreatedAt: createdAt } : {}), status: 'released', message: `Released to scheduled job ${resource}; its next run uses it.` };
+  }
   const serviceArn = exact?.serviceArn ?? awsWebServiceArn(target, resource);
   const cluster = exact?.clusterArn ?? `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;
   const deadline = target.deadlineMs ?? Date.now() + 5 * 60_000;
   const result = { service: name, imageUri, taskDefinitionArn: registered };
   if (Date.now() >= deadline) return { ...result, status: 'unknown', message: 'The release deadline elapsed before updating the ECS service.' };
+  if (createdAt && await readTime() !== createdAt) return { ...result, status: 'unknown', message: 'The original ECS service could not be verified before selecting its new task revision.' };
   await ecs.send(new UpdateServiceCommand({ cluster, service: serviceArn, taskDefinition: registered }));
   for (let attempt = 0; attempt < 60 && Date.now() < deadline; attempt++) {
     const observed = await ecs.send(new DescribeServicesCommand({ cluster, services: [serviceArn] }));
     const service = observed.services?.[0];
-    if (observed.failures?.length || observed.services?.length !== 1 || service?.serviceArn !== serviceArn || service.clusterArn !== cluster) return { ...result, status: 'unknown', message: 'AWS did not confirm the exact service after release.' };
+    if (observed.failures?.length || observed.services?.length !== 1 || service?.serviceArn !== serviceArn || service.clusterArn !== cluster || (createdAt && service.createdAt?.toISOString() !== createdAt)) return { ...result, status: 'unknown', message: 'AWS did not confirm the exact service after release.' };
     const primary = service.deployments?.filter(d => d.status === 'PRIMARY');
     if (primary?.length === 1 && primary[0]?.taskDefinition === registered) {
       const status = ecsWorkerRolloutStatus(service, primary[0]);
       if (status === 'failed') return { ...result, status, message: 'The current ECS rollout failed.' };
-      if (status === 'ready' && service.taskDefinition === registered) return { ...result, status: 'released', message: service.desiredCount === 0
+      if (status === 'ready' && service.taskDefinition === registered) return { ...result, resourceCreatedAt: service.createdAt?.toISOString(), status: 'released', message: service.desiredCount === 0
         ? `Released to ${resource} at zero desired tasks. The next task will use the new image.` : `AWS completed the rollout for ${resource}.` };
     }
     if (attempt < 59) await new Promise(done => setTimeout(done, Math.min(5000, Math.max(0, deadline - Date.now()))));
