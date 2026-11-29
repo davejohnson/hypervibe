@@ -206,16 +206,40 @@ describe('repository setup and recorded provider bindings', () => {
   });
 
   const bindingsFile = '.hypervibe/bindings.json';
-  function publishService(checkout: string, serviceId: string) {
+  function publishService(checkout: string, serviceId: string, environment = 'staging') {
     const platformBindings = { projectId: 'host-project', services: { api: { serviceId } } };
     writeFileSync(path.join(checkout, bindingsFile), JSON.stringify({
-      version: 1, project: 'app', environments: { staging: { platformBindings } },
+      version: 1, project: 'app', environments: { [environment]: { platformBindings } },
     }));
     git(checkout, 'add', bindingsFile);
     git(checkout, 'commit', '-qm', 'Bind ' + serviceId);
     git(checkout, 'push', '-q');
     return platformBindings;
   }
+
+  it('adopts updated production IDs published on the configured release branch', async () => {
+    const { current, stale } = repositories(0);
+    const spec = specOf('app', ['api']);
+    writeFileSync(path.join(current, '.hypervibe/spec.json'), JSON.stringify({ ...spec, environments: {
+      production: { ...spec.environments.staging, deploy: { strategy: 'branch', branch: 'live' } },
+    } }));
+    git(current, 'commit', '-qam', 'Choose production branch'); git(current, 'push', '-q');
+    git(current, 'switch', '-qc', 'live'); git(current, 'push', '-qu', 'origin', 'live');
+    publishService(current, 'first', 'production');
+    git(stale, 'fetch', '-q'); git(stale, 'switch', '-q', 'live'); process.chdir(stale);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const updated = publishService(current, 'next', 'production');
+    git(stale, 'pull', '-q');
+    const commands = new CommandRegistry(ctx);
+    commands.register('hv_plan', 'Plan using recorded resource IDs', { env: z.string() }, () => {
+      ctx.resolveProjectOrThrow({ project: project.id });
+      return { ok: true };
+    });
+    const result = await commands.execute('hv_plan', { env: 'production' });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(ctx.repos.environments.findByProjectAndName(project.id, 'production')!.platformBindings).toEqual(updated);
+  });
 
   it('hydrates a teammate offline and accepts a published update after pulling, regardless of file time', () => {
     const { current, stale } = repositories(0);

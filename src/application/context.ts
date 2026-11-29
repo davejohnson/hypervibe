@@ -1,3 +1,5 @@
+import { productionSource } from '../lib/production-source.js';
+import { repositoryIdentity } from './production-git.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
@@ -14,7 +16,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
-import { detectGitRemoteUrl, normalizeGitRemoteIdentity, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
@@ -94,15 +96,16 @@ export function createCommandContext(): CommandContext {
     let local: string | null | undefined;
     let published: string | null | undefined;
     const localCommit = () => local === undefined ? (local = bindingSourceCommit(bindings)) : local;
-    const publishedCommit = () => {
-      if (published !== undefined) return published;
+    const publishedCommit = (environment: string) => {
       const root = path.dirname(path.dirname(bindings.path));
-      const actual = detectGitRemoteUrl(root);
-      const expected = project.gitRemoteUrl;
-      const identity = normalizeGitRemoteIdentity(actual ?? undefined);
-      const matches = !!expected && (identity ? identity === normalizeGitRemoteIdentity(expected)
-        : path.isAbsolute(expected) && actual === expected);
-      return published = matches && localCommit() ? bindingSourceCommit(bindings, true) : null;
+      const repository = repositoryIdentity(detectGitRemoteUrl(root));
+      if (!repository || repository !== repositoryIdentity(project.gitRemoteUrl)) return null;
+      const admitted = productionSource.getStore();
+      if (admitted?.environment === environment && admitted.repository === repository) {
+        return localCommit() === admitted.commit ? admitted.commit : null;
+      }
+      if (published === undefined) published = localCommit() ? bindingSourceCommit(bindings, true) : null;
+      return published;
     };
     const verify: Array<() => boolean> = [];
     const take: Array<() => void> = [];
@@ -137,16 +140,16 @@ export function createCommandContext(): CommandContext {
       let source: string | null;
       if (Object.keys(recorded).length && differs) {
         if (unchanged) continue; // This device already retains the newer recovery receipt.
-        source = previous && publishedCommit();
+        source = previous && publishedCommit(envName);
         if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
           throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
-            hint: 'Pull the latest provider bindings from the default branch. If this device has newer resource IDs, publish its verified bindings or restore the matching owner checkpoint before continuing.',
+            hint: 'Pull the published bindings for this environment. If this device holds newer verified resource IDs, publish those bindings first.',
           });
         }
       } else {
         // A provider write clears the previous commit. Before re-establishing its
         // baseline, verify that the published export agrees with the recorded IDs.
-        source = Object.keys(recorded).length ? previous ?? publishedCommit() : localCommit();
+        source = Object.keys(recorded).length ? previous ?? publishedCommit(envName) : localCommit();
       }
       if (unchanged && !source) continue;
       verify.push(() => repos.environments.bindingSource(existing.id) === previous
