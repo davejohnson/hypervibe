@@ -74,6 +74,19 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
 }
 
 describe('GCP release without a local checkout', () => {
+  it('authenticates GitHub once, freezes the commit, and uploads its archive without giving the token to the build', async () => {
+    const f = fixture('owner/app');
+    const result = await f.release();
+    expect(result).not.toHaveProperty('blocked');
+    expect(f.cloneBuild).not.toHaveBeenCalled();
+    expect(f.uploadBuild).toHaveBeenCalledOnce();
+    expect(f.uploadBuild.mock.calls[0]![2]).toEqual({ archive, commitSha: sha, bucket: 'demo-project-hv-build-source', sourceDirectory: root });
+    expect(JSON.stringify(f.uploadBuild.mock.calls)).not.toContain(token);
+    expect(f.fetch.mock.calls.slice(0, 2).every(([, init]) => new Headers(init?.headers).get('authorization') === `Bearer ${token}`)).toBe(true);
+    expect(new Headers(f.fetch.mock.calls[2]![1]?.headers).has('authorization')).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('private-receipt');
+  });
+
   it('builds the admitted production archive after the checkout changes', async () => {
     const f = fixture('owner/app');
     f.spec.environments.production = f.spec.environments.staging!;
@@ -101,19 +114,6 @@ describe('GCP release without a local checkout', () => {
     expect(f.fetch.mock.calls[0]?.[0]).toBe('https://api.github.com/repos/owner/app/commits/' + selected.source.commit);
     expect(result).toHaveProperty('blocked');
     expect(f.uploadBuild).not.toHaveBeenCalled();
-  });
-
-  it('authenticates GitHub once, freezes the commit, and uploads its archive without giving the token to the build', async () => {
-    const f = fixture('owner/app');
-    const result = await f.release();
-    expect(result).not.toHaveProperty('blocked');
-    expect(f.cloneBuild).not.toHaveBeenCalled();
-    expect(f.uploadBuild).toHaveBeenCalledOnce();
-    expect(f.uploadBuild.mock.calls[0]![2]).toEqual({ archive, commitSha: sha, bucket: 'demo-project-hv-build-source', sourceDirectory: root });
-    expect(JSON.stringify(f.uploadBuild.mock.calls)).not.toContain(token);
-    expect(f.fetch.mock.calls.slice(0, 2).every(([, init]) => new Headers(init?.headers).get('authorization') === `Bearer ${token}`)).toBe(true);
-    expect(new Headers(f.fetch.mock.calls[2]![1]?.headers).has('authorization')).toBe(false);
-    expect(JSON.stringify(result)).not.toContain('private-receipt');
   });
 
   it.each([[undefined, true], ['other/repository', true], ['owner/app', false]] as const)(

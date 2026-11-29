@@ -2145,22 +2145,13 @@ async function recordServiceBindings(
  * concurrent infrastructure apply cannot be overwritten. Never creates
  * infrastructure: a missing service stops the release.
  */
-export async function releaseEngineServices(ctx: CommandContext, params: {
-  project: Project;
-  spec: ProjectSpec;
-  environmentName: string;
-  specRevision: number;
-  services?: string[];
-  revision?: string;
-  /** Local repository root; when present, the exact HEAD commit is built without any git credentials. */
-  sourceDirectory?: string;
-}): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
+export async function releaseEngineServices(ctx: CommandContext, input: Omit<EngineReleaseParams, 'reviewedCommit'>): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
+  const reviewed = productionSource.getStore();
+  const params = reviewed && classifyManagedCiEnvironment(input.environmentName) === 'production'
+    ? { ...input, reviewedCommit: reviewed.commit } : input;
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) return { blocked: 'Environment is not managed by the OpenTofu engine.' };
-  const reviewed = productionSource.getStore();
-  const release = reviewed && classifyManagedCiEnvironment(params.environmentName) === 'production'
-    ? { ...params, reviewedCommit: reviewed.commit } : params;
-  return engine.release(ctx, release) as Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }>;
+  return engine.release(ctx, params) as Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }>;
 }
 
 /** Releases code to Cloud Run services, worker pools and jobs. */
