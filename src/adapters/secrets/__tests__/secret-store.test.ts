@@ -148,6 +148,7 @@ describe('SecretStore deterministic secret derivation', () => {
       // A previous release stored a scoped seed and the credentials generated before that seed existed.
       const retainedKey = '7002ad092b7eb0076536ffa0c14a8125edf15be7a6985f5d9a95db0ba2d04695';
       const encrypted = cipher.encryptObject({ seed: '11'.repeat(32), legacy: { [retainedKey]: '22'.repeat(32) } });
+      db.prepare('INSERT INTO projects(id, name) VALUES (?, ?)').run('project-id', 'site');
       db.prepare('INSERT INTO project_owner_derivations(project_id, project_name, encrypted) VALUES (?, ?, ?)')
         .run('project-id', 'site', encrypted);
       const app = { project: 'site', environment: 'production', key: 'COOKIE_KEY', generation: '1' };
@@ -157,6 +158,10 @@ describe('SecretStore deterministic secret derivation', () => {
         .toBe('3031d46e73590e68cb0978c8b1a88391e611c17a20d368ed2feae2d37abd0912');
       const other = { ...app, project: 'project-id' };
       expect(deriveProjectSecret(managedSecretDomain, other)).toEqual(cipher.deriveSecret(managedSecretDomain, other));
+
+      db.prepare('DELETE FROM projects WHERE id = ?').run('project-id');
+      db.prepare('INSERT INTO projects(id, name) VALUES (?, ?)').run('replacement-id', 'site');
+      expect(deriveProjectSecret(managedSecretDomain, app).equals(cipher.deriveSecret(managedSecretDomain, app))).toBe(true);
     } finally {
       SqliteAdapter.resetInstance();
     }

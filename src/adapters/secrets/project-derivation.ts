@@ -13,9 +13,12 @@ const savedDerivation = z.object({ seed: hexKey, legacy: z.record(hexKey, hexKey
 export function deriveProjectSecret(domain: string, context: Record<string, string>): Buffer {
   const cipher = getSecretStore();
   const db = SqliteAdapter.currentDatabase();
-  const column = domain === managedSecretDomain ? 'project_name' : 'project_id';
-  const row = db?.prepare('SELECT encrypted FROM project_owner_derivations WHERE ' + column + ' = ?')
-    .get(context.project) as { encrypted: string } | undefined;
+  const lookup = domain === managedSecretDomain
+    ? `SELECT d.encrypted FROM projects AS p
+       JOIN project_owner_derivations AS d ON d.project_id = p.id AND d.project_name = p.name
+       WHERE p.name = ?`
+    : 'SELECT encrypted FROM project_owner_derivations WHERE project_id = ?';
+  const row = db?.prepare(lookup).get(context.project) as { encrypted: string } | undefined;
   if (!row) return cipher.deriveSecret(domain, context);
 
   const project = savedDerivation.parse(JSON.parse(cipher.decrypt(row.encrypted)));
