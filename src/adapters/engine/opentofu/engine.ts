@@ -336,6 +336,7 @@ export class OpenTofuEngine {
           .map((requirement) => [requirement.source, requirement.version])),
       };
       const translation = translateEnginePlan({
+        environmentState: params.state.partition === 'environment',
         provider: params.backend.provider,
         parsed,
         configuration,

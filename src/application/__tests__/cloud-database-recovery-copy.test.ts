@@ -31,6 +31,7 @@ describe('normal infrastructure review for recovery copies', () => {
     const requested = configuration(provider, selected);
     const { ['restore-copy.tf.json']: restore, ...unchanged } = requested.files;
     expect(unchanged).toEqual(before.files);
+    expect(Object.values(before.resources).some(mapping => mapping.actionId === 'database:restore-copy')).toBe(false);
     expect(before.files).not.toHaveProperty('restore-copy.tf.json');
     const name = recoveryCopyName(selected);
     expect(JSON.stringify(restore)).toContain(name);
@@ -40,17 +41,17 @@ describe('normal infrastructure review for recovery copies', () => {
     const beforeValues = (type: string) => type === 'aws_rds_cluster' ? { cluster_identifier: previous }
       : type === 'aws_rds_cluster_instance' ? { identifier: previous + '-writer' }
       : type.endsWith('administrator') ? { server_name: previous } : { name: previous };
-    for (const operation of ['create', 'delete', 'replace', 'unverified-delete']) {
+    for (const operation of ['create', 'delete', 'replace', 'unverified-delete', 'delete-outside-environment', 'sensitive-delete']) {
       const config = ['create', 'replace'].includes(operation) ? requested : before;
-      const plan = translateEnginePlan({ provider, configuration: config,
+      const plan = translateEnginePlan({ provider: provider === 'cloudrun' ? 'gcp' : provider, configuration: config, environmentState: operation !== 'delete-outside-environment',
         segment: { id: 'opentofu:review', engine: 'opentofu', planDigest: 'c'.repeat(64), configurationDigest: configurationDigest(config),
           engineVersion: '1.13.9', providerVersions: {} },
         parsed: parseEnginePlan(JSON.stringify({ format_version: '1.2', resource_changes: addresses.map(address => ({
-          address, mode: 'managed', type: address.split('.')[0], change: { actions: operation === 'replace' ? ['delete', 'create'] : [operation === 'unverified-delete' ? 'delete' : operation],
-            before: operation === 'create' ? null : operation === 'unverified-delete' ? {} : beforeValues(address.split('.')[0]!),
+          address, mode: 'managed', type: address.split('.')[0], change: { actions: operation === 'replace' ? ['delete', 'create'] : [operation.includes('delete') ? 'delete' : operation],
+            before_sensitive: operation === 'sensitive-delete', before: operation === 'create' ? null : operation === 'unverified-delete' ? {} : beforeValues(address.split('.')[0]!),
             after: ['create', 'replace'].includes(operation) ? { name } : null } })) })),
       });
-      if (operation === 'unverified-delete') {
+      if (['unverified-delete', 'delete-outside-environment', 'sensitive-delete'].includes(operation)) {
         expect(plan.blockers.length).toBeGreaterThan(0);
         continue;
       }

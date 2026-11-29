@@ -25,13 +25,17 @@ interface RawResourceChange {
 }
 
 // These provider attributes identify the same database copy and contain only its generated name.
-const copyNameFields: Record<string, string> = {
-  google_sql_database_instance: 'name', aws_rds_cluster: 'cluster_identifier', aws_rds_cluster_instance: 'identifier',
-  azurerm_postgresql_flexible_server: 'name', azurerm_private_endpoint: 'name',
-  azurerm_postgresql_flexible_server_active_directory_administrator: 'server_name',
+const copyNames: Record<string, { provider: string; field: string }> = {
+  google_sql_database_instance: { provider: 'gcp', field: 'name' },
+  aws_rds_cluster: { provider: 'aws', field: 'cluster_identifier' },
+  aws_rds_cluster_instance: { provider: 'aws', field: 'identifier' },
+  azurerm_postgresql_flexible_server: { provider: 'azure', field: 'name' },
+  azurerm_private_endpoint: { provider: 'azure', field: 'name' },
+  azurerm_postgresql_flexible_server_active_directory_administrator: { provider: 'azure', field: 'server_name' },
 };
+
 function previousRecoveryCopy(raw: RawResourceChange): string | undefined {
-  const field = typeof raw.type === 'string' && copyNameFields[raw.type];
+  const field = typeof raw.type === 'string' && copyNames[raw.type]?.field;
   if (!field || raw.address !== raw.type + '.restore_copy') return;
   const before = raw.change?.before;
   const sensitive = raw.change?.before_sensitive;
@@ -146,6 +150,7 @@ export interface EnginePlanTranslation {
 export function translateEnginePlan(params: {
   provider: string;
   parsed: ParsedEnginePlan;
+  environmentState?: boolean;
   configuration: EngineConfiguration;
   segment: Omit<EngineActionSegment, 'addresses'>;
 }): EnginePlanTranslation {
@@ -153,8 +158,16 @@ export function translateEnginePlan(params: {
     `OpenTofu proposed an unsupported action for ${address}; Hypervibe will not apply it.`);
   const grouped = new Map<string, { changes: EngineResourceChange[] }>();
   const unmanagedDeletes: string[] = [];
+  const mappings = { ...params.configuration.resources };
   for (const change of params.parsed.changes) {
-    const mapping = params.configuration.resources[change.address];
+    // Removing restoreCopy drops it from the generated configuration. Its managed state contains the
+    // original provider address and refreshed native name. An unrelated unmapped delete stays blocked.
+    if (!mappings[change.address] && params.environmentState && change.action === 'delete' && change.previousRecoveryCopy
+      && copyNames[change.type]?.provider === params.provider) {
+      mappings[change.address] = { actionId: 'database:restore-copy', kind: 'database', name: change.previousRecoveryCopy,
+        dataBearing: true, billable: true, requiresConfirm: true };
+    }
+    const mapping = mappings[change.address];
     if (!mapping) {
       if (change.action === 'delete') unmanagedDeletes.push(change.address);
       if (change.action !== 'noop') {
@@ -169,7 +182,7 @@ export function translateEnginePlan(params: {
 
   const actions: PlanAction[] = [];
   for (const [actionId, { changes }] of grouped) {
-    const mapping = params.configuration.resources[changes[0]!.address]!;
+    const mapping = mappings[changes[0]!.address]!;
     const dominant = changes.reduce((best, change) =>
       ACTION_RANK[change.action] > ACTION_RANK[best.action] ? change : best);
     // Deleting one resource while creating its successor (a service becoming a worker pool) is a replacement.
@@ -189,7 +202,7 @@ export function translateEnginePlan(params: {
     // A database major-version change is irreversible and needs its own explicit approval.
     // Resizing in place changes the bill without creating anything.
     const costChange = changes.some((change) => change.action === 'update'
-      && params.configuration.resources[change.address]?.costAttributes?.some(attribute =>
+      && mappings[change.address]?.costAttributes?.some(attribute =>
         change.changedAttributePaths.some(path => overlapsCostPath(path, attribute))));
     const majorUpgrade = changes.some((change) => change.action === 'update' && change.changedAttributes.includes('database_version'));
     // Field lists help review changes to existing resources; for creates and deletes they are noise.
@@ -217,7 +230,7 @@ export function translateEnginePlan(params: {
           ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
       ...(diff.length ? { diff } : {}),
       ...(changes.some(change => (change.action === 'delete' || change.action === 'replace')
-        && params.configuration.resources[change.address]?.dataBearing) ? { dataBearing: true } : {}),
+        && mappings[change.address]?.dataBearing) ? { dataBearing: true } : {}),
       ...(costChange || (mapping.billable && (dominant.action === 'create' || dominant.action === 'replace')) ? { billable: true } : {}),
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
       ...(destructive || adopting || majorUpgrade || costChange || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent') || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
