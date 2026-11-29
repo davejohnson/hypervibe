@@ -16,6 +16,7 @@ import { createCommandRegistry } from '../commands.js';
 import * as access from '../owner-vault-access.js';
 import * as journals from '../../adapters/engine/opentofu/owner-journal.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
+import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 
 const original = process.env.HYPERVIBE_DATA_DIR;
 const dirs: string[] = [];
@@ -34,6 +35,61 @@ function device(dir: string, workspace = dir) {
   const ctx=createCommandContext(); const registry=createCommandRegistry(ctx);
   return {ctx, call: (id:string,input:Record<string,unknown>)=>runWithWorkspaceDirectories([workspace],()=>registry.execute(id,input))};
 }
+
+it.each(['replacement', 'original'] as const)('connects GitHub from the %s checkout before opening its owner vault', async machine => {
+  const checkout = folder();
+  execFileSync('git', ['init', '--quiet'], { cwd: checkout });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/' + scope.repository], { cwd: checkout });
+  const spec = { version: 1, project: scope.project, ownerState: { enabled: true },
+    environments: { production: { hosting: { provider: 'aws' }, services: { web: { startCommand: 'node server.js' } } } } };
+  const local = device(folder(), checkout);
+  const verify = vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'fixture-owner' });
+  const repository = vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({
+    full_name: scope.repository, id: Number(scope.repositoryId), default_branch: 'main',
+  });
+  const reference = path.join(folder(), '.env');
+  fs.writeFileSync(reference, 'HYPERVIBE_GITHUB_TOKEN=fixture-only\n');
+  const connection = { provider: 'github', scope: scope.repository, credentialsRef: 'dotenv:' + reference + '#HYPERVIBE_GITHUB_TOKEN' };
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  try {
+    if (machine === 'replacement') {
+      fs.mkdirSync(path.join(checkout, '.hypervibe'));
+      fs.writeFileSync(path.join(checkout, '.hypervibe/spec.json'), JSON.stringify(spec));
+      fs.writeFileSync(path.join(checkout, '.hypervibe/owner.json'), JSON.stringify({ version: 1, scope, vault, nativeId: 'fixture-vault' }));
+    } else {
+      const project = local.ctx.repos.projects.create({ name: scope.project, gitRemoteUrl: 'https://github.com/' + scope.repository });
+      expect(await local.call('hv_spec', { project: scope.project, spec })).toMatchObject({ ok: true });
+      local.ctx.repos.environments.create({ projectId: project.id, name: 'production' });
+    }
+    const projects = local.ctx.repos.projects.findAll();
+    const ownerReview = () => machine === 'replacement'
+      ? local.call('hv_status', { project: scope.project, scope: 'owner-state' })
+      : local.call('hv_plan', { project: scope.project, scope: 'owner-state', env: 'production', ownerVault: vault });
+    const hint = (await ownerReview()).error?.message;
+    expect(hint).toContain('Connect GitHub');
+    expect(hint).toContain('scope="' + scope.repository + '"');
+    expect(await local.call('hv_connections', { provider: 'github', action: 'describe', scope: scope.repository })).toMatchObject({
+      ok: true, data: { connectionSetup: { recommendedSetupUrl: expect.stringContaining('github.com') } },
+    });
+    for (const input of [{ ...connection, scope: 'example/other' }, { ...connection, scope: 'example/*' },
+      { ...connection, scope: undefined }, { provider: 'github', action: 'remove', scope: scope.repository }]) {
+      expect(await local.call('hv_connections', input)).toMatchObject({ ok: false });
+    }
+    expect(verify).not.toHaveBeenCalled();
+    verify.mockResolvedValueOnce({ success: false, error: 'GitHub rejected the test credential' });
+    expect(await local.call('hv_connections', connection)).toMatchObject({ ok: false });
+    expect((await ownerReview()).error?.message).toContain('Connect GitHub');
+    expect(repository).not.toHaveBeenCalled();
+    const connected = await local.call('hv_connections', { ...connection, ...(machine === 'replacement' ? {} : { action: 'add' }) });
+    expect(connected, connected.error?.message).toMatchObject({ ok: true, data: { scope: scope.repository, status: 'verified' } });
+    expect(verify).toHaveBeenCalledTimes(2);
+    expect((await ownerReview()).error?.message).toContain('awsOwnerAccount');
+    expect(repository).toHaveBeenCalledWith('example', 'site');
+    expect((await local.call('hv_deploy', { project: scope.project, env: 'production' })).error?.message).toContain('portable project');
+    expect(await local.call('hv_spec', { project: scope.project, spec })).toMatchObject({ ok: false });
+    expect(local.ctx.repos.projects.findAll()).toEqual(projects);
+  } finally { vi.unstubAllEnvs(); }
+});
 
 it('enrolls through plan and apply, restores the exact checkpoint with the first machine offline, and refreshes stale devices before their next write',async()=>{
   const source=folder(), target=folder(), remote=path.join(folder(),'owner.tfstate');

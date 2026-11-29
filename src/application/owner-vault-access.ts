@@ -40,7 +40,8 @@ export async function resolveOwnerAuthority(ctx: CommandContext, input: { projec
     const repository = input.repository;
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) throw new Error();
     const github = getGitHubAdapter(repository);
-    if ('error' in github) return { blocked: 'Connect GitHub on this device to verify the numeric repository identity.' };
+    if ('error' in github) return { blocked: 'Connect GitHub on this device to verify the repository. Use hv_connections action="describe" provider="github" scope="' +
+      repository + '" for the setup link, then add the repository-management credential at that scope.' };
     const [owner, name] = repository.split('/');
     const live = await github.adapter.getRepository(owner!, name!);
     if (live.full_name?.toLowerCase() !== repository.toLowerCase() || !Number.isSafeInteger(live.id) || live.id! <= 0) throw new Error();

@@ -15,7 +15,7 @@ import { ensurePrivateDirectory } from '../adapters/storage/paths.js';
 import { SqliteAdapter, getDb } from '../adapters/db/sqlite.adapter.js';
 import { getDataDir } from '../adapters/storage/paths.js';
 import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity } from '../domain/spec/repo-spec-file.js';
-import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { currentWorkspaceDirectories, withReadOnlyWorkspace } from '../lib/workspace-context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { discoverOwnerVault } from './owner-vault-discovery.js';
@@ -186,14 +186,24 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
     ['hv_plan', 'hv_status'].includes(name) && input.scope === 'owner-state' || name === 'hv_apply' && typeof input.planId === 'string' && input.planId.startsWith('owner-restore-')) return execute();
   const db = SqliteAdapter.currentDatabase();
   const workspaces = currentWorkspaceDirectories() ?? [process.cwd()];
-  const hints = workspaces.map(directory => checkoutOwnerLocator(directory)).filter((v): v is OwnerLocator => !!v);
+  const checkoutLocators = workspaces.map(directory => checkoutOwnerLocator(directory));
+  const hints = checkoutLocators.filter((v): v is OwnerLocator => !!v);
+  const locations = db ? registrations(db) : [];
+  if (name === 'hv_connections' && input.provider === 'github' && (input.action ?? 'add') === 'add' && typeof input.scope === 'string') {
+    const repository = input.scope.trim();
+    const matchesOwner = [...hints, ...locations].some(owner => owner.scope.repository === repository);
+    // A device needs its own verified GitHub connection before it can open the journal.
+    if (matchesOwner || /^[\w.-]+\/[\w.-]+$/.test(repository) && workspaces.some((directory, index) =>
+      !checkoutLocators[index] && declaredPortableProject(directory) && parseGitHubRepoFromRemote(detectGitRemoteUrl(directory) ?? undefined) === repository)) {
+      return withReadOnlyWorkspace(execute);
+    }
+  }
   if (!db && !hints.length && !workspaces.some(dir => declaredPortableProject(dir))) return execute();
   if (!db) return commandError('VALIDATION','Inspect and restore this checkout’s owner state before accessing the project.');
   const specRef = name === 'hv_spec' && input.spec && typeof input.spec === 'object' ? (input.spec as {project?:unknown}).project : undefined;
   const byName = name === 'hv_import' && (!input.mode || input.mode === 'adopt') && typeof input.name === 'string' ? input.name : undefined;
   const selector = (typeof input.project === 'string' && input.project.trim()) || (typeof specRef === 'string' && specRef.trim()) || byName?.trim();
   const selected = selector || undefined;
-  const locations = registrations(db);
   if (name === 'hv_connections' && input.action === 'remove-project' && locations.some(row => row.scope.account === (input.awsAccountId ?? input.gcpProjectId ?? input.azureSubscriptionId)))
     return commandError('VALIDATION','This cloud account holds a portable owner vault. Preserve its access until the owner records are retired.');
   const relevantHints = hints.filter(hint => !selected || hint.scope.project === selected);

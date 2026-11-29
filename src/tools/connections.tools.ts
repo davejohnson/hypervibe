@@ -792,7 +792,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         let credentialsToSave: Record<string, unknown>;
         const credentialsResolution: Record<string, ResolvedCredentialSource> = {};
         try {
-          const projectForSecretRef = project ?? ctx.resolveProject({});
+          // Only a secret-manager lookup needs project context to select its connection.
+          const projectForSecretRef = credentialsRef && parseSecretRef(credentialsRef.trim()) ? project ?? ctx.resolveProject({}) : null;
           credentialsToSave = credentialsRef
             ? await parseCredentialRef(provider, credentialsRef, credentialsKey, credentialsMap, {
               ...(projectForSecretRef ? { projectId: projectForSecretRef.id } : {}),
