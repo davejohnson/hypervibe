@@ -43,6 +43,8 @@ let temp: string;
 let calls: Array<{ host: string; path: string; body: Record<string, any> }>;
 let failQuery = false;
 let wrongCluster = false;
+let clusterRecoveryTime: string | undefined;
+afterEach(() => { clusterRecoveryTime = undefined; });
 let wrongSecret = false;
 let wrongLogin = false;
 let queryArn = '';
@@ -64,7 +66,7 @@ beforeEach(() => {
     let statusCode = 200;
     let payload: string;
     if (req.hostname.startsWith('sts.')) payload = '<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASSUMEDACCESSKEY123</AccessKeyId><SecretAccessKey>private-assumed-secret</SecretAccessKey><SessionToken>private-session-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>';
-    else if (req.hostname.startsWith('rds.')) payload = `<DescribeDBClustersResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/"><DescribeDBClustersResult><DBClusters><DBCluster><DBClusterIdentifier>accepted-cluster</DBClusterIdentifier><DBClusterArn>${wrongCluster ? clusterArn.replace('111122223333', '444455556666') : clusterArn}</DBClusterArn><Engine>aurora-postgresql</Engine><Status>available</Status><HttpEndpointEnabled>true</HttpEndpointEnabled><Endpoint>accepted.cluster.us-west-2.rds.amazonaws.com</Endpoint><MasterUserSecret><SecretArn>${wrongSecret ? secretArn.replace('111122223333', '444455556666') : secretArn}</SecretArn><SecretStatus>active</SecretStatus></MasterUserSecret></DBCluster></DBClusters></DescribeDBClustersResult></DescribeDBClustersResponse>`;
+    else if (req.hostname.startsWith('rds.')) payload = `<DescribeDBClustersResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/"><DescribeDBClustersResult><DBClusters><DBCluster><DBClusterIdentifier>accepted-cluster</DBClusterIdentifier><DBClusterArn>${wrongCluster ? clusterArn.replace('111122223333', '444455556666') : clusterArn}</DBClusterArn><Engine>aurora-postgresql</Engine><Status>available</Status>${clusterRecoveryTime ? `<LatestRestorableTime>${clusterRecoveryTime}</LatestRestorableTime>` : ''}<HttpEndpointEnabled>true</HttpEndpointEnabled><Endpoint>accepted.cluster.us-west-2.rds.amazonaws.com</Endpoint><MasterUserSecret><SecretArn>${wrongSecret ? secretArn.replace('111122223333', '444455556666') : secretArn}</SecretArn><SecretStatus>active</SecretStatus></MasterUserSecret></DBCluster></DBClusters></DescribeDBClustersResult></DescribeDBClustersResponse>`;
     else if (req.hostname.startsWith('secretsmanager.')) payload = JSON.stringify({ ARN: wrongSecret ? secretArn : queryArn, Name: `hypervibe/${queryEnvironmentId}/database-query`,
       Tags: [{ Key: 'managed-by', Value: 'hypervibe' }, { Key: 'hv-environment', Value: queryEnvironmentId }], VersionIdsToStages: { current: ['AWSCURRENT'] } });
     else if (req.path === '/BeginTransaction') {
@@ -152,7 +154,7 @@ it('blocks oversized results and rolls back', async () => {
 const azureSubscription = '11111111-1111-4111-8111-111111111111';
 const azureServer = `/subscriptions/${azureSubscription}/resourceGroups/hv-accepted/providers/Microsoft.DBforPostgreSQL/flexibleServers/accepted-server`;
 const azureSecretUrl = 'https://accepted-vault.vault.azure.net/secrets/accepted-preview-database-url';
-function azureSeed(options: { publicAccess?: string; secretDatabase?: string; wrongId?: boolean } = {}) {
+function azureSeed(options: { publicAccess?: string; secretDatabase?: string; wrongId?: boolean; backupPages?: Record<string, unknown>[] } = {}) {
   const project = new ProjectRepository().create({ name: 'renamed-azure', defaultPlatform: 'azure' });
   const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'renamed-preview', platformBindings: { provider: 'azure', azure: { kind: 'opentofu', databaseLoginAt: '2026-01-01T00:00:00Z', database: {
     serverId: azureServer, subscriptionId: azureSubscription, resourceGroup: 'hv-accepted', host: 'accepted-server.postgres.database.azure.com', name: 'accepted_db', owner: 'accepted_login', secretUrl: azureSecretUrl,
@@ -164,6 +166,7 @@ function azureSeed(options: { publicAccess?: string; secretDatabase?: string; wr
   vi.stubGlobal('fetch', vi.fn(async (input, init) => {
     const url = String(input); const method = init?.method ?? 'GET'; requests.push({ url, method });
     if (url.includes('login.microsoftonline.com')) return Response.json({ access_token: 'private-azure-token', expires_in: 3600 });
+    if (url.startsWith(`https://management.azure.com${azureServer}/backups?`)) return Response.json(options.backupPages?.shift() ?? {});
     if (url.startsWith('https://management.azure.com/')) return Response.json({ id: options.wrongId ? azureServer.replace('hv-accepted', 'other') : azureServer,
       properties: { fullyQualifiedDomainName: 'accepted-server.postgres.database.azure.com', state: 'Ready', network: { publicNetworkAccess: options.publicAccess ?? 'Enabled' } } });
     if (url === `${azureSecretUrl}?api-version=7.4`) return Response.json({ id: `${azureSecretUrl}/version`, value: `postgresql://accepted_login:private-db-password@accepted-server.postgres.database.azure.com:5432/${options.secretDatabase ?? 'accepted_db'}?sslmode=require` });
@@ -328,10 +331,13 @@ it.each(['aws', 'rds'])('inspects an engine database through the public %s selec
 it('includes safe database observation in engine status without executing SQL', async () => {
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   const { project, environment } = seed();
-  new SpecStore().replace(project, { version: 1, project: project.name, environments: { [environment.name]: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds' }, services: { web: { public: true } } } } });
+  clusterRecoveryTime = new Date(Date.now() - 3_600_000).toISOString();
+  new SpecStore().replace(project, { version: 1, project: project.name, environments: { [environment.name]: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds', automatedBackups: true }, services: { web: { public: true } } } } });
   const result = await query({ project: project.name, env: environment.name }, 'hv_status');
   expect(result.ok, JSON.stringify(result)).toBe(true);
   expect(result.data.database).toMatchObject({ state: 'present', authentication: 'unchecked', database: 'app_accepted' });
+  expect(result.data.nativeBackups.database).toMatchObject({ scope: 'server or cluster', source: clusterArn, kind: 'point-in-time', status: 'current', latestRecoveryPoint: clusterRecoveryTime });
+  expect(calls.filter(call => call.host.startsWith('rds.'))).toHaveLength(1);
   expect(calls.some(call => call.host.startsWith('rds-data.'))).toBe(false);
 });
 
@@ -375,4 +381,56 @@ it('preserves database bigint precision with the documented Data API string opti
   const result = await query({ project: project.name, env: environment.name, sql: 'SELECT id FROM counters' });
   expect(result.data.rows).toEqual([{ id: '9007199254740993' }]);
   expect(calls.find(call => call.body.sql === 'SELECT id FROM counters')?.body.resultSetOptions).toEqual({ longReturnType: 'STRING', decimalReturnType: 'STRING' });
+});
+
+// Reconstructed full-provider responses for the native restore-time fields:
+// https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBCluster.html
+// https://learn.microsoft.com/en-us/rest/api/postgresql/backups-automatic-and-on-demand/list-by-server?view=rest-postgresql-2024-08-01
+const acceptedTime = '2025-06-01T14:30:22.000Z';
+async function recovery(project: ReturnType<typeof seed>['project'], environment: ReturnType<typeof seed>['environment'], provider: string) {
+  const { readEngineDatabaseBackupPoint } = await import('../../application/engine-database-backup-point.js');
+  const { environmentSpecSchema } = await import('../../domain/spec/spec.schema.js');
+  return readEngineDatabaseBackupPoint(project, environment, environmentSpecSchema.parse({ hosting: { provider }, database: {} }));
+}
+it.each([
+  [acceptedTime, false, acceptedTime], [undefined, false, undefined], ['2099-01-01T00:00:00Z', false, undefined],
+  ['invalid', false, undefined], ['2025-02-30T00:00:00Z', false, undefined], [acceptedTime, true, undefined],
+])('uses only the accepted cluster’s latest restorable time (%s, scope conflict %s)', async (time, conflict, expected) => {
+  const { project, environment } = seed(); clusterRecoveryTime = time; wrongCluster = conflict;
+  const point = await recovery(project, environment, 'aws');
+  expect(point).toEqual(expected ? { source: clusterArn, kind: 'point-in-time', latestAt: expected } : undefined);
+  expect(calls.some(call => /rds-data|secretsmanager/.test(call.host))).toBe(false);
+});
+const backupPage = `https://management.azure.com${azureServer}/backups?api-version=2024-08-01`;
+const azureBackup = (name: string, completedTime: string, source = 'Automatic') => ({
+  name, type: 'Microsoft.DBforPostgreSQL/flexibleServers/backups', id: `${azureServer}/backups/${name}`,
+  properties: { completedTime, source, backupType: source === 'Automatic' ? 'Full' : 'Customer On-Demand' },
+});
+it('reads completed automatic full backups from all pages of the accepted Azure server', async () => {
+  const { project, environment, requests } = azureSeed({ backupPages: [
+    { value: [azureBackup('old', '2025-05-30T00:00:00Z')], nextLink: backupPage + '&$skiptoken=two' },
+    { value: [azureBackup('new', '2025-06-01T14:30:22.000001+00:00'), azureBackup('manual', '2025-06-02T00:00:00Z', 'Customer Initiated')] },
+  ] });
+  expect(await recovery(project, environment, 'azure')).toEqual({ source: azureServer, kind: 'automatic-full-backup', latestAt: acceptedTime });
+  expect(requests.filter(r => r.url.includes('/backups?')).map(r => r.url)).toEqual([backupPage, backupPage + '&$skiptoken=two']);
+  expect(requests.some(r => r.url.includes('.vault.azure.net'))).toBe(false);
+});
+it.each([
+  { value: [{ ...azureBackup('other', acceptedTime), id: azureServer.replace('accepted-server', 'other-server') + '/backups/other' }] },
+  { value: [azureBackup('future', '2099-01-01T00:00:00Z')] },
+  { value: [azureBackup('invalid', '2025-02-30T00:00:00Z')] },
+  { value: [azureBackup('old', acceptedTime)], nextLink: 'https://wrong.example/backups' },
+  { value: [azureBackup('old', acceptedTime)], nextLink: backupPage.replace('accepted-server', 'other-server') },
+])('leaves an ambiguous or malformed Azure recovery point unknown %#', async page => {
+  const { project, environment, requests } = azureSeed({ backupPages: [page] });
+  expect(await recovery(project, environment, 'azure')).toBeUndefined();
+  expect(requests.filter(r => r.url.includes('/backups?'))).toHaveLength(1);
+  expect(requests.some(r => r.url.includes('wrong.example'))).toBe(false);
+});
+
+it('stops an Azure continuation after five pages and withholds partial inventory', async () => {
+  const backupPages = Array.from({ length: 8 }, (_, page) => ({ value: [azureBackup('recent', acceptedTime)], nextLink: backupPage + '&$skiptoken=' + (page + 1) }));
+  const { project, environment, requests } = azureSeed({ backupPages });
+  expect(await recovery(project, environment, 'azure')).toBeUndefined();
+  expect(requests.filter(r => r.url.includes('/backups?'))).toHaveLength(5);
 });

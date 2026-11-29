@@ -59,7 +59,7 @@ function fixture() {
 // https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/databases/get
 // https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/databases#Database
 // https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/backup-options
-function transport(instanceResponse = Response.json(f.instance), databaseResponse = Response.json(database)) {
+function transport(instanceResponse = Response.json(f.instance), databaseResponse = Response.json(database), recoveryResponse?: Response, backupsResponse?: Response) {
   const observed: Array<{ path: string; method: string }> = [];
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const request = new Request(url, init);
@@ -72,6 +72,8 @@ function transport(instanceResponse = Response.json(f.instance), databaseRespons
       && request.headers.get('Authorization') === 'Bearer fixture-token') {
       if (pathname === instancePath) return instanceResponse;
       if (pathname === databasePath) return databaseResponse;
+      if (pathname === instancePath + '/backupRuns' && backupsResponse) return backupsResponse;
+      if (pathname === instancePath + '/getLatestRecoveryTime' && recoveryResponse) return recoveryResponse;
     }
     throw new Error('Unexpected provider request');
   }));
@@ -193,4 +195,37 @@ it('keeps explicitly selected Google projects separate from the repository defau
   const defaultTarget = { ...f.target, hosting: { provider: 'cloudrun', region } };
   expect(await observeMigrationDatabaseBackups(project, f.destination, defaultTarget)).toBe(false);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+// https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/projects.instances/getLatestRecoveryTime
+const recoveryTime = { kind: 'sql#getLatestRecoveryTime', latestRecoveryTime: '2025-06-01T14:30:22.000001Z' };
+it.each([
+  [recoveryTime, true], [{ ...recoveryTime, kind: 'unexpected' }, false], [{ earliestRecoveryTime: recoveryTime.latestRecoveryTime }, false],
+  [{ ...recoveryTime, latestRecoveryTime: '2099-01-01T00:00:00Z' }, false], [{ ...recoveryTime, latestRecoveryTime: '2025-02-30T00:00:00Z' }, false],
+  [{ ...recoveryTime, earliestRecoveryTime: '2025-06-02T00:00:00Z' }, false],
+])('reads the dedicated server recovery point only from Google’s latest recovery time %#', async (body, valid) => {
+  const { readEngineDatabaseBackupPoint } = await import('../engine-database-backup-point.js');
+  const requests = transport(Response.json(f.instance), Response.json(database), Response.json(body));
+  const point = await readEngineDatabaseBackupPoint(f.project, f.destination, f.target);
+  expect(point).toEqual(valid ? { source: f.instance.connectionName, kind: 'point-in-time', latestAt: '2025-06-01T14:30:22.000Z' } : undefined);
+  expect(requests).toEqual([instancePath, instancePath + '/getLatestRecoveryTime'].map(path => ({ path, method: 'GET' })));
+});
+it('does not attribute a shared server or a different environment to this dedicated database', async () => {
+  const { readEngineDatabaseBackupPoint } = await import('../engine-database-backup-point.js');
+  const requests = transport(Response.json(instanceFor('another-environment')), Response.json(database), Response.json(recoveryTime));
+  expect(await readEngineDatabaseBackupPoint(f.project, f.destination, f.target)).toBeUndefined();
+  expect(await readEngineDatabaseBackupPoint(f.project, f.destination, { ...f.target, database: { ...f.target.database!, placement: 'app' } })).toBeUndefined();
+  expect(requests.map(r => r.path)).toEqual([instancePath]);
+});
+
+it.each([undefined, '2025-05-30T00:00:00Z'])('reports a later automatic backup of the dedicated instance when the PITR time is %s', async latestRecoveryTime => {
+  const { readEngineDatabaseBackupPoint } = await import('../engine-database-backup-point.js');
+  const run = { instance: instanceName, id: '1748760422000', type: 'AUTOMATED', status: 'SUCCESSFUL',
+    startTime: '2025-06-01T14:30:22.000Z', endTime: '2025-06-01T14:40:22.000Z' };
+  const requests = transport(Response.json({ ...f.instance, createTime: '2024-01-01T00:00:00Z' }), Response.json(database),
+    latestRecoveryTime ? Response.json({ ...recoveryTime, latestRecoveryTime }) : new Response(null, { status: 400 }), Response.json({ items: [run] }));
+  expect(await readEngineDatabaseBackupPoint(f.project, f.destination, f.target)).toEqual({
+    source: f.instance.connectionName, kind: 'automatic-backup', latestAt: run.startTime,
+  });
+  expect(requests.map(r => r.path)).toEqual([instancePath, instancePath + '/getLatestRecoveryTime', instancePath + '/backupRuns']);
 });

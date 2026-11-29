@@ -1,4 +1,4 @@
-# Optional daily backup protection
+# Daily backup protection
 
 Hypervibe reports requested daily backup coverage for an environment's databases,
 persistent service volumes and object buckets independently from deployment.
@@ -10,7 +10,31 @@ checks or read recovery archives. Explicit destructive-operation checkpoints
 remain separately reviewed. Missing or unknown coverage is not deployment drift
 or proof that a backup has run.
 
-An environment may declare daily backup intent:
+New cloud projects enroll their native PostgreSQL databases and application buckets when the resources
+are declared. An existing project can opt in with `projectCare.backups`. An explicit environment
+exclusion (`backups.mode: "disabled"`) skips enrollment of new resources.
+
+- Review the database's native protection with the ordinary infrastructure plan.
+- After the source bucket exists, run `hv_plan scope="backups"` for its environment. Review and approve
+  the separate archive, access and daily copy job. The archive keeps seven completed daily copies.
+- Use `hv_status` to check freshness. Each enrolled source is reported independently. A recovery point
+  from the past 24 hours is current. Unavailable evidence is unknown. Database points cover the provider's
+  server or cluster. Shared Cloud SQL instances currently report unknown. File copy freshness uses
+  the completion time. Status also shows the start time when available and names the archive.
+  For dedicated Cloud SQL, Hypervibe checks the point-in-time recovery window and completed automatic
+  backups on the current instance. Aurora reports the cluster's latest restorable time. For Azure,
+  Hypervibe reads the bound server's completed automatic full backups.
+  [Cloud SQL backup runs](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/backupRuns/list)
+  · [Aurora recovery window](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.html)
+  · [Azure server backups](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/concepts-backup-restore)
+- The OpenTofu engines currently have no scheduled, isolated application restore test. An executable
+  backup plan or fresh data point leaves application recovery untested.
+
+## Separate managed recovery program
+
+The following `backups.mode: "daily"` policy describes the separate managed recovery workflow.
+Google Cloud, AWS and Azure use the native settings above. Their OpenTofu engines cannot deploy
+the managed recovery workflow. Older projects using a supported workflow may declare daily intent:
 
 ```json
 {
