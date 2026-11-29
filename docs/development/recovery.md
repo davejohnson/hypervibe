@@ -44,6 +44,8 @@ earlier recovery points remain available.
 A user can browse retained daily dates, list original file names and download a
 selected file through `hv_backup_file` on GCS, S3 and Azure Blob Storage. Bind
 reads to the original archive and the exact completed source/date manifest.
+On Google Cloud, check both project and bucket permissions for application
+or public write access before trusting the archive or publishing the file.
 Stream the selected revision to a private local file, verify its byte length and
 SHA-256, and publish at the chosen path only if that path is still vacant.
 The download uses read-only cloud operations.

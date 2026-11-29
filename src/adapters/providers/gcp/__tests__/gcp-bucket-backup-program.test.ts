@@ -340,11 +340,14 @@ describe('Google Cloud daily bucket backups', () => {
     expect(googleBackupTeardownWarnings({ platformBindings: {} } as never)).toEqual([]);
   });
 
-  it('opens the original archive with the app connection after loss of source files or scheduler and rejects another incarnation', async () => {
+  it('recovers without the source or scheduler and rejects a writable or replaced archive', async () => {
     const f = fixture(true);
+    useEnrolledRuntime(f);
+    const archiveIam = archiveUrl + '/iam?optionsRequestedPolicyVersion=3';
     const fetchArchive = vi.fn<typeof fetch>(async (url, init) => {
-      expect(String(url)).toBe(archiveUrl);
+      expect([archiveUrl, archiveIam, projectPolicyUrl]).toContain(String(url));
       expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer read-token');
+      if (String(url) === projectPolicyUrl) expect(JSON.parse(String(init?.body))).toEqual({ options: { requestedPolicyVersion: 3 } });
       return f.request(url, init);
     });
     vi.stubGlobal('fetch', fetchArchive);
@@ -359,6 +362,16 @@ describe('Google Cloud daily bucket backups', () => {
     const open = () => openGcpBucketArchive({} as never, { id: 'hv-app' } as never, target as never, spec as never, 'files');
     const read = await open();
     expect(read?.destinationIdentity).toMatchObject({ externalId: p.archiveName, instanceScope: { projectNumber: source.projectNumber, timeCreated: archiveTime } });
+    const projectPolicy = f.replies.get(projectPolicyUrl)!;
+    f.replies.set(projectPolicyUrl, { etag: 'changed-project', bindings: [{ role: 'roles/storage.objectUser', members: ['serviceAccount:' + source.runtimeEmail] }] });
+    await expect(read?.verifyIdentity()).rejects.toThrow(/application|runtime/i);
+    f.replies.set(projectPolicyUrl, projectPolicy);
+    const bucketPolicy = f.replies.get(archiveIam) as { resourceId: string; bindings: object[] };
+    f.replies.set(archiveIam, { ...bucketPolicy, bindings: [...bucketPolicy.bindings, { role: 'roles/storage.objectAdmin', members: ['allAuthenticatedUsers'] }] });
+    await expect(open()).rejects.toThrow(/public/i);
+    f.replies.set(archiveIam, { ...bucketPolicy, resourceId: 'projects/_/buckets/' + source.bucket });
+    await expect(open()).rejects.toThrow(/different.*bucket/i);
+    f.replies.set(archiveIam, bucketPolicy);
     f.replies.set(archiveUrl, bucketMetadata(p.archiveName, '2026-07-15T00:00:00Z', p.labels));
     await expect(read?.verifyIdentity()).rejects.toThrow(/replaced/);
     f.replies.set(archiveUrl, { ...bucketMetadata(p.archiveName, archiveTime, p.labels), projectNumber: '999' });
