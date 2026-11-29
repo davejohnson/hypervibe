@@ -6,10 +6,10 @@ import { unknownSpend, type BillingReport } from '../../../domain/services/billi
 type Session = { accessKeyId: string; secretAccessKey: string; sessionToken: string };
 type AccountScope = 'payer' | 'member' | 'standalone' | 'unknown';
 
-export async function awsBudgetAccountScope(accountId: string, credentials: Session): Promise<AccountScope> {
+export async function awsBudgetAccountScope(accountId: string, credentials: Session, signal = AbortSignal.timeout(10_000)): Promise<AccountScope> {
   const client = new OrganizationsClient({ region: 'us-east-1', credentials, maxAttempts: 1 });
   try {
-    const { Organization } = await client.send(new DescribeOrganizationCommand({}), { abortSignal: AbortSignal.timeout(10_000) });
+    const { Organization } = await client.send(new DescribeOrganizationCommand({}), { abortSignal: signal });
     const payer = Organization?.MasterAccountId;
     return payer && /^\d{12}$/.test(payer) ? payer === accountId ? 'payer' : 'member' : 'unknown';
   } catch (error) {
@@ -39,12 +39,12 @@ export function awsBudgetSpend(budget: Budget | undefined, prefix: string, envir
 }
 
 export async function readAwsBudget(accountId: string, prefix: string, environmentId: string,
-  credentials: Session): Promise<BillingReport> {
+  credentials: Session, signal = AbortSignal.timeout(10_000)): Promise<BillingReport> {
   const client = new BudgetsClient({ region: 'us-east-1', credentials, maxAttempts: 1 });
   try {
     const { Budget } = await client.send(new DescribeBudgetCommand({ AccountId: accountId, BudgetName: environmentBudgetName(prefix, environmentId) }),
-      { abortSignal: AbortSignal.timeout(10_000) });
-    const scope = Budget && !Budget.CostFilters?.LinkedAccount ? await awsBudgetAccountScope(accountId, credentials) : 'unknown';
+      { abortSignal: signal });
+    const scope = Budget && !Budget.CostFilters?.LinkedAccount ? await awsBudgetAccountScope(accountId, credentials, signal) : 'unknown';
     return awsBudgetSpend(Budget, prefix, environmentId, accountId, scope);
   } finally { client.destroy(); }
 }
