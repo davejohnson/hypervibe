@@ -9,8 +9,13 @@ import { registerCoreTools } from '../../tools/core.tools.js';
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
 import * as engine from '../infrastructure-engine.js';
-import * as awsEngine from '../infrastructure-engine-aws.js';
+import * as azureEngine from '../infrastructure-engine-azure.js';
+import * as awsBackend from '../../adapters/providers/aws/tofu/aws-engine.backend.js';
+import * as health from '../../domain/services/health.service.js';
 import { CostExplorerClient } from '@aws-sdk/client-cost-explorer';
+import { STSClient } from '@aws-sdk/client-sts';
+import { BudgetsClient } from '@aws-sdk/client-budgets';
+import { OrganizationsClient } from '@aws-sdk/client-organizations';
 
 let directory: string;
 beforeEach(() => {
@@ -26,7 +31,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'aws' | 'cloudrun') {
+function fixture(provider: 'aws' | 'azure' | 'cloudrun') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'owner-spend', defaultPlatform: provider });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
@@ -39,7 +44,75 @@ function fixture(provider: 'aws' | 'cloudrun') {
   return { ctx, project, spec, commands, infrastructure };
 }
 
+function connectAws(f: ReturnType<typeof fixture>, accountId: string) {
+  const connection = f.ctx.repos.connections.create({ provider: 'aws', scope: f.project.name, credentialsEncrypted: f.ctx.secretStore.encryptObject({
+    accountId, region: 'us-east-1', roleArn: `arn:aws:iam::${accountId}:role/hypervibe/hypervibe-deploy`,
+    accessKeyId: 'synthetic-access-key', secretAccessKey: 'synthetic-secret-key-for-aws-fixture',
+  }) });
+  f.ctx.repos.connections.updateStatus(connection.id, 'verified');
+  return connection;
+}
+
 describe('owner spending across the public command boundary', () => {
+  it('returns observed workloads within three seconds when Azure billing stalls after sign-in', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T12:00:00Z'));
+    try {
+      const f = fixture('azure');
+      const connection = { subscriptionId: 'subscription', resourceGroup: 'hv-project' };
+      f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging',
+        platformBindings: { provider: 'azure', projectId: connection.subscriptionId, environmentId: connection.resourceGroup } });
+      vi.spyOn(azureEngine, 'resolveAzureConnection').mockReturnValue({ connection } as never);
+      vi.spyOn(health, 'collectProjectDeploymentHealth').mockResolvedValue({ state: 'healthy', failures: [], environments: [
+        { environment: 'staging', provider: 'azure', state: 'healthy', services: [{ service: 'web', presence: 'present', state: 'healthy', status: 'running' }] },
+      ] });
+      let started!: () => void;
+      const signIn = new Promise<void>(resolve => { started = resolve; });
+      const wire = vi.fn<typeof fetch>()
+        .mockImplementationOnce(() => { started(); return new Promise(resolve => setTimeout(() => resolve(Response.json({ access_token: 'test' })), 2_000)); })
+        .mockImplementationOnce(() => new Promise(() => {})); // Also bound callers when a transport ignores cancellation.
+      vi.stubGlobal('fetch', wire);
+      const status = f.commands.execute('hv_status', { project: f.project.name, env: 'staging' });
+      await signIn;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await Promise.race([status, Promise.resolve('billing still blocking status')])).toMatchObject({ ok: true, data: {
+        workloads: [{ service: 'web', deployment: 'running' }],
+        spend: { state: 'unknown', checkedAt: '2026-04-12T12:00:03.000Z', reason: expect.stringMatching(/timed out/i) },
+      } });
+      expect(wire.mock.calls).toHaveLength(2);
+      expect(wire.mock.calls.every(([, request]) => request?.signal?.aborted)).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('shares the billing deadline across AWS sign-in, budget and account checks', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture('aws'), accountId = '123456789012';
+      connectAws(f, accountId);
+      f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging',
+        platformBindings: { provider: 'aws', projectId: accountId, environmentId: 'us-east-1' } });
+      vi.spyOn(health, 'collectProjectDeploymentHealth').mockResolvedValue({ state: 'unknown', failures: [], environments: [] });
+      const sts = vi.spyOn(STSClient.prototype, 'send').mockImplementation(async () => ({
+        Credentials: { AccessKeyId: 'synthetic', SecretAccessKey: 'synthetic', SessionToken: 'synthetic' },
+      }));
+      const budget = vi.spyOn(BudgetsClient.prototype, 'send').mockImplementation(async () => ({ Budget: {} }));
+      let started!: () => void;
+      const checkingAccount = new Promise<void>(resolve => { started = resolve; });
+      const account = vi.spyOn(OrganizationsClient.prototype, 'send').mockImplementation(() => {
+        started();
+        return new Promise(() => {});
+      });
+      const status = f.commands.execute('hv_status', { project: f.project.name, env: 'staging' });
+      await checkingAccount;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await Promise.race([status, Promise.resolve('billing still blocking status')])).toMatchObject({ ok: true,
+        data: { spend: { state: 'unknown', reason: expect.stringMatching(/timed out/i) } } });
+      for (const reader of [sts, budget, account]) {
+        expect(reader).toHaveBeenCalledWith(expect.anything(), { abortSignal: expect.objectContaining({ aborted: true }) });
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
   it('shows the zero-traffic estimate in plans and an unknown billing result when AWS has no environment binding', async () => {
     const f = fixture('aws');
     f.infrastructure.mockResolvedValue({ planRunId: 'review', environmentName: 'staging', specRevision: 1, actions: [], confirmActions: [], warnings: [] });
@@ -133,9 +206,9 @@ describe('owner spending across the public command boundary', () => {
       const accountId = '123456789012';
       const environment = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging',
         platformBindings: { provider: 'aws', projectId: accountId, environmentId: 'us-east-1' } });
-      vi.spyOn(awsEngine, 'resolveAwsEngineContext').mockImplementation(async () => ({
-        environment: f.ctx.repos.environments.findById(environment.id), connection: { accountId, region: 'us-east-1' }, credentials: {},
-      }) as never);
+      const connection = connectAws(f, accountId);
+      const auth = vi.spyOn(awsBackend, 'awsEngineAuthentication').mockResolvedValue({ env: {}, redact: [] });
+      vi.spyOn(health, 'collectProjectDeploymentHealth').mockResolvedValue({ state: 'unknown', failures: [], environments: [] });
       const paid = vi.spyOn(CostExplorerClient.prototype, 'send').mockImplementation(async command => {
         const input = command.input as { NextPageToken?: string };
         expect(input).toMatchObject({ TimePeriod: { Start: '2026-03-01', End: '2026-04-12' },
@@ -157,10 +230,14 @@ describe('owner spending across the public command boundary', () => {
       await f.commands.execute('hv_apply', { project: f.project.name, planId, confirmActions });
       await f.commands.execute('hv_apply', { project: f.project.name, planId, confirmActions });
       if (outcome === 'complete' || outcome === 'capped') {
+        auth.mockClear();
         const status = await f.commands.execute('hv_status', inputs);
         const spend = outcome === 'complete' ? { state: 'reported', monthToDate: 30, through: '2026-04-10', projectedTotal: 90,
           biggestChange: { service: 'Storage', amount: 15 } } : { state: 'unknown', reason: expect.stringContaining('partial') };
         expect(status).toMatchObject({ data: { spend } });
+        expect(auth).not.toHaveBeenCalled();
+        f.ctx.repos.connections.updateStatus(connection.id, 'failed');
+        expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'unknown', reason: expect.stringContaining('account') } } });
       }
       expect(paid).toHaveBeenCalledTimes(outcome === 'complete' ? 2 : outcome === 'capped' ? 4 : 1);
     } finally { vi.useRealTimers(); }

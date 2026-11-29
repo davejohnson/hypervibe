@@ -6,7 +6,7 @@ const unreadable = () => unknownSpend('Azure did not return a complete, single-c
 
 /** Azure Cost Management Query groups actual pre-tax charges by usage day and service. */
 export async function azureEnvironmentSpend(access: AzureDeployAccess, environmentId: string, now = new Date(),
-  fetchImpl: typeof fetch = fetch): Promise<BillingReport> {
+  fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<BillingReport> {
   const today = isoDay(now);
   if (today.endsWith('-01')) return unknownSpend('There are no completed usage days in this month yet.');
   const year = now.getUTCFullYear(), month = now.getUTCMonth();
@@ -14,7 +14,7 @@ export async function azureEnvironmentSpend(access: AzureDeployAccess, environme
   const yesterday = isoDay(new Date(Date.UTC(year, month, now.getUTCDate() - 1)));
   const scope = `/subscriptions/${access.subscriptionId}/resourceGroups/${access.resourceGroup}`;
   const endpoint = 'https://management.azure.com' + scope + '/providers/Microsoft.CostManagement/query?api-version=2025-03-01';
-  const token = await azureDeployToken(access, fetchImpl);
+  const token = await azureDeployToken(access, fetchImpl, signal);
   const request = { method: 'POST', redirect: 'error' as const,
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ type: 'ActualCost', timeframe: 'Custom', timePeriod: { from: from + 'T00:00:00Z', to: yesterday + 'T23:59:59Z' },
@@ -24,7 +24,7 @@ export async function azureEnvironmentSpend(access: AzureDeployAccess, environme
   const seen = new Set<string>();
   let page = endpoint;
   for (let count = 0; count < 10; count++) {
-    const response = await fetchImpl(page, { ...request, signal: AbortSignal.timeout(15_000) });
+    const response = await fetchImpl(page, { ...request, signal: signal ?? AbortSignal.timeout(15_000) });
     if (response.status === 403) return unknownSpend('The Azure connection cannot read cost data for the project resource group.');
     if (response.status !== 200) return unreadable();
     const body = await response.json() as { properties?: { columns?: { name?: string }[]; rows?: unknown[][]; nextLink?: string | null } };

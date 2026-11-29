@@ -57,6 +57,7 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
   return {
     hint: 'The user can approve in chat or on the review page. In chat: ' + lower(chat) + ' On the review page: after they approve there, ' + lower(browser),
     agentInstruction: { action: 'ask_user', message: 'Show the user this plan in chat in plain words: what it adds, changes and deletes, what costs money, and what needs their OK. '
+      + (data.accessChanges ? 'Explain the planned access changes and any changes in declared secret recipients before asking for approval. ' : '')
       + 'Also share the review link, which shows the same plan. They can approve in either place. If they say yes in chat, ' + lower(chat)
       + ' If they approve on the review page instead, ' + lower(browser) },
   };

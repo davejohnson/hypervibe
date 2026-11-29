@@ -74,7 +74,7 @@ describe('reviewed AWS placement', () => {
     const f = fixture(); f.spec.environments.testing!.hosting.region = 'ca-central-1';
     vi.spyOn(SSMClient.prototype, 'send').mockRejectedValue(new ParameterNotFound({ message: 'missing', $metadata: {} }));
     await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'testing' });
-    expect(awsBackend.awsEngineAuthentication).toHaveBeenCalledWith(expect.objectContaining({ region: 'ca-central-1' }));
+    expect(vi.mocked(awsBackend.awsEngineAuthentication).mock.calls[0]?.[0].region).toBe('ca-central-1');
     const context = await resolveAwsEngineContext(f.ctx, f.project, 'testing', f.spec);
     expect(context).toMatchObject({ connection: { region: 'ca-central-1' }, shared: { clusterArn: expect.stringContaining(':rds:ca-central-1:123456789012:') } });
   });

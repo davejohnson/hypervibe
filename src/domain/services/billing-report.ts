@@ -10,13 +10,13 @@ export interface ReportedSpend {
   biggestChange: { service: string; amount: number; comparison: string } | 'unknown';
 }
 
-export type BillingReport = ReportedSpend | { state: 'unknown'; reason: string };
+export type BillingReport = ReportedSpend | { state: 'unknown'; reason: string; checkedAt?: string };
 export const unknownSpend = (reason: string): BillingReport => ({ state: 'unknown', reason });
 
 const reported = z.object({ state: z.literal('reported'), currency: z.string().regex(/^[A-Z]{3}$/), monthToDate: z.number(),
   through: z.iso.date(), projectedTotal: z.union([z.number(), z.literal('unknown')]), projectionBasis: z.string().max(300),
   biggestChange: z.union([z.literal('unknown'), z.object({ service: z.string().max(300), amount: z.number(), comparison: z.string().max(150) }).strict()]) }).strict();
-export const billingReportSchema = z.union([reported, z.object({ state: z.literal('unknown'), reason: z.string().max(300) }).strict()]);
+export const billingReportSchema = z.union([reported, z.object({ state: z.literal('unknown'), reason: z.string().max(300), checkedAt: z.iso.datetime().optional() }).strict()]);
 
 export interface DailyCharge { day: string; amount: number; service: string; currency: string }
 

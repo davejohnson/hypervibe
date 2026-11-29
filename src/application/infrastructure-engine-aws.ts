@@ -141,7 +141,8 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
-export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
+export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
+  Pick<AwsEngineContext, 'connection' | 'environment'> | { blocked: string; placement?: true } {
   const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
   const stored = new ConnectionRepository().findBestVerifiedMatch('aws', repository);
   if (!stored) return { blocked: 'This project has no AWS access yet. Run hv_connections provider="aws" action="connect" (one sign-in).' };
@@ -180,8 +181,15 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
       }
     }
   }
+  return { connection: connection.data, environment };
+}
+
+export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
+  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
+  if ('blocked' in target) return target;
+  const { connection, environment } = target;
   let auth: EngineAuthentication;
-  try { auth = await awsEngineAuthentication(connection.data); } catch (error) {
+  try { auth = await awsEngineAuthentication(connection, undefined, signal); } catch (error) {
     return { blocked: `Hypervibe could not use its AWS deploy role: ${error instanceof Error ? error.name : String(error)}.` };
   }
   const legacyNames = awsLegacyNames(environment, awsStateExists(project.id, environment.id));
@@ -189,10 +197,10 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
   const sharedPrefix = `hv-${project.name}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 21).replace(/-+$/, '') + '-shared';
   const databaseName = `app_${awsKey(environmentName)}`.slice(0, 40).replace(/_+$/, '');
   return {
-    connection: connection.data, auth, environment, prefix, legacyNames,
+    connection, auth, environment, prefix, legacyNames,
     shared: {
       prefix: sharedPrefix, clusterIdentifier: `${sharedPrefix}-postgres`,
-      clusterArn: awsSharedClusterArn({ accountId: parsed.data.accountId, region: connection.data.region, prefix: sharedPrefix }),
+      clusterArn: awsSharedClusterArn({ accountId: connection.accountId, region: connection.region, prefix: sharedPrefix }),
       state: { provider: 'aws', projectId: project.id, environmentId: 'shared-testing', partition: 'project-shared' },
     },
     database: { name: databaseName, owner: `${databaseName}_owner`, waker: `${databaseName}_waker` },

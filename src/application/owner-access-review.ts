@@ -55,3 +55,14 @@ export function ownerAccessReview(ctx: CommandContext, projectId: string, enviro
       recordedControls: accessFacts(applied.document.actions).map(({ resource, field, to }) => ({ resource, field, applied: to })) },
     evidence: 'Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence.' };
 }
+
+/** Only differences relevant to the approval, with cloud settings and declared readers kept distinct. */
+export function accessChangesForApproval(review: ReturnType<typeof ownerAccessReview>) {
+  const plannedControls = review.plannedControls?.filter(control => control.from !== control.to);
+  const readers = review.secretReaderChangesSinceAppliedSpec;
+  if (!plannedControls?.length && !readers?.length) return {};
+  return { accessChanges: {
+    ...(plannedControls?.length && { plannedControls }),
+    ...(readers?.length && { secretReaderChangesSinceAppliedSpec: readers }),
+  } };
+}
