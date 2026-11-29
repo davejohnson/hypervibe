@@ -55,14 +55,20 @@ it.each([
   const saveRun = db.prepare('INSERT INTO runs(id,project_id,environment_id,type,status,plan,receipts) VALUES(?,?,?,?,?,?,?)');
   saveRun.run(planRun,project,env,'plan','succeeded',JSON.stringify({kind:'hv_plan',scope:'infrastructure-engine',actions:[action],engine}), '[]');
   saveRun.run(applyRun,project,env,'apply','failed',JSON.stringify({planRunId:planRun}), '[]');
-  const recordOutcome = (outcome: 'not_started' | 'succeeded') => {
+  const recordOutcome = (outcome: 'not_started' | 'succeeded' | 'unknown' | 'failed') => {
     const result = engineSegmentActionResult(action, segment, {outcomes:{'example.resource':outcome},diagnostics:[]});
-    db.prepare('UPDATE runs SET receipts=? WHERE id=?').run(JSON.stringify([{step:action.id, status:result.success ? 'success' : 'blocked', result:result.data}]), applyRun);
+    db.prepare('UPDATE runs SET receipts=? WHERE id=?').run(JSON.stringify([{step:action.id, status:result.success ? 'success' : result.status === 'pending' ? 'pending' : result.status === 'blocked' ? 'blocked' : 'failure', result:result.data}]), applyRun);
   };
+  expect(() => capture()).toThrow(/missing.*receipts/);
   recordOutcome('not_started');
   expect(capture().snapshot.files).toEqual([]);
-  recordOutcome('succeeded');
-  expect.soft(() => capture()).toThrow(/missing.*state/);
+  for (const outcome of ['unknown', 'failed', 'succeeded'] as const) {
+    recordOutcome(outcome);
+    expect.soft(() => capture()).toThrow(/missing.*state/);
+  }
+  db.prepare('UPDATE runs SET plan=? WHERE id=?').run(JSON.stringify({kind:'hv_plan', scope:'infrastructure-engine',actions:[action],engine:{}}),planRun);
+  expect(() => capture()).toThrow(/no verifiable.*partition/);
+  db.prepare('UPDATE runs SET plan=? WHERE id=?').run(JSON.stringify({kind:'hv_plan', scope:'infrastructure-engine',actions:[action],engine}),planRun);
   const directory = path.join(home,'engine',cloud,project,state.environmentId,state.partition);
   fs.mkdirSync(directory,{recursive:true});
   fs.writeFileSync(path.join(directory,'terraform.tfstate'),'fixture');
@@ -70,6 +76,41 @@ it.each([
   expect(capture().snapshot.files).toHaveLength(2);
   db.prepare("UPDATE environments SET platform_bindings='{}' WHERE id=?").run(env);
   expect(() => capture({...target, account:'different-account'})).toThrow(/account/);
+});
+
+it.each(['bucket-backups', 'dns-engine'] as const)('requires retained state from a completed %s segment and releases only its verified deleted address', planScope => {
+  const {db, home, cipher} = device();
+  const project = randomUUID(), env = randomUUID();
+  db.prepare('INSERT INTO projects(id,name,git_remote_url) VALUES(?,?,?)').run(project,scope.project,'https://github.com/example/site');
+  db.prepare('INSERT INTO project_specs(id,project_id,revision,document) VALUES(?,?,1,?)').run(randomUUID(),project,
+    JSON.stringify({project:scope.project,environments:{production:{hosting:{provider:'aws'}}}}));
+  db.prepare('INSERT INTO environments(id,project_id,name) VALUES(?,?,?)').run(env,project,'production');
+  const dns = planScope === 'dns-engine';
+  const state = {provider:dns ? 'dns-cloudflare' : 'aws',projectId:project,environmentId:dns ? env : env + '-bk-abc',partition:'environment'};
+  const address = dns ? 'cloudflare_dns_record.web' : 'aws_s3_bucket.archive';
+  const save = db.prepare('INSERT INTO runs(id,project_id,environment_id,type,status,created_at,started_at,completed_at,plan,receipts) VALUES(?,?,?,?,?,?,?,?,?,?)');
+  function record(type:'create'|'destroy', at:string, resource = address) {
+    const planId = randomUUID(), planRunId = randomUUID();
+    const segment = {id:'opentofu:' + planId,engine:'opentofu' as const,addresses:[resource],planDigest:first,configurationDigest:first,engineVersion:'1',providerVersions:{}};
+    const action = {id:dns ? 'dns:records' : 'bucket-backup:uploads:archive',type,resource:{kind:dns ? 'domain' as const : 'storage' as const,name:dns ? 'example.org' : 'archive',provider:state.provider},
+      reason:'OpenTofu will ' + (type === 'destroy' ? 'delete' : 'create') + ' ' + resource + '.',verified:true,metadata:{engineSegment:segment}};
+    const descriptor = {planId,state,configurationDigest:first};
+    const document = {kind:'hv_plan',scope:planScope,actions:[action],...(dns ? {dns:{descriptor}} : {engine:{bucketBackup:{provider:'aws',programs:[descriptor]}}})};
+    save.run(planRunId,project,env,'plan','succeeded',at,at,at,JSON.stringify(document),'[]');
+    const result = engineSegmentActionResult(action,segment,{outcomes:{[resource]:'succeeded'},diagnostics:[]});
+    save.run(randomUUID(),project,env,'apply','succeeded',at,at,at,JSON.stringify({planRunId}),JSON.stringify([{step:action.id,status:'success',result:result.data,timestamp:at}]));
+  }
+  const capture = () => captureOwnerCheckpoint(db,home,scope,project,cipher);
+  record('create','2026-04-01T00:00:00.000Z');
+  expect.soft(capture).toThrow(/missing.*state/);
+  if (dns) {
+    const other = 'cloudflare_dns_record.mail';
+    record('create','2026-04-01T12:00:00.000Z',other);
+    record('destroy','2026-04-02T00:00:00.000Z');
+    expect(capture).toThrow(/missing.*state/);
+    record('destroy','2026-04-03T00:00:00.000Z',other);
+    expect(capture().snapshot.files).toEqual([]);
+  }
 });
 
 it('keeps a project ID distinct from another project’s name when capturing and using derivation keys', () => {

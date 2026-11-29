@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { parseEnginePlan } from '../adapters/engine/opentofu/plan-mapping.js';
@@ -67,7 +68,7 @@ export async function planOwnerVaultSetup(ctx: CommandContext, params: EnginePla
       (target.additionalCost ? ' ' + target.additionalCost : '') }));
   return { plan: recordEnginePlan({ projectId: params.project.id, environmentId: target.environmentId, environmentName: params.environmentName,
     specRevision: params.specRevision, scope: 'owner-vault', actions, warnings: [], engine: { ownerVault:
-      { planId, ownerId: target.ownerId, configurationDigest: configurationDigest(target.configuration) } } }) };
+      { planId, state: target.state, ownerId: target.ownerId, configurationDigest: configurationDigest(target.configuration) } } }) };
 }
 
 export async function applyOwnerVaultSetup(ctx: CommandContext, params: EngineApplyParams & { environmentName?: string }): Promise<EngineApplyOutcome> {
@@ -76,16 +77,16 @@ export async function applyOwnerVaultSetup(ctx: CommandContext, params: EngineAp
   const refuse = (reason: string) => ({ kind: 'blocked' as const, reason });
   if ('error' in loaded) return refuse(loaded.error);
   const { run, document } = loaded;
-  const saved = (document.engine as Record<string, unknown> | undefined)?.ownerVault as { planId?: string; ownerId?: string; configurationDigest?: string } | undefined;
+  const saved = (document.engine as Record<string, unknown> | undefined)?.ownerVault as { planId?: string; state?: EngineStateIdentity; ownerId?: string; configurationDigest?: string } | undefined;
   const action = document.actions[0];
   const segment = action && engineSegmentOf(action);
-  if (!params.spec.ownerState?.enabled || (params.environmentName && params.environmentName !== document.environmentName) || !saved || !segment || run.projectId !== params.project.id || document.scope !== 'owner-vault' || document.specRevision !== params.specRevision ||
+  if (!params.spec.ownerState?.enabled || (params.environmentName && params.environmentName !== document.environmentName) || !saved?.state || !segment || run.projectId !== params.project.id || document.scope !== 'owner-vault' || document.specRevision !== params.specRevision ||
     document.actions.length !== 1 || action?.id !== 'owner-state:setup-vault' || action.type !== 'create' || !action.billable ||
     (params.confirmActions.length !== 1 || params.confirmActions[0] !== action.id) || segment.id !== 'opentofu:' + saved.planId) return refuse('Preview and approve the exact owner-storage setup action.');
   const target = await prepare(ctx, { ...params, environmentName: document.environmentName });
   if ('blocked' in target) return refuse(target.blocked);
   const addresses = Object.keys(target.configuration.resources).sort();
-  if (target.environmentId !== run.environmentId || saved.ownerId !== target.ownerId || configurationDigest(target.configuration) !== saved.configurationDigest ||
+  if (target.environmentId !== run.environmentId || saved.ownerId !== target.ownerId || !isDeepStrictEqual(saved.state, target.state) || configurationDigest(target.configuration) !== saved.configurationDigest ||
     saved.configurationDigest !== segment.configurationDigest || JSON.stringify([...segment.addresses].sort()) !== JSON.stringify(addresses)) return refuse(changed);
   const auth = await target.administrator();
   if ('blocked' in auth) return refuse(auth.blocked);

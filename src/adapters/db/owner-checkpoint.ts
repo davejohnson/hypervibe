@@ -10,7 +10,7 @@ type EngineSecretCipher = Pick<SecretStore,'encrypt'|'decrypt'|'deriveSecret'>;
 import type { OwnerScope } from '../engine/opentofu/owner-journal.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { ensurePrivateDirectory, PRIVATE_FILE_MODE } from '../storage/paths.js';
-import { engineSegmentOf } from '../../domain/ports/infrastructure-engine.port.js';
+import { engineSegmentOf, type EngineActionSegment, type EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import type { RunReceipt } from '../../domain/entities/run.entity.js';
 
@@ -112,34 +112,85 @@ function checkRecordedAccount(scope: OwnerScope, cloud: string, account: unknown
     throw new Error('A retained environment belongs to another cloud or account.');
 }
 
-/** A successful address in a partial apply still owns state. A preview or an unstarted segment does not. */
+type StateReference = { planId?: string; state?: EngineStateIdentity };
+type AppliedPlan = {
+  actions?: PlanAction[];
+  engine?: StateReference & { build?: StateReference; shared?: StateReference; imageRepository?: StateReference;
+    sharedDatabase?: { server?: StateReference }; bucketBackup?: { programs?: StateReference[] }; ownerVault?: StateReference;
+    aws?: { accountId?: string }; azure?: { subscriptionId?: string }; gcpProjectId?: string };
+  dns?: { descriptor?: StateReference };
+};
+const unidentifiedPartition = 'An executed OpenTofu segment has no verifiable original state partition. Recover the reviewed plan before transferring the project.';
+
+function recordedPartition(document: AppliedPlan, segment: EngineActionSegment, projectId: string, scope: OwnerScope): string {
+  const engine = document.engine;
+  const references = [engine, engine?.build, engine?.shared, engine?.imageRepository, engine?.sharedDatabase?.server,
+    engine?.ownerVault, document.dns?.descriptor, ...(engine?.bucketBackup?.programs ?? [])];
+  const paths = new Set<string>();
+  for (const ref of references) {
+    if (!ref?.state || segment.id !== 'opentofu:' + ref.planId) continue;
+    const state = ref.state;
+    const file = [state.provider, state.environmentId, state.partition, 'terraform.tfstate'].join('/');
+    if (state.projectId !== projectId || !allowedFile(file, scope.cloud) ||
+      (ref === document.dns?.descriptor ? !state.provider.startsWith('dns-') : state.provider !== scope.cloud)) throw new Error(unidentifiedPartition);
+    paths.add(file);
+  }
+  if (paths.size !== 1) throw new Error(unidentifiedPartition);
+  return [...paths][0]!;
+}
+
 function verifyAppliedPartitions(snapshot: Snapshot, scope: OwnerScope, files: Set<string>) {
   const runs = snapshot.rows.runs!;
   const plans = new Map(runs.filter(row => row.type === 'plan').map(row => [row.id, row]));
+  const addresses = new Map<string, { file: string; engine: AppliedPlan['engine']; requiredUntil: number; removedAfter: number }>();
   for (const run of runs) {
     if (run.type !== 'apply') continue;
     const plan = plans.get(JSON.parse(String(run.plan))?.planRunId);
-    if (!plan || plan.environment_id !== run.environment_id) continue;
-    const document = JSON.parse(String(plan.plan));
-    if (document?.scope !== 'infrastructure-engine') continue;
-    const engine = document.engine;
-    for (const receipt of JSON.parse(String(run.receipts ?? '[]')) as RunReceipt[]) {
-      const result = receipt.result;
-      if (!result?.engineSegment) continue;
-      const action = (document.actions as PlanAction[]).find(action => action.id === receipt.step);
-      const segment = action && engineSegmentOf(action);
-      const outcomes = result.outcomes as Record<string, unknown> | undefined;
-      if (!segment || segment.id !== result.engineSegment || !segment.addresses.some(address => outcomes?.[address] === 'succeeded')) continue;
-      const reference = [engine, engine.build, engine.shared, engine.imageRepository, engine.sharedDatabase?.server]
-        .find(entry => entry?.state && segment.id === 'opentofu:' + entry.planId);
-      const state = reference?.state;
-      if (!state || state.projectId !== snapshot.projectId || state.provider !== scope.cloud ||
-        !files.has([state.provider, state.environmentId, state.partition, 'terraform.tfstate'].join('/')))
-        throw new Error('A recorded OpenTofu operation is missing its original state partition. Restore that state before enrolling it.');
-      checkRecordedAccount(scope, 'aws', engine.aws?.accountId);
-      checkRecordedAccount(scope, 'azure', engine.azure?.subscriptionId);
-      checkRecordedAccount(scope, 'gcp', engine.gcpProjectId);
+    const receipts = JSON.parse(String(run.receipts ?? '[]')) as RunReceipt[];
+    if (!plan || plan.environment_id !== run.environment_id) {
+      if (receipts.some(receipt => receipt.result?.engineSegment)) throw new Error(unidentifiedPartition);
+      continue;
     }
+    const document: AppliedPlan = JSON.parse(String(plan.plan));
+    const actions = document.actions ?? [];
+    const engine = document.engine;
+    for (const receipt of receipts) {
+      const action = actions.find(candidate => candidate.id === receipt.step);
+      const segment = action && engineSegmentOf(action);
+      if (receipt.result?.engineSegment && (!segment || receipt.result.engineSegment !== segment.id)) throw new Error(unidentifiedPartition);
+      if (!action || !segment || action.type === 'noop') continue;
+      if (!receipt.result?.engineSegment && ['skipped', 'blocked'].includes(receipt.status)) continue;
+      const outcomes = receipt.result?.engineSegment === segment.id ? receipt.result.outcomes as Record<string, unknown> | undefined : undefined;
+      const attempted = segment.addresses.filter(address => outcomes?.[address] !== 'not_started');
+      if (!attempted.length) continue;
+      const file = recordedPartition(document, segment, snapshot.projectId, scope);
+      for (const address of attempted) {
+        const key = JSON.stringify([file, address, engine?.aws?.accountId, engine?.azure?.subscriptionId, engine?.gcpProjectId]);
+        const history = addresses.get(key) ?? { file, engine, requiredUntil: -Infinity, removedAfter: -Infinity };
+        const deletion = segment.operations?.[address] === 'delete' ||
+          (!segment.operations && action.type === 'destroy' && segment.addresses.length === 1);
+        if (outcomes?.[address] === 'succeeded' && deletion) {
+          const start = Date.parse(String(run.started_at ?? run.created_at));
+          if (Number.isFinite(start)) history.removedAfter = Math.max(history.removedAfter, start);
+        } else {
+          const end = Date.parse(String(receipt.timestamp ?? run.completed_at));
+          history.requiredUntil = Math.max(history.requiredUntil, Number.isFinite(end) ? end : Infinity);
+        }
+        addresses.set(key, history);
+      }
+    }
+    // A completed native apply with no per-action receipts cannot establish which effects were retained.
+    if (!receipts.length && ['succeeded', 'pending', 'failed'].includes(String(run.status)) && actions.some(action => action.type !== 'noop' && engineSegmentOf(action))) {
+      throw new Error('An OpenTofu apply is missing its execution receipts. Recover its original record before transferring the project.');
+    }
+  }
+  // A confirmed deletion supersedes earlier effects only when its apply started after they were recorded.
+  for (const { file, engine, requiredUntil, removedAfter } of addresses.values()) {
+    if (requiredUntil === -Infinity || removedAfter > requiredUntil) continue;
+    if (!files.has(file)) throw new Error('A recorded OpenTofu operation is missing its original state partition. Restore that state before enrolling it.');
+    checkRecordedAccount(scope, 'aws', engine?.aws?.accountId);
+    checkRecordedAccount(scope, 'azure', engine?.azure?.subscriptionId);
+    checkRecordedAccount(scope, 'gcp', engine?.gcpProjectId);
   }
 }
 
