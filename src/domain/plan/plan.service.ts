@@ -116,6 +116,7 @@ import {
 } from '../services/repo-collaboration.service.js';
 import {
   GITHUB_INFRASTRUCTURE_OPERATION,
+  githubCanonicalEnvironment,
   githubInfrastructureConnectionBlock,
   shouldPlanGitHubDelegatedSecrets,
   shouldPlanGitHubInfrastructure,
@@ -147,7 +148,7 @@ export interface PlanOptions {
   /** Restrict the plan to one lifecycle stage. Omission preserves full-plan behavior. */
   credential?: string;
   intent?: 'adopt' | 'rotate';
-  scope?: 'full' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups';
+  scope?: 'full' | 'repository' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups';
   /** Restrict the plan to these spec services (partial deploy); must be a subset of the spec. */
   serviceFilter?: string[];
   /** One-off env var overrides merged over spec.envVars, frozen (encrypted) into the plan. */
@@ -170,7 +171,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy';
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy';
   backupReadiness?: BackupReadiness;
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
@@ -1091,14 +1092,13 @@ export class PlanService {
     specResult: SpecResult,
     options?: PlanOptions
   ): Promise<EnvironmentPlan | { error: string }> {
-    if (
-      options?.serviceFilter?.length
-      || Object.keys(options?.envVarOverrides ?? {}).length > 0
-      || options?.envFile
-    ) {
-      return {
-        error: 'The repository project plan does not accept service, environment-variable, or env-file inputs.',
-      };
+    const scope = options?.scope === 'repository' ? 'repository' : 'full';
+    if (options?.scope === 'repository' && [options.serviceFilter, options.envVarOverrides,
+      options.envFile, options.includeEnvFile, options.secretRefs].some(input => input !== undefined)) {
+      return { error: 'Repository planning takes only project, scope and the optional canonical environment.' };
+    }
+    if (options?.serviceFilter?.length || Object.keys(options?.envVarOverrides ?? {}).length || options?.envFile) {
+      return { error: 'The repository project plan does not accept service, environment-variable, or env-file inputs.' };
     }
 
     const delegatedSecretSlots = new Map(
@@ -1138,6 +1138,7 @@ export class PlanService {
       spec: specResult.spec,
       environmentName,
       suppliedSecretValues: delegatedSecretValues,
+      includeDelegatedSecrets: scope !== 'repository',
     });
     const actions = github.actions;
     try {
@@ -1151,15 +1152,17 @@ export class PlanService {
     const specWarnings = specResult.adopted && specResult.source?.kind === 'repo'
       ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
       : [];
+    const blocked = [...this.projectPreflight(projectForPlan, specResult.spec, environmentName), ...github.blocked];
     const document: PlanRunDocument = {
       kind: 'hv_plan',
-      scope: 'full',
+      scope,
       environmentName,
       specRevision: specResult.revision,
       observedFingerprint: null,
       actions,
       unmanaged: [],
       warnings: [...specWarnings, ...github.warnings],
+      ...(scope === 'repository' && blocked.length ? { reviewBlockers: blocked.map(block => block.reason) } : {}),
       ...(github.inputRequired.length > 0 ? { inputRequired: github.inputRequired } : {}),
       ...(Object.keys(delegatedSecretValues).length > 0
         ? {
@@ -1182,7 +1185,7 @@ export class PlanService {
 
     return {
       planRunId: run.id,
-      scope: 'full',
+      scope,
       specRevision: specResult.revision,
       specSource: specResult.source ?? { kind: 'local' },
       environmentName,
@@ -1192,10 +1195,8 @@ export class PlanService {
       unmanaged: [],
       warnings: document.warnings ?? [],
       inputRequired: github.inputRequired,
-      blocked: [
-        ...this.projectPreflight(projectForPlan, specResult.spec, environmentName),
-        ...github.blocked,
-      ],
+      // Every action in this scope needs the same repository connection.
+      blocked: scope === 'repository' ? blocked.map(block => ({ ...block, policy: 'hard' })) : blocked,
     };
   }
 
@@ -1705,7 +1706,7 @@ export class PlanService {
     // Existing credential values and already acknowledged task observation are
     // separate from infrastructure ownership. Their isolated planners validate
     // exact targets and cannot admit a service create/update as a side effect.
-    if (isEngineManaged(selectedEnvironment) && scope !== 'credentials' && !retainedExecutionRecovery) {
+    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'credentials' && !retainedExecutionRecovery) {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {
@@ -1732,7 +1733,7 @@ export class PlanService {
       this.componentRepo.findByEnvironmentId(environment.id).some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
     // Existing credential operations have their own exact-target capability checks;
     // they do not require permission to create the desired infrastructure.
-    const providerValidation = observationOrCleanup || scope === 'credentials'
+    const providerValidation = observationOrCleanup || scope === 'credentials' || scope === 'repository'
       ? undefined : firstProviderSpecValidationFailure(specResult.spec, environmentName);
     if (providerValidation) return { error: providerValidation.message };
     const pendingBootstrap = lifecycleEnvironments.some(environment =>
@@ -1757,6 +1758,12 @@ export class PlanService {
     }
     const pendingCredential = pendingCredentialUpdate(project.id);
     if (pendingCredential && scope !== 'database-credential-aliases' && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
+    if (scope === 'repository') {
+      const canonical = githubCanonicalEnvironment(specResult.spec);
+      if (!canonical) return { error: 'Enable GitHub repository management with hv_spec before planning repository changes.' };
+      if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
+      return this.planRepositoryInfrastructure(project, canonical, specResult, options);
+    }
     if (scope === 'full' && !pendingCredential) {
       const initialization = await planDatabaseFreshInitialization({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
         spec: specResult.spec, revision: specResult.revision, environmentName, options });

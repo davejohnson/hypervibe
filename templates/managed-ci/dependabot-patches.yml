@@ -1,0 +1,82 @@
+# Managed by Hypervibe. Change desired state with hv_spec; manual edits will be reconciled.
+name: Hypervibe / Dependabot patches
+on:
+  schedule:
+    - cron: '43 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+  checks: read
+  statuses: read
+
+jobs:
+  merge:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Merge verified patch updates with passing required checks
+        shell: ruby {0}
+        run: |
+          require 'json'
+          require 'open3'
+          require 'yaml'
+
+          def gh(*args)
+            bytes, status = Open3.capture2('gh', *args)
+            abort "GitHub could not verify the requested operation." unless status.success?
+            JSON.parse(bytes)
+          end
+
+          repo = ENV.fetch('GH_REPO')
+          branch = ENV.fetch('BASE_BRANCH')
+          settings = gh('api', "repos/#{repo}")
+          modes = { 'squash' => 'allow_squash_merge', 'merge' => 'allow_merge_commit', 'rebase' => 'allow_rebase_merge' }
+          method = modes.keys.find { |mode| settings[modes.fetch(mode)] == true }
+          abort 'No permitted merge method.' unless method
+          pages = gh('api', '--paginate', '--slurp', '--method', 'GET', "repos/#{repo}/pulls", '-f', 'state=open', '-f', "base=#{branch}", '-F', 'per_page=100')
+          pages.flatten.each do |entry|
+            next unless entry.dig('user', 'id') == 49699333
+            number = Integer(entry.fetch('number')).to_s
+            endpoint = "repos/#{repo}/pulls/#{number}"
+            pr = gh('api', endpoint)
+            next unless pr['state'] == 'open' && pr['draft'] == false && pr['commits'] == 1 &&
+              pr.dig('user', 'login') == 'dependabot[bot]' && pr.dig('user', 'id') == 49699333 &&
+              pr.dig('head', 'repo', 'id') == settings.fetch('id') && pr.dig('base', 'ref') == branch
+            sha = pr.dig('head', 'sha')
+            commits = gh('api', "#{endpoint}/commits")
+            next unless commits.size == 1 && commits[0]['sha'] == sha && sha.match?(/\A[0-9a-f]{40}\z/)
+            commit = commits[0]
+            next unless commit.dig('author', 'id') == 49699333 && commit.dig('committer', 'id') == 19864447 &&
+              commit.dig('committer', 'login') == 'web-flow' && commit.dig('commit', 'verification', 'verified') == true
+            # A commit author can be attributed by email. Bind the signed revision to GitHub's authenticated push actor.
+            ref = "refs/heads/#{pr.fetch('head').fetch('ref')}"
+            activity = gh('api', '--method', 'GET', "repos/#{repo}/activity", '-H', 'X-GitHub-Api-Version: 2026-03-10',
+              '-f', "ref=#{ref}", '-f', 'direction=desc', '-F', 'per_page=1').first
+            next unless activity && activity['ref'] == ref && activity['after'] == sha &&
+              activity.dig('actor', 'id') == 49699333 && %w[push force_push branch_creation].include?(activity['activity_type'])
+            message = commit.dig('commit', 'message').to_s
+            next unless message.lines.count { |line| line.chomp == '---' } == 1
+            metadata = message[/^---\n(.*?)^\.\.\.\s*(?:Signed-off-by: dependabot\[bot\] <support@github\.com>\s*)?\z/m, 1]
+            updates = metadata && YAML.safe_load(metadata)&.fetch('updated-dependencies', nil)
+            next unless updates.is_a?(Array) && !updates.empty? &&
+              updates.all? { |dep| dep.is_a?(Hash) && dep['update-type'] == 'version-update:semver-patch' }
+            state = gh('pr', 'view', number, '--json', 'mergeStateStatus,headRefOid,baseRefName,reviewDecision')
+            next unless state['headRefOid'] == sha && state['baseRefName'] == branch &&
+              state['mergeStateStatus'] == 'CLEAN' && [nil, '', 'APPROVED'].include?(state['reviewDecision'])
+            # gh returns an error when a repository has no required checks.
+            checks, status = Open3.capture2('gh', 'pr', 'checks', number, '--required', '--json', 'state')
+            next unless status.success?
+            required = JSON.parse(checks)
+            next unless required.is_a?(Array) && !required.empty? && required.all? { |check| check['state'] == 'SUCCESS' }
+            merged = gh('api', '--method', 'PUT', "#{endpoint}/merge", '-f', "sha=#{sha}", '-f', "merge_method=#{method}")
+            abort "GitHub did not confirm merge of ##{number}." unless merged['merged'] == true
+            puts "Merged Dependabot patch ##{number}."
+          end

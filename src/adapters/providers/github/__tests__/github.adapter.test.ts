@@ -23,6 +23,37 @@ afterEach(() => {
 });
 
 describe('GitHub provider inspection', () => {
+  it('changes only merged-branch cleanup and Dependabot security fixes on the selected repository', async () => {
+    const adapter = connectedAdapter();
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response({ delete_branch_on_merge: true }))
+      .mockResolvedValueOnce(response(undefined, 204))
+      .mockResolvedValueOnce(response({ enabled: true, paused: false }))
+      .mockResolvedValueOnce(response({ message: 'Forbidden' }, 403));
+    await adapter.enableMergedBranchCleanup('owner', 'app');
+    await adapter.enableSecurityUpdates('owner', 'app');
+    expect(await adapter.getSecurityUpdatesEnabled('owner', 'app')).toBe(true);
+    await expect(adapter.getSecurityUpdatesEnabled('owner', 'app')).rejects.toThrow();
+    expect(request.mock.calls.map(([url, init]) => [String(url).replace('https://api.github.com', ''), init?.method, init?.body]))
+      .toEqual([
+        ['/repos/owner/app', 'PATCH', '{"delete_branch_on_merge":true}'],
+        ['/repos/owner/app/automated-security-fixes', 'PUT', undefined],
+        ['/repos/owner/app/automated-security-fixes', 'GET', undefined],
+        ['/repos/owner/app/automated-security-fixes', 'GET', undefined],
+      ]);
+  });
+
+  it('distinguishes a fresh CodeQL repository with no analysis from a hidden resource', async () => {
+    const adapter = connectedAdapter();
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response({ message: 'no analysis found' }, 404))
+      .mockResolvedValueOnce(response({ message: 'Not Found' }, 404))
+      .mockResolvedValueOnce(response([{id: 123}]));
+    expect(await adapter.hasCodeQLAnalysis('owner', 'app')).toBe(false);
+    await expect(adapter.hasCodeQLAnalysis('owner', 'app')).rejects.toThrow('Not Found');
+    expect(await adapter.hasCodeQLAnalysis('owner', 'app')).toBe(true);
+  });
+
   it('reports missing branch protection as absent instead of present with null data', async () => {
     // No classic protection and no rulesets: GitHub answers 404 and an empty rule list.
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => String(input).includes('/rules/branches/')

@@ -1,3 +1,4 @@
+import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
 import { ownerTargetSchema, ownerVaultSchema } from '../domain/plan/owner-state.contract.js';
 import { applyOwnerRestore, inspectSelectedOwner } from '../application/owner-workspace.js';
@@ -70,6 +71,7 @@ import {
   type ConnectionBlock,
 } from '../application/apply-plan.js';
 import {
+  githubCanonicalEnvironment,
   planGitHubInfrastructure,
   shouldPlanGitHubInfrastructure,
   unresolvedGitHubCheckRuntimeIssues,
@@ -324,6 +326,13 @@ function projectWithSpecGitRemoteUrl(project: Project, spec: ProjectSpec): Proje
     : project;
 }
 
+function repositoryPlanHint(spec: ProjectSpec): string | undefined {
+  if (githubCanonicalEnvironment(spec) && Object.values(spec.environments).some(isEngineManaged)) {
+    return 'Review GitHub files and settings with hv_plan scope="repository". Use hv_plan without a scope to review cloud infrastructure.';
+  }
+  return undefined;
+}
+
 function commandEnvironment(spec: ProjectSpec, requested: string | undefined): string {
   const explicit = requested?.trim();
   if (explicit) return explicit;
@@ -502,7 +511,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           repositoryRuntime,
           runtimeReview,
           connections: requiredConnectionChecklist(ctx, result.spec, { gitRemoteUrl: project.gitRemoteUrl }),
-        }, { warnings });
+        }, { warnings, hint: repositoryPlanHint(result.spec) });
       }
 
       const specProject = typeof spec.project === 'string' && spec.project.trim()
@@ -566,7 +575,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           && repositoryRuntime.runtime
           ? { ...mergedRecord, runtime: repositoryRuntime.runtime }
           : mergedInput;
-        const candidateSpec = projectSpecSchema.parse(canonicalizeLegacyGitHubSpec(candidateInput));
+        const canonicalInput = canonicalizeLegacyGitHubSpec(candidateInput);
+        const checkout = repositoryMatchesProject ? repositoryRootForProject(projectName) : null;
+        const initialRoot = checkout && repositoryMatchesProjectIdentity(checkout, projectName, newProject?.gitRemoteUrl) ? checkout : null;
+        const initialInput = newProject && !(initialRoot && readRepoSpecFile(initialRoot))
+          ? initialGitHubSettings(canonicalInput, newProject.gitRemoteUrl, initialRoot)
+          : canonicalInput;
+        const candidateSpec = projectSpecSchema.parse(initialInput);
         if (!replace && previousSpec) {
           const patches = asRecord(spec.environments);
           for (const gap of environmentVariableCoverage(candidateSpec).issues) {
@@ -677,9 +692,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           connections,
         },
         {
-          hint: connections.missing.length > 0
+          hint: [repositoryPlanHint(result.spec), connections.missing.length > 0
             ? 'Follow each returned connectionAction with hv_connections. For other missing connections use action="describe" with the provider, project and scope.'
-            : undefined,
+            : undefined].filter(Boolean).join(' ') || undefined,
           warnings,
           next: connections.missing.length > 0 ? ['hv_connections', 'hv_plan'] : ['hv_plan'],
         }
@@ -689,13 +704,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
   commands.register(
     'hv_plan',
-    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="owner-state" reviews private cloud storage and enrollment, or restores a saved checkpoint with intent="restore" after owner inspection. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
+    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="repository" reviews GitHub files and native settings for the project. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="owner-state" reviews private cloud storage and enrollment, or restores a saved checkpoint with intent="restore" after owner inspection. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
     {
       project: projectField,
       env: envField,
       credential: z.string().optional().describe('Declared credential role to review across all aliases and environments.'),
       intent: z.enum(['adopt', 'rotate', 'remove', 'restore']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database. Restore previews a cloud checkpoint for scope=owner-state.'),
-      scope: z.enum(['full', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'owner-state']).optional().describe('Default full. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
+      scope: z.enum(['full', 'repository', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'owner-state']).optional().describe('Default full. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. The default .env.<env> target is prepared for every declared environment; when loading is enabled, policy-selected portable values are synced from repo .env without overwriting target values. Loaded values are encrypted in the stored plan and never returned.'),
@@ -747,7 +762,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const routingSpec = scope === 'backups' || scope === 'owner-state' ? specStore.getForInspection(project) : specStore.get(project);
-      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env) : env?.trim() || 'staging';
+      const repositoryOnly = scope === 'repository';
+      if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
+        return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
+      }
+      const defaultRepoEnv = repositoryOnly && routingSpec ? githubCanonicalEnvironment(routingSpec.spec) : undefined;
+      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env?.trim() || defaultRepoEnv) : env?.trim() || 'staging';
       if (scope === 'owner-state') {
         if (!routingSpec) return commandError('VALIDATION', 'The project has no recorded desired state.');
         const reviewed = await planOwnerState(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment, ownerVault });
@@ -838,13 +858,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (cloudRunEnvironment && retainedExecution && scope === 'infrastructure') {
         return commandError('VALIDATION', 'An acknowledged database task needs observation or cleanup before new infrastructure. Run hv_plan without scope to recover its exact execution.', { next: ['hv_plan'] });
       }
-      if (cloudRunEnvironment && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown' && scope !== 'credentials') {
+      if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown' && scope !== 'credentials') {
         return commandError('VALIDATION', `scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
       }
       // AWS and Azure plan through the engine by default too; their other scopes keep their own planners.
       const otherEngineDefault = !cloudRunEnvironment && isEngineManaged(routingSpec?.spec.environments[routingEnvironment])
         && (scope === undefined || scope === 'full') && !retainedExecutionRecovery;
-      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && scope !== 'credentials' && !retainedExecutionRecovery)) {
+      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery)) {
         const supplied = [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some((value) => value !== undefined);
         if (supplied) return commandError('VALIDATION', scope === 'teardown'
           ? 'OpenTofu teardown planning takes only project, env, scope and deleteFinalSnapshot.'
@@ -920,13 +940,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       const currentSpecResult = specStore.get(project);
       const currentSpec = currentSpecResult?.spec;
-      const plannedEnvironment = currentSpec ? commandEnvironment(currentSpec, env) : env?.trim() || 'staging';
-      if (currentSpec && scope !== 'credentials' && !retainedExecutionRecovery) validateInstalledProviders(currentSpec, plannedEnvironment);
+      const plannedEnvironment = routingEnvironment;
+      if (currentSpec && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery) validateInstalledProviders(currentSpec, plannedEnvironment);
       // Local dotenv preparation is part of the hv_plan contract. Establish
       // its git-safety and filesystem boundary before PlanService persists an
       // executable plan, so an unsafe tracked .env cannot leave an undisclosed
       // authorization record behind.
-      const preparedLocalEnv = currentSpec && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups'
+      const preparedLocalEnv = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups'
         ? ensureProjectLocalEnv({
           source: currentSpecResult?.source,
           projectName: project.name,
@@ -1001,7 +1021,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         : undefined;
       let localEnv: RepoEnvFileWrite | undefined;
       try {
-        localEnv = scope === 'secrets' || scope === 'credentials' ? undefined : mergeLocalEnvWrites(
+        localEnv = repositoryOnly || scope === 'secrets' || scope === 'credentials' ? undefined : mergeLocalEnvWrites(
           preparedLocalEnv,
           ensureProjectLocalEnv({
             source: currentSpecResult?.source,
@@ -1074,7 +1094,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           : `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. If values are already available here, re-run hv_plan with secretRefs mapping each key to env:, dotenv:, file:, or a secret-manager reference. Otherwise confirm who supplies these inputs. Do not paste raw values into chat.`;
         hint += hostedCredentialHint;
       } else if (pending.length === 0) {
-        hint = result.scope === 'credentials'
+        hint = repositoryOnly
+          ? 'The reviewed GitHub files and repository settings are in sync.'
+          : result.scope === 'credentials'
           ? 'The reviewed credential configuration matches or has recorded synchronization. Write-only values, deployment, application operation and revocation still need their own evidence.'
           : result.scope === 'secrets'
           ? 'The selected secrets already match. This does not verify deployment or other environment settings.'
@@ -1122,7 +1144,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(result.backupReadiness ? { backupReadiness: result.backupReadiness } : {}),
           ...(result.emailSenderReadiness ? { emailSenderReadiness: result.emailSenderReadiness } : {}),
           environment: result.environmentName,
-          ...(result.scope !== 'secrets' && plannedEnvironmentSpec && managedDatabaseContract(plannedEnvironmentSpec)
+          ...(!repositoryOnly && result.scope !== 'secrets' && plannedEnvironmentSpec && managedDatabaseContract(plannedEnvironmentSpec)
             ? { managedDatabase: managedDatabaseContract(plannedEnvironmentSpec) }
             : {}),
           specRevision: result.specRevision,
@@ -1733,6 +1755,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const { result, envName } = outcome;
       const appliedScope = asRecord(ctx.repos.runs.findById(planId)?.plan)?.scope;
       const credentialPlan = appliedScope === 'credentials';
+      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"' : 'hv_plan';
       const secretOnly = appliedScope === 'secrets' || credentialPlan;
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
       const pending = result.receipts.filter((r) => r.status === 'pending');
@@ -1765,18 +1788,22 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: credentialPlan && !result.success
             ? `Inspect these credential receipts and resume the same hv_apply planId="${planId}". Retain the frozen replacement; uncertain writes require the explicit retry confirmation identified in the receipt.`
             : skipped.length > 0
-            ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run hv_plan, then hv_apply with confirmActions to execute them.`
+            ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`
             : blockedReceipts.length > 0
-              ? `Apply is blocked by actions that need user/provider intervention: ${blockedReceipts.map((r) => r.actionId).join(', ')}. Inspect receipts, complete the required action, then re-run hv_plan and hv_apply.`
+              ? `Apply is blocked by actions that need user/provider intervention: ${blockedReceipts.map((r) => r.actionId).join(', ')}. Inspect receipts, complete the required action, then re-run ${reviewAgain} and hv_apply.`
               : pending.length > 0
-                ? `Apply has pending provider workflows: ${pending.map((r) => r.actionId).join(', ')}. Re-run hv_plan and hv_apply after they progress.`
+                ? appliedScope === 'repository'
+                  ? 'Review the open GitHub pull request. After it merges, run hv_plan scope="repository" again to review native settings.'
+                  : `Apply has pending provider workflows: ${pending.map((r) => r.actionId).join(', ')}. Re-run hv_plan and hv_apply after they progress.`
             : result.success
               ? secretOnly
                 ? 'The selected secrets are saved. They take effect after the managed CI deployment; select its workflow with hv_ci_status, then use hv_ci_trigger.'
-                : 'Apply complete. Check hv_status to verify convergence.'
+                : appliedScope === 'repository'
+                  ? 'Review the GitHub pull request if one was opened. After its files merge, run hv_plan scope="repository" again to review native settings and verify convergence.'
+                  : 'Apply complete. Check hv_status to verify convergence.'
               : 'Apply failed; compensations ran where registered. Inspect receipts and re-run hv_plan.',
           warnings: outcome.actionScopedWarnings,
-          next: [credentialPlan && !result.success ? 'hv_apply' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
+          next: [credentialPlan && !result.success ? 'hv_apply' : appliedScope === 'repository' ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
         }
       );
     })

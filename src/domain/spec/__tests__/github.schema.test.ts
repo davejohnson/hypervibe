@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { projectSpecSchema } from '../spec.schema.js';
+import { githubSpecSchema, projectSpecSchema } from '../spec.schema.js';
 import { canonicalizeLegacyGitHubSpec } from '../spec.store.js';
 
 function baseSpec(github: Record<string, unknown>) {
@@ -303,5 +303,33 @@ describe('github desired state', () => {
       repository: 'owner/repo',
       collaboration: { pullRequests: { targetBranch: 'trunk' } },
     });
+  });
+});
+
+describe('initial GitHub settings', () => {
+  it('keeps old desired state and generated Dependabot files byte-compatible', async () => {
+    const { compileManagedGitHubFiles } = await import('../../services/github-infrastructure.service.js');
+    const github = githubSpecSchema.parse({ dependencies: { versionUpdates: [{ ecosystem: 'npm' }] } });
+    expect(github.dependencies.autoMergePatches).toBeUndefined();
+    expect(github.collaboration.pullRequests.deleteBranchOnMerge).toBeUndefined();
+    const files = compileManagedGitHubFiles(github);
+    expect(files.find(file => file.path.endsWith('dependabot.yml'))?.content).toBe(
+      '# Managed by Hypervibe. Change desired state with hv_spec; manual edits will be reconciled.\nversion: 2\nupdates:\n  - package-ecosystem: "npm"\n    directory: "/"\n    schedule:\n      interval: "weekly"\n');
+    expect(files.some(file => file.path.includes('dependabot-patches'))).toBe(false);
+  });
+
+  it('respects individual opt-outs, repository opt-out, and other code hosts', async () => {
+    const { initialGitHubSettings } = await import('../initial-github-settings.js');
+    const remote = 'https://github.com/acme/app';
+    const github = { security: { secretScanning: false, codeScanning: false }, dependencies: { alerts: false, autoMergePatches: false, versionUpdates: [] },
+      collaboration: { pullRequests: { deleteBranchOnMerge: false } } };
+    const input = initialGitHubSettings({github}, remote, null) as {github: unknown};
+    expect(githubSpecSchema.parse(input.github)).toMatchObject({
+      ...github, security: { ...github.security, pushProtection: false }, dependencies: { ...github.dependencies, securityUpdates: false },
+    });
+    for (const other of [{github: {enabled: false}}, {devops: {code: {provider: 'gitlab'}}}]) {
+      expect(initialGitHubSettings(other, remote, null)).toBe(other);
+    }
+    expect(initialGitHubSettings({}, 'https://gitlab.com/acme/app', null)).toEqual({});
   });
 });

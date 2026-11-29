@@ -11,13 +11,47 @@ state. A GitHub connection and the `OPENAI_API_KEY` secret are optional: without
 edit/read the spec, inspect local state and history, use the desktop companion,
 and manage every independently connected provider.
 
-GitHub capabilities are opt-in, but ownership is not split after a capability
-is enabled. Hypervibe exclusively owns the files and settings generated for
-that capability and reconciles manual drift. For example, requiring pull
+The project spec selects GitHub capabilities. Hypervibe owns the files and
+settings it generates for each selected capability and reconciles manual drift. For example, requiring pull
 requests means Hypervibe owns the canonical
 `.github/pull_request_template.md`. Disable the capability if the repository
 must own that surface itself. `externalWorkflows` is the deliberate exception:
 those workflows remain read-only inputs to Hypervibe automation.
+
+## Defaults for a new GitHub project
+
+The first `hv_spec` write for a new GitHub project records Dependabot alerts,
+security fixes, and automatic deletion of merged pull request branches.
+Existing project specs keep their saved settings. Set `github.enabled` to
+`false` to opt out of GitHub infrastructure when creating a project.
+With canonical DevOps settings, keep the repository and owning environment
+in `devops`, and put GitHub feature choices in `github`.
+
+The first repository plan proposes weekly updates for recognized root package
+manifests and GitHub Actions when selected. An existing repository-owned
+Dependabot file keeps its schedule. Set `github.dependencies.versionUpdates`
+to choose ecosystems and directories, or use an empty list to omit the file.
+Generated configurations skip major upgrades until
+`github.dependencies.majorVersionUpdates` is set to `true`.
+
+When GitHub Actions is selected, `github.dependencies.autoMergePatches`
+defaults to `true`. The proposed workflow runs daily or on demand. It merges
+single-commit Dependabot patches only after the repository reports a clean,
+review-eligible pull request and at least one successful required check. It
+verifies the signed GitHub commit, Dependabot push activity and current head.
+Branches with no required checks, skipped checks or an outstanding review stay
+open. The workflow uses hosted runner minutes. Publication requires plan
+confirmation and file review. GitHub can suppress follow-on workflows for
+merges performed with the workflow token. Set this option to `false` if your
+release depends on a push workflow. [GitHub workflow trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+
+New projects request `whenAvailable` for secret scanning, push protection and
+CodeQL. Hypervibe checks the live repository visibility and enabled products.
+A private repository needs an already-enabled security product for automatic
+setup. Private CodeQL runs also require plan confirmation. Existing CodeQL
+analyses, custom CodeQL workflows, and unresolved reusable workflows keep
+their existing setup. Plan warnings explain unavailable or unverified scans.
+Use `false` on individual controls to leave their GitHub setting alone.
 
 ## What happens when you apply
 
@@ -174,10 +208,10 @@ diagnosis are staged outside the checked-out repository, so the summary cannot
 become part of the patch. The summary is included in the draft pull request;
 human-facing labels are not tied to one hardcoded model name.
 
-The dependency and security booleans are enable-only controls in this version:
-`true` asks Hypervibe to enable and verify the feature; `false` or omission
-leaves an existing provider setting alone. Hypervibe does not silently disable
-repository security features.
+For native security settings, `true` requests enablement and `false` leaves the
+provider setting alone. Existing specs that omit these controls retain their
+previous behavior. Changing a managed workflow or Dependabot configuration
+produces a reviewable file change.
 
 ## Connect GitHub
 
@@ -309,3 +343,11 @@ The former environment-level `environments.<env>.autofix` runtime repair agent
 has been removed. Existing specs that contain it fail validation with migration
 guidance instead of silently losing intent. Scheduled runtime-error alerts or a
 desktop error inbox can be added later as a separate desired-state capability.
+
+## Daily issue and pull request maintenance
+
+New GitHub Actions projects include `github.backlogReview`. Run `hv_plan scope="repository"` and review the proposed daily workflow and standalone, licensed Hyperteam reviewer. Apply the saved plan to open the repository infrastructure PR. Merging the generated files enables the schedule. Set the field to false to retire the managed files. Existing projects can opt in with `hv_spec`.
+
+The workflow checks current repository evidence, closes completed or obsolete work and applies priority labels to relevant issues and ready pull requests as they age. Each changed item has a reason, an evidence link and an undo instruction. The Actions run records completed changes for the daily email. Optionally configuring the repository Actions secret `HYPERTEAM_ANTHROPIC_API_KEY` allows bounded assessment of repository excerpts through that Anthropic account.
+
+The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/bbb73eeff1299435cdfa507ec2c26fa46d6fbb83). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.
