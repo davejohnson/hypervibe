@@ -17,4 +17,3 @@ export async function googleIapOperator(assertion: string | string[] | undefined
       /^(?:accounts\.google\.com:)?[1-9]\d{0,32}$/.test(identity.sub) && identity.email && !identity.email.endsWith('.gserviceaccount.com')) return identity.sub;
   } catch { /* No caller authority when Google's assertion cannot be verified. */ }
 }
-
