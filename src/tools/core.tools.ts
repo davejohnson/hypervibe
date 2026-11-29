@@ -638,7 +638,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           if (file.spec.ownerState?.enabled && !candidateSpec.ownerState?.enabled && !checkoutOwnerLocator(file.root)) {
             throw new HvError('VALIDATION', 'This checkout has no recovery locator. Keep ownerState enabled when editing settings here so cloud operations continue to use the project’s private records.');
           }
-          writeRepoSpecDocument(candidateSpec, file.root);
+          writeRepoSpecDocument(candidateSpec, file.root, file);
           return commandSuccess({ project: { name: projectName }, revision: null, specSource: checkoutSource, changed,
             environmentVariableCoverage: coverageReport }, { warnings: careWarnings, hint: 'Review and commit the changes to .hypervibe/spec.json on this branch.' });
         }

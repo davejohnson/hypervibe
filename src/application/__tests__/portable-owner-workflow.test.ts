@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { ensureEngineBinary } from '../../adapters/engine/opentofu/install.js';
 import { runTofu, type TofuCommand } from '../../adapters/engine/opentofu/runner.js';
 import { engineStatePaths, ensureEngineStateDirectories, loadOrCreateStatePassphrase, encryptionEnvironment } from '../../adapters/engine/opentofu/workspace.js';
 import { runLocalCommitRelease } from '../engine-release.js';
+import { readRepoSpecFile, writeRepoSpecDocument } from '../../domain/spec/repo-spec-file.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
@@ -62,6 +64,21 @@ it.each([true, false])('reads and edits a feature branch without restoring perso
     expect(edit, edit.error?.message).toMatchObject({ ok: true, data: { revision: null, changed: { environments: ['production'] } } });
     expect(JSON.parse(fs.readFileSync(settings, 'utf8'))).toMatchObject({ ...spec,
       environments: { production: { ...spec.environments.production, envVars: { APP_MODE: 'preview' } } } });
+    const simultaneous = await Promise.all(['FIRST_SETTING', 'SECOND_SETTING'].map(key =>
+      local.call('hv_spec', { project: 'site', spec: { environments: { production: { envVars: { [key]: 'committed' } } } } })));
+    const acceptedKeys = ['FIRST_SETTING', 'SECOND_SETTING'].filter((_, index) => simultaneous[index]!.ok);
+    expect(acceptedKeys.length).toBeGreaterThan(0);
+    const savedEnvironment = JSON.parse(fs.readFileSync(settings, 'utf8')).environments.production.envVars;
+    for (const key of acceptedKeys) expect(savedEnvironment[key], key).toBe('committed');
+    for (const [index, result] of simultaneous.entries()) {
+      if (result.ok) continue;
+      expect(result.error?.message).toMatch(/read the latest settings and retry/i);
+      const key = ['FIRST_SETTING', 'SECOND_SETTING'][index]!;
+      expect((await local.call('hv_spec', { spec: { environments: { production: { envVars: { [key]: 'committed' } } } } })).ok).toBe(true);
+    }
+    expect(JSON.parse(fs.readFileSync(settings, 'utf8')).environments.production.envVars).toMatchObject({
+      APP_MODE: 'preview', FIRST_SETTING: 'committed', SECOND_SETTING: 'committed',
+    });
     const reviewed = fs.readFileSync(settings, 'utf8');
     const wrongCheckout = await local.call('hv_spec', { project: 'unrelated', spec: { project: 'unrelated', environments: {} } });
     expect(wrongCheckout.ok).toBe(false);
@@ -87,6 +104,44 @@ it.each([true, false])('reads and edits a feature branch without restoring perso
       expect((await local.call('hv_spec', {})).error?.message).toContain('is not valid JSON');
     }
     expect(privateVault).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('honors another process publishing the settings and refuses a redirected file', async () => {
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  try {
+    const checkout = folder();
+    execFileSync('git', ['init', '--quiet'], { cwd: checkout });
+    const dir = path.join(checkout, '.hypervibe');
+    fs.mkdirSync(dir);
+    const settings = path.join(dir, 'spec.json');
+    fs.writeFileSync(settings, JSON.stringify({ version: 1, project: 'site', environments: {} }));
+    const original = readRepoSpecFile(checkout)!;
+    const lock = settings + '.lock';
+    const holder = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      fs.writeFileSync(process.argv[1], 'another writer', { flag: 'wx' });
+      process.stdout.write('ready');
+      process.stdin.resume();
+      process.on('exit', () => fs.unlinkSync(process.argv[1]));
+    `, lock]);
+    const finished = once(holder, 'exit');
+    try {
+      await once(holder.stdout, 'data');
+      expect(() => writeRepoSpecDocument(original.spec, checkout, original)).toThrow(/retry your change/i);
+      expect(fs.readFileSync(lock, 'utf8')).toBe('another writer');
+    } finally {
+      holder.stdin.end();
+      await finished;
+    }
+    expect(() => writeRepoSpecDocument(original.spec, checkout, original)).not.toThrow();
+
+    const latest = readRepoSpecFile(checkout)!;
+    const replacement = path.join(checkout, 'other');
+    fs.renameSync(dir, replacement);
+    fs.symlinkSync(replacement, dir, 'dir');
+    expect(() => writeRepoSpecDocument(latest.spec, checkout, latest)).toThrow(/retry your change/i);
+    expect(fs.readdirSync(replacement)).toEqual(['spec.json']);
   } finally { vi.unstubAllEnvs(); }
 });
 

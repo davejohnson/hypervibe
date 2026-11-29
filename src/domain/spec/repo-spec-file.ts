@@ -1,5 +1,6 @@
-import { randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { HvError } from '../../application/results.js';
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
@@ -23,6 +24,9 @@ export interface RepoSpecFile {
   /** Original JSON document, retained for release-contract hashing. */
   document: unknown;
   spec: ProjectSpec;
+  /** Checkout edits compare these immediately before publishing a replacement. */
+  sourceHash: string;
+  realPath: string;
 }
 
 export interface RepoSpecWrite {
@@ -167,9 +171,11 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
   }
 
   const specPath = repoSpecPath(root);
-  let raw: string;
+  let raw: Buffer;
+  let realPath: string;
   try {
-    raw = readFileSync(specPath, 'utf8');
+    realPath = realpathSync(specPath);
+    raw = readFileSync(realPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
       return null;
@@ -179,7 +185,7 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
   }
   let document: unknown;
   try {
-    document = JSON.parse(raw);
+    document = JSON.parse(raw.toString('utf8'));
   } catch {
     throw new Error(`${specPath} is not valid JSON. Fix the file (or intentionally delete it to fall back to the local spec) and retry.`);
   }
@@ -191,7 +197,8 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
       .join('; ');
     throw new Error(`${specPath} does not match the project spec schema: ${issues}. Fix the file (or delete it to fall back to the local spec) and retry.`);
   }
-  return { root, path: specPath, document, spec: parsed.data };
+  const sourceHash = createHash('sha256').update(raw).digest('hex');
+  return { root, path: specPath, document, spec: parsed.data, sourceHash, realPath };
 }
 
 export function writePreflightedRepoSpecFile(
@@ -231,22 +238,50 @@ export function writePreflightedRepoSpecFile(
   };
 }
 
-export function writeRepoSpecDocument(spec: ProjectSpec, root: string): string {
-  const dir = path.join(root, HYPERVIBE_DIR);
-  mkdirSync(dir, { recursive: true });
+/** Use the staged file as the exclusive publication lock shared by writers in different processes. */
+export function writeRepoSpecDocument(spec: ProjectSpec, root: string, original?: RepoSpecFile): string {
   const specPath = repoSpecPath(root);
-  const stagedSpecPath = path.join(dir, `.${SPEC_FILE}.${process.pid}.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(stagedSpecPath, `${JSON.stringify(spec, null, 2)}\n`, {
-      encoding: 'utf8',
-      flag: 'wx',
-      mode: 0o644,
-    });
-    renameSync(stagedSpecPath, specPath);
-  } finally {
-    rmSync(stagedSpecPath, { force: true });
+  const dir = path.dirname(specPath);
+  const changed = () => new HvError('VALIDATION', 'The checked-out settings changed before this edit was saved. Read the latest settings and retry your change.');
+  if (original) {
+    if (original.path !== specPath || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()
+      || realpathSync(dir) !== path.dirname(original.realPath)) throw changed();
+  } else {
+    mkdirSync(dir, { recursive: true });
   }
 
+  const lock = specPath + '.lock';
+  let fd;
+  try { fd = openSync(lock, 'wx', 0o644); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new HvError('VALIDATION', 'Another edit is being saved in this checkout. Read the latest settings and retry your change.');
+    }
+    throw error;
+  }
+  const own = fstatSync(fd);
+  const ownsLock = () => {
+    const current = lstatSync(lock, { throwIfNoEntry: false });
+    return current?.dev === own.dev && current.ino === own.ino;
+  };
+  try {
+    writeFileSync(fd, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
+    if (original) {
+      let unchanged = false;
+      try {
+        unchanged = lstatSync(dir).isDirectory() && lstatSync(specPath).isFile() && realpathSync(specPath) === original.realPath
+          && createHash('sha256').update(readFileSync(specPath)).digest('hex') === original.sourceHash;
+      } catch { /* A removed or unreadable source also needs a fresh edit. */ }
+      if (!unchanged) throw changed();
+    }
+    if (!ownsLock()) throw changed();
+    renameSync(lock, specPath);
+  } catch (error) {
+    if (ownsLock()) rmSync(lock);
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
   return specPath;
 }
 
