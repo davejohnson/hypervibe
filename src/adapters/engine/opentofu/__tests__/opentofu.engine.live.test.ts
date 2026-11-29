@@ -534,9 +534,12 @@ describe('OpenTofu engine (real binary, no cloud writes)', () => {
   }, 300_000);
 
   it('refuses to mint a new key for existing state', () => {
-    fs.renameSync(paths.passphraseFile, `${paths.passphraseFile}.bak`);
-    expect(() => loadOrCreateStatePassphrase(paths, cipher)).toThrow(/Restore passphrase\.enc/);
-    fs.renameSync(`${paths.passphraseFile}.bak`, paths.passphraseFile);
+    const existing = engineStatePaths({ ...state, environment: 'missing-key' }, dataDir);
+    fs.mkdirSync(existing.root, { recursive: true });
+    fs.writeFileSync(existing.statePath, 'existing state');
+    expect(() => loadOrCreateStatePassphrase(existing, cipher)).toThrow(/original passphrase\.enc/);
+    expect(fs.existsSync(existing.passphraseFile)).toBe(false);
+    expect(fs.readFileSync(existing.statePath, 'utf8')).toBe('existing state');
   });
 
   it('recovers only the reviewed, protected resource after a failed create', async () => {
