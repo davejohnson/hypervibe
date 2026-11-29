@@ -272,7 +272,7 @@ function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServic
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-function engineKey(logicalName: string): string {
+export function engineKey(logicalName: string): string {
   const key = logicalName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
   if (!/^[a-z_][a-z0-9_]*$/.test(key)) throw new Error(`Service name ${logicalName} cannot be used as an engine address.`);
   return key;

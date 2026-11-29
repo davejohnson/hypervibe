@@ -12,6 +12,9 @@ import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.j
 import '../../adapters/providers/github/github.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
+import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
+import * as sharedEngine from '../engine-shared.js';
 import { createCommandContext } from '../context.js';
 import { releaseGcpEngineServices } from '../infrastructure-engine.js';
 import { formatCommandResult } from '../presentation.js';
@@ -44,7 +47,7 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
   const project = ctx.repos.projects.create({ name: 'remote-release', defaultPlatform: 'cloudrun', gitRemoteUrl: 'https://github.com/owner/app.git' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
   ctx.repos.environments.updatePlatformBindings(environment.id, { projectId: 'demo-project', environmentId: 'us-central1',
-    engine: { kind: 'opentofu' }, services: { web: { serviceId: 'web-staging' } } });
+    engine: { kind: 'opentofu' }, services: { web: { serviceId: 'web-staging', resourceUid: 'original-web' } } });
   const connections = new ConnectionRepository();
   const connection = connections.create({ provider: 'cloudrun', scope: 'owner/app', credentialsEncrypted: getSecretStore().encryptObject({
     projectId: 'demo-project', runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com',
@@ -147,6 +150,42 @@ describe('GCP release without a local checkout', () => {
       expect(f.uploadBuild).toHaveBeenCalledOnce();
     } finally { vi.unstubAllEnvs(); }
   });
+  it('stops before build when an older binding has no UID and a same-name service belongs to another environment', async () => {
+    const f = fixture('owner/app');
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { services: { web: { serviceId: 'web-staging', url: 'https://old.example' } } });
+    const original = f.fetch.getMockImplementation()!;
+    f.fetch.mockImplementation(async (url, init) => url.endsWith('/services/web-staging')
+      ? Response.json({ name: 'projects/demo-project/locations/us-central1/services/web-staging', uid: 'replacement', etag: 'latest',
+          labels: { 'managed-by': 'hypervibe', 'hv-service': 'web', 'hv-environment': 'another-environment' } })
+      : original(url, init));
+    expect(await f.release()).toHaveProperty('blocked');
+    expect(f.uploadBuild).not.toHaveBeenCalled();
+  });
+
+  it('recovers a legacy binding only from the retained state for its exact resource', async () => {
+    const f = fixture('owner/app');
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { services: { web: { serviceId: 'web-staging' } } });
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    try {
+      const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: env.id, partition: 'environment' });
+      mkdirSync(paths.root, { recursive: true }); writeFileSync(paths.statePath, 'synthetic fixture');
+      const tofu = Object.create(OpenTofuEngine.prototype) as OpenTofuEngine;
+      vi.spyOn(sharedEngine, 'openTofuEngine').mockResolvedValue(tofu);
+      const values = { id: 'projects/another-project/locations/us-central1/services/web-staging', uid: 'original-web' };
+      vi.spyOn(tofu, 'inspectState').mockImplementation(async input => ({ ok: true, present: true, value: input.project({
+        values: { root_module: { resources: [{ address: 'google_cloud_run_v2_service.web', type: 'google_cloud_run_v2_service', mode: 'managed', values }] } }
+      }) }));
+      expect(await f.release()).toHaveProperty('blocked');
+      expect(f.uploadBuild).not.toHaveBeenCalled();
+      values.id = 'projects/demo-project/locations/us-central1/services/web-staging';
+      expect(await f.release()).not.toHaveProperty('blocked');
+      expect(f.uploadBuild).toHaveBeenCalledOnce();
+      expect(f.ctx.repos.environments.findById(env.id)?.platformBindings.services).toMatchObject({ web: { resourceUid: 'original-web' } });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('authenticates GitHub once, freezes the commit, and uploads its archive without giving the token to the build', async () => {
     const f = fixture('owner/app');
     const result = await f.release();
@@ -211,8 +250,8 @@ describe('Google release command results and logs', () => {
   function setup(outcome: 'success' | 'failure' | 'unknown' = 'success', httpStatus = 200) {
     const f = fixture('owner/app', true, privateKey);
     const environment = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
-    const bindings = { projectId, environmentId: region, engine: { kind: 'opentofu', releaseJob: job },
-      services: { web: { serviceId: 'web-staging' }, 'release-command': { serviceId: 'a-real-service' } } };
+    const bindings = { projectId, environmentId: region, engine: { kind: 'opentofu', releaseJob: job, releaseJobIdentity: { resourceUid: 'original-job' } },
+      services: { web: { serviceId: 'web-staging', resourceUid: 'original-web' }, 'release-command': { serviceId: 'a-real-service' } } };
     f.ctx.repos.environments.updatePlatformBindings(environment.id, bindings);
     f.spec.environments.staging!.hosting.region = region;
     f.spec.environments.staging!.migrations = { mode: 'releaseCommand', command: 'npm run migrate' };
