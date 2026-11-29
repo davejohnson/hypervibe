@@ -93,7 +93,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         case 'needs_confirmation':
           return commandSuccess(result, {
             hint: `Show these changes and the estimated monthly cost in plain language. After the user approves, call hv_launch again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`,
-            agentInstruction: { action: 'ask_user', message: 'Summarize what will be created or deleted and the estimated cost, and ask for approval. Do not approve on the user\'s behalf.' },
+            agentInstruction: { action: 'ask_user', message: 'Explain the resource changes, any changes to access or declared secret recipients, and the estimated cost. Wait for the owner to approve before continuing.' },
             next: ['hv_launch'],
           });
         case 'pending':

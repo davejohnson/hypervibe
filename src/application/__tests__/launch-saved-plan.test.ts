@@ -7,7 +7,10 @@ import * as reviewService from '../local-review-service.js';
 import { formatCommandResult } from '../presentation.js';
 import { browserApprovedRunActions } from '../browser-approved-run.js';
 import { registerHvDevxTools } from '../../tools/hv-devx.tools.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { configurationDigest, engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
+import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +32,12 @@ import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.j
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
+import { recordEnginePlan } from '../engine-shared.js';
+import { runCli } from '../../interfaces/cli/run.js';
+import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 let directory: string;
 beforeEach(() => {
@@ -199,7 +208,73 @@ describe('launch exact saved-plan approval', () => {
     const f = fixture(); const reviewed = f.saved('reviewed changes'); f.plan.mockResolvedValue(reviewed);
     const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true, data: { status: 'needs_confirmation', planId: reviewed.planRunId, confirmActions: reviewed.confirmActions } });
+    expect(result.data).not.toHaveProperty('accessChanges');
     expect(f.apply).not.toHaveBeenCalled();
+  });
+
+  // The common cloud journey requires reviewing permissions before launch. The
+  // provider plan is supplied offline; history, command and both transports are real.
+  it('shows the proposed public audience and changed secret recipients before launch approval', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'hypervibe.db')).migrate();
+    vi.spyOn(reviewService, 'currentLocalReviewOrigin').mockResolvedValue('http://127.0.0.1:47832/v/test-profile');
+    const f = fixture({ API_KEY: { principal: 'owner', environments: ['staging'], services: ['web'] } });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    const applied = f.saved('Original setup');
+    const previous = f.ctx.repos.runs.reserveApply({ projectId: f.project.id, environmentId: env.id,
+      environmentName: env.name, specRevision: 1, planRunId: applied.planRunId });
+    if (!previous.reserved) throw new Error('Expected a new apply');
+    f.ctx.repos.runs.updateStatus(previous.run.id, 'succeeded');
+    new ProjectSpecRepository().insert(f.project.id, 2, projectSpecSchema.parse({ ...f.spec,
+      environments: { staging: { ...f.spec.environments.staging, services: { web: {}, reports: {} } } },
+      secrets: { API_KEY: { ...f.spec.secrets.API_KEY, services: ['reports', 'web'] } } }));
+    const publicMember = { field: 'google_cloud_run_v2_service_iam_member.web_public.member',
+      from: 'any authenticated Google identity', to: 'anyone on the internet' };
+    const unchanged = { field: 'google_cloud_run_v2_service_iam_member.web_public.role',
+      from: 'permission to invoke this service', to: 'permission to invoke this service' };
+    const state = { provider: 'gcp' as const, projectId: f.project.id, environmentId: env.id, partition: 'environment' as const };
+    const folder = engineStatePaths(state, directory).plans;
+    const config = { files: {}, resources: {} };
+    const planBytes = Buffer.from('synthetic plan');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, 'cloud-plan.config.json'), JSON.stringify(config));
+    writeFileSync(path.join(folder, 'cloud-plan.tfplan'), planBytes);
+    const engineSegment = { id: 'opentofu:cloud-plan', engine: 'opentofu', engineVersion: OPENTOFU_VERSION,
+      planDigest: createHash('sha256').update(planBytes).digest('hex'), configurationDigest: configurationDigest(config),
+      addresses: ['google_cloud_run_v2_service_iam_member.web_public'] };
+    const plan = recordEnginePlan({ projectId: f.project.id, environmentId: env.id, environmentName: env.name,
+      specRevision: 2, warnings: [], engine: { planId: 'cloud-plan', state }, actions: [{
+        id: 'service:web', type: 'update', resource: { kind: 'service', provider: 'gcp', name: 'web' },
+        verified: true, requiresConfirm: true, reason: 'Update the service.', metadata: { engineSegment, access: [
+          publicMember, unchanged, { ...publicMember, to: 'private-provider-value' }] } }] });
+    f.plan.mockResolvedValue(plan);
+    const server = new McpServer({ name: 'launch', version: '1' });
+    registerCommandRegistry(server, f.commands);
+    const client = new Client({ name: 'launch-test', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const mcp = await client.callTool({ name: 'hv_launch', arguments: { project: f.project.name, env: env.name } });
+      let cli = '';
+      expect(await runCli(['launch', '--project', f.project.name, '--env', env.name], { registry: f.commands,
+        initialize: false, io: { writeOut: text => { cli += text; }, writeErr: () => {}, readStdin: async () => '',
+          confirm: async () => false, stdinIsTTY: false } })).toBe(0);
+      for (const output of [cli, JSON.stringify(mcp.content)]) {
+        expect(output).toContain('any authenticated Google identity');
+        expect(output).toContain('anyone on the internet');
+        expect(output).toContain('API_KEY');
+        expect(output).toMatch(/declared.*reports|reports.*declared/i);
+        expect(output).not.toMatch(/permission to invoke this service|private-provider-value|effectiveDatabaseGrants/);
+      }
+      expect(mcp.structuredContent).toMatchObject({ ok: true, agentInstruction: {
+        action: 'ask_user', message: expect.stringContaining('access') }, data: { status: 'needs_confirmation',
+        reviewStatus: 'Awaiting approval', planId: plan.planRunId, confirmActions: ['service:web'], accessChanges: {
+          plannedControls: [{ resource: 'web', ...publicMember }],
+          secretReaderChangesSinceAppliedSpec: [{ name: 'API_KEY', previous: ['web'], current: ['reports', 'web'] }] } } });
+      expect(JSON.stringify(mcp.structuredContent)).not.toContain('private-provider-value');
+      expect(f.apply).not.toHaveBeenCalled();
+    } finally { await client.close(); await server.close(); }
   });
 
   it('applies the saved artifact before planning again even when a new plan has the same action id', async () => {

@@ -7,6 +7,7 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, collectOutsideKeys } from './engine-secrets.js';
+import { accessChangesForApproval, ownerAccessReview } from './owner-access-review.js';
 import { isNetworkError } from '../utils/fetch-retry.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec, EnvironmentSpec } from '../domain/spec/spec.schema.js';
@@ -67,6 +68,7 @@ export type LaunchResult =
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
   | { status: 'needs_connection'; provider: string; url?: string; message: string }
   | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[] }
+    & ReturnType<typeof accessChangesForApproval>
   | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
   /** Returned only when a caller asked to stop after a phase (for example migration). */
@@ -321,6 +323,8 @@ async function runLaunch(ctx: CommandContext, params: {
       return {
         status: 'needs_confirmation',
         planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId),
+        ...accessChangesForApproval(ownerAccessReview(ctx, params.project.id,
+          ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName), params.spec, params.environmentName, pending)),
         confirmActions: tokens,
         changes: pending.map(summarize),
         estimatedMonthlyCost: environmentSpec.hosting.provider === 'azure' ? estimateAzureMonthlyCost(environmentSpec)
