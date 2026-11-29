@@ -557,11 +557,16 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let changed: { fields: string[]; environments: string[] };
       let careWarnings: string[] = [];
       let coverageReport: EnvironmentVariableCoverageReport = { complete: true, issues: [] };
-      try {
-        const projectName = file?.spec.project ?? project?.name ?? newProject!.name;
+      const selectedSettings = () => {
+        if (file) return { projectName: file.spec.project, previousSpec: file.spec, baseSpec: file.spec };
+        const projectName = project?.name ?? newProject!.name;
         // Replacing the setup outright is never refused for the checkout holding an older copy of it: this is the way out of that refusal.
-        const previousSpec = file?.spec ?? (project ? specStore.preview(project, replace ? 'use-saved' : 'refuse') : null);
+        const previousSpec = project ? specStore.preview(project, replace ? 'use-saved' : 'refuse') : null;
         const baseSpec = previousSpec ?? { version: 1 as const, project: projectName, environments: {} };
+        return { projectName, previousSpec, baseSpec };
+      };
+      try {
+        const { projectName, previousSpec, baseSpec } = selectedSettings();
         const mergedInput = replace
           ? {
             version: 1,

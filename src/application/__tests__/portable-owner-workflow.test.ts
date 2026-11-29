@@ -123,7 +123,6 @@ it('honors another process publishing the settings and refuses a redirected file
       fs.writeFileSync(process.argv[1], 'another writer', { flag: 'wx' });
       process.stdout.write('ready');
       process.stdin.resume();
-      process.on('exit', () => fs.unlinkSync(process.argv[1]));
     `, lock]);
     const finished = once(holder, 'exit');
     try {
@@ -134,6 +133,8 @@ it('honors another process publishing the settings and refuses a redirected file
       holder.stdin.end();
       await finished;
     }
+    expect(() => writeRepoSpecDocument(original.spec, checkout, original)).toThrow(/move the lock file aside/i);
+    fs.renameSync(lock, path.join(checkout, 'interrupted-save'));
     expect(() => writeRepoSpecDocument(original.spec, checkout, original)).not.toThrow();
 
     const latest = readRepoSpecFile(checkout)!;

@@ -255,7 +255,7 @@ export function writeRepoSpecDocument(spec: ProjectSpec, root: string, original?
   try { fd = openSync(lock, 'wx', 0o644); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new HvError('VALIDATION', 'Another edit is being saved in this checkout. Read the latest settings and retry your change.');
+      throw new HvError('VALIDATION', 'A settings save holds .hypervibe/spec.json.lock. Wait for it to finish. If an interrupted save left the lock behind, confirm that no settings save is running and move the lock file aside. Read the latest settings and retry your change.');
     }
     throw error;
   }
