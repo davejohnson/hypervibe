@@ -39,7 +39,7 @@ import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { iamDatabaseUser, reviewDedicatedBackupPlan } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
-import { gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
+import { gcpDatabaseRecoverySource, gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
 import { googleSharedDatabaseCloud, sharedDatabase, type SharedDatabaseEngine } from './shared-database/index.js';
 import { imageRepositoryConfiguration, imageRepositoryState, observeImageRepository } from '../adapters/providers/gcp/gcp-image-repository.js';
 import { execFile } from 'child_process';
@@ -1123,10 +1123,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const databaseBlocker = gcpDatabasePlanBlocker(context.gcpProjectId, engineBinding, context.environment.id);
   if (databaseBlocker) return { blocked: [databaseBlocker] };
   const restorePoint = databaseSpec?.restoreCopy;
-  const recoverySource = restorePoint && gcpDatabaseLocation(context.gcpProjectId, engineBinding);
-  if (restorePoint && (!recoverySource || recoverySource.gcpProjectId !== context.gcpProjectId
-    || !/^[a-z][a-z0-9-]*$/.test(recoverySource.instanceName) || (recoverySource.region && recoverySource.region !== context.region)
-    || engineBinding.database?.allocation === 'started' || engineBinding.database?.move || engineBinding.database?.moveTo)) {
+  const recoverySource = restorePoint && gcpDatabaseRecoverySource({ projectId: project.id, cloudProject: context.gcpProjectId,
+    region: context.region, environmentId: context.environment.id }, engineBinding);
+  if (restorePoint && !recoverySource) {
     return { blocked: ['Restore a copy from an existing Cloud SQL database bound to this environment. Finish any database move first.'] };
   }
   const databaseSecretId = engineSecretId(environmentName, ENGINE_DATABASE_URL_KEY);
@@ -1366,7 +1365,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     adopt: { ...adopt, secrets: adoptSecrets },
     ...(restorePoint && recoverySource ? { recoveryCopy: { source: `${context.gcpProjectId}:${context.region}:${recoverySource.instanceName}`,
       database: recoverySource.databaseName, point: restorePoint,
-      owner: gcpDatabaseOnSharedServer(engineBinding) ? { tag: 'hv-shared-database', value: project.id.toLowerCase() } : { tag: 'hv-environment', value: context.environment.id.toLowerCase() } } } : {}),
+      owner: recoverySource.owner } } : {}),
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,
     ...input,
