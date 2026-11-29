@@ -2289,10 +2289,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
 }));
 
-export const projectSpecSchema = z.object({
+export const currentProjectSpecSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
-  ownerState: z.object({ enabled: z.literal(true) }).strict().optional().describe('Keep this project’s private management records in an approved cloud owner vault.'),
   gitRemoteUrl: z.string().min(1).optional(),
   projectCare: z.object({
     runtimeObservation: z.boolean(),
@@ -2838,6 +2837,15 @@ export const projectSpecSchema = z.object({
     }
   }
 });
+
+// Older repositories and locally saved revisions can still contain the retired option.
+export const projectSpecSchema = z.preprocess((saved) => {
+  if (!saved || typeof saved !== 'object' || !('ownerState' in saved)) return saved;
+  const { ownerState, ...project } = saved;
+  if (ownerState && typeof ownerState === 'object' && 'enabled' in ownerState
+    && ownerState.enabled === true && Object.keys(ownerState).length === 1) return project;
+  return saved;
+}, currentProjectSpecSchema);
 
 export type ServiceSpec = z.infer<typeof serviceSpecSchema>;
 export type ProjectRuntimeSpec = z.infer<typeof projectRuntimeSpecSchema>;
