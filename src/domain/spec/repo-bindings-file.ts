@@ -1,5 +1,7 @@
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
+import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { serviceInstanceIntentsSchema } from '../ports/service-instance.port.js';
 import { serviceInstanceHistory, serviceInstanceIntentFingerprint } from '../services/service-instance-recovery.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
@@ -7,6 +9,7 @@ import { reconcileRuntimeObservationWorkflow } from '../services/runtime-observa
 import { runtimeObservationIntent, runtimeObserverSchema } from './runtime-observation.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
 import type { Environment } from '../entities/environment.entity.js';
+import type { EnvironmentSpec } from './spec.schema.js';
 import type { Project } from '../entities/project.entity.js';
 import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity, repoSpecEnabled } from './repo-spec-file.js';
 import { withStorageInstanceScopes } from '../services/storage-instance-identity.js';
@@ -439,6 +442,48 @@ export function readRepoBindingsFile(projectName?: string, startDir = primaryWor
   return { path: file, document };
 }
 
+/**
+ * A changed export may replace recorded bindings when it is committed and descends
+ * from the version this device has. Inspect only the local history of this file.
+ */
+export function committedBindingsAdvance(
+  file: { path: string; document: RepoBindingsFile },
+  recorded: Map<string, Record<string, unknown>>,
+): boolean {
+  const cwd = path.dirname(path.dirname(file.path));
+  const relative = `${HYPERVIBE_DIR}/${BINDINGS_FILE}`;
+  const deadline = Date.now() + 5_000;
+  const git = (args: string[]) => {
+    const remaining = deadline - Date.now();
+    if (remaining < 1) throw new Error('Local binding history could not be read in time.');
+    return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: remaining, maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' } });
+  };
+  const documentAt = (revision: string) =>
+    parseDocument(JSON.parse(git(['show', `${revision}:${relative}`])), file.path, file.document.project);
+  try {
+    // Compare the parsed documents so ordinary changes in formatting have no effect.
+    const head = git(['rev-parse', '--verify', 'HEAD']).trim();
+    if (!isDeepStrictEqual(documentAt(head), file.document)) return false;
+    const revisions = git(['log', '--first-parent', '--format=%H', head, '--', relative]).trim().split('\n');
+    for (const revision of revisions.slice(1)) {
+      const previous = documentAt(revision);
+      if ([...recorded].every(([name, bindings]) =>
+        isDeepStrictEqual(previous.environments[name]?.platformBindings, bindings))) return true;
+    }
+  } catch { /* Missing or incomplete local history cannot establish an update. */ }
+  return false;
+}
+
+export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {
+  const projected = presentStorageInstanceScopes(sanitizePlatformBindings(environment.platformBindings));
+  if (Object.keys(projected).length && backups?.mode === 'daily' && backups.runnerImage) {
+    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
+    projected.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
+  }
+  return projected;
+}
+
 export function writeRepoBindingsForEnvironment(project: Project, environment: Environment, startDir = primaryWorkspaceDirectory(),
   loadComponents?: () => Component[]): string | null {
   if (!repoSpecEnabled()) {
@@ -476,14 +521,7 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
   } else if (spec && (previousObserver || binding === null) && (!observation || !hasWorkloads) && !binding) {
     reconcileRuntimeObservationWorkflow(root, environment.name);
   }
-  const platformBindings = presentStorageInstanceScopes(
-    sanitizePlatformBindings(environment.platformBindings)
-  );
-  const backupPolicy = spec?.environments[environment.name]?.backups;
-  if (Object.keys(platformBindings).length && backupPolicy?.mode === 'daily' && backupPolicy.runnerImage) {
-    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
-    platformBindings.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
-  }
+  const platformBindings = publicPlatformBindings(environment, spec?.environments[environment.name]?.backups, loadComponents);
   if (Object.keys(platformBindings).length === 0) {
     delete current.environments[environment.name];
   } else {

@@ -11,7 +11,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
@@ -212,72 +211,76 @@ describe('a command that plans or changes things, in a checkout that is behind',
   }, 60_000);
 });
 
-describe('an older copy of a file never replaces what Hypervibe has saved since', () => {
-  it('refuses a setup file that matches an earlier saved revision, changing neither the saved setup nor the file; a file with new content is still taken in', async () => {
+describe('repository setup and recorded provider bindings', () => {
+  it('reads a committed Git revert as desired state and lets a teammate edit it normally', async () => {
     const { current } = repositories(0);
     process.chdir(current);
     const ctx = createCommandContext();
     const project = ctx.repos.projects.create({ name: 'app', defaultPlatform: 'railway' });
     const store = new SpecStore();
     const file = path.join(current, '.hypervibe/spec.json');
-    const first = store.replace(project, specOf('app', ['api']));
-    const older = readFileSync(file, 'utf8');
+    store.replace(project, specOf('app', ['api']));
+    git(current, 'add', '.hypervibe/spec.json');
+    git(current, 'commit', '--allow-empty', '-qm', 'record normalized setup');
     const second = store.replace(project, specOf('app', ['api', 'worker']));
-    expect(second.revision).toBe(first.revision + 1);
-    // As a checkout that was never updated has it: the file Hypervibe wrote one revision ago.
-    writeFileSync(file, older);
-    expect(() => store.get(project)).toThrow(/older copy of this project's setup.*revision 1.*now revision 2/s);
-    expect(() => store.merge(project, { environments: {} })).toThrow(/older copy of this project's setup/);
-    expect(new ProjectSpecRepository().findLatest(project.id)!.revision).toBe(second.revision);
-    expect(Object.keys((new ProjectSpecRepository().findLatest(project.id)!.document as ReturnType<typeof specOf>).environments.staging.services)).toEqual(['api', 'worker']);
-    expect(readFileSync(file, 'utf8')).toBe(older);
-
-    // The way out the refusal names works, through the real hv_spec command: saving a setup outright is the person's decision.
-    const registry = createCommandRegistry(ctx);
-    const merged = await registry.execute('hv_spec', { project: 'app', spec: { environments: { staging: { services: { extra: { startCommand: 'npm start' } } } } } });
-    expect(merged.ok).toBe(false);
-    expect(JSON.stringify(merged)).toContain('older copy of this project');
-    const back = await registry.execute('hv_spec', { project: 'app', replace: true, spec: specOf('app', ['api']) });
-    expect(back.ok, JSON.stringify(back)).toBe(true);
-    expect(new ProjectSpecRepository().findLatest(project.id)!.revision).toBe(second.revision + 1);
-    expect(Object.keys((JSON.parse(readFileSync(file, 'utf8')) as ReturnType<typeof specOf>).environments.staging.services)).toEqual(['api']);
+    git(current, 'add', '.hypervibe/spec.json');
+    git(current, 'commit', '-qm', 'add worker');
+    git(current, 'revert', '--no-edit', 'HEAD');
+    git(current, 'push', '--quiet');
+    expect(Object.keys(store.preview(project)!.environments.staging!.services)).toEqual(['api']);
     expect(store.get(project)!.revision).toBe(second.revision + 1);
+    const edited = await createCommandRegistry(ctx).execute('hv_spec', { project: 'app', spec: {
+      environments: { staging: { services: { extra: { startCommand: 'npm start' } } } },
+    } });
+    expect(edited.ok, JSON.stringify(edited)).toBe(true);
+    expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).environments.staging.services)).toEqual(['api', 'extra']);
+  });
 
-    // Content Hypervibe has never saved (pulled from elsewhere, or edited by hand) is new, and is taken in as before.
-    writeFileSync(file, `${JSON.stringify(specOf('app', ['api', 'worker', 'cron']), null, 2)}\n`);
-    const adopted = store.get(project)!;
-    expect(adopted).toMatchObject({ adopted: true, revision: second.revision + 2 });
-    expect(Object.keys(adopted.spec.environments.staging!.services)).toEqual(['api', 'worker', 'cron']);
-  }, 60_000);
-
-  it('refuses a bindings file last written before the saved bindings changed, changing neither; a file written after is still taken in', () => {
+  it('never uses a touched stale export to replace provider identities or recreate another environment', () => {
     const { current } = repositories(0);
     process.chdir(current);
     const ctx = createCommandContext();
     const project = ctx.repos.projects.create({ name: 'app', defaultPlatform: 'railway' });
-    new SpecStore().replace(project, specOf('app', ['api']));
-    const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: { projectId: 'railway-old', services: { api: { serviceId: 'svc-1' } } } });
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: {
+      projectId: 'existing', services: { api: { serviceId: 'svc-current' } },
+    } });
     const file = path.join(current, '.hypervibe/bindings.json');
-    const older = readFileSync(file, 'utf8');
-    ctx.repos.environments.updatePlatformBindings(environment.id, { projectId: 'railway-new' });
-    const saved = ctx.repos.environments.findById(environment.id)!;
-    // As a checkout that was never updated has it: the older file, last written before the saved bindings changed. It
-    // also still lists an environment the saved state no longer has, ahead of the one that shows the file is stale.
-    const withGone = JSON.parse(older) as { environments: Record<string, unknown> };
-    writeFileSync(file, `${JSON.stringify({ ...withGone, environments: { gone: { platformBindings: { projectId: 'railway-gone' } }, ...withGone.environments } }, null, 2)}\n`);
-    const olderFile = readFileSync(file, 'utf8');
-    const before = new Date(saved.updatedAt.getTime() - 60_000);
-    utimesSync(file, before, before);
-    expect(() => ctx.resolveProject({ project: 'app' })).toThrow(/bindings\.json is older than the bindings Hypervibe has saved for staging/);
-    expect(ctx.repos.environments.findById(environment.id)!.platformBindings).toEqual(saved.platformBindings);
-    expect(readFileSync(file, 'utf8')).toBe(olderFile);
-    // Nothing of the stale file was taken in before it was found stale: no environment was brought back from it.
-    expect(ctx.repos.environments.findByProjectAndName(project.id, 'gone')).toBeNull();
+    const stale = { version: 1, project: 'app', environments: {
+      gone: { platformBindings: { projectId: 'gone' } },
+      staging: { platformBindings: { projectId: 'existing', services: { api: { serviceId: 'svc-old' } } } },
+    } };
+    writeFileSync(file, JSON.stringify(stale));
+    for (const time of [env.updatedAt.getTime() + 60_000, env.updatedAt.getTime() - 60_000]) {
+      utimesSync(file, new Date(time), new Date(time));
+      expect(() => ctx.resolveProject({ project: project.id })).toThrow(/bindings.*conflict|conflict.*bindings/i);
+      expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(env.platformBindings);
+      expect(ctx.repos.environments.findByProjectAndName(project.id, 'gone')).toBeNull();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(stale);
+    }
+  });
 
-    // The same content in a file written after the saved bindings changed (a pull, an edit) is taken in as before.
-    const after = new Date(saved.updatedAt.getTime() + 60_000);
-    utimesSync(file, after, after);
-    expect(ctx.resolveProject({ project: 'app' })?.name).toBe('app');
-    expect(ctx.repos.environments.findById(environment.id)!.platformBindings).toMatchObject({ projectId: 'railway-old' });
-  }, 60_000);
+  it('hydrates a teammate and takes their committed change from the recorded bindings regardless of file time', () => {
+    const { current } = repositories(0);
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const file = path.join(current, '.hypervibe/bindings.json');
+    const initial = { version: 1, project: 'app', environments: { staging: { platformBindings: {
+      projectId: 'host-project', services: { api: { serviceId: 'svc-1' } },
+    } } } };
+    writeFileSync(file, JSON.stringify(initial));
+    git(current, 'add', '.hypervibe/bindings.json');
+    git(current, 'commit', '-qm', 'record initial provider bindings');
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const env = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
+    expect(env.platformBindings).toEqual(initial.environments.staging.platformBindings);
+    const next = structuredClone(initial);
+    next.environments.staging.platformBindings.services.api.serviceId = 'svc-2';
+    writeFileSync(file, JSON.stringify(next));
+    git(current, 'add', '.hypervibe/bindings.json');
+    git(current, 'commit', '-qm', 'publish changed provider bindings');
+    const oldTime = new Date(env.updatedAt.getTime() - 60_000);
+    utimesSync(file, oldTime, oldTime);
+    expect(ctx.resolveProjectOrThrow({ project: project.id }).id).toBe(project.id);
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(next.environments.staging.platformBindings);
+  });
 });

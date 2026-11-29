@@ -1,6 +1,6 @@
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
-import { statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import path from 'node:path';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../adapters/db/repositories/service.repository.js';
 import { ComponentRepository } from '../adapters/db/repositories/component.repository.js';
@@ -15,7 +15,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
 import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { mergeRepoPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { committedBindingsAdvance, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, isReadOnlyWorkspace, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
@@ -83,15 +83,6 @@ export function createCommandContext(): CommandContext {
     return bindings;
   };
 
-  /** When the file was last written, or nothing when that cannot be read. Compared with two seconds' allowance for file systems that keep coarse times. */
-  const writtenAt = (file: string): number | undefined => {
-    try {
-      return statSync(file).mtimeMs;
-    } catch {
-      return undefined;
-    }
-  };
-
   const hydrateRepoBindings = (
     project: Project,
     bindings: NonNullable<ReturnType<typeof readRepoBindingsFile>> | null,
@@ -99,39 +90,35 @@ export function createCommandContext(): CommandContext {
   ): void => {
     if (!bindings) return;
 
-    // When the file was last written is read once, before anything is saved: saving rewrites the file, and a file made
-    // fresh by this very load must not vouch for itself.
-    const fileTime = writtenAt(bindings.path);
+    const replacements = new Map<string, Record<string, unknown>>();
     const take: Array<() => void> = [];
-    for (const [envName, entry] of Object.entries(bindings.document.environments)) {
+    const readOnlyConflict = () => new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
+      hint: 'Reconcile the reviewed bindings before read-only inspection. Preview uses recorded provider identities.',
+    });
+    for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
       const existing = repos.environments.findByProjectAndName(project.id, envName);
-      const platformBindings = entry.platformBindings;
-      if (readOnly) {
-        if (!existing || !isDeepStrictEqual(existing.platformBindings,
-          mergeRepoPlatformBindings(existing.platformBindings, platformBindings))) {
-          throw new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
-            hint: 'Reconcile the reviewed bindings before read-only inspection; preview does not adopt provider identities or create environments.',
-          });
-        }
-        continue;
-      }
       if (!existing) {
+        if (readOnly) throw readOnlyConflict();
         take.push(() => { repos.environments.create({ projectId: project.id, name: envName, platformBindings }); });
         continue;
       }
-      if (JSON.stringify(existing.platformBindings) !== JSON.stringify(platformBindings)) {
-        const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
-        // A file that would change what is saved is taken in only if it was written after the saved bindings last
-        // changed (a pull, an edit). One written before that is an older copy, as a checkout that was never updated
-        // holds: taking it in would put back provider identities Hypervibe has replaced since. The whole file is then
-        // refused, before any of it is taken in: nothing it lists is saved, and no environment is brought back from it.
-        if (!isDeepStrictEqual(existing.platformBindings, merged) && fileTime !== undefined && fileTime + 2000 < existing.updatedAt.getTime()) {
-          throw new HvError('VALIDATION', `${bindings.path} is older than the bindings Hypervibe has saved for ${envName}: the file was last written before they changed. Nothing was read from it and nothing was changed.`, {
-            hint: 'If this checkout is behind, run git pull, then run this again. If the checkout is up to date and the saved bindings are the ones to keep, delete that file and run this again; Hypervibe writes it afresh.',
-          });
-        }
-        take.push(() => { repos.environments.update(existing.id, { platformBindings: merged }); });
+      const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
+      if (isDeepStrictEqual(existing.platformBindings, merged)) continue;
+      // Exports can include public data derived from other records, e.g. database
+      // recovery coordinates. Compare against what this device would export.
+      const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
+        ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
+      const recorded = publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id));
+      if (!isDeepStrictEqual(recorded, platformBindings)) {
+        if (readOnly) throw readOnlyConflict();
+        if (Object.keys(recorded).length) replacements.set(envName, recorded);
       }
+      if (!readOnly) take.push(() => { repos.environments.update(existing.id, { platformBindings: merged }); });
+    }
+    if (replacements.size && !committedBindingsAdvance(bindings, replacements)) {
+      throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${[...replacements.keys()].join(', ')}.`, {
+        hint: 'Use the checkout containing the latest committed provider bindings. If a provider resource was replaced, restore the matching owner checkpoint or reconcile the verified provider identity before continuing.',
+      });
     }
     for (const save of take) save();
   };
