@@ -37,13 +37,16 @@ function phase(status: string, conclusion?: string | null): CiPhase {
 export class GitHubCodeHostIdentityAdapter implements CodeHostIdentityPort {
   constructor(private readonly adapter: GitHubAdapter) {}
 
-  async observeRepository(scope: string): Promise<Observation<CodeRepositoryIdentity>> {
+  async observeRepository(scope: string, expectedNativeId?: string): Promise<Observation<CodeRepositoryIdentity>> {
     const parts = scope.trim().replace(/^https:\/\/github\.com\//i, '').replace(/\.git$/i, '').split('/');
     if (parts.length !== 2 || !parts[0] || !parts[1]) {
       return { state: 'unknown', reason: `GitHub scope must be owner/repository, got ${scope}` };
     }
     try {
       const repository = await this.adapter.getRepository(parts[0], parts[1]);
+      if (expectedNativeId !== undefined && (!Number.isSafeInteger(repository.id) || String(repository.id) !== expectedNativeId ||
+        repository.full_name?.toLowerCase() !== parts.join('/').toLowerCase() || !repository.default_branch))
+        return { state: 'unknown', reason: 'GitHub did not confirm the enrolled repository identity.' };
       const path = repository.full_name ?? `${parts[0]}/${parts[1]}`;
       const webUrl = repository.html_url ?? `https://github.com/${path}`;
       return {

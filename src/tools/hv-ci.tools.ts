@@ -10,6 +10,8 @@ import {
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
+import { sourceBranchSchema } from '../application/cloud-source-branch.js';
+import { portableCiRepository } from '../application/portable-ci.js';
 import { projectField } from './schemas.js';
 import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -322,7 +324,18 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
           hint: 'Pass definition only. workflow is a deprecated GitHub compatibility alias.',
         });
       }
-      const canonical = await canonicalCiContextOrNull(ctx, projectRef, repoOverride);
+      const portable = await portableCiRepository(ctx, repoOverride);
+      if (portable && branch !== undefined && (!sourceBranchSchema.safeParse(branch).success || !/^[a-z0-9._/-]+$/i.test(branch))) {
+        throw new HvError('VALIDATION', 'Use a plain GitHub branch name for repository inspection.');
+      }
+      if (portable && include?.includes('runs') && (definition ?? workflow) &&
+        !/^(?:[1-9][0-9]*|(?:\.github\/workflows\/)?[^/\r\n]+\.ya?ml)$/i.test((definition ?? workflow)!)) {
+        throw new HvError('VALIDATION', 'Use the GitHub workflow ID or workflow filename from hv_ci_status.');
+      }
+      if (portable && [runId, jobId].some(id => id !== undefined && !/^[1-9][0-9]*$/.test(id))) {
+        throw new HvError('VALIDATION', 'GitHub run and job IDs must be positive integers.');
+      }
+      const canonical = portable ? portable.canonical : await canonicalCiContextOrNull(ctx, projectRef, repoOverride);
       if (canonical) {
         const sections = include?.length ? include : ['definitions' as const];
         const warnings = ciStatusOptionWarnings(sections, { definition, workflow, runId, jobId, logLines, branch }) ?? [];
@@ -388,7 +401,8 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             };
           }
         }
-        if (runId) {
+        if (runId && portable) warnings.push('Private credential activation records are available on an enrolled device.');
+        if (runId && canonical.project) {
           const lifecycle = devOpsProviderRegistry.ciProvider(canonical.ciProvider)?.lifecycle;
           const stored = new SpecStore().get(canonical.project);
           if (stored && lifecycle?.observeCredentialRollout) {
@@ -398,9 +412,9 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         }
         return commandSuccess(data, { warnings });
       }
-      const repoRef = resolveRepoOrThrow(ctx, projectRef, repoOverride);
+      const repoRef = portable ?? resolveRepoOrThrow(ctx, projectRef, repoOverride);
       const { owner, repo } = repoRef;
-      const adapter = githubAdapterOrThrow(repoRef);
+      const adapter = portable?.adapter ?? githubAdapterOrThrow(repoRef);
       const sections = include?.length ? include : ['workflows' as const];
       const warnings = ciStatusOptionWarnings(sections, { definition, workflow, runId, jobId, logLines, branch }) ?? [];
       const data: Record<string, unknown> = { repository: `${owner}/${repo}` };
@@ -549,7 +563,8 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         }
       }
 
-      if (runId) {
+      if (runId && portable) warnings.push('Private credential activation records are available on an enrolled device.');
+      if (runId && !portable) {
         const project = ctx.resolveProjectOrThrow({ project: projectRef });
         const stored = new SpecStore().get(project);
         if (stored) {

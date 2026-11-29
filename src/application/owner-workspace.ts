@@ -22,6 +22,7 @@ import { discoverOwnerVault } from './owner-vault-discovery.js';
 import type { OwnerTarget, OwnerVault } from '../domain/plan/owner-state.contract.js';
 import type { CommandContext } from './context.js';
 import { commandError, commandSuccess, type CommandEnvelope } from './results.js';
+import { withPortableCiCheckout } from './portable-ci.js';
 import { verifyOwnerVault } from './owner-vault-access.js';
 
 const locatorFile = '.hypervibe/owner.json';
@@ -214,8 +215,34 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
   const resolved = !plan && !selected && !relevantHints.length && locations.length ? ctx.resolveProject({readOnly:true}) : null;
   const candidates = locations.filter(location => plan ? location.projectId === plan.projectId : selected ? location.project === selected || location.projectId === selected
     : relevantHints.length ? relevantHints.some(hint => hint.scope.project === location.project) : resolved?.id === location.projectId);
+  if (['hv_ci_status', 'hv_ci_trigger'].includes(name) && (hints.length || locations.length)) {
+    const recorded = selected ? ctx.repos.projects.findById(selected) ?? ctx.repos.projects.findByName(selected) : resolved;
+    const project = recorded?.name ?? selected;
+    const override = typeof input.repo === 'string' ? input.repo.trim().toLowerCase() : undefined;
+    const repository = override || parseGitHubRepoFromRemote(recorded?.gitRemoteUrl)?.toLowerCase();
+    if ([...hints, ...locations].some(({ scope }) =>
+      repository === scope.repository.toLowerCase() && project && project !== scope.project ||
+      project === scope.project && override && override !== scope.repository.toLowerCase()))
+      return commandError('VALIDATION', 'Select the enrolled project and its matching GitHub repository to use CI.');
+  }
   if (!candidates.length) {
     if (!plan && !selected && !relevantHints.length && !resolved && locations.length && !readOnly) return commandError('VALIDATION', 'Select the project before changing a device with portable state.');
+    if (relevantHints.length && name === 'hv_ci_trigger') {
+      return commandError('VALIDATION', 'This checkout cannot verify pending credential updates and the current owner operation before dispatching a release.', {
+        hint: 'Inspect runs here with hv_ci_status. Use an enrolled device for hv_ci_trigger so Hypervibe can check the current private records before dispatch.',
+        next: ['hv_ci_status'],
+      });
+    }
+    if (relevantHints.length && name === 'hv_ci_status') {
+      const roots = new Set(workspaces.map(directory => findRepoRoot(directory)));
+      const [root] = roots;
+      if (!root || roots.size !== 1)
+        return commandError('VALIDATION', 'Select the single checkout of the enrolled repository to inspect CI.');
+      const locator = relevantHints[0]!;
+      if (ctx.repos.projects.findByName(locator.scope.project))
+        return commandError('VALIDATION', 'Reconcile this device’s existing project records with the owner checkpoint before inspecting CI.');
+      return withPortableCiCheckout({ root, locator }, () => withReadOnlyWorkspace(execute));
+    }
     const localOptIn = db.prepare("SELECT p.name, p.id FROM projects p JOIN project_specs s ON s.project_id=p.id WHERE s.revision=(SELECT MAX(revision) FROM project_specs WHERE project_id=p.id) AND json_extract(s.document,'$.ownerState.enabled')=1")
       .all() as Array<{name:string;id:string}>;
     const optedIn = localOptIn.some(row => selected ? row.name === selected || row.id === selected : plan ? row.id === plan.projectId :

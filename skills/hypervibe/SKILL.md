@@ -251,6 +251,8 @@ When the owner wants a portable project, enable `ownerState.enabled` with `hv_sp
 
 On the replacement computer, connect GitHub and the owning cloud. Inspect `hv_status scope="owner-state"` using the locator or explicit project, repository and vault. Report the recorded resources, last known workload release and any active operation. Review `hv_plan scope="owner-state" intent="restore"` and confirm the saved action before importing private records. Use the same restore workflow to refresh an older computer after another one writes. Check the live environment with `hv_health` and a fresh plan. Preserve an active operation whose provider outcome is unknown.
 
+For CI status from a teammate’s new checkout, use their own verified GitHub connection scoped to the repository. Check out its current default-branch commit and run `hv_ci_status` to inspect workflows and runs. For manual dispatch on a project enrolled in owner recovery, run `hv_ci_trigger` on an enrolled device so Hypervibe can check pending credential updates and the owner operation.
+
 ## Domains and DNS
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
