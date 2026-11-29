@@ -429,6 +429,24 @@ const migrations: Migration[] = [
   },
 ];
 
+// Previously imported plan reviews were valid only on their originating installation.
+// Retain their records and retire the local reservations for discontinued operations.
+migrations.push({
+  version: 17,
+  name: 'retire_portable_workspace_runs',
+  up: `UPDATE runs SET status = 'cancelled'
+    WHERE type = 'plan' AND (project_id, id) IN (SELECT project_id, plan_id FROM restored_owner_plans);
+
+    UPDATE runs AS a SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE a.type = 'apply' AND a.status = 'running' AND EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(a.plan) THEN a.plan END) AS link
+      JOIN runs AS p ON p.id = link.value
+      WHERE link.key = 'planRunId' AND link.type = 'text' AND p.type = 'plan'
+        AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+        AND json_extract(CASE WHEN json_valid(p.plan) THEN p.plan END, '$.scope') IN ('owner-enroll', 'owner-vault')
+    );`,
+});
+
 export class SqliteAdapter {
   private db: Database.Database;
   private dbPath: string;
