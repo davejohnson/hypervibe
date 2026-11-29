@@ -98,7 +98,7 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
   }
   const bindings = context.environment.platformBindings;
   const engine = bindings.engine as { kind?: string } | undefined;
-  const needsBindings = checkoutRequiresReleaseBindings(params.sourceDirectory, context.state, context.buildState);
+  const needsBindings = checkoutRequiresReleaseBindings(params, context.state, context.buildState);
   const boundRelease = needsBindings || (engine?.kind === 'opentofu' && Boolean(Object.keys(bindings.services ?? {}).length || binding.imageEvidence === 'release'));
   let owner: string | undefined;
   const readBound = async (name: string) => {

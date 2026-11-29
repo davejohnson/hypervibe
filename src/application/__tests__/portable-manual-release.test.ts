@@ -16,6 +16,10 @@ import { azureCiRegistry } from '../../domain/spec/engine-ci-registry.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
+import * as awsRelease from '../../adapters/providers/aws/aws-release.client.js';
+import * as azureRelease from '../../adapters/providers/azure/azure-release.client.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { releaseEngineServices } from '../infrastructure-engine.js';
 import { azureEngineLayout } from '../infrastructure-engine-azure.js';
 import { awsImageBuildspec } from '../../adapters/providers/aws/aws-buildspec.js';
 
@@ -73,6 +77,30 @@ async function clone(provider: 'aws' | 'azure', bindings: (owner: string) => Rec
   second.ctx.repos.connections.updateStatus(conn.id, 'verified');
   return { ...second, checkout, owner, sha: git(checkout, 'rev-parse', 'HEAD') };
 }
+
+it.each(['aws', 'azure'] as const)('requires bound %s targets when a reviewed checkout loses its setup', async provider => {
+  const f = await clone(provider, () => ({}));
+  const project = f.ctx.repos.projects.create({ name: 'site', gitRemoteUrl: remote, defaultPlatform: provider });
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl: remote,
+    environments: { production: { hosting: { provider }, services: { web: { startCommand: 'node app.js' } } } } });
+  writeFileSync(path.join(f.checkout, '.hypervibe/spec.json'), JSON.stringify(spec));
+  git(f.checkout, 'commit', '-qam', 'production setup');
+  const reviewedCommit = git(f.checkout, 'rev-parse', 'HEAD');
+  git(f.checkout, 'switch', '-qc', 'before-setup');
+  git(f.checkout, 'rm', '-qr', '.hypervibe');
+  git(f.checkout, 'commit', '-qm', 'checkout without project setup');
+
+  vi.spyOn(STSClient.prototype, 'send').mockImplementation(async () => ({ Credentials: { AccessKeyId: 'id', SecretAccessKey: 'key', SessionToken: 'session' } }));
+  vi.stubGlobal('fetch', async (input: string) => new URL(input).host === 'login.microsoftonline.com'
+    ? Response.json({ access_token: 'token', expires_in: 3600 }) : Response.json({}, { status: 404 }));
+  const awsBuild = vi.spyOn(awsRelease, 'buildImage').mockResolvedValue({ error: 'Unexpected AWS build' });
+  const azureBuild = vi.spyOn(azureRelease, 'buildWithAcrTasks').mockResolvedValue({ error: 'Unexpected Azure build' });
+  const params = { project, spec, specRevision: 1, environmentName: 'production', sourceDirectory: f.checkout, reviewedCommit };
+  const result = await releaseEngineServices(f.ctx, params);
+  expect(result).toMatchObject({ blocked: expect.stringContaining('committed bindings') });
+  expect(awsBuild).not.toHaveBeenCalled();
+  expect(azureBuild).not.toHaveBeenCalled();
+});
 
 it.each(['ready', 'cron ready', 'cron retargeted before build', 'cron retargeted after registration', 'cron superseded after registration', 'missing creation identity', 'replaced before build', 'replaced before switch', 'replaced at completion', 'stale endpoint', 'wrong account', 'wrong build owner', 'wrong workload owner', 'missing bindings', 'wrong repository'])('releases from committed AWS bindings with a new database (%s)', async mode => {
   const serviceArn = 'arn:aws:ecs:' + region + ':' + account + ':service/' + prefix + '/' + prefix + '-web';

@@ -39,7 +39,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
   const webOverrides = buildServices.filter(name => usesAwsWebCommand(environmentSpec.services[name]!));
   const binding = context.environment.platformBindings;
   const engine = binding.engine as { kind?: string } | undefined;
-  const needsBindings = checkoutRequiresReleaseBindings(params.sourceDirectory, context.state, context.buildState);
+  const needsBindings = checkoutRequiresReleaseBindings(params, context.state, context.buildState);
   const boundRelease = needsBindings || (engine?.kind === 'opentofu' && (!firstImage || Object.keys(binding.services ?? {}).length > 0));
   const target: AwsBuildTarget = { environmentId: context.environment.id, webCommands: webOverrides.length > 0,
     region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };

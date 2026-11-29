@@ -62,9 +62,11 @@ export function selectReleaseWorkloads(environmentSpec: EnvironmentSpec, service
 }
 
 /** A checkout with no retained engine state can only release to existing, committed native targets. */
-export function checkoutRequiresReleaseBindings(directory: string, state: EngineStateIdentity, buildState: EngineStateIdentity): boolean {
-  const metadata = join(directory, '.hypervibe');
-  return (existsSync(join(metadata, 'spec.json')) || existsSync(join(metadata, 'bindings.json')))
+export function checkoutRequiresReleaseBindings(source: { sourceDirectory?: string; reviewedCommit?: string }, state: EngineStateIdentity, buildState: EngineStateIdentity): boolean {
+  if (!source.sourceDirectory) return false;
+  const metadata = join(source.sourceDirectory, '.hypervibe');
+  // Production admission already verified the published spec, even if the user switched branches since then.
+  return (Boolean(source.reviewedCommit) || existsSync(join(metadata, 'spec.json')) || existsSync(join(metadata, 'bindings.json')))
     && ![state, buildState].some(identity => existsSync(engineStatePaths(identity).statePath));
 }
 
