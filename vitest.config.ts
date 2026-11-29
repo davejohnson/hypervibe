@@ -7,8 +7,6 @@ import { configDefaults, defineConfig } from 'vitest/config';
 // A plain `npm test` runs everything. A file missing from this list, or renamed,
 // simply runs with the fast group, so nothing can be skipped by mistake.
 const heavyTests = [
-  'src/application/__tests__/portable-owner-workflow.test.ts',
-  'src/adapters/engine/opentofu/__tests__/owner-journal.test.ts',
   'src/__tests__/backup-runner-image.test.ts',
   'src/adapters/providers/gcp/__tests__/gcp-transfer-bucket-image.test.ts',
   'src/__tests__/macos-package-smoke.test.ts',

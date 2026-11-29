@@ -62,7 +62,7 @@ export function loadOrCreateStatePassphrase(paths: EngineStatePaths, cipher: Eng
   }
   if (fs.existsSync(paths.statePath)) {
     throw new Error(
-      'Engine state exists but its encryption key is missing. Restore passphrase.enc from backup; Hypervibe will not create a new key or recreate resources.'
+      'Engine state exists but its encryption key is missing. Supply the original passphrase.enc for this state before continuing.'
     );
   }
   const passphrase = crypto.randomBytes(32).toString('base64url');
