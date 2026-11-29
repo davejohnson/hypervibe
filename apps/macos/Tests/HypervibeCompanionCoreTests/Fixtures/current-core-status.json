@@ -10,6 +10,15 @@
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -65,6 +74,15 @@
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -89,6 +107,15 @@
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -114,6 +141,15 @@
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
