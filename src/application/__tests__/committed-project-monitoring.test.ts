@@ -103,3 +103,17 @@ describe('committed project monitoring v1', () => {
     expect(environment.publicEndpointsTruncated).toBe(true);
   });
 });
+
+it('retains the public readiness route for the scheduler without exporting private paths or query values', () => {
+  const committed = source({ version: 1, project: 'shop', environments: { production: {
+    hosting: { provider: 'aws' }, domain: 'shop.example.com', services: {
+      web: { public: true, healthCheckPath: '/checks/database-ready' },
+      api: { public: true, healthCheckPath: '/checks/ready?key=private-value' },
+      worker: { workloadKind: 'worker', public: false, healthCheckPath: '/worker-internal' },
+    },
+  } } });
+  const [env] = inspectCommittedProjectMonitoringV1({ schemaVersion: 1, source: committed }).environments;
+  expect(env.services).toContainEqual({ name: 'web', workloadKind: 'web', public: true, healthCheckPath: '/checks/database-ready' });
+  expect(env.publicEndpoints[0].url).toBe('https://shop.example.com/');
+  expect(JSON.stringify(env)).not.toMatch(/private-value|worker-internal/);
+});

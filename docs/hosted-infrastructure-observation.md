@@ -56,7 +56,18 @@ bound public services, with `{url, services, kind}`. These origins establish nei
 website health nor DNS ownership and never authorize adoption or DNS changes.
 Projection accepts HTTPS public DNS origins only, omits unsafe/secret-shaped values,
 and caps each environment at 100 endpoints (`publicEndpointsTruncated` flags omissions).
-The host must still enforce DNS/redirect safety when checking a URL.
+The monitoring receipt also includes `services[].healthCheckPath` for public web
+services with a plain route such as `/ready`. The host can check that route on its
+best known origin even when the homepage stays up during a database outage.
+Only letters, digits, slashes, periods, underscores, hyphens and tildes are
+exported, up to 1,024 characters. Query strings, traversal segments, encoded
+values, secret-shaped paths and private service paths are omitted. Without a
+published route the host can still check the website. Use a read-only public
+readiness route that returns an error when a required database or worker is
+unavailable. The host must enforce DNS and redirect safety when checking a URL.
+Scheduled jobs also have a separate execution record. With runtime observation
+enabled, a missed deadline or an unreadable execution history appears in the
+observer report.
 
 Hosts may request `configurationKeys` (at most 20 unique environment-variable
 names). The optional `configurationEvidence` block reports only which requested
