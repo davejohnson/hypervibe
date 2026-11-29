@@ -1,3 +1,4 @@
+import { projectExecutorRequired, requiresProjectExecutor } from '../domain/plan/project-service-removal-authority.js';
 import { withOwnerSession } from './owner-vault-access.js';
 import { withOwnerOperation } from './owner-workspace.js';
 import { appCheckouts, behindMessage, checkoutFreshness } from '../lib/checkout-freshness.js';
@@ -244,6 +245,11 @@ export class CommandRegistry implements CommandRegistrar {
     }
 
     try {
+      // Do this before resolving the checkout: normal commands must not import changed desired intent or apply an executor-only plan.
+      const planId = parsed.data.planId;
+      if (this.context && typeof planId === 'string' && requiresProjectExecutor(this.context.repos.runs.findById(planId)?.plan)) {
+        return commandError('VALIDATION', projectExecutorRequired);
+      }
       const execute = async () => withCommandReview(id, parsed.data, await definition.execute(parsed.data));
       const context = this.context;
       return context ? await withOwnerSession(() => withOwnerOperation(context, id, parsed.data, definition.access === 'read', execute)) : await execute();

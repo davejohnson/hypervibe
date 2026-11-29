@@ -16,6 +16,7 @@ const heavyTests = [
   'src/adapters/dns/tofu/__tests__/dns-provider-validation.test.ts',
   'src/adapters/engine/opentofu/__tests__/build-token-config.test.ts',
   'src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts',
+  'src/adapters/engine/opentofu/__tests__/conditional-service-removal.test.ts',
   'src/adapters/engine/opentofu/__tests__/database-backup-preservation.test.ts',
   'src/adapters/engine/opentofu/__tests__/engine-ci-config.test.ts',
   'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.test.ts',

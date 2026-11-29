@@ -1,3 +1,4 @@
+import { matchesProjectExecutorPlan, projectExecutorRequired, requiresProjectExecutor } from './project-service-removal-authority.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
@@ -975,6 +976,7 @@ export class ConvergeExecutor {
   loadPlan(planRunId: string): { run: Run; document: PlanRunDocument } | { error: string } {
     const run = this.runRepo.findById(planRunId);
     if (!run) return { error: `Plan ${planRunId} not found. Run hv_plan first.` };
+    if (requiresProjectExecutor(run.plan) && !matchesProjectExecutorPlan(run.plan, run.id)) return { error: projectExecutorRequired };
     const parsed = planRunDocumentSchema.safeParse(run.plan);
     if (run.type !== 'plan' || !parsed.success) {
       return { error: `Run ${planRunId} is not a valid persisted hv_plan. Re-run hv_plan.` };

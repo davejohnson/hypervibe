@@ -427,6 +427,16 @@ const migrations: Migration[] = [
     CREATE TABLE project_owner_derivations (project_id TEXT PRIMARY KEY, project_name TEXT NOT NULL UNIQUE, encrypted TEXT NOT NULL);
     CREATE TABLE restored_owner_plans (project_id TEXT NOT NULL, plan_id TEXT NOT NULL, PRIMARY KEY(project_id,plan_id))`,
   },
+  {
+    version: 16,
+    name: 'project_service_removal_reviews',
+    up: `CREATE TABLE project_service_removal_reviews (
+      plan_id TEXT PRIMARY KEY REFERENCES runs(id), environment_id TEXT NOT NULL REFERENCES environments(id),
+      request_digest TEXT NOT NULL, native_name TEXT NOT NULL, native_uid TEXT NOT NULL, native_etag TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('review','started','stopped','removed'))
+    );
+    CREATE UNIQUE INDEX project_service_removal_started ON project_service_removal_reviews(environment_id) WHERE status='started'`,
+  },
 ];
 
 export class SqliteAdapter {

@@ -1,3 +1,4 @@
+import { bindProjectExecutorPlan, matchesProjectExecutorPlan, projectExecutorRequired, requiresProjectExecutor } from '../../../domain/plan/project-service-removal-authority.js';
 import { randomUUID } from 'crypto';
 import { lstatSync } from 'node:fs';
 import { runPlanReportPath, writeRunPlanReport } from '../../storage/plan-report-files.js';
@@ -118,7 +119,7 @@ export class RunRepository {
         input.environmentId,
         input.type,
         'pending',
-        JSON.stringify(input.plan ?? {}),
+        JSON.stringify(input.type === 'plan' ? bindProjectExecutorPlan(input.plan ?? {}) : input.plan ?? {}),
         JSON.stringify([]),
         now
       );
@@ -138,6 +139,8 @@ export class RunRepository {
    * plan, so a future caller cannot accidentally weaken the invariant.
    */
   reserveApply(input: ReserveApplyInput): ReserveApplyResult {
+    const document = this.findById(input.planRunId)?.plan;
+    if (requiresProjectExecutor(document) && !matchesProjectExecutorPlan(document, input.planRunId)) throw new Error(projectExecutorRequired);
     const db = getDb();
     return db.transaction((): ReserveApplyResult => {
       const priorApplied = db.prepare(`

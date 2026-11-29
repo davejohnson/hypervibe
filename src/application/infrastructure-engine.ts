@@ -1,7 +1,9 @@
+import { projectExecutorRequired, requiresProjectExecutor } from '../domain/plan/project-service-removal-authority.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { classifyWakerReadError, type WakerReadFailure } from './waker-read-error.js';
+import { confirmServiceAbsent, withConditionalServiceDeletion } from '../adapters/providers/gcp/conditional-service-removal.js';
 import { checkHmacCreateAccess, publishNewHmacKey, retireStorageHmacKey } from '../adapters/providers/gcp/gcp-hmac-key.js';
 import { repositorySourceArchive } from './repository-source.js';
 import { healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
@@ -55,6 +57,7 @@ import { ConvergeExecutor, type ActionResult, type ConvergeResult, type PlanRunD
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { CloudRunAdapter } from '../adapters/providers/gcp/cloudrun.adapter.js';
+import { ProjectHostGoogleIdentity } from '../adapters/providers/gcp/project-host-identity.js';
 import {
   buildCloudRunConfiguration,
   planWithCloudRunRevisionMinimums,
@@ -281,24 +284,32 @@ export async function resolveEngineContext(
   ctx: CommandContext,
   project: Project,
   spec: ProjectSpec,
-  environmentName: string
+  environmentName: string,
+  hostIdentity?: ProjectHostGoogleIdentity,
 ): Promise<EngineContext | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName]!;
   const environmentProjectId = environmentSpec.hosting.gcpProjectId;
   const region = environmentSpec.hosting.region ?? DEFAULT_REGION;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
-  if (environmentProjectId) {
-    const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, environmentProjectId, region)
-      ?? gcpUnboundStateConflict(existing, environmentProjectId);
+  const binding = existing?.platformBindings;
+  if (hostIdentity && (environmentSpec.hosting.provider !== 'cloudrun' || binding?.provider !== 'cloudrun' ||
+      binding.projectId !== hostIdentity.projectId || binding.environmentId !== region ||
+      (binding.engine as { kind?: string } | undefined)?.kind !== 'opentofu')) {
+    return { blocked: 'The management host requires the enrolled environment and its original Google Cloud project binding.' };
+  }
+  const selectedProjectId = environmentProjectId ?? hostIdentity?.projectId;
+  if (selectedProjectId) {
+    const conflict = gcpEnvironmentBindingConflict(binding, selectedProjectId, region)
+      ?? gcpUnboundStateConflict(existing, selectedProjectId);
     if (conflict) return { blocked: conflict };
   }
-  const adapter = await engineGcpAdapter(project, environmentProjectId);
+  const adapter = hostIdentity ?? await engineGcpAdapter(project, environmentProjectId);
   if (!adapter) {
     if (environmentProjectId) return { blocked: `Run hv_launch for ${environmentName} to connect its selected Google Cloud project ${environmentProjectId}.` };
     return { blocked: 'This project has no Google Cloud connection of its own yet. Run hv_launch (or hv_connections action="bootstrap") to set one up.' };
   }
-  adapter.configureTarget({ region });
-  const connection = adapter.engineConnection();
+  if (!hostIdentity) adapter.configureTarget({ region });
+  const connection = hostIdentity ?? adapter.engineConnection();
   if (!connection.runtimeServiceAccountEmail) {
     return { blocked: 'The GCP connection has no separate runtime identity. Re-run the GCP bootstrap so services never run as the deployment identity.' };
   }
@@ -313,7 +324,7 @@ export async function resolveEngineContext(
   }
   let auth: EngineAuthentication;
   try {
-    auth = gcpEngineAuthentication(connection);
+    auth = connection instanceof ProjectHostGoogleIdentity ? connection.engineAuthentication() : gcpEngineAuthentication(connection);
   } catch (error) {
     return { blocked: error instanceof Error ? error.message : String(error) };
   }
@@ -1049,12 +1060,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   spec: ProjectSpec;
   specRevision: number;
   environmentName: string;
-}, options: { teardown?: boolean } = {}): Promise<InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] }> {
+}, options: { teardown?: boolean; hostIdentity?: ProjectHostGoogleIdentity; verifyPlannedChanges?: (raw: unknown) => boolean } = {}): Promise<InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] }> {
   const { project, spec, environmentName } = params;
   const environmentSpec = spec.environments[environmentName];
   const problems = engineEnvironmentProblems(spec, environmentName);
   if (problems.length) return { blocked: problems };
-  const context = await resolveEngineContext(ctx, project, spec, environmentName);
+  const context = await resolveEngineContext(ctx, project, spec, environmentName, options.hostIdentity);
   if ('blocked' in context) return { blocked: [context.blocked] };
   // The spec check above reads declarations; where the source database really is comes from its saved record.
   const copy = environmentSpec!.dataMigration;
@@ -1406,7 +1417,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
           // Creating a login or logical database can also appear as a grouped database create. Only a new instance needs adoption discovery.
           checkCreatingInstance = review.instance === 'create';
         }
-        return verifyPlannedChanges(shown);
+        return verifyPlannedChanges(shown) && (options.verifyPlannedChanges?.(shown) ?? true);
       } });
     return !result.ok && backupBlocker ? { ...result, error: backupBlocker } : result;
   });
@@ -1772,10 +1783,17 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   specRevision: number;
   planId: string;
   confirmActions: string[];
+  conditionalRemoval?: { hostIdentity: ProjectHostGoogleIdentity; nativeName: string; etag: string; verifySavedPlan: (raw: unknown) => boolean };
 }): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string }> {
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
+  if (requiresProjectExecutor(loaded.run.plan)) {
+    const proof = (loaded.run.plan as { projectServiceRemoval: { nativeName: string; etag: string } }).projectServiceRemoval;
+    if (!params.conditionalRemoval || proof.nativeName !== params.conditionalRemoval.nativeName || proof.etag !== params.conditionalRemoval.etag) {
+      return { kind: 'blocked', reason: projectExecutorRequired };
+    }
+  }
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
     teardown?: boolean; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
@@ -1789,7 +1807,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   if (!document.engine || !isEngineManaged(params.spec.environments[environmentName])) {
     return { kind: 'blocked', reason: 'This plan is not an OpenTofu engine plan for an engine-managed environment. Re-run hv_plan.' };
   }
-  const context = await resolveEngineContext(ctx, params.project, params.spec, environmentName);
+  const context = await resolveEngineContext(ctx, params.project, params.spec, environmentName, params.conditionalRemoval?.hostIdentity);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   const reviewed = document.engine;
   if (reviewed.teardown && (params.spec.environments[environmentName]?.runtimeObservation || gcpObserverNeedsRevocation(params.project.id, environmentName, context.environment.platformBindings))) {
@@ -2015,10 +2033,23 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding, secretMetadata,
           secrets: [...new Set([...(binding.secrets ?? []), ...secretMembers.map((member) => member.resource.name)])].sort() } });
       }
-      const outcome = await engine.apply({
-        backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
-        segment: { ...segment, addresses }, approvedAddresses: addresses,
+      const applySegment = (auth: EngineAuthentication) => engine.apply({
+        backend: gcpEngineBackend, auth, state: context.state, planId: reviewed.planId,
+        segment: { ...segment, addresses }, approvedAddresses: addresses, verifySavedPlan: params.conditionalRemoval?.verifySavedPlan,
       });
+      const removal = params.conditionalRemoval;
+      let outcome;
+      if (removal) {
+        const wire = await withConditionalServiceDeletion({ nativeName: removal.nativeName, etag: removal.etag, token }, applySegment);
+        if (!wire.accepted && (!wire.attempted || wire.rejected)) return stop('The reviewed conditional deletion did not take effect.');
+        if (!wire.accepted || !await confirmServiceAbsent(token, removal.nativeName)) return {
+          outcomes: Object.fromEntries(addresses.map(address => [address, 'unknown' as const])),
+          diagnostics: ['Google has not confirmed removal of the reviewed service. Preserve its identity.'],
+        };
+        outcome = wire.result;
+      } else {
+        outcome = await applySegment(context.auth);
+      }
       await recordServiceBindings(ctx, context, environmentName, members, outcome.outcomes, token, reviewedDatabase?.instanceName, reviewed.runtimeGrants);
       if (reviewed.scopeWorkloads) recordAppliedWorkloads(params.project.id, context.environment.id, scopeRecordsAfterApply(reviewed.scopeWorkloads, members, outcome.outcomes));
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
