@@ -628,6 +628,16 @@ function logsPresentation(data: DataRecord): CommandPresentation {
     const deployments = arrayValue(data.deployments);
     summary = plural(deployments.length, 'deployment');
     sections.push({ title: '🚀  DEPLOYMENTS', lines: deploymentRows(deployments) });
+  } else if (source === 'request') {
+    const events = arrayValue(data.events);
+    summary = [plural(events.length, 'request event'), 'App-reported delivery ' + (stringValue(data.appReportedDelivery) ?? 'unknown'),
+      'Provider-confirmed delivery ' + (stringValue(data.delivery) ?? 'unknown')].join(' · ');
+    const lines = events.slice(-25).flatMap(item => {
+      const event = record(item);
+      return event ? [[event.at, event.service, event.stage, 'attempt ' + event.attempt].join(' · ')] : [];
+    });
+    if (events.length > lines.length) lines.unshift('Showing the latest ' + lines.length + ' events.');
+    sections.push({ title: 'REQUEST EVENTS', lines: lines.length ? lines : ['No events matched this reference in the searched logs.'] });
   } else if (source === 'stripe-webhooks') {
     const webhooks = arrayValue(data.webhooks);
     summary = [plural(webhooks.length, 'webhook'), stringValue(data.mode)].filter(Boolean).join(' · ');
@@ -636,7 +646,7 @@ function logsPresentation(data: DataRecord): CommandPresentation {
 
   const details = genericLines(data, new Set([
     'source', 'provider', 'environment', 'service', 'deploymentStatus', 'deploymentId',
-    'count', 'logs', 'execution', 'buildLogs', 'lineCount', 'returnedLines', 'truncated', 'deployments', 'webhooks',
+    'count', 'logs', 'execution', 'buildLogs', 'lineCount', 'returnedLines', 'truncated', 'deployments', 'webhooks', ...(source === 'request' ? ['events', 'appReportedDelivery', 'delivery'] : []),
   ]));
   if (details.length > 0) sections.push({ title: '📎  DETAILS', lines: details });
   return {
