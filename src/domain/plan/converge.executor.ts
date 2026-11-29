@@ -1,4 +1,5 @@
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
+import { productionSourceSchema } from '../../lib/production-source.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
@@ -242,6 +243,7 @@ const dnsPlanDescriptorSchema = z.object({
 }).strict();
 
 export const planRunDocumentSchema = z.object({
+  productionSource: productionSourceSchema.nullish(),
   kind: z.literal('hv_plan'),
   /** Omitted by plans created before scoped planning; those remain full plans. */
   scope: z.enum([
@@ -316,7 +318,7 @@ export const planRunDocumentSchema = z.object({
     }
   }
   if (document.scope === 'spend') {
-    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
     if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
       || document.actions.length !== 1 || !billingReadAction.safeParse(document.actions[0]).success
       || !Array.isArray(document.reviewConfirmActions) || document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== document.actions[0]?.id) {
@@ -349,7 +351,7 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'Bucket backups require a separate backup plan.' });
   }
   if (document.scope === 'migration-source-version') {
-    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewBlockers'];
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewBlockers'];
     if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
       || document.actions.length !== 1 || !migrationVersionActionSchema.safeParse(document.actions[0]).success) {
       ctx.addIssue({ code: 'custom', message: 'A source version plan must contain only its exact reviewed inspection.' });

@@ -1,3 +1,4 @@
+import { productionSource } from '../../../lib/production-source.js';
 import { randomUUID } from 'crypto';
 import { lstatSync } from 'node:fs';
 import { runPlanReportPath, writeRunPlanReport } from '../../storage/plan-report-files.js';
@@ -107,6 +108,9 @@ export class RunRepository {
     const id = randomUUID();
     const now = new Date().toISOString();
 
+    const source = input.type === 'plan' ? productionSource.getStore() : undefined;
+    const plan = source !== undefined ? { ...input.plan, productionSource: source } : input.plan;
+
     // A report write failure must not leave an undisclosed executable plan.
     return db.transaction(() => {
       db.prepare(`
@@ -118,7 +122,7 @@ export class RunRepository {
         input.environmentId,
         input.type,
         'pending',
-        JSON.stringify(input.plan ?? {}),
+        JSON.stringify(plan ?? {}),
         JSON.stringify([]),
         now
       );

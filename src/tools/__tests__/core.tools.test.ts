@@ -830,9 +830,9 @@ describe('hv_spec', () => {
         project: project.name,
         env: 'production',
       });
-      expect(plan.ok).toBe(true);
-      expect(plan.data.specSource).toEqual({ kind: 'local' });
-      expect(plan.data.localEnv).toBeUndefined();
+      expect(plan.ok).toBe(false);
+      expect(plan.error).toMatchObject({ code: 'VALIDATION' });
+      expect(plan.error.message).toContain('repository recorded for this production project');
       expect(readFileSync(specPath, 'utf8')).toBe(foreignDocument);
       for (const fileName of ['.env', '.env.example', '.env.production', '.gitignore']) {
         expect(existsSync(path.join(repoDir, fileName))).toBe(false);

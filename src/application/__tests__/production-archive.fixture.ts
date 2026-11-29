@@ -1,7 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
-import {verifyProductionCheckout} from '../../lib/checkout-freshness.js';
+import {verifyProductionCheckout} from '../production-git.js';
 import {productionSource} from '../../lib/production-source.js';
 import type {ProjectSpec} from '../../domain/spec/spec.schema.js';
 

@@ -1,3 +1,4 @@
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import '../../application/providers.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -110,7 +111,10 @@ it('captures the other answers the companion refresh decodes', async () => {
     vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'cloudrun', variables: { API_KEY: 'provider-secret-value' } });
     captures.variables = await commands.execute('hv_secrets', { project: project.name, env: 'production', service: 'web' });
     captures.health = await commands.execute('hv_health', { project: project.name, env: 'production', service: 'web' });
-    captures.ciDeployment = await commands.execute('hv_ci_trigger', { project: project.name, definition: '101', ref: 'main', inputs: { commit_sha: 'a'.repeat(40), environment: 'production' } });
+    // The companion dispatches the saved project's workflow without a local source checkout.
+    captures.ciDeployment = await runWithWorkspaceDirectories([], () => commands.execute('hv_ci_trigger', {
+      project: project.name, definition: '101', ref: 'main', inputs: { commit_sha: 'a'.repeat(40), environment: 'production' },
+    }));
     captures.removed = await commands.execute('hv_connections', { action: 'remove', provider: 'github', scope: 'example/companion-refresh' });
   } finally {
     process.chdir(cwd);
