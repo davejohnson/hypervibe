@@ -807,7 +807,7 @@ describe('github tools', () => {
     expect(listWorkflowRunArtifacts).not.toHaveBeenCalled();
   });
 
-  it('defaults to main auto-deploy for staging and manual main promotion for production', () => {
+  it('defaults to main auto-deploy for staging and independent manual deployment for production', () => {
     const projectRepo = new ProjectRepository();
     const envRepo = new EnvironmentRepository();
     const project = projectRepo.create({
@@ -844,10 +844,10 @@ describe('github tools', () => {
       runtime: target.runtime,
     }))).toEqual([
       { env: 'staging', branch: 'main', autoDeployOnPush: true, promoteFromEnvironment: undefined, runtime: { kind: 'node', version: '24' } },
-      { env: 'production', branch: 'main', autoDeployOnPush: false, promoteFromEnvironment: 'staging', runtime: { kind: 'node', version: '24' } },
+      { env: 'production', branch: 'main', autoDeployOnPush: false, promoteFromEnvironment: undefined, runtime: { kind: 'node', version: '24' } },
     ]);
 
-    expect(targets[1].promoteFromBranch).toBe('main');
+    expect(targets[1].promoteFromBranch).toBeUndefined();
 
     const stagingWorkflow = buildBranchDeployWorkflow('railway', targets[0], { includeStep: false });
     expect(stagingWorkflow.content).toContain('push:');
@@ -857,6 +857,8 @@ describe('github tools', () => {
     expect(stagingWorkflow.content).toContain('commit_sha:');
 
     const productionWorkflow = buildBranchDeployWorkflow('railway', targets[1], { includeStep: false });
+    expect(productionWorkflow.content).not.toContain('Verify promotion release evidence');
+    expect(productionWorkflow.content).toContain('Verify rollback release evidence');
     expect(productionWorkflow.content).not.toContain('  push:\n    branches:');
     expect(productionWorkflow.content).not.toContain(
       "if: github.event_name != 'push' || vars.HYPERVIBE_APPLIED_SPEC_HASH != ''"
@@ -875,7 +877,7 @@ describe('github tools', () => {
       version: 1, project: project.name,
       environments: {
         staging: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'accepted' } },
-        production: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
+        production: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main', promoteFrom: 'staging' } },
       },
     });
     const { targets } = resolveBranchDeployTargets(project);

@@ -139,7 +139,7 @@ export function githubActionsServerProgramFingerprint(params: {
   });
 }
 
-export function resolveBranchDeployTargets(project: Project): {
+export function resolveBranchDeployTargets(project: Project, previousStagingPromotionFor?: string): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -148,7 +148,7 @@ export function resolveBranchDeployTargets(project: Project): {
   const specRow = projectSpecRepo.findLatest(project.id);
   const parsedSpec = specRow ? projectSpecSchema.safeParse(specRow.document) : null;
   if (parsedSpec?.success) {
-    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data);
+    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, previousStagingPromotionFor);
     const byEnvironment = new Map(resolved.targets.map((target) => [target.environmentName, target]));
     const resolving = new Set<string>();
     const resolveProgram = (target: BranchDeployTarget): string => {
