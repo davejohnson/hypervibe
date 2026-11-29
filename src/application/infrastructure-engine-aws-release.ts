@@ -1,4 +1,3 @@
-import { DescribeServicesCommand, DescribeTaskDefinitionCommand, ECSClient } from '@aws-sdk/client-ecs';
 import { taskDefinitionIdentity } from '../adapters/providers/aws/aws-task-identity.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
@@ -6,7 +5,7 @@ import { statelessWebService, type StatelessRestoreInput } from './stateless-rol
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
-  AWS_DOCKERFILE, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
+  AWS_DOCKERFILE, currentAwsReleaseTask, awsWebServiceArn, awsRollbackImagesAvailable, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, webServiceExists, awsRequiredDockerfile, awsWorkloadImages, usesAwsWebCommand, type AwsBuildTarget, type AwsBuildResult,
 } from '../adapters/providers/aws/aws-release.client.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
@@ -195,7 +194,6 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
   const images = candidate.workloads.map(w => w.image);
   if (candidate.baseImage) images.push(candidate.baseImage);
   if (!await awsRollbackImagesAvailable(target, images).catch(() => false)) return { blocked: 'AWS could not verify the selected image digests in this environment’s registry.' };
-  const ecs = new ECSClient({ region: target.region, credentials: target.credentials });
   return {
     release: async w => {
       const bound = bindings![w.name]!;
@@ -204,15 +202,8 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
         if (result.status === 'released' && !result.health) return { ...result, status: 'unknown', message: 'AWS did not confirm the restored public endpoint.' };
         return result;
       }
-      let definition: string | undefined;
-      if (w.kind === 'cron') {
-        definition = (await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: awsResourceName(context.prefix, w.name) }))).taskDefinition?.taskDefinitionArn;
-      } else {
-        const found = await ecs.send(new DescribeServicesCommand({ cluster: clusterArn, services: [w.resource] }));
-        const service = found.services?.[0];
-        if (!found.failures?.length && found.services?.length === 1 && service?.serviceArn === w.resource && service.clusterArn === clusterArn && service.status === 'ACTIVE')
-          definition = service.taskDefinition;
-      }
+      const definition = await currentAwsReleaseTask(target, clusterArn, awsResourceName(context.prefix, w.name),
+        w.kind === 'cron' ? undefined : w.resource);
       if (!definition || taskDefinitionIdentity(definition)?.familyArn !== familyOf(w.name))
         return { service: w.name, status: 'unknown', message: 'AWS did not confirm the exact current task family.' };
       const result = await releaseTask(target, w.name, w.resource, w.image, w.kind !== 'cron', { clusterArn, taskDefinitionArn: definition,

@@ -334,6 +334,20 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
   return result;
 }
 
+export async function currentAwsReleaseTask(target: AwsReleaseTarget, cluster: string, family: string, serviceArn?: string): Promise<string | undefined> {
+  const ecs = ecsClient(target);
+  if (!serviceArn) return (await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: family }))).taskDefinition?.taskDefinitionArn;
+  return activeServiceTask(ecs, cluster, serviceArn);
+}
+
+export async function activeServiceTask(ecs: ECSClient, cluster: string, serviceArn: string): Promise<string | undefined> {
+  const found = await ecs.send(new DescribeServicesCommand({ cluster, services: [serviceArn] }));
+  const service = found.services?.[0];
+  if (!found.failures?.length && found.services?.length === 1 && service?.serviceArn === serviceArn && service.clusterArn === cluster && service.status === 'ACTIVE') {
+    return service.taskDefinition;
+  }
+}
+
 /**
  * Registers a revision of the task family with the new image (keeping the
  * engine-managed settings of the latest revision) and moves the worker to it.
