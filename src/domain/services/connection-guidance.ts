@@ -73,9 +73,8 @@ export function githubCiInspectionSetup(project: string, scope: string, supports
   const form = new URL('https://github.com/settings/personal-access-tokens/new');
   form.searchParams.set('name', limitLabel(`Hypervibe CI: ${scope}`, 40));
   form.searchParams.set('target_name', scope.split('/')[0]);
-  form.searchParams.set('contents', 'read');
   form.searchParams.set('actions', 'read');
-  const requiredPermissions = ['Metadata read', 'Contents read', 'Actions read'];
+  const requiredPermissions = ['Metadata read', 'Actions read'];
   const notes = [`Select only ${scope} under Repository access.`];
   if (supportsBranchProtection) notes.push('To inspect branch protection, also grant Administration read.');
   const credentialExample = `hv_connections action="add" provider="github" scope="${scope}" credentialsRef="env:HYPERVIBE_GITHUB_TOKEN"`;

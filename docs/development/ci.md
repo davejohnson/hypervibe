@@ -52,7 +52,7 @@ does not start deployment monitoring.
 
 Dispatch Hypervibe-managed CI deploys only through `hv_ci_trigger`. Inspect them through `hv_ci_status`: list definitions/workflows, then runs, jobs, and bounded log tails as needed, followed by `hv_health` after success. Do not dispatch, monitor, or inspect them with `gh`, code-host connectors/apps, browser/UI inspection, or direct CI/provider APIs; if `hv_ci_trigger` or `hv_ci_status` is blocked, stop and report its connection/error guidance.
 
-On a fresh clone of a project enrolled in owner recovery, `hv_ci_status` can inspect GitHub Actions using the teammate’s verified connection scoped to the repository. Compare the committed project spec and owner locator with the checkout origin, the observed numeric GitHub repository ID and the current default-branch commit. Inspect only CI evidence. Private credential activation and owner operation records belong to the enrolled device. Manual dispatch still requires an enrolled device because the repository export omits pending credential operations and cannot coordinate with an active owner operation.
+On a teammate’s clone of a project enrolled in owner recovery, `hv_ci_status` can inspect GitHub Actions on any branch using a verified connection scoped to the repository. Check the committed project spec and owner locator against the checkout origin and GitHub’s numeric repository ID. Inspect only CI evidence. Private credential activation and owner operation records belong to the enrolled device. Manual dispatch still requires an enrolled device because the repository export omits pending credential operations and cannot coordinate with an active owner operation.
 
 ## DG-104
 

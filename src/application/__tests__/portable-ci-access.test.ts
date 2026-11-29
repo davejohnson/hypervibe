@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { GitHubAdapter, GitHubApiError } from '../../adapters/providers/github/github.adapter.js';
 import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import * as ownerAccess from '../owner-vault-access.js';
 import { createCommandContext } from '../context.js';
@@ -24,7 +25,7 @@ beforeEach(() => {
   temp = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-ci-teammate-'));
   vi.stubEnv('HYPERVIBE_DATA_DIR', path.join(temp, 'device'));
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
-  vi.stubEnv('GITHUB_ACTIONS', 'true'); // The adapter supplies the observed remote branch in this offline fixture.
+  vi.stubEnv('GITHUB_ACTIONS', 'true'); // Keep the dispatch control offline.
   SqliteAdapter.resetInstance(); SecretStore.resetInstance(); initializeDatabase();
 });
 afterEach(() => {
@@ -76,12 +77,12 @@ it('guides a teammate through adding their own read-only repository connection',
   const f = setup();
   const result = await f.call('hv_ci_status');
   expect(result).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION', details: {
-    connectionSetup: { scope: repository, requiredPermissions: ['Metadata read', 'Contents read', 'Actions read'] },
+    connectionSetup: { scope: repository, requiredPermissions: ['Metadata read', 'Actions read'] },
   } } });
   const { connectionSetup } = result.error!.details as { connectionSetup: { recommendedSetupUrl: string; credentialExample: string } };
   const form = new URL(connectionSetup.recommendedSetupUrl);
   expect(form.pathname).toBe('/settings/personal-access-tokens/new');
-  expect(form.searchParams.get('contents')).toBe('read');
+  expect(form.searchParams.has('contents')).toBe(false);
   expect(form.searchParams.get('actions')).toBe('read');
   expect(JSON.stringify(result)).not.toMatch(/repo,workflow|=write|read\/write|read:packages/i);
   expect(connectionSetup.credentialExample).toContain(`scope="${repository}"`);
@@ -94,21 +95,30 @@ it('guides a teammate through adding their own read-only repository connection',
   expect(f.ctx.repos.projects.findAll()).toEqual([]);
   expect(f.openVault).not.toHaveBeenCalled();
 });
-it('suggests changing commits only after observing a different commit at the exact default branch', async () => {
-  const f = setup(); f.connect(repository);
-  f.branch.mockRejectedValueOnce(new GitHubApiError('Resource not accessible by personal access token', 403));
-  f.branch.mockResolvedValueOnce(null);
-  f.branch.mockResolvedValueOnce({ ref: 'refs/heads/other', object: { type: 'commit', sha: 'e'.repeat(40) } });
-  f.branch.mockResolvedValueOnce({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'incomplete' } });
-  for (let i = 0; i < 4; i++) {
-    const result = await f.call('hv_ci_status');
-    expect(result).toMatchObject({ ok: false, error: { code: 'PROVIDER_ERROR', message: expect.stringMatching(/unavailable/i) } });
-    expect(result.hint).toContain('Contents read');
-    expect(result.error?.message).not.toMatch(/check out/i);
+it.each([false, true])('reads repository CI from a feature branch without reading GitHub refs (canonical=%s)', async canonical => {
+  const f = setup(canonical); f.connect(repository);
+  git(f.clone, 'switch', '-qc', 'teammate-work');
+  git(f.clone, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--allow-empty', '-qm', 'Feature work');
+  expect(git(f.clone, 'rev-parse', 'HEAD')).not.toBe(f.sha);
+  f.branch.mockRejectedValue(new GitHubApiError('Resource not accessible by personal access token', 403));
+  expect(await f.call('hv_ci_status')).toMatchObject({ ok: true });
+  expect(f.list).toHaveBeenCalledWith('example', 'site');
+  expect(f.branch).not.toHaveBeenCalled();
+  expect(f.openVault).not.toHaveBeenCalled();
+});
+it.each([false, true])('inspects a checkout with a matching local project without accepting private run evidence (canonical=%s)', async canonical => {
+  const f = setup(canonical); f.connect(repository);
+  const project = f.ctx.repos.projects.create({ name: scope.project, gitRemoteUrl: remote });
+  const privateSpec = vi.spyOn(SpecStore.prototype, 'get');
+  vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunArtifacts').mockResolvedValue({ artifacts: [], total_count: 0 });
+  for (const selector of [undefined, project.name, project.id]) {
+    const result = await f.call('hv_ci_status', { project: selector, include: ['artifacts'], runId: '27' });
+    expect(result, result.error?.message).toMatchObject({ ok: true, data: { artifacts: [] } });
+    expect(result.data).not.toHaveProperty('credentialActivation');
   }
-  f.branch.mockResolvedValueOnce({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'e'.repeat(40) } });
-  expect(await f.call('hv_ci_status')).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/check out/i) } });
-  expect(f.list).not.toHaveBeenCalled();
+  expect(f.openVault).not.toHaveBeenCalled();
+  expect(privateSpec).not.toHaveBeenCalled();
+  expect(f.ctx.repos.projects.findAll()).toEqual([project]);
 });
 it.each([false, true])('reports inaccessible sections while preserving readable evidence (canonical=%s)', async canonical => {
   const f = setup(canonical); f.connect(repository);
@@ -134,13 +144,12 @@ it.each([false, true])('reports unavailable logs when GitHub can list jobs but d
     ok: false, error: { code: 'PROVIDER_ERROR', message: expect.stringMatching(/unavailable/i) },
   });
 });
-it.each(['missing connection', 'unverified scope', 'global connection', 'replaced repository', 'unknown repository', 'stale commit', 'wrong origin', 'dirty locator', 'cross-repo override', 'ambiguous workspace'] as const)(
+it.each(['missing connection', 'unverified scope', 'global connection', 'replaced repository', 'unknown repository', 'wrong origin', 'dirty locator', 'cross-repo override', 'ambiguous workspace'] as const)(
   'stops before inspecting CI on %s', async problem => {
     const f = setup();
     if (problem !== 'missing connection') f.connect(problem === 'global connection' ? undefined : problem === 'unverified scope' ? 'example/another' : repository);
     if (problem === 'unknown repository') f.identity.mockResolvedValue({ id: 815, default_branch: 'main' });
     if (problem === 'replaced repository') f.identity.mockResolvedValue({ id: 816, full_name: repository, default_branch: 'main' });
-    if (problem === 'stale commit') f.branch.mockResolvedValue({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'f'.repeat(40) } });
     if (problem === 'wrong origin') git(f.clone, 'remote', 'set-url', 'origin', 'https://github.com/elsewhere/site');
     if (problem === 'dirty locator') fs.appendFileSync(path.join(f.clone, '.hypervibe/owner.json'), '\n');
     const dirs = [f.clone];
@@ -159,6 +168,13 @@ it('refuses a conflicting stored project selection when the requested repository
   expect(f.list).not.toHaveBeenCalled();
   expect((await f.call('hv_ci_trigger', { ...args, definition: 'release.yml', ref: 'main' })).ok).toBe(false);
   expect(f.dispatch).not.toHaveBeenCalled();
+});
+it('refuses an explicitly selected same-name project that points to a different repository', async () => {
+  const f = setup(); f.connect(repository);
+  const project = f.ctx.repos.projects.create({ name: scope.project, gitRemoteUrl: 'https://github.com/example/other' });
+  expect((await f.call('hv_ci_status', { project: project.name })).ok).toBe(false);
+  expect((await f.call('hv_ci_status', { project: project.id, repo: repository })).ok).toBe(false);
+  expect(f.list).not.toHaveBeenCalled();
 });
 it('limits inspection to valid GitHub branch, workflow and run selectors', async () => {
   const f = setup(); f.connect(repository);

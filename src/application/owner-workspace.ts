@@ -207,7 +207,9 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
   const selected = selector || undefined;
   if (name === 'hv_connections' && input.action === 'remove-project' && locations.some(row => row.scope.account === (input.awsAccountId ?? input.gcpProjectId ?? input.azureSubscriptionId)))
     return commandError('VALIDATION','This cloud account holds a portable owner vault. Preserve its access until the owner records are retired.');
-  const relevantHints = hints.filter(hint => !selected || hint.scope.project === selected);
+  const enrolledCi = (name === 'hv_ci_status' || name === 'hv_ci_trigger') && (hints.length > 0 || locations.length > 0);
+  const selectedCiProject = enrolledCi && selected ? ctx.repos.projects.findById(selected) ?? ctx.repos.projects.findByName(selected) : null;
+  const relevantHints = hints.filter(hint => !selected || hint.scope.project === (selectedCiProject?.name ?? selected));
   const plan = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;
   if (name === 'hv_apply' && plan?.plan && ['owner-enroll','owner-vault'].includes(String((plan.plan as {scope?: string}).scope))) return execute();
   if (name === 'hv_import' && input.force && (!input.mode || input.mode === 'adopt') && (locations.length || hints.length))
@@ -215,14 +217,17 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
   const resolved = !plan && !selected && !relevantHints.length && locations.length ? ctx.resolveProject({readOnly:true}) : null;
   const candidates = locations.filter(location => plan ? location.projectId === plan.projectId : selected ? location.project === selected || location.projectId === selected
     : relevantHints.length ? relevantHints.some(hint => hint.scope.project === location.project) : resolved?.id === location.projectId);
-  if (['hv_ci_status', 'hv_ci_trigger'].includes(name) && (hints.length || locations.length)) {
-    const recorded = selected ? ctx.repos.projects.findById(selected) ?? ctx.repos.projects.findByName(selected) : resolved;
+  if (enrolledCi) {
+    const recorded = selectedCiProject ?? resolved;
     const project = recorded?.name ?? selected;
     const override = typeof input.repo === 'string' ? input.repo.trim().toLowerCase() : undefined;
-    const repository = override || parseGitHubRepoFromRemote(recorded?.gitRemoteUrl)?.toLowerCase();
-    if ([...hints, ...locations].some(({ scope }) =>
-      repository === scope.repository.toLowerCase() && project && project !== scope.project ||
-      project === scope.project && override && override !== scope.repository.toLowerCase()))
+    const recordedRemote = recorded?.gitRemoteUrl;
+    const recordedRepository = parseGitHubRepoFromRemote(recordedRemote)?.toLowerCase();
+    if ([...hints, ...locations].some(({ scope }) => {
+      const repository = scope.repository.toLowerCase();
+      if (project === scope.project) return (override && override !== repository) || (recordedRemote && recordedRepository !== repository);
+      return project && (override === repository || recordedRepository === repository);
+    }))
       return commandError('VALIDATION', 'Select the enrolled project and its matching GitHub repository to use CI.');
   }
   if (!candidates.length) {
@@ -239,8 +244,6 @@ export async function withOwnerOperation(ctx: CommandContext, name: string, inpu
       if (!root || roots.size !== 1)
         return commandError('VALIDATION', 'Select the single checkout of the enrolled repository to inspect CI.');
       const locator = relevantHints[0]!;
-      if (ctx.repos.projects.findByName(locator.scope.project))
-        return commandError('VALIDATION', 'Reconcile this device’s existing project records with the owner checkpoint before inspecting CI.');
       return withPortableCiCheckout({ root, locator }, () => withReadOnlyWorkspace(execute));
     }
     const localOptIn = db.prepare("SELECT p.name, p.id FROM projects p JOIN project_specs s ON s.project_id=p.id WHERE s.revision=(SELECT MAX(revision) FROM project_specs WHERE project_id=p.id) AND json_extract(s.document,'$.ownerState.enabled')=1")

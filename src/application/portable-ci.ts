@@ -18,7 +18,7 @@ export function withPortableCiCheckout<T>(checkout: Checkout, execute: () => T):
   return inspection.run(checkout, execute);
 }
 
-/** Only use the repository files from the commit observed at GitHub's default branch. */
+/** Read CI selection and identity from the same local commit. GitHub verifies the repository itself. */
 function committedDocument(root: string, sha: string, file: string): unknown {
   try {
     return JSON.parse(execFileSync('git', ['show', sha + ':' + file], { cwd: root, encoding: 'utf8', timeout: 5000,
@@ -34,7 +34,7 @@ export async function portableCiRepository(ctx: CommandContext, repoOverride?: s
   const sha = resolveGitHeadCommitSha(root, path.join(root, '.hypervibe', 'owner.json'));
   if (!sha || sha !== resolveGitHeadCommitSha(root, path.join(root, '.hypervibe', 'spec.json')) ||
     !isDeepStrictEqual(committedDocument(root, sha, '.hypervibe/owner.json'), locator))
-    throw new HvError('VALIDATION', 'Use the committed owner locator and project spec from the current default branch to inspect CI.');
+    throw new HvError('VALIDATION', 'Use the committed owner locator and project spec to inspect CI.');
   const parsed = projectSpecSchema.safeParse(committedDocument(root, sha, '.hypervibe/spec.json'));
   if (!parsed.success) throw new HvError('VALIDATION', 'The committed project spec could not be verified.');
   const spec = parsed.data;
@@ -57,15 +57,6 @@ export async function portableCiRepository(ctx: CommandContext, repoOverride?: s
   const observed = await new GitHubCodeHostIdentityAdapter(adapter).observeRepository(repository, repositoryId);
   if (observed.state !== 'present') throw new HvError('VALIDATION', 'GitHub could not verify the enrolled repository identity.');
   const [owner, repo] = repository.split('/') as [string, string];
-  const branch = await adapter.getRef(owner, repo, 'heads/' + observed.value.defaultBranch).catch(() => null);
-  if (branch?.ref !== 'refs/heads/' + observed.value.defaultBranch || branch.object?.type !== 'commit' ||
-      typeof branch.object.sha !== 'string' || !/^[0-9a-f]{40}$/i.test(branch.object.sha)) {
-    throw new HvError('PROVIDER_ERROR', `The default-branch commit for ${repository} is unavailable.`, {
-      hint: `Check that your GitHub connection for ${repository} has Contents read and retry hv_ci_status.`,
-    });
-  }
-  if (branch.object.sha.toLowerCase() !== sha)
-    throw new HvError('VALIDATION', 'Check out the exact commit currently on the enrolled repository’s default branch, then retry.');
   return { owner, repo, project, adapter,
     canonical: spec.devops ? { project: undefined, repository: observed.value, ci: new GitHubActionsOperationsAdapter(adapter), ciProvider: 'github-actions' } : undefined };
 }
