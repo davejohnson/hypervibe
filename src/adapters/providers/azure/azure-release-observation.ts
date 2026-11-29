@@ -1,6 +1,6 @@
 import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from './azure-ops.client.js';
 import { APPS_API } from './azure-release.client.js';
-import type { EngineWorkloadBinding } from '../../../domain/ports/workload-diagnostics.port.js';
+import { workloadOwnerTag, type EngineWorkloadBinding } from '../../../domain/ports/workload-diagnostics.port.js';
 import type { AzureBuildRegistry } from '../../../domain/spec/engine-ci-registry.js';
 
 export async function observeAzureReleaseWorkload(tokens: AzureTokenProvider, bound: EngineWorkloadBinding) {
@@ -27,4 +27,15 @@ export async function verifyAzureReleaseTask(tokens: AzureTokenProvider, id: str
   const tags = task.body.tags as Record<string, unknown> | undefined;
   if (task.status !== 200 || String(task.body.id).toLowerCase() !== id.toLowerCase() || (task.body.properties as { status?: string } | undefined)?.status !== 'Enabled'
     || expectedOwner && (tags?.['managed-by'] !== 'hypervibe' || tags?.['hv-environment'] !== expectedOwner)) throw new Error('Azure did not confirm the exact enabled environment build task.');
+}
+
+/** ARM paths are reusable. Bind a manual release to the creation time of the applied resource. */
+export async function observeAzureManualIdentity(tokens: AzureTokenProvider, bound: EngineWorkloadBinding) {
+  const observed = await observeAzureReleaseWorkload(tokens, bound);
+  const createdAt = (observed.body.systemData as { createdAt?: unknown } | undefined)?.createdAt;
+  const owner = workloadOwnerTag(observed.body.tags);
+  if (!owner || bound.ownerEnvironmentId && owner !== bound.ownerEnvironmentId
+    || typeof createdAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(createdAt)
+    || !Number.isFinite(Date.parse(createdAt))) throw new Error('Azure did not confirm the workload owner and creation time.');
+  return { observed, owner, createdAt };
 }

@@ -1,6 +1,7 @@
 import { DescribeExpressGatewayServiceCommand, DescribeServicesCommand, DescribeTaskDefinitionCommand, ECSClient, type Tag } from '@aws-sdk/client-ecs';
+import { GetScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
-import { workloadBinding, workloadOwnerTag } from '../../../domain/ports/workload-diagnostics.port.js';
+import { workloadBinding, workloadOwnerTag, type EngineWorkloadBinding } from '../../../domain/ports/workload-diagnostics.port.js';
 import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
 import { awsWebServiceArn, webServiceUrl, type AwsReleaseTarget } from './aws-release.client.js';
 import { awsWorkloadRoleArn } from './aws-secret-scope.js';
@@ -16,7 +17,18 @@ function taggedOwner(tags: Tag[] | undefined) {
   return id;
 }
 
-/** Older exports identify an Express endpoint or exact task revision. Its native owner must agree with the build project's tag. */
+/** Read the creation time from ECS, which can reuse a service ARN and endpoint after deletion. */
+export async function observeAwsExpressIdentity(target: Pick<AwsReleaseTarget, 'region' | 'credentials'>, bound: EngineWorkloadBinding) {
+  const ecs = new ECSClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
+  const service = (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn: bound.serviceId, include: ['TAGS'] }))).service;
+  if (service?.serviceArn !== bound.serviceId || service.status?.statusCode !== 'ACTIVE' || !service.createdAt
+    || (bound.url && webServiceUrl(service) !== bound.url)) throw new Error(refused);
+  const owner = taggedOwner(service.tags);
+  if (bound.ownerEnvironmentId && bound.ownerEnvironmentId !== owner) throw new Error(refused);
+  return { service, owner, createdAt: service.createdAt.toISOString() };
+}
+
+/** A retained task revision or an applied service creation time ties the release to its native workload. */
 export async function inspectAwsManualWorkload(input: {
   target: AwsReleaseTarget; environment: Environment; spec: ProjectSpec; name: string; resource: string; expectedOwner?: string;
 }) {
@@ -31,15 +43,12 @@ export async function inspectAwsManualWorkload(input: {
   const ownerToMatch = bound.ownerEnvironmentId ?? expectedOwner;
   if (bound.region !== target.region || bound.workloadKind !== kind || bound.resourceType !== type
     || (type !== 'ecs-task' && bound.serviceId !== serviceArn) || (bound.clusterArn && bound.clusterArn !== clusterArn)) throw new Error(refused);
-  const ecs = new ECSClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
   if (type === 'ecs-express') {
-    const observed = (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn, include: ['TAGS'] }))).service;
-    if (observed?.serviceArn !== serviceArn || observed.status?.statusCode !== 'ACTIVE'
-      || (bound.url && webServiceUrl(observed) !== bound.url)) throw new Error(refused);
-    const owner = taggedOwner(observed.tags);
-    if ((ownerToMatch !== undefined && ownerToMatch !== owner) || (!ownerToMatch && !bound.url && owner !== environment.id)) throw new Error(refused);
-    return { owner, web: observed };
+    const observed = await observeAwsExpressIdentity(target, bound);
+    if (observed.createdAt !== bound.resourceCreatedAt || ownerToMatch && ownerToMatch !== observed.owner) throw new Error(refused);
+    return { owner: observed.owner, web: observed.service };
   }
+  const ecs = new ECSClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
   const recorded = taskDefinitionIdentity(bound.taskDefinitionArn);
   if (bound.clusterArn !== clusterArn || recorded?.family !== resource || recorded.familyArn !== `arn:aws:ecs:${target.region}:${target.accountId}:task-definition/${resource}`
     || (type === 'ecs-task' && bound.serviceId !== bound.taskDefinitionArn)) throw new Error(refused);
@@ -55,6 +64,13 @@ export async function inspectAwsManualWorkload(input: {
     if (found.failures?.length || found.services?.length !== 1 || live?.serviceArn !== serviceArn || live.clusterArn !== clusterArn
       || live.status !== 'ACTIVE' || taskDefinitionIdentity(live.taskDefinition)?.familyArn !== recorded.familyArn || taggedOwner(live.tags) !== owner) throw new Error(refused);
     currentId = live.taskDefinition!;
+  } else {
+    const expectedArn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${resource}`;
+    if (bound.scheduleArn !== expectedArn) throw new Error(refused);
+    const scheduler = new SchedulerClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
+    const schedule = await scheduler.send(new GetScheduleCommand({ Name: resource, GroupName: 'default' }));
+    if (schedule.Arn !== expectedArn || schedule.State !== 'ENABLED' || schedule.Target?.Arn !== clusterArn
+      || schedule.Target.EcsParameters?.TaskDefinitionArn !== recorded.familyArn) throw new Error(refused);
   }
   const current = currentId === bound.taskDefinitionArn ? snapshot : await read(currentId);
   const task = current.taskDefinition, id = task?.taskDefinitionArn;

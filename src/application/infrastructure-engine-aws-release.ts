@@ -1,4 +1,3 @@
-import { CodeBuildClient } from '@aws-sdk/client-codebuild';
 import { inspectAwsManualWorkload } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { statelessWebService, type StatelessRestoreInput } from './stateless-rollback.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
@@ -57,9 +56,9 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
     let owner = applied.owner;
     try {
       for (const name of selected) owner = (await inspect(name, owner)).owner;
-    } catch { return { blocked: 'AWS could not confirm the exact bound workloads and their environment ownership. Check the committed bindings and AWS access.' }; }
+    } catch { return { blocked: 'AWS could not confirm the applied workload identity or schedule. Check AWS access. To refresh older bindings, run hv_plan and hv_apply in the checkout holding the engine state, then commit the updated bindings.' }; }
     target.environmentId = owner!;
-    const verified = await inspectAwsBuildProject(target, new CodeBuildClient({ region: target.region, credentials: target.credentials }));
+    const verified = await inspectAwsBuildProject(target);
     if ('error' in verified) return { blocked: verified.error };
     if (target.webCommands && !verified.webCommands) return { blocked: 'The installed AWS build project does not support the selected web start command.' };
     buildProject = verified;
@@ -120,6 +119,12 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: {
           catch { return { service: name, status: 'unknown', message: 'AWS could not reverify this workload before switching the image.' }; }
         }
         result = await releaseTask(target, name, resource, image, kind !== 'cron', checked?.exact, kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined);
+      }
+      if (boundRelease && kind === 'cron' && result.status === 'released') {
+        const confirmed = await inspect(name, target.environmentId).catch(() => undefined);
+        if (!confirmed?.exact || confirmed.exact.taskDefinitionArn !== result.taskDefinitionArn) return {
+          ...result, status: 'unknown', message: 'AWS registered the revision but could not confirm the bound schedule targets its cluster and latest revision.',
+        };
       }
       if (enrolled === name && result.status === 'released') {
         if (!baseImage || !result.releaseIdentity || result.imageUri !== image || !result.health || result.health.status < 200 || result.health.status >= 300) {

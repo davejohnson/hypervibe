@@ -13,13 +13,15 @@ it('projects exact retained AWS native identities and log destinations for web, 
     'aws_ecs_cluster.main': { arn: `${ecs}:cluster/historical` },
     'aws_ecs_service.worker': { id: `${ecs}:service/historical/worker` },
     'aws_ecs_task_definition.worker': { arn: `${ecs}:task-definition/worker:5`, container_definitions: JSON.stringify([{ name: 'app', secrets: [{ valueFrom: 'private-state-secret' }], logConfiguration: { options: { 'awslogs-group': '/exact/logs', 'awslogs-stream-prefix': 'native-worker' } } }]) },
+    'aws_scheduler_schedule.nightly': { arn: `arn:aws:scheduler:${region}:${accountId}:schedule/default/job` },
     'aws_ecs_task_definition.nightly': { arn: `${ecs}:task-definition/job:3`, container_definitions: '[]' },
   });
   const result = projectAwsWorkloadBindings(native, { web: {}, worker: { workloadKind: 'worker' }, nightly: { workloadKind: 'cron' } }, { accountId, region });
   expect(result.worker).toMatchObject({ serviceId: `${ecs}:service/historical/worker`, clusterArn: `${ecs}:cluster/historical`, taskDefinitionArn: `${ecs}:task-definition/worker:5`, logGroup: '/exact/logs', logStreamPrefix: 'native-worker/app/' });
   expect(result.nightly!.resourceType).toBe('ecs-task'); expect(result.web).toEqual({ serviceId: `${ecs}:service/historical/historical-native-web`, workloadKind: 'web', resourceType: 'ecs-express', region, clusterArn: `${ecs}:cluster/historical`,
     logGroup: '/exact/logs', logStreamPrefix: 'native-web/Main/', url: 'https://historical-native-web.ecs.eu-west-1.on.aws' });
-  const manual = projectAwsWorkloadBindings(native, { web: {} }, { accountId, region, includeReleaseOwner: true });
+  const manual = projectAwsWorkloadBindings(native, { web: {}, nightly: { workloadKind: 'cron' } }, { accountId, region, includeReleaseOwner: true });
+  expect(manual.nightly?.scheduleArn).toBe(`arn:aws:scheduler:${region}:${accountId}:schedule/default/job`);
   expect(manual.web?.ownerEnvironmentId).toBe(owner);
   expect(JSON.stringify(manual)).not.toContain('private-state-secret');
   expect(JSON.stringify(result)).not.toContain('private-state-secret');
@@ -76,4 +78,21 @@ it('retires a removed engine workload only after a complete apply to the same ta
   engine.inspectState.mockResolvedValue({ ok: true, present: false });
   await recordEngineWorkloadBindings(ctx, engine as never, { ...params, desiredServices: [] } as never);
   expect(update).not.toHaveBeenCalled();
+});
+
+it('accepts a changed creation time only for an explicitly recreated engine address', async () => {
+  const native = { serviceId: ecs + ':service/same/web', resourceType: 'ecs-express', workloadKind: 'web', region };
+  const environment = { id: owner, platformBindings: { services: { web: { ...native, resourceCreatedAt: '2025-01-01T00:00:00Z' } } } };
+  const update = vi.fn();
+  const ctx = { repos: { environments: { findById: () => environment, updatePlatformBindings: update } } } as never;
+  const engine = { inspectState: vi.fn(async () => ({ ok: true, present: true, value: { web: { ...native } } })) } as never;
+  const address = 'aws_ecs_express_gateway_service.web', createdAt = '2026-01-01T00:00:00Z';
+  const segment = { id: 'native', engine: 'opentofu', planDigest: 'digest', addresses: ['unrelated.address'] };
+  const params = { environment, provider: 'aws', desiredServices: ['web'], readCreation: async () => ({ address, createdAt }),
+    appliedActions: [{ id: 'service:web', type: 'replace', metadata: { engineSegment: segment } }] } as never;
+  expect(await recordEngineWorkloadBindings(ctx, engine, params)).toMatchObject({ ok: false });
+  expect(update).not.toHaveBeenCalled();
+  segment.addresses = [address];
+  expect(await recordEngineWorkloadBindings(ctx, engine, params)).toMatchObject({ ok: true });
+  expect(update).toHaveBeenCalledWith(owner, expect.objectContaining({ services: { web: { ...native, resourceCreatedAt: createdAt } } }));
 });

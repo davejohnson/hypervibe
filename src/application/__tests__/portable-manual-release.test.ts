@@ -6,6 +6,7 @@ import { ECSClient } from '@aws-sdk/client-ecs';
 import { CodeBuildClient } from '@aws-sdk/client-codebuild';
 import { ECRClient } from '@aws-sdk/client-ecr';
 import { S3Client } from '@aws-sdk/client-s3';
+import { SchedulerClient } from '@aws-sdk/client-scheduler';
 import { SSMClient } from '@aws-sdk/client-ssm';
 import { STSClient } from '@aws-sdk/client-sts';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -22,6 +23,12 @@ const remote = 'https://github.com/example/site';
 const account = '111122223333', region = 'us-east-1';
 const subscription = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', group = 'hv-site', location = 'eastus';
 const environment = 'testing', prefix = 'hv-site-testing';
+const createdAt = '2025-09-12T01:02:03.000Z';
+const replacement = '2026-01-01T00:00:00.000Z';
+function observedCreation(mode: string, built: boolean, healthRead: boolean) {
+  if (mode === 'replaced before build' || mode === 'replaced before switch' && built || mode === 'replaced at completion' && healthRead) return replacement;
+  return createdAt;
+}
 const secret = 'provider-only-canary';
 const dirs: string[] = [];
 function directory() { const dir = mkdtempSync(path.join(tmpdir(), 'hv-teammate-')); dirs.push(dir); return dir; }
@@ -38,12 +45,12 @@ afterEach(() => {
   SqliteAdapter.resetInstance(); SecretStore.resetInstance(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-async function clone(provider: 'aws' | 'azure', bindings: (owner: string) => Record<string, unknown>, wrongAccount = false) {
+async function clone(provider: 'aws' | 'azure', bindings: (owner: string) => Record<string, unknown>, wrongAccount = false, service = {}) {
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
   const original = directory();
   git(original, 'init', '-q', '-b', 'main'); git(original, 'remote', 'add', 'origin', remote);
   mkdirSync(path.join(original, '.hypervibe'));
-  const spec = { version: 1, project: 'site', gitRemoteUrl: remote, environments: { testing: { hosting: { provider }, services: { web: {} } } },
+  const spec = { version: 1, project: 'site', gitRemoteUrl: remote, environments: { testing: { hosting: { provider }, services: { web: service } } },
     ...(provider === 'aws' ? { secrets: { NPM_TOKEN: { ownership: 'delegated', principal: 'user:package-admin', environments: ['testing'] } } } : {}) };
   writeFileSync(path.join(original, '.hypervibe/spec.json'), JSON.stringify(spec));
   writeFileSync(path.join(original, 'Dockerfile'), 'FROM scratch\n');
@@ -67,12 +74,19 @@ async function clone(provider: 'aws' | 'azure', bindings: (owner: string) => Rec
   return { ...second, checkout, owner, sha: git(checkout, 'rev-parse', 'HEAD') };
 }
 
-it.each(['ready', 'stale endpoint', 'wrong account', 'wrong build owner', 'wrong workload owner', 'missing bindings', 'wrong repository'])('releases from older committed AWS bindings with a new database (%s)', async mode => {
+it.each(['ready', 'cron ready', 'cron retargeted before build', 'cron retargeted after registration', 'cron superseded after registration', 'missing creation identity', 'replaced before build', 'replaced before switch', 'replaced at completion', 'stale endpoint', 'wrong account', 'wrong build owner', 'wrong workload owner', 'missing bindings', 'wrong repository'])('releases from committed AWS bindings with a new database (%s)', async mode => {
   const serviceArn = 'arn:aws:ecs:' + region + ':' + account + ':service/' + prefix + '/' + prefix + '-web';
   const registry = account + '.dkr.ecr.' + region + '.amazonaws.com/' + prefix, host = 'original.example.test';
   let image = registry + '@sha256:' + 'a'.repeat(64), built = false, uploaded = false;
+  const cron = mode.startsWith('cron');
+  const resource = prefix + '-web', ecs = 'arn:aws:ecs:' + region + ':' + account;
+  const family = ecs + ':task-definition/' + resource, clusterArn = ecs + ':cluster/' + prefix;
+  const scheduleArn = 'arn:aws:scheduler:' + region + ':' + account + ':schedule/default/' + resource;
+  const web = { serviceId: serviceArn, workloadKind: 'web', resourceType: 'ecs-express', region, url: 'https://' + host,
+    ...(mode === 'missing creation identity' ? {} : { resourceCreatedAt: createdAt }), ...(mode === 'wrong workload owner' ? { ownerEnvironmentId: subscription } : {}) };
+  const job = { region, serviceId: family + ':1', taskDefinitionArn: family + ':1', resourceType: 'ecs-task', workloadKind: 'cron', clusterArn, scheduleArn };
   const f = await clone('aws', () => mode === 'missing bindings' ? {} : ({ provider: 'aws', projectId: account, environmentId: region, engine: { kind: 'opentofu' },
-    aws: { kind: 'opentofu', naming: 2, imageUri: image }, services: { web: { serviceId: serviceArn, workloadKind: 'web', resourceType: 'ecs-express', region, url: 'https://' + host, ...(mode === 'wrong workload owner' ? { ownerEnvironmentId: subscription } : {}) } } }), mode === 'wrong account');
+    aws: { kind: 'opentofu', naming: 2, imageUri: image }, services: { web: cron ? job : web } }), mode === 'wrong account', cron ? { workloadKind: 'cron', startCommand: 'node job.js', cronSchedule: '0 5 * * *' } : {});
   if (mode === 'wrong repository') git(f.checkout, 'remote', 'set-url', 'origin', 'https://github.com/another/site');
   const tags = [{ key: 'managed-by', value: 'hypervibe' }, { key: 'hv-environment', value: f.owner }];
   vi.spyOn(STSClient.prototype, 'send').mockImplementation(async () => ({ Credentials: { AccessKeyId: 'id', SecretAccessKey: 'key', SessionToken: 'session' } }));
@@ -94,10 +108,25 @@ it.each(['ready', 'stale endpoint', 'wrong account', 'wrong build owner', 'wrong
     expect((command as any).input.environmentVariablesOverride).toContainEqual({ name: 'NPM_TOKEN', value: '/hypervibe/' + f.owner + '/NPM_TOKEN', type: 'PARAMETER_STORE' });
     built = true; return { build: { id: 'build', buildStatus: 'SUCCEEDED' } };
   });
-  let patched = false;
+  let patched = false, healthRead = false;
+  vi.spyOn(SchedulerClient.prototype, 'send').mockImplementation(async command => {
+    expect((command as any).input).toEqual({ Name: resource, GroupName: 'default' });
+    const retargeted = mode === 'cron retargeted before build' || mode === 'cron retargeted after registration' && patched;
+    return { Arn: scheduleArn, State: 'ENABLED', Target: { Arn: clusterArn, EcsParameters: { TaskDefinitionArn: retargeted ? family + ':1' : family } } };
+  });
   const runtimeRefs = [{ name: 'API_KEY', valueFrom: 'arn:aws:ssm:' + region + ':' + account + ':parameter/hypervibe/' + f.owner + '/API_KEY' }];
   vi.spyOn(ECSClient.prototype, 'send').mockImplementation(async command => {
-    if (command.constructor.name === 'DescribeExpressGatewayServiceCommand') return { service: { serviceArn, status: { statusCode: 'ACTIVE' }, tags, currentDeployment: patched ? 'deployment-B' : 'deployment-A',
+    if (command.constructor.name === 'DescribeTaskDefinitionCommand') {
+      const id = (command as any).input.taskDefinition;
+      const current = patched ? (mode === 'cron superseded after registration' ? ':3' : ':2') : ':1';
+      const role = 'arn:aws:iam::' + account + ':role/hypervibe/app/' + prefix + '-runtime';
+      return { tags, taskDefinition: { taskDefinitionArn: id === resource ? family + current : id, family: resource, taskRoleArn: role, executionRoleArn: role,
+        containerDefinitions: [{ name: 'app', image }], status: 'ACTIVE' } };
+    }
+    if (command.constructor.name === 'RegisterTaskDefinitionCommand') {
+      image = (command as any).input.containerDefinitions[0].image; patched = true; return { taskDefinition: { taskDefinitionArn: family + ':2' } };
+    }
+    if (command.constructor.name === 'DescribeExpressGatewayServiceCommand') return { service: { serviceArn, createdAt: new Date(observedCreation(mode, built, healthRead)), status: { statusCode: 'ACTIVE' }, tags, currentDeployment: patched ? 'deployment-B' : 'deployment-A',
       activeConfigurations: [{ primaryContainer: { image, secrets: runtimeRefs }, ingressPaths: [{ accessType: 'PUBLIC', endpoint: mode === 'stale endpoint' ? 'other.example.test' : host }] }] } };
     if (command.constructor.name === 'UpdateExpressGatewayServiceCommand') {
       const input = (command as any).input; expect(input.serviceArn).toBe(serviceArn); expect(input.primaryContainer.secrets).toEqual(runtimeRefs); image = input.primaryContainer.image; patched = true; return {};
@@ -105,10 +134,11 @@ it.each(['ready', 'stale endpoint', 'wrong account', 'wrong build owner', 'wrong
     expect(command.constructor.name).toBe('DescribeServiceDeploymentsCommand');
     return { serviceDeployments: [{ serviceArn, serviceDeploymentArn: 'deployment-B', status: 'SUCCESSFUL' }] };
   });
-  vi.stubGlobal('fetch', async () => new Response('application ok'));
+  vi.stubGlobal('fetch', async () => { healthRead = true; return new Response('application ok'); });
   const result = await f.deploy();
-  expect(result.ok, JSON.stringify(result)).toBe(mode === 'ready');
-  expect([uploaded, built, patched]).toEqual(Array(3).fill(mode === 'ready'));
+  expect(result.ok, JSON.stringify(result)).toBe(mode === 'ready' || mode === 'cron ready');
+  expect([uploaded, built]).toEqual(Array(2).fill(['ready', 'cron ready', 'cron retargeted after registration', 'cron superseded after registration', 'replaced before switch', 'replaced at completion'].includes(mode)));
+  expect(patched).toBe(['ready', 'cron ready', 'cron retargeted after registration', 'cron superseded after registration', 'replaced at completion'].includes(mode));
   if (mode === 'ready') {
     expect(ssm).toHaveBeenCalled(); expect(image).toBe(registry + '@sha256:' + 'b'.repeat(64));
     expect(JSON.stringify(result)).toContain(f.sha); expect(JSON.stringify(result)).not.toContain(secret);
@@ -116,22 +146,23 @@ it.each(['ready', 'stale endpoint', 'wrong account', 'wrong build owner', 'wrong
   }
 });
 
-it.each(['ready', 'stale workload', 'stale registry', 'wrong group', 'missing bindings', 'wrong workload owner', 'disabled build task'])('releases using the applied Azure registry after cloning (%s)', async mode => {
+it.each(['ready', 'missing creation identity', 'replaced before build', 'replaced before switch', 'replaced at completion', 'wrong shared environment', 'stale workload', 'stale registry', 'wrong group', 'missing bindings', 'wrong workload owner', 'disabled build task'])('releases using the applied Azure registry after cloning (%s)', async mode => {
   const scope = { subscriptionId: subscription, resourceGroup: group };
   const app = '/subscriptions/' + subscription + '/resourceGroups/' + group + '/providers/Microsoft.App/containerApps/' + prefix + '-web';
   const shared = azureEngineLayout({ id: 'project', name: 'site' }, environment, 'any-local-id', scope).shared;
+  const managedEnvironmentId = mode === 'wrong shared environment' ? shared.appsEnvironmentId.replace('/hv-site-shared-apps', '/hv-other-shared-apps') : shared.appsEnvironmentId;
   const host = 'original.azurecontainerapps.io', url = 'https://' + host;
   const f = await clone('azure', owner => mode === 'missing bindings' ? {} : ({ provider: 'azure', projectId: subscription, environmentId: group, engine: { kind: 'opentofu' },
     azure: { kind: 'opentofu', naming: 2, buildRegistry: azureCiRegistry({ ...scope, environmentId: owner }) },
-    services: { web: { serviceId: app, workloadKind: 'web', resourceType: 'container-app', region: location, managedEnvironmentId: shared.appsEnvironmentId, url, ...(mode === 'wrong workload owner' ? { ownerEnvironmentId: subscription } : {}) } } }), mode === 'wrong group');
+    services: { web: { serviceId: app, workloadKind: 'web', resourceType: 'container-app', region: location, managedEnvironmentId, ...(mode === 'missing creation identity' ? {} : { resourceCreatedAt: createdAt }), url, ...(mode === 'wrong workload owner' ? { ownerEnvironmentId: subscription } : {}) } } }), mode === 'wrong group');
   const registry = azureCiRegistry({ ...scope, environmentId: f.owner }), tags = { 'managed-by': 'hypervibe', 'hv-environment': f.owner };
   const old = registry.loginServer + '/app@sha256:' + 'a'.repeat(64), next = registry.loginServer + '/app@sha256:' + 'b'.repeat(64);
   const runtime = [{ name: 'API_KEY', secretRef: 'api-key' }];
-  let image = old, uploaded = false, built = false;
+  let image = old, uploaded = false, built = false, healthRead = false;
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const u = new URL(input), method = init?.method ?? 'GET';
     if (u.host === 'login.microsoftonline.com') return Response.json({ access_token: 'access', expires_in: 3600 });
-    if (u.host === host) return new Response('application ok');
+    if (u.host === host) { healthRead = true; return new Response('application ok'); }
     if (u.pathname === registry.id) return Response.json({ id: registry.id, tags: mode === 'stale registry' ? {} : tags, properties: { loginServer: registry.loginServer, roleAssignmentMode: 'LegacyRegistryPermissions', provisioningState: 'Succeeded' } });
     if (u.pathname === registry.id + '/tasks/' + prefix + '-images') return Response.json({ id: u.pathname, tags, properties: { status: mode === 'disabled build task' ? 'Disabled' : 'Enabled' } });
     if (u.pathname.endsWith('/listBuildSourceUploadUrl')) return Response.json({ uploadUrl: 'https://upload.example.test/source', relativePath: 'source/src.tgz' });
@@ -146,14 +177,15 @@ it.each(['ready', 'stale workload', 'stale registry', 'wrong group', 'missing bi
       image = body.properties.template.containers[0].image; return Response.json({}, { status: 202 });
     }
     const template = { containers: [{ name: 'app', image, env: runtime }] }, rev = image === old ? 'rev-a' : 'rev-b';
-    if (u.pathname === app) return Response.json({ id: app, location, tags, properties: { managedEnvironmentId: mode === 'stale workload' ? shared.appsEnvironmentId + '-replacement' : shared.appsEnvironmentId, template,
+    if (u.pathname === app) return Response.json({ id: app, location, tags, systemData: { createdAt: observedCreation(mode, built, healthRead) }, properties: { managedEnvironmentId: mode === 'stale workload' ? managedEnvironmentId + '-replacement' : managedEnvironmentId, template,
       latestRevisionName: rev, latestReadyRevisionName: rev, provisioningState: 'Succeeded', configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: host, traffic: [{ latestRevision: true, weight: 100 }] } } } });
     if (u.pathname === app + '/revisions/' + rev) return Response.json({ id: u.pathname, properties: { active: true, trafficWeight: 100, provisioningState: 'Provisioned', healthState: 'Healthy', template } });
     throw new Error('Unexpected Azure request: ' + u.pathname);
   });
   const result = await f.deploy();
   expect(result.ok, JSON.stringify(result)).toBe(mode === 'ready');
-  expect([uploaded, built, image === next]).toEqual(Array(3).fill(mode === 'ready'));
+  expect([uploaded, built]).toEqual(Array(2).fill(['ready', 'replaced before switch', 'replaced at completion'].includes(mode)));
+  expect(image === next).toBe(['ready', 'replaced at completion'].includes(mode));
   if (mode === 'ready') expect(JSON.stringify(result)).toContain(f.sha);
 });
 
@@ -164,6 +196,7 @@ it.each(['worker', 'cron'] as const)('verifies an older %s binding against its e
   const resource = prefix + '-background', arn = 'arn:aws:ecs:' + region + ':' + account;
   const familyArn = arn + ':task-definition/' + resource, clusterArn = arn + ':cluster/' + prefix;
   const serviceArn = arn + ':service/' + prefix + '/' + resource;
+  const scheduleArn = 'arn:aws:scheduler:' + region + ':' + account + ':schedule/default/' + resource;
   const spec = projectSpecSchema.parse({ version: 1, project: 'site', environments: { testing: { hosting: { provider: 'aws' },
     services: { background: { workloadKind: kind, startCommand: 'node job.js', ...(kind === 'cron' ? { cronSchedule: '0 5 * * *' } : {}) } } } } });
   const target = { accountId: account, region, prefix, credentials: { accessKeyId: 'test', secretAccessKey: 'test', sessionToken: 'test' } };
@@ -171,8 +204,14 @@ it.each(['worker', 'cron'] as const)('verifies an older %s binding against its e
   const tags = [{ key: 'hv-environment', value: subscription }, { key: 'managed-by', value: 'hypervibe' }];
   const bound = { name: environment, id: 'fresh', projectId: 'project', createdAt: new Date(), updatedAt: new Date(),
     platformBindings: { services: { background: { region, workloadKind: kind, resourceType: kind === 'cron' ? 'ecs-task' : 'ecs-service', clusterArn,
-      serviceId: kind === 'cron' ? familyArn + ':1' : serviceArn, taskDefinitionArn: familyArn + ':1' } } } };
+      ...(kind === 'cron' ? { scheduleArn } : {}), serviceId: kind === 'cron' ? familyArn + ':1' : serviceArn, taskDefinitionArn: familyArn + ':1' } } } };
   let roleVerified = true, sameOwner = true;
+  const schedule = { Arn: scheduleArn, State: 'ENABLED', Target: { Arn: clusterArn, EcsParameters: { TaskDefinitionArn: familyArn } } };
+  vi.spyOn(SchedulerClient.prototype, 'send').mockImplementation(async command => {
+    expect(command.constructor.name).toBe('GetScheduleCommand');
+    expect((command as any).input).toEqual({ Name: resource, GroupName: 'default' });
+    return schedule;
+  });
   vi.spyOn(ECSClient.prototype, 'send').mockImplementation(async command => {
     const input = (command as any).input;
     expect(input.include).toEqual(['TAGS']);
@@ -189,4 +228,15 @@ it.each(['worker', 'cron'] as const)('verifies an older %s binding against its e
   await expect(inspect()).rejects.toThrow(/verify/);
   roleVerified = true; sameOwner = false;
   await expect(inspect()).rejects.toThrow(/verify/);
+  if (kind === 'cron') {
+    sameOwner = true;
+    schedule.Target.EcsParameters.TaskDefinitionArn = familyArn + ':1';
+    await expect(inspect()).rejects.toThrow(/verify/);
+    schedule.Target.EcsParameters.TaskDefinitionArn = familyArn;
+    schedule.Target.Arn = clusterArn + '-elsewhere';
+    await expect(inspect()).rejects.toThrow(/verify/);
+    schedule.Target.Arn = clusterArn;
+    schedule.Arn += '-other';
+    await expect(inspect()).rejects.toThrow(/verify/);
+  }
 });

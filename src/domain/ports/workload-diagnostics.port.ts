@@ -25,6 +25,10 @@ export interface EngineWorkloadBinding {
   workloadKind: string;
   /** Original owner tag observed on this exact applied resource. */
   ownerEnvironmentId?: string;
+  /** Provider creation time observed when recording the applied workload. */
+  resourceCreatedAt?: string;
+  /** EventBridge schedule recorded at the managed job's engine address. */
+  scheduleArn?: string;
   resourceType: 'ecs-express' | 'ecs-service' | 'ecs-task' | 'container-app' | 'container-job';
   region: string;
   url?: string;

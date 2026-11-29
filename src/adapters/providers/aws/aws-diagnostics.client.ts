@@ -50,6 +50,7 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
       binding.clusterArn = stateString(resources.get('aws_ecs_cluster.main')?.arn);
       const task = resources.get(`aws_ecs_task_definition.${key}`);
       binding.taskDefinitionArn = stateString(task?.arn);
+      if (scope.includeReleaseOwner && kind === 'cron') binding.scheduleArn = stateString(resources.get(`aws_scheduler_schedule.${key}`)?.arn);
       const containers = JSON.parse(String(task?.container_definitions ?? '[]')) as Array<{ name?: string; logConfiguration?: { options?: Record<string, string> } }>;
       const logs = containers.find((c) => c.name === 'app')?.logConfiguration?.options;
       binding.logGroup = logs?.['awslogs-group'];

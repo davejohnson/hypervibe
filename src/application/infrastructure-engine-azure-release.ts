@@ -1,5 +1,5 @@
-import { observeAzureReleaseWorkload, verifyAzureReleaseRegistry, verifyAzureReleaseTask } from '../adapters/providers/azure/azure-release-observation.js';
-import { workloadBinding, workloadOwnerTag } from '../domain/ports/workload-diagnostics.port.js';
+import { observeAzureManualIdentity, verifyAzureReleaseRegistry, verifyAzureReleaseTask } from '../adapters/providers/azure/azure-release-observation.js';
+import { workloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import {
   APPS_API, AZURE_DOCKERFILE, azureReleaseDockerfile, buildWithAcrTasks, releaseAzureApp, releaseAzureJob,
@@ -103,18 +103,15 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
   let owner: string | undefined;
   const readBound = async (name: string) => {
     const bound = workloadBinding(context.environment, name);
-    const parent = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.App/managedEnvironments/`.toLowerCase();
-    const managed = bound.managedEnvironmentId?.toLowerCase();
-    if (!managed?.startsWith(parent) || !/^hv-[a-z0-9-]+-apps$/.test(managed.slice(parent.length))
+    if (bound.managedEnvironmentId?.toLowerCase() !== context.shared.appsEnvironmentId.toLowerCase()
       || (environmentSpec.hosting.region && bound.region.toLowerCase() !== environmentSpec.hosting.region.toLowerCase())) throw new Error('Unexpected Azure workload placement.');
-    const observed = await observeAzureReleaseWorkload(context.tokens, bound);
-    const id = workloadOwnerTag(observed.body.tags);
+    const { observed, owner: id, createdAt } = await observeAzureManualIdentity(context.tokens, bound);
+    if (createdAt !== bound.resourceCreatedAt) throw new Error('Azure workload creation time differs from the applied binding.');
     const properties = observed.body.properties as { configuration?: { ingress?: { fqdn?: string } } };
     const hostname = properties.configuration?.ingress?.fqdn;
     const verifiedHostname = binding.verifiedWebReleases?.[name]?.hostname;
-    if ((verifiedHostname && verifiedHostname !== hostname) || !id || (bound.ownerEnvironmentId !== undefined && bound.ownerEnvironmentId !== id) || (owner && owner !== id)
-      || (bound.url && bound.url !== 'https://' + hostname)
-      || (!bound.ownerEnvironmentId && !owner && id !== context.environment.id && !binding.buildRegistry && !bound.url && !verifiedHostname)) throw new Error('Unexpected Azure workload ownership.');
+    if ((verifiedHostname && verifiedHostname !== hostname) || (owner && owner !== id)
+      || (bound.url && bound.url !== 'https://' + hostname)) throw new Error('Unexpected Azure workload ownership.');
     owner = id;
     return observed;
   };
@@ -130,7 +127,7 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
         const observed = await readBound(name);
         firstRead ??= observed;
       }
-    } catch { return { blocked: 'Azure could not confirm the bound workloads, their managed environment and ownership. Check the committed bindings and Azure access.' }; }
+    } catch { return { blocked: 'Azure could not confirm the applied workload identity and managed environment. Check Azure access. To refresh older bindings, run hv_plan and hv_apply in the checkout holding the engine state, then commit the updated bindings.' }; }
   }
   const task = await azureBuildTaskFor(context, params.spec, owner ?? context.environment.id);
   if ('error' in task) return { blocked: task.error };

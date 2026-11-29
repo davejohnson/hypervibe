@@ -1,3 +1,4 @@
+import { ECSClient } from '@aws-sdk/client-ecs';
 import { azureBuildTaskContent } from '../../adapters/providers/azure/azure-build-task.js';
 import { azureVaultSecretName } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
 import { azureCiRegistry } from '../../adapters/providers/azure/azure-ci-registry.js';
@@ -19,6 +20,7 @@ import * as awsBackend from '../../adapters/providers/aws/tofu/aws-engine.backen
 import { environmentDeploymentContractHashForApply } from '../../domain/services/deployment-contract.service.js';
 import { parseEngineCiBinding } from '../../domain/spec/engine-ci-binding.js';
 
+const workloadCreatedAt = '2025-09-12T01:02:03.000Z';
 const accountId = '111122223333'; const region = 'us-west-2';
 const subscriptionId = '11111111-1111-4111-8111-111111111111';
 const principalId = '22222222-2222-4222-8222-222222222222';
@@ -48,6 +50,26 @@ async function fixture(provider: 'aws' | 'azure') {
   const registry = azureCiRegistry({ subscriptionId, resourceGroup: 'hv-ci-app', environmentId: env.id }); const registryId = registry.id;
   // The project's shared app environment, as the shared state records it.
   const appsEnvironmentId = 'shared' in context && 'appsEnvironmentId' in context.shared ? context.shared.appsEnvironmentId : '';
+  let createdAt = workloadCreatedAt;
+  if (provider === 'aws') {
+    const serviceArn = `arn:aws:ecs:${region}:${accountId}:service/${prefix}/${prefix}-web`;
+    vi.spyOn(ECSClient.prototype, 'send').mockImplementation(async command => {
+      expect(command.constructor.name).toBe('DescribeExpressGatewayServiceCommand');
+      expect((command as any).input.serviceArn).toBe(serviceArn);
+      return { service: { serviceArn, createdAt: new Date(createdAt), status: { statusCode: 'ACTIVE' },
+        tags: Object.entries(tags).map(([key, value]) => ({ key, value })),
+        activeConfigurations: [{ ingressPaths: [{ accessType: 'PUBLIC', endpoint: `${prefix}-web.ecs.${region}.on.aws` }] }] } };
+    });
+  } else {
+    const id = `${group}/providers/Microsoft.App/containerApps/${prefix}-web`;
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input);
+      if (url.host === 'login.microsoftonline.com') return Response.json({ access_token: 'test', expires_in: 3600 });
+      expect(url.pathname).toBe(id);
+      return Response.json({ id, location: 'westus2', tags, systemData: { createdAt },
+        properties: { managedEnvironmentId: appsEnvironmentId, template: { containers: [{ name: 'app' }] } } });
+    });
+  }
   const roleDefinition = azureCiRoleDefinitions(subscriptionId, 'hv-ci-app').release.id;
   let environmentState = provider === 'aws' ? state([
     resource('aws_iam_role.ci', { id: `${prefix}-ci`, arn: roleArn, permissions_boundary: `arn:aws:iam::${accountId}:policy/hypervibe/hypervibe-app-boundary`, tags_all: tags, assume_role_policy: JSON.stringify({ Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRoleWithWebIdentity', Principal: { Federated: `arn:aws:iam::${accountId}:oidc-provider/token.actions.githubusercontent.com` }, Condition: { StringEquals: { 'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com', 'token.actions.githubusercontent.com:sub': 'repo:owner/app:ref:refs/heads/main' } } }] }) }),
@@ -85,7 +107,7 @@ async function fixture(provider: 'aws' | 'azure') {
   vi.spyOn(ConvergeExecutor.prototype, 'loadPlan').mockReturnValue({ run: {}, document } as never);
   const execute = vi.spyOn(ConvergeExecutor.prototype, 'execute').mockResolvedValue({ success: true, applyRunId: 'accepted-apply', receipts: [] });
   const apply = () => (provider === 'aws' ? applyAwsInfrastructureEngine : applyAzureInfrastructureEngine)(ctx, { project, spec, specRevision: 1, planId: 'plan', confirmActions: [] });
-  return { ctx, project, env, spec, prefix, context, execute, document, inspectState, apply,
+  return { ctx, project, env, spec, prefix, context, execute, document, inspectState, apply, replace: () => { createdAt = '2026-01-01T00:00:00.000Z'; },
     binding: () => ctx.repos.environments.findById(env.id)!.platformBindings.engineCi,
     missing: () => { nativeMissing = true; },
     environmentState, buildState,
@@ -105,10 +127,18 @@ describe.each(['aws', 'azure'] as const)('%s CI binding publication through revi
     const f = await fixture(provider); await f.apply();
     const binding = parseEngineCiBinding(f.binding());
     expect(binding).toMatchObject({ provider, environmentId: f.env.id, environmentName: 'test', repository: 'owner/app', branch: 'main', appliedContractHash: environmentDeploymentContractHashForApply(f.spec, 'test') });
+    expect(f.ctx.repos.environments.findById(f.env.id)!.platformBindings.services).toMatchObject({ web: { resourceCreatedAt: workloadCreatedAt, ownerEnvironmentId: f.env.id } });
     expect(binding.services.web?.serviceId).toContain(`${f.prefix}-web`);
     expect(JSON.stringify(binding)).not.toContain('private-');
     f.execute.mockResolvedValue({ success: true, applyRunId: 'noop-apply', receipts: [{ actionId: 'native', status: 'skipped_noop' }] });
     await f.apply(); expect(f.binding()).toEqual(binding);
+  });
+  it('keeps the applied creation identity when a noop encounters a replacement', async () => {
+    const f = await fixture(provider);
+    await f.apply(); f.replace();
+    expect(await f.apply()).toMatchObject({ result: { success: false, error: expect.stringContaining('creation identity') } });
+    expect(f.ctx.repos.environments.findById(f.env.id)!.platformBindings.services).toMatchObject({ web: { resourceCreatedAt: workloadCreatedAt } });
+
   });
   it.each(['partial', 'pending', 'no-run', 'missing-state', 'missing-workload', 'no-intent', 'scope', 'duplicate', 'stale-branch', 'missing-identity'])('clears stale readiness for %s', async failure => {
     const f = await fixture(provider);

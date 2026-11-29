@@ -78,7 +78,7 @@ const buildProjectArn = (target: AwsReleaseTarget) => target.buildProjectArn ?? 
 const buildBucket = (target: AwsReleaseTarget) => target.sourceBucket ?? `${target.prefix}-build-${target.accountId}`;
 const buildProjectError = 'AWS could not confirm the managed build project configuration for this release. Review hv_plan scope="infrastructure" and apply the build project update before retrying.';
 
-export async function inspectAwsBuildProject(target: AwsBuildTarget, codebuild: CodeBuildClient): Promise<{ webCommands: boolean } | { error: string }> {
+export async function inspectAwsBuildProject(target: AwsBuildTarget, codebuild = new CodeBuildClient({ region: target.region, credentials: target.credentials })): Promise<{ webCommands: boolean } | { error: string }> {
   try {
     const arn = buildProjectArn(target);
     const response = await codebuild.send(new BatchGetProjectsCommand({ names: [arn] }));
@@ -329,6 +329,9 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
     if (healthCheckFailed(response.status, strictHealth)) Object.assign(result, { status: 'failed', message: `The new release is serving, but ${healthCheckPath} returned HTTP ${response.status}. Check hv_logs.` });
   } catch {
     Object.assign(result, { health: { status: 0, path: healthCheckPath }, status: 'unknown', message: `The new release is ready, but ${healthCheckPath} could not be reached to verify health.` });
+  }
+  if (result.status === 'released' && readVerified && !running(await readVerified().catch(() => undefined))) {
+    return { ...result, status: 'unknown', message: 'AWS could not confirm the same workload and image after the health check.' };
   }
   return result;
 }
