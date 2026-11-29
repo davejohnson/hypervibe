@@ -247,6 +247,8 @@ requires explicit intent to adopt and the exact reviewed mapping.
 
 ## Moving to another computer
 
+If an environment already has a project-owned Google Cloud management address in its committed bindings, a teammate can preview removing one private web service. Commit the removal in the spec and keep the service binding. Run `hv_plan scope="team-removal"` with the environment and the service. Open the returned address with the teammate’s own Google account, review the exact Cloud Run service and its revisions, then obtain approval before deleting it. Automatic enrollment and migration of an existing local project are still unavailable.
+
 When the owner wants a portable project, enable `ownerState.enabled` with `hv_spec` on the original machine. Use `hv_plan scope="owner-state"` and show the owner which cloud account, storage and encryption key will be used. After approved vault setup succeeds, plan again and review the separate transfer of the project’s private records. Save the returned recovery locator with the repository.
 
 On the replacement computer, connect GitHub and the owning cloud. Inspect `hv_status scope="owner-state"` using the locator or explicit project, repository and vault. Report the recorded resources, last known workload release and any active operation. Review `hv_plan scope="owner-state" intent="restore"` and confirm the saved action before importing private records. Use the same restore workflow to refresh an older computer after another one writes. Check the live environment with `hv_health` and a fresh plan. Preserve an active operation whose provider outcome is unknown.

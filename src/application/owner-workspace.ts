@@ -182,6 +182,7 @@ const independent = new Set(['hv_capabilities']);
  * its lease in the journal. A different machine cannot take over an uncertain provider mutation. */
 export async function withOwnerOperation(ctx: CommandContext, name: string, input: Record<string, unknown>, readOnly: boolean,
   execute: () => Promise<CommandEnvelope>): Promise<CommandEnvelope> {
+  if (name === 'hv_plan' && input.scope === 'team-removal') return withReadOnlyWorkspace(execute);
   if (independent.has(name) || name === 'hv_connections' && (['describe','verify'].includes(String(input.action)) || input.action === 'connect' && input.provider === 'aws' && !!input.awsOwnerAccount) ||
     ['hv_plan', 'hv_status'].includes(name) && input.scope === 'owner-state' || name === 'hv_apply' && typeof input.planId === 'string' && input.planId.startsWith('owner-restore-')) return execute();
   const db = SqliteAdapter.currentDatabase();

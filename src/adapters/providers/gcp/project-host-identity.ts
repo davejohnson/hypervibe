@@ -26,6 +26,12 @@ async function metadata(field: string): Promise<Response> {
   return response;
 }
 
+export async function computeProject(): Promise<{ id: string; number: string }> {
+  const [id, number] = await Promise.all(['project/project-id', 'project/numeric-project-id']
+    .map(async field => (await (await metadata(field)).text()).trim()));
+  return { id: id!, number: number! };
+}
+
 /** A request-scoped credential from the enrolled Compute Engine host. */
 export class ProjectHostGoogleIdentity extends CloudRunAdapter {
   #bearer: string;
@@ -42,9 +48,9 @@ export class ProjectHostGoogleIdentity extends CloudRunAdapter {
           gcpCredentialsMatchProject({ projectId: cloudProjectId, client_email }, cloudProjectId))) {
       throw new Error('Enroll separate management and runtime service accounts owned by the Google project.');
     }
-    const [id, number, email] = await Promise.all([
-      'project/project-id', 'project/numeric-project-id', 'instance/service-accounts/default/email',
-    ].map(async field => (await (await metadata(field)).text()).trim()));
+    const [{ id, number }, email] = await Promise.all([
+      computeProject(), metadata('instance/service-accounts/default/email').then(async response => (await response.text()).trim()),
+    ]);
     if (id !== cloudProjectId || number !== cloudProjectNumber || email !== hostServiceAccountEmail) {
       throw new Error('The Google host or its attached service account differs from the enrolled identity.');
     }
