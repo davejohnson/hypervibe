@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { engineSegmentOf, type EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
+import { stateBeforeReviewedWrite } from '../../../engine/opentofu/state-write.js';
 import { fileDigest, type EngineStatePaths } from '../../../engine/opentofu/workspace.js';
 import { setupReport, setupReportChecksum } from '../../../storage/gcp-setup-report.js';
 import { matchingReviewEngineFiles } from '../../../storage/local-review-engine.js';
@@ -15,21 +16,18 @@ const incomplete = 'The idle job and both bucket permissions must match the orig
 
 function stateAfterAttempt(paths: EngineStatePaths, attempt: SetupExecution, approvedAt: string): string {
   const { planId, status, updatedAt } = attempt;
-  const backups = fs.readdirSync(paths.backups).filter(name => name.endsWith('.tfstate')).sort();
-  const latest = backups.at(-1);
-  const stamp = latest?.slice(0, 24);
-  if (!latest || !stamp || latest !== stamp + '-' + planId + '.tfstate' ||
-      backups.filter(name => name.endsWith('-' + planId + '.tfstate')).length !== 1 ||
-      !/^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/.test(stamp) ||
-      stamp < approvedAt.replace(/[:.]/g, '-') ||
+  let prior;
+  try { prior = stateBeforeReviewedWrite(paths, planId); } catch { throw new Error(unverifiable); }
+  if (!prior) throw new Error(unverifiable);
+  const { stamp } = prior;
+  if (stamp < approvedAt.replace(/[:.]/g, '-') ||
       (status === 'running' && stamp < updatedAt.replace(/[:.]/g, '-')) ||
-      (status === 'failed' && stamp > updatedAt.replace(/[:.]/g, '-')) ||
-      !fs.lstatSync(path.join(paths.backups, latest)).isFile()) throw new Error(unverifiable);
+      (status === 'failed' && stamp > updatedAt.replace(/[:.]/g, '-'))) throw new Error(unverifiable);
   const stat = fs.lstatSync(paths.statePath, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.mtime.toISOString().replace(/[:.]/g, '-') < stamp ||
       (status === 'failed' && Math.floor(stat.mtimeMs) > Date.parse(updatedAt))) throw new Error(unverifiable);
   const hash = fileDigest(paths.statePath);
-  if (hash === fileDigest(path.join(paths.backups, latest))) throw new Error(unverifiable);
+  if (hash === prior.digest) throw new Error(unverifiable);
   return hash;
 }
 

@@ -1,9 +1,6 @@
 import { commandEnvironment } from '../application/command-environment.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
-import { ownerTargetSchema, ownerVaultSchema } from '../domain/plan/owner-state.contract.js';
-import { applyOwnerRestore, inspectSelectedOwner } from '../application/owner-workspace.js';
-import { planOwnerState } from '../application/owner-plan.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
@@ -24,7 +21,7 @@ import { z } from 'zod';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { canonicalizeLegacyGitHubSpec, deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import {
-  projectSpecSchema,
+  currentProjectSpecSchema,
   type EnvironmentSpec,
   type ProjectSpec,
 } from '../domain/spec/spec.schema.js';
@@ -573,7 +570,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const initialInput = newProject && !(initialRoot && readRepoSpecFile(initialRoot))
           ? initialGitHubSettings(canonicalInput, newProject.gitRemoteUrl, initialRoot)
           : canonicalInput;
-        const candidateSpec = projectSpecSchema.parse(initialInput);
+        const candidateSpec = currentProjectSpecSchema.parse(initialInput);
         if (!replace && previousSpec) {
           const patches = asRecord(spec.environments);
           for (const gap of environmentVariableCoverage(candidateSpec).issues) {
@@ -696,33 +693,22 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
   commands.register(
     'hv_plan',
-    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="repository" reviews GitHub files and native settings for the project. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="owner-state" reviews private cloud storage and enrollment, or restores a saved checkpoint with intent="restore" after owner inspection. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
+    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="repository" reviews GitHub files and native settings for the project. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
     {
       project: projectField,
       env: envField,
       credential: z.string().optional().describe('Declared credential role to review across all aliases and environments.'),
-      intent: z.enum(['adopt', 'rotate', 'remove', 'restore']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database. Restore previews a cloud checkpoint for scope=owner-state.'),
-      scope: z.enum(['full', 'repository', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'owner-state']).optional().describe('Default full. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
+      intent: z.enum(['adopt', 'rotate', 'remove']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database.'),
+      scope: z.enum(['full', 'repository', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Default full. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. The default .env.<env> target is prepared for every declared environment; when loading is enabled, policy-selected portable values are synced from repo .env without overwriting target values. Loaded values are encrypted in the stored plan and never returned.'),
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input and base-value syncing; the private .env.<env> scaffold is still prepared. Ignored for repository-only plans, which never load deploy env files.'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database\'s final snapshot (or, for an environment already torn down, plan deleting just that snapshot). Default keeps it so the data can be restored.'),
-      repository: z.string().optional().describe('GitHub owner/repository when recovering from explicit ownerVault coordinates.'),
-      ownerTarget: ownerTargetSchema.optional().describe('Find the existing vault in this cloud scope on a replacement device. Use with project and repository.'),
-      ownerVault: ownerVaultSchema.optional().describe('Optional existing provider-native owner vault for scope="owner-state". Access and native identity are verified before enrollment.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, deleteFinalSnapshot, repository, ownerVault, ownerTarget }) => {
-      if (intent === 'restore' || repository || ownerTarget) {
-        if (scope !== 'owner-state' || intent !== 'restore' || [env, services, envVars, envFile, secretRefs, credential, deleteFinalSnapshot].some(v => v !== undefined) || includeEnvFile)
-          return commandError('VALIDATION', 'Restoration accepts scope="owner-state", intent="restore" and optional project, repository and ownerVault.');
-        return inspectSelectedOwner(ctx, {project: projectRef, repository, ownerVault, ownerTarget}, true);
-      }
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: scope === 'backups' || scope === 'owner-state' });
-      if (ownerVault && scope !== 'owner-state') return commandError('VALIDATION', 'ownerVault belongs to scope="owner-state".');
-      if (scope === 'owner-state' && [services, envVars, envFile, secretRefs, credential, intent, deleteFinalSnapshot].some(v => v !== undefined) || scope === 'owner-state' && includeEnvFile)
-        return commandError('VALIDATION', 'An owner-state review accepts only project, env and the optional existing owner vault.');
+    wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, deleteFinalSnapshot }) => {
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: scope === 'backups' });
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
         return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }
@@ -753,20 +739,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           next: ['hv_apply'],
         });
       }
-      const routingSpec = scope === 'backups' || scope === 'owner-state' ? specStore.getForInspection(project) : specStore.get(project);
+      const routingSpec = scope === 'backups' ? specStore.getForInspection(project) : specStore.get(project);
       const repositoryOnly = scope === 'repository';
       if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
         return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
       const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || 'staging';
-      if (scope === 'owner-state') {
-        if (!routingSpec) return commandError('VALIDATION', 'The project has no recorded desired state.');
-        const reviewed = await planOwnerState(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment, ownerVault });
-        if ('blocked' in reviewed) return commandError('VALIDATION', typeof reviewed.blocked === 'string' ? reviewed.blocked : 'The owner vault could not be prepared.');
-        const plan = reviewed.plan;
-        return commandSuccess({ planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId), scope, environment: routingEnvironment,
-          actions: plan.actions, confirmActions: plan.confirmActions }, { warnings: plan.warnings, next: ['hv_apply'] });
-      }
       const cloudRunEnvironment = routingSpec?.spec.environments[routingEnvironment]?.hosting.provider === 'cloudrun';
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, routingEnvironment);
       const selected = routingSpec?.spec.environments[routingEnvironment];
@@ -1182,15 +1160,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
   commands.register(
     'hv_status',
-    'Inspect a portable project’s private cloud checkpoint with scope="owner-state", or show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
-    { project: projectField, env: envField, scope: z.literal('owner-state').optional().describe('Inspect an enrolled cloud checkpoint, including from an empty replacement machine.'),
-      repository: z.string().optional(), ownerVault: ownerVaultSchema.optional(), ownerTarget:ownerTargetSchema.optional() },
-    wrapCommandHandler(async ({ project: projectRef, env, scope, repository, ownerVault, ownerTarget }) => {
-      if (scope === 'owner-state') {
-        if (env) return commandError('VALIDATION', 'An owner checkpoint contains the project’s enrolled environments. Omit env.');
-        return inspectSelectedOwner(ctx, {project: projectRef, repository, ownerVault, ownerTarget}, false);
-      }
-      if (ownerVault || repository || ownerTarget) return commandError('VALIDATION', 'Select scope="owner-state" to inspect a cloud owner vault.');
+    'Show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
+    { project: projectField, env: envField },
+    wrapCommandHandler(async ({ project: projectRef, env }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
@@ -1690,10 +1662,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       confirmActions: z.array(z.string()).optional().describe('Exact action ids for consequential confirmation-gated changes such as purchases, deletion, or an application-secret rotation.'),
     },
     wrapCommandHandler(async ({ project: projectRef, planId, confirmActions, useBrowserApproval }) => {
-      if (planId.startsWith('owner-restore-')) {
-        if (useBrowserApproval) return commandError('VALIDATION', 'Restore this local checkpoint with the exact confirmed action from its review.');
-        return applyOwnerRestore(ctx, planId, projectRef, confirmActions);
-      }
       if (useBrowserApproval && confirmActions) return commandError('VALIDATION', 'Use the browser approval or supply explicitly confirmed action IDs.');
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = specStore.get(project);

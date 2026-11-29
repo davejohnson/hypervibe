@@ -87,7 +87,9 @@ describe('historical migration reconciliation', () => {
     const historicalRows = db.prepare(`SELECT * FROM ${table}`).all();
     const companionRows = companion ? db.prepare('SELECT * FROM companion_meta').all() : null;
 
-    expect(adapter.migrate().map(({ version, name }) => ({ version, name }))).toEqual([
+    const upgraded = adapter.migrate().map(({ version, name }) => ({ version, name }));
+    expect(upgraded.pop()).toEqual({ version: 17, name: 'retire_portable_workspace_runs' });
+    expect(upgraded).toEqual([
       { version: 13, name: 'reconcile_historical_apply_serialization' },
       { version: 14, name: 'record_spec_writer_identity' },
       { version: 15, name: 'record_portable_project_owners' },

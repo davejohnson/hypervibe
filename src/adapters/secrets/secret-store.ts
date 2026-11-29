@@ -66,7 +66,7 @@ export class SecretStore {
       || !/^[0-9a-fA-F]+$/.test(keyHex)
     ) {
       throw new Error(
-        `${source} is corrupt (expected ${expectedCharacters} hexadecimal characters). Restore it from backup or set HYPERVIBE_SECRET_KEY; generating a new key would make existing encrypted data unrecoverable.`
+        `${source} is corrupt (expected ${expectedCharacters} hexadecimal characters). Supply the original key in .secret-key or HYPERVIBE_SECRET_KEY to read existing encrypted data.`
       );
     }
     return Buffer.from(keyHex, 'hex');

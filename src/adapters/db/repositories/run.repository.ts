@@ -320,28 +320,6 @@ export class RunRepository {
     return rows.map((row) => this.mapRow(row));
   }
 
-  /** Complete a submitted owner-vault setup after the cloud independently confirms the exact destination and access. */
-  confirmPendingOwnerVault(projectId: string, environmentId: string, configDigest: string, ownerId: string, nativeId: string): void {
-    const db = getDb();
-    db.transaction(() => {
-      const pending = db.prepare(`SELECT a.id FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
-        AND a.environment_id = p.environment_id AND a.project_id = p.project_id
-        WHERE a.type = 'apply' AND a.status = 'pending' AND a.project_id = ? AND a.environment_id = ?
-        AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'owner-vault'
-        AND json_extract(p.plan, '$.engine.ownerVault.configurationDigest') = ?
-        AND json_extract(p.plan, '$.engine.ownerVault.ownerId') = ?
-        AND EXISTS (SELECT 1 FROM json_each(a.receipts) WHERE json_extract(value,'$.step') = 'owner-state:setup-vault'
-          AND json_extract(value,'$.status') = 'pending'
-          AND json_extract(value,'$.result.engineSegment') = 'opentofu:' || json_extract(p.plan,'$.engine.ownerVault.planId'))`)
-        .all(projectId, environmentId, configDigest, ownerId) as Array<{ id: string }>;
-      for (const row of pending) {
-        this.addReceipt(row.id, { step: 'owner-state:verify-vault', status: 'success', timestamp: new Date().toISOString(),
-          result: { nativeId, message: 'The cloud confirmed the submitted owner storage and its access.' } });
-        this.updateStatus(row.id, 'succeeded');
-      }
-    }).immediate();
-  }
-
   updateStatus(id: string, status: RunStatus, error?: string): Run | null {
     const db = getDb();
     const now = new Date().toISOString();

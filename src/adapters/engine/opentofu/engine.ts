@@ -1,3 +1,4 @@
+import { recordStateWrite } from './state-write.js';
 import { environmentRetirementMappings, type AppliedDeclarations } from './environment-retirement.js';
 import fs from 'fs';
 import path from 'path';
@@ -17,7 +18,6 @@ import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js
 import { runTofu, verifyEngineVersion, type TofuCommand, type TofuRunResult } from './runner.js';
 import { OPENTOFU_VERSION } from './versions.js';
 import {
-  backupState,
   configurationDigest,
   encryptionEnvironment,
   engineStatePaths,
@@ -206,11 +206,11 @@ export class OpenTofuEngine {
         const before = await this.projectState(prepared, state => resourceId(state, true));
         if (!before.ok || !before.value) return fail('The approved resource and its failed-create marker could not be verified.');
         if (!matchesReview()) return fail(changed);
-        const backup = backupState(paths, 'resource-recovery');
-        if (!backup || fileDigest(backup) !== params.stateDigest || !matchesReview()) return fail(changed);
+        recordStateWrite(paths);
+        if (!matchesReview()) return fail(changed);
         // A lost response can follow a successful state write. Settle from the durable state.
         const cleared = await this.run({ kind: 'untaint', address: params.address }, prepared.directory, prepared.env, prepared.redact).catch(() => undefined);
-        if (!hardenPrivateFile(paths.statePath)) return fail('The private state is missing after the recovery attempt. Restore it before continuing.');
+        if (!hardenPrivateFile(paths.statePath)) return fail('OpenTofu could not find the state after the repair. Check the resource in the cloud before retrying.');
         const after = await this.projectState(prepared, state => resourceId(state, false));
         if (!after.ok || after.value !== before.value) {
           const reason = cleared && cleared.exitCode !== 0 ? failure('state recovery', cleared).error + ' ' : '';
@@ -359,6 +359,8 @@ export class OpenTofuEngine {
     state: EngineStateIdentity;
     planId: string;
     segment: EngineActionSegment;
+    /** Retain the prior state digest for read-only verification of an interrupted apply. */
+    recordPriorStateDigest?: boolean;
     /** Every address the approved actions authorize. */
     approvedAddresses: string[];
     /** Inspect the saved plan itself, as read back at this moment, before anything is applied. Anything but `true` applies nothing. */
@@ -408,9 +410,9 @@ export class OpenTofuEngine {
         try { matches = params.verifySavedPlan(JSON.parse(shown.stdout)) === true; } catch { /* a failed review is a mismatch; its error may quote private values */ }
         if (!matches) return notStarted('The saved engine plan does not do what was reviewed. Nothing was applied. Re-run hv_plan.');
       }
-      backupState(paths, params.planId);
       const before = await this.run({ kind: 'show-state' }, prepared.directory, prepared.env, prepared.redact);
       const inStateBefore = before.exitCode === 0 && !before.truncated ? stateAddresses(before.stdout) : undefined;
+      recordStateWrite(paths, params.recordPriorStateDigest ? params.planId : undefined);
       const applied = await this.run({ kind: 'apply', planFile: 'saved.tfplan' }, prepared.directory, prepared.env, prepared.redact);
       const outcomes = interpretApplyEvents(applied.stdout, params.approvedAddresses);
       const diagnostics: string[] = [];

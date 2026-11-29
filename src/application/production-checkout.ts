@@ -57,13 +57,13 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
 const sourceCommands = new Set(['hv_plan', 'hv_apply', 'hv_deploy', 'hv_launch', 'hv_migrate', 'hv_ci_trigger', 'hv_secrets', 'hv_rollback']);
 export async function checkedProductionSource(ctx: CommandContext, command: string, input: Input,
   resolveDefinition?: () => Promise<string | undefined>): Promise<ProductionSource | null | undefined> {
-  if (!sourceCommands.has(command) || input.scope === 'owner-state' || input.scope === 'spend'
+  if (!sourceCommands.has(command) || input.scope === 'spend'
     || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus || input.inspectSource))
     || (command === 'hv_rollback' && input.action === 'preview')
     || (command === 'hv_secrets' && input.action !== 'rotate' && input.action !== 'collect')) return;
   const saved = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;
   const plan = saved?.plan as Record<string, unknown> | undefined;
-  if (['owner-enroll', 'owner-vault', 'spend', 'migration-source-version'].includes(String(plan?.scope))) return;
+  if (['spend', 'migration-source-version'].includes(String(plan?.scope))) return;
   const reviewed = plan?.productionSource == null ? undefined : productionSourceSchema.parse(plan.productionSource);
   const project = saved ? ctx.repos.projects.findById(saved.projectId) : typeof input.project === 'string'
     ? ctx.repos.projects.findById(input.project) ?? ctx.repos.projects.findByName(input.project) : null;

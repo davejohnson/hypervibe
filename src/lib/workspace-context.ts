@@ -33,8 +33,3 @@ export function runWithWorkspaceDirectories<T>(
   const normalized = [...new Set(directories.map((directory) => path.resolve(directory)))];
   return workspaceStorage.run({ directories: normalized }, operation);
 }
-
-/** An enrolled project's inspection must not import checkout edits into its private records. */
-const inspection = new AsyncLocalStorage<boolean>();
-export function withReadOnlyWorkspace<T>(read: () => T): T { return inspection.run(true, read); }
-export function isReadOnlyWorkspace(): boolean { return inspection.getStore() === true; }

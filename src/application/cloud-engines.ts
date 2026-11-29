@@ -1,4 +1,3 @@
-import type { PrepareOwnerVault } from './owner-vault-setup.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
 import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
 import type { SpendReview } from '../domain/plan/billing-read.contract.js';
@@ -84,7 +83,6 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
-  prepareOwnerVault?: PrepareOwnerVault;
   costReview(environment: EnvironmentSpec, environmentName: string): EnvironmentCostReview;
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
@@ -130,7 +128,6 @@ export interface CloudEngine {
 // Engine modules load on first use: they import shared code from each other's
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
-  prepareOwnerVault: async (...args) => (await import('./google-owner-vault-setup.js')).prepareGoogleOwnerVault(...args),
   costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
@@ -158,7 +155,6 @@ const gcp: CloudEngine = {
 };
 
 const aws: CloudEngine = {
-  prepareOwnerVault: async (...args) => (await import('./aws-owner-vault-setup.js')).prepareAwsOwnerVault(...args),
   costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
   statelessRestore: {
@@ -196,7 +192,6 @@ const aws: CloudEngine = {
 };
 
 const azure: CloudEngine = {
-  prepareOwnerVault: async (...args) => (await import('./azure-owner-vault-setup.js')).prepareAzureOwnerVault(...args),
   costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),

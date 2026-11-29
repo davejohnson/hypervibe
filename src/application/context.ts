@@ -20,7 +20,13 @@ import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
-import { currentWorkspaceDirectories, isReadOnlyWorkspace, selectWorkspaceDirectory } from '../lib/workspace-context.js';
+import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
+
+interface ProjectResolutionOptions {
+  project?: string;
+  /** True requires recorded state. 'existing' also allows a new checkout to initialize its local project and bindings. */
+  readOnly?: boolean | 'existing';
+}
 
 export interface Repos {
   projects: ProjectRepository;
@@ -43,10 +49,10 @@ export interface CommandContext {
   adapterFactory: typeof adapterFactory;
 
   /** Resolve by name/id, repository identity of the active interface workspace, or CLI single-project fallback. */
-  resolveProject(opts?: { project?: string; readOnly?: boolean }): Project | null;
+  resolveProject(opts?: ProjectResolutionOptions): Project | null;
 
   /** Like resolveProject but throws HvError(NOT_FOUND | AMBIGUOUS_PROJECT). */
-  resolveProjectOrThrow(opts?: { project?: string; readOnly?: boolean }): Project;
+  resolveProjectOrThrow(opts?: ProjectResolutionOptions): Project;
 
   /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
@@ -165,7 +171,7 @@ export function createCommandContext(): CommandContext {
     }).immediate();
   };
 
-  const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly = false): Project | null => {
+  const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly: ProjectResolutionOptions['readOnly'] = false): Project | null => {
     let repoSpec;
     try {
       repoSpec = readRepoSpecFile(startDir);
@@ -194,10 +200,10 @@ export function createCommandContext(): CommandContext {
       const project = gitRemoteUrl && existing.gitRemoteUrl !== gitRemoteUrl
         ? repos.projects.update(existing.id, { gitRemoteUrl }) ?? existing
         : existing;
-      hydrateRepoBindings(project, repoBindings, readOnly);
+      hydrateRepoBindings(project, repoBindings, Boolean(readOnly));
       return project;
     }
-    if (readOnly) {
+    if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
         hint: 'Initialize the intended project through the reviewed spec workflow before read-only inspection. Preview will not create it or select another project.',
       });
@@ -251,9 +257,9 @@ export function createCommandContext(): CommandContext {
     return { selected, ambiguous: selected ? [] : candidates };
   };
 
-  const resolve = (opts?: { project?: string; readOnly?: boolean }): Project | null => {
+  const resolve = (opts?: ProjectResolutionOptions): Project | null => {
     const ref = opts?.project?.trim();
-    const readOnly = opts?.readOnly === true || isReadOnlyWorkspace();
+    const readOnly = opts?.readOnly ?? false;
     if (!ref) {
       const resolved = new Map<string, { project: Project; startDir: string }>();
       let repositoryIdentityFound = false;
@@ -276,21 +282,21 @@ export function createCommandContext(): CommandContext {
       }
       if (resolved.size === 1) {
         const selection = [...resolved.values()][0]!;
-        return hydrateAndReturn(selection.project, selection.startDir, readOnly);
+        return hydrateAndReturn(selection.project, selection.startDir, Boolean(readOnly));
       }
       if (resolved.size > 1 || repositoryIdentityFound || currentWorkspaceDirectories() !== undefined) {
         // Client workspace roots and repository identities are stronger than
         // the legacy single-project fallback. Never select unrelated state.
         return null;
       }
-      return hydrateAndReturn(resolveProject({}), undefined, readOnly);
+      return hydrateAndReturn(resolveProject({}), undefined, Boolean(readOnly));
     }
     // Accept either a project id or name in one field.
     const stored = repos.projects.findById(ref) ?? repos.projects.findByName(ref);
     if (stored) {
       const matchingDirectory = workspaceDirectories()
         .find((startDir) => workspaceMatchesProject(stored, startDir));
-      return hydrateAndReturn(stored, matchingDirectory, readOnly);
+      return hydrateAndReturn(stored, matchingDirectory, Boolean(readOnly));
     }
     for (const startDir of workspaceDirectories()) {
       const repoBacked = resolveRepoBackedProject(ref, startDir, readOnly);

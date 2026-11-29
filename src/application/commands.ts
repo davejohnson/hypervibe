@@ -1,5 +1,3 @@
-import { withOwnerSession } from './owner-vault-access.js';
-import { withOwnerOperation } from './owner-workspace.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
 import { z } from 'zod';
@@ -198,9 +196,7 @@ export class CommandRegistry implements CommandRegistrar {
     }
 
     try {
-      const execute = async () => withCommandReview(id, parsed.data, await definition.execute(parsed.data));
-      const context = this.context;
-      return context ? await withOwnerSession(() => withOwnerOperation(context, id, parsed.data, definition.access === 'read', execute)) : await execute();
+      return await withCommandReview(id, parsed.data, await definition.execute(parsed.data));
     } catch (error) {
       return commandErrorFromUnknown(error);
     }
