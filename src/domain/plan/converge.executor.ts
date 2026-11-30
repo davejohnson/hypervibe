@@ -411,7 +411,7 @@ export const planRunDocumentSchema = z.object({
     const step = z.enum(handoffSteps).safeParse(action?.metadata?.step);
     if (!review.success || !step.success || !action || document.actions.length !== 1 || action.metadata?.operation !== 'domainHandoff'
       || action.id !== `domain-handoff:${step.data}:${review.data.hostname}` || action.resource.kind !== 'domain'
-      || action.type !== ({ detach: 'destroy', claim: 'update', verify: 'noop' } as const)[step.data] || !action.verified
+      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop' } as const)[step.data] || !action.verified
       || action.resource.name !== review.data.hostname || action.resource.provider !== (step.data === 'detach' ? review.data.sourceProvider : 'cloudflare')
       || step.data !== 'verify' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
       || document.inputRequired?.length || document.environmentName !== review.data.targetEnvironment

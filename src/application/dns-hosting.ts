@@ -10,7 +10,7 @@ import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan
 import { ConvergeExecutor, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { normalizeProviderDnsRecord, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
-import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliation, getDnsBindingIdentity, hasOwnedDnsRecords, importedTrafficClaim, prepareDnsEnginePlan, verifyHandoffDnsPayload } from './dns-engine.js';
+import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliation, getDnsBindingIdentity, hasOwnedDnsRecords, importedTrafficClaim, prepareDnsEnginePlan } from './dns-engine.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { completeHostingDomainInventory, desiredDomainServiceName, DOMAIN_ADOPT_OPERATION, DOMAIN_RETARGET_OPERATION, observedDomainService } from '../domain/services/domain-attach-policy.js';
@@ -330,8 +330,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     if (source.kind === 'domain-handoff') {
       const { verifyHandoffDnsSource } = await import('./domain-handoff.js');
       try {
-        if (!verifyHandoffDnsPayload(ctx, descriptor, handoffReviewSchema.parse(source.review), source.stage)) throw new DomainHandoffBlocked('The saved DNS artifact does not target the exact reviewed public origin or verification records.');
-        await verifyHandoffDnsSource(ctx, params, source, loaded.document.actions, environment.id);
+        await verifyHandoffDnsSource(ctx, params, source, loaded.document.actions, descriptor);
       }
       catch (error) { throw new Error(error instanceof DomainHandoffBlocked ? error.message : 'The source, DNS or replacement route could not be verified before applying this handoff.'); }
     }

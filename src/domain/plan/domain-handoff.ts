@@ -17,8 +17,15 @@ export const handoffReviewSchema = z.object({
   edge: z.object({ hostname: id, accountId: id, zoneId: id, routeId: id, scriptName: id, contentHash: id, origin: id, targetFingerprint: digest }).strict(),
 }).strict();
 export type HandoffReview = z.infer<typeof handoffReviewSchema>;
-export const handoffSteps = ['detach', 'claim', 'verify'] as const;
+export const handoffSteps = ['detach', 'claim', 'verify', 'cancel'] as const;
 export type HandoffStep = typeof handoffSteps[number];
+
+export type HandoffDnsStage = { stage: 'route' | 'cleanup' } | { stage: 'restore'; sourceHost: string };
+
+export function handoffDnsTarget(review: HandoffReview, dns: HandoffDnsStage): string {
+  return dns.stage === 'restore' ? dnsHostnameSchema.parse(dns.sourceHost)
+    : new URL(normalizedTrafficOrigin(review.hostname, review.edge.origin)).hostname;
+}
 
 /** Safe endpoint discovery from the target's local ownership receipt. Live checks report whether it serves now. */
 export function ownedEdgeEndpoint(environment: Environment | null) {
@@ -33,12 +40,13 @@ export function ownedEdgeEndpoint(environment: Environment | null) {
 }
 
 /** Inspect the provider's complete saved DNS change, including identity and proxy state. TXT content remains private. */
-export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, stage: 'route' | 'cleanup'): boolean {
+export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dns: HandoffDnsStage): boolean {
+  const { stage } = dns;
   const rows = (shown as { resource_changes?: unknown } | null)?.resource_changes;
   if (!Array.isArray(rows)) return false;
   const allowed = new Map([[review.recordAddress, { id: review.recordId, name: review.hostname, type: 'CNAME' }],
     ...review.verification.map(record => [record.address, { id: record.id, name: record.name, type: 'TXT' }] as const)]);
-  const targetHost = new URL(normalizedTrafficOrigin(review.hostname, review.edge.origin)).hostname.toLowerCase().replace(/\.$/, '');
+  const targetHost = handoffDnsTarget(review, dns);
   const seen = new Set<string>();
   for (const row of rows) {
     const selected = allowed.get(row?.address);
@@ -57,7 +65,7 @@ export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, st
       continue;
     }
     const after = change.after;
-    if (!(action === 'no-op' || stage === 'route' && action === 'update') || !after || before.proxied !== true || before.ttl !== 1
+    if (!(action === 'no-op' || stage !== 'cleanup' && action === 'update') || !after || before.proxied !== true || before.ttl !== 1
       || typeof before.content !== 'string' || typeof after.content !== 'string'
       || after.content.toLowerCase().replace(/\.$/, '') !== targetHost || action === 'no-op' && !isDeepStrictEqual(before, after)
       || after.id && after.id !== before.id || change.after_unknown === true || change.after_unknown?.content === true) return false;

@@ -93,7 +93,7 @@ function fixture(provider: 'gcp' | 'cloudflare' = 'gcp') {
 }
 
 describe('DNS shared application authority', () => {
-  it('follows the original private state after a route transfer and requires the same proxied Cloudflare native ID', async () => {
+  async function adoptedHandoffRecord() {
     const f = fixture('cloudflare');
     f.spec.hosting.provider = 'railway'; f.spec.dns!.policy = { proxy: 'on' };
     const hostname = 'verified-origin.run.app';
@@ -115,6 +115,42 @@ describe('DNS shared application authority', () => {
       recordId: nativeId, recordAddress: address, verification: [], zone: { provider: 'cloudflare', zoneId: cfZoneId, zoneName: 'example.com', scope: { accountId: f.identity.scope.accountId! } },
       edge: { hostname: name, accountId: f.identity.scope.accountId!, zoneId: cfZoneId, routeId: 'route', scriptName: 'worker', contentHash: 'hash',
         origin: `https://${nextHost}`, targetFingerprint: 'f'.repeat(64) } };
+    return { f, record, address, nativeId, live, inspect, nextHost, review, hostname };
+  }
+
+  it.each([false, true])('reconciles interrupted handoff DNS after observing a switched record=%s', async switched => {
+    const { f, record, address, nativeId, live, inspect, nextHost, review, hostname } = await adoptedHandoffRecord();
+    const options = () => ({ ctx: f.ctx, project: f.project, environment: f.fresh(), environmentSpec: f.spec, owner: 'hosting-domain', domain: name });
+    const observed = (value: string) => f.observations.set(`${name}|CNAME`, { status: 'present', value: [{ ...live, values: [value] }] });
+    f.actionType('update');
+    const route = await prepareDnsEnginePlan({ ...options(), records: [{ ...record, values: [nextHost] }], handoff: { review, stage: 'route' } }, f.deps);
+    f.effects(() => observed(switched ? nextHost : hostname));
+    f.outcome('failed');
+    await f.execute(route);
+    expect(await inspect(f.fresh(), false)).toMatchObject({ pending: true, traffic: { value: switched ? nextHost : hostname, id: nativeId } });
+    f.actionType(switched ? 'update' : 'noop');
+    const restore = await prepareDnsEnginePlan({ ...options(), records: [record], retainExistingTypes: ['TXT'],
+      handoff: { review, stage: 'restore', sourceHost: hostname } }, f.deps);
+    if (switched) {
+      const planned = f.plan.mock.lastCall?.[0] as Parameters<OpenTofuEngine['plan']>[0];
+      const before = { name, type: 'CNAME', zone_id: cfZoneId, id: cfRecordId, ttl: 1, proxied: true, content: nextHost };
+      const accepts = (content: string) => planned.verifyPlannedChanges!(JSON.parse(redactEngineOutput(JSON.stringify({
+        resource_changes: [{ address, type: 'cloudflare_dns_record', mode: 'managed', change: { actions: ['update'], before, after: { ...before, content } } }],
+      }), planned.auth.redact)));
+      expect(accepts(hostname)).toBe(true);
+      expect(accepts('unreviewed.example.net')).toBe(false);
+      f.outcome('succeeded');
+      f.effects(() => observed(hostname));
+      await f.execute(restore);
+    } else {
+      expect(restore.actions).toMatchObject([{ metadata: { operation: 'dnsOwnershipReconcile' } }]);
+      expect(await executeDnsOwnershipReconciliation({ ...options(), descriptor: restore.descriptor! }, f.deps)).toMatchObject({ success: true });
+    }
+    expect(await inspect(f.fresh(), false)).toMatchObject({ pending: false, traffic: { value: hostname, id: nativeId, address } });
+  });
+
+  it('follows the original private state after a route transfer and requires the same proxied Cloudflare native ID', async () => {
+    const { f, record, address, nativeId, live, inspect, nextHost, review, hostname } = await adoptedHandoffRecord();
     f.actionType('update');
     await prepareDnsEnginePlan({ ctx: f.ctx, project: f.project, environment: f.fresh(), environmentSpec: f.spec,
       owner: 'hosting-domain', domain: name, records: [{ ...record, values: [nextHost] }], handoff: { review, stage: 'route' } }, f.deps);

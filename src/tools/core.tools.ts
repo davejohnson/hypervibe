@@ -818,7 +818,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const pending = plan.actions.some(action => action.type !== 'noop');
         return commandSuccess({ planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId), scope, environment: plan.environmentName,
           actions: plan.actions.map(({ metadata, ...action }) => action), confirmActions: plan.confirmActions }, {
-          hint: pending ? 'Review this step, apply it, then run the same target handoff plan to continue.' : 'The target hostname and its route were verified.',
+          hint: plan.actions[0]?.metadata?.step === 'cancel'
+            ? 'Review and apply the cancellation to unlock the target for infrastructure repairs.'
+            : pending ? 'Review this step, apply it, then run the same target handoff plan to continue.' : 'The target hostname and its route were verified.',
           next: pending ? ['hv_apply'] : [] });
       }
       if (scope === 'domain-adoption') {
