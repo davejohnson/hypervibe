@@ -11,15 +11,18 @@ import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
+import * as publishedGit from '../production-git.js';
 
 const directories: string[] = [];
 afterEach(() => {
   SqliteAdapter.resetInstance();
   SecretStore.resetInstance();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
@@ -49,9 +52,14 @@ function freshClone(legacy: boolean) {
   git('-C', source, 'add', '.hypervibe');
   git('-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-m', 'App settings');
   git('clone', source, checkout);
-  // Identity comes from origin, while the tracked upstream for freshness checks stays local.
+  // The fixture's GitHub identity has a local mirror of its published main branch.
   git('-C', checkout, 'remote', 'rename', 'origin', 'upstream');
   git('-C', checkout, 'remote', 'add', 'origin', spec.gitRemoteUrl);
+  vi.spyOn(publishedGit, 'readPublishedSetup').mockImplementation(async dir => {
+    const defaultCommit = git('-C', dir, 'rev-parse', 'refs/remotes/upstream/main').toString().trim();
+    const document = git('-C', dir, 'show', defaultCommit + ':.hypervibe/spec.json').toString();
+    return { defaultBranch: 'main', defaultCommit, spec: projectSpecSchema.parse(JSON.parse(document)) };
+  });
   vi.stubEnv('HYPERVIBE_DATA_DIR', path.join(root, 'new-device'));
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
   initializeDatabase();
