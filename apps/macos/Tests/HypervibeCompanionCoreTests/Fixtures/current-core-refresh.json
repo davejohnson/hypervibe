@@ -1308,7 +1308,7 @@
               "Keep customer, subscription, persona, and entitlement fixtures in the application database.seedCommand. In managed CI, Hypervibe deploys and verifies the exact desired commit before starting a newly declared seed command.",
               "Stripe idempotency keys are retry protection, not durable fixture identity. The application seed should reconcile stored Stripe IDs and deterministic metadata before creating missing customers or subscriptions.",
               "Omit publishableKey from both the spec credential projection and credentialsMap when the application does not use it.",
-              "A global legacy connection can still carry sandboxSecretKey/sandboxPublishableKey plus liveSecretKey/livePublishableKey, but separate scoped connections are required when development and staging use different Stripe sandboxes."
+              "For a shared Stripe connection, record payments.stripe.mode as sandbox or live. Separate scoped connections select the right account when two environments use different Stripe sandboxes."
             ]
           }
         ],
@@ -3017,7 +3017,7 @@
               "Keep customer, subscription, persona, and entitlement fixtures in the application database.seedCommand. In managed CI, Hypervibe deploys and verifies the exact desired commit before starting a newly declared seed command.",
               "Stripe idempotency keys are retry protection, not durable fixture identity. The application seed should reconcile stored Stripe IDs and deterministic metadata before creating missing customers or subscriptions.",
               "Omit publishableKey from both the spec credential projection and credentialsMap when the application does not use it.",
-              "A global legacy connection can still carry sandboxSecretKey/sandboxPublishableKey plus liveSecretKey/livePublishableKey, but separate scoped connections are required when development and staging use different Stripe sandboxes."
+              "For a shared Stripe connection, record payments.stripe.mode as sandbox or live. Separate scoped connections select the right account when two environments use different Stripe sandboxes."
             ]
           }
         ],
