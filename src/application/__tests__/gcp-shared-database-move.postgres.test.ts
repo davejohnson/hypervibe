@@ -10,6 +10,7 @@
  * answered by an in-memory fake and the lifecycle engine by a stand-in; no
  * cloud is contacted.
  */
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -42,6 +43,7 @@ const google = vi.hoisted(() => ({
   secrets: new Map<string, { labels: Record<string, string>; versions: string[] }>(),
   /** Cloud Run service name -> "the DATABASE_URL secret version it runs|the server its socket is on". */
   services: new Map<string, string>(),
+  workloadState: new Map<string, { address: string; id: string; uid: string; labels: Record<string, string> }>(),
   local: {} as Record<'shared' | 'own', import('./pause-fixtures.js').LocalPostgres>,
   /** The next copy job answers this instead of running. */
   copyAnswers: undefined as Record<string, unknown> | undefined,
@@ -148,8 +150,10 @@ async function answer(input: string | URL, init?: RequestInit): Promise<Response
     return server ? json(server) : json({}, 404);
   }
   if (url.hostname === 'run.googleapis.com' && method === 'GET') {
-    const running = google.services.get(url.pathname.split('/').pop()!);
-    return running ? json({ generation: '1', terminalCondition: { state: google.notServing ? 'CONDITION_FAILED' : 'CONDITION_SUCCEEDED' }, latestReadyRevision: 'r1', latestCreatedRevision: google.notServing ? 'r2' : 'r1', template: { containers: [{ env: [{ name: 'DATABASE_URL', valueSource: { secretKeyRef: { version: running.split('|')[0] } } }] }] } }) : json({}, 404);
+    const name = url.pathname.split('/').pop()!;
+    const running = google.services.get(name);
+    const workload = google.workloadState.get(name);
+    return running ? json({ name: workload?.id, uid: workload?.uid, labels: workload?.labels, generation: '1', terminalCondition: { state: google.notServing ? 'CONDITION_FAILED' : 'CONDITION_SUCCEEDED' }, latestReadyRevision: 'r1', latestCreatedRevision: google.notServing ? 'r2' : 'r1', template: { containers: [{ env: [{ name: 'DATABASE_URL', valueSource: { secretKeyRef: { version: running.split('|')[0] } } }] }] } }) : json({}, 404);
   }
   if (url.hostname === 'artifactregistry.googleapis.com') return json({ name: `projects/${GCP}/locations/${REGION}/repositories/hypervibe`, format: 'DOCKER' });
   if (method !== 'GET') throw new Error(`Unexpected ${method} ${url}`);
@@ -173,8 +177,11 @@ function standInPlan({ configuration, state, planId, verifyPlannedChanges }: Par
   const segment = segmentOf(planId);
   const effects = new Map<string, () => void | Promise<void>>();
   const actions: PlanAction[] = [];
+  const resourceChanges: Array<{ mode: 'managed'; type: string; address: string; change: { actions: string[] } }> = [];
+  const nativeActions = { noop: ['no-op'], create: ['create'], update: ['update'], replace: ['delete', 'create'], destroy: ['delete'] };
   const add = (address: string, type: PlanAction['type'], effect: () => void | Promise<void>) => {
     const mapping = configuration.resources[address]!;
+    resourceChanges.push({ address, type: address.split('.')[0]!, mode: 'managed', change: { actions: nativeActions[type] } });
     actions.push({ id: mapping.actionId, type, resource: { kind: mapping.kind, name: mapping.name, provider: 'gcp' }, verified: true, reason: `${type} ${mapping.name}`,
       ...(mapping.billable && type === 'create' ? { billable: true, requiresConfirm: true } : {}), ...(mapping.dataBearing && type === 'destroy' ? { dataBearing: true, requiresConfirm: true } : {}),
       metadata: { engineSegment: { ...segment, addresses: [address] } } });
@@ -227,9 +234,15 @@ function standInPlan({ configuration, state, planId, verifyPlannedChanges }: Par
     }
     for (const [key, service] of Object.entries((files['cloudrun.tf.json']?.resource?.google_cloud_run_v2_service ?? {}) as Record<string, Json>)) {
       const wanted = wiring(service, files);
-      if (google.services.get(service.name) !== wanted) add(`google_cloud_run_v2_service.${key}`, google.services.has(service.name) ? 'update' : 'create', () => { google.services.set(service.name, wanted); });
+      const address = `google_cloud_run_v2_service.${key}`;
+      if (google.services.get(service.name) !== wanted) add(address, google.services.has(service.name) ? 'update' : 'create', () => {
+        google.services.set(service.name, wanted);
+        google.workloadState.set(service.name, { address, id: `projects/${GCP}/locations/${REGION}/services/${service.name}`,
+          uid: google.workloadState.get(service.name)?.uid ?? randomUUID(), labels: service.labels });
+      });
     }
   }
+  if (state.partition !== 'project-shared') shownPlans.set(planId, { format_version: '1.2', resource_changes: resourceChanges });
   enginePlans.set(planId, effects);
   return Promise.resolve({ ok: true, segmentId: segment.id, segment, planFile: '/not-executed', blockers: [], unmanagedDeletes: [], actions });
 }
@@ -309,6 +322,11 @@ beforeAll(async () => {
   vi.spyOn(install, 'enginePluginCacheDir').mockReturnValue(home);
   vi.spyOn(CloudRunAdapter.prototype, 'engineAccessToken').mockResolvedValue('synthetic-token');
   vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(standInPlan);
+  vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async ({ state, project }) => {
+    if (state.partition !== 'environment' || state.environmentId !== environment.id) return { ok: true, present: false };
+    const resources = [...google.workloadState.values()].map(({ address, ...values }) => ({ address, type: 'google_cloud_run_v2_service', mode: 'managed', values }));
+    return { ok: true, present: true, value: project({ format_version: '1.0', values: { root_module: { resources } } }) };
+  });
   vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async ({ planId, approvedAddresses, verifySavedPlan }) => {
     if (verifySavedPlan && !verifySavedPlan(shownPlans.get(planId))) return { outcomes: Object.fromEntries(approvedAddresses.map((address) => [address, 'not_started' as const])), diagnostics: ['The saved engine plan does not do what was reviewed.'] };
     const outcomes: Record<string, 'succeeded' | 'failed'> = {};
@@ -344,7 +362,9 @@ describe.runIf(major >= 15)('moving a database from the shared server to a serve
     for (let round = 0; round < 3 && (round === 0 || changes(await plan(shared())).length); round++) { const done = await apply(await plan(shared())); expect(done.success, JSON.stringify(done)).toBe(true); }
     expect(changes(await plan(shared()))).toEqual([]);
     const serviceName = [...google.services.keys()][0]!;
-    ctx.repos.environments.updatePlatformBindings(environment.id, { services: { web: { serviceId: serviceName } } });
+    expect(ctx.repos.environments.findById(environment.id)?.platformBindings.services).toMatchObject({
+      web: { serviceId: serviceName, resourceUid: google.workloadState.get(serviceName)!.uid },
+    });
     sharedUrl = urls().at(-1)!;
     await asBoot('shared', record()!.databaseName, 'GRANT ALL ON SCHEMA public TO cloudsqlsuperuser');
     expect(web()).toBe(`${urls().length}|${record()!.instanceName}`);

@@ -16,6 +16,8 @@ the distributed user workflow lives in
 
 Generated CI may build an application image and update or execute exact provider resources that a reviewed apply already created and bound. It must never create a same-named registry, service, job, database, or other infrastructure resource on demand.
 
+A teammate can release code from a clean clone with the committed spec, native workload bindings and their own deploy access. Verify all selected workloads and the builder's scope and ownership before uploading source or starting a build. A new checkout's local database ID only identifies its local release record. AWS package-token paths and dedicated Azure registries belong to the applied cloud environment. Preserve runtime secret references when switching images. AWS Express services and Azure apps and jobs require the provider creation time recorded after the reviewed infrastructure apply. Verify each AWS scheduled job’s enabled EventBridge schedule, cluster and revisionless task-family target before the build and again before reporting the active revision. If an older export lacks creation or schedule evidence, run `hv_plan` and `hv_apply` from the checkout holding the engine state, then commit the refreshed bindings before deploying from another checkout. For an older Cloud Run export without its resource UID, the release can recover the ID from the project's private infrastructure state. If that state is stored locally, use the original workspace. Commit the refreshed bindings for teammates.
+
 ## DG-057
 
 For auto-deploy workflows, a first push with no applied desired-state marker must end as a neutral no-deploy bootstrap. Once a marker exists, any desired/applied contract mismatch remains a hard failure until the exact plan is applied.
