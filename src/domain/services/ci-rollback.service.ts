@@ -204,7 +204,7 @@ async function observeManagedCiRollback(params: {
       environmentName: params.environment.name,
       environmentSpec,
       environment: params.environment,
-    });
+    }, 'rollback');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('does not expose a verifiable immutable artifact')) {
