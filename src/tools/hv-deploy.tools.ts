@@ -1,3 +1,4 @@
+import { commandEnvironment } from '../application/command-environment.js';
 import { isEngineManaged, releaseEngineServices } from '../application/infrastructure-engine.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
@@ -139,7 +140,8 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           next: ['hv_spec', 'hv_inspect', 'hv_import'],
         });
       }
-      const providerValidation = firstProviderSpecValidationFailure(specResult.spec, env?.trim() || 'staging');
+      const envName = commandEnvironment(specResult.spec, env);
+      const providerValidation = firstProviderSpecValidationFailure(specResult.spec, envName);
       if (providerValidation) {
         return commandError('VALIDATION', providerValidation.message, {
           hint: providerValidation.hint,
@@ -147,7 +149,6 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           next: ['hv_spec', 'hv_plan'],
         });
       }
-      const envName = env?.trim() || 'staging';
       const envSpec = specResult.spec.environments[envName];
       if (!envSpec) {
         return commandError('VALIDATION', `Spec has no environment "${envName}".`, {

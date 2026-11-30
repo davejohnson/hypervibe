@@ -1,3 +1,4 @@
+import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -19,7 +20,7 @@ const hash = (value: string | Buffer) => createHash('sha256').update(value).dige
 const email = z.string().trim().toLowerCase().email().max(320);
 const inputShape = {
   action: z.enum(['create', 'list', 'resume', 'replace', 'revoke', 'authorize']).optional().describe('Default: prepare a request; confirm sends it. Resume finds ready requests and private import calls without IDs. Replace explicitly re-requests terminal credentials. List reads history, revoke cancels one request, authorize opens browser access.'),
-  env: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/).optional().describe('Defaults to staging, or the only declared environment.'),
+  env: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/).optional().describe('Defaults to the primary environment or the only declared environment.'),
   planId: z.string().uuid().optional().describe('For create/replace, select only unsupplied required runtime inputs from this fresh persisted plan. Resume treats this as a continuity hint, never deployment approval; a fresh plan is required after import.'),
   ownerEmail: email.optional().describe('Usually inferred from secret principal="email:owner@example.com". Supply only when the spec does not name an email owner, or to select one of several declared owners.'),
   fields: z.array(fieldSchema.partial({ label: true, inputType: true }).strict()).min(1).max(16).optional().describe('Optional subset of delegated keys with label/inputType overrides. By default request required keys from the spec with readable labels and hidden inputs. Never include values.'),
@@ -58,9 +59,9 @@ function checkout(input: Input) {
   if (!root || !document || !remote?.startsWith('github.com/')
     || (document.spec.gitRemoteUrl && normalizeGitRemoteIdentity(document.spec.gitRemoteUrl) !== remote))
     throw new HvError('VALIDATION', 'Use the intended GitHub checkout with its Hypervibe spec. Initialize missing desired state with hv_spec.');
-  const names = Object.keys(document.spec.environments);
-  const env = input.env ?? (names.includes('staging') ? 'staging' : names.length === 1 ? names[0] : undefined);
-  if (!env || !document.spec.environments[env]) throw new HvError('VALIDATION', 'Select a declared environment; there is no unambiguous staging default.');
+  const env = input.env ?? primaryEnvironment(document.spec);
+  if (!env) throw new HvError('VALIDATION', 'Select the intended environment for this credential request. The project has no primary site selected.');
+  if (!document.spec.environments[env]) throw new HvError('VALIDATION', `The project has no environment named "${env}".`);
   return { root, spec: document.spec, repository: remote.slice('github.com/'.length), env };
 }
 

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
@@ -10,7 +11,7 @@ import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindin
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
-import { commonEngineProblems, environmentProfile, type EnvironmentProfile } from '../domain/services/infrastructure-engine-selection.js';
+import { commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -44,7 +45,7 @@ import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
 import { hasDedicatedAwsCluster, reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -66,9 +67,6 @@ export const AWS_SNAPSHOT_DELETE_OPERATION = 'awsSnapshotDelete';
 export const AWS_IMAGE_BUILD_OPERATION = 'awsImageBuild';
 export const AWS_DATABASE_DROP_OPERATION = 'awsDatabaseDrop';
 
-export type AwsProfile = EnvironmentProfile;
-export const awsProfileFor = environmentProfile;
-
 export interface AwsEngineBinding {
   database?: import('../domain/services/engine-database-access.service.js').AwsDatabaseBinding;
   kind?: 'opentofu';
@@ -82,7 +80,11 @@ export interface AwsEngineBinding {
   imageHasDockerfile?: boolean;
   /** The app's database login exists and DATABASE_URL is in Parameter Store. */
   databaseLoginAt?: string;
-  /** The environment's database is on the project's shared testing cluster (earlier versions gave each environment its own). */
+  /** Set before the first approved database operation so retries keep the same server. */
+  databasePlacement?: 'app' | 'dedicated';
+  /** Reserved before creating the tenant. Older completed installs have its name in database.name. */
+  databaseName?: string;
+  /** Older releases identified app-shared clusters with this flag. */
   sharedDatabase?: boolean;
   /** Waker login secrets Hypervibe has written (workers can be added after the app login exists). */
   wakerLogins?: string[];
@@ -102,8 +104,8 @@ export interface AwsEngineContext {
   state: EngineStateIdentity;
   /** The registry and build project, applied before the environment so its first image is built in the same apply. */
   buildState: EngineStateIdentity;
-  /** The project's shared testing cluster: its own state, kept while any testing environment uses it. */
-  shared: { prefix: string; state: EngineStateIdentity; clusterIdentifier: string; clusterArn: string };
+  /** Cluster state is independent of the workloads. The original project-wide state key stays stable. */
+  shared: { placement: 'app' | 'dedicated'; prefix: string; state: EngineStateIdentity; clusterIdentifier: string; clusterArn: string };
   /** This environment's database and logins on the shared cluster. */
   database: AwsEnvironmentDatabase;
   prefix: string;
@@ -151,7 +153,7 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
-export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, scope?: 'teardown'):
+export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
   (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
   const remote = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined);
   const repository = remote?.toLowerCase();
@@ -201,14 +203,14 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   for (const [name, storage] of Object.entries(desired?.storage ?? {})) {
     if (storage.region !== region) return conflict(`Storage ${name} requests ${storage.region}, but this AWS environment builds its buckets in ${region}. Choose one region before planning.`);
   }
-  if (spec && desired?.database) {
-    for (const name of awsSharedDatabaseEnvironments(spec)) {
+  if (spec && desired?.database && effectiveDatabasePlacement(desired, native) === 'app') {
+    for (const name of awsAppDatabaseEnvironments(ctx, project, spec)) {
       const sibling = ctx.repos.environments.findByProjectAndName(project.id, name);
-      if (scope !== 'teardown' && hasDedicatedAwsCluster(sibling?.platformBindings)) continue;
       const existing = sibling ? awsBinding(sibling).database : undefined;
-      const siblingRegion: string = spec.environments[name]!.hosting.region ?? existing?.region ?? local?.data.region ?? region;
-      if (siblingRegion !== region || existing && (existing.accountId !== accountId || existing.region !== region)) {
-        return conflict(`AWS testing environments share a database cluster. ${name} and ${environmentName} must use the same account and region.`);
+      const boundRegion = sibling?.platformBindings.provider === 'aws' ? sibling.platformBindings.environmentId : undefined;
+      const siblingRegion: unknown = spec.environments[name]?.hosting.region ?? existing?.region ?? boundRegion ?? local?.data.region ?? region;
+      if (siblingRegion !== region || sibling?.platformBindings.provider === 'aws' && sibling.platformBindings.projectId !== accountId || existing && (existing.accountId !== accountId || existing.region !== region)) {
+        return conflict(`Environments using the app's Aurora cluster share its placement. ${name} and ${environmentName} must use the same account and region.`);
       }
     }
   }
@@ -216,8 +218,31 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   return { connection: { accountId, region }, access, environment };
 }
 
-export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal, scope?: 'teardown'): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
-  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec, scope);
+const legacyTenantName = (name: string) => `app_${awsKey(name)}`.slice(0, 40).replace(/_+$/, '');
+
+function awsTenantName(ctx: CommandContext, environment: Environment, placement: 'app' | 'dedicated'): string | { blocked: string } {
+  const binding = awsBinding(environment);
+  const retained = binding.database?.name ?? binding.databaseName ??
+    (binding.databaseLoginAt || binding.sharedDatabase ? legacyTenantName(environment.name) : undefined);
+  const candidate = legacyTenantName(environment.name);
+  const taken = new Set<string>();
+  if (placement === 'app') {
+    for (const sibling of ctx.repos.environments.findByProjectId(environment.projectId)) {
+      const peer = awsBinding(sibling);
+      if (sibling.id !== environment.id && !peer.tornDownAt && boundDatabasePlacement('aws', peer) === 'app') {
+        taken.add(peer.database?.name ?? peer.databaseName ?? legacyTenantName(sibling.name));
+      }
+    }
+  }
+  // Simple slugs map uniquely. Escaping, folding case or truncating a new label could select an older tenant.
+  const name = retained ?? (/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(environment.name) && environment.name.length <= 36 && !taken.has(candidate)
+    ? candidate : 'tenant_' + environment.id.toLowerCase().replace(/-/g, ''));
+  if (taken.has(name)) return { blocked: 'Two environment bindings identify the same Aurora database. Verify which environment owns the data before changing either tenant.' };
+  return name;
+}
+
+export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
+  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
   if ('blocked' in target) return target;
   const { connection, environment } = target;
   let auth: EngineAuthentication;
@@ -232,16 +257,24 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
   }
   const legacyNames = awsLegacyNames(environment, awsStateExists(project.id, environment.id));
   const prefix = awsPrefix(project.name, environmentName, legacyNames);
-  const sharedPrefix = `hv-${project.name}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 21).replace(/-+$/, '') + '-shared';
-  const databaseName = `app_${awsKey(environmentName)}`.slice(0, 40).replace(/_+$/, '');
+  const desired = spec?.environments[environmentName];
+  const native = awsBinding(environment);
+  const placement = desired ? effectiveDatabasePlacement(desired, native) : boundDatabasePlacement('aws', native) ?? 'app';
+  const sharedPrefix = placement === 'dedicated' ? 'hv-db-' + environment.id.replace(/-/g, '').toLowerCase().slice(0, 24) : `hv-${project.name}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 21).replace(/-+$/, '') + '-shared';
+  const clusterArn = awsSharedClusterArn({ ...connection, prefix: sharedPrefix });
+  if (native.database && !hasDedicatedAwsCluster(environment.platformBindings) && native.database.clusterArn !== clusterArn) {
+    return { blocked: 'The saved database belongs to a different Aurora cluster. Restore the settings for the recorded cluster before continuing.', placement: true };
+  }
+  const databaseName = awsTenantName(ctx, environment, placement);
+  if (typeof databaseName !== 'string') return databaseName;
   return {
     connection, auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'aws', account: connection.accountId, region: connection.region }, project.name, recordProjectStateLineage(ctx, environment.id)), environment, prefix, legacyNames,
     shared: {
-      prefix: sharedPrefix, clusterIdentifier: `${sharedPrefix}-postgres`,
-      clusterArn: awsSharedClusterArn({ accountId: connection.accountId, region: connection.region, prefix: sharedPrefix }),
-      state: { provider: 'aws', projectId: project.id, environmentId: 'shared-testing', partition: 'project-shared' },
+      placement, prefix: sharedPrefix, clusterIdentifier: `${sharedPrefix}-postgres`,
+      clusterArn,
+      state: { provider: 'aws', projectId: project.id, environmentId: placement === 'app' ? 'shared-testing' : environment.id, partition: 'project-shared' },
     },
-    database: { name: databaseName, owner: `${databaseName}_owner`, waker: `${databaseName}_waker` },
+    database: { name: databaseName, owner: native.database?.owner ?? `${databaseName}_owner`, waker: `${databaseName}_waker` },
     parameterPath: `/hypervibe/${environment.id.toLowerCase()}/`,
     state: { provider: 'aws', projectId: project.id, environmentId: environment.id, partition: 'environment' },
     buildState: { provider: 'aws', projectId: project.id, environmentId: `${environment.id}-build`, partition: 'environment' },
@@ -253,18 +286,16 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
 export function awsEngineProblems(spec: ProjectSpec, environmentName: string, previous?: AwsEngineBinding): string[] {
   const environment = spec.environments[environmentName]!;
   const problems: string[] = [...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName)];
-  if (!environment.database && previous?.kind === 'opentofu' && previous.sharedDatabase && (previous.databaseLoginAt || previous.database)) {
-    problems.push('This environment still owns a database on its shared Aurora cluster. Restore the database declaration to preserve it. To retire the entire environment, review hv_plan with scope="teardown", including its separate database removal action.');
-  }
-  if (environment.database && awsProfileFor(environmentName) === 'production') {
-    problems.push(`${environmentName} uses the production profile (RDS db.t4g.micro), which the AWS engine does not build yet. Testing environments use a shared Aurora Serverless cluster.`);
+  if (!environment.database && previous && (previous.databasePlacement || previous.sharedDatabase || previous.databaseLoginAt || previous.database)) {
+    const placement = boundDatabasePlacement('aws', previous) === 'app' ? 'shared' : 'dedicated';
+    problems.push(`This environment still owns a database on its ${placement} Aurora cluster. Restore the database declaration to preserve it. To retire the environment, review hv_plan with scope="teardown" including its database removal action.`);
   }
   for (const key of Object.keys(awsSecretScopes(spec, environmentName) ?? {}).filter(isBuildTokenKey)) {
     problems.push(`Secret ${key} is a package token read by the image build, not by a running service, so it cannot be limited to named services. Remove "services" from it.`);
   }
   if (environment.cache) problems.push('Redis caches are not available on the AWS engine yet.');
   if (Object.keys(environment.queues ?? {}).length) problems.push('Queues are not available on the AWS engine yet.');
-  if (environment.domain) problems.push('Custom domains are not available on the AWS engine yet; use the service URL or route traffic with domainTarget.');
+  if (environment.domain) problems.push('Custom domains are not available on the AWS engine yet. The provider can serve the app at its own HTTPS address.');
   for (const [name, service] of Object.entries(environment.services)) {
     if (environment.database && service.onDemand && !service.onDemand.nextWorkAtQuery) {
       problems.push(`Add onDemand.nextWorkAtQuery to ${name} so AWS can wake the worker when its next job is due. Use one SELECT returning the earliest time queued work becomes due.`);
@@ -322,8 +353,9 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     environmentId: context.environment.id, parameterPath: context.parameterPath,
-    ...(point && saved ? { recoveryCopy: { point, database: saved.name, source: saved.clusterArn } } : {}),
-    ...(environmentSpec.database ? { database: { clusterArn: context.shared.clusterArn, name: context.database.name } } : {}),
+    ...(point && saved ? { recoveryCopy: { point, database: saved.name, source: saved.clusterArn, environmentTag: context.shared.state.environmentId } } : {}),
+    ...(environmentSpec.database ? { database: { clusterArn: context.shared.clusterArn, name: context.database.name,
+      ...(context.shared.placement === 'dedicated' && { dedicated: true }) } } : {}),
     storage: Object.entries(environmentSpec.storage ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, storage]) => ({
       name, bucket: bucketName(name), ...(storage.versioning ? { versioning: true } : {}), ...(storage.browserUploads ? { browserUploads: true } : {}),
       ...(storage.autoTiering ? { autoTiering: true } : {}),
@@ -370,22 +402,32 @@ export async function awsSecretStore(ctx: CommandContext, project: Project, envi
   };
 }
 
-/** The AWS testing environments with a database: they share one cluster. */
-export function awsSharedDatabaseEnvironments(spec: ProjectSpec): string[] {
-  return Object.keys(spec.environments).filter((name) => isAwsEngineEnvironment(spec, name) && awsProfileFor(name) === 'testing' && spec.environments[name]!.database).sort();
+/** A saved tenant remains a member even if its database declaration was removed from Git. */
+function awsAppDatabaseEnvironments(ctx: CommandContext, project: Project, spec: ProjectSpec): string[] {
+  const records = new Map(ctx.repos.environments.findByProjectId(project.id).map(record => [record.name, awsBinding(record)]));
+  const members = new Set<string>();
+  for (const [name, binding] of records) {
+    if (!binding.tornDownAt && boundDatabasePlacement('aws', binding) === 'app') members.add(name);
+  }
+  for (const [name, env] of Object.entries(spec.environments)) {
+    if (env.hosting.provider === 'aws' && env.database && effectiveDatabasePlacement(env, records.get(name)) === 'app') members.add(name);
+  }
+  return [...members].sort();
 }
 
-/** The shared cluster's input, sized for the testing environments in the spec (which must agree on the Postgres major). */
+/** Resolve one Aurora version and scaling policy for the server being planned. */
 async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, environments: string[]): Promise<AwsSharedInput | { blocked: string[] }> {
-  const majors = [...new Set(environments.map((name) => spec.environments[name]!.database!.version ?? sharedPostgresMajor))];
-  if (majors.length > 1) return { blocked: [`The AWS testing environments share one database cluster, so they must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).`] };
+  const majors = [...new Set(environments.map((name) => spec.environments[name]?.database?.version ?? sharedPostgresMajor))];
+  if (majors.length > 1) return { blocked: [`Environments on the app Aurora cluster must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).`] };
   const major = majors[0]!;
   const engineVersion = await newestAuroraVersion(awsAccess(context), major).catch(() => undefined);
   if (!engineVersion) return { blocked: [`AWS does not offer Aurora PostgreSQL ${major} in ${context.connection.region}, or the versions could not be read.`] };
   // Only a confirmed default of 1 skips the explicit setting; unknown keeps it (TLS stays required either way).
   const tlsDefault = await tlsRequiredByDefault(awsAccess(context), engineVersion.split('.')[0]!).catch(() => undefined);
-  return { accountId: context.connection.accountId, region: context.connection.region, prefix: context.shared.prefix, environmentId: 'shared-testing',
-    database: { ...sharedDatabaseServerDefaults.aws, ...spec.databaseServers?.aws, engineVersion, ...(tlsDefault ? { tlsRequiredByDefault: true } : {}) } };
+  const settings = context.shared.placement === 'dedicated'
+    ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(spec.environments[context.environment.name]!) } : spec.databaseServers?.aws;
+  return { accountId: context.connection.accountId, region: context.connection.region, prefix: context.shared.prefix, environmentId: context.shared.state.environmentId,
+    placement: context.shared.placement, database: { ...sharedDatabaseServerDefaults.aws, ...settings, engineVersion, ...(tlsDefault ? { tlsRequiredByDefault: true } : {}) } };
 }
 
 /** The engine configuration for an environment as it stands: what plans compare against and teardown destroys. */
@@ -426,7 +468,11 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     if (!tornDown.finalSnapshot) return { blocked: [`${environmentName} was torn down and has no final database snapshot to remove.`] };
     if (!params.deleteFinalSnapshot) return { blocked: [`${environmentName} was torn down; only its final database snapshot (${tornDown.finalSnapshot.identifier}) remains. Plan again with deleteFinalSnapshot=true to delete it.`] };
   }
-  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, 'teardown');
+  if (spec.environments[environmentName] && !spec.environments[environmentName]!.database &&
+      (tornDown.databasePlacement || tornDown.database || tornDown.databaseLoginAt || tornDown.sharedDatabase)) {
+    return { blocked: ['Restore the recorded Aurora database declaration before planning teardown so the plan includes its data and final snapshot policy.'] };
+  }
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };
   const access = await awsAccessCurrent(context.credentials, context.connection.accountId);
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
@@ -448,10 +494,12 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   const imported = engineOutsideKeys(spec, environmentName, (context.environment.platformBindings as { engine?: { importedSecrets?: string[] } }).engine?.importedSecrets);
   const built = await awsEngineConfigurationFor(context, spec, environmentName, [...engineSecretKeys(spec, environmentName), ...imported]);
   if ('blocked' in built) return { blocked: built.blocked! };
-  // The shared cluster goes with the last testing environment that uses it; otherwise only this environment's database is dropped.
+  // A retained tenant counts even if it was removed from the current spec.
   const ownCluster = hasDedicatedAwsCluster(context.environment.platformBindings);
-  const usesShared = Boolean(spec.environments[environmentName]!.database) && !ownCluster;
-  const lastOnShared = usesShared && awsSharedDatabaseEnvironments(spec).every((name) => name === environmentName);
+  const usesClusterPartition = Boolean(spec.environments[environmentName]!.database) && !ownCluster;
+  const removeCluster = usesClusterPartition && (context.shared.placement === 'dedicated' ||
+    awsAppDatabaseEnvironments(ctx, project, spec).every(name => name === environmentName));
+  const clusterAction = context.shared.placement === 'dedicated' ? 'database:cluster' : 'shared:database';
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
   const planId = crypto.randomUUID();
@@ -464,7 +512,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   let sharedPlanned: Awaited<ReturnType<typeof engine.plan>> | undefined;
   const sharedPlanId = crypto.randomUUID();
-  if (lastOnShared) {
+  if (removeCluster) {
     const sharedInput = await awsSharedInputFor(context, spec, [environmentName]);
     if ('blocked' in sharedInput) return sharedInput;
     sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId, destroy: true });
@@ -489,16 +537,16 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     .map((action) => environmentActions.length ? { ...action, dependsOn: [...new Set([...(action.dependsOn ?? []), ...environmentActions.map((entry) => entry.id)])] } : action);
   const afterEnvironment = (action: PlanAction): PlanAction => environmentActions.length ? { ...action, dependsOn: [...new Set([...(action.dependsOn ?? []), ...environmentActions.map((entry) => entry.id)])] } : action;
   const sharedActions = sharedPlanned?.ok ? sharedPlanned.actions.filter((action) => action.type !== 'noop').map(afterEnvironment) : [];
-  const dropActions: PlanAction[] = usesShared && !lastOnShared ? [afterEnvironment({
+  const dropActions: PlanAction[] = usesClusterPartition && !removeCluster ? [afterEnvironment({
     id: 'database:postgres', type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
     resource: { kind: 'database', name: context.database.name, provider: 'aws' },
-    reason: `Hypervibe will permanently drop database ${context.database.name} and its logins from the shared testing cluster; the other testing environments keep theirs.`,
+    reason: `Hypervibe will permanently drop database ${context.database.name} and its logins from the app cluster. Other environments keep their databases.`,
     metadata: { operation: AWS_DATABASE_DROP_OPERATION, accountId, clusterIdentifier: context.shared.clusterIdentifier, database: context.database },
   })] : [];
   const finalSnapshotName = `${context.shared.prefix}-postgres-final`;
   // Destroying the cluster takes a final snapshot under a fixed name, which fails while an earlier teardown's snapshot holds it.
   const previousSnapshot: PlanAction[] = [];
-  if (sharedActions.some((action) => action.id === 'shared:database')) {
+  if (sharedActions.some((action) => action.id === clusterAction)) {
     const existing = await clusterSnapshotState(awsAccess(context), finalSnapshotName);
     if (existing.state === 'unknown') return { blocked: [`Hypervibe could not check whether an earlier final snapshot ${finalSnapshotName} exists: ${redactEngineOutput(existing.error, context.auth.redact)}. Plan the teardown again.`] };
     if (existing.state === 'present') {
@@ -518,10 +566,10 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     reason: `Hypervibe will delete this environment's settings in Parameter Store (${context.parameterPath}), the task revisions its releases registered and its build logs. It then removes the environment from the spec. Its release workflow file, if Hypervibe wrote one, is deleted from this repository.`,
     ...(engineActions.length ? { dependsOn: engineActions.map((action) => action.id) } : {}),
     metadata: { operation: AWS_TEARDOWN_CLEANUP_OPERATION, accountId, parameterPath: context.parameterPath, families, logGroups: [`/hypervibe/${context.prefix}/builds`],
-      ...(lastOnShared && !params.deleteFinalSnapshot ? { finalSnapshot: `${context.shared.prefix}-postgres-final` } : {}) },
+      ...(sharedActions.some(action => action.id === clusterAction) && !params.deleteFinalSnapshot ? { finalSnapshot: `${context.shared.prefix}-postgres-final` } : {}) },
   };
-  const destroysDatabase = sharedActions.some((action) => action.id === 'shared:database');
-  const snapshot = destroysDatabase && params.deleteFinalSnapshot ? [snapshotAction(finalSnapshotName, ['shared:database'])] : [];
+  const destroysDatabase = sharedActions.some((action) => action.id === clusterAction);
+  const snapshot = destroysDatabase && params.deleteFinalSnapshot ? [snapshotAction(finalSnapshotName, [clusterAction])] : [];
   if (snapshot.length) cleanup.dependsOn = [...(cleanup.dependsOn ?? []), snapshot[0]!.id];
   const actions = [...emptyActions, ...previousSnapshot, ...engineActions, ...snapshot, cleanup];
   const warnings = [
@@ -529,7 +577,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     ...retainedFileBackupWarning(context.state, spec.environments[environmentName]!),
     ...(destroysDatabase ? [snapshot.length
       ? 'The database\'s final snapshot is deleted too, so its data cannot be restored.'
-      : `This is the last testing environment on the shared database cluster, so the cluster is removed too. It keeps a final snapshot (${context.shared.prefix}-postgres-final) so its data can be restored; it costs a few cents per GB each month. Plan with deleteFinalSnapshot=true to remove it as well.`] : []),
+      : `This environment is the only tenant of the Aurora cluster being removed. It keeps a final snapshot (${context.shared.prefix}-postgres-final) so its data can be restored; it costs a few cents per GB each month. Plan with deleteFinalSnapshot=true to remove it as well.`] : []),
     ...(dropActions.length ? [`${environmentName}'s database is dropped with no snapshot; the shared cluster's backups can restore the whole cluster to a point in the last day.`] : []),
     `Hypervibe's access to this account stays, for other environments of ${project.name}.`,
   ];
@@ -601,17 +649,16 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if ('blocked' in built) return { blocked: built.blocked! };
   const { binding, input, configuration } = built;
   if (environmentSpec.database && hasDedicatedAwsCluster(context.environment.platformBindings)) {
-    return { blocked: [`${environmentName} was created with its own database cluster, before testing environments shared one. Tear it down (hv_plan scope="teardown") and launch it again to move it onto the shared cluster.`] };
+    return { blocked: [`${environmentName} uses an older dedicated cluster managed in its workload state. Hypervibe cannot change its placement or reconfigure it through the current Aurora planner. Its existing data stays in place.`] };
   }
 
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
-  // 0. The project's shared testing cluster (its own state, so other testing environments keep it).
+  // The database server is planned independently of the workloads and image build.
   const sharedPlanId = crypto.randomUUID();
   let sharedActions: PlanAction[] = [];
   if (environmentSpec.database) {
-    const tenants = awsSharedDatabaseEnvironments(spec).filter(name =>
-      !hasDedicatedAwsCluster(ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings));
+    const tenants = context.shared.placement === 'dedicated' ? [environmentName] : awsAppDatabaseEnvironments(ctx, project, spec);
     const sharedInput = await awsSharedInputFor(context, spec, tenants);
     if ('blocked' in sharedInput) return sharedInput;
     const sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
@@ -664,7 +711,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   // with the parameter missing they never start and the apply fails (observed live 2026-11-19).
   const appLoginActions: PlanAction[] = appLogin ? [{
     id: 'database-login:postgres', type: 'create', verified: true, resource: { kind: 'secret', name: ENGINE_DATABASE_URL_KEY, provider: 'aws' },
-    reason: `Hypervibe will create ${environmentName}'s database ${context.database.name} on the shared testing cluster with the app's login and store that login in Parameter Store, before any service starts.`,
+    reason: `Hypervibe will create ${environmentName}'s database ${context.database.name} on Aurora cluster ${context.shared.clusterIdentifier} with the app's login and store that login in Parameter Store, before any service starts.`,
     ...(sharedChanging.length ? { dependsOn: sharedChanging } : {}),
     metadata: { ...loginMetadata, appLogin: true, queryCredential: false, wakerSecrets: [] },
   }] : [];
@@ -694,10 +741,10 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   }] : [];
   const actions = [...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...laterLoginActions];
   const warnings = [
-    `AWS ${context.connection.region}, ${awsProfileFor(environmentName)} profile.`,
+    `AWS region ${context.connection.region}.`,
     ...placement.warnings,
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
-    ...(environmentSpec.database ? [`Testing environments share one Aurora Serverless cluster (${context.shared.clusterIdentifier}); ${environmentName} gets its own database and logins on it.`] : []),
+    ...(environmentSpec.database ? [`${environmentName} gets its own database and logins on ${context.shared.placement === 'app' ? "the app's shared" : 'its dedicated'} Aurora cluster (${context.shared.clusterIdentifier}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),
     ...(!binding.imageUri && !commit && workloads ? ['Hypervibe could not find this project\'s local repository, so the services are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
@@ -717,7 +764,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
   const snapshotOnly = teardown && !params.spec.environments[environmentName];
   if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
-  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec, undefined, teardown ? 'teardown' : undefined);
+  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
     || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
@@ -745,7 +792,16 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   }
   const access = awsAccess(context);
   const environmentSpec = params.spec.environments[environmentName]!;
-  const monitorWorkloads = Boolean(environmentSpec.runtimeObservation && Object.keys(environmentSpec.services).length);
+  const reserveDatabase = () => {
+    const current = ctx.repos.environments.findById(context.environment.id)!;
+    const stored = awsBinding(current);
+    // Older repositories could declare dedicated placement while running on the shared cluster.
+    // Keep their recorded ownership and compatibility warning across unchanged applies.
+    const preserveSharedFlag = !stored.databasePlacement && stored.sharedDatabase && environmentSpec.database?.placement === 'dedicated';
+    ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...stored, databaseName: context.database.name,
+      ...(!preserveSharedFlag && { databasePlacement: context.shared.placement }) } });
+  };
+  const monitorWorkloads = Boolean(environmentSpec?.runtimeObservation && Object.keys(environmentSpec.services).length);
   const observerServices = monitorWorkloads ? Object.keys(environmentSpec.services) : undefined;
   let observerApplyStarted = false;
   const result = await executor.execute({
@@ -795,15 +851,23 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
         }
         if (metadata.operation === AWS_DATABASE_DROP_OPERATION) {
           const { clusterIdentifier, database } = action.metadata as { clusterIdentifier: string; database: AwsEnvironmentDatabase };
-          const { clusterArn, secretArn } = await describeDatabaseCluster(access, clusterIdentifier);
-          if (!clusterArn || !secretArn) return { success: false, status: 'blocked', message: `The shared cluster ${clusterIdentifier} could not be read; re-run hv_plan.` };
+          if (clusterIdentifier !== context.shared.clusterIdentifier || !isDeepStrictEqual(database, context.database)) {
+            return { success: false, status: 'blocked', message: 'Aurora ownership changed since review. Plan this database removal again.' };
+          }
+          const { clusterArn, secretArn } = await describeDatabaseCluster(access, clusterIdentifier, context.shared.state.environmentId);
+          if (clusterArn !== context.shared.clusterArn || !secretArn) return { success: false, status: 'blocked', message: `The shared cluster ${clusterIdentifier} could not be read; re-run hv_plan.` };
           return await dropAuroraEnvironmentDatabase(access, { clusterArn, masterSecretArn: secretArn, database });
         }
         if (metadata.operation === AWS_DATABASE_LOGIN_OPERATION) {
           // The cluster OpenTofu just created, read from RDS: its ARN, endpoint and RDS-managed master secret.
           const identifier = (action.metadata as { clusterIdentifier: string }).clusterIdentifier;
-          const { clusterArn, secretArn, endpoint } = await describeDatabaseCluster(access, identifier);
-          if (!clusterArn || !secretArn || !endpoint) return { success: false, status: 'blocked', message: `Database ${identifier} is not ready yet; re-run hv_plan.` };
+          const reviewedDatabase = action.metadata?.database as AwsEnvironmentDatabase | undefined;
+          if (identifier !== context.shared.clusterIdentifier || !isDeepStrictEqual(reviewedDatabase, context.database)) {
+            return { success: false, status: 'blocked', message: 'Aurora ownership changed since review. Plan this database login again.' };
+          }
+          reserveDatabase();
+          const { clusterArn, secretArn, endpoint } = await describeDatabaseCluster(access, identifier, context.shared.state.environmentId);
+          if (clusterArn !== context.shared.clusterArn || !secretArn || !endpoint) return { success: false, status: 'blocked', message: `Database ${identifier} is not ready yet; re-run hv_plan.` };
           const login = action.metadata as { parameter: string; wakerSecrets: string[]; appLogin?: boolean; queryCredential?: boolean; database: AwsEnvironmentDatabase };
           let querySecretArn: string | undefined;
           if (login.queryCredential) {
@@ -819,7 +883,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
             const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
             const previous = awsBinding(current);
             const written = (action.metadata as { wakerSecrets: string[] }).wakerSecrets;
-            ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...previous, kind: 'opentofu', sharedDatabase: true,
+            ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...previous, kind: 'opentofu', sharedDatabase: context.shared.placement === 'app',
               database: { clusterArn, accountId: context.connection.accountId, region: context.connection.region, name: login.database.name, owner: login.database.owner, ...(querySecretArn ? { querySecretArn } : previous.database?.querySecretArn ? { querySecretArn: previous.database.querySecretArn } : {}) },
               databaseLoginAt: previous.databaseLoginAt ?? new Date().toISOString(), wakerLogins: [...new Set([...(previous.wakerLogins ?? []), ...written])] } });
           }
@@ -833,6 +897,14 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
     segmentHandler: async (segment, members) => {
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];
       const target = [reviewed.build, reviewed.shared].find((entry) => entry && segment.id === `opentofu:${entry.planId}`) ?? { planId: reviewed.planId, state: context.state };
+      if (target === reviewed.shared && teardown && context.shared.placement === 'app' &&
+          awsAppDatabaseEnvironments(ctx, params.project, params.spec).some(name => name !== environmentName)) {
+        return { outcomes: {}, diagnostics: ['Another environment now uses this Aurora cluster. Review a new teardown plan.'] };
+      }
+      if (target === reviewed.shared && !teardown) {
+        // A partially applied cluster must keep its state partition on retry, even before creating its first login.
+        reserveDatabase();
+      }
       if (target.planId === reviewed.planId) {
         beginRuntimeObserverApply(ctx, context.environment, 'aws', observerServices);
         observerApplyStarted = true;

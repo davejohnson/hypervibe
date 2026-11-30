@@ -1,3 +1,4 @@
+import { primaryEnvironment } from '../spec/environment-purpose.js';
 import type { GitHubPullRequestSummary, PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { publishManagedWorkflow } from './managed-workflow-publication.js';
 import { hasCustomCodeQL, publiclyVisible, scanningAvailable } from './github-scanning-availability.js';
@@ -1308,8 +1309,7 @@ export function githubCanonicalEnvironment(spec: ProjectSpec): string | undefine
   if (!spec.github || spec.github.enabled === false) return undefined;
   if (spec.devops?.canonicalEnvironment) return spec.devops.canonicalEnvironment;
   if (spec.github.canonicalEnvironment) return spec.github.canonicalEnvironment;
-  if (spec.environments.production) return 'production';
-  return Object.keys(spec.environments).sort()[0] ?? 'repository';
+  return primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository';
 }
 
 export function shouldPlanGitHubInfrastructure(spec: ProjectSpec, environmentName: string): boolean {

@@ -132,11 +132,11 @@ describe('the spec field', () => {
     expect(databaseSpecSchema.safeParse({ provider: 'cloudsql', placement: 'account' }).success).toBe(false);
   });
 
-  it.each(['aws', 'azure'])('accepts app placement on %s testing databases only', provider => {
+  it.each(['aws', 'azure'])('accepts explicit app placement on %s under either label', provider => {
     const environment = { hosting: { provider }, services: {}, database: { placement: 'app' } };
     const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { preview: environment, production: environment } });
     expect(engineEnvironmentProblems(spec, 'preview')).toEqual([]);
-    expect(engineEnvironmentProblems(spec, 'production').join(' ')).toMatch(/placement="app".*testing/);
+    expect(engineEnvironmentProblems(spec, 'production')).toEqual([]);
   });
 });
 

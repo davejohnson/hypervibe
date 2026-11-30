@@ -13,7 +13,7 @@ import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindin
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
-import { azureTestingEnvironments, commonEngineProblems, environmentProfile, type EnvironmentProfile } from '../domain/services/infrastructure-engine-selection.js';
+import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -39,8 +39,8 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
-import { sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import type { EnvironmentSpec, ProjectSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
+import { azureDatabaseServerSettings, boundDatabasePlacement, effectiveDatabasePlacement, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
@@ -71,15 +71,13 @@ export const AZURE_DATABASE_DROP_OPERATION = 'azureDatabaseDrop';
 export const AZURE_TEARDOWN_CLEANUP_OPERATION = 'azureTeardownCleanup';
 export const AZURE_FAILED_ENVIRONMENT_OPERATION = 'azureFailedAppEnvironment';
 
-export type AzureProfile = EnvironmentProfile;
-export const azureProfileFor = environmentProfile;
-
 export function isAzureEngineEnvironment(spec: ProjectSpec, environmentName: string): boolean {
   const environment = spec.environments[environmentName];
   return environment?.hosting.provider === 'azure';
 }
 
 export interface AzureEngineBinding {
+  databasePlacement?: 'app' | 'dedicated';
   database?: import('../domain/services/engine-database-access.service.js').AzureDatabaseBinding;
   kind?: 'opentofu';
   /** Image for new workloads: the bootstrap build or the last complete release. Older bindings can contain just a build. */
@@ -139,7 +137,7 @@ export function azureContainerName(storage: string): string {
   return storage.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').padEnd(3, '0').slice(0, 63);
 }
 
-export { azureTestingEnvironments };
+export { azureProjectEnvironments };
 
 /** Desired state the Azure engine cannot build yet; listed problems block planning instead of being ignored. */
 /**
@@ -161,21 +159,80 @@ function azureSecretScopeProblems(spec: ProjectSpec, environmentName: string): s
   });
 }
 
-export function azureEngineProblems(spec: ProjectSpec, environmentName: string): string[] {
-  const environment = spec.environments[environmentName]!;
-  const problems: string[] = [...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName), ...azureSecretScopeProblems(spec, environmentName)];
-  if (azureProfileFor(environmentName) === 'production') {
-    problems.push(`${environmentName} uses the production profile (its own server and registry, web always on), which the Azure engine does not build yet. Testing environments are supported.`);
+/** Azure Consumption allocates CPU and memory in pairs, including when the spec sets only one. */
+function azureWorkloadSize(service: Pick<ServiceSpec, 'cpu' | 'memory'>) {
+  const memory = service.memory ? parseInt(service.memory, 10) / (service.memory.endsWith('Mi') ? 1024 : 1) : undefined;
+  const cpu = service.cpu ? Number(service.cpu) : memory === undefined ? 0.25 : memory / 2;
+  return { cpu, memory: memory ?? cpu * 2 };
+}
+
+type AzureBindings = Record<string, AzureEngineBinding | undefined>;
+
+function azureProjectBindings(ctx: CommandContext, projectId: string): AzureBindings {
+  return Object.fromEntries(ctx.repos.environments.findByProjectId(projectId).flatMap(environment => {
+    const binding = azureBinding(environment);
+    if (binding.tornDownAt && !binding.kind) return [];
+    if (Object.keys(binding).length) return [[environment.name, binding]];
+    const state = environment.platformBindings.projectState as { store?: { provider?: string }; partitions?: Array<{ environmentId: string; lineage?: string }> } | undefined;
+    const retainedState = state?.store?.provider === 'azure' && state.partitions?.some(partition => partition.lineage &&
+      (partition.environmentId === environment.id || partition.environmentId === environment.id + '-build'));
+    return retainedState ? [[environment.name, {}]] : [];
+  }));
+}
+
+export function azureVaultScopeProblem(spec: ProjectSpec, selected: string): string | undefined {
+  const prefix = azureVaultSecretName(selected, 'x');
+  const other = azureProjectEnvironments(spec).find(name => name !== selected && azureVaultSecretName(name, 'x') === prefix);
+  if (other) return `Azure Key Vault would use the same secret prefix for ${selected} and ${other}. Give the new environment a distinct label before collecting secrets or planning resources.`;
+}
+
+/** Names identify resources. Azure's normalization must never give two environments the same vault prefix or SQL login. */
+function azureOwnershipProblems(spec: ProjectSpec, selected: string, bindings: AzureBindings): string[] {
+  const members = azureProjectEnvironments(spec);
+  const blockers: string[] = [];
+  for (const [name, binding] of Object.entries(bindings)) {
+    if (!members.includes(name)) {
+      blockers.push(`Azure resources are still recorded for ${name}. Restore its Azure environment declaration before changing this project's shared resources.`);
+    } else if (boundDatabasePlacement('azure', binding) && !spec.environments[name]!.database) {
+      blockers.push(`Azure PostgreSQL is still recorded for ${name}. Restore its database declaration before changing this project's shared resources.`);
+    }
   }
+  const vaultProblem = azureVaultScopeProblem(spec, selected);
+  if (vaultProblem) blockers.push(vaultProblem);
+  const selectedDatabase = bindings[selected]?.database?.name ?? azureDatabaseNames(selected).database;
+  const sharedTenants = azureSharedTenants(spec, members, bindings);
+  for (const name of members.filter(member => member !== selected)) {
+    if (sharedTenants.includes(selected) && sharedTenants.includes(name) &&
+      (bindings[name]?.database?.name ?? azureDatabaseNames(name).database) === selectedDatabase) {
+      blockers.push(`Azure PostgreSQL would use the same shared database and login for ${selected} and ${name}. Restore the correct tenant declarations before continuing.`);
+    }
+  }
+  return blockers;
+}
+
+function azureSharedTenants(spec: ProjectSpec, names: string[], bindings: AzureBindings): string[] {
+  return names.filter(name => {
+    const environment = spec.environments[name]!;
+    return environment.database && effectiveDatabasePlacement(environment, bindings[name]) === 'app';
+  });
+}
+
+export function azureEngineProblems(spec: ProjectSpec, environmentName: string, bindings: AzureBindings = {}): string[] {
+  const environment = spec.environments[environmentName]!;
+  const problems: string[] = [...azureOwnershipProblems(spec, environmentName, bindings), ...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName), ...azureSecretScopeProblems(spec, environmentName)];
   if (environment.database && environment.database.provider !== 'azure-postgres') problems.push('The Azure engine manages databases only with provider "azure-postgres".');
-  const versions = new Set(azureTestingEnvironments(spec).map((name) => spec.environments[name]!.database).filter(Boolean).map((database) => database!.version ?? sharedPostgresMajor));
-  if (azureProfileFor(environmentName) === 'testing' && versions.size > 1) {
-    problems.push(`Testing environments share one PostgreSQL server, so they need one version; the spec asks for ${[...versions].sort().join(' and ')}.`);
+  const versions = new Set(azureSharedTenants(spec, azureProjectEnvironments(spec), bindings).map((name) => spec.environments[name]!.database).filter(Boolean).map((database) => database!.version ?? sharedPostgresMajor));
+  if (versions.size > 1) {
+    problems.push(`Databases on the shared PostgreSQL server need one version; the spec asks for ${[...versions].sort().join(' and ')}.`);
   }
   if (environment.cache) problems.push('Redis caches are not available on the Azure engine yet.');
   if (Object.keys(environment.queues ?? {}).length) problems.push('Queues are not available on the Azure engine yet.');
-  if (environment.domain) problems.push('Custom domains are not available on the Azure engine yet; use the service URL or route traffic with domainTarget.');
+  if (environment.domain) problems.push('Custom domains are not available on the Azure engine yet. The provider can serve the app at its own HTTPS address.');
   for (const [name, service] of Object.entries(environment.services)) {
+    const { cpu, memory } = azureWorkloadSize(service);
+    if (cpu < 0.25 || cpu > 4 || !Number.isInteger(cpu * 4) || memory !== cpu * 2) {
+      problems.push(`Service ${name}: Azure Consumption requires 0.5 GiB per 0.25 vCPU, from 0.25 to 4 vCPU.`);
+    }
     if (service.onDemand && !environment.database) problems.push(`${name} starts on demand, which counts pending work in the database; add a database.`);
     if (service.workloadKind === 'cron' && service.timeZone && service.timeZone !== 'UTC') {
       problems.push(`${name}: Container Apps Jobs run schedules in UTC; write the schedule in UTC and remove timeZone.`);
@@ -223,9 +280,9 @@ export interface AzureEngineContext {
 /** Pure: names, ids and states of one environment and the shared group it belongs to. */
 export function azureEngineLayout(project: Pick<Project, 'id' | 'name'>, environmentName: string, environmentId: string, connection: Pick<AzureEngineCredentials, 'subscriptionId' | 'resourceGroup'>, legacyNames = false) {
   const group = `/subscriptions/${connection.subscriptionId}/resourceGroups/${connection.resourceGroup}`;
-  const label = azureProfileFor(environmentName) === 'testing' ? 'testing' : environmentName.toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  // Testing environments share one group, so its name cannot depend on which of them asks.
-  const sharedPrefix = label === 'testing' ? azurePrefix(project.name, 'shared', true) : azurePrefix(project.name, `${environmentName}-own`, legacyNames);
+  // This established project state, tag and prefix own the shared network, registry and DNS.
+  const label = 'testing';
+  const sharedPrefix = azurePrefix(project.name, 'shared', true);
   const names = azureSharedNames({ subscriptionId: connection.subscriptionId, prefix: sharedPrefix, label });
   const vaultName = azureProjectVaultName(connection.subscriptionId, project.name);
   return {
@@ -259,7 +316,9 @@ export function azureEnvironmentSecretStore(context: Pick<AzureEngineContext, 't
   return azureKeyVaultSecretStore(context.tokens, context.vault.uri, (key) => azureVaultSecretName(context.environmentName, key));
 }
 
-export async function azureSecretStore(ctx: CommandContext, project: Project, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
+export async function azureSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
+  const blocked = azureOwnershipProblems(spec, environmentName, azureProjectBindings(ctx, project.id));
+  if (blocked.length) return { blocked: blocked.join(' ') };
   const context = await resolveAzureEngineContext(ctx, project, environmentName);
   if ('blocked' in context) return context;
   return azureEnvironmentSecretStore(context);
@@ -273,7 +332,7 @@ export function azureLocationFor(spec: ProjectSpec, environmentName: string, con
 /** The shared network, app environment, server and registry live where the environments sharing them are; they must agree. */
 export function azureSharedLocation(spec: ProjectSpec, environments: string[], connection: { location: string }): string | { blocked: string } {
   const regions = [...new Set(environments.map((name) => azureLocationFor(spec, name, connection)))];
-  if (regions.length > 1) return { blocked: `Testing environments ${environments.join(', ')} share one network, database server and registry, so they need one region; they are set to ${regions.join(' and ')}.` };
+  if (regions.length > 1) return { blocked: `Azure environments ${environments.join(', ')} share one network and registry, so they need one region; they are set to ${regions.join(' and ')}.` };
   return regions[0] ?? connection.location;
 }
 
@@ -283,21 +342,41 @@ function azureEnvironmentPlanBlockers(blockers: string[]): string[] {
 }
 
 /** The shared server and registry for this environment's group, sized for the environments that remain in the spec. */
-export function buildAzureSharedInput(spec: ProjectSpec, context: Pick<AzureEngineContext, 'connection' | 'shared'> & { project: Pick<Project, 'name'> }, environments: string[]): AzureSharedInput {
-  const database = environments.map((name) => spec.environments[name]?.database).find(Boolean);
-  const monitorStorage = environments.some(name => spec.environments[name]?.database && spec.environments[name]?.runtimeObservation);
+export function buildAzureSharedInput(spec: ProjectSpec, context: Pick<AzureEngineContext, 'connection' | 'shared'> & { project: Pick<Project, 'name'> }, environments: string[], bindings: AzureBindings = {}): AzureSharedInput {
+  const tenants = azureSharedTenants(spec, environments, bindings);
+  const database = tenants.map((name) => spec.environments[name]?.database).find(Boolean);
+  const monitorStorage = tenants.some(name => spec.environments[name]?.database && spec.environments[name]?.runtimeObservation);
   const location = azureSharedLocation(spec, environments, context.connection);
   if (typeof location === 'object') throw new Error(location.blocked);
   return {
     kind: 'shared', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     location, prefix: context.shared.prefix, label: context.shared.label,
     deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(context.project.name),
+    ...(!database && environments.some(name => spec.environments[name]?.database) ? { databaseDns: true } : {}),
     ...(database ? { database: {
       version: database.version ?? sharedPostgresMajor,
       ...spec.databaseServers?.azure,
       ...(monitorStorage ? { monitorStorage: true as const } : {}),
     } } : {}),
   };
+}
+
+/** The server enclosing this environment's database, including its exact Azure scope. */
+function azureDatabaseTarget(environment: EnvironmentSpec, context: Pick<AzureEngineContext, 'connection' | 'prefix' | 'shared'> & {
+  environment: Pick<Environment, 'id'> & Partial<Pick<Environment, 'platformBindings'>>;
+}) {
+  const binding = azureBinding({ platformBindings: context.environment.platformBindings ?? {} });
+  const placement = effectiveDatabasePlacement(environment, binding);
+  const { resourceGroup, subscriptionId } = context.connection;
+  const serverName = placement === 'app' ? context.shared.serverName : azureSharedNames({ subscriptionId, prefix: context.prefix, label: 'environment:' + context.environment.id }).server;
+  const group = `/subscriptions/${subscriptionId}/resourceGroups/${resourceGroup}/providers`;
+  const serverId = group + '/Microsoft.DBforPostgreSQL/flexibleServers/' + serverName;
+  if (binding.database && binding.database.serverId?.toLowerCase() !== serverId.toLowerCase()) {
+    throw new HvError('VALIDATION', 'The PostgreSQL server recorded for this environment differs from the selected Azure database target. Restore its existing placement and subscription before continuing.');
+  }
+  return { placement, serverName, serverId,
+    host: serverName + '.postgres.database.azure.com', subnetId: group + '/Microsoft.Network/virtualNetworks/' + context.shared.prefix + '-net/subnets/endpoints',
+    dnsZoneId: group + '/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com' };
 }
 
 /** One environment's configuration input. Workloads are created from `image` (the last build, or the commit this apply builds). */
@@ -321,23 +400,26 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   const secretServices = azureSecretServices(spec, environmentName);
   const observation = runtimeObservationIntent(spec, environmentName);
   const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'azure');
-  const point = environmentSpec.database?.restoreCopy;
+  const database = environmentSpec.database;
+  const target = azureDatabaseTarget(environmentSpec, context);
+  const point = database?.restoreCopy;
   const saved = point && azureBinding({ platformBindings: context.environment.platformBindings ?? {} }).database;
-  if (point && (!saved || saved.serverId.toLowerCase() !== context.shared.serverId.toLowerCase()
+  if (point && (!saved || saved.serverId.toLowerCase() !== target.serverId.toLowerCase()
     || saved.name !== azureDatabaseNames(environmentName).database
     || saved.subscriptionId !== context.connection.subscriptionId || saved.resourceGroup.toLowerCase() !== context.connection.resourceGroup.toLowerCase())) {
     throw new HvError('VALIDATION', 'Restoring a database requires its existing PostgreSQL server binding in this Azure subscription and resource group.');
   }
-  const group = `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}`;
   return {
+    ...(database && target.placement === 'dedicated' ? { dedicatedDatabase: { ...azureDatabaseServerSettings(environmentSpec), version: database.version ?? sharedPostgresMajor, name: target.serverName,
+      subnetId: target.subnetId, dnsZoneId: target.dnsZoneId, deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(spec.project) } } : {}),
     ...(point && saved ? { recoveryCopy: { point, source: saved.serverId, database: saved.name, sharedLabel: context.shared.label,
-      privateSubnetId: group + '/providers/Microsoft.Network/virtualNetworks/' + context.shared.prefix + '-net/subnets/endpoints',
-      dnsZoneId: group + '/providers/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com',
+      ...(target.placement === 'dedicated' ? { ownerEnvironmentId: context.environment.id.toLowerCase() } : {}),
+      privateSubnetId: target.subnetId, dnsZoneId: target.dnsZoneId,
       principalId: context.connection.deployPrincipalId, principalName: azureDeployAppName(spec.project) } } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
-    ...(environmentSpec.runtimeObservation ? { monitoring: { project: observation?.repository ?? spec.project, ...(environmentSpec.database ? { postgresServerId: context.shared.serverId } : {}) } } : {}),
+    ...(environmentSpec.runtimeObservation ? { monitoring: { project: observation?.repository ?? spec.project, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}) } } : {}),
     ...(observation && Object.keys(environmentSpec.services).length && context.observerRepository ? { observation: { ...observation, ...context.observerRepository, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs` } } : {}),
     ...(previousObserverServices ? { previousObserverServices } : {}),
     location: azureLocationFor(spec, environmentName, context.connection), prefix: context.prefix, environmentId: context.environment.id, environmentName,
@@ -351,15 +433,15 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       const env = envFor(logicalName);
       const port = Number(env.PORT);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Service ${logicalName}: PORT must be a port number.`);
-      return { logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, public: service.public ?? true, targetPort: port, env,
-        ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
+      return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, public: service.public ?? true, targetPort: port, env,
+        ...(service.alwaysOn ? { alwaysOn: true } : {}), ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
     }),
     workers: services.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
-      logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, env: envFor(logicalName), ...command(service.startCommand),
+      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, env: envFor(logicalName), ...command(service.startCommand),
       ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
     })),
     jobs: services.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
-      logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, env: envFor(logicalName),
+      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, env: envFor(logicalName),
       schedule: service.cronSchedule!, ...command(service.startCommand),
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
@@ -580,7 +662,9 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const { project, spec, environmentName } = params;
   const environmentSpec = spec.environments[environmentName]!;
   const placement = reviewSharedDatabasePlacements(ctx, params);
-  const problems = [...azureEngineProblems(spec, environmentName), ...placement.blocked];
+  const members = azureProjectEnvironments(spec);
+  const bindings = azureProjectBindings(ctx, project.id);
+  const problems = [...azureEngineProblems(spec, environmentName, bindings), ...placement.blocked];
   if (problems.length) return { blocked: problems };
   const context = await resolveAzureEngineContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
@@ -616,11 +700,11 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
 
   const engine = await engineFor();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
-  // 1. The shared server and registry (a separate state, so other testing environments keep them).
+  // 1. Resources owned by the project, including the private DNS zone for either database placement.
   const sharedPlanId = crypto.randomUUID();
-  const sharedLocation = azureSharedLocation(spec, azureTestingEnvironments(spec), context.connection);
+  const sharedLocation = azureSharedLocation(spec, members, context.connection);
   if (typeof sharedLocation === 'object') return { blocked: [sharedLocation.blocked] };
-  const sharedInput = buildAzureSharedInput(spec, context, azureTestingEnvironments(spec));
+  const sharedInput = buildAzureSharedInput(spec, context, members, bindings);
   const sharedPlanned = await engine.plan({ backend: azureEngineBackend, ...reviewAzureSharedMonitoring(buildAzureSharedConfiguration(sharedInput), sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
   if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
   if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
@@ -660,13 +744,15 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   }] : [];
 
   // 3. The environment's database and login on the server, before the workloads that read DATABASE_URL.
+  const target = azureDatabaseTarget(environmentSpec, context);
   const needsWaker = Object.values(environmentSpec.services).some((service) => service.onDemand);
   const loginActions: PlanAction[] = environmentSpec.database && (!binding.databaseLoginAt || (needsWaker && !binding.wakerLoginAt)) ? [{
     id: 'database-login:postgres', type: 'create', verified: true, resource: { kind: 'secret', name: ENGINE_DATABASE_URL_KEY, provider: 'azure' },
-    reason: `Hypervibe will create ${environmentName}'s database and login on ${context.shared.serverName}${needsWaker ? ', and a read-only login for the worker\'s scale rule' : ''}, and store ${ENGINE_DATABASE_URL_KEY} in Key Vault. The server stays closed to the internet: the step runs as a short job inside the project's private network.`,
+    reason: `Hypervibe will create ${environmentName}'s database and login on ${target.serverName}${needsWaker ? ', and a read-only login for the worker\'s scale rule' : ''}, and store ${ENGINE_DATABASE_URL_KEY} in Key Vault. The server stays closed to the internet: the step runs as a short job inside the project's private network.`,
     // The setup job runs in the shared app environment, so it waits for that and its network as well as the server.
-    dependsOn: sharedChanging.filter((id) => ['shared:database', 'shared:apps', 'shared:network'].includes(id)),
-    metadata: { operation: AZURE_DATABASE_LOGIN_OPERATION, subscriptionId: context.connection.subscriptionId, host: context.shared.databaseHost, waker: needsWaker },
+    dependsOn: [...sharedChanging.filter((id) => ['shared:database', 'shared:apps', 'shared:network'].includes(id)),
+      ...changing(buildInfrastructureActions).filter(id => id === 'database:postgres')],
+    metadata: { operation: AZURE_DATABASE_LOGIN_OPERATION, subscriptionId: context.connection.subscriptionId, host: target.host, waker: needsWaker },
   }] : [];
 
   // 4. Everything else, in the environment's own state.
@@ -703,8 +789,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const warnings = [
     ...placement.warnings,
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
-    `Azure ${azureLocationFor(spec, environmentName, context.connection)}, testing profile: workloads scale to zero. All testing environments share one private network (about $26/month).`,
-    ...(sharedInput.database ? [`Testing environments share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),
+    `Azure environments in ${azureLocationFor(spec, environmentName, context.connection)} share the project's private network (about $26/month).`,
+    ...(sharedInput.database ? [`Databases with app placement share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Azure PostgreSQL automatically backs up the whole server. A new server starts with seven days of retention. An existing server keeps its retention and backup redundancy.'] : []),
     ...(planned.actions.some((action) => action.id === 'environment:base' && action.type !== 'noop') ? [`${environmentName}'s apps move into the project's shared private app environment: they are recreated, are briefly unavailable, and get new addresses.`] : []),
     ...(networkingUnchecked ? ['Hypervibe could not check that networking (Microsoft.Network) is turned on for this subscription. If the apply reports that the subscription is not registered for it, run hv_connections provider="azure" action="connect" and apply again.'] : []),
@@ -718,7 +804,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
  * Plans removing an Azure environment completely, as one reviewed plan with
  * every destructive action confirmed: storage is emptied, OpenTofu destroys the
  * environment's resources, its database and logins are dropped from the shared
- * server, the shared network, app environment, server and registry go only when no testing environment uses them,
+ * server, the shared network, app environment, server and registry go only when no Azure environment uses them,
  * and Hypervibe confirms nothing tagged for the environment remains.
  */
 export async function planAzureTeardown(ctx: CommandContext, params: {
@@ -729,6 +815,10 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   if (params.deleteFinalSnapshot) {
     return { blocked: ['Azure Flexible Server has no final snapshot to keep or delete: a dropped database is gone, and the server\'s automatic backups (7 days) cover it only while the server exists. Plan the teardown without deleteFinalSnapshot.'] };
   }
+  const members = azureProjectEnvironments(spec);
+  const bindings = azureProjectBindings(ctx, project.id);
+  const blocked = azureOwnershipProblems(spec, environmentName, bindings);
+  if (blocked.length) return { blocked };
   const context = await resolveAzureEngineContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
   const engine = await engineFor();
@@ -759,18 +849,24 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   const buildActions = withDependencies(buildPlanned.actions.filter((action) => action.type !== 'noop'), changing(environmentActions));
 
-  // The shared network, app environment, server and registry stay while another testing environment uses them.
-  const remaining = azureTestingEnvironments(spec).filter((name) => name !== environmentName);
+  const target = azureDatabaseTarget(environmentSpec, context);
+  const remaining = members.filter((name) => name !== environmentName);
   let sharedActions: PlanAction[] = [];
   let shared: Record<string, unknown> = {};
-  const sharedInput = buildAzureSharedInput(spec, context, azureTestingEnvironments(spec));
-  const lastDatabaseMonitor = environmentSpec.database && environmentSpec.runtimeObservation && !remaining.some(name => spec.environments[name]?.database && spec.environments[name]?.runtimeObservation);
-  if (!remaining.length || lastDatabaseMonitor) {
+  const sharedInput = buildAzureSharedInput(spec, context, members, bindings);
+  const nextShared = buildAzureSharedInput(spec, context, remaining, bindings);
+  const retiringSharedServer = Boolean(sharedInput.database && !nextShared.database);
+  const retiringDns = Boolean((sharedInput.database || sharedInput.databaseDns) && !(nextShared.database || nextShared.databaseDns));
+  const retiringMonitor = Boolean(sharedInput.database?.monitorStorage && !nextShared.database?.monitorStorage);
+  if (!remaining.length || retiringSharedServer || retiringDns || retiringMonitor) {
     const sharedPlanId = crypto.randomUUID();
-    // Reconcile only the shared alert when siblings remain. Keep the entire server and reject any other changed resource.
-    if (remaining.length && sharedInput.database) delete sharedInput.database.monitorStorage;
+    const current = buildAzureSharedConfiguration(sharedInput);
+    const next = remaining.length ? buildAzureSharedConfiguration(nextShared) : current;
+    // While siblings remain, allow only deletions of the exact server, endpoint, DNS or alert addresses that lost their last tenant.
+    const retiredAddresses = Object.keys(current.resources).filter(address => !(address in next.resources));
+    for (const address of retiredAddresses) next.resources[address] = current.resources[address]!;
     const sharedPlanned = await engine.plan({ backend: azureEngineBackend,
-      ...reviewAzureSharedMonitoring(buildAzureSharedConfiguration(sharedInput), sharedInput, Boolean(remaining.length)),
+      ...reviewAzureSharedMonitoring(next, sharedInput, remaining.length ? new Set(retiredAddresses) : undefined),
       auth: context.auth, state: context.shared.state, planId: sharedPlanId, ...(!remaining.length ? { destroy: true } : {}) });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
@@ -780,7 +876,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
     if (!remaining.length) sharedActions = withRepairFirst(await azureFailedEnvironmentAction(context), sharedActions, [...changing(environmentActions), ...changing(buildActions)]);
     shared = { shared: { planId: sharedPlanId, state: context.shared.state } };
   }
-  const dropActions: PlanAction[] = environmentSpec.database && remaining.length ? [{
+  const dropActions: PlanAction[] = environmentSpec.database && target.placement === 'app' && !retiringSharedServer ? [{
     id: 'database-drop:postgres', type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
     resource: { kind: 'database', name: `${environmentName} database`, provider: 'azure' },
     reason: `Hypervibe will permanently delete ${environmentName}'s database and logins from the shared server ${context.shared.serverName}. Other environments' databases are untouched. The server stays closed to the internet: the step runs as a short job inside the project's private network.`,
@@ -800,7 +896,8 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
     `Removes Azure environment ${environmentName} (${azureLocationFor(spec, environmentName, context.connection)}, resource group ${context.connection.resourceGroup}). This cannot be undone.`,
     ...retainedFileBackupWarning(context.state, environmentSpec),
     ...(environmentSpec.database ? ['Azure keeps no final snapshot of a deleted database; export it first if you need the data.'] : []),
-    !remaining.length ? 'No other testing environment uses the shared network, app environment, server and registry, so they are removed too.' : `The shared network, app environment, server and registry stay for ${remaining.join(', ')}.`,
+    !remaining.length ? 'The last Azure environment is being removed, including the project network, app environment and registry.' : `The shared network, app environment and registry stay for ${remaining.join(', ')}.`,
+    ...(retiringSharedServer ? ['The last database on the project’s shared PostgreSQL server is being removed. This teardown also removes that server.'] : []),
     `Hypervibe's access (resource group, Key Vault, deploy identity) stays, for other environments of ${project.name}.`,
   ];
   return recordPlan(project, context, params, actions, warnings, { planId, teardown: true, build: { planId: buildPlanId, state: context.buildState }, ...shared });
@@ -856,6 +953,8 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
       return { success: true, message: `Built ${built.image}.`, data: { imageUri: built.image, ...(built.logsUrl ? { buildLogsUrl: built.logsUrl } : {}) } };
     }
     case AZURE_DATABASE_LOGIN_OPERATION: {
+      const target = azureDatabaseTarget(params.spec.environments[context.environmentName]!, context);
+      if (metadata.host !== target.host) return { success: false, status: 'blocked', message: 'The reviewed PostgreSQL server differs from the current database placement. Run hv_plan again.' };
       const { script, ...urls } = environmentDatabaseSetup({ host: String(metadata.host), environmentName: context.environmentName, waker: Boolean(metadata.waker) });
       await setupSql(context, String(metadata.host), script);
       for (const [key, value] of [[ENGINE_DATABASE_URL_KEY, urls.databaseUrl], ...(urls.wakerUrl ? [[WAKER_SECRET_KEY, urls.wakerUrl]] : [])] as Array<[string, string]>) {
@@ -863,8 +962,9 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
         if (failed) return { success: false, message: failed };
       }
       const now = new Date().toISOString();
-      updateBinding(ctx, context, { database: {
-        serverId: context.shared.serverId,
+      const declared = params.spec.environments[context.environmentName]!.database?.placement;
+      updateBinding(ctx, context, { ...(!declared || declared === target.placement ? { databasePlacement: target.placement } : {}), database: {
+        serverId: target.serverId,
         subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, host: String(metadata.host),
         name: azureDatabaseNames(context.environmentName).database, owner: azureDatabaseNames(context.environmentName).login,
         secretUrl: `${context.vault.uri}secrets/${azureVaultSecretName(context.environmentName, ENGINE_DATABASE_URL_KEY)}`,
@@ -877,6 +977,8 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
       return { success: true, message: 'gone' in emptied ? `${metadata.container} no longer exists.` : `Deleted ${emptied.deleted} file(s) from ${metadata.container}.` };
     }
     case AZURE_DATABASE_DROP_OPERATION: {
+      const target = azureDatabaseTarget(params.spec.environments[context.environmentName]!, context);
+      if (target.placement !== 'app' || metadata.host !== target.host) return { success: false, status: 'blocked', message: 'The reviewed shared database target changed. Run hv_plan again.' };
       await setupSql(context, String(metadata.host), environmentDatabaseDrop(context.environmentName));
       return { success: true, message: `Deleted ${context.environmentName}'s database and logins.` };
     }
@@ -921,6 +1023,14 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   const environmentName = document.environmentName;
   const reviewed = document.engine;
   if (!reviewed?.azure || !isAzureEngineEnvironment(params.spec, environmentName)) return { kind: 'blocked', reason: 'This plan is not an Azure engine plan. Re-run hv_plan.' };
+  const bindings = azureProjectBindings(ctx, params.project.id);
+  const blocked = azureOwnershipProblems(params.spec, environmentName, bindings);
+  if (blocked.length) return { kind: 'blocked', reason: blocked.join(' ') };
+  if (reviewed.teardown && document.actions.some(action => action.id === 'shared:database' && action.type === 'destroy' &&
+    engineSegmentOf(action)?.addresses.includes('azurerm_postgresql_flexible_server.postgres'))) {
+    const remaining = azureProjectEnvironments(params.spec).filter(name => name !== environmentName);
+    if (azureSharedTenants(params.spec, remaining, bindings).length) return { kind: 'blocked', reason: 'Another Azure database now uses the shared PostgreSQL server. Run hv_plan again.' };
+  }
   const context = await resolveAzureEngineContext(ctx, params.project, environmentName);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState)) || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
@@ -958,6 +1068,14 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
       if (target.planId === reviewed.planId) {
         beginRuntimeObserverApply(ctx, context.environment, 'azure', observerServices);
         observerApplyStarted = true;
+      }
+      // Pin placement before a reviewed server mutation so a crash before login cannot redirect its retry.
+      const environmentSpec = params.spec.environments[environmentName]!;
+      const binding = azureBinding(context.environment);
+      const placement = effectiveDatabasePlacement(environmentSpec, binding);
+      const selectedServer = placement === 'app' ? 'shared:database' : 'database:postgres';
+      if (!reviewed.teardown && environmentSpec.database && !boundDatabasePlacement('azure', binding) && members.some(action => action.id === selectedServer)) {
+        updateBinding(ctx, context, { databasePlacement: placement });
       }
       const outcome = await engine.apply({ backend: azureEngineBackend, auth: context.auth, state: target.state, planId: target.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses });

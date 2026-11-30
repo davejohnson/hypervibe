@@ -1,3 +1,4 @@
+import { primaryEnvironment } from '../spec/environment-purpose.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -52,7 +53,7 @@ function matchesIdentity(metadata: Metadata, repository: CodeRepositoryIdentity)
 }
 
 export function repositoryVariablesEnvironment(spec: ProjectSpec): string {
-  return spec.devops?.canonicalEnvironment ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0] ?? 'repository');
+  return spec.devops?.canonicalEnvironment ?? (primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository');
 }
 
 /** Retained uncertainty is a project-level prerequisite, even after spec edits. */

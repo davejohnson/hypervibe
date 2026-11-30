@@ -49,7 +49,7 @@ describe('release migration admission', () => {
   ] as const) {
     it.each([
       ['testing', undefined], ['sibling', undefined], ['testing', 'project'], ['sibling', 'project'],
-    ] as const)(`refuses an unbound dedicated ${cloud} database in the committed spec for %s (management state %s) before accessing the cloud`, async (name, managementState) => {
+    ] as const)(`admits a fresh dedicated ${cloud} declaration for %s and identifies the missing setup (management state %s)`, async (name, managementState) => {
       const f = fixture(provider);
       f.spec.environments.testing!.hosting.managementState = managementState;
       const database = { provider: provider === 'aws' ? 'rds' : 'azure-postgres', engine: 'postgres' as const };
@@ -57,9 +57,8 @@ describe('release migration admission', () => {
       f.spec.environments[name] = { ...f.spec.environments.testing!, database: { ...database, placement: 'dedicated' } };
       new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
       const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'testing', scope: 'infrastructure' });
-      expect(result).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringMatching(/dedicated.*shared|shared.*dedicated/i)] } } });
-      expect(f.connections).not.toHaveBeenCalled();
-      expect(f.ctx.repos.environments.findByProjectId(f.project.id)).toEqual([]);
+      const prerequisite = managementState === 'project' ? 'Git repository identity' : `no ${cloud} access`;
+      expect(result).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringContaining(prerequisite)] } } });
       expect(f.ctx.repos.runs.findByProjectId(f.project.id)).toEqual([]);
       expect(fetch).not.toHaveBeenCalled();
     });

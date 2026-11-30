@@ -18,8 +18,8 @@ export type EngineFixtureCloud = 'aws' | 'azure' | 'gcp';
 
 /** What the spec calls each cloud's hosting, database and file storage. */
 const SPEC_NAMES = {
-  aws: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds' }, storage: 's3' },
-  azure: { hosting: { provider: 'azure', engine: 'opentofu' }, database: { provider: 'azure-postgres', version: 17 }, storage: 'azureblob' },
+  aws: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds', placement: 'app' }, storage: 's3' },
+  azure: { hosting: { provider: 'azure', engine: 'opentofu' }, database: { provider: 'azure-postgres', placement: 'app', version: 17 }, storage: 'azureblob' },
   gcp: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql' }, storage: 'gcs' },
 } as const;
 
@@ -32,6 +32,7 @@ const SPEC_NAMES = {
 export function engineFixtureEnvironment(cloud: EngineFixtureCloud, revision: 'create' | 'update', connectionRegion: string, region?: string, webStart: string | null = 'node server.mjs'): Record<string, unknown> {
   return {
     // A region is given only when the connection's default cannot be used, as when Azure refuses a new subscription a database there.
+    production: false,
     hosting: { ...SPEC_NAMES[cloud].hosting, ...(region ? { region } : cloud === 'gcp' ? { region: connectionRegion } : {}) },
     database: SPEC_NAMES[cloud].database,
     // Google Cloud also gets a cache, so teardown is shown to remove it. The app does not use it.
@@ -77,6 +78,7 @@ export function engineFixtureEntrypointDockerfile(dockerfile: string): string {
 /** A second environment for the same project: a web service and its own database, nothing else. */
 export function engineFixtureSiblingEnvironment(cloud: EngineFixtureCloud, region?: string): Record<string, unknown> {
   return {
+    production: false,
     hosting: { ...SPEC_NAMES[cloud].hosting, ...(region ? { region } : {}) },
     database: SPEC_NAMES[cloud].database,
     services: { web: { workloadKind: 'web', startCommand: 'node server.mjs', healthCheckPath: '/health', public: true } },

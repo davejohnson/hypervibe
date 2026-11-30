@@ -2620,15 +2620,12 @@ export class RailwayAdapter implements
       .find(([, binding]) => binding.serviceId === serviceId)?.[0];
   }
 
-  private hypervibeServiceNameFromRailwayName(providerName: string, environmentName: string): string {
-    const env = railwayNamePart(environmentName);
-    if (env === 'production' || env === 'prod') {
-      return providerName;
+  private hypervibeServiceNameFromRailwayName(providerName: string, environmentName: string, desiredNames: readonly string[]): string {
+    const matches = desiredNames.filter(name => this.railwayServiceNameCandidates(name, environmentName).includes(providerName));
+    if (matches.length > 1) {
+      throw new Error(`Railway service "${providerName}" matches multiple declared services in "${environmentName}". Verify its exact service binding before continuing.`);
     }
-    const suffix = `-${env}`;
-    return providerName.endsWith(suffix)
-      ? providerName.slice(0, -suffix.length) || providerName
-      : providerName;
+    return matches[0] ?? providerName;
   }
 
   private async resolveServiceIdForEnvironment(
@@ -7662,7 +7659,7 @@ export class RailwayAdapter implements
       }
 
       const observedServiceName = boundServiceName
-        ?? this.hypervibeServiceNameFromRailwayName(node.name, environment.name);
+        ?? this.hypervibeServiceNameFromRailwayName(node.name, environment.name, options?.desiredServiceNames ?? []);
 
       const serviceDomain = instance?.domains?.serviceDomains?.[0]?.domain;
       const customDomains = (instance?.domains?.customDomains ?? []).map((d) => d.domain);

@@ -165,6 +165,7 @@ describe('github tools', () => {
       runtime: { kind: 'node', version: '24', installCommand: 'npm ci --omit=dev' },
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
           migrations: { mode: 'tool', runInDeploy: true, command: 'node migrate.cjs' },
@@ -807,6 +808,19 @@ describe('github tools', () => {
     expect(listWorkflowRunArtifacts).not.toHaveBeenCalled();
   });
 
+  it('uses the recorded release role even when an environment is named local or production', () => {
+    const project = new ProjectRepository().create({name: 'release-roles', defaultPlatform: 'railway'});
+    const target = { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch' } };
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: {
+      local: { ...target, production: true }, production: { ...target, production: false },
+      storefront: target,
+    } });
+    const { targets } = resolveBranchDeployTargets(project);
+    expect(Object.fromEntries(targets.map(t => [t.environmentName, [t.kind, t.autoDeployOnPush]]))).toEqual({
+      local: ['production', false], production: ['custom', true], storefront: ['production', false],
+    });
+  });
+
   it('defaults to main auto-deploy for staging and independent manual deployment for production', () => {
     const projectRepo = new ProjectRepository();
     const envRepo = new EnvironmentRepository();
@@ -823,11 +837,13 @@ describe('github tools', () => {
       runtime: { kind: 'node', version: '24' },
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           deploy: { strategy: 'branch', trigger: 'ci' },
         },
         production: {
+          production: true,
           hosting: { provider: 'railway' },
           services: { web: {} },
           deploy: { strategy: 'branch', trigger: 'ci' },

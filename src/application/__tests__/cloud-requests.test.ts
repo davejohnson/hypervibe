@@ -89,7 +89,7 @@ beforeEach(() => {
   git('remote', 'add', 'origin', 'https://github.com/studio/app.git');
   mkdirSync(path.join(root, '.hypervibe'));
   const slot = { ownership: 'delegated', principal: 'email:owner@example.test', environments: ['staging'] };
-  writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'App', gitRemoteUrl: 'https://github.com/studio/app.git', environments: { staging: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } }, production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } } }, secrets: { CLIENT_ID: slot, CLIENT_SECRET: slot, PROD_ONLY: { ...slot, environments: ['production'] } } }));
+  writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'App', primaryEnvironment: 'staging', gitRemoteUrl: 'https://github.com/studio/app.git', environments: { staging: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } }, production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } } }, secrets: { CLIENT_ID: slot, CLIENT_SECRET: slot, PROD_ONLY: { ...slot, environments: ['production'] } } }));
   git('add', '.hypervibe/spec.json'); git('-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture');
   expiresAt = new Date(Date.now() + 86400000).toISOString();
   revision = git('rev-parse', 'HEAD');

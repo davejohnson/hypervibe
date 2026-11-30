@@ -40,7 +40,7 @@ function freshClone(legacy: boolean) {
   const spec = {
     version: 1, project, gitRemoteUrl: 'https://github.com/example/site',
     ...(legacy && { ownerState: { enabled: true } }),
-    environments: { staging: { hosting: { provider: 'aws' }, services: { web: { startCommand: 'node server.js' } } } },
+    environments: { staging: { production: false, hosting: { provider: 'aws' }, services: { web: { startCommand: 'node server.js' } } } },
   };
   writeFileSync(path.join(config, 'spec.json'), JSON.stringify(spec));
   if (legacy) writeFileSync(path.join(config, 'owner.json'), JSON.stringify({

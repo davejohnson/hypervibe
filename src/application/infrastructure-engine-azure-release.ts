@@ -16,7 +16,7 @@ import { azureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { presentBuildTokenKey } from './engine-secrets.js';
 import { azureBuildTaskName } from '../adapters/providers/azure/azure-build-task.js';
-import { azureEnvironmentSecretStore, azureBinding, azureBindingToSave, azureImageWorkloads, resolveAzureEngineContext, type AzureEngineBinding, type AzureEngineContext } from './infrastructure-engine-azure.js';
+import { azureVaultScopeProblem, azureEnvironmentSecretStore, azureBinding, azureBindingToSave, azureImageWorkloads, resolveAzureEngineContext, type AzureEngineBinding, type AzureEngineContext } from './infrastructure-engine-azure.js';
 import { appliedReleaseOwner, checkoutRequiresReleaseBindings, packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads, type LocalCommitSource } from './engine-release.js';
 import { releaseCommandFor, type EngineReleaseResult } from './infrastructure-engine.js';
 
@@ -31,6 +31,8 @@ export function azureAppliedBuildRegistry(context: AzureEngineContext, spec: Pro
 }
 
 export async function azureBuildTaskFor(context: AzureEngineContext, spec: ProjectSpec, environmentId = context.environment.id): Promise<{ taskId?: string; registryId: string; loginServer: string } | { error: string }> {
+  const vaultProblem = azureVaultScopeProblem(spec, context.environmentName);
+  if (vaultProblem) return { error: vaultProblem };
   const registry = azureAppliedBuildRegistry(context, spec, environmentId);
   if ('error' in registry) return registry;
   const store = azureEnvironmentSecretStore(context);

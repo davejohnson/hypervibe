@@ -42,7 +42,6 @@ function resources(environment: EnvironmentSpec): Map<string, unknown> {
 
 export function environmentResourceWarnings(spec: ProjectSpec, selectedEnvironment?: string): string[] {
   const environments = Object.entries(spec.environments)
-    .filter(([name]) => !['local', 'repository'].includes(name.trim().toLowerCase()))
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, environment]) => ({ name, resources: resources(environment) }));
   const warnings: string[] = [];

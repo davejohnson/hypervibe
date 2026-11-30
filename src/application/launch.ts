@@ -1,3 +1,4 @@
+import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
@@ -28,8 +29,8 @@ import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.exe
 import { ensureGcpRuntimeObserver } from './gcp-runtime-observer.js';
 import { connectAzure } from './azure-connect.js';
 import { connectAws } from './aws-connect.js';
-import { awsProfileFor, resolveAwsEngineContext } from './infrastructure-engine-aws.js';
-import { azureProfileFor, resolveAzureConnection } from './infrastructure-engine-azure.js';
+import { resolveAwsEngineContext } from './infrastructure-engine-aws.js';
+import { resolveAzureConnection } from './infrastructure-engine-azure.js';
 import { awsAccessCurrent } from '../adapters/providers/aws/aws-setup.client.js';
 import { azureCiSetupReady, azureMonitoringSetupReady } from '../adapters/providers/azure/azure-setup.client.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -75,7 +76,7 @@ export type LaunchResult =
   /** Returned only when a caller asked to stop after a phase (for example migration). */
   | { status: 'ready'; phase: 'prepare' | 'infrastructure'; infrastructureRounds: number }
   | { status: 'pending'; message: string; receipts: ActionReceipt[]; planId?: string; htmlPath?: string; confirmActions?: string[] }
-  | { status: 'live'; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
+  | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: { path: string; changed: boolean; branch: string } };
 
 export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
@@ -151,15 +152,11 @@ async function runLaunch(ctx: CommandContext, params: {
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) {
-    return { status: 'blocked', message: 'hv_launch runs environments managed by the OpenTofu engine. Choose hosting.provider="cloudrun" with hv_spec first.' };
+    return { status: 'blocked', message: 'Guided launch supports Google Cloud, AWS and Azure. Select the requested cloud in the project spec.' };
   }
   // Each cloud has its own access; never fall through to Google Cloud setup.
   const cloud = environmentSpec.hosting.provider === 'azure' ? 'Azure' : environmentSpec.hosting.provider === 'aws' ? 'AWS' : undefined;
   if (cloud) {
-    const profile = cloud === 'Azure' ? azureProfileFor(params.environmentName) : awsProfileFor(params.environmentName);
-    if (profile === 'production') {
-      return { status: 'blocked', message: `hv_launch runs only ${cloud} testing environments for now; ${params.environmentName} uses the production profile, which is not built yet. Launch a testing environment (for example "dev" or "preview").` };
-    }
     try { engineCiIntent(params.spec, params.environmentName); }
     catch (error) { return { status: 'blocked', message: error instanceof Error ? error.message : 'CI release intent is invalid.' }; }
   }
@@ -312,11 +309,15 @@ async function runLaunch(ctx: CommandContext, params: {
   const domains = environmentDomains(environmentSpec).map(({ domain }) => ({ name: domain,
     status: pendingCertificates.has(domain) ? 'certificate_pending' as const : 'serving' as const }));
   const primary = environmentSpec.domain ? domains[0] : undefined;
+  const publicService = desiredDomainServiceName(environmentSpec);
+  const serviceUrl = publicService && urls[publicService];
   if (primary?.status === 'serving') urls.custom = `https://${primary.name}`;
   const edge = environmentSpec.edgeDomain ? await publicEdgeStatus(ctx, params) : undefined;
   if (edge?.state === 'serving') urls.edge = edge.publicUrl;
+  const primaryUrl = edge?.state === 'serving' ? edge.publicUrl : primary?.status === 'serving' ? `https://${primary.name}` : serviceUrl;
   return {
     status: 'live',
+    ...(primaryUrl && { primaryUrl }),
     urls,
     releases: released.results,
     ...(primary ? { domain: primary } : {}), ...(environmentSpec.domains?.length ? { domains } : {}), ...(edge && { edgeDomain: edge }),
@@ -595,7 +596,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   const repositoryId = String(observed.id);
   const releases = Object.entries(params.spec.environments).filter(([, env]) => env.hosting.provider === 'cloudrun' && env.deploy?.strategy === 'branch')
     .sort(([a], [b]) => a.localeCompare(b)).map(([environmentName, env]) => ({
-      environmentName, branch: env.deploy!.branch ?? 'main', autoDeploy: effectiveBranchCiAutoDeploy(environmentName, env.deploy!.autoDeploy, env.production),
+      environmentName, branch: env.deploy!.branch ?? 'main', autoDeploy: effectiveBranchCiAutoDeploy(env.deploy!.autoDeploy, env.production),
     }));
   const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
   if (!ci || ci.trust !== trust) {

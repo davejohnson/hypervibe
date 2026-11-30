@@ -40,11 +40,10 @@ build service must handle the supported build; local Docker is not a prerequisit
 Extend the existing [conformance fixtures](../provider-conformance.md) where they
 fit. A smaller web-only fixture remains useful but cannot stand in for this app.
 
-Run the journey with a testing environment and an isolated production environment.
-Also verify that staging can use the production profile when requested. Creating
-all three environments is an acceptance exercise, not a default chore or cost for
-every customer. Never share production data or credentials with testing to make
-the exercise pass.
+For a request to put a site online, create one live environment. Record it as
+the project’s primary target. Choose its resources from the app and the user’s
+priorities. For acceptance, also exercise a separate preview and one with the
+same resource settings as the live site. Use arbitrary names for all three. Keep production data and credentials isolated during the exercise.
 
 ## Steps and observable completion
 
@@ -55,7 +54,7 @@ the exercise pass.
 | 3. Review and launch | Review the proposed resources, costs, permissions and data consequences. Approve the exact plan; Hypervibe handles dependent stages and resumes after necessary decisions. | Every mutation belongs to the approved current plan or an explicitly authorized operation. Changed plans require new review. Repeated calls neither duplicate resources nor reuse approval for different actions. |
 | 4. Use the app | Open the supplied HTTPS URL and perform the reference app's actions. | Web, database read/write, file round trip, both secret types, worker wake/processing and cron all work through the running app. Runtime identities are scoped; secrets are absent from output. A submitted build or healthy infrastructure resource alone is insufficient. |
 | 5. Release updates | Ask to deploy a committed change locally, then enable releases from a chosen GitHub branch through reviewed setup and push another change. | Both release paths serve the expected immutable revision. CI verifies rollout and application behavior, reports failures, and uses scoped workload identity. A subsequent infrastructure plan preserves the release and converges to noop. |
-| 6. Prepare production | Ask for an isolated production environment, with staging when useful. Review its cost, availability and recovery differences from testing. | The same app checks pass on the production profile. Data, credentials and identities are isolated. An economical testing deployment is never presented as production validation. |
+| 6. Prepare production | Ask for an isolated production environment, with staging when useful. Review its cost, availability and recovery differences from testing. | The same app checks pass on the selected configuration. Data, credentials and identities are isolated. An economical testing deployment is never presented as production validation. |
 | 7. Attach a domain | Use a domain and existing DNS zone the user controls. Hypervibe reviews the exact DNS and hosting changes. | The intended app serves at the custom hostname with a valid certificate. Pending certificate issuance is reported as pending; hosting never silently chooses or changes DNS ownership. |
 | 8. Bring existing data | When requested, copy PostgreSQL data and files from an explicitly selected supported source into the new environment. Review source, destination, overwrite scope and cutover consequences. | Source remains usable; verified rows/content and file hashes match the approved copy. Secrets have separate import authorization. Re-running does not overwrite data again without approval. Writes during copy require an explicit consistency/cutover plan. |
 | 9. Diagnose and roll back | Inspect status and redacted logs, then return a failed release to a known working revision. | A deliberately failing release remains failed. Rollback selects the immutable prior artifact, checks schema/configuration compatibility and verifies the restored app with its data. Incompatible data changes block rather than promise automatic recovery. |

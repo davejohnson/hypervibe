@@ -20,7 +20,7 @@ is unverified.
 The first live run described below exercised a testing environment on the demo
 app. "Built" describes implementation; only rows explicitly marked live record a
 live result. Those results do not verify other subscriptions, multiple simultaneous
-testing environments, production profiles or subsequent revisions.
+environments, dedicated database servers or subsequent revisions.
 
 | Piece | State |
 | --- | --- |
@@ -30,25 +30,25 @@ testing environments, production profiles or subsequent revisions.
 | OpenTofu authenticates as the deploy identity | Built; verified live |
 | Outside keys, `needs_secrets` and `hv_secrets action="collect"` (Key Vault store) | Built; generated secrets verified live, outside keys not yet |
 | Testing environments: `hv_plan scope="infrastructure"` → `hv_apply` → `hv_deploy` for web, on-demand worker, cron, database, storage and secrets | Built; verified live on the demo app (westus2): web over HTTPS, database over verified TLS with the environment's own login, a Key Vault secret, Blob storage with the managed identity, the on-demand worker (jobs done 0.3–1.9 s after due), cron on time, two releases with an empty plan after |
-| Shared server and registry for testing environments (one database and login each) | Built; verified live with one environment |
+| Shared server and registry (one database and login each) | Built; verified live with one environment |
 | Shared private network and Container Apps environment; database behind a private endpoint with public access off; login created by a job inside the network | Built 2026-11-17; verified live 2026-11-18 (West US 2) by the `azure-engine` [live profile](provider-conformance.md): web service, worker and database created in one apply, both workloads writing to the database, the server refusing a connection from outside, a release, an update and a teardown that left the resource group as it was. A second run the same day added storage, a scheduled job and an on-demand worker |
 | First image built inside the infrastructure apply (no second plan round) | Built; verified live |
 | Environment teardown (`hv_plan scope="teardown"`) | Built; verified live: only the project Key Vault remains afterwards |
 | Removing the project's setup (`hv_connections provider="azure" action="remove-project"`) | Built 2026-11-22; offline tests against Microsoft's documented responses only. No call has been made to Azure or Microsoft Graph, so no live result exists. See [Removing the setup](#removing-the-setup) |
 | `hv_launch` for testing environments (sign-in, subscription choice, one reviewed plan, health check) | Built; verified live: from no environment to a healthy app in one approval and one plan round, existing access reused without a sign-in, database, secret, storage and worker (jobs done 1.5 s and 1.7 s after due) working, empty plan after, then torn down cleanly |
 | CI releases | Implemented with a dedicated environment registry; offline verification, live unverified; see [branch releases](engine-ci-releases.md) |
-| Production profile (staging, production), `hv_migrate`, custom domains | Not built |
+| Dedicated private PostgreSQL, always-on web services and explicit workload sizes | Implemented and checked offline. Live validation pending. |
+| `hv_migrate`, custom hosting domains | Not built |
 
-Current planner limits (code reviewed 2026-11-13):
-[`azureEngineProblems`](../src/application/infrastructure-engine-azure.ts) blocks
-all environments whose names match `/prod|stag/i`, as well as Redis, queues and
-custom hosting domains. Testing environments must share a PostgreSQL version.
+The Azure planner reports unsupported Redis, queues and custom hosting domains.
+Databases that use the same server must agree on its PostgreSQL version.
+[Azure planner](../src/application/infrastructure-engine-azure.ts)
 
 ## Found in the first live run (2026-11-13)
 
 - **Personal Microsoft accounts** in a directory carry no object id in their tokens; sign-in now needs only the tenant.
 - **Saved plans** were refused by `hv_apply` until the Azure operations were on the engine allowlist.
-- **Burstable B1ms was refused in eastus2** for a new pay-as-you-go subscription (`SkuNotAvailable`) although the capability API lists it. The demo moved to westus2, and environments now honor their spec `hosting.region` (the shared server and registry follow the testing environments, which must agree).
+- **Burstable B1ms was refused in eastus2** for a new pay-as-you-go subscription (`SkuNotAvailable`) although the capability API lists it. The demo moved to westus2, and environments now honor their spec `hosting.region` (environments using the shared network and registry must agree on the region).
 - **The original quick Docker build did not enable BuildKit.** Builds now use the documented ACR multi-step task format with `DOCKER_BUILDKIT=1`; generated and repository Dockerfile secret mounts are preserved. This change has offline evidence only.
 - **Azure assigns a Consumption workload profile** to the environment and to each app and job; it is ignored so plans stay empty. (Since 2026-11-17 the environment declares that profile, which joining a network requires, and still ignores later changes to it.)
 - **Dropped connections** (three in one session) left role assignments created but unrecorded; planning now adopts them, as a separately confirmed step.
@@ -133,46 +133,55 @@ custom hosting domains. Testing environments must share a PostgreSQL version.
   Hypervibe-owned multi-tenant app would need publisher verification and admin consent
   in each tenant.
 
-## Runtime choices (testing profile)
+## Runtime choices
 
-The current classifier uses the environment name: names matching `/prod|stag/i`
-select the unimplemented production profile and planning blocks them; everything
-else is testing. A project's testing environments share **one PostgreSQL server
-and one registry** (decided 2026-11-12) and, since 2026-11-17, **one private
-network and one Container Apps environment**. Separate resources for staging and
-production are a design proposal, not current behavior.
+Azure environments in a project share a private network, a Container Apps
+environment and a registry. The saved database placement selects its server.
+With `database.placement: app`, each environment has its own database and login on
+the project's server and uses `databaseServers.azure` for capacity. With
+`database.placement: dedicated`, the environment owns its PostgreSQL Flexible
+Server and private endpoint. Its `database.server.skuName` and
+`database.server.storageMb` select capacity. Both placements use the project's
+private DNS zone. Each endpoint registers the address of its own server.
+[Azure PostgreSQL private endpoint DNS](https://learn.microsoft.com/en-us/azure/postgresql/network/concepts-networking-private-link)
 
 | Piece | Choice | Idle cost (eastus2) |
 | --- | --- | --- |
-| Web | Container Apps, consumption plan, `min_replicas = 0`, 0.25 vCPU / 0.5 GiB | $0 |
+| Web | Consumption Container Apps default to 0.25 vCPU, 0.5 GiB and zero minimum replicas. `alwaysOn: true` keeps one replica running. | $0 at zero replicas. A running replica incurs usage charges. |
 | On-demand worker | Container App at zero replicas, KEDA PostgreSQL scale rule | $0 |
 | Cron | Container Apps Job, schedule trigger (UTC) | $0 between runs |
 | Private network and Container Apps environment | One per project, shared: a virtual network, a workload-profiles environment with only the Consumption profile, no maintenance window. Joining a network bills a standard load balancer and two static public addresses | about $26/mo per project (estimate, see below) |
-| Database | Shared Flexible Server, Burstable B1ms, 32 GiB, public access off, one private endpoint and private DNS zone; one database and login per environment | about $24/mo per project ($16.10 server, about $8 endpoint and zone, estimate) |
+| Database | PostgreSQL Flexible Server with public access off. Each server has a private endpoint. | About $24/mo for the reference B1ms, 32 GiB server with networking. A dedicated server incurs its own charges. |
 | Images | Shared Container Registry Basic, built with ACR Tasks | about $5.00/mo per project |
 | Secrets | Project Key Vault (Standard, RBAC), referenced by the Container Apps | about $0 |
 | Files | Storage account per environment (Standard LRS), private containers, no shared keys | $0.0184/GB-mo |
 | Logs | One Log Analytics workspace per project, shared, 30-day retention, 0.15 GB/day cap | $0 (inside the 5 GB/mo free allowance) |
 
-The first testing environment costs about **$55/month idle** with a database
-(about $31 without one); each additional one adds almost nothing. Before
+At the reference sizes, the shared resources cost about **$55/month idle** with one shared database server and about $31 without one. Before
 2026-11-17 it was about $21, with the database on a public endpoint. The network
 and private endpoint figures are estimates from standard list prices (load
 balancer $0.025/hour, public address $0.005/hour each, private endpoint
 $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
 2026-11-17 and are not from a bill.
 
-### Two states per environment
+### Infrastructure state
 
-- The **shared** state (`project-shared` partition, `shared-testing`) holds the
-  private network, the Container Apps environment and its logs, the server with
-  its private endpoint, and the registry. Every testing environment's plan
-  includes it, so the first one creates them and later ones see no changes.
-- The **environment** state holds the runtime identity and its roles, storage and
-  the workloads, which run in the shared Container Apps environment.
-- One `hv_plan` reviews both as two engine segments, plus Hypervibe's own actions,
-  in dependency order: shared resources → generated secrets → image build →
-  database login → environment resources.
+- The **project state** retains its historical `shared-testing` key and ownership
+  tags. It owns the network, app environment, logs, shared registry, optional
+  shared server and database DNS zone.
+- Each environment's **prerequisite state** retains its `-build` key. It owns the
+  dedicated database server and endpoint when requested, alongside environment
+  image-build resources. A CI registry remains owned here after returning to
+  manual releases.
+- The **environment state** owns workload identities, storage and workloads.
+  A reviewed apply creates the private network, server and endpoint before it
+  creates the login and starts the workloads.
+
+Azure Consumption accepts paired CPU and memory sizes. Setting `cpu` or
+`memory` selects the matching value for the other dimension. Setting both must
+select a supported pair. Web services with `alwaysOn` keep a minimum of one
+replica. [Azure resource combinations](https://learn.microsoft.com/en-us/azure/container-apps/containers)
+[Azure replica limits](https://learn.microsoft.com/en-us/azure/container-apps/scale-app)
 
 ### Pieces
 
@@ -215,8 +224,7 @@ $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
   - Azure HorizonDB is in preview and is not serverless
     ([InfoWorld](https://www.infoworld.com/article/4207403/microsofts-postgresql-alternative-horizondb-worth-the-wait.html)).
 
-  Sharing the server makes each further testing environment nearly free. Testing
-  environments must therefore use one PostgreSQL version.
+  Databases using app placement share one PostgreSQL version. Each dedicated server can choose its own version.
 - **The app's database login.** Flexible Server has no SQL-over-HTTPS API like
   Aurora's Data API or Cloud SQL's, so there is no Azure-native way to create a login
   without connecting to the server.
@@ -243,7 +251,7 @@ $0.01/hour, DNS zone $0.50/month); they were not re-read from the price API on
     network, and an environment can join a network only when it is created
     ([docs](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks)).
     A networked environment bills a load balancer and public addresses, so the
-    project's testing environments share one instead of paying for one each.
+    project's Azure environments share one instead of paying for one each.
     The apps subnet is a /23 delegated to `Microsoft.App/environments`.
   - **Setup runs inside the network.** Azure has no way to run SQL except a
     connection to the server, and the server is never opened to the internet. To
@@ -367,21 +375,23 @@ Prices are list prices for `eastus2` from the
 
 An environment with `runtimeObservation` gets Azure-native monitoring even when it has no web service, worker or job. Blob containers share one storage account per environment. Its dashboard lists the declared containers, charts account availability and adds one reviewed Azure Monitor alert when the account average falls below 99% over 15 minutes. Azure publishes this metric at account scope. A container rename does not isolate its traffic in Azure Monitor. [Microsoft's Storage account metric definitions](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-storage-storageaccounts-metrics).
 
-Testing environments with a database share a PostgreSQL Flexible Server. Each enrolled database environment charts server-wide storage usage. The shared infrastructure plan adds one alert when maximum storage usage reaches 85% in 15 minutes. It retains the alert while another enrolled database environment uses the server. These thresholds are Hypervibe defaults and Azure Monitor can charge for the alerts. [Microsoft's PostgreSQL Flexible Server metric definitions](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-dbforpostgresql-flexibleservers-metrics).
+Each enrolled environment charts storage usage on its assigned PostgreSQL server. Its plan adds a server alert when maximum storage use reaches 85% in 15 minutes. Databases on the project server share one alert, retained while any enrolled environment uses that server. These thresholds are Hypervibe defaults and Azure Monitor can charge for the alerts. [Microsoft's PostgreSQL Flexible Server metric definitions](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-dbforpostgresql-flexibleservers-metrics).
 
 Removing `runtimeObservation` while retaining the storage and database declarations retires their native monitoring through reviewed plans. Omitting or renaming a Blob container cannot authorize deleting its contents or its account. The ordinary plan blocks that storage change. Keep the existing name to retain files. Full environment teardown previews the separate data-removal steps. The Azure engine currently provisions no managed queue or cache.
 
 ## Teardown
 
-`hv_plan scope="teardown"` removes a testing environment as one reviewed plan, with
+`hv_plan scope="teardown"` removes an Azure environment as one reviewed plan, with
 every destructive action confirmed separately:
 
 1. Hypervibe empties each storage container.
 2. OpenTofu destroys the environment's resources.
-3. Hypervibe drops the environment's database and logins from the shared server,
-   from a job inside the network. Other environments' databases are untouched.
-4. When no other testing environment remains in the spec, OpenTofu also destroys
-   the shared network, Container Apps environment, server and registry.
+3. A dedicated environment's database server and endpoint are removed. On a
+   shared server with remaining tenants, a job in the network drops only the
+   departing environment's database and logins. The last tenant's teardown
+   removes the shared server.
+4. The last database's teardown removes the private DNS zone. The last Azure
+   environment's teardown also removes the network, app environment and registry.
 5. Hypervibe deletes and purges the environment's Key Vault secrets, confirms nothing
    tagged for the environment (or the shared group, if removed) remains, clears the
    bindings and removes the environment from the spec. It also deletes the environment's release workflow (`.github/workflows/hypervibe-release-<environment>.yml`) from the local repository, when Hypervibe wrote it; commit and push that deletion, or the next push tries to release an environment that is gone.
@@ -479,8 +489,7 @@ The testing demo's sign-in, setup, plan/apply, deployment and teardown are recor
 above. That run does not prove the complete
 [common user journey](development/user-journey.md).
 
-The production profile, `hv_migrate` and custom
-hosting domains remain unavailable as recorded above. Live evidence is still
+`hv_migrate` and custom hosting domains remain unavailable. Dedicated servers, mixed-placement teardown and explicit web replica and compute settings have offline coverage. Live evidence is still
 missing here for outside-key collection and more than one testing environment
 sharing resources. BuildKit-dependent repository Dockerfiles now have an implemented
 multi-step task path; live execution remains unverified.

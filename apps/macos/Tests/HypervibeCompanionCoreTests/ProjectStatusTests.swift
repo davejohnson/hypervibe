@@ -9,8 +9,9 @@ struct ProjectStatusTests {
     @Test
     func aRespondingAppIsReportedAsRunningWithItsAddress() {
         let status = evaluate([
-            environment("staging", health: .inSync, endpointOK: true, url: URL(string: "https://staging.example.com")),
-            environment("production", health: .inSync, endpointOK: true, url: appURL),
+            environment("product-review", health: .inSync, endpointOK: true, production: false),
+            environment("green", health: .inSync, endpointOK: true, production: true),
+            environment("blue", health: .inSync, endpointOK: true, url: appURL, production: true, isPrimary: true),
         ])
 
         #expect(status.level == .good)
@@ -161,7 +162,9 @@ struct ProjectStatusTests {
         health: EnvironmentHealth,
         endpointOK: Bool? = nil,
         httpStatus: Int? = nil,
-        url: URL? = nil
+        url: URL? = nil,
+        production: Bool? = nil,
+        isPrimary: Bool = false
     ) -> EnvironmentSnapshot {
         let address = url ?? URL(string: "https://\(name).example.com")!
         return EnvironmentSnapshot(
@@ -170,6 +173,8 @@ struct ProjectStatusTests {
             resources: [
                 ResourceSummary(id: "service:web", kind: .service, name: "web", desiredProvider: "gcp"),
             ],
+            production: production,
+            isPrimary: isPrimary,
             observation: observation(health, services: endpointOK == nil ? nil : [
                 ServiceObservation(name: "web", status: .running, url: address, customDomains: []),
             ], driftCount: health == .drifted ? 2 : 0),

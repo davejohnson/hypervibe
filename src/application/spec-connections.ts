@@ -1,3 +1,4 @@
+import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
 import { githubPackagePullSetupKeys, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
 import type { CommandContext } from './context.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -48,7 +49,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   if (devops?.ci && Object.keys(spec.devops?.ci?.repositoryVariables ?? {}).length > 0) {
     const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
     add(registration?.connectionProvider ?? devops.ci.provider,
-      spec.devops?.canonicalEnvironment ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0] ?? 'repository'),
+      spec.devops?.canonicalEnvironment ?? (primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository'),
       'Repository configuration variables', [devops.code.scope]);
   }
   for (const [envName, envSpec] of Object.entries(spec.environments)) {
@@ -80,7 +81,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   if (spec.github && spec.github.enabled !== false) {
     const repository = spec.github.repository ?? parseGitHubRepoFromRemote(spec.gitRemoteUrl);
     const environment = spec.github.canonicalEnvironment
-      ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0] ?? 'repository');
+      ?? (primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository');
     add('github', environment, 'GitHub repository infrastructure', repository ? [repository] : []);
   }
 

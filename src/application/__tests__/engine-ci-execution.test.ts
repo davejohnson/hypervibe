@@ -25,10 +25,11 @@ beforeEach(() => { directory = mkdtempSync(`${tmpdir()}/hv-ci-execution-`); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); rmSync(directory, { recursive: true, force: true }); process.exitCode = 0; });
 function fixture(options: { environmentName?: string; production?: boolean; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
   const environmentName = options.environmentName ?? 'preview';
+  const { production } = { production: false, ...options };
   const rawSpec = { version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`, runtime: { kind: 'node', version: '22', installCommand: 'npm ci', buildCommand: 'npm run build' },
-    environments: { [environmentName]: { production: options.production, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    environments: { [environmentName]: { production, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
       services: { web: { workloadKind: 'web', public: options.public ?? true, healthCheckPath: options.path ?? '/health', ...(options.serviceCommand ? { releaseCommand: options.serviceCommand } : {}), ...(options.startCommand ? { startCommand: options.startCommand } : {}) } }, ...(options.migrations ? { migrations: options.migrations } : {}) } } };
-  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, production: options.production, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
+  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, production, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
     services: { web: { serviceId: webArn, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`, sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
   const bindings = { version: 1, project: 'app', environments: { [environmentName]: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
@@ -83,7 +84,7 @@ function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean
   return calls;
 }
 it.each(['queued', 'moved during build', 'current', 'old workflow without token'] as const)('checks the live branch before production build and rollout: %s', async mode => {
-  const f = fixture({ environmentName: 'production' });
+  const f = fixture({ environmentName: 'unmarked', production: undefined });
   const calls = transport(f.github);
   const cloudFetch = fetch;
   vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
@@ -228,7 +229,7 @@ it.each(['ready', 'web-ready', 'web-private', 'web-moved', 'web-no-health-path',
     azure: { subscriptionId, resourceGroup, tenantId: subscriptionId, clientId: '22222222-2222-4222-8222-222222222222', registryId: registry.id, registryLoginServer: registry.loginServer, buildTaskId: `${registry.id}/tasks/${prefix}-images` },
     services: { nightly: { serviceId, workloadKind: kind, resourceType: kind === 'cron' ? 'container-job' : 'container-app', region: 'northeurope', managedEnvironmentId } } };
   const webSettings = { public: condition !== 'web-private', ...(condition !== 'web-no-health-path' ? { healthCheckPath: '/health' } : {}) };
-  const rawSpec = { ...base.rawSpec, environments: { preview: { hosting: { provider: 'azure', region: 'northeurope' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { nightly: { workloadKind: kind, ...(kind === 'cron' ? { cronSchedule: '0 1 * * *' } : kind === 'web' ? webSettings : {}), startCommand: 'npm run nightly' } } } } };
+  const rawSpec = { ...base.rawSpec, environments: { preview: { production: false, hosting: { provider: 'azure', region: 'northeurope' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { nightly: { workloadKind: kind, ...(kind === 'cron' ? { cronSchedule: '0 1 * * *' } : kind === 'web' ? webSettings : {}), startCommand: 'npm run nightly' } } } } };
   const f = replaceCommitted(base, rawSpec, binding); const calls: Array<{ method: string; url: string; body: any }> = []; let image = 'old';
   vi.stubGlobal('fetch', vi.fn(async (raw: string | URL, init: RequestInit = {}) => {
     const url = String(raw); const method = init.method ?? 'GET'; const text = String(init.body ?? ''); const body = text.startsWith('{') ? JSON.parse(text) : text; calls.push({ method, url, body });

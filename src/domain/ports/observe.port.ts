@@ -300,6 +300,8 @@ export interface IObservableHosting {
 
 /** Value-free declared consumer names; these do not prove live configuration. */
 export interface HostingObservationContext {
+  /** Logical service names declared for this environment, including services with no bindings yet. */
+  desiredServiceNames?: readonly string[];
   databaseEnvAliases?: Record<string, Record<string, 'DATABASE_URL' | 'DIRECT_URL'>>;
   /** Names only, extracted from retained encrypted rollout expectations. */
   runtimeConfigurationKeys?: Record<string, string[]>;

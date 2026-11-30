@@ -25,6 +25,8 @@ enum HypervibeResponseMapper {
                     name: name,
                     specRevision: payload.revision,
                     resources: resources(for: environment),
+                    production: environment.production,
+                    isPrimary: payload.spec.primaryEnvironment == name,
                     deployment: environment.deploy.map {
                         DeploymentConfiguration(
                             strategy: $0.strategy,
@@ -562,6 +564,7 @@ private struct ProjectReference: Decodable {
 }
 
 private struct DesiredProjectSpec: Decodable {
+    let primaryEnvironment: String?
     let environments: [String: DesiredEnvironment]
     let github: GitHub?
 
@@ -655,6 +658,7 @@ private struct DesiredProjectSpec: Decodable {
 }
 
 private struct DesiredEnvironment: Decodable {
+    let production: Bool?
     let hosting: Hosting
     let services: [String: DesiredService]
     let database: Database?
@@ -666,6 +670,7 @@ private struct DesiredEnvironment: Decodable {
     let ios: IOS?
 
     private enum CodingKeys: String, CodingKey {
+        case production
         case hosting
         case services
         case database
@@ -679,6 +684,7 @@ private struct DesiredEnvironment: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        production = try container.decodeIfPresent(Bool.self, forKey: .production)
         hosting = try container.decode(Hosting.self, forKey: .hosting)
         services = try container.decodeIfPresent(
             [String: DesiredService].self,

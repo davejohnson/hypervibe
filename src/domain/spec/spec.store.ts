@@ -1,3 +1,4 @@
+import { legacyEnvironmentName, resolveLegacyDeployBranch } from '../services/spec.service.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
 import { HvError } from '../../application/results.js';
 import type { Project } from '../entities/project.entity.js';
@@ -35,22 +36,19 @@ interface LegacyDesiredState {
   migrations?: { mode?: 'none' | 'releaseCommand' | 'tool'; runInDeploy?: boolean; command?: string };
 }
 
-function classifyEnvironmentName(name: string): 'staging' | 'production' | null {
-  const normalized = name.trim().toLowerCase();
-  if (normalized.includes('prod')) return 'production';
-  if (normalized.includes('stag')) return 'staging';
-  return null;
-}
-
 /**
  * Convert a legacy policies.desiredState blob into a v1 ProjectSpec.
  * Returns null when the project has no legacy desired state.
  */
-export function desiredStateToSpec(project: Project): ProjectSpec | null {
+type LegacySpecEdit = { primaryEnvironment?: unknown; environments?: Record<string, { deploy?: { branch?: unknown } } | null> };
+
+export function desiredStateToSpec(project: Project, proposed?: unknown): ProjectSpec | null {
   const desired = (project.policies as { desiredState?: LegacyDesiredState })?.desiredState;
   if (!desired || typeof desired !== 'object') return null;
 
-  const envName = desired.environmentName?.trim() || 'staging';
+  const edit = proposed as LegacySpecEdit | undefined;
+  const envName = legacyEnvironmentName(project.id, desired.environmentName, edit?.primaryEnvironment);
+  if (!envName) throw new HvError('VALIDATION', 'Several installed environments could own the legacy settings. Record primaryEnvironment in hv_spec to select the existing target.');
 
   const services: Record<string, ServiceSpec> = {};
   const serviceNames = new Set<string>(desired.services ?? []);
@@ -78,13 +76,15 @@ export function desiredStateToSpec(project: Project): ProjectSpec | null {
     };
   }
 
-  const branchKind = classifyEnvironmentName(envName);
-  const branch = desired.deploy?.strategy === 'branch'
-    ? desired.deploy.branch
-      ?? (branchKind === 'production' ? desired.deploy.branches?.production : undefined)
-      ?? (branchKind === 'staging' ? desired.deploy.branches?.staging : undefined)
-      ?? 'main'
-    : undefined;
+  const selection = desired.deploy?.strategy === 'branch' ? resolveLegacyDeployBranch(project, envName, desired.deploy) : undefined;
+  let branch: string | undefined;
+  if (selection && 'error' in selection) {
+    const supplied = edit?.environments?.[envName]?.deploy?.branch;
+    if (typeof supplied !== 'string' || !supplied.trim()) throw new HvError('VALIDATION', selection.error);
+    branch = supplied;
+  } else {
+    branch = selection?.branch;
+  }
 
   const environment: EnvironmentSpec = {
     hosting: { provider: project.defaultPlatform },
@@ -269,11 +269,11 @@ export class SpecStore {
   private repo = new ProjectSpecRepository();
 
   /** Read desired input for editing without recording a revision or creating local files. */
-  preview(project: Project): ProjectSpec | null {
+  preview(project: Project, proposed?: unknown): ProjectSpec | null {
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) return repoSpec.spec;
     const latest = this.repo.findLatest(project.id);
-    return latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project);
+    return latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project, proposed);
   }
 
   /** Read settings for observation. A new checkout may preview settings before its first recorded revision. */

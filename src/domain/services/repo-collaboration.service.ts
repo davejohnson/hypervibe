@@ -1,3 +1,4 @@
+import { primaryEnvironment } from '../spec/environment-purpose.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import type { GitHubAdapter, GitHubLabel } from '../../adapters/providers/github/github.adapter.js';
@@ -156,8 +157,7 @@ export function resolveCollaborationRepository(project: Project, spec: ProjectSp
 export function collaborationCanonicalEnvironment(spec: ProjectSpec): string | undefined {
   if (!spec.collaboration || spec.collaboration.enabled === false) return undefined;
   if (spec.collaboration.canonicalEnvironment) return spec.collaboration.canonicalEnvironment;
-  if (spec.environments.production) return 'production';
-  return Object.keys(spec.environments).sort()[0];
+  return primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0];
 }
 
 export function shouldPlanGitHubCollaboration(spec: ProjectSpec, environmentName: string): boolean {

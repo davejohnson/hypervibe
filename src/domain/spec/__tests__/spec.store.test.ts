@@ -4,10 +4,14 @@ import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import path from 'path';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
+import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { ProjectSpecRepository } from '../../../adapters/db/repositories/spec.repository.js';
 import { SpecStore, desiredStateToSpec, deepMergeSpec } from '../spec.store.js';
 import { projectSpecSchema } from '../spec.schema.js';
+import { githubActionsCanonicalEnvironment } from '../devops-selection.js';
+import { githubCanonicalEnvironment } from '../../services/github-infrastructure.service.js';
+import { commandEnvironment } from '../../../application/command-environment.js';
 import { writeRepoSpecFile } from '../repo-spec-file.js';
 import type { Project } from '../../entities/project.entity.js';
 
@@ -54,7 +58,7 @@ describe('desiredStateToSpec', () => {
           setupEmail: true,
           serviceConfig: { api: { startCommand: 'npm start', healthCheckPath: '/health', public: true } },
           envVars: { NODE_ENV: 'production' },
-          deploy: { strategy: 'branch', branches: { production: 'main', staging: 'develop' } },
+          deploy: { strategy: 'branch', branches: { production: 'main', staging: 'main' } },
           migrations: { mode: 'releaseCommand', command: 'npm run migrate' },
         },
       },
@@ -126,9 +130,66 @@ describe('serviceSpecSchema workloadKind', () => {
 describe('SpecStore', () => {
   beforeEach(freshDb);
 
+  it('keeps repository operations with their recorded owner when the app primary changes', () => {
+    const project = makeProject();
+    const store = new SpecStore();
+    const app = { hosting: { provider: 'railway' } };
+    const spec = { version: 1, project: project.name, github: {}, environments: { alpha: app, zebra: app } };
+    // A pre-upgrade deployment recorded repository secret ownership on the later-sorting environment.
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse(spec));
+    const environments = new EnvironmentRepository();
+    environments.create({ projectId: project.id, name: 'zebra', platformBindings: { github: {
+      delegatedActionsBindings: [{ name: 'CI_TOKEN', target: 'repository', principal: 'github:owner', valueHash: 'a'.repeat(64),
+        actionId: 'secret:github:repository:CI_TOKEN', syncedAt: '2025-01-01' }],
+    } } });
+    expect(commandEnvironment(store.get(project)!.spec, undefined, 'repository')).toBe('zebra');
+    const result = store.merge(project, { primaryEnvironment: 'alpha' });
+    expect(commandEnvironment(result.spec)).toBe('alpha');
+    expect(githubCanonicalEnvironment(result.spec)).toBe('zebra');
+    expect(githubActionsCanonicalEnvironment(result.spec)).toBe('zebra');
+    expect(new ProjectSpecRepository().findLatest(project.id)!.document).toMatchObject({ github: { canonicalEnvironment: 'zebra' } });
+    expect(() => store.merge(project, { github: { canonicalEnvironment: 'alpha' } })).toThrow(/zebra/);
+    expect(store.get(project)!.revision).toBe(result.revision);
+  });
+
+  it('requires a saved repository target for two unmarked apps when only hosting is bound', () => {
+    const project = makeProject();
+    const app = { hosting: { provider: 'railway' } };
+    const store = new SpecStore();
+    new EnvironmentRepository().create({ projectId: project.id, name: 'zebra',
+      platformBindings: { railwayProjectId: 'cloud-project' } });
+    const { spec } = store.replace(project, { version: 1, project: project.name, github: {},
+      environments: { alpha: app, zebra: app } });
+    expect(() => commandEnvironment(spec, undefined, 'repository')).toThrow(/canonicalEnvironment/);
+    expect(() => store.merge(project, { primaryEnvironment: 'alpha' })).toThrow(/canonicalEnvironment/);
+    const explicit = store.merge(project, { github: { canonicalEnvironment: 'zebra' } });
+    expect(commandEnvironment(explicit.spec, undefined, 'repository')).toBe('zebra');
+  });
+
   it('returns null for a project with no spec or legacy state', () => {
     const store = new SpecStore();
     expect(store.get(makeProject())).toBeNull();
+  });
+
+  it('converts unnamed legacy settings onto the installed environment and requires a specific choice when several exist', () => {
+    const project = makeProject({ desiredState: { services: ['api'] } });
+    const envs = new EnvironmentRepository();
+    envs.create({ projectId: project.id, name: 'blue' });
+    const store = new SpecStore();
+    expect(Object.keys(store.preview(project)!.environments)).toEqual(['blue']);
+    envs.create({ projectId: project.id, name: 'staging' });
+    expect(() => store.preview(project)).toThrow('primaryEnvironment');
+    expect(Object.keys(store.preview(project, { primaryEnvironment: 'blue' })!.environments)).toEqual(['blue']);
+  });
+
+  it('can resolve a conflicting legacy map during a spec edit without dropping the existing services', () => {
+    const project = makeProject({ desiredState: { environmentName: 'pre-production', services: ['worker'],
+      deploy: { strategy: 'branch', branches: { production: 'stable', staging: 'trunk' } } } });
+    const store = new SpecStore();
+    expect(() => store.preview(project)).toThrow('deploy.branch');
+    expect(store.preview(project, { environments: { 'pre-production': { deploy: { branch: 'trunk' } } } })?.environments['pre-production'])
+      .toMatchObject({ deploy: { branch: 'trunk' }, services: { worker: {} } });
+    expect(store.getForInspection(project)).toBeNull();
   });
 
   it('lazily converts legacy desiredState to revision 1', () => {

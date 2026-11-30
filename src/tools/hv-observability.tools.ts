@@ -18,7 +18,6 @@ import { fetchStripeWebhookStatuses } from '../domain/services/stripe-ops.servic
 import { fetchSendGridEmailLogs } from '../domain/services/sendgrid-ops.service.js';
 import { stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
 import {
-  resolveHealthEnvironment,
   resolveHealthService,
   normalizeBaseUrl,
   joinUrl,
@@ -312,21 +311,16 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       } else {
         const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
         resolvedProject = project;
-        const environment = env
-          ? ctx.resolveEnvironmentOrThrow(project, env)
-          : resolveHealthEnvironment(project.id);
-        if (!environment) {
-          throw new HvError('NOT_FOUND', 'No environment found to check.', { hint: 'Pass env explicitly.' });
-        }
+        const environment = ctx.resolveEnvironmentOrThrow(project, env);
         resolvedEnvironment = environment;
-        const storedService = resolveHealthService(project.id, service);
         projectSpec = new SpecStore().inspect(project);
         const environmentSpec = projectSpec?.environments[environment.name];
         resolvedEnvironmentSpec = environmentSpec;
         const desiredServiceName = service
           ?? Object.entries(environmentSpec?.services ?? {}).find(([, value]) => value.workloadKind === 'web')?.[0]
           ?? Object.keys(environmentSpec?.services ?? {})[0];
-        const resolvedName = storedService?.name ?? desiredServiceName;
+        const storedService = resolveHealthService(project.id, desiredServiceName);
+        const resolvedName = desiredServiceName ?? storedService?.name;
         if (!resolvedName) {
           throw new HvError('NOT_FOUND', service ? `Service not found: ${service}` : 'No services found.');
         }

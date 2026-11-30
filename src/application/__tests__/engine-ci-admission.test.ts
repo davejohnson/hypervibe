@@ -59,6 +59,11 @@ describe('applied engine CI admission', () => {
 });
 
 describe('native engine CI workflow', () => {
+  it('checks the release branch for legacy bindings regardless of the label', () => {
+    const workflow = YAML.parse(renderEngineCiWorkflow({ ...binding, environmentName: 'canary' }));
+    expect(workflow.jobs.release.steps.find((s: { name?: string }) => s.name === 'Release the applied environment').env)
+      .toEqual({ GITHUB_TOKEN: '${{ github.token }}' });
+  });
   it('deploys a live environment on request unless its spec explicitly enables push releases', () => {
     for (const autoDeploy of [undefined, true]) {
       const live = YAML.parse(renderEngineCiWorkflow({ ...binding, environmentName: 'storefront', production: true, autoDeploy }));

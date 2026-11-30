@@ -5,7 +5,7 @@ import { readPublishedSetup, verifyProductionCheckout } from './production-git.j
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
-import { isProductionEnvironment } from '../domain/spec/production-environment.js';
+import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -15,7 +15,7 @@ import { HvError } from './results.js';
 
 type Input = Record<string, unknown>;
 function production(name: unknown, spec?: ProjectSpec): name is string {
-  return typeof name === 'string' && isProductionEnvironment(name, spec?.environments[name]?.production);
+  return typeof name === 'string' && (!spec || !!spec.environments[name] && requiresPublishedSource(spec.environments[name].production));
 }
 
 function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): unknown[] {
@@ -34,8 +34,8 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   if (command === 'hv_migrate') return [input.from, input.to];
   if (command === 'hv_plan' && input.scope === 'shared-database' && !input.env) return envs.map(([name]) => name);
   if (command === 'hv_plan' && input.scope === 'domain-handoff') {
-    const name = typeof input.env === 'string' ? input.env.trim() : 'staging';
-    return [name, spec?.environments[name]?.edgeDomain?.fromEnvironment];
+    const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : undefined;
+    return [name, name && spec?.environments[name]?.edgeDomain?.fromEnvironment];
   }
   if (command === 'hv_plan' && input.scope === 'credentials' && spec) {
     const slots = Object.values(spec.secrets).filter(slot => slot.credential?.role === input.credential);
@@ -49,8 +49,7 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
     })];
   }
   const requested = typeof input.env === 'string' ? input.env.trim() : undefined;
-  if (command === 'hv_launch') return [requested || envs[0]?.[0]];
-  if (command === 'hv_deploy' || command === 'hv_rollback') return [requested || 'staging'];
+  if (spec && ['hv_launch', 'hv_deploy', 'hv_rollback'].includes(command)) return [commandEnvironment(spec, requested)];
   if (command === 'hv_plan' && spec) return [commandEnvironment(spec, requested, String(input.scope))];
   return [requested];
 }
@@ -119,8 +118,9 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     const names = [...new Set(candidates.filter((target): target is string => {
       if (typeof target !== 'string') return false;
       const publishedEnv = published?.spec?.environments[target];
-      return target === reviewed?.environment || spec?.environments[target]?.production === true
-        || isProductionEnvironment(target, (publishedEnv ?? spec?.environments[target])?.production);
+      const localEnv = spec?.environments[target];
+      return target === reviewed?.environment || localEnv?.production === true
+        || !!(publishedEnv ?? localEnv) && requiresPublishedSource((publishedEnv ?? localEnv)?.production);
     }).map(name => name.trim()))];
     if (!names.length) continue;
     if (saved && !reviewed) throw new HvError('VALIDATION', 'Preview production again to record the current published commit before applying.');

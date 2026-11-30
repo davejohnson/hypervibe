@@ -51,10 +51,22 @@ public struct CIDefinitionSummary: Equatable, Identifiable, Sendable {
         return name
     }
 
-    public func isExplicitlyScoped(to environment: String) -> Bool {
-        [id, name, path]
-            .compactMap { $0?.lowercased() }
-            .contains { $0.contains(environment.lowercased()) }
+    private func matchesWorkflow(_ filename: String) -> Bool {
+        let identity = path ?? id
+        return identity == filename || identity == ".github/workflows/\(filename)"
+    }
+
+    public func isExplicitlyScoped(to environment: String, hostingProvider: String? = nil) -> Bool {
+        if matchesWorkflow("deploy-\(environment).yml") { return true }
+        guard let hostingProvider else { return false }
+        let component = environment.lowercased().replacingOccurrences(
+            of: "[^a-z0-9-]+", with: "-", options: .regularExpression
+        )
+        return matchesWorkflow("deploy-\(hostingProvider)-\(component).yml")
+    }
+
+    var isSharedReleaseWorkflow: Bool {
+        matchesWorkflow("deploy.yml") || matchesWorkflow("hypervibe-release.yml")
     }
 }
 
@@ -63,6 +75,7 @@ public struct ProductionDeploymentPreparation: Equatable, Sendable {
     public let environment: String
     public let specRevision: Int
     public let branch: String
+    public let hostingProvider: String?
     public let definitions: [CIDefinitionSummary]
     public let requiresExactRefSHA: Bool
 
@@ -71,6 +84,7 @@ public struct ProductionDeploymentPreparation: Equatable, Sendable {
         environment: String,
         specRevision: Int,
         branch: String,
+        hostingProvider: String? = nil,
         definitions: [CIDefinitionSummary] = [],
         requiresExactRefSHA: Bool = false
     ) {
@@ -78,6 +92,7 @@ public struct ProductionDeploymentPreparation: Equatable, Sendable {
         self.environment = environment
         self.specRevision = specRevision
         self.branch = branch
+        self.hostingProvider = hostingProvider
         self.definitions = definitions
         self.requiresExactRefSHA = requiresExactRefSHA
     }
@@ -87,15 +102,12 @@ public struct ProductionDeploymentPreparation: Equatable, Sendable {
             $0.state.caseInsensitiveCompare("active") == .orderedSame
         }
         let environmentMatches = active.filter {
-            $0.isExplicitlyScoped(to: environment)
+            $0.isExplicitlyScoped(to: environment, hostingProvider: hostingProvider)
         }
         if !environmentMatches.isEmpty {
             return environmentMatches
         }
-        if definitions.count == 1, active.count == 1 {
-            return active
-        }
-        return []
+        return active.filter(\.isSharedReleaseWorkflow)
     }
 
     public func suggestedDefinitionID() -> String? {

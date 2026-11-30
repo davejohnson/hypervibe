@@ -171,7 +171,7 @@ public struct ProjectStatus: Equatable, Sendable {
     public let headline: String
     public let detail: String?
     public let issues: [StatusIssue]
-    /// Where the owner's app can be opened: production first.
+    /// Where the owner's app can be opened, preferring its recorded primary environment.
     public let liveURL: URL?
 
     public static func evaluate(
@@ -268,8 +268,9 @@ public struct ProjectStatus: Equatable, Sendable {
     }
 
     private static func liveURL(in snapshot: ProjectSnapshot) -> URL? {
-        let ordered = snapshot.environments.filter(\.isProductionTarget)
-            + snapshot.environments.filter { !$0.isProductionTarget }
+        let ordered = snapshot.environments.filter(\.isPrimary)
+            + snapshot.environments.filter { !$0.isPrimary && $0.isProductionTarget }
+            + snapshot.environments.filter { !$0.isPrimary && !$0.isProductionTarget }
         for environment in ordered {
             for resource in environment.resources where resource.kind == .service {
                 if let url = environment.observation?

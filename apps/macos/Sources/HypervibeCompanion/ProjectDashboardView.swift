@@ -325,6 +325,7 @@ struct ProjectDashboardView: View {
                     // Healthy extra environments start folded so the ones
                     // that matter fit without scrolling.
                     default: isOnlyEnvironment
+                        || environment.isPrimary
                         || environment.isProductionTarget
                         || status.level >= .attention
                 )

@@ -381,9 +381,11 @@ export class PlanService {
 
     try {
       const runtimeConfigurationKeys = runtimeRolloutConfigurationKeys(environment, provider);
-      const observed = await adapter.observe(environment, { databaseEnvAliases: Object.fromEntries(
-        Object.entries(environmentSpec.services).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])
-      ), ...(Object.keys(runtimeConfigurationKeys).length ? { runtimeConfigurationKeys } : {}) });
+      const observed = await adapter.observe(environment, {
+        desiredServiceNames: Object.keys(environmentSpec.services),
+        databaseEnvAliases: Object.fromEntries(Object.entries(environmentSpec.services).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])),
+        ...(Object.keys(runtimeConfigurationKeys).length ? { runtimeConfigurationKeys } : {}),
+      });
       const reportedCompleteness = observed.completeness;
       const providerHasSeparateEnvironment = providerRegistry
         .getMetadata(provider)
