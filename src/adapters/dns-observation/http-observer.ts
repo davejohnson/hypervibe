@@ -96,8 +96,10 @@ export class HttpDnsObserver implements DnsObserver {
           || dnsName(textValue(data.name)) !== dnsName(zone.zoneName)) return unknown('DNS zone identity or subscription differs from the selected zone.');
         providerNativeId = id;
         const properties = object(data.properties);
-        visibility = properties.zoneType === 'Public' ? 'public' : properties.zoneType === 'Private' ? 'private' : 'unknown';
         nameservers = strings(properties.nameServers ?? []);
+        // ARM 2018-05-01 defaults zoneType to Public and omits it in its public-zone GET example.
+        const publicDefault = properties.zoneType === undefined && String(data.type).toLowerCase() === 'microsoft.network/dnszones' && nameservers.length > 0;
+        visibility = properties.zoneType === 'Public' || publicDefault ? 'public' : properties.zoneType === 'Private' ? 'private' : 'unknown';
         // The 2018-05-01 public DNS zone API does not establish DNSSEC status.
       }
       return { status: 'present', value: { identity: zone, providerNativeId, visibility, dnssec, nameservers,

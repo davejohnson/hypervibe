@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { cnameConflictTypes, type DnsEngineInput, type DnsProvider, type DnsRecordIntent, type DnsRecordType, type DnsZoneIdentity } from '../../../domain/ports/dns.port.js';
+import { cnameConflictTypes, isCloudFrontAlias, type DnsEngineInput, type DnsProvider, type DnsRecordIntent, type DnsRecordType, type DnsZoneIdentity } from '../../../domain/ports/dns.port.js';
 import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBackend } from '../../../domain/ports/infrastructure-engine.port.js';
 import { DNS_PROVIDER_REQUIREMENTS } from './provider-pins.js';
 
@@ -104,9 +104,12 @@ function validateRecord(zone: DnsZoneIdentity, record: DnsRecordIntent): void {
   if (!record.authority || !['absent', 'managed', 'adopt'].includes(record.authority.kind)) throw new Error('DNS record requires explicit observed ownership authority.');
   if (!record.values.length || (zone.provider === 'cloudflare' && record.values.length !== 1)) throw new Error('Cloudflare records need one value per stable key; RRsets need at least one value.');
   const values = [...record.values, ...(record.authority.kind === 'absent' ? [] : record.authority.preserveValues)];
+  if (record.route53Alias && (zone.provider !== 'aws' || record.type !== 'A' || values.length !== 1 || record.ttl !== 60
+    || !isCloudFrontAlias(record.type, values[0]!, record.route53Alias))) throw new Error('Invalid Route 53 CloudFront alias target or record set.');
+  if (record.purpose === 'traffic' && (!['A', 'AAAA', 'CNAME'].includes(record.type) || values.length !== 1)) throw new Error('A cloud traffic record needs exactly one target.');
   for (const value of values) {
     if (typeof value !== 'string' || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error('DNS record value is invalid.');
-    if ((record.type === 'A' && isIP(value) !== 4) || (record.type === 'AAAA' && isIP(value) !== 6)) throw new Error('DNS address value is invalid.');
+    if ((record.type === 'A' && !record.route53Alias && isIP(value) !== 4) || (record.type === 'AAAA' && isIP(value) !== 6)) throw new Error('DNS address value is invalid.');
     if (record.type === 'CNAME') dnsFqdn(value);
     if (record.type === 'CAA') caa(value);
     if (record.type === 'MX') mx(value);
@@ -116,8 +119,8 @@ function validateRecord(zone: DnsZoneIdentity, record: DnsRecordIntent): void {
     const expected = dnsRecordNativeId(zone, record.name, record.type, zone.provider === 'cloudflare' ? authority.nativeId.split('/')[1] : undefined);
     if (authority.nativeId !== expected) throw new Error('DNS record native identity does not match the selected scope.');
     if (zone.provider === 'cloudflare' && authority.preserveValues.length) throw new Error('Cloudflare record authority cannot adopt sibling records.');
-    // A CNAME has a single target, so adopting one to point elsewhere necessarily replaces it; every other type keeps what it found.
-    if (authority.kind === 'adopt' && record.type !== 'CNAME' && authority.existingValues.some(value => !values.includes(value))) throw new Error('DNS adoption must preserve every existing value. Plan later removal separately.');
+    // Explicit traffic adoption reviews replacement of the complete selected route. Shared RRset contributions preserve every sibling.
+    if (authority.kind === 'adopt' && record.type !== 'CNAME' && record.purpose !== 'traffic' && authority.existingValues.some(value => !values.includes(value))) throw new Error('DNS adoption must preserve every existing value. Plan later removal separately.');
   }
   if (record.type === 'CNAME' && unique(values).length !== 1) throw new Error('CNAME RRsets must contain exactly one target.');
 }
@@ -157,7 +160,9 @@ function recordConfiguration(zone: DnsZoneIdentity, record: DnsRecordIntent, val
       ...(['A', 'AAAA', 'CNAME'].includes(record.type) ? { proxied: record.proxied ?? false } : {}),
     };
     case 'gcp': return { project: zone.scope.projectId, managed_zone: zone.zoneId, name, type: record.type, ttl: record.ttl, rrdatas: rdata };
-    case 'aws': return { zone_id: zone.zoneId, name: name.slice(0, -1), type: record.type, ttl: record.ttl, records: rdata, allow_overwrite: false };
+    case 'aws': return { zone_id: zone.zoneId, name: name.slice(0, -1), type: record.type, allow_overwrite: false,
+      ...(record.route53Alias ? { alias: [{ name: dnsFqdn(values[0]!).slice(0, -1), zone_id: record.route53Alias.hostedZoneId,
+        evaluate_target_health: record.route53Alias.evaluateTargetHealth }] } : { ttl: record.ttl, records: rdata }) };
     case 'azure': return {
       name: relativeName(zone, record.name), zone_name: dnsFqdn(zone.zoneName).slice(0, -1), resource_group_name: zone.scope.resourceGroup, ttl: record.ttl,
       ...(record.type === 'TXT' ? { record: values.map(value => ({ value: literal(value) })) }
@@ -191,6 +196,7 @@ export function buildDnsConfiguration(input: DnsEngineInput): EngineConfiguratio
   }
   for (const [address, records] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     const first = records[0]!;
+    if (records.length > 1 && records.some(item => item.route53Alias || item.purpose === 'traffic')) throw new Error('A traffic or alias record cannot share ownership with sibling contributions.');
     if (records.some(item => item.ttl !== first.ttl)) throw new Error('Grouped DNS RRset records must share a TTL.');
     if (records.some(item => JSON.stringify(item.authority) !== JSON.stringify(first.authority))) throw new Error('Grouped DNS RRset records must share exact ownership authority.');
     const preserved = first.authority.kind === 'absent' ? [] : first.authority.preserveValues;

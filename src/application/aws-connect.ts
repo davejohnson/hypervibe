@@ -47,10 +47,11 @@ export async function connectAws(params: {
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
-  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings);
+  const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.domain);
+  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
   if (reused) return reused;
   const planFor = (session: AwsSignInSession) => planAwsSetup(session, {
-    project: params.project.name, region, ...(spendWarnings ? { spendWarnings } : {}),
+    project: params.project.name, region, ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}),
     ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}),
   });
   let finished: AwsConnectResult | undefined;
@@ -96,7 +97,7 @@ export function awsConnectionScope(project: Pick<Project, 'name'>, repo?: string
  * change. Only when exactly one AWS account is connected (otherwise the person
  * picks by signing in to it) and its access is current for this Hypervibe.
  */
-async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false): Promise<AwsConnectResult | undefined> {
+async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false, customDomains = false): Promise<AwsConnectResult | undefined> {
   const secretStore = getSecretStore();
   const repository = new ConnectionRepository();
   const saved = repository.findAllByProvider('aws').filter((entry) => entry.status === 'verified').flatMap((connection) => {
@@ -110,7 +111,7 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
   const credentials: AwsEngineCredentials = { ...base, roleArn: `arn:aws:iam::${accountId}:role/hypervibe/${ACCOUNT_DEPLOY_ROLE}` };
   let auth;
   try { auth = await awsEngineAuthentication(credentials); } catch { return undefined; }
-  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings);
+  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings, customDomains);
   if (access !== 'current') return undefined;
   const scope = awsConnectionScope(project, repo);
   // Save this project's access, and move any project still on a per-project role.

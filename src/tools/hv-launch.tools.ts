@@ -63,8 +63,20 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             next: ['hv_launch'],
           });
         case 'ready':
-          return commandSuccess(result, { hint: 'The requested infrastructure phase is complete.' });
+          return commandSuccess(result, result.customDomain?.status === 'pending'
+            ? { hint: `The infrastructure phase is complete. HTTPS for ${result.customDomain.name} is still pending.`, next: ['hv_launch', 'hv_plan'] }
+            : { hint: 'The requested infrastructure phase is complete.' });
+        case 'needs_dns':
+          return commandSuccess(result, result.dns ? {
+            hint: result.message, next: ['hv_spec', 'hv_launch'],
+            agentInstruction: { action: 'continue', message: 'Set environment.dns to the returned selection with hv_spec, then resume hv_launch.' },
+          } : { hint: result.message, next: ['hv_connections', 'hv_launch'],
+            agentInstruction: { action: 'ask_user', message: result.message } });
         case 'needs_connection':
+          if (result.dnsZone && !result.url) return commandSuccess(result, {
+            hint: result.message, next: ['hv_connections', 'hv_launch'],
+            agentInstruction: { action: 'continue', message: `Use hv_connections for ${result.provider} to resolve access to ${result.dnsZone}. Ask the user only for the access Hypervibe needs.` },
+          });
           return commandSuccess(result, {
             hint: 'A connect page is open in the user\'s browser. Share the link in case it did not open, then call hv_launch again once they finish.',
             agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
@@ -112,9 +124,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           return commandSuccess(result, {
             ...(result.ciWorkflow?.changed ? { warnings: [`Hypervibe wrote ${result.ciWorkflow.path}. Commit and push it to ${result.ciWorkflow.branch} to turn on automatic releases.`] } : {}),
             hint: result.domain?.status === 'certificate_pending'
-              ? `The app is live. Google is still issuing the certificate for ${result.domain.name}; call hv_launch again later to confirm https://${result.domain.name}.`
+              ? `The app is live at its provider address. HTTPS is still pending for ${result.domain.name}; check hv_plan for the next domain step and confirm https://${result.domain.name}.`
               : 'The app is live.',
-            next: ['hv_health', 'hv_logs'],
+            next: result.domain?.status === 'certificate_pending' ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });
       }
     })

@@ -46,6 +46,14 @@ describe('DNS private saved connection resolution', () => {
     expect(await resolveDnsConnection({ context, zone: cf, connectionScope: 'dns-team' })).toMatchObject({ connectionId: saved.id });
     expect(await resolveDnsConnection({ context, zone: { ...cf, scope: { accountId: 'other' } }, connectionScope: 'dns-team' })).toHaveProperty('blocked');
   });
+  it('uses the Google Auth default project from the saved service account for hostname discovery', async () => {
+    vi.stubEnv('GCLOUD_PROJECT', 'different-shell-project');
+    const values = { credentials: JSON.stringify({ project_id: 'dns-project', client_email: 'dns@dns-project.iam.gserviceaccount.com', private_key: 'fixture-only' }) };
+    try {
+      const result = await dnsAuthentication('gcp', values, { discoverGoogleProject: true, googleToken: async () => 'fixture-token' });
+      expect(result.projectId).toBe('dns-project');
+    } finally { vi.unstubAllEnvs(); }
+  });
   it('reuses a matching saved Google connection independently of the hosting provider', async () => {
     save('cloudrun', 'owner/repo', { projectId: 'dns-project', credentials: JSON.stringify({ client_email: 'dns@dns-project.iam.gserviceaccount.com', private_key: 'fixture-key' }) });
     const zone: DnsZoneIdentity = { provider: 'gcp', zoneId: 'public-zone', zoneName: 'example.com', scope: { projectId: 'dns-project' } };

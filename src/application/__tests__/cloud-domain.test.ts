@@ -1,0 +1,91 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { planCloudDomain, planCloudDomainRemoval, verifyCloudDomainDns } from '../cloud-domain.js';
+import { cloudEngineFor, type EnginePlanParams } from '../cloud-engines.js';
+import { planInfrastructureEngine } from '../infrastructure-engine.js';
+import * as dns from '../dns-engine.js';
+import * as hosting from '../dns-hosting.js';
+import * as network from '../../utils/fetch-retry.js';
+import type { CommandContext } from '../context.js';
+
+const domain = 'shop.example.org';
+const environment = { id: 'env-id', name: 'site', platformBindings: {} };
+const ctx = { repos: { environments: { findByProjectAndName: () => environment } } } as unknown as CommandContext;
+const saved = { planRunId: 'infra-plan', environmentName: 'site', specRevision: 1, actions: [], confirmActions: [], warnings: [] };
+const params = (provider: 'aws' | 'azure') => ({ project: { id: 'app-id' }, specRevision: 1, environmentName: 'site',
+  spec: { environments: { site: { domain, dns: { provider: 'cloudflare', zone: { id: 'zone', name: 'example.org', accountId: 'acct' } },
+    hosting: { provider }, services: { web: { workloadKind: 'web', healthCheckPath: '/health' } } } } } } as unknown as EnginePlanParams);
+const records = [{ key: 'route', name: domain, type: 'CNAME' as const, values: ['bound.example.net'], ttl: 300, purpose: 'traffic' as const }];
+afterEach(() => vi.restoreAllMocks());
+
+it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engine after native provisioning', async provider => {
+  const input = params(provider);
+  const engine = cloudEngineFor(input.spec, 'site')!;
+  vi.spyOn(engine, 'plan').mockResolvedValue(saved);
+  const observe = vi.fn().mockResolvedValue({ identity: 'native-web-id', records, serving: true });
+  const original = Object.getOwnPropertyDescriptor(engine, 'observeDomain');
+  Object.defineProperty(engine, 'observeDomain', { configurable: true, value: observe });
+  try {
+    const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
+    const dnsPlan = { ...saved, planRunId: 'exact-dns-plan' };
+    vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(dnsPlan);
+    expect(await planInfrastructureEngine(ctx, input)).toEqual(dnsPlan);
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ domain, records, environment }));
+    prepare.mockResolvedValue({ actions: [], ready: true });
+    const fetch = vi.spyOn(network, 'fetchWithRetry').mockResolvedValue(new Response('wrong', { status: 503 }));
+    expect(await planInfrastructureEngine(ctx, input)).toMatchObject({ customDomain: { name: domain, status: 'pending' } });
+    fetch.mockResolvedValue(new Response('ok'));
+    expect(await planInfrastructureEngine(ctx, input)).toMatchObject({ customDomain: { name: domain, status: 'serving' } });
+    expect(String(fetch.mock.lastCall?.[0])).toBe('https://shop.example.org/health');
+    observe.mockResolvedValue({ blocked: 'Cannot verify bound app.' });
+    expect(await planInfrastructureEngine(ctx, input)).toEqual({ blocked: ['Cannot verify bound app.'] });
+  } finally {
+    if (original) Object.defineProperty(engine, 'observeDomain', original);
+    else Reflect.deleteProperty(engine, 'observeDomain');
+  }
+});
+
+it('rejects stale hosting and changed zones when an approved DNS stage runs', async () => {
+  const input = params('azure');
+  const observe = vi.fn().mockResolvedValue({ identity: 'original-app', records, serving: false });
+  const prepared = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
+  const persist = vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(saved);
+  await planCloudDomain(ctx, input, saved, observe);
+  expect(prepared.mock.lastCall?.[0].trafficChangeNotice).toContain('HTTPS');
+  const source = persist.mock.lastCall![1].source!;
+  const descriptor = { owner: dns.cloudDomainDnsOwner('azure', domain), domain,
+    zone: { provider: 'cloudflare', zoneName: 'example.org', zoneId: 'zone', scope: { accountId: 'acct' } } } as dns.DnsPlanDescriptor;
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toBeUndefined();
+  observe.mockResolvedValue({ identity: 'changed-app', records, serving: false });
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toMatch(/changed/);
+  observe.mockResolvedValue({ identity: 'original-app', records: [{ ...records[0], values: ['different.example.org'] }], serving: false });
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toMatch(/changed/);
+  input.spec.environments.site!.dns!.zone.id = 'another';
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toMatch(/changed/);
+});
+
+it('retires an owned hostname before replacing or destroying the native endpoint', async () => {
+  const input = params('aws');
+  vi.spyOn(dns, 'ownedCloudDnsDomains').mockReturnValue([domain]);
+  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
+  const persist = vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(saved);
+  expect(await planCloudDomainRemoval(ctx, input)).toBeUndefined();
+  input.spec.environments.site!.domain = 'new.example.org';
+  expect(await planCloudDomainRemoval(ctx, input)).toEqual(saved);
+  expect(prepare.mock.lastCall?.[0]).toMatchObject({ owner: dns.cloudDomainDnsOwner('aws', domain), domain, records: [], remove: true });
+  expect(persist.mock.lastCall?.[1].source).toMatchObject({ operation: 'remove' });
+  input.spec.environments.site!.domain = domain;
+  expect(await planCloudDomainRemoval(ctx, input, true)).toEqual(saved);
+  expect(persist.mock.lastCall?.[1].source).toMatchObject({ operation: 'teardown' });
+  prepare.mockResolvedValue({ actions: [], ready: false, blocked: ['DNS ownership unknown'] });
+  expect(await planCloudDomainRemoval(ctx, input, true)).toEqual({ blocked: ['DNS ownership unknown'] });
+});
+
+it('keeps a former site returning 200 from being reported as the deployed CloudFront route', async () => {
+  const input = params('aws');
+  vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: true });
+  const observe = vi.fn().mockResolvedValue({ identity: 'bound', records, serving: true, responseHeader: 'x-amz-cf-id' });
+  const get = vi.spyOn(network, 'fetchWithRetry').mockResolvedValue(new Response('old site'));
+  expect(await planCloudDomain(ctx, input, saved, observe)).toMatchObject({ customDomain: { status: 'pending' } });
+  get.mockResolvedValue(new Response('app', { headers: { 'x-amz-cf-id': 'request-id' } }));
+  expect(await planCloudDomain(ctx, input, saved, observe)).toMatchObject({ customDomain: { status: 'serving' } });
+});

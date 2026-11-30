@@ -4,7 +4,8 @@ import { AzureTokens } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureProjectStateNames } from '../adapters/providers/azure/tofu/azure-state-names.js';
 import { azureEngineBackend, azureStateAccess } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
 import { azureProjectStoreConfiguration, azureProjectStoreFromState, inspectAzureStateNames } from '../adapters/providers/azure/tofu/azure-project-state.js';
-import { resolveAzureEngineContext } from './infrastructure-engine-azure.js';
+import { azureDomainState } from './azure-domain.js';
+import { azureBinding, resolveAzureEngineContext } from './infrastructure-engine-azure.js';
 import { ARM_SCOPE, azureTokenFor, signInToAzure } from './azure-sign-in.js';
 import type { PrepareProjectState } from './project-management-state.js';
 
@@ -20,6 +21,7 @@ export const prepareAzureProjectState: PrepareProjectState = async (ctx, params,
   const store = { provider: 'azure' as const, subscription, tenant, resourceGroup, account, vault };
   const auth = { ...context.auth, projectState: undefined };
   return { environment: context.environment, backend: azureEngineBackend, auth, partitions: [context.state, context.buildState, context.shared.state,
+      ...(params.spec.environments[params.environmentName]?.domain || azureBinding(context.environment).domain ? [azureDomainState(context.state)] : []),
       ...Object.entries(params.spec.environments[params.environmentName]?.storage ?? {}).filter(([, storage]) => storage.automatedBackups)
         .map(([name]) => cloudBucketBackupNames(context.state, name, context.prefix).state)],
     retirementScope: { provider: 'azure', subscriptionId: subscription, resourceGroup, prefix: context.prefix },

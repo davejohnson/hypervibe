@@ -1,4 +1,5 @@
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
+import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval } from './cloud-domain.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
@@ -901,6 +902,7 @@ function sharedDatabaseTarget(context: EngineContext, project: Project, token: s
 // ---------------------------------------------------------------- Plan
 
 export interface InfrastructurePlanResult {
+  customDomain?: { name: string; status: 'pending' | 'serving' };
   planRunId: string;
   environmentName: string;
   specRevision: number;
@@ -922,6 +924,13 @@ export async function planInfrastructureEngine(ctx: CommandContext, params: {
   if (params.spec.environments[params.environmentName]?.hosting.managementState || ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName)?.platformBindings.projectState) {
     const stage = await (await import('./project-management-state.js')).planProjectManagement(ctx, params, engine.projectManagement);
     if (stage) return stage;
+  }
+  if (engine.observeDomain) {
+    const problem = cloudDomainProblem(params.spec.environments[params.environmentName]!);
+    if (problem) return { blocked: [problem] };
+    const retirement = await planCloudDomainRemoval(ctx, params);
+    if (retirement) return retirement;
+    return planCloudDomain(ctx, params, await engine.plan(ctx, params), engine.observeDomain);
   }
   return engine.plan(ctx, params);
 }
@@ -1821,7 +1830,16 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: {
     if (!cloud) return { kind: 'blocked', reason: 'The connected cloud changed after reviewing project state.' };
     return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, loaded.document.environmentName, management, cloud.projectManagement);
   }
-  return cloudEngineForPlan(loaded.document as PlanRunDocument & { engine?: Record<string, unknown> }, params.spec).apply(ctx, params);
+  const cloud = cloudEngineForPlan(loaded.document as PlanRunDocument & { engine?: Record<string, unknown> }, params.spec);
+  if (cloud.observeDomain) {
+    const name = loaded.document.environmentName;
+    const environment = ctx.repos.environments.findByProjectAndName(params.project.id, name);
+    const teardown = (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown === true;
+    if (cloudDomainRemovalPending(environment, params.spec.environments[name], teardown)) {
+      return { kind: 'blocked', reason: 'A custom hostname still routes to this environment. Review its DNS removal before changing the hosting resources.' };
+    }
+  }
+  return cloud.apply(ctx, params);
 }
 
 /** The environment state path survives retries. Pin its cloud target before dispatching its first approved write. */

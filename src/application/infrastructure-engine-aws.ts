@@ -1,3 +1,7 @@
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
+import { observeAwsDomainContext, awsDomainIntent, reviewAwsAliasTraffic } from './aws-engine-domain.js';
+import { cloudDomainRemovalPending } from './cloud-domain.js';
+import type { AwsDomainInput } from '../adapters/providers/aws/tofu/aws-custom-domain.config.js';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
@@ -69,7 +73,26 @@ export const AWS_DATABASE_DROP_OPERATION = 'awsDatabaseDrop';
 export type AwsProfile = EnvironmentProfile;
 export const awsProfileFor = environmentProfile;
 
+interface AwsDomainReview {
+  intent: AwsDomainInput;
+  identity: string;
+  retire: boolean;
+  dns: DnsSpec;
+  aliasTraffic?: { fingerprint: string; destinations: string[] };
+}
+
+function describeAwsAliasChange(actions: PlanAction[], review?: AwsDomainReview) {
+  const route = actions.find(action => action.id === 'domain:distribution' && action.type !== 'noop');
+  if (!route || !review) return;
+  if (route.type !== 'destroy') route.reason += ' CloudFront charges for requests and data delivered to visitors.';
+  if (review.aliasTraffic?.destinations.length) {
+    const effect = route.type === 'destroy' ? 'release its route to ' : 'immediately redirect requests already reaching CloudFront to ';
+    route.reason += ` Current DNS for ${review.intent.domain} points to ${review.aliasTraffic.destinations.join(', ')}. This CloudFront alias change can ${effect}${review.intent.origin}. DNS changes require a separate review.`;
+  }
+}
+
 export interface AwsEngineBinding {
+  customDomain?: Pick<AwsDomainInput, 'domain' | 'serviceName'> & { dns: DnsSpec };
   database?: import('../domain/services/engine-database-access.service.js').AwsDatabaseBinding;
   kind?: 'opentofu';
   /** Image built by the release path; services are created once it exists. */
@@ -264,7 +287,10 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
   }
   if (environment.cache) problems.push('Redis caches are not available on the AWS engine yet.');
   if (Object.keys(environment.queues ?? {}).length) problems.push('Queues are not available on the AWS engine yet.');
-  if (environment.domain) problems.push('Custom domains are not available on the AWS engine yet; use the service URL or route traffic with domainTarget.');
+  if (environment.domain) {
+    const domain = awsDomainIntent(environment);
+    if ('blocked' in domain) problems.push(domain.blocked);
+  }
   for (const [name, service] of Object.entries(environment.services)) {
     if (environment.database && service.onDemand && !service.onDemand.nextWorkAtQuery) {
       problems.push(`Add onDemand.nextWorkAtQuery to ${name} so AWS can wake the worker when its next job is due. Use one SELECT returning the earliest time queued work becomes due.`);
@@ -389,12 +415,39 @@ async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, e
 }
 
 /** The engine configuration for an environment as it stands: what plans compare against and teardown destroys. */
-async function awsEngineConfigurationFor(context: AwsEngineContext, spec: ProjectSpec, environmentName: string, ownedSecretKeys: string[], image?: string, webImage?: string) {
+async function awsEngineConfigurationFor(context: AwsEngineContext, spec: ProjectSpec, environmentName: string, ownedSecretKeys: string[],
+  scope: { ctx: CommandContext; project: Project; teardown?: boolean }, image?: string, webImage?: string) {
   const environmentSpec = spec.environments[environmentName]!;
   const binding = awsBinding(context.environment);
   // The login is created in the same apply, before anything starts, so workloads are wired to DATABASE_URL from the start.
   const secretKeys = [...ownedSecretKeys, ...(environmentSpec.database ? [ENGINE_DATABASE_URL_KEY] : [])];
   const input = buildAwsEngineInput(spec, environmentName, context, { secretKeys, image, webImage });
+  let domainReview: AwsDomainReview | undefined;
+  if (environmentSpec.domain || binding.customDomain) {
+    const desired = environmentSpec.domain && awsDomainIntent(environmentSpec);
+    if (desired && 'blocked' in desired) return { blocked: [desired.blocked] };
+    const prior = binding.customDomain;
+    const retire = Boolean(prior && (!desired || desired.domain !== prior.domain || desired.serviceName !== prior.serviceName));
+    if (prior && desired && desired.domain === prior.domain && desired.serviceName !== prior.serviceName) {
+      return { blocked: ['Retire the original hostname and its DNS route before attaching it to a different AWS web service.'] };
+    }
+    const removing = retire || scope.teardown === true;
+    const retained = prior ?? (desired || undefined);
+    const observed = await observeAwsDomainContext(context, environmentSpec, removing && retained ? { domain: retained.domain, serviceName: retained.serviceName } : undefined);
+    if ('blocked' in observed) return { blocked: [observed.blocked] };
+    const selection = removing && prior ? prior.dns : environmentSpec.dns;
+    if (!selection) return { blocked: ['The original AWS hostname has no exact saved DNS zone for review. Preserve the existing route.'] };
+    const dns = { provider: selection.provider, zone: selection.zone, connectionScope: selection.connectionScope } as DnsSpec;
+    domainReview = { intent: observed.input, identity: observed.observation.identity, retire, dns };
+    if (removing && observed.hasDistribution && !observed.delivery) return { blocked: ['Wait for the existing CloudFront deployment to finish before retiring its hostname.'] };
+    // CloudFront can send requests to a more specific alias even if DNS still names another distribution.
+    if (removing ? observed.hasDistribution : observed.input.origin && !observed.hasDistribution) {
+      const traffic = await reviewAwsAliasTraffic(scope.ctx, scope.project, dns, observed.input.domain, removing ? observed.delivery : undefined);
+      if ('blocked' in traffic) return { blocked: [traffic.blocked] };
+      domainReview.aliasTraffic = traffic;
+    }
+    if (!retire) input.customDomain = observed.input;
+  }
   if (input.spendWarning) {
     const { awsBudgetAccountScope } = await import('../adapters/providers/aws/aws-environment-spend.js');
     const scope = await awsBudgetAccountScope(context.connection.accountId, context.credentials);
@@ -402,7 +455,15 @@ async function awsEngineConfigurationFor(context: AwsEngineContext, spec: Projec
     input.payerBudget = scope === 'payer';
   }
   input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'aws');
-  return { binding, input, configuration: awsEngineBackend.buildConfiguration(input), buildConfiguration: buildAwsBuildConfiguration(input) };
+  const configuration = awsEngineBackend.buildConfiguration(input);
+  if (domainReview?.retire) {
+    // Reuse only the mappings whose exact native identities this review just verified.
+    const retiring = awsEngineBackend.buildConfiguration({ ...input, customDomain: domainReview.intent });
+    for (const [address, mapping] of Object.entries(retiring.resources)) {
+      if (mapping.kind === 'domain') configuration.resources[address] = mapping;
+    }
+  }
+  return { binding, input, domainReview, configuration, buildConfiguration: buildAwsBuildConfiguration(input) };
 }
 
 /**
@@ -428,7 +489,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   }
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, 'teardown');
   if ('blocked' in context) return { blocked: [context.blocked] };
-  const access = await awsAccessCurrent(context.credentials, context.connection.accountId);
+  const access = await awsAccessCurrent(context.credentials, context.connection.accountId, false, false, Boolean(spec.environments[environmentName]?.domain || tornDown.customDomain));
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   if (typeof access === 'object') return { blocked: [access.unknown] };
   const snapshotAction = (identifier: string, dependsOn: string[]): PlanAction => ({
@@ -446,7 +507,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     return record([snapshotAction(tornDown.finalSnapshot!.identifier, [])], ['Deleting the snapshot cannot be undone.'], { planId: `snapshot-${crypto.randomUUID()}` });
   }
   const imported = engineOutsideKeys(spec, environmentName, (context.environment.platformBindings as { engine?: { importedSecrets?: string[] } }).engine?.importedSecrets);
-  const built = await awsEngineConfigurationFor(context, spec, environmentName, [...engineSecretKeys(spec, environmentName), ...imported]);
+  const built = await awsEngineConfigurationFor(context, spec, environmentName, [...engineSecretKeys(spec, environmentName), ...imported], { ctx, project, teardown: true });
   if ('blocked' in built) return { blocked: built.blocked! };
   // The shared cluster goes with the last testing environment that uses it; otherwise only this environment's database is dropped.
   const ownCluster = hasDedicatedAwsCluster(context.environment.platformBindings);
@@ -458,6 +519,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   const planned = await engine.plan({ backend: awsEngineBackend, configuration: built.configuration, auth: context.auth, state: context.state, planId, destroy: true });
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   if (planned.blockers.length) return { blocked: planned.blockers };
+  describeAwsAliasChange(planned.actions, built.domainReview);
   const buildPlanId = crypto.randomUUID();
   const buildPlanned = await engine.plan({ backend: awsEngineBackend, configuration: built.buildConfiguration, auth: context.auth, state: context.buildState, planId: buildPlanId, destroy: true });
   if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)] };
@@ -533,7 +595,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     ...(dropActions.length ? [`${environmentName}'s database is dropped with no snapshot; the shared cluster's backups can restore the whole cluster to a point in the last day.`] : []),
     `Hypervibe's access to this account stays, for other environments of ${project.name}.`,
   ];
-  return record(actions, warnings, { planId, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}) });
+  return record(actions, warnings, { planId, domainReview: built.domainReview, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}) });
 }
 
 export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
@@ -552,7 +614,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent), Boolean(environmentSpec.spendWarning));
+  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent), Boolean(environmentSpec.spendWarning), Boolean(environmentSpec.domain || existing && awsBinding(existing).customDomain));
   if (setup === 'outdated') {
     return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   }
@@ -597,7 +659,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const firstImage = commit ? `${registry}:${awsImageTag(commit.commitSha)}` : undefined;
   const webImage = commit && needsWebImage ? `${registry}:${awsImageTag(commit.commitSha, true)}` : undefined;
   // An optional key without a value is left out, so no workload references a parameter that does not exist.
-  const built = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], firstImage, webImage);
+  const built = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], { ctx, project }, firstImage, webImage);
   if ('blocked' in built) return { blocked: built.blocked! };
   const { binding, input, configuration } = built;
   if (environmentSpec.database && hasDedicatedAwsCluster(context.environment.platformBindings)) {
@@ -647,6 +709,11 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     ] : [])] };
   }
 
+  if (built.domainReview?.intent.origin && !built.domainReview.retire && planned.actions.some(action =>
+    action.id === 'service:' + built.domainReview!.intent.serviceName && (action.type === 'destroy' || action.type === 'replace'))) {
+    return { blocked: ['Retire or move the custom hostname before replacing the public ECS service used by its CloudFront distribution.'] };
+  }
+
   // Earlier bindings have no Dockerfile provenance. An unrelated/no-op plan needs no new image evidence.
   if (!commit && previous.imageUri && previous.imageHasDockerfile !== true && planned.actions.some(action =>
     ['create', 'replace', 'update'].includes(action.type) && action.resource.kind === 'service' && defaults.includes(action.resource.name))) {
@@ -671,6 +738,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const prerequisites = [...secretActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions].filter((action) => action.type !== 'noop').map((action) => action.id);
   const engineActions = planned.actions.map((action) => (action.type === 'create' || action.type === 'update' || action.type === 'replace') && prerequisites.length
     ? { ...action, dependsOn: [...new Set([...(action.dependsOn ?? []), ...prerequisites])] } : action);
+  describeAwsAliasChange(engineActions, built.domainReview);
   describeFixedWorkerCountChanges(engineActions, environmentSpec, 'aws_ecs_service.desired_count');
   describeStorageAutoTieringChanges(engineActions, environmentSpec, 'aws');
   // What the environment's own plan creates is filled in after it: the query credential and each waker's secret.
@@ -702,7 +770,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     ...(!binding.imageUri && !commit && workloads ? ['Hypervibe could not find this project\'s local repository, so the services are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   return recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
-    engine: { planId, observerRepository: context.observerRepository, state: context.state, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}), aws: { accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } } });
+    engine: { planId, domainReview: built.domainReview, observerRepository: context.observerRepository, state: context.state, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}), aws: { accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } } });
 }
 
 export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: {
@@ -711,7 +779,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const document = loaded.document as PlanRunDocument & { engine?: { observerRepository?: ObserverRepository; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
+  const document = loaded.document as PlanRunDocument & { engine?: { domainReview?: AwsDomainReview; observerRepository?: ObserverRepository; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
   const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
@@ -833,6 +901,31 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
     segmentHandler: async (segment, members) => {
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];
       const target = [reviewed.build, reviewed.shared].find((entry) => entry && segment.id === `opentofu:${entry.planId}`) ?? { planId: reviewed.planId, state: context.state };
+      const changingDomain = addresses.includes('aws_acm_certificate.site') || addresses.includes('aws_cloudfront_distribution.site');
+      if (target.planId === reviewed.planId && (changingDomain || teardown)) {
+        const current = ctx.repos.environments.findById(context.environment.id);
+        if (!current || cloudDomainRemovalPending(current, environmentSpec, teardown)) {
+          return { outcomes: {}, diagnostics: ['Remove the reviewed custom-domain DNS records before changing its AWS resources.'] };
+        }
+        if (changingDomain) {
+          const domainReview = reviewed.domainReview;
+          if (!domainReview) return { outcomes: {}, diagnostics: ['Review the exact AWS custom-domain resources in a new plan.'] };
+          const fresh = await observeAwsDomainContext({ ...context, environment: current }, environmentSpec, domainReview.retire || teardown ? domainReview.intent : undefined);
+          if ('blocked' in fresh || fresh.observation.identity !== domainReview.identity || fresh.input.origin !== domainReview.intent.origin) {
+            return { outcomes: {}, diagnostics: ['The AWS hostname, certificate or public origin changed after review. Run hv_plan again.'] };
+          }
+          if (domainReview.aliasTraffic) {
+            const traffic = await reviewAwsAliasTraffic(ctx, params.project, domainReview.dns, domainReview.intent.domain, domainReview.retire || teardown ? fresh.delivery : undefined);
+            if ('blocked' in traffic || traffic.fingerprint !== domainReview.aliasTraffic.fingerprint) {
+              return { outcomes: {}, diagnostics: ['The DNS traffic route changed after the CloudFront alias review. Run hv_plan again.'] };
+            }
+          }
+          if (!domainReview.retire && !teardown) {
+            const { domain, serviceName } = domainReview.intent;
+            ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...awsBinding(current), customDomain: { domain, serviceName, dns: domainReview.dns } } });
+          }
+        }
+      }
       if (target.planId === reviewed.planId) {
         beginRuntimeObserverApply(ctx, context.environment, 'aws', observerServices);
         observerApplyStarted = true;
@@ -842,6 +935,13 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
     },
   });
+  if (result.success && result.applyRunId && reviewed.domainReview?.retire && !teardown) {
+    const current = ctx.repos.environments.findById(context.environment.id);
+    if (current) {
+      const { customDomain: _domain, ...remaining } = awsBinding(current);
+      ctx.repos.environments.updatePlatformBindings(current.id, { aws: remaining });
+    }
+  }
   // A rejected or stale apply has not changed the cloud. Keep its prior observer evidence intact.
   if (result.applyRunId && monitorWorkloads && !observerApplyStarted) beginRuntimeObserverApply(ctx, context.environment, 'aws', observerServices);
   // This also repairs pre-diagnostics bindings on an ordinary no-op apply.

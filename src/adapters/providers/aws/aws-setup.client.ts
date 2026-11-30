@@ -85,7 +85,7 @@ export function appBoundaryDocument(runtimeObservation = false): Record<string, 
 }
 
 /** What OpenTofu needs to manage the app: compute, database, storage, schedules and capped app roles. */
-export function deployPolicyDocument(accountId: string, spendWarnings = false): Record<string, unknown> {
+export function deployPolicyDocument(accountId: string, spendWarnings = false, customDomains = false): Record<string, unknown> {
   const boundaryArn = `arn:aws:iam::${accountId}:policy${AWS_PATH}${BOUNDARY}`;
   const appRoles = `arn:aws:iam::${accountId}:role${AWS_APP_ROLE_PATH}*`;
   return {
@@ -95,6 +95,17 @@ export function deployPolicyDocument(accountId: string, spendWarnings = false): 
         Resource: `arn:aws:budgets::${accountId}:budget/hv-budget-*`,
         Action: ['budgets:ModifyBudget', 'budgets:TagResource', 'budgets:UntagResource', 'budgets:ListTagsForResource'] },
         { Effect: 'Allow', Resource: '*', Action: ['organizations:DescribeOrganization'] }] : []),
+      ...(customDomains ? [
+        { Sid: 'CustomDomainInventory', Effect: 'Allow', Resource: '*', Action: ['cloudfront:ListDistributions'] },
+        { Effect: 'Allow', Resource: '*', Action: ['cloudfront:CreateDistribution'],
+          Condition: { StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe' } } },
+        { Effect: 'Allow', Resource: `arn:aws:cloudfront::${accountId}:distribution/*`, Action: ['cloudfront:TagResource'],
+          Condition: { StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe' } } },
+        { Effect: 'Allow', Resource: `arn:aws:cloudfront::${accountId}:distribution/*`,
+          Action: ['cloudfront:GetDistribution', 'cloudfront:GetDistributionConfig', 'cloudfront:UpdateDistribution', 'cloudfront:DeleteDistribution',
+            'cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
+          Condition: { StringEquals: { 'aws:ResourceTag/managed-by': 'hypervibe' } } },
+      ] : []),
       { Sid: 'Workloads', Effect: 'Allow', Resource: '*', Action: [
         'lambda:*', 'ecs:*', 'ecr:*', 'rds:*', 'rds-data:*', 's3:*', 'scheduler:*', 'events:*', 'logs:*', 'cloudwatch:*',
         'application-autoscaling:*', 'elasticloadbalancing:*', 'sqs:*', 'acm:*',
@@ -162,6 +173,7 @@ export interface AwsSetupPlan {
   githubOwners: string[];
   runtimeObservation?: boolean;
   spendWarnings?: boolean;
+  customDomains?: boolean;
   /** Per-project deploy roles from earlier versions, removed once connections use the account role. */
   retiringRoles: string[];
   changes: AwsSetupChange[];
@@ -185,15 +197,30 @@ function iamDocumentMatches(encoded: string, expected: Record<string, unknown>):
   return isDeepStrictEqual(JSON.parse(decodeURIComponent(encoded)), expected);
 }
 
-async function policyMatches(iam: IAMClient, arn: string, document: Record<string, unknown>): Promise<boolean | undefined> {
+async function readPolicy(iam: IAMClient, arn: string): Promise<string | undefined> {
   try {
     const policy = await iam.send(new GetPolicyCommand({ PolicyArn: arn }));
     const version = await iam.send(new GetPolicyVersionCommand({ PolicyArn: arn, VersionId: policy.Policy!.DefaultVersionId! }));
-    return iamDocumentMatches(version.PolicyVersion!.Document!, document);
+    if (!version.PolicyVersion?.Document) throw new Error('The AWS policy has no readable version.');
+    return version.PolicyVersion.Document;
   } catch (error) {
     if (error instanceof NoSuchEntityException) return undefined;
     throw error;
   }
+}
+
+async function policyMatches(iam: IAMClient, arn: string, document: Record<string, unknown>) {
+  const existing = await readPolicy(iam, arn);
+  return existing === undefined ? undefined : iamDocumentMatches(existing, document);
+}
+
+async function reviewDeployPolicy(iam: IAMClient, account: string, wantsSpend = false, wantsDomains = false) {
+  const current = await readPolicy(iam, `arn:aws:iam::${account}:policy${AWS_PATH}${DEPLOY_POLICY}`);
+  const matches = (spend: boolean, domains: boolean) => Boolean(current && iamDocumentMatches(current, deployPolicyDocument(account, spend, domains)));
+  const both = matches(true, true);
+  const spendWarnings = wantsSpend || both || matches(true, false);
+  const customDomains = wantsDomains || both || matches(false, true);
+  return { spendWarnings, customDomains, matches: current === undefined ? undefined : iamDocumentMatches(current, deployPolicyDocument(account, spendWarnings, customDomains)) };
 }
 
 /** Whether the web infrastructure role exists with AWS's policy attached (undefined: it does not exist). */
@@ -209,15 +236,13 @@ async function webInfrastructureRoleReady(iam: IAMClient): Promise<boolean | und
  * with the deploy role. A newer Hypervibe can need more access (one sign-in to
  * update); planning with older policies would build workloads that fail at runtime.
  */
-export async function awsAccessCurrent(credentials: { accessKeyId: string; secretAccessKey: string; sessionToken: string }, accountId: string, runtimeObservation = false, spendWarnings = false): Promise<'current' | 'outdated' | { unknown: string }> {
+export async function awsAccessCurrent(credentials: { accessKeyId: string; secretAccessKey: string; sessionToken: string }, accountId: string, runtimeObservation = false, spendWarnings = false, customDomains = false): Promise<'current' | 'outdated' | { unknown: string }> {
   const iam = new IAMClient({ region: 'us-east-1', credentials });
   try {
     const arn = `arn:aws:iam::${accountId}:policy${AWS_PATH}${BOUNDARY}`;
     const boundary = await policyMatches(iam, arn, appBoundaryDocument(runtimeObservation))
       || (!runtimeObservation && await policyMatches(iam, arn, appBoundaryDocument(true)));
-    const deployArn = `arn:aws:iam::${accountId}:policy${AWS_PATH}${DEPLOY_POLICY}`;
-    const deploy = await policyMatches(iam, deployArn, deployPolicyDocument(accountId, spendWarnings))
-      || (!spendWarnings && await policyMatches(iam, deployArn, deployPolicyDocument(accountId, true)));
+    const { matches: deploy } = await reviewDeployPolicy(iam, accountId, spendWarnings, customDomains);
     return boundary && deploy ? 'current' : 'outdated';
   } catch (error) {
     return { unknown: `Hypervibe could not read its AWS access policies (${error instanceof Error ? error.name : 'error'}).` };
@@ -225,7 +250,7 @@ export async function awsAccessCurrent(credentials: { accessKeyId: string; secre
 }
 
 /** Read-only: what setup would create or update in this account. */
-export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean }): Promise<AwsSetupPlan> {
+export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean }): Promise<AwsSetupPlan> {
   const iam = iamClient(session);
   const account = session.accountId;
   const role = ACCOUNT_DEPLOY_ROLE;
@@ -234,11 +259,8 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const runtimeObservation = params.runtimeObservation === true || await policyMatches(iam, arn, appBoundaryDocument(true)) === true;
   const boundary = await policyMatches(iam, arn, appBoundaryDocument(runtimeObservation));
   changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update', change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access)${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
-  const deployArn = `arn:aws:iam::${account}:policy${AWS_PATH}${DEPLOY_POLICY}`;
-  const spendsAlreadyEnabled = await policyMatches(iam, deployArn, deployPolicyDocument(account, true));
-  const spendWarnings = params.spendWarnings === true || spendsAlreadyEnabled === true;
-  const deploy = spendWarnings ? spendsAlreadyEnabled : await policyMatches(iam, deployArn, deployPolicyDocument(account));
-  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}` });
+  const { matches: deploy, spendWarnings, customDomains } = await reviewDeployPolicy(iam, account, params.spendWarnings, params.customDomains);
+  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions, tagging distributions in this account and managing Hypervibe-tagged HTTPS routes" : ""}` });
   const webRole = await webInfrastructureRoleReady(iam);
   changes.push({ id: 'web-infrastructure-role', state: webRole === undefined ? 'create' : webRole ? 'ok' : 'update',
     change: `Role ${AWS_WEB_INFRASTRUCTURE_ROLE}: lets Amazon ECS (and nothing else) manage the load balancer, HTTPS certificate and scaling of your web services` });
@@ -268,7 +290,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const hasUser = await exists(() => iam.send(new GetUserCommand({ UserName: LOCAL_USER })));
   changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here and rotated by Hypervibe` });
   return {
-    accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), retiringRoles,
+    accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
     changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }
@@ -316,7 +338,7 @@ export async function applyAwsSetup(session: AwsSignInSession, plan: AwsSetupPla
   const account = plan.accountId;
   const tags = [{ Key: 'managed-by', Value: 'hypervibe' }];
   await putPolicy(iam, account, BOUNDARY, appBoundaryDocument(plan.runtimeObservation), 'Hypervibe: the most any app role may do');
-  const deployArn = await putPolicy(iam, account, DEPLOY_POLICY, deployPolicyDocument(account, plan.spendWarnings), 'Hypervibe: deploy and run apps');
+  const deployArn = await putPolicy(iam, account, DEPLOY_POLICY, deployPolicyDocument(account, plan.spendWarnings, plan.customDomains), 'Hypervibe: deploy and run apps');
   if (await exists(() => iam.send(new GetRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE })))) {
     await iam.send(new UpdateAssumeRolePolicyCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, PolicyDocument: JSON.stringify(WEB_INFRASTRUCTURE_TRUST) }));
   } else {

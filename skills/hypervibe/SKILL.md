@@ -300,6 +300,20 @@ consumer workflow. Hypervibe manages OpenTofu privately; no separate installatio
 or direct record-writing workaround is needed.
 
 Use `environment.domain` and `environment.dns` for the primary hostname.
+For an AWS or Azure launch, start with the hostname the user supplied. If DNS
+is unspecified, `hv_launch` looks for its publicly delegated zone using the
+project’s connected accounts. On `needs_dns` with a matching zone, save the
+returned `dns` selection with `hv_spec` and continue. Ask the user for DNS
+access or a choice of accounts only when needed.
+
+AWS uses CloudFront in front of the existing public web service. The estimate
+includes requests and data transfer. A zone apex on AWS requires Route 53 or
+Cloudflare DNS. Azure publishes the route before it can issue its free managed
+certificate. Explain the possible HTTPS interruption if that hostname already
+serves a site. Show the current and proposed destinations for a traffic change.
+For a running app with HTTPS still pending, use `hv_plan` to check progress and
+apply any remaining reviewed changes. Share the custom URL once it is serving.
+
 On Cloud Run, put additional hostnames on the same public service with
 `environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
 zone and connection scope. Each mapping and certificate has its own readiness

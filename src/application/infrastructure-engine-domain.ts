@@ -114,12 +114,17 @@ function healthUrl(domain: string, path: string): URL | undefined {
   } catch { return undefined; }
 }
 
-async function successfulHttps(url: URL): Promise<boolean> {
+async function successfulHttps(url: URL, responseHeader?: string): Promise<boolean> {
   try {
     const response = await fetchWithRetry(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) }, 1);
     await response.body?.cancel();
-    return response.status >= 200 && response.status < 300;
+    return response.status >= 200 && response.status < 300 && (!responseHeader || Boolean(response.headers.get(responseHeader)));
   } catch { return false; }
+}
+
+export async function domainHttpsReady(domain: string, path: string, responseHeader?: string): Promise<boolean> {
+  const url = healthUrl(domain, path);
+  return !!url && await successfulHttps(url, responseHeader);
 }
 
 /** Google verification, native mapping, engine DNS, and HTTPS remain separate reviewed stages. */

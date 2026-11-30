@@ -197,7 +197,15 @@ describe('Route53 SDK serialized read-only transport', () => {
       expect(result.status).toBe('unknown'); expect(JSON.stringify(result)).not.toContain('fixture-secret');
     }
   });
-  it('does not collapse weighted or alias routing records into an owned simple RRset', async () => {
+  it('observes CloudFront apex aliases with the exact target identity and inherited TTL', async () => {
+    const { client } = route53Transport(path => ({ body: path.endsWith('/dnssec') ? dnssecXml : path.endsWith('/rrset')
+      ? rrsetXml('<ResourceRecordSet><Name>example.com.</Name><Type>A</Type><AliasTarget><HostedZoneId>Z2FDTNDATAQYW2</HostedZoneId><DNSName>d123456example.cloudfront.net.</DNSName><EvaluateTargetHealth>false</EvaluateTargetHealth></AliasTarget></ResourceRecordSet>') : zoneXml }));
+    expect(await new AwsDnsObserver(aws, client, '123456789012').observeRecordSets('example.com', 'A')).toMatchObject({
+      status: 'present', value: [{ nativeId: 'Z123_example.com_A', type: 'A', values: ['d123456example.cloudfront.net'], ttl: 60,
+        route53Alias: { hostedZoneId: 'Z2FDTNDATAQYW2', evaluateTargetHealth: false } }],
+    });
+  });
+  it('does not collapse weighted routing records into an owned simple RRset', async () => {
     const { client } = route53Transport(path => ({ body: path.endsWith('/dnssec') ? dnssecXml : path.endsWith('/rrset')
       ? rrsetXml('<ResourceRecordSet><Name>www.example.com.</Name><Type>A</Type><SetIdentifier>other-owner</SetIdentifier><Weight>10</Weight><TTL>300</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.1</Value></ResourceRecord></ResourceRecords></ResourceRecordSet>') : zoneXml }));
     expect((await new AwsDnsObserver(aws, client, '123456789012').observeRecordSets('www.example.com', 'A')).status).toBe('unknown');

@@ -1,0 +1,133 @@
+import { createHash } from 'node:crypto';
+import type { CommandContext } from './context.js';
+import type { EnginePlanParams } from './cloud-engines.js';
+import type { CloudDomainObservation } from './cloud-domain.js';
+import { verifyDnsTrafficAbsent } from './dns-absence.js';
+import { resolveDnsConnection, dnsZoneFingerprint } from '../adapters/dns-observation/connections.js';
+import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import type { Project } from '../domain/entities/project.entity.js';
+import { cloudFrontAliasZoneId, type DnsObservedRecord } from '../domain/ports/dns.port.js';
+import type { DesiredDnsRecord } from './dns-engine.js';
+import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
+import { domainServiceFor } from '../domain/services/infrastructure-engine-selection.js';
+import { cloudDomainProblem } from './cloud-domain.js';
+import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
+import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
+import type { AwsDomainState } from '../adapters/providers/aws/aws-custom-domain.client.js';
+import { type EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
+import { awsKey } from '../adapters/providers/aws/tofu/aws-engine.config.js';
+import { awsEngineBackend } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
+import { AwsDomainEvidenceError, projectAwsDomainState, readAwsDomain } from '../adapters/providers/aws/aws-custom-domain.client.js';
+import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
+import type { AwsDomainInput } from '../adapters/providers/aws/tofu/aws-custom-domain.config.js';
+import { resolveAwsEngineContext, type AwsEngineContext } from './infrastructure-engine-aws.js';
+import { openTofuEngine } from './engine-shared.js';
+
+export function awsDomainIntent(env: EnvironmentSpec): AwsDomainInput | { blocked: string } {
+  const problem = cloudDomainProblem(env);
+  if (problem) return { blocked: problem };
+  const domain = dnsHostnameSchema.safeParse(env.domain);
+  const serviceName = domainServiceFor(env);
+  if (!domain.success || domain.data.length > 64 || !serviceName) return { blocked: 'AWS HTTPS enrollment requires one public web service and a hostname of up to 64 characters.' };
+  return { domain: domain.data, serviceName };
+}
+
+export async function observeAwsDomainContext(context: AwsEngineContext, env: EnvironmentSpec, retiring?: AwsDomainInput): Promise<
+  { blocked: string } | { input: AwsDomainInput; hasDistribution: boolean; delivery?: string; observation: Exclude<CloudDomainObservation, {blocked: string}> }
+> {
+  const intent = retiring ?? awsDomainIntent(env);
+  if ('blocked' in intent) return intent;
+  const engine = await openTofuEngine();
+  if ('blocked' in engine) return engine;
+  const scope = { ...context.connection, environmentId: context.environment.id, ...intent };
+  const inspected = await engine.inspectState({ backend: awsEngineBackend, auth: context.auth, state: context.state, configuration: { files: {}, resources: {} },
+    project: doc => ({ native: projectAwsDomainState(doc, scope, 'aws_ecs_express_gateway_service.' + awsKey(intent.serviceName)),
+      workload: projectAwsWorkloadBindings(doc, { [intent.serviceName]: { workloadKind: 'web' } }, { ...scope, includeReleaseOwner: true })[intent.serviceName] }) });
+  if (!inspected.ok) return { blocked: 'The exact AWS domain resources could not be read from this environment’s private state. Preserve the existing route and review the saved hostname and service.' };
+  const state: AwsDomainState = inspected.present ? inspected.value.native : {};
+  try {
+    let origin: string | undefined;
+    let serviceCreatedAt: string | undefined;
+    if (state.serviceArn) {
+      // A partial first apply can retain the exact ECS resource before exporting a portable receipt.
+      const fromState = inspected.present ? inspected.value.workload : undefined;
+      const prior = (context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined)?.[intent.serviceName];
+      if (!fromState || fromState.serviceId !== state.serviceArn || fromState.region !== scope.region || fromState.resourceType !== 'ecs-express'
+        || fromState.ownerEnvironmentId !== scope.environmentId || !fromState.url ||
+        prior && (prior.serviceId !== state.serviceArn || prior.url && prior.url !== fromState.url || prior.ownerEnvironmentId && prior.ownerEnvironmentId !== scope.environmentId)) {
+        throw new AwsDomainEvidenceError('The public AWS web service needs an exact applied ownership binding before hosting this hostname.');
+      }
+      const live = await observeAwsExpressIdentity({ region: scope.region, credentials: context.credentials }, fromState);
+      const url = new URL(fromState.url);
+      const publicOrigins = new Set((live.service.activeConfigurations ?? []).flatMap(config =>
+        (config.ingressPaths ?? []).filter(path => path.accessType === 'PUBLIC' && path.endpoint).map(path => path.endpoint!.replace(/^https:\/\//,'').replace(/\/$/,''))));
+      if (prior?.resourceCreatedAt && live.createdAt !== prior.resourceCreatedAt || url.protocol !== 'https:' || url.href !== 'https://' + url.hostname + '/'
+        || !url.hostname.endsWith('.ecs.' + scope.region + '.on.aws') || publicOrigins.size !== 1 || !publicOrigins.has(url.hostname)) {
+        throw new AwsDomainEvidenceError('The native public endpoint or creation time of the bound ECS service changed.');
+      }
+      origin = url.hostname;
+      serviceCreatedAt = live.createdAt;
+    }
+    const live = await readAwsDomain({ region: scope.region, credentials: context.credentials }, scope, state, origin, Boolean(retiring));
+    const records: DesiredDnsRecord[] = [];
+    if (live.verification) records.push({ key: 'aws_certificate_validation', name: live.verification.name, type: 'CNAME',
+      values: [live.verification.value], purpose: 'verification', ttl: 60, proxied: false });
+    if (live.delivery && !retiring) {
+      const alias = env.dns!.provider === 'aws';
+      records.push({ key: 'aws_domain_traffic', name: scope.domain, purpose: 'traffic', type: alias ? 'A' : 'CNAME',
+        values: [live.delivery], ttl: 60, ...(alias ? { route53Alias: { hostedZoneId: cloudFrontAliasZoneId, evaluateTargetHealth: false } }
+          : { proxied: false }) });
+    }
+    const identity = createHash('sha256').update(JSON.stringify([scope.accountId, scope.region, scope.environmentId, intent.domain, intent.serviceName,
+      state.certificateArn, state.distributionArn, state.serviceArn, serviceCreatedAt, origin])).digest('hex');
+    return { hasDistribution: Boolean(state.distributionArn), delivery: live.delivery, input: { ...intent, ...((live.issued || state.distributionArn) && origin ? { origin } : {}) }, observation: { identity, records, serving: Boolean(live.delivery), responseHeader: 'x-amz-cf-id' } };
+  } catch (error) {
+    // AWS exceptions can include request material. Return only our fixed diagnostics for locally checked evidence.
+    return { blocked: error instanceof AwsDomainEvidenceError ? error.message
+      : 'Hypervibe could not verify the exact AWS hostname, certificate and public route. Check AWS access and plan again.' };
+  }
+}
+
+export async function observeAwsEngineDomain(ctx: CommandContext, params: EnginePlanParams): Promise<CloudDomainObservation> {
+  const context = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
+  if ('blocked' in context) return context;
+  const result = await observeAwsDomainContext(context, params.spec.environments[params.environmentName]!);
+  return 'blocked' in result ? result : result.observation;
+}
+
+/** CloudFront selects the most specific alias even when DNS names another distribution. Bind this early traffic effect to the review. */
+export async function reviewAwsAliasTraffic(ctx: CommandContext, project: Project, dns: DnsSpec, domain: string, releaseTarget?: string):
+  Promise<{ fingerprint: string; destinations: string[] } | { blocked: string }> {
+  const zone = dnsZoneIdentity(dns);
+  try {
+    const connection = await resolveDnsConnection({ context: ctx, zone, connectionScope: dns.connectionScope,
+      scopeHints: [parseGitHubRepoFromRemote(project.gitRemoteUrl), domain, zone.zoneName].filter((s): s is string => Boolean(s)) });
+    if ('blocked' in connection) return connection;
+    const observed = await connection.observer.observeZone();
+    if (observed.status !== 'present' || observed.value.visibility !== 'public') return { blocked: 'The authoritative public DNS zone could not be verified before reviewing the CloudFront alias.' };
+    const records: DnsObservedRecord[] = [];
+    for (const type of ['A', 'AAAA', 'CNAME'] as const) {
+      const read = await connection.observer.observeRecordSets(domain, type);
+      if (read.status === 'unknown') return { blocked: 'The existing traffic route could not be verified. Preserve the current CloudFront hostname.' };
+      if (read.status === 'present') {
+        if (!read.value.length || read.value.some(record => !record.nativeId || record.type !== type ||
+          record.name.toLowerCase().replace(/\.$/, '') !== domain || !record.values.length)) {
+          return { blocked: 'The DNS provider returned an incomplete traffic record.' };
+        }
+        records.push(...read.value.map(record => ({ ...record, values: [...record.values].sort() })));
+      }
+    }
+    if (!records.length) {
+      const vacant = await verifyDnsTrafficAbsent({ ctx, project, domain, zone, connectionScope: dns.connectionScope,
+        expected: { zoneFingerprint: dnsZoneFingerprint(observed.value), connectionId: connection.connectionId } });
+      if (!vacant.ready) return { blocked: 'No exact record identifies the existing route. Confirm DNS propagation and wildcard ownership before changing the AWS alias. ' + vacant.reason };
+    }
+    records.sort((left,right) => left.nativeId.localeCompare(right.nativeId));
+    const targets = records.flatMap(record => record.values.map(value => value.toLowerCase().replace(/\.$/, '')));
+    if (releaseTarget && targets.includes(releaseTarget)) return { blocked: 'The hostname still points to the AWS distribution. Remove its traffic DNS before releasing the alias.' };
+    const fingerprint = createHash('sha256').update(JSON.stringify([connection.connectionId, dnsZoneFingerprint(observed.value), records])).digest('hex');
+    return { fingerprint, destinations: records.map(record => record.type + ' ' + record.values.join(', ')) };
+  } catch { return { blocked: 'The existing DNS destinations could not be verified before changing the AWS alias.' }; }
+}

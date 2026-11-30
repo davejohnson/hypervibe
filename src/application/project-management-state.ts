@@ -4,8 +4,9 @@ import { currentBinding, samePartition, sharedProjectPartitions, type Partition 
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hardenPrivateFile } from '../adapters/storage/paths.js';
+import { azureDomainBackend } from '../adapters/providers/azure/tofu/azure-domain.config.js';
 import { withBackupEnrollmentProvider } from '../adapters/providers/backup-enrollment-witness.js';
-import { isEnvironmentBackupPartition, projectStateConfiguration } from '../adapters/providers/project-engine-state.js';
+import { isAzureDomainPartition, isEnvironmentBackupPartition, projectStateConfiguration } from '../adapters/providers/project-engine-state.js';
 import { engineStatePaths, fileDigest, configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { engineSegmentOf, engineStateKey, type EngineAuthentication, type EngineConfiguration, type EngineStateIdentity, type EngineRetirementScope, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
@@ -69,7 +70,7 @@ export function recordProjectStateLineage(ctx: CommandContext, envId: string) {
     const binding = currentBinding(current);
     if (!binding || binding.project !== state.projectId || binding.store.provider !== state.provider) throw new Error('The recorded state scope changed.');
     let partition = binding.partitions.find(p => p.environmentId === state.environmentId && p.partition === state.partition);
-    if (!partition && isEnvironmentBackupPartition(state, binding)) {
+    if (!partition && (isEnvironmentBackupPartition(state, binding) || isAzureDomainPartition(state, binding))) {
       partition = { environmentId: state.environmentId, partition: state.partition };
       binding.partitions.push(partition);
     }
@@ -259,7 +260,8 @@ export async function applyProjectManagement(ctx: CommandContext, params: Engine
       for (const source of review.sources) {
         const identity = { provider: binding.store.provider, projectId: params.project.id, environmentId: source.environmentId, partition: source.partition };
         if (!target.partitions.some(s => engineStateKey(s) === engineStateKey(identity))) return { success: false, message: 'The source partition does not belong to this environment.' };
-        const partitionBackend = isEnvironmentBackupPartition(identity, binding) ? withBackupEnrollmentProvider(target.backend) : target.backend;
+        const partitionBackend = isEnvironmentBackupPartition(identity, binding) ? withBackupEnrollmentProvider(target.backend)
+          : isAzureDomainPartition(identity, binding) ? azureDomainBackend : target.backend;
         const moved = await engine.migrateProjectState({ backend: partitionBackend, state: identity, sourceDigest: source.digest,
           ...(identity.environmentId === target.environment.id && target.retirementScope && { scope: target.retirementScope, ownershipDigest: source.ownershipDigest }),
           auth: { ...target.auth, projectState: s => projectStateConfiguration(binding.store, s) } });

@@ -32,6 +32,13 @@ const spec = (environments: Record<string, unknown>) => projectSpecSchema.parse(
 });
 
 describe('Azure engine planning', () => {
+  it('accepts a primary Azure custom hostname for the sole public HTTP service', () => {
+    const desired = spec({ test: testing({ domain: 'app.example.com', dns: {
+      provider: 'azure', zone: { id: '/zones/example.com', name: 'example.com', subscriptionId: connection.subscriptionId, resourceGroup: 'dns' },
+    } }) });
+    expect(azureEngineProblems(desired, 'test')).toEqual([]);
+  });
+
   it.each([
     { name: 'an earlier project spec', settings: undefined, sku: 'B_Standard_B1ms', storage: 32768 },
     { name: 'a project with only a storage override', settings: { storageMb: 65536 }, sku: 'B_Standard_B1ms', storage: 65536 },

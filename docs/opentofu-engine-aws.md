@@ -27,6 +27,7 @@ and runs. They do not verify other profiles, workloads or subsequent revisions.
 | Environment teardown (`hv_plan scope="teardown"`) | Built; verified live (demo and billforge `aws`): a read-only sweep found nothing left |
 | Removing Hypervibe's setup from the account (`hv_connections provider="aws" action="remove-project"`) | Built 2026-11-22; offline tests only against a stand-in account that answers in the shapes of AWS's API reference. **Never run against AWS.** See [removing the setup](#removing-hypervibes-setup-from-the-account) |
 | `hv_launch` for testing environments (one reviewed plan: registry and build project in their own state, the first image built inside the apply, then everything else) | Built; verified live (demo app, 2026-11-14): one round, no sign-in (account access reused), web health-checked, database, secret, storage and cron working, worker jobs done 87 s (cold start) and 0.7 s after due, empty plan after |
+| One custom HTTPS hostname | ACM, CloudFront and saved DNS plans implemented. Pinned provider schema and offline checks verified. Live issuance and traffic unverified. |
 | Runtime settings copy (`hv_migrate`) | Built; not yet run live |
 | Production-profile database (RDS `db.t4g.micro`) | Not built; planning blocks it |
 | CI releases | Implemented; offline verification, live unverified; see [branch releases](engine-ci-releases.md) |
@@ -35,10 +36,16 @@ and runs. They do not verify other profiles, workloads or subsequent revisions.
 
 Current planner limits (code reviewed 2026-11-13):
 [`awsEngineProblems`](../src/application/infrastructure-engine-aws.ts) blocks a
-database in an environment whose name matches `/prod|stag/i`, as well as Redis,
-queues and custom hosting domains. The production database design below is not
+database in an environment whose name matches `/prod|stag/i`, as well as Redis
+and queues. The production database design below is not
 implemented. These guards and the recorded testing runs do not prove production
 readiness for an environment without a database either.
+
+## Custom HTTPS
+
+A single public ECS Express web service can keep its AWS address and serve one custom hostname through a separately managed CloudFront distribution. Hypervibe requests a DNS-validated ACM certificate in `us-east-1`. Once ACM issues the certificate, the next review covers the distribution and its request and delivery charges. The distribution forwards application requests, cookies and query strings over HTTPS to the exact AWS-assigned origin. CloudFront uses the origin hostname for routing. [ACM requirements for CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html) · [AWS origin request policies](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html)
+
+After CloudFront reports the distribution deployed, Hypervibe reviews the traffic record in the selected public zone and checks HTTPS at the configured health path. The validation CNAME remains in place for renewal. At the zone apex the supported targets are a Route 53 A alias and a flattened Cloudflare CNAME. A subdomain can use a CNAME. The alias review names existing traffic destinations. CloudFront can begin sending requests to a more specific alias before DNS changes. Hypervibe checks the original records again before applying the saved plan. [Pinned AWS provider distribution contract](https://github.com/hashicorp/terraform-provider-aws/blob/v6.70.0/website/docs/r/cloudfront_distribution.html.markdown)
 
 ## Access
 

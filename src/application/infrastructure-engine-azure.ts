@@ -1,3 +1,7 @@
+import { cloudDomainProblem } from './cloud-domain.js';
+import { applyAzureDomain, planAzureDomain, type AzureDomainReview } from './azure-domain.js';
+import type { AzureDomainScope } from '../adapters/providers/azure/tofu/azure-domain.config.js';
+export { observeAzureEngineDomain } from './azure-domain.js';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
@@ -80,6 +84,7 @@ export function isAzureEngineEnvironment(spec: ProjectSpec, environmentName: str
 }
 
 export interface AzureEngineBinding {
+  domain?: { scope: AzureDomainScope; certificateCreatedAt?: string };
   database?: import('../domain/services/engine-database-access.service.js').AzureDatabaseBinding;
   kind?: 'opentofu';
   /** Image for new workloads: the bootstrap build or the last complete release. Older bindings can contain just a build. */
@@ -174,7 +179,8 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string):
   }
   if (environment.cache) problems.push('Redis caches are not available on the Azure engine yet.');
   if (Object.keys(environment.queues ?? {}).length) problems.push('Queues are not available on the Azure engine yet.');
-  if (environment.domain) problems.push('Custom domains are not available on the Azure engine yet; use the service URL or route traffic with domainTarget.');
+  const domainProblem = cloudDomainProblem(environment);
+  if (domainProblem) problems.push(domainProblem);
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.onDemand && !environment.database) problems.push(`${name} starts on demand, which counts pending work in the database; add a database.`);
     if (service.workloadKind === 'cron' && service.timeZone && service.timeZone !== 'UTC') {
@@ -616,6 +622,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
 
   const engine = await engineFor();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
+  const domainPlan = await planAzureDomain(context, params, engine);
+  if (domainPlan) return domainPlan;
   // 1. The shared server and registry (a separate state, so other testing environments keep them).
   const sharedPlanId = crypto.randomUUID();
   const sharedLocation = azureSharedLocation(spec, azureTestingEnvironments(spec), context.connection);
@@ -688,6 +696,9 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
     if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
   }
+  const domainOwner = azureBinding(context.environment).domain?.scope;
+  if (domainOwner && planned.actions.some(action => action.id === 'service:' + domainOwner.service && ['replace', 'destroy', 'create'].includes(action.type)))
+    return { blocked: ['Retire the Azure hostname through a reviewed DNS and hosting plan before replacing its original Container App.'] };
   const imageBlocker = await azureWorkloadImageBlocker(ctx, context, spec, planned.actions);
   if (imageBlocker) return { blocked: [imageBlocker] };
   // A limited secret is a boundary only if the shared identity holds nothing that reaches it.
@@ -733,6 +744,8 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   if ('blocked' in context) return { blocked: [context.blocked] };
   const engine = await engineFor();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
+  const domainPlan = await planAzureDomain(context, params, engine, true);
+  if (domainPlan) return domainPlan;
   const environmentSpec = spec.environments[environmentName]!;
   const binding = azureBinding(context.environment);
   const keys = azureEnvironmentSecretKeys(spec, environmentName, importedOf(context.environment));
@@ -916,7 +929,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  type Reviewed = { initialImage?: string | null; observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
+  type Reviewed = { azureDomain?: AzureDomainReview; initialImage?: string | null; observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
   const document = loaded.document as PlanRunDocument & { engine?: Reviewed };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
@@ -926,6 +939,11 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState)) || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
     || reviewed.azure.subscriptionId !== context.connection.subscriptionId || reviewed.azure.resourceGroup !== context.connection.resourceGroup || reviewed.azure.prefix !== context.prefix) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different Azure subscription, resource group or environment. Re-run hv_plan.' };
+  }
+  if (reviewed.azureDomain) {
+    const engine = await engineFor();
+    if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
+    return applyAzureDomain(ctx, context, { ...params, environmentName }, reviewed.planId, reviewed.azureDomain, engine, executor);
   }
   if (initializesAzureWorkload(document.actions) && reviewed.initialImage !== (azureBinding(context.environment).image ?? null)) {
     return { kind: 'blocked', reason: 'The saved plan does not confirm the current image for new Azure workloads. Re-run hv_plan.' };
@@ -953,6 +971,11 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
       }
     },
     segmentHandler: async (segment, members) => {
+      const fresh = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+      const holder = azureBinding(fresh).domain?.scope;
+      if (holder && (reviewed.teardown || members.some(a => a.id === 'service:' + holder.service && ['create', 'destroy', 'replace'].includes(a.type)))) {
+        return { outcomes: {}, diagnostics: ['The Container App still holds an Azure hostname. Review its DNS and native retirement before replacing or deleting the app.'] };
+      }
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];
       const target = reviewed.shared && segment.id === `opentofu:${reviewed.shared.planId}` ? reviewed.shared : reviewed.build && segment.id === `opentofu:${reviewed.build.planId}` ? reviewed.build : { planId: reviewed.planId, state: context.state };
       if (target.planId === reviewed.planId) {

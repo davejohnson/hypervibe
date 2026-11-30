@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as dnsAccess from '../../adapters/dns-observation/connections.js';
+import * as discover from '../../adapters/dns-observation/discover-zone.js';
 import * as awsSetup from '../../adapters/providers/aws/aws-setup.client.js';
 import * as infrastructure from '../infrastructure-engine.js';
 
@@ -93,6 +95,37 @@ describe('hv_launch on AWS and Azure', () => {
 
     await expect(launch('azure', 'dev', {}, { approveAccess: ['azure-setup'] })).resolves.toMatchObject({ status: 'blocked', message: expect.stringMatching(/azureSubscriptionId/) });
     expect(gcpBootstrap).not.toHaveBeenCalled();
+  });
+
+  const domain = 'shop.example.org';
+  const dns = { provider: 'aws' as const, zone: { id: 'Z42', accountId: '123456789012', name: 'example.org' } };
+
+  it('lets the agent resolve the domain from the hostname before requesting any hosting access', async () => {
+    const discovery = vi.spyOn(discover, 'discoverDnsZone').mockResolvedValue({ dns });
+    try {
+      await expect(launch('aws', 'shop', { domain })).resolves.toMatchObject({ status: 'needs_dns', dns, hostname: domain });
+      expect(connectAws).not.toHaveBeenCalled();
+    } finally { discovery.mockRestore(); }
+  });
+
+  it.each(['aws', 'azure'] as const)('only publishes a %s custom URL after positive hostname verification', async provider => {
+    resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
+    resolveAzureConnection.mockReturnValue({ connection: {} });
+    const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue('current');
+    const dnsAccessCheck = vi.spyOn(dnsAccess, 'resolveDnsConnection').mockResolvedValue({} as never);
+    const saved = { planRunId: 'noop', environmentName: 'shop', specRevision: 1, actions: [], warnings: [], confirmActions: [] };
+    const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue(saved);
+    const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [
+      { status: 'released', service: 'web', url: 'https://provider.example.net' } as never,
+    ], applyRunId: 'release' });
+    try {
+      for (const status of [undefined, 'pending', 'serving'] as const) {
+        planner.mockResolvedValueOnce({ ...saved, ...(status && { customDomain: { name: domain, status } }) });
+        const result = await launch(provider, 'shop', { domain, dns });
+        expect(result).toMatchObject({ status: 'live', domain: { name: domain, status: status === 'serving' ? 'serving' : 'certificate_pending' } });
+        if (result.status === 'live') expect(result.urls.custom).toBe(status === 'serving' ? 'https://shop.example.org' : undefined);
+      }
+    } finally { access.mockRestore(); dnsAccessCheck.mockRestore(); planner.mockRestore(); release.mockRestore(); }
   });
 
   it('prices AWS with AWS resources', () => {
