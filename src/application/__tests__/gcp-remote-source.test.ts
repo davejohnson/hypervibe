@@ -153,7 +153,7 @@ describe('GCP release without a local checkout', () => {
       writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify({ ...f.spec, gitRemoteUrl: 'https://github.com/other/repository' }));
       git('add', '.');
       git('-c', 'user.name=Teammate', '-c', 'user.email=teammate@example.invalid', 'commit', '--quiet', '-m', 'Different source repository');
-      expect(await deploy()).toMatchObject({ ok: false, error: { message: expect.stringMatching(/different.*repositor/i) } });
+      expect(await deploy()).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('Git origin') } });
       expect(f.uploadBuild).toHaveBeenCalledOnce();
     } finally { vi.unstubAllEnvs(); }
   });
