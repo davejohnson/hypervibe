@@ -14,7 +14,7 @@ import { projectField } from './schemas.js';
 export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_migrate',
-    'Inspect a supported private PostgreSQL source before choosing or preparing a cloud destination, or guide a migration between named environments. A new migration destination defaults to Google Cloud. An existing AWS destination supports runtime settings only. Guided migration to Azure is unavailable. For the Google Cloud migration, review each request for access, infrastructure, runtime settings and data copying. The source keeps serving during preparation. Private source data is copied by a temporary job in the Google Cloud project, built and tested offline and not yet run on a live migration: the access that job needs to the source (a signed link to the database export, a source database URL, the access keys of a source bucket) is held in a temporary secret in that project while the job runs, which the app there could read, and is deleted when the job ends. A fresh comparison of a private source database after the copy is not available. Resume pending work with the same plan. After a verified copy, use refreshData to request a new copy, verifyOnly to compare the data or cutover to review moving traffic.',
+    'Inspect a supported private PostgreSQL source before choosing or preparing a cloud destination, or guide a migration between named environments. A new migration destination defaults to Google Cloud. An existing AWS destination supports runtime settings only. Guided migration to Azure is unavailable. For the Google Cloud migration, review each request for access, infrastructure, runtime settings and data copying. The source keeps serving during preparation. The database and file copy has run live. The final traffic switch has yet to run live. A temporary job in the Google Cloud project copies private source data. Its access to the source (a signed link to the database export, a source database URL or the access keys of a source bucket) is held in a temporary secret in that project which the app there could read. The secret is deleted when the job ends. A fresh comparison of a private source database after the copy is not available. Resume pending work with the same plan. After a verified copy, use refreshData to request a new copy, verifyOnly to compare the data or cutover to review moving traffic.',
     {
       project: projectField,
       retirementStatus: z.boolean().optional().describe('Read the dependencies that still need the source. Use only with project, from and to.'),
@@ -34,50 +34,47 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       copyData: z.boolean().optional().describe('true only after the user approved copying the data, replacing anything in the target.'),
       cutover: z.boolean().optional().describe('Final move after the copy was checked: pause the source behind its maintenance page, copy and verify the data again, then forward its domain to the target. Returns needs_cutover_approval first.'),
       confirmCutover: z.boolean().optional().describe('true only after the user approved the steps from needs_cutover_approval, including the short maintenance window.'),
-      backupReviewId: z.string().min(1).optional().describe('When needs_cutover_approval includes a backupReviewId, pass it with confirmCutover after the user approves the backup change in the cutover steps.'),
+      backupReviewId: z.string().min(1).optional().describe('Legacy backup review. Request a fresh cutover preview before confirming a migration from an older version.'),
       verifyOnly: z.boolean().optional().describe('Read-only: compare the source and the copy (row counts, per-table content checksums and downloaded file contents) without copying or releasing anything. Returns verified, differs, or blocked when required access or verification jobs are unavailable.'),
       refreshData: z.boolean().optional().describe('true only after the user approved copying the data again over an earlier verified copy. Without it, a re-run releases using the existing copy.'),
     },
     wrapCommandHandler(async (input) => {
-      if (input.retirementStatus) {
-        const { project, from, to, retirementStatus: _inspect, ...other } = input;
-        if (Object.values(other).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
-        return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project, readOnly: true }), from, to));
+      const { project: projectRef, from, to, retirementStatus: inspectRetirement, ...options } = input;
+      if (inspectRetirement) {
+        if (Object.values(options).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
+        return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true }), from, to));
       }
-      const { project: projectRef, from, to, gcpProjectId, region, domain, billingAccountName, gcpSetupPlanId, browserAccess, approveAccess, planId, confirmActions, inspectSource, importSecrets, copyData, refreshData, verifyOnly, cutover, confirmCutover, backupReviewId } = input;
+      const { backupReviewId, ...migration } = options;
+      const { cutover, confirmCutover, refreshData, verifyOnly, browserAccess, gcpSetupPlanId, approveAccess, billingAccountName } = migration;
+      if (cutover && backupReviewId && (confirmCutover || migration.planId || migration.confirmActions)) {
+        return commandError('VALIDATION', 'The earlier approval required backup coverage. Review the current cutover with cutover=true alone, then confirm the displayed steps.');
+      }
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
       if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
         return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
       }
-      const project = ctx.resolveProjectOrThrow({ project: projectRef });
-      const specResult = new SpecStore().get(project);
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: verifyOnly });
+      const store = new SpecStore();
+      const specResult = verifyOnly ? store.getForInspection(project) : store.get(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
-      const result = await migrateEnvironment(ctx, {
-        project, from, to, gcpProjectId, ...(inspectSource ? { inspectSource } : {}),
-        ...(region ? { region } : {}), ...(domain ? { domain } : {}),
-        ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
-        ...(browserAccess && { browserAccess }),
-        ...(billingAccountName ? { billingAccountName } : {}), ...(approveAccess ? { approveAccess } : {}),
-        ...(planId ? { planId } : {}), ...(confirmActions ? { confirmActions } : {}), ...(importSecrets ? { importSecrets } : {}), ...(copyData ? { copyData } : {}), ...(refreshData ? { refreshData } : {}), ...(verifyOnly ? { verifyOnly } : {}), ...(cutover ? { cutover } : {}), ...(confirmCutover ? { confirmCutover } : {}),
-        ...(backupReviewId && { backupReviewId }),
-        ...(localRepositoryFor(project, specResult.source) ? { sourceDirectory: localRepositoryFor(project, specResult.source)! } : {}),
+      const { warnings = [], ...result } = await migrateEnvironment(ctx, {
+        ...migration, project, from, to, sourceDirectory: localRepositoryFor(project, specResult.source),
       });
       let resultRunId: string | undefined;
-      let warnings: string[] | undefined;
       if (verifyOnly && (result.status === 'verified' || result.status === 'differs' || result.status === 'blocked')) {
         try { resultRunId = saveMigrationVerification(ctx, project.id, from, to, result); }
-        catch { warnings = ['The local review library could not save this verification result.']; }
+        catch { warnings.push('The local review library could not save this verification result.'); }
       }
-      const continueCutover = cutover && confirmCutover && backupReviewId && result.status !== 'needs_cutover_approval'
-        ? ' Keep cutover=true, confirmCutover=true and the backupReviewId from the approved cutover when continuing.' : '';
-      const ask = (message: string) => ({ agentInstruction: { action: 'ask_user' as const, message: message + continueCutover }, next: ['hv_migrate'] });
+      const continueCutover = cutover && confirmCutover && result.status !== 'needs_cutover_approval'
+        ? ' Keep cutover=true, confirmCutover=true' + (refreshData ? ', refreshData=true' : '') + ' when continuing the approved cutover.' : '';
+      const ask = (message: string) => ({ warnings, agentInstruction: { action: 'ask_user' as const, message: message + continueCutover }, next: ['hv_migrate'] });
       switch (result.status) {
         case 'migrated':
-          return commandSuccess(result, { hint: result.next, next: ['hv_health', 'hv_logs'] });
+          return commandSuccess(result, { hint: result.next, warnings, next: ['hv_health', 'hv_logs'] });
         case 'needs_cutover_approval':
-          return commandSuccess(result, ask(`Show each step and the maintenance window and ask the user to approve the cutover. Then call again with cutover=true and confirmCutover=true${result.backupReviewId ? ` and backupReviewId="${result.backupReviewId}"` : ''}.`));
+          return commandSuccess(result, ask('Show the steps and maintenance window. After approval, call again with cutover=true and confirmCutover=true. Include refreshData=true if the preview requests a replacement for a previously verified final copy.'));
         case 'cut_over':
-          return commandSuccess(result, { hint: result.message, next: ['hv_health', 'hv_logs'] });
+          return commandSuccess(result, { hint: result.message, warnings, next: ['hv_health', 'hv_logs'] });
         case 'verified':
         case 'differs':
           return commandSuccess({ ...result, ...(resultRunId && { resultRunId }) }, { hint: result.message, warnings, next: ['hv_migrate'] });
@@ -90,13 +87,13 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         case 'needs_access':
           return commandSuccess(result, ask(result.confirmationHint ?? `Explain this Google Cloud access, then call again with approveAccess including "${result.accessId}".`));
         case 'source_inspected':
-          return commandSuccess(result);
+          return commandSuccess(result, { warnings });
         case 'needs_confirmation':
           return commandSuccess(result, ask(`Show the changes and estimated monthly cost, then call again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`));
         case 'needs_connection':
           return commandSuccess(result, ask('Ask the user to finish the connect page in their browser, then call again.'));
         case 'pending':
-          return commandSuccess(result, { hint: (result.planId ? `Continue hv_migrate with planId ${JSON.stringify(result.planId)} and the same approved confirmActions ${JSON.stringify(result.confirmActions ?? [])}.` : 'Some steps are still settling. Call hv_migrate again shortly.') + continueCutover, next: ['hv_migrate'] });
+          return commandSuccess(result, { hint: (result.planId ? `Continue hv_migrate with planId ${JSON.stringify(result.planId)} and the same approved confirmActions ${JSON.stringify(result.confirmActions ?? [])}.` : 'Some steps are still settling. Call hv_migrate again shortly.') + continueCutover, warnings, next: ['hv_migrate'] });
         case 'blocked':
           return commandError('VALIDATION', result.message, {
             details: resultRunId ? { ...(result.details && typeof result.details === 'object' && !Array.isArray(result.details)
@@ -106,7 +103,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
             next: result.next ?? ['hv_migrate', 'hv_spec'],
           });
         default:
-          return commandSuccess(result, { next: ['hv_migrate'] });
+          return commandSuccess(result, { warnings, next: ['hv_migrate'] });
       }
     })
   );

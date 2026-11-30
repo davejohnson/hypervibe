@@ -531,7 +531,7 @@ export async function runCloudPrepare(params: {
   }
 }
 
-export async function getExistingAdminAccessToken(): Promise<string> {
+async function getExistingAdminAccessToken(): Promise<string> {
   const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
   const client = await auth.getClient();
   const result = await client.getAccessToken();

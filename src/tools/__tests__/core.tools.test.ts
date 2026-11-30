@@ -5,6 +5,7 @@ import '../../application/providers.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as careBranch from '../../application/project-care-defaults.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -217,6 +218,45 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('persists native backups and source-aware monitoring on a fresh cloud project and respects later exclusions', async () => {
+    const t = await makeClient();
+    const name = 'first-cloud-care';
+    try {
+      const repository = 'invoices/' + name;
+      const branch = vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue('trunk');
+      const result = await t.call('hv_spec', { project: name, spec: {
+        gitRemoteUrl: 'https://github.com/' + repository + '.git',
+        environments: {
+          production: {hosting: {provider:'aws'}, database: {}},
+          testing: {hosting: {provider:'aws'}, database: {}},
+        }
+      }});
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const saved = (await t.call('hv_spec', {project:name})).data.spec;
+      expect(saved.projectCare).toEqual({runtimeObservation:true, backups:true});
+      expect(branch).toHaveBeenCalledWith(repository, null);
+      expect(saved.environments.production.runtimeObservation.branch).toBe('trunk');
+      expect(saved.environments.production.database.automatedBackups).toBe(true);
+      // The supported Aurora testing profile reaches cloud connection setup with its native backup intent intact.
+      const plan = await t.call('hv_plan', {project: name, env: 'testing'});
+      expect(plan).toMatchObject({ok: false, error: {details: {blocked: [expect.stringContaining('no AWS access yet')]}}});
+      expect(saved.environments.production.backups).toBeUndefined();
+      const review = await t.call('hv_plan', {project: name, env: 'production', scope: 'backups'});
+      expect(review).toMatchObject({ok: true, data: {mode: 'observation', nativeBackups: {
+        database: {status: 'unknown'}, scheduledIsolatedRestore: 'unsupported',
+      }}});
+      const status = await t.call('hv_status', {project: name, env: 'production'});
+      expect(status.data.nativeBackups).toEqual(review.data.nativeBackups);
+      const disabled = await t.call('hv_spec', {project:name, spec:{environments:{production:{
+        backups:{mode:'disabled', reason:'Managed separately.'}, runtimeObservation:null
+      }}}});
+      expect(disabled.ok).toBe(true);
+      const next = (await t.call('hv_spec', {project:name})).data.spec;
+      expect(next.environments.production.runtimeObservation).toBeUndefined();
+      expect(next.environments.production.backups.mode).toBe('disabled');
+    } finally { vi.restoreAllMocks(); await t.close(); }
+  });
+
   it.each(['railway', 'fixture-hosting'])(
     'warns about resource differences on spec write/read without copying them for %s', async (provider) => {
       const t = await makeClient();
@@ -394,6 +434,14 @@ describe('hv_spec', () => {
       });
       expect(initialized.ok).toBe(true);
       expect(initialized.data.revision).toBe(1);
+      const saved = JSON.parse(readFileSync(path.join(repoDir, '.hypervibe', 'spec.json'), 'utf8'));
+      expect(saved.github).toMatchObject({
+        backlogReview:true,
+        dependencies: { alerts: true, securityUpdates: true, autoMergePatches: true, majorVersionUpdates: false,
+          versionUpdates: [{ ecosystem: 'npm' }, { ecosystem: 'github-actions' }] },
+        security: { codeScanning: 'whenAvailable', secretScanning: 'whenAvailable', pushProtection: 'whenAvailable' },
+        collaboration: { pullRequests: { deleteBranchOnMerge: true, requireReview: false } },
+      });
       expect((await t.call('hv_spec', { project: 'fresh-agent-app' })).data.spec.runtime).toEqual({ kind: 'node', version: '24' });
       expect(initialized.data.runtimeReview).toMatchObject({ status: 'review-required' });
       expect(initialized.data.project).toMatchObject({
@@ -1556,7 +1604,7 @@ describe('hv_spec', () => {
     ]));
     expect(plan.data.actionScopedBlocked).toContainEqual(expect.objectContaining({
       provider: 'github',
-      actionIds: ['secret:github:repository:CI_TOKEN'],
+      actionIds: expect.arrayContaining(['secret:github:repository:CI_TOKEN', 'repo:github-infrastructure-pr']),
     }));
     await t.close();
   });
@@ -1874,8 +1922,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(setup.ok).toBe(true);
     verifyConnection('github', {apiToken: 'fixture', login: 'davejohnson'});
     const current = await t.call('hv_spec', { project: name });
-    const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime);
-    const workflow = files.find(f => f.path.startsWith('.github/workflows/'))!;
+    const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime, [], 'davejohnson/' + name);
+    const workflow = files.find(f => f.path === '.github/workflows/hypervibe-tests.yml')!;
     let live: string | Error = workflow.content.replace('hv_spec;', 'hv_spec_set;');
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, filePath) => {
       if (filePath === workflow.path) {

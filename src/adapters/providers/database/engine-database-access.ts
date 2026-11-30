@@ -1,3 +1,6 @@
+import { AuroraRecoveryProtocol } from '../aws/aurora-recovery-time.js';
+import type { EngineDatabaseObservationOptions } from '../../../domain/ports/engine-database-access.port.js';
+import { latestAzurePostgresBackup } from '../azure/azure-postgres-backup-points.js';
 import { isAwsDatabaseQuerySecretArn, verifyAwsDatabaseQuerySecret } from '../aws/aws-database-query-secret.js';
 import { recoverNativeEngineDatabaseBinding } from './engine-database-state.js';
 import { engineDatabaseIdentity } from '../../../domain/services/engine-database-access.service.js';
@@ -19,7 +22,7 @@ const fail = (error: string, provider: string, connectionUnavailable = false): D
 
 type NativeConnection = { provider: 'aws' | 'azure'; credentials: unknown };
 
-async function resolve(project: Project, environment: Environment, connected: NativeConnection, queryAccess = false) {
+async function resolve(project: Project, environment: Environment, connected: NativeConnection, queryAccess = false, observeRecoveryTime = false) {
   if (environment.projectId !== project.id) throw new Error('The database environment belongs to a different project.');
   const provider = environment.platformBindings.provider === 'aws' || object(environment.platformBindings.aws).kind === 'opentofu' ? 'aws' : 'azure';
   const binding = object(environment.platformBindings[provider]);
@@ -46,14 +49,14 @@ async function resolve(project: Project, environment: Environment, connected: Na
     ] };
     const auth = await awsEngineAuthentication(connection, policy);
     const access = { region: database.region, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } };
-    const rds = new RDSClient({ ...access, maxAttempts: 1 });
+    const rds = new RDSClient({ ...access, maxAttempts: 1, ...(observeRecoveryTime && { protocol: AuroraRecoveryProtocol }) });
     try {
       const response = await rds.send(new DescribeDBClustersCommand({ DBClusterIdentifier: database.clusterArn }), { abortSignal: AbortSignal.timeout(30_000) });
       const cluster = response.DBClusters?.length === 1 ? response.DBClusters[0] : undefined;
       if (!cluster || cluster.DBClusterArn !== database.clusterArn || cluster.Engine !== 'aurora-postgresql') throw new Error('The exact accepted Aurora cluster could not be verified.');
       if (queryAccess && cluster.HttpEndpointEnabled !== true) throw new Error('The accepted Aurora cluster has no verified Data API access.');
       if (queryAccess) await verifyAwsDatabaseQuerySecret(access, database.querySecretArn!, { ...connection, environmentId: environment.id });
-      return { provider: 'aws', database, access, secretArn: database.querySecretArn, state: cluster.Status ?? 'unknown' } as const;
+      return { provider: 'aws', database, access, secretArn: database.querySecretArn, state: cluster.Status ?? 'unknown', latestRestorableTime: cluster.LatestRestorableTime } as const;
     } finally { rds.destroy(); }
   }
   const connection = AzureEngineCredentialsSchema.parse(raw); const database = identity.database;
@@ -66,10 +69,20 @@ async function resolve(project: Project, environment: Environment, connected: Na
 }
 
 /** Server observation never claims SQL authentication, database existence or running-workload credential alignment. */
-export async function observeNativeEngineDatabase(project: Project, environment: Environment, connected: NativeConnection): Promise<Record<string, unknown>> {
+export async function observeNativeEngineDatabase(project: Project, environment: Environment, connected: NativeConnection, options?: EngineDatabaseObservationOptions): Promise<Record<string, unknown>> {
   try {
-    const target = await resolve(project, environment, connected);
+    const target = await resolve(project, environment, connected, false, options?.recoveryPoint);
+    let latestAt: string | undefined;
+    if (options?.recoveryPoint) {
+      if (target.provider === 'aws') {
+        const timestamp = target.latestRestorableTime?.getTime();
+        if (timestamp !== undefined && Number.isFinite(timestamp) && timestamp <= Date.now()) latestAt = new Date(timestamp).toISOString();
+      } else {
+        latestAt = await latestAzurePostgresBackup(target.tokens, target.database.serverId).catch(() => undefined);
+      }
+    }
     return { provider: target.provider, state: 'present', serverStatus: target.state, database: target.database.name,
+      ...(latestAt && { serverRecoveryPointAt: latestAt }),
       externalId: target.provider === 'aws' ? target.database.clusterArn : target.database.serverId, databasePresence: 'unchecked', authentication: 'unchecked' };
   } catch { return { state: 'unknown', authentication: 'unchecked', reason: 'The accepted database identity or its scoped provider observation could not be verified.' }; }
 }

@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../sqlite.adapter.js';
 import { parseJsonColumn } from '../json.codec.js';
+import { projectStateBindingSchema } from '../../../domain/spec/project-engine-state.js';
 import { platformBindingsColumnSchema } from '../column.schemas.js';
 import type { Environment, CreateEnvironmentInput } from '../../../domain/entities/environment.entity.js';
 import { ProjectRepository } from './project.repository.js';
@@ -19,7 +20,9 @@ export class EnvironmentRepository {
   }
   create(input: CreateEnvironmentInput): Environment {
     const db = getDb();
-    const id = randomUUID();
+    const shared = input.platformBindings?.projectState === undefined ? undefined : projectStateBindingSchema.parse(input.platformBindings.projectState);
+    if (shared && shared.project !== input.projectId) throw new Error('The shared environment belongs to a different project.');
+    const id = shared?.environment ?? randomUUID();
     const now = new Date().toISOString();
 
     db.prepare(`

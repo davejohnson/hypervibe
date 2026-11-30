@@ -647,6 +647,7 @@ const githubCollaborationSpecSchema = z.object({
   }).strict().prefault({}),
   pullRequests: z.object({
     targetBranch: z.string().min(1).default('main'),
+    deleteBranchOnMerge: z.boolean().optional(),
     requirePr: z.boolean().default(true),
     requireReview: z.boolean().default(false),
     requiredReviewers: z.number().int().min(1).max(6).default(1),
@@ -667,6 +668,8 @@ export const githubSpecSchema = z.object({
   enabled: z.boolean().default(true),
   /** GitHub repository owner/name. Defaults to the project gitRemoteUrl. */
   repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'repository must be owner/name').optional(),
+  /** Run autonomous daily issue and pull request maintenance. */
+  backlogReview: z.boolean().optional(),
   /** Environment whose hv_plan owns project-level GitHub infrastructure. */
   canonicalEnvironment: z.string().min(1).optional(),
   collaboration: githubCollaborationSpecSchema,
@@ -681,6 +684,8 @@ export const githubSpecSchema = z.object({
   dependencies: z.object({
     alerts: z.boolean().default(false),
     securityUpdates: z.boolean().default(false),
+    autoMergePatches: z.boolean().optional(),
+    majorVersionUpdates: z.boolean().optional(),
     versionUpdates: z.array(z.object({
       ecosystem: z.string().min(1),
       directory: z.string().startsWith('/').default('/'),
@@ -689,9 +694,9 @@ export const githubSpecSchema = z.object({
     }).strict()).default([]),
   }).strict().prefault({}),
   security: z.object({
-    codeScanning: z.boolean().default(false),
-    secretScanning: z.boolean().default(false),
-    pushProtection: z.boolean().default(false),
+    codeScanning: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
+    secretScanning: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
+    pushProtection: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
   }).strict().prefault({}),
 }).strict().superRefine((github, ctx) => {
   for (const [id, automation] of Object.entries(github.actions)) {
@@ -762,6 +767,10 @@ export const githubSpecSchema = z.object({
         });
       }
     }
+  }
+  if (github.dependencies.autoMergePatches && github.actions['dependabot-patches']?.enabled) {
+    ctx.addIssue({ code: 'custom', path: ['actions', 'dependabot-patches'],
+      message: 'The Dependabot patch workflow already owns this file name. Choose another action name or disable autoMergePatches.' });
   }
   if (github.security.pushProtection && !github.security.secretScanning) {
     ctx.addIssue({
@@ -1661,11 +1670,15 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     provider: z.string().min(1),
     /** Optional desired placement. Omit to use the provider's sensible default. */
     region: z.string().trim().min(1).optional(),
+    /** Keep reviewed infrastructure state in the project's cloud so authorized teammates can operate from a clone. */
+    managementState: z.enum(['project', 'local']).optional(),
     /** A dedicated Google Cloud project for this environment. Omit to use the repository connection. */
     gcpProjectId: z.string().regex(GCP_PROJECT_ID_PATTERN, 'Invalid Google Cloud project ID').optional(),
     /** Prepare explicit access on each secret the app consumes before project IAM is narrowed separately. */
     gcpRuntimeSecretGrants: z.literal('per-secret').optional(),
-  }).strict().refine(hosting => !hosting.gcpProjectId || hosting.provider === 'cloudrun', {
+  }).strict().refine(hosting => !hosting.managementState || ['cloudrun', 'aws', 'azure'].includes(hosting.provider), {
+    path: ['managementState'], message: 'Project state requires GCP, AWS or Azure hosting',
+  }).refine(hosting => !hosting.gcpProjectId || hosting.provider === 'cloudrun', {
     path: ['gcpProjectId'], message: 'gcpProjectId requires Cloud Run hosting',
   }).refine(hosting => !hosting.gcpRuntimeSecretGrants || hosting.provider === 'cloudrun', {
     path: ['gcpRuntimeSecretGrants'], message: 'gcpRuntimeSecretGrants requires Cloud Run hosting',
@@ -2280,11 +2293,16 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
 }));
 
-export const projectSpecSchema = z.object({
+export const currentProjectSpecSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
-  ownerState: z.object({ enabled: z.literal(true) }).strict().optional().describe('Keep this project’s private management records in an approved cloud owner vault.'),
   gitRemoteUrl: z.string().min(1).optional(),
+  projectCare: z.object({
+    runtimeObservation: z.boolean(),
+    backups: z.boolean(),
+    /** Retry branch discovery on the next spec write for these new environments. */
+    pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
+  }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
   runtime: projectRuntimeSpecSchema.optional(),
   /** Canonical provider-neutral code-host and primary application-CI selection. */
@@ -2525,10 +2543,14 @@ export const projectSpecSchema = z.object({
       path: ['collaboration'],
     });
   }
-  if (spec.github && spec.devops) {
+  if (spec.github && spec.devops && (
+    spec.devops.code.provider !== 'github' || spec.github.repository !== undefined || spec.github.canonicalEnvironment !== undefined
+    || (Object.keys(spec.github.actions).length > 0 || spec.github.dependencies.autoMergePatches === true || spec.github.backlogReview === true)
+      && spec.devops.ci?.provider !== 'github-actions'
+  )) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'Legacy github and canonical devops cannot both be declared',
+      message: 'Conflicting GitHub and canonical devops authorities cannot both be declared. Select the repository and environment in devops; GitHub workflows require github-actions CI.',
       path: ['devops'],
     });
   }
@@ -2819,6 +2841,15 @@ export const projectSpecSchema = z.object({
     }
   }
 });
+
+// Older repositories and locally saved revisions can still contain the retired option.
+export const projectSpecSchema = z.preprocess((saved) => {
+  if (!saved || typeof saved !== 'object' || !('ownerState' in saved)) return saved;
+  const { ownerState, ...project } = saved;
+  if (ownerState && typeof ownerState === 'object' && 'enabled' in ownerState
+    && ownerState.enabled === true && Object.keys(ownerState).length === 1) return project;
+  return saved;
+}, currentProjectSpecSchema);
 
 export type ServiceSpec = z.infer<typeof serviceSpecSchema>;
 export type ProjectRuntimeSpec = z.infer<typeof projectRuntimeSpecSchema>;

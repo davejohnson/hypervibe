@@ -1,5 +1,10 @@
+import { startCreateAttempt } from './create-attempt.js';
+import { recordMigrationOwnership } from './migration-ownership.js';
+import { declarationOutputName, legacyProjectDeclarations, previousProjectMappings } from './project-declarations.js';
+import { recordStateWrite } from './state-write.js';
 import { environmentRetirementMappings, type AppliedDeclarations } from './environment-retirement.js';
 import fs from 'fs';
+import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import path from 'path';
 import type {
   EngineActionSegment,
@@ -14,10 +19,9 @@ import type { PlanAction } from '../../../domain/plan/plan.types.js';
 import { getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from '../../storage/paths.js';
 import { interpretApplyEvents, parseEnginePlan, translateEnginePlan } from './plan-mapping.js';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
-import { runTofu, verifyEngineVersion, type TofuCommand, type TofuRunResult } from './runner.js';
+import { runTofu, projectStateLineage, stateContentsDigest, transferDestination, transferPrivateState, verifyEngineVersion, type TofuCommand, type TofuRunResult } from './runner.js';
 import { OPENTOFU_VERSION } from './versions.js';
 import {
-  backupState,
   configurationDigest,
   encryptionEnvironment,
   engineStatePaths,
@@ -33,6 +37,7 @@ export interface OpenTofuEngineOptions {
   cipher: EngineSecretCipher;
   dataDir?: string;
   appliedDeclarations?: AppliedDeclarations;
+  projectOwnsSharedPartition?: (state: EngineStateIdentity) => boolean;
   /** Shared provider download cache; contains only checksum-verified public plugins. */
   pluginCacheDir?: string;
   timeoutMs?: number;
@@ -99,7 +104,7 @@ export class OpenTofuEngine {
     configuration: EngineConfiguration;
     auth: EngineAuthentication;
     state?: EngineStateIdentity;
-  }): Promise<
+  }, reviewedTransferSource = false): Promise<
     | ({ ok: true } & PreparedWorkspace)
     | EngineStepFailure
   > {
@@ -110,24 +115,41 @@ export class OpenTofuEngine {
     let env = { ...params.auth.env };
     const redact = [...params.auth.redact];
     let statePath: string | undefined;
+    const projectState = params.state && params.auth.projectState?.(params.state);
+    if (!projectState && !reviewedTransferSource && params.state?.partition === 'project-shared' && this.options.projectOwnsSharedPartition?.(params.state)) {
+      return { ok: false, stage: 'project state', error: 'Another environment uses project-managed state for this shared infrastructure. Set hosting.managementState to project for this environment and finish its reviewed plan and apply before changing shared resources.' };
+    }
+    const session = projectState && params.auth.projectSession?.(projectState.backend, params.configuration);
+    if (session) Object.assign(env, session.env);
     if (params.state) {
       const paths = engineStatePaths(params.state, this.options.dataDir);
       ensureEngineStateDirectories(paths);
-      const passphrase = loadOrCreateStatePassphrase(paths, this.options.cipher);
-      redact.push(passphrase);
-      env = { ...env, ...encryptionEnvironment(passphrase) };
+      if (projectState) {
+        env.TF_ENCRYPTION = projectState.encryption;
+      } else {
+        const passphrase = loadOrCreateStatePassphrase(paths, this.options.cipher);
+        redact.push(passphrase);
+        env = { ...env, ...encryptionEnvironment(passphrase) };
+        statePath = paths.statePath;
+      }
       redact.push(env.TF_ENCRYPTION!);
-      statePath = paths.statePath;
     }
     if (this.options.pluginCacheDir) env.TF_PLUGIN_CACHE_DIR = this.options.pluginCacheDir;
     const directory = materializeWorkingDirectory({
       parent: path.join(engineRoot, 'work'),
-      configuration: params.configuration,
+      configuration: session?.configuration ?? params.configuration,
       requirements: params.backend.providerRequirements,
-      statePath,
+      statePath, projectBackend: projectState?.backend,
     });
     const init = await this.run({ kind: 'init' }, directory, env, redact);
-    if (init.exitCode !== 0) return failure('init', init);
+    if (init.exitCode !== 0) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      return failure('init', init);
+    }
+    if (projectState?.lineage && await projectStateLineage(this.options.binary, { directory, env }).catch(() => null) !== projectState.lineage) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      return { ok: false, stage: 'project state', error: 'The cloud state is missing or its lineage differs from the committed project binding. Check the versioned project store before planning changes.' };
+    }
     return { ok: true, directory, env, redact };
   }
 
@@ -164,14 +186,74 @@ export class OpenTofuEngine {
   }): Promise<{ ok: true; present: false } | { ok: true; present: true; value: T } | EngineStepFailure> {
     const paths = engineStatePaths(params.state, this.options.dataDir ?? getDataDir());
     // This describes local state availability, never provider resource absence.
-    if (!fs.existsSync(paths.statePath)) return { ok: true, present: false };
+    if (!params.auth.projectState?.(params.state) && !fs.existsSync(paths.statePath)) return { ok: true, present: false };
     const prepared = await this.prepare(params);
     if (!prepared.ok) return prepared;
     try {
+      if (params.auth.projectState?.(params.state)) {
+        const lineage = await projectStateLineage(this.options.binary, prepared).catch(() => undefined);
+        if (lineage === undefined) return { ok: false, stage: 'state inspection', error: 'The project state could not be read.' };
+        if (lineage === null) return { ok: true, present: false };
+      }
       return await this.projectState(prepared, params.project);
     } finally {
       fs.rmSync(prepared.directory, { recursive: true, force: true });
     }
+  }
+
+  async reviewMigrationOwnership(params: { backend: InfrastructureEngineBackend; auth: EngineAuthentication; state: EngineStateIdentity; scope: EngineRetirementScope }):
+    Promise<{ ok: true; digest?: string } | EngineStepFailure> {
+    const paths = engineStatePaths(params.state, this.options.dataDir);
+    const inspected = await this.inspectState({ ...params, auth: { ...params.auth, projectState: undefined }, configuration: {files:{},resources:{}},
+      project: raw => this.options.appliedDeclarations && legacyProjectDeclarations(raw, params.state, params.scope, paths.plans, this.options.appliedDeclarations) });
+    if (!inspected.ok) return inspected;
+    return { ok: true, ...(inspected.present && inspected.value && { digest: canonicalJsonSha256(inspected.value) }) };
+  }
+
+  /** Transfer only this reviewed engine partition. OpenTofu reads the old encrypted
+   * file locally and writes with the project's key. The original stays intact.
+   * Native state push refuses conflicting lineage or serial; never force it. */
+  async migrateProjectState(params: {
+    backend: InfrastructureEngineBackend; auth: EngineAuthentication; state: EngineStateIdentity; sourceDigest: string; scope?: EngineRetirementScope; ownershipDigest?: string;
+  }): Promise<{ ok: true; lineage: string } | EngineStepFailure> {
+    const fail = (error: string): EngineStepFailure => ({ ok: false, stage: 'project state transfer', error });
+    const remote = params.auth.projectState?.(params.state);
+    if (!remote) return fail('The approved project state destination is unavailable.');
+    const paths = engineStatePaths(params.state, this.options.dataDir);
+    const unchanged = () => hardenPrivateFile(paths.statePath) && fileDigest(paths.statePath) === params.sourceDigest;
+    if (!unchanged()) return fail('The local engine state changed. Preview its transfer again.');
+    const configuration = { files: {}, resources: {} };
+    const source = await this.prepare({ ...params, configuration, auth: { ...params.auth, projectState: undefined } }, true);
+    if (!source.ok) return source;
+    try {
+      const original = await this.projectState(source, raw => raw as { values?: {outputs?: Record<string, {value: unknown; type: unknown; sensitive?: boolean}>} });
+      if (!original.ok) return original;
+      const evidence = params.scope && this.options.appliedDeclarations && legacyProjectDeclarations(original.value, params.state, params.scope, paths.plans, this.options.appliedDeclarations);
+      if ((evidence && canonicalJsonSha256(evidence)) !== params.ownershipDigest) return fail('The previously applied workload declarations changed. Preview the transfer again.');
+      const snapshot = evidence ? await recordMigrationOwnership({ binary: this.options.binary, source, statePath: paths.statePath,
+        evidence, backend: params.backend }) : source;
+      if (!snapshot) return fail('The original workload evidence could not be recorded without changing existing resources or outputs. Review this environment on the original installation.');
+      if (evidence && await stateContentsDigest(this.options.binary, snapshot, declarationOutputName) !== await stateContentsDigest(this.options.binary, source, declarationOutputName)) {
+        return fail('The ownership review would change existing private state. The original was preserved.');
+      }
+      const desired = await stateContentsDigest(this.options.binary, snapshot);
+      const lineage = await projectStateLineage(this.options.binary, snapshot);
+      if (!lineage) return fail('The reviewed source state could not be verified.');
+      const destination = await this.prepare({ ...params, configuration });
+      if (!destination.ok) return destination;
+      try {
+        const read = () => transferDestination(this.options.binary, destination).catch(() => undefined);
+        const before = await read();
+        if (!before) return fail('The destination state could not be read. Check access before retrying the transfer.');
+        if (before.digest === desired && unchanged()) return { ok: true, lineage };
+        if (!before.empty) return fail('The destination already contains different infrastructure state. Its contents were preserved.');
+        const pushed = await transferPrivateState(this.options.binary, snapshot, destination, unchanged);
+        if (pushed === lineage && (await read())?.digest === desired && unchanged()) return { ok: true, lineage };
+        return fail('The project state could not be verified against the reviewed source. Check its cloud access and version history. The local state has been preserved.');
+      } finally { fs.rmSync(destination.directory, { recursive: true, force: true }); }
+    } catch {
+      return fail('The reviewed infrastructure state could not be verified. Preserve the original and check its state history before retrying.');
+    } finally { fs.rmSync(source.directory, { recursive: true, force: true }); }
   }
 
   /** Clear a failed-create marker on one reviewed root resource. The caller holds the setup lock
@@ -206,11 +288,11 @@ export class OpenTofuEngine {
         const before = await this.projectState(prepared, state => resourceId(state, true));
         if (!before.ok || !before.value) return fail('The approved resource and its failed-create marker could not be verified.');
         if (!matchesReview()) return fail(changed);
-        const backup = backupState(paths, 'resource-recovery');
-        if (!backup || fileDigest(backup) !== params.stateDigest || !matchesReview()) return fail(changed);
+        recordStateWrite(paths);
+        if (!matchesReview()) return fail(changed);
         // A lost response can follow a successful state write. Settle from the durable state.
         const cleared = await this.run({ kind: 'untaint', address: params.address }, prepared.directory, prepared.env, prepared.redact).catch(() => undefined);
-        if (!hardenPrivateFile(paths.statePath)) return fail('The private state is missing after the recovery attempt. Restore it before continuing.');
+        if (!hardenPrivateFile(paths.statePath)) return fail('OpenTofu could not find the state after the repair. Check the resource in the cloud before retrying.');
         const after = await this.projectState(prepared, state => resourceId(state, false));
         if (!after.ok || after.value !== before.value) {
           const reason = cleared && cleared.exitCode !== 0 ? failure('state recovery', cleared).error + ' ' : '';
@@ -319,14 +401,17 @@ export class OpenTofuEngine {
         ? environmentRetirementMappings({ configuration: params.configuration, state: params.state, scope: params.retirementScope,
           plans: paths.plans, shown: shown.stdout, applied: this.options.appliedDeclarations })
         : {};
-      const configuration = { ...params.configuration, resources: { ...recovered, ...params.configuration.resources } };
+      const previous = params.auth.projectState?.(params.state) ? previousProjectMappings(shown.stdout, params.state, params.retirementScope) : {};
+      const configuration = { ...params.configuration, resources: { ...previous, ...recovered, ...params.configuration.resources } };
       const planFile = path.join(paths.plans, `${params.planId}.tfplan`);
       fs.copyFileSync(path.join(prepared.directory, 'saved.tfplan'), planFile);
       fs.chmodSync(planFile, PRIVATE_FILE_MODE);
       fs.writeFileSync(path.join(paths.plans, `${params.planId}.config.json`),
         JSON.stringify(configuration), { mode: PRIVATE_FILE_MODE });
 
+      const projectState = params.auth.projectState?.(params.state);
       const segment = {
+        ...(projectState ? { projectStateDigest: canonicalJsonSha256(projectState) } : {}),
         id: `opentofu:${params.planId}`,
         engine: 'opentofu' as const,
         planDigest: fileDigest(planFile),
@@ -359,6 +444,10 @@ export class OpenTofuEngine {
     state: EngineStateIdentity;
     planId: string;
     segment: EngineActionSegment;
+    /** Retain the prior state digest for read-only verification of an interrupted apply. */
+    recordPriorStateDigest?: boolean;
+    /** Guard a provider-allocated resource ID against a second uncertain create. */
+    guardCreateAddress?: string;
     /** Every address the approved actions authorize. */
     approvedAddresses: string[];
     /** Inspect the saved plan itself, as read back at this moment, before anything is applied. Anything but `true` applies nothing. */
@@ -371,6 +460,10 @@ export class OpenTofuEngine {
       outcomes: Object.fromEntries(params.approvedAddresses.map((address) => [address, 'not_started'])),
       diagnostics: [diagnostic],
     });
+    const projectState = params.auth.projectState?.(params.state);
+    if ((projectState && canonicalJsonSha256(projectState)) !== params.segment.projectStateDigest) {
+      return notStarted('The project state location or encryption key changed after review. Run hv_plan again.');
+    }
     if (!fs.existsSync(planFile) || !fs.existsSync(configFile)) return notStarted('The reviewed engine plan is no longer available. Re-run hv_plan.');
     if (fileDigest(planFile) !== params.segment.planDigest) return notStarted('The saved engine plan changed after review. Re-run hv_plan.');
     if (params.segment.engineVersion !== OPENTOFU_VERSION) return notStarted('The engine version changed since this plan. Re-run hv_plan.');
@@ -408,13 +501,27 @@ export class OpenTofuEngine {
         try { matches = params.verifySavedPlan(JSON.parse(shown.stdout)) === true; } catch { /* a failed review is a mismatch; its error may quote private values */ }
         if (!matches) return notStarted('The saved engine plan does not do what was reviewed. Nothing was applied. Re-run hv_plan.');
       }
-      backupState(paths, params.planId);
       const before = await this.run({ kind: 'show-state' }, prepared.directory, prepared.env, prepared.redact);
       const inStateBefore = before.exitCode === 0 && !before.truncated ? stateAddresses(before.stdout) : undefined;
+      recordStateWrite(paths, params.recordPriorStateDigest ? params.planId : undefined);
+      let settleAttempt: ReturnType<typeof startCreateAttempt> | undefined;
+      const guarded = params.guardCreateAddress;
+      if (guarded && parsed.changes.some(change => change.address === guarded && change.action === 'create')) {
+        try { settleAttempt = startCreateAttempt(paths.root, guarded, params.planId); }
+        catch { return notStarted('An earlier create may have allocated this resource. Verify its cloud identity and recover the saved setup before another create.'); }
+      }
       const applied = await this.run({ kind: 'apply', planFile: 'saved.tfplan' }, prepared.directory, prepared.env, prepared.redact);
       const outcomes = interpretApplyEvents(applied.stdout, params.approvedAddresses);
+      if (guarded) settleAttempt?.(applied, outcomes[guarded]);
       const diagnostics: string[] = [];
       const succeeded = applied.exitCode === 0 && !applied.interrupted;
+      const unsaved = path.join(prepared.directory, 'errored.tfstate');
+      if (projectState && fs.existsSync(unsaved)) {
+        const retained = path.join(paths.root, params.planId + '.errored.tfstate');
+        fs.copyFileSync(unsaved, retained);
+        fs.chmodSync(retained, PRIVATE_FILE_MODE);
+        diagnostics.push('OpenTofu could not save the cloud state. Its recovery state has been retained privately at ' + retained + '.');
+      }
       if (!succeeded) diagnostics.push(failure('apply', applied).error);
       // State is the engine's own record of what exists. Use it to settle addresses the event
       // stream left open (imports emit no completion event; interruptions lose events).
@@ -449,6 +556,16 @@ export class OpenTofuEngine {
       }
       if (Object.values(outcomes).includes('unknown') && networkInterruptedAddresses(applied.stdout).size) {
         diagnostics.unshift('The network connection dropped during the apply, for example because the computer went to sleep. Nothing was duplicated; run the same command again once the connection is stable.');
+      }
+      if (projectState && params.auth.afterProjectStateWrite) {
+        try {
+          const lineage = await projectStateLineage(this.options.binary, prepared);
+          if (lineage) params.auth.afterProjectStateWrite(params.state, lineage);
+          else throw new Error();
+        } catch {
+          for (const address of params.approvedAddresses) if (outcomes[address] === 'succeeded') outcomes[address] = 'unknown';
+          diagnostics.push('Project state could not be verified after apply. Check the versioned state and repository bindings.');
+        }
       }
       return { outcomes, diagnostics };
     } finally {

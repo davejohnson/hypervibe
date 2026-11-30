@@ -1,6 +1,4 @@
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
-import { applyOwnerEnrollment } from './owner-plan.js';
-import { applyOwnerVaultSetup } from './owner-vault-setup.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
@@ -830,13 +828,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
     if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };
   }
-  if (planScope === 'owner-enroll' || planScope === 'owner-vault') {
-    if (invalidSpec) return invalidSpec;
-    const apply = planScope === 'owner-enroll' ? applyOwnerEnrollment : applyOwnerVaultSetup;
-    const outcome = await apply(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] });
-    return outcome.kind === 'blocked' ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
-      : { kind: outcome.kind, envName: outcome.envName, result: outcome.result, actionScopedWarnings: [] };
-  }
   if (planScope === 'bucket-backups') {
     if (invalidSpec) return invalidSpec;
     const engine = cloudEngineFor(spec, envName);
@@ -859,7 +850,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
       : { ...outcome, actionScopedWarnings: [] };
   }
-  if (planScope === 'infrastructure-engine' || planScope === 'domain-registration') {
+  if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions });
@@ -894,11 +885,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
     && ctx.repos.components.findByEnvironmentId(environment.id).some(component =>
       component.id === bootstrapAction.metadata?.componentId
       && matchesDatabaseBootstrapObservationOrCleanup(component.bindings, bootstrapAction));
-  if (invalidSpec && !observationOrCleanup && planScope !== 'credentials') return invalidSpec;
+  if (invalidSpec && !observationOrCleanup && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
   // These exceptions depend on the validated persisted scope and, for retained
   // tasks, its exact acknowledged execution. User-supplied scope labels cannot
   // authorize infrastructure through the credential/recovery executor.
-  if (isEngineManaged(spec.environments[envName]) && planScope !== 'credentials' && !observationOrCleanup) {
+  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository' && planScope !== 'credentials' && !observationOrCleanup) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudrun',
       reason: 'Cloud Run infrastructure requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
   }
@@ -948,7 +939,16 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const rawEnvironmentSpec = spec.environments[envName];
   const envSpec = rawEnvironmentSpec && planScope === 'backup-provisioning'
     ? withBackupStorageDefaults(rawEnvironmentSpec) : rawEnvironmentSpec;
-  if (!envSpec) {
+  if (planScope === 'repository' || !envSpec) {
+    if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id
+      || !environment || loaded.run.environmentId !== environment.id || !shouldPlanGitHubInfrastructure(spec, envName))) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
+        reason: 'Repository changes require a saved plan for this project and its canonical GitHub environment.' }] };
+    }
+    if (planScope === 'repository' && Array.isArray(loaded.document.reviewBlockers) && loaded.document.reviewBlockers.length) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
+        reason: 'Resolve the blockers in the saved repository review and run hv_plan scope="repository" again.' }] };
+    }
     if (secretsOnly) return { kind: 'env_missing', envName };
     return shouldPlanGitHubInfrastructure(spec, envName)
       || shouldPlanGitHubDelegatedSecrets(spec, envName)

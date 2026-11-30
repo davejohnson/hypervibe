@@ -71,6 +71,8 @@ Cloud infrastructure plans show `accessReview` alongside their actions. It lists
 
 ## Scheduled runtime observation
 
+New GitHub Actions projects request 15-minute runtime observation for each supported cloud environment through `projectCare.runtimeObservation`. The project setup resolves the repository’s default branch from its clone or connected GitHub account. When branch discovery is unavailable, connect GitHub and run `hv_spec` with an empty spec patch to retry. The infrastructure plan shows the exact cloud resources and access before apply. Set this project preference to false to skip automatic setup on future environments.
+
 For an existing Cloud Run, AWS ECS or Azure Container Apps environment, set
 `environments.<environment>.runtimeObservation` through `hv_spec`. This example
 selects a repository whose default branch is `main`.

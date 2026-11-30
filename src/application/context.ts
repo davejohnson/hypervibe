@@ -8,6 +8,8 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
+import { hasPrivateEngineProject } from '../adapters/engine/opentofu/workspace.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
@@ -17,7 +19,13 @@ import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { mergeRepoPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
-import { currentWorkspaceDirectories, isReadOnlyWorkspace, selectWorkspaceDirectory } from '../lib/workspace-context.js';
+import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
+
+interface ProjectResolutionOptions {
+  project?: string;
+  /** True requires recorded state. 'existing' also allows a new checkout to initialize its local project and bindings. */
+  readOnly?: boolean | 'existing';
+}
 
 export interface Repos {
   projects: ProjectRepository;
@@ -40,10 +48,10 @@ export interface CommandContext {
   adapterFactory: typeof adapterFactory;
 
   /** Resolve by name/id, repository identity of the active interface workspace, or CLI single-project fallback. */
-  resolveProject(opts?: { project?: string; readOnly?: boolean }): Project | null;
+  resolveProject(opts?: ProjectResolutionOptions): Project | null;
 
   /** Like resolveProject but throws HvError(NOT_FOUND | AMBIGUOUS_PROJECT). */
-  resolveProjectOrThrow(opts?: { project?: string; readOnly?: boolean }): Project;
+  resolveProjectOrThrow(opts?: ProjectResolutionOptions): Project;
 
   /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
@@ -73,6 +81,23 @@ export function createCommandContext(): CommandContext {
     let bindings;
     try {
       bindings = readRepoBindingsFile(projectName, startDir);
+      if (bindings && Object.values(bindings.document.environments).some(entry => entry.platformBindings.projectState !== undefined)) {
+        const repository = parseGitHubRepoFromRemote(detectGitRemoteUrl(startDir) ?? undefined)?.toLowerCase();
+        const project = repos.projects.findByName(projectName);
+        const seen = new Set<string>();
+        for (const [name, entry] of Object.entries(bindings.document.environments)) {
+          if (entry.platformBindings.projectState === undefined) continue;
+          const identity = projectStateBindingSchema.parse(entry.platformBindings.projectState);
+          if (identity.repository !== repository) throw new Error('Project state bindings must identify this checkout’s Git remote.');
+          const existing = project && repos.environments.findByProjectAndName(project.id, name);
+          if (seen.has(identity.environment) || project && (identity.project !== project.id ||
+            identity.repository !== parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase()) ||
+            (existing ? existing.id !== identity.environment : repos.environments.findById(identity.environment))) {
+            throw new Error('The shared cloud state belongs to a different recorded repository or environment.');
+          }
+          seen.add(identity.environment);
+        }
+      }
     } catch (error) {
       throw new HvError(
         'VALIDATION',
@@ -136,7 +161,7 @@ export function createCommandContext(): CommandContext {
     for (const save of take) save();
   };
 
-  const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly = false): Project | null => {
+  const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly: ProjectResolutionOptions['readOnly'] = false): Project | null => {
     let repoSpec;
     try {
       repoSpec = readRepoSpecFile(startDir);
@@ -165,20 +190,31 @@ export function createCommandContext(): CommandContext {
       const project = gitRemoteUrl && existing.gitRemoteUrl !== gitRemoteUrl
         ? repos.projects.update(existing.id, { gitRemoteUrl }) ?? existing
         : existing;
-      hydrateRepoBindings(project, repoBindings, readOnly);
+      hydrateRepoBindings(project, repoBindings, Boolean(readOnly));
       return project;
     }
-    if (readOnly) {
+    if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
         hint: 'Initialize the intended project through the reviewed spec workflow before read-only inspection. Preview will not create it or select another project.',
       });
     }
 
+    const identities = Object.values(repoBindings?.document.environments ?? {})
+      .flatMap(entry => entry.platformBindings.projectState === undefined ? [] : [projectStateBindingSchema.parse(entry.platformBindings.projectState)]);
+    const ids = new Set(identities.map(identity => identity.project));
+    const [sharedId] = ids;
+    if (ids.size > 1 || identities.some(identity => identity.repository !== parseGitHubRepoFromRemote(gitRemoteUrl)?.toLowerCase())
+      || sharedId && repos.projects.findById(sharedId)) {
+      throw new HvError('VALIDATION', 'The shared cloud state belongs to a different recorded project.');
+    }
+    if (sharedId && identities.some(identity => hasPrivateEngineProject(identity.store.provider, sharedId))) {
+      throw new HvError('VALIDATION', 'Private engine files already use this project ID on this installation. Recover its existing project record before connecting the repository.');
+    }
     const project = repos.projects.create({
       name: repoSpec.spec.project,
       defaultPlatform: firstHostingProvider(repoSpec.spec),
       ...(gitRemoteUrl ? { gitRemoteUrl } : {}),
-    });
+    }, sharedId);
     hydrateRepoBindings(project, repoBindings);
     return project;
   };
@@ -222,9 +258,9 @@ export function createCommandContext(): CommandContext {
     return { selected, ambiguous: selected ? [] : candidates };
   };
 
-  const resolve = (opts?: { project?: string; readOnly?: boolean }): Project | null => {
+  const resolve = (opts?: ProjectResolutionOptions): Project | null => {
     const ref = opts?.project?.trim();
-    const readOnly = opts?.readOnly === true || isReadOnlyWorkspace();
+    const readOnly = opts?.readOnly ?? false;
     if (!ref) {
       const resolved = new Map<string, { project: Project; startDir: string }>();
       let repositoryIdentityFound = false;
@@ -247,21 +283,21 @@ export function createCommandContext(): CommandContext {
       }
       if (resolved.size === 1) {
         const selection = [...resolved.values()][0]!;
-        return hydrateAndReturn(selection.project, selection.startDir, readOnly);
+        return hydrateAndReturn(selection.project, selection.startDir, Boolean(readOnly));
       }
       if (resolved.size > 1 || repositoryIdentityFound || currentWorkspaceDirectories() !== undefined) {
         // Client workspace roots and repository identities are stronger than
         // the legacy single-project fallback. Never select unrelated state.
         return null;
       }
-      return hydrateAndReturn(resolveProject({}), undefined, readOnly);
+      return hydrateAndReturn(resolveProject({}), undefined, Boolean(readOnly));
     }
     // Accept either a project id or name in one field.
     const stored = repos.projects.findById(ref) ?? repos.projects.findByName(ref);
     if (stored) {
       const matchingDirectory = workspaceDirectories()
         .find((startDir) => workspaceMatchesProject(stored, startDir));
-      return hydrateAndReturn(stored, matchingDirectory, readOnly);
+      return hydrateAndReturn(stored, matchingDirectory, Boolean(readOnly));
     }
     for (const startDir of workspaceDirectories()) {
       const repoBacked = resolveRepoBackedProject(ref, startDir, readOnly);

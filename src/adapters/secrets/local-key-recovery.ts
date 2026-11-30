@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { lstatSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 
-const restore = 'Restore the original .secret-key from its private backup or supply the original HYPERVIBE_SECRET_KEY before continuing.';
+const restore = 'Restore the original .secret-key or supply the original HYPERVIBE_SECRET_KEY before continuing.';
 
 /** Only the four identity directories below engine/ contain durable OpenTofu partitions. */
 function engineNeedsKey(directory: string, depth = 0): boolean {
@@ -27,7 +27,7 @@ function databaseNeedsKey(file: string): boolean {
   const db = new Database(file, { readonly: true, fileMustExist: true });
   try {
     const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
-    for (const table of ['connections', 'integration_keys', 'project_owner_derivations', 'project_owner_journals']) {
+    for (const table of ['connections', 'integration_keys', 'project_owner_derivations']) {
       if (hasTable.get(table) && db.prepare('SELECT 1 FROM ' + table + ' LIMIT 1').get()) return true;
     }
     for (const [table, column] of [['components', 'bindings'], ['environments', 'platform_bindings'], ['runs', 'plan']]) {

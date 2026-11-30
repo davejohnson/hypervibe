@@ -16,14 +16,20 @@ the distributed user workflow lives in
 
 Backup coverage reports every persistent database, declared or retained service mount, and object bucket through the shared provider contract. Ordinary planning and deployment must not require backup setup, an archive bucket, a completed recovery point or a tested restore. Use explicit `hv_plan scope="backups"` with daily intent for separately reviewed backup work; only that scope may propose a derived archive, and provisioning still requires exact billable-action confirmation. Omitted backup intent means unmanaged, not that provider snapshots are disabled. Preserve stronger native schedules, retention and PITR; an explicit exclusion never disables or deletes existing provider protection. Keep policy configuration, an available recovery point and a tested restore separate, and report unsupported or unknown coverage instead of treating versioning, replication or an empty action list as a backup. Read-only coverage defaults do not rewrite legacy deployment hashes; an outstanding explicit checkpoint retains its isolated priority.
 
+New cloud projects with project care enabled request native protection for each eligible PostgreSQL
+database and application bucket. Existing projects enroll by choice. Keep the cloud defaults compatible
+with ordinary engine validation and billing approval. Report freshness through `hv_status` and use the
+dedicated backup scope for bucket setup. The three engines currently lack a scheduler and executor for
+isolated application restore drills. Surface this gap alongside the recovery points.
+
 An environment may explicitly request cloud-managed PostgreSQL backups with
 `database.automatedBackups: true`. A change to the database's backup switch
 requires an infrastructure plan and exact action confirmation. Preserve the
-provider's retention, recovery settings and shared-server ownership. At a
-guided cutover, accepting these backups in place of the source's database-only
-daily program requires fresh evidence for the destination database and a review
-that explains the change in independent copies and restore tests. Require
-separate recovery coverage for each protected bucket, volume or retained database.
+provider's retention, recovery settings and shared-server ownership. The
+destination's database and bucket settings govern ongoing backups after a
+Railway-to-Google Cloud migration. Cutover admission is independent of
+scheduled backup configuration, health and completion. Traffic moves only
+after the final copy from the paused source has been verified.
 
 Create each bucket's backup archive on the environment's hosting provider. Plan a
 separate Cloud Storage bucket on Google Cloud, an S3 bucket on AWS, or a Blob
@@ -79,12 +85,16 @@ traffic restores workload settings, not writes made elsewhere. Preserve the
 [maintenance and data-move boundaries](../data-migration.md), including explicit
 unsupported capabilities and unknown cleanup outcomes.
 
-## Moving private management records to another machine
+## Using an existing project from another computer
 
-Projects can opt in with `ownerState.enabled`. Review `hv_plan scope="owner-state"` on the machine with the original records. A new vault requires its own approved infrastructure plan and provider verification. A separate enrollment approval names the cloud account and the private records that will be stored there. Unchanged projects continue using their original private local engine.
+Clone the repository and connect GitHub and the project’s cloud account.
+The committed `.hypervibe/spec.json` describes the desired infrastructure.
+The committed `.hypervibe/bindings.json` identifies the resources Hypervibe manages.
+Private credentials are stored separately.
 
-The recovery locator in `.hypervibe/owner.json` contains cloud addresses and the repository’s numeric identity. Commit it with the project. An authorized operator can also select the repository, project and cloud scope through `ownerTarget`, or the exact vault through `ownerVault`, from an empty installation. Use `hv_status scope="owner-state"` to inspect the recorded services and releases. Use `hv_plan scope="owner-state" intent="restore"` and approve the saved restore action to recover or refresh that private workspace. Reconnect provider and repository access on the device, verify health and create a fresh plan before changing the environment. Saved binary plans and approvals stay with their issuing device.
-
-Each project uses a versioned vault in the hosting cloud. Google Cloud and AWS use OpenTofu's encrypted native backends. Azure uses Blob ETags to serialize writes and Key Vault to wrap encryption keys under the signed-in owner. A writer must prove both a reservation and permission to start before invoking a mutation. A replacement can release a reviewed reservation that never started. If a command started and its outcome is unknown, preserve its lease until the provider outcome and private records can be reconciled. A stale device can refresh when its local records still match its preceding checkpoint. Divergent private state requires investigation.
-
-The automated transfer exercise uses two independent private directories and a real OpenTofu resource with the original machine offline. Verification against live AWS, Google Cloud and Azure accounts is still required for those recovery paths.
+Earlier versions could archive Hypervibe’s local records in the project’s cloud.
+Hypervibe ignores the old `ownerState.enabled` setting and `.hypervibe/owner.json`
+locator when opening those projects. Any previously created archive and encryption
+key stay in the cloud account and may continue to incur charges. The old locator
+identifies them if you need to review those resources. Database and bucket backups
+for the app follow the environment’s backup settings.

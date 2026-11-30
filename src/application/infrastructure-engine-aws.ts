@@ -13,6 +13,10 @@ import { commonEngineProblems, environmentProfile, type EnvironmentProfile } fro
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
+import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { recordProjectStateLineage } from './project-management-state.js';
+import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import fs from 'fs';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { execFileSync } from 'child_process';
@@ -89,7 +93,7 @@ export interface AwsEngineBinding {
 
 export interface AwsEngineContext {
   observerRepository?: ObserverRepository;
-  connection: AwsEngineCredentials;
+  connection: Pick<AwsEngineCredentials, 'accountId' | 'region'>;
   auth: EngineAuthentication;
   environment: Environment;
   state: EngineStateIdentity;
@@ -145,30 +149,50 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
 export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
-  Pick<AwsEngineContext, 'connection' | 'environment'> | { blocked: string; placement?: true } {
-  const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
-  const stored = new ConnectionRepository().findBestVerifiedMatch('aws', repository);
-  if (!stored) return { blocked: 'This project has no AWS access yet. Run hv_connections provider="aws" action="connect" (one sign-in).' };
-  const parsed = AwsEngineCredentialsSchema.safeParse(getSecretStore().decryptObject(stored.credentialsEncrypted));
-  if (!parsed.success) return { blocked: 'The AWS connection is not Hypervibe\'s deploy access. Run hv_connections provider="aws" action="connect" again.' };
+  (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
+  const remote = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined);
+  const repository = remote?.toLowerCase();
+  const stored = new ConnectionRepository().findBestVerifiedMatch('aws', remote ?? project.name);
+  const local = stored && AwsEngineCredentialsSchema.safeParse(getSecretStore().decryptObject(stored.credentialsEncrypted));
+  if (local && !local.success) return { blocked: 'The AWS connection is invalid. Reconnect AWS access for this project.' };
   const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName)
     ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
   const desired = spec?.environments[environmentName];
   const bindings = environment.platformBindings;
   const native = awsBinding(environment);
   const savedRegion = bindings.provider === 'aws' ? bindings.environmentId : undefined;
-  const region = desired?.hosting.region ?? savedRegion ?? native.database?.region ?? native.finalSnapshot?.region ?? parsed.data.region;
-  const connection = AwsEngineCredentialsSchema.safeParse({ ...parsed.data, region });
+  const regionHint = desired?.hosting.region ?? savedRegion ?? native.database?.region ?? native.finalSnapshot?.region;
+  const parse = (value: unknown) => projectStateBindingSchema.parse(value);
+  let shared = bindings.projectState === undefined ? undefined : parse(bindings.projectState);
+  // A second environment can join the same account and region before it has its own binding.
+  if (!shared && desired?.hosting.managementState === 'project') {
+    const siblings = ctx.repos.environments.findByProjectId(project.id).filter(e => e.platformBindings.projectState !== undefined)
+      .map(e => parse(e.platformBindings.projectState)).filter(b => b.stage === 'active' && b.repository === repository && b.store.provider === 'aws' &&
+        (!local || b.store.account === local.data.accountId) && (!regionHint || b.store.region === regionHint));
+    if (new Set(siblings.map(b => b.store.provider === 'aws' && b.store.bucket)).size > 1) return { blocked: 'Specify the region of the AWS project state to use for this environment.' };
+    shared = siblings[0];
+  }
+  const store = shared?.store;
+  if (shared && (store?.provider !== 'aws' || shared.repository !== repository || shared.project !== project.id ||
+    bindings.projectState !== undefined && shared.environment !== environment.id || local && store.account !== local.data.accountId)) {
+    return { blocked: 'The project state differs from this repository or AWS account.', placement: true };
+  }
+  const accountId = store?.provider === 'aws' ? store.account : local?.data.accountId;
+  const region = regionHint ?? (store?.provider === 'aws' ? store.region : local?.data.region);
+  if (!accountId) return { blocked: 'This project has no AWS access yet. Run hv_connections provider="aws" action="connect" (one sign-in).' };
   const conflict = (blocked: string) => ({ blocked, placement: true as const });
-  if (!connection.success) return conflict('The AWS target region is missing or invalid.');
+  if (typeof region !== 'string' || !AwsEngineCredentialsSchema.shape.region.safeParse(region).success) return conflict('The AWS target region is missing or invalid.');
+  if (store?.provider === 'aws' && (store.region !== region || store.bucket !== awsProjectStateBucket(repository!, project.name, accountId, region))) {
+    return conflict('The repository named a different AWS project state store or region.');
+  }
   if ((bindings.provider && bindings.provider !== 'aws') ||
-      (bindings.provider === 'aws' && (bindings.projectId !== parsed.data.accountId || !savedRegion || savedRegion !== region)) ||
-      (native.database && (native.database.accountId !== parsed.data.accountId || native.database.region !== region ||
-        !native.database.clusterArn?.startsWith(`arn:aws:rds:${region}:${parsed.data.accountId}:cluster:`))) ||
+      (bindings.provider === 'aws' && (bindings.projectId !== accountId || !savedRegion || savedRegion !== region)) ||
+      (native.database && (native.database.accountId !== accountId || native.database.region !== region ||
+        !native.database.clusterArn?.startsWith(`arn:aws:rds:${region}:${accountId}:cluster:`))) ||
       (native.finalSnapshot && native.finalSnapshot.region !== region)) {
     return conflict('The reviewed AWS account or region conflicts with the saved environment scope. Migrate the environment to change its placement.');
   }
-  if (native.imageUri && !native.imageUri.startsWith(`${parsed.data.accountId}.dkr.ecr.${region}.amazonaws.com/`)) {
+  if (native.imageUri && !native.imageUri.startsWith(`${accountId}.dkr.ecr.${region}.amazonaws.com/`)) {
     return conflict('The saved AWS image belongs to a different account or region. Review the existing placement before continuing.');
   }
   for (const [name, storage] of Object.entries(desired?.storage ?? {})) {
@@ -178,13 +202,14 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
     for (const name of awsSharedDatabaseEnvironments(spec)) {
       const sibling = ctx.repos.environments.findByProjectAndName(project.id, name);
       const existing = sibling ? awsBinding(sibling).database : undefined;
-      const siblingRegion = spec.environments[name]!.hosting.region ?? existing?.region ?? parsed.data.region;
-      if (siblingRegion !== region || existing && (existing.accountId !== parsed.data.accountId || existing.region !== region)) {
+      const siblingRegion: string = spec.environments[name]!.hosting.region ?? existing?.region ?? local?.data.region ?? region;
+      if (siblingRegion !== region || existing && (existing.accountId !== accountId || existing.region !== region)) {
         return conflict(`AWS testing environments share a database cluster. ${name} and ${environmentName} must use the same account and region.`);
       }
     }
   }
-  return { connection: connection.data, environment };
+  const access = store?.provider === 'aws' ? { bucket: store.bucket, repository: repository! } : { credentials: { ...local!.data, region } };
+  return { connection: { accountId, region }, access, environment };
 }
 
 export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
@@ -192,7 +217,13 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
   if ('blocked' in target) return target;
   const { connection, environment } = target;
   let auth: EngineAuthentication;
-  try { auth = await awsEngineAuthentication(connection, undefined, signal); } catch (error) {
+  try {
+    if ('bucket' in target.access) {
+      const operator = await awsProjectOperatorAuthentication(connection.accountId, connection.region, target.access.bucket, project.name, target.access.repository, signal);
+      if ('blocked' in operator) return operator;
+      auth = operator;
+    } else auth = await awsEngineAuthentication(target.access.credentials, undefined, signal);
+  } catch (error) {
     return { blocked: `Hypervibe could not use its AWS deploy role: ${error instanceof Error ? error.name : String(error)}.` };
   }
   const legacyNames = awsLegacyNames(environment, awsStateExists(project.id, environment.id));
@@ -200,7 +231,7 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
   const sharedPrefix = `hv-${project.name}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 21).replace(/-+$/, '') + '-shared';
   const databaseName = `app_${awsKey(environmentName)}`.slice(0, 40).replace(/_+$/, '');
   return {
-    connection, auth, environment, prefix, legacyNames,
+    connection, auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'aws', account: connection.accountId, region: connection.region }, project.name, recordProjectStateLineage(ctx, environment.id)), environment, prefix, legacyNames,
     shared: {
       prefix: sharedPrefix, clusterIdentifier: `${sharedPrefix}-postgres`,
       clusterArn: awsSharedClusterArn({ accountId: connection.accountId, region: connection.region, prefix: sharedPrefix }),

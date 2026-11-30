@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import {
   cacheSpecSchema,
+  currentProjectSpecSchema,
   collaborationSpecSchema,
   deploySpecSchema,
   domainRegistrationSpecSchema,
@@ -34,6 +35,25 @@ describe('desired-state object strictness', () => {
   ] as const)('rejects unknown %s fields', (_name, schema, value, key) => {
     expectUnknownKeyRejected(schema.safeParse(value), key);
   });
+
+  it.each([['aws', 's3'], ['cloudrun', 'gcs'], ['azure', 'azureblob']])(
+    'reads an older %s project and keeps its database and bucket backups enabled',
+    (provider, bucketProvider) => {
+      const saved = {
+        version: 1, project: 'sample', ownerState: { enabled: true },
+        environments: { production: {
+          hosting: { provider }, database: { automatedBackups: true },
+          storage: { files: { provider: bucketProvider, type: 'bucket', injectInto: [], region: 'us-west-2', automatedBackups: true } },
+        } },
+      };
+      const project = projectSpecSchema.parse(saved);
+      expect(project).not.toHaveProperty('ownerState');
+      expect(project.environments.production.database?.automatedBackups).toBe(true);
+      expect(project.environments.production.storage?.files.automatedBackups).toBe(true);
+      expect(saved.ownerState).toEqual({ enabled: true });
+      expectUnknownKeyRejected(currentProjectSpecSchema.safeParse(saved), 'ownerState');
+    },
+  );
 
   it('rejects unknown project, environment, and hosting fields', () => {
     const base = {

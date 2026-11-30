@@ -28,7 +28,7 @@ function legacyGitHubNeedsActions(spec: ProjectSpec): boolean {
       && Boolean(secret.githubActions?.repository || secret.githubActions?.environments.length)
     ))
     || Boolean(github && (
-      Object.keys(github.actions).length > 0
+      github.backlogReview || Object.keys(github.actions).length > 0
       || Object.keys(github.externalWorkflows).length > 0
     ))
     || Object.values(spec.environments).some((environment) => Boolean(

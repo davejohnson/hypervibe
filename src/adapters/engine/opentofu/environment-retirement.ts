@@ -18,7 +18,7 @@ function declaration(config: EngineConfiguration, address: string): Attributes |
   }
 }
 
-function eligible(proof: AppliedEngineDeclaration, scope: EngineRetirementScope) {
+export function eligible(proof: AppliedEngineDeclaration, scope: EngineRetirementScope) {
   if (proof.kind !== 'service') return false;
   const [type, key] = proof.address.split('.');
   if (scope.provider === 'aws' && !type?.startsWith('aws_')) return false;
@@ -35,7 +35,7 @@ function eligible(proof: AppliedEngineDeclaration, scope: EngineRetirementScope)
 }
 
 /** Check literal native identifiers as well as references whose physical name is in the reviewed graph. */
-function matchesNative(address: string, config: EngineConfiguration, block: Attributes, before: Attributes, state: EngineStateIdentity, scope: EngineRetirementScope, priorValues: Map<string, Attributes>) {
+export function matchesNative(address: string, config: EngineConfiguration, block: Attributes, before: Attributes, state: EngineStateIdentity, scope: EngineRetirementScope, priorValues: Map<string, Attributes>) {
   const tags = { ...object(before.tags_all), ...object(before.tags) };
   if (tags['managed-by'] !== undefined && tags['managed-by'] !== 'hypervibe') return false;
   if (tags['hv-environment'] !== undefined && tags['hv-environment'] !== state.environmentId.toLowerCase()) return false;

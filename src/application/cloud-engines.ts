@@ -1,4 +1,3 @@
-import type { PrepareOwnerVault } from './owner-vault-setup.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
 import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
 import type { SpendReview } from '../domain/plan/billing-read.contract.js';
@@ -82,11 +81,11 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
-  prepareOwnerVault?: PrepareOwnerVault;
   costReview(environment: EnvironmentSpec, environmentName: string): EnvironmentCostReview;
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
   readSpend?(context: SpendContext): Promise<BillingReport>;
+  projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
@@ -128,7 +127,6 @@ export interface CloudEngine {
 // Engine modules load on first use: they import shared code from each other's
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
-  prepareOwnerVault: async (...args) => (await import('./google-owner-vault-setup.js')).prepareGoogleOwnerVault(...args),
   costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
@@ -140,6 +138,7 @@ const gcp: CloudEngine = {
   planBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).planGcpBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).applyGcpBucketBackups(ctx, params),
   observeBucketBackup: async (...params) => (await import('./gcp-bucket-backups.js')).observeGcpBucketBackups(...params),
+  projectManagement: async (...args) => (await import('./gcp-project-management.js')).prepareGoogleProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine.js')).planGcpInfrastructureEngine(ctx, params),
   planTeardown: async (ctx, params) => (await import('./infrastructure-engine.js')).planGcpTeardown(ctx, params),
   planSharedDatabaseRemoval: async (ctx, params) => (await import('./gcp-shared-database-removal.js')).planGcpSharedDatabaseRemoval(ctx, params),
@@ -156,7 +155,6 @@ const gcp: CloudEngine = {
 };
 
 const aws: CloudEngine = {
-  prepareOwnerVault: async (...args) => (await import('./aws-owner-vault-setup.js')).prepareAwsOwnerVault(...args),
   costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
   statelessRestore: {
@@ -172,6 +170,7 @@ const aws: CloudEngine = {
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
   ciWorkflow: async (root, binding) => (await import('./engine-ci-workflow.js')).writeEngineCiWorkflow(root, binding),
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/aws/aws-ci-release.js')).createAwsCiReleaseTarget(binding, context, spec),
+  projectManagement: async (...args) => (await import('./aws-project-management.js')).prepareAwsProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
   readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
   planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
@@ -194,7 +193,6 @@ const aws: CloudEngine = {
 };
 
 const azure: CloudEngine = {
-  prepareOwnerVault: async (...args) => (await import('./azure-owner-vault-setup.js')).prepareAzureOwnerVault(...args),
   costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
@@ -203,6 +201,7 @@ const azure: CloudEngine = {
   observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
   ciWorkflow: async (root, binding) => (await import('./engine-ci-workflow.js')).writeEngineCiWorkflow(root, binding),
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/azure/azure-ci-release.js')).createAzureCiReleaseTarget(binding, context, spec),
+  projectManagement: async (...args) => (await import('./azure-project-management.js')).prepareAzureProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureInfrastructureEngine(ctx, params),
   planTeardown: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
   apply: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).applyAzureInfrastructureEngine(ctx, params),

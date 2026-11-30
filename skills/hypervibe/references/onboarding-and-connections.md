@@ -192,3 +192,7 @@ scope. Shared storage connections may reuse compatible cloud authority through
 Hypervibe, but control-plane access never authorizes copying that credential
 into a workload. Let the lifecycle establish supported workload identities and
 explicit grants.
+
+## Repository maintenance for new GitHub projects
+
+When `hv_spec` enables repository maintenance, run `hv_plan scope="repository"` for the project. Read the proposed changes, apply the approved plan and follow the returned repository pull request. Its default-branch merge starts the generated schedules. This step uses the GitHub connection and applies independently of the AWS, Azure or Google Cloud infrastructure plan. The project’s GitHub settings select eligible security protections, patch updates, branch cleanup and the daily backlog review. General PR reviews are opt-in.

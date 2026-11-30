@@ -1,3 +1,5 @@
+import { projectStateReviewSchema } from '../spec/project-engine-state.js';
+import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
@@ -245,6 +247,7 @@ export const planRunDocumentSchema = z.object({
   /** Omitted by plans created before scoped planning; those remain full plans. */
   scope: z.enum([
     'full',
+    'repository',
     'secrets',
     'credentials',
     'api-policy',
@@ -264,11 +267,10 @@ export const planRunDocumentSchema = z.object({
     'backup-readiness',
     'backup-program-publication',
     'bucket-backups',
-    'owner-enroll',
-    'owner-vault',
     'managed-ci-publication',
     'managed-ci-credentials',
     'infrastructure-engine',
+    'project-engine-state',
     'domain-handoff',
     'dns-engine',
     'domain-adoption',
@@ -303,6 +305,16 @@ export const planRunDocumentSchema = z.object({
     delegatedSecretVarsEncrypted: z.string().optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  if (document.scope === 'repository') {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewBlockers'];
+    const invalidAction = document.actions.some(action => action.resource.kind !== 'repo' || action.resource.provider !== 'github'
+      || action.resource.name !== action.metadata?.repository
+      || !(isGitHubInfrastructureAction(action) || isGitHubNativeSettingAction(action))
+      || (action.type !== 'noop' && !['github.infrastructure.sync', 'github.setting.sync'].includes(resolvePlanActionAuthority(action)?.capability ?? '')));
+    if (invalidAction || Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null) {
+      ctx.addIssue({ code: 'custom', message: 'A repository plan may contain only GitHub file publication and native repository settings.' });
+    }
+  }
   if (document.scope === 'spend') {
     const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
     if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
@@ -316,16 +328,8 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A paid billing report requires its own spend plan.' });
   }
   const bucketBackup = (document.engine as { bucketBackup?: unknown } | undefined)?.bucketBackup;
-  if (document.scope === 'owner-enroll' || document.scope === 'owner-vault') {
-    const stage = document.engine as Record<string, unknown> | undefined;
-    const expected = document.scope === 'owner-enroll' ? 'ownerEnrollment' : 'ownerVault';
-    if (!stage || Object.keys(stage).length !== 1 || !Object.hasOwn(stage, expected) || document.overrides || document.dns ||
-      !document.actions.length || document.actions.some(action => !action.id.startsWith('owner-state:') || !action.verified
-        || (action.type !== 'noop' && action.requiresConfirm !== true))) ctx.addIssue({ code: 'custom', message: 'Owner state requires its isolated, exactly reviewed actions.' });
-    return;
-  }
   if (document.actions.some(action => action.id.startsWith('owner-state:')) || (document.engine as Record<string, unknown> | undefined)?.ownerEnrollment
-    || (document.engine as Record<string, unknown> | undefined)?.ownerVault) ctx.addIssue({ code: 'custom', message: 'Owner journal actions require a separate plan.' });
+    || (document.engine as Record<string, unknown> | undefined)?.ownerVault) ctx.addIssue({ code: 'custom', message: 'This saved workspace backup action is no longer supported.' });
   if (document.scope === 'bucket-backups') {
     if (!validBucketBackupActions(bucketBackup, document.actions) || document.dns || document.overrides || document.inputRequired?.length
       || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.observedFingerprint !== null) {
@@ -422,6 +426,22 @@ export const planRunDocumentSchema = z.object({
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
+  const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
+  if (document.scope === 'project-engine-state') {
+    const review = projectStateReviewSchema.safeParse(management).data;
+    const action = document.actions[0];
+    const segment = action && engineSegmentOf(action);
+    const exact = action && review && document.actions.length === 1 && action.requiresConfirm === true && action.verified === true && action.resource.kind === 'storage'
+      && (review.step !== 'setup' ? action.id === 'project-state:' + review.step && action.type === 'update' && !segment
+        : review.setupPlanId && (action.id === 'project-state:bind' && action.type === 'update' && !segment
+          || action.id === 'project-state:setup' && action.type === 'create' && action.billable === true && segment?.id === 'opentofu:' + review.setupPlanId));
+    if (!exact || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
+      ctx.addIssue({ code: 'custom', message: 'Project state requires its exact reviewed setup or transfer action.' });
+    return;
+  }
+  if (management !== undefined || document.actions.some(a => a.id.startsWith('project-state:'))) {
+    ctx.addIssue({ code: 'custom', message: 'Project state setup and transfer require their own review.' });
+  }
   if (document.scope === 'infrastructure-engine') {
     const engine = (document as { engine?: { planId?: unknown } }).engine;
     if (typeof engine?.planId !== 'string' || document.overrides || document.inputRequired?.length || document.sourceCommitSha
@@ -975,6 +995,7 @@ export class ConvergeExecutor {
   loadPlan(planRunId: string): { run: Run; document: PlanRunDocument } | { error: string } {
     const run = this.runRepo.findById(planRunId);
     if (!run) return { error: `Plan ${planRunId} not found. Run hv_plan first.` };
+    if (run.type === 'plan' && run.status === 'cancelled') return { error: `Plan ${planRunId} was cancelled. Run hv_plan again.` };
     const parsed = planRunDocumentSchema.safeParse(run.plan);
     if (run.type !== 'plan' || !parsed.success) {
       return { error: `Run ${planRunId} is not a valid persisted hv_plan. Re-run hv_plan.` };

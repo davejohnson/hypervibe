@@ -96,7 +96,20 @@ export interface EngineConfiguration {
 }
 
 /** Process environment for the engine plus the exact secret values to redact. */
+/** Runtime-only, resolved from the approved project store and this operator's cloud connection. */
+export interface ProjectEngineState {
+  lineage?: string;
+  backend: Record<string, Record<string, string | boolean | string[]>>;
+  /** OpenTofu's encryption configuration. A production backend uses a native cloud key. */
+  encryption: string;
+}
+
 export interface EngineAuthentication {
+  /** Supply separate credentials for the remote state and the workload provider in this process only. */
+  projectSession?: (backend: ProjectEngineState['backend'], configuration: EngineConfiguration) =>
+    { env: Record<string, string>; configuration: EngineConfiguration };
+  afterProjectStateWrite?: (identity: EngineStateIdentity, lineage: string) => void;
+  projectState?: (identity: EngineStateIdentity) => ProjectEngineState | undefined;
   env: Record<string, string>;
   /** Exact secret values that must be scrubbed from every engine output. */
   redact: string[];
@@ -135,6 +148,8 @@ export interface EngineActionSegment {
   planDigest: string;
   /** sha256 of the generated configuration files. */
   configurationDigest: string;
+  /** Binds a saved plan to the exact project backend and key. Absent on local-state plans. */
+  projectStateDigest?: string;
   engineVersion: string;
   providerVersions: Record<string, string>;
   /** Engine addresses this PlanAction authorizes. */

@@ -189,17 +189,21 @@ database is refused; the copy's own check is its proof. Historical receipts
 record what matched at the time of the copy. Report these limits before
 requesting a maintenance window.
 
+New AWS, Azure and Google Cloud projects use `projectCare` to request native data protection and 15-minute runtime observation for supported resources. Review the regular infrastructure plan for native database backups and monitoring. Review application-bucket archives separately with `hv_plan scope="backups"`. Use `hv_status` to check the latest recovery-point evidence per resource. Report unknown freshness and unsupported isolated restore drills explicitly. When GitHub branch discovery was deferred, connect the repository and retry `hv_spec` with an empty patch.
+
 For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
 `database.automatedBackups: true` and review the environment's infrastructure
-plan. If only the database needs protection, a Railway-to-Google cutover can
-accept this setting after checking the actual Cloud SQL database. Explain that
-the destination gets native backups without an independent database copy or
-Hypervibe restore tests. For uploaded files, set `automatedBackups: true` on
-each application storage entry and review `hv_plan scope="backups"`. A
-completed daily copy protects that bucket. Keep the old archive for its
-earlier dates. Volumes and retained databases still need coverage. Preserve required staging
-promotion. When `needs_cutover_approval` returns a `backupReviewId`, pass it
-with `confirmCutover: true` after the user approves those steps.
+plan. For uploaded files, set `automatedBackups: true` on each application
+storage entry and review `hv_plan scope="backups"`. The destination settings
+govern ongoing backups. Keep the source archive for earlier recovery points.
+
+At `needs_cutover_approval`, show the steps and maintenance window. After the
+user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
+the pause and the final copy, finishes the target release, then forwards traffic.
+Resume a pending release or traffic move with the same approved cutover. If
+the source pause or destination changes, show the replacement copy for approval
+before using `refreshData=true`. Scheduled backups run independently of cutover.
+Preserve required staging promotion.
 
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
@@ -247,9 +251,22 @@ requires explicit intent to adopt and the exact reviewed mapping.
 
 ## Moving to another computer
 
-When the owner wants a portable project, enable `ownerState.enabled` with `hv_spec` on the original machine. Use `hv_plan scope="owner-state"` and show the owner which cloud account, storage and encryption key will be used. After approved vault setup succeeds, plan again and review the separate transfer of the project’s private records. Save the returned recovery locator with the repository.
+Clone the project repository and connect GitHub and the project’s cloud account
+using your own credentials. Hypervibe reads the project settings and resource
+IDs from the committed `.hypervibe/spec.json` and `.hypervibe/bindings.json`.
+For a new GitHub-linked GCP, AWS or Azure project, review the state storage and encryption key
+in the first ordinary `hv_plan`, approve the displayed actions with `hv_apply`,
+then plan the application. Commit the generated bindings after the first apply
+and whenever a new state partition is recorded. A teammate can then plan and
+apply with their own verified project cloud access.
 
-On the replacement computer, connect GitHub and the owning cloud. Inspect `hv_status scope="owner-state"` using the locator or explicit project, repository and vault. Report the recorded resources, last known workload release and any active operation. Review `hv_plan scope="owner-state" intent="restore"` and confirm the saved action before importing private records. Use the same restore workflow to refresh an older computer after another one writes. Check the live environment with `hv_health` and a fresh plan. Preserve an active operation whose provider outcome is unknown.
+For an existing app using local state, set the environment’s
+`hosting.managementState` to `"project"` with `hv_spec` on the installation holding
+its existing infrastructure state. Review setup and the following state transfer
+as separate plans. Commit the resulting bindings after transfer. The original
+files stay on that computer. The project pays its provider for storage,
+retained versions and applicable encryption key usage. Personal credentials
+and the Hypervibe database stay local.
 
 ## Domains and DNS
 

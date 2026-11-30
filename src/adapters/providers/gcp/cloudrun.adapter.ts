@@ -287,15 +287,6 @@ interface CloudBuildStatus {
     exitCode?: number;
     args?: string[];
   }>;
-  sourceProvenance?: {
-    resolvedRepoSource?: {
-      commitSha?: string;
-    };
-    /** A gitSource build reports its resolved commit here. */
-    resolvedGitSource?: {
-      revision?: string;
-    };
-  };
   results?: {
     images?: Array<{
       name?: string;
@@ -381,14 +372,8 @@ interface CloudLoggingEntry {
 }
 
 interface ServiceAccountCredentials {
-  type: string;
-  project_id: string;
-  private_key_id: string;
-  private_key: string;
   client_email: string;
-  client_id: string;
-  auth_uri: string;
-  token_uri: string;
+  private_key?: string;
 }
 
 export class CloudRunAdapter implements
@@ -443,8 +428,20 @@ export class CloudRunAdapter implements
   private serviceAccountCreds: ServiceAccountCredentials | null = null;
   private accessToken: string | null = null;
   private tokenExpiry: Date | null = null;
+  private operatorToken?: (scope: string) => Promise<{token: string; expiresAt: number}>;
+
+  async connectProjectOperator(projectId: string, region: string, deployment: string, runtime: string,
+    token: (scope: string) => Promise<{token: string; expiresAt: number}>): Promise<void> {
+    const credentials = JSON.stringify({ type: 'service_account', project_id: projectId, client_email: deployment });
+    await this.connect({ projectId, region, credentials, runtimeServiceAccountEmail: runtime });
+    this.operatorToken = token;
+    await this.getAccessToken();
+  }
 
   async connect(credentials: unknown): Promise<void> {
+    this.operatorToken = undefined;
+    this.accessToken = null;
+    this.tokenExpiry = null;
     const parsed = CloudRunCredentialsSchema.parse(credentials);
     const legacyRegion = credentials && typeof credentials === 'object' && typeof (credentials as Record<string, unknown>).region === 'string'
       ? (credentials as Record<string, string>).region
@@ -461,10 +458,10 @@ export class CloudRunAdapter implements
    * OpenTofu engine integration only: the connection's deployment credential
    * for the engine process environment. Callers must redact it from every output.
    */
-  engineConnection(): { projectId: string; credentials: string; runtimeServiceAccountEmail?: string } {
+  engineConnection(): { projectId: string; credentials: string; operatorToken?: string; runtimeServiceAccountEmail?: string } {
     if (!this.credentials) throw new Error('Not connected. Call connect() first.');
     const { projectId, credentials, runtimeServiceAccountEmail } = this.credentials;
-    return { projectId, credentials, ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}) };
+    return { projectId, credentials, ...(this.operatorToken && this.accessToken && { operatorToken: this.accessToken }), ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}) };
   }
 
   /** OpenTofu engine integration only: short-lived token for retained operational calls. */
@@ -477,7 +474,8 @@ export class CloudRunAdapter implements
    * Site Verification, used to prove domain ownership as the deployment identity.
    */
   async siteVerificationAccessToken(): Promise<string> {
-    if (!this.serviceAccountCreds) throw new Error('No service account credentials');
+    if (this.operatorToken) return (await this.operatorToken('https://www.googleapis.com/auth/siteverification')).token;
+    if (!this.serviceAccountCreds?.private_key) throw new Error('No service account credentials');
     const now = Math.floor(Date.now() / 1000);
     const jwt = await this.createJwt({ alg: 'RS256', typ: 'JWT' }, {
       iss: this.serviceAccountCreds.client_email,
@@ -535,7 +533,7 @@ export class CloudRunAdapter implements
       const imageName = this.sanitizeName(`${environment.name}-${service.name}`);
       const imageUri = `${region}-docker.pkg.dev/${projectId}/${repository}/${imageName}:${source.commitSha.slice(0, 12)}-${new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)}`;
       const build = await this.submitCloudBuild({
-        token, service, sourceRepoUrl: '', revision: source.commitSha, imageUri,
+        token, service, imageUri,
         storageSource: { bucket: source.bucket, object },
         ...(source.sourceDirectory ? { sourceDirectory: source.sourceDirectory } : {}),
         ...(source.packageTokenVersion ? { packageTokenVersion: source.packageTokenVersion } : {}),
@@ -544,18 +542,6 @@ export class CloudRunAdapter implements
     } catch (error) {
       return { success: false, error: this.formatError(error) };
     }
-  }
-
-  /** Builds an immutable image in the configured region without touching any Cloud Run resource. */
-  async buildReleaseImage(
-    service: Service,
-    environment: Environment,
-    source: { repoUrl: string; revision: string; packageTokenVersion?: string }
-  ): Promise<CloudBuildResult> {
-    return this.buildImageForService(service, environment, {
-      HYPERVIBE_SOURCE_REPO_URL: source.repoUrl,
-      HYPERVIBE_SOURCE_REVISION: source.revision,
-    }, source.packageTokenVersion);
   }
 
   async resolveRuntimeIdentity(environment: Environment, service: Pick<Service, 'name' | 'buildConfig'>): Promise<ProviderRuntimeIdentity> {
@@ -662,6 +648,7 @@ export class CloudRunAdapter implements
   async disconnect(): Promise<void> {
     this.credentials = null;
     this.serviceAccountCreds = null;
+    this.operatorToken = undefined;
     this.accessToken = null;
     this.tokenExpiry = null;
   }
@@ -2408,66 +2395,6 @@ export class CloudRunAdapter implements
     return `projects/${projectId}/locations/${region}/services/${serviceName}`;
   }
 
-  private async buildImageForService(
-    service: Service,
-    environment: Environment,
-    envVars: Record<string, string>,
-    packageTokenVersion?: string
-  ): Promise<CloudBuildResult> {
-    if (!this.credentials) {
-      return { success: false, error: 'Not connected. Call connect() first.' };
-    }
-
-    const sourceRepoUrl = envVars['HYPERVIBE_SOURCE_REPO_URL']?.trim();
-    if (!sourceRepoUrl) {
-      return {
-        success: false,
-        error: 'Cloud Run builds are automatic, but this project has no gitRemoteUrl. Set the project gitRemoteUrl so Cloud Build can build from source.',
-      };
-    }
-    if (envVars['HYPERVIBE_GITHUB_TOKEN']?.trim()) {
-      return {
-        success: false,
-        error: 'A GitHub credential cannot be embedded in Cloud Build metadata. Use the managed-CI deployment path for private repositories and private packages.',
-      };
-    }
-
-    try {
-      const token = await this.getAccessToken();
-      const { projectId, region } = this.credentials;
-      const repository = this.sanitizeName(envVars['HYPERVIBE_ARTIFACT_REPOSITORY']?.trim() || 'hypervibe');
-      const imageName = this.sanitizeName(`${environment.name}-${service.name}`);
-      const revision = envVars['HYPERVIBE_SOURCE_REVISION']?.trim() || 'main';
-      const tag = this.sanitizeName(
-        `${revision.replace(/^refs\/heads\//, '')}-${new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)}`
-      );
-      const imageUri = `${region}-docker.pkg.dev/${projectId}/${repository}/${imageName}:${tag}`;
-
-      await this.verifyArtifactRepository(repository, token);
-      const build = await this.submitCloudBuild({
-        token,
-        service,
-        sourceRepoUrl,
-        revision,
-        imageUri,
-        ...(packageTokenVersion ? { packageTokenVersion } : {}),
-      });
-
-      return {
-        success: true,
-        imageUri: build.imageUri,
-        buildId: build.id,
-        logsUrl: build.logsUrl,
-        resolvedCommitSha: build.resolvedCommitSha,
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: this.formatError(error),
-      };
-    }
-  }
-
   /** Releases may use an existing repository, but never create infrastructure. */
   private async verifyArtifactRepository(repository: string, token: string): Promise<void> {
     if (!this.credentials) throw new Error('Not connected. Call connect() first.');
@@ -2483,11 +2410,8 @@ export class CloudRunAdapter implements
   private async submitCloudBuild(params: {
     token: string;
     service: Service;
-    sourceRepoUrl: string;
-    revision: string;
     imageUri: string;
-    /** Build from an uploaded archive instead of cloning a git URL. */
-    storageSource?: { bucket: string; object: string };
+    storageSource: { bucket: string; object: string };
     /** Single validated wrapper directory in repository-hosted archives. */
     sourceDirectory?: string;
     packageTokenVersion?: string;
@@ -2495,7 +2419,6 @@ export class CloudRunAdapter implements
     id?: string;
     logsUrl?: string;
     imageUri: string;
-    resolvedCommitSha?: string;
   }> {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
@@ -2509,14 +2432,7 @@ export class CloudRunAdapter implements
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        source: params.storageSource
-          ? { storageSource: params.storageSource }
-          : {
-            gitSource: {
-              url: params.sourceRepoUrl,
-              revision: params.revision,
-            },
-          },
+        source: { storageSource: params.storageSource },
         steps: [{
           name: 'gcr.io/cloud-builders/docker',
           entrypoint: 'bash',
@@ -2570,7 +2486,6 @@ export class CloudRunAdapter implements
     id?: string;
     logsUrl?: string;
     imageUri: string;
-    resolvedCommitSha?: string;
   }> {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
@@ -2620,14 +2535,10 @@ export class CloudRunAdapter implements
       const status = (current.status ?? '').toUpperCase();
       if (status === 'SUCCESS') {
         const imageUri = this.cloudBuildDigestImageUri(current, submittedImageUri);
-        const resolvedCommitSha = current.sourceProvenance?.resolvedGitSource?.revision ?? current.sourceProvenance?.resolvedRepoSource?.commitSha;
         return {
           id: current.id,
           logsUrl: current.logsUrl ?? current.logUrl,
           imageUri,
-          ...(/^[0-9a-f]{40}$/i.test(resolvedCommitSha ?? '')
-            ? { resolvedCommitSha: resolvedCommitSha!.toLowerCase() }
-            : {}),
         };
       }
       if (['FAILURE', 'INTERNAL_ERROR', 'TIMEOUT', 'CANCELLED', 'EXPIRED'].includes(status)) {
@@ -2737,7 +2648,13 @@ export class CloudRunAdapter implements
       return this.accessToken;
     }
 
-    if (!this.serviceAccountCreds) {
+    if (this.operatorToken) {
+      const issued = await this.operatorToken('https://www.googleapis.com/auth/cloud-platform');
+      this.accessToken = issued.token;
+      this.tokenExpiry = new Date(issued.expiresAt - 60_000);
+      return issued.token;
+    }
+    if (!this.serviceAccountCreds?.private_key) {
       throw new Error('No service account credentials');
     }
 
