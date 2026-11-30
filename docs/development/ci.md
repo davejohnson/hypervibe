@@ -49,6 +49,9 @@ For push deploys, `deploy.trigger: "ci"` is the portable default. Provider-nativ
 Production defaults to manual release. Staging and production can deploy independently.
 Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
 An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.
+If that workflow predates the production branch-head check, Hypervibe can still
+use it for verified immutable rollback when its live files and recorded inputs
+match. A new production release requires the reviewed workflow upgrade.
 
 ## DG-103
 

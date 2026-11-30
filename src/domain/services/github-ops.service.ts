@@ -81,7 +81,7 @@ export function githubActionsWorkflowInputHash(params: {
   target: BranchDeployTarget;
   migration: { includeStep: boolean; command?: string };
   ios?: IosSpec;
-}): string {
+}, productionSourceRevision: 0 | 1 = 1): string {
   const target = { ...params.target };
   delete target.providerImageUris;
   delete target.programFingerprint;
@@ -98,7 +98,7 @@ export function githubActionsWorkflowInputHash(params: {
   return canonicalJsonSha256({
     version: 1,
     rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
-    ...(target.kind === 'production' ? { productionSourceRevision: 1 } : {}),
+    ...(target.kind === 'production' && productionSourceRevision === 1 ? { productionSourceRevision } : {}),
     ...(providerRendererRevision !== undefined ? { providerRendererRevision } : {}),
     provider: params.provider,
     target,
