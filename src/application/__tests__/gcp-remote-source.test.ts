@@ -97,7 +97,7 @@ describe('GCP release without a local checkout', () => {
     git('remote', 'add', 'origin', f.project.gitRemoteUrl!);
     writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify(f.spec));
     writeFileSync(path.join(checkout, '.hypervibe', 'bindings.json'), JSON.stringify({
-      version: 1, project: f.project.name, environments: { staging: { platformBindings: { ...env.platformBindings, services: { web: { serviceId: 'web-staging', resourceUid: webUid } } } } }
+      version: 1, project: f.project.name, environments: { staging: { platformBindings: { ...env.platformBindings, services: { web: { serviceId: 'web-staging', resourceUid: webUid, environmentLabel: env.id.toLowerCase() } } } } }
     }));
     git('add', '.');
     git('-c', 'user.name=Teammate', '-c', 'user.email=teammate@example.invalid', 'commit', '--quiet', '-m', 'New release');
@@ -126,7 +126,7 @@ describe('GCP release without a local checkout', () => {
 
       const image = 'registry.example/site@sha256:' + 'c'.repeat(64);
       const resource = { name: url.slice('https://run.googleapis.com/v2/'.length), uid: webUid, etag: 'service-etag',
-        labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' }, template: { containers: [{ image }] },
+        labels: { 'managed-by': 'hypervibe', 'hv-service': 'web', 'hv-environment': env.id.toLowerCase() }, template: { containers: [{ image }] },
         uri: 'https://ready.example.test', terminalCondition: { state: 'CONDITION_SUCCEEDED' }, latestReadyRevision: 'web-1', latestCreatedRevision: 'web-1' };
       f.fetch.mockImplementation(async () => Response.json({ ...resource, labels: { 'managed-by': 'someone-else', 'hv-service': 'web' } }));
       const deploy = () => runWithWorkspaceDirectories([checkout], () => commands.execute('hv_deploy', { env: 'staging' }));
@@ -200,6 +200,29 @@ describe('GCP release without a local checkout', () => {
       expect(f.uploadBuild).toHaveBeenCalledOnce();
       expect(f.ctx.repos.environments.findById(env.id)?.platformBindings.services).toMatchObject({ web: { resourceUid: webUid } });
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(['enabled', 'disabled'])('releases the same workload after billing labels were %s by an older client', async mode => {
+    const f = fixture('owner/app');
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    const owner = env.id.toLowerCase();
+    const enabled = mode === 'enabled';
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { services: { web: {
+      serviceId: 'web-staging', resourceUid: webUid, ...(!enabled ? { environmentLabel: owner } : {}),
+    } } });
+    const normal = f.fetch.getMockImplementation()!;
+    let label: string | undefined = 'different-environment';
+    f.fetch.mockImplementation(async (url, init) => url.endsWith('/services/web-staging')
+      ? Response.json({ name: 'projects/demo-project/locations/us-central1/services/web-staging', uid: webUid, etag: 'observed',
+        labels: { 'managed-by': 'hypervibe', 'hv-service': 'web', ...(label && { 'hv-environment': label }) } }) : normal(url, init));
+    expect(await f.release()).toHaveProperty('blocked');
+    expect(f.uploadBuild).not.toHaveBeenCalled();
+    label = enabled ? owner : undefined;
+    expect(await f.release()).not.toHaveProperty('blocked');
+    expect(f.uploadBuild).toHaveBeenCalledOnce();
+    expect(f.ctx.repos.environments.findById(env.id)?.platformBindings.services).toEqual({ web: {
+      serviceId: 'web-staging', resourceUid: webUid, environmentLabel: owner,
+    } });
   });
 
   it.each(['unverified binding', 'pinned historical worker'])('refuses legacy recovery after a %s', async mode => {
