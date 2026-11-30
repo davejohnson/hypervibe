@@ -3,6 +3,7 @@ import { addAwsRecoveryCopy } from './aws-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAwsMonitoring } from './aws-monitoring.config.js';
 import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
+import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
 import { awsImageBuildspec } from '../aws-buildspec.js';
 import { awsDatabaseQuerySecretName } from '../aws-database-query-secret.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
@@ -133,9 +134,10 @@ export interface AwsSharedInput {
 export interface AwsClusterInput {
   /** Exact Aurora PostgreSQL version, the newest minor AWS offers for the spec's major (read at plan time). */
   engineVersion: string;
-  /** 0 pauses when idle (staging); production uses at least 0.5. */
+  /** Aurora capacity units. A minimum of zero enables pausing when idle. */
   minCapacity: number;
   maxCapacity: number;
+  deletionProtection?: false;
   /** The engine already requires TLS by default (rds.force_ssl=1); setting the default again never sticks and drifts. */
   tlsRequiredByDefault?: boolean;
   /** Seconds idle before pausing when minCapacity is 0. */
@@ -394,9 +396,10 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
         db_subnet_group_name: '${aws_db_subnet_group.postgres.name}', vpc_security_group_ids: ['${aws_security_group.postgres.id}'],
         db_cluster_parameter_group_name: '${aws_rds_cluster_parameter_group.postgres.name}',
         storage_encrypted: true, backup_retention_period: 1, copy_tags_to_snapshot: true,
-        deletion_protection: false, skip_final_snapshot: false, final_snapshot_identifier: `${input.prefix}-postgres-final`,
+        deletion_protection: input.database.deletionProtection ?? sharedDatabaseServerDefaults.aws.deletionProtection,
+        skip_final_snapshot: false, final_snapshot_identifier: `${input.prefix}-postgres-final`,
         serverlessv2_scaling_configuration: [{ min_capacity: input.database.minCapacity, max_capacity: input.database.maxCapacity,
-          ...(input.database.minCapacity === 0 ? { seconds_until_auto_pause: input.database.pauseAfterSeconds ?? 600 } : {}) }],
+          ...(input.database.minCapacity === 0 ? { seconds_until_auto_pause: input.database.pauseAfterSeconds ?? sharedDatabaseServerDefaults.aws.pauseAfterSeconds } : {}) }],
         // Native backup retention is managed only by separately reviewed backup work.
         lifecycle: [{ ignore_changes: ['engine_version', 'backup_retention_period'] }],
       } },

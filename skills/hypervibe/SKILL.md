@@ -225,6 +225,14 @@ always use the managed OpenTofu engine, and `hv_plan` routes to it by default;
 there is no engine setting, so never add one to a spec or ask the user about it.
 Resources reported as unsupported stay blocked; do not work around them.
 
+When adding PostgreSQL, let `hv_spec` record the defaults. A new standalone
+Cloud SQL instance starts at PostgreSQL 16 with micro capacity and deletion
+protection on. AWS and Azure testing environments each get their own database
+on the project's shared server, initially PostgreSQL 17. Change capacity once
+in `databaseServers.aws` (Aurora capacity units and idle delay) or
+`databaseServers.azure` (server SKU and storage in MiB). The next infrastructure
+plan shows the shared change. Existing declarations keep their previous settings.
+
 An app whose environments use `database.placement: "app"` on Google Cloud shares
 one database server. Tearing down an environment removes only its own database;
 the server keeps running and keeps costing money until it is removed on its own

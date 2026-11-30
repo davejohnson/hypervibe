@@ -32,7 +32,7 @@ export async function statusWithSpend(engine: CloudEngine, ctx: CommandContext, 
   const [result, spend] = await Promise.all([observe(), environmentSpend(engine, ctx, project, spec, environment)]);
   const desired = spec.environments[name]!;
   const costs = { spend, costCoverage: 'Provider-attributed environment charges only. Shared and untagged charges are excluded.',
-    ...(desired.spendWarning ? { requestedSpendWarning: engine.costReview(desired, name).warning } : {}) };
+    ...(desired.spendWarning ? { requestedSpendWarning: engine.costReview(desired, name, spec).warning } : {}) };
   return redactCommandEnvelope(result.error
     ? { ...result, error: { ...result.error, details: { ...costs, ...result.error.details as object } } }
     : { ...result, data: { ...costs, ...result.data as object } });

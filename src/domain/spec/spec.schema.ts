@@ -8,7 +8,7 @@ import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
-import { nativeDatabaseProvider, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
+import { nativeDatabaseProvider, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
 import { HEALTH_CHECK_PATH_ERROR, HEALTH_CHECK_PATH_PATTERN } from './health-check-path.js';
 export { dnsSpecSchema, dnsSecurityPolicySchema } from './dns.schema.js';
@@ -297,7 +297,7 @@ export const databaseSpecSchema = z.object({
   freshInitialization: databaseFreshInitializationIntentSchema.optional(),
   /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
   passwordGeneration: z.number().int().positive().optional(),
-  /** OpenTofu-managed databases: PostgreSQL major version (default 16). Never lower than a migration source. */
+  /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
   version: z.number().int().min(13).max(18).optional(),
   /**
    * Cloud SQL capacity: micro uses shared CPU, small has one dedicated vCPU, medium two and large four.
@@ -310,10 +310,8 @@ export const databaseSpecSchema = z.object({
    */
   deletionProtection: z.boolean().optional(),
   /**
-   * Where the database lives. Omitted or 'dedicated': a database server of the
-   * environment's own (today's behaviour). 'app': the environment's own database
-   * on one server shared by this app's environments. Google Cloud only for now;
-   * moving an existing database between the two is not available yet.
+   * 'dedicated' gives an environment its own Cloud SQL instance. 'app' puts its
+   * database on a project server. AWS and Azure testing databases use 'app'.
    */
   placement: z.enum(['app', 'dedicated']).optional(),
 }).strict();
@@ -2310,6 +2308,19 @@ export const currentProjectSpecSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
+  databaseServers: z.object({
+    aws: z.object({
+      minCapacity: z.number().min(0).max(256).multipleOf(0.5).optional(),
+      maxCapacity: z.number().min(0.5).max(256).multipleOf(0.5).optional(),
+      pauseAfterSeconds: z.number().int().min(300).max(86400).optional(),
+      deletionProtection: z.literal(false, { error: "Hypervibe currently supports Aurora deletion protection off. Removing the server requires a final snapshot." }).optional(),
+    }).strict().refine(s => (s.minCapacity ?? sharedDatabaseServerDefaults.aws.minCapacity) <= (s.maxCapacity ?? sharedDatabaseServerDefaults.aws.maxCapacity),
+      { message: 'Aurora minimum capacity must be at most its maximum capacity.' }).optional(),
+    azure: z.object({
+      skuName: z.string().regex(/^(B|GP|MO)_Standard_[A-Za-z0-9_]+$/, 'Use an Azure PostgreSQL server SKU such as B_Standard_B1ms.').optional(),
+      storageMb: z.number().int().min(32768).max(67108864).optional(),
+    }).strict().optional(),
+  }).strict().optional(),
   projectCare: z.object({
     runtimeObservation: z.boolean(),
     backups: z.boolean(),

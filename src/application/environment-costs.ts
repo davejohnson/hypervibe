@@ -1,5 +1,6 @@
-import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
-import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
+import { sharedDatabaseServerDefaults } from '../domain/spec/database-defaults.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { azureTestingEnvironments, environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { gcpDatabaseShape } from './gcp-database-shape.js';
 
 export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: number; sharedMonthlyUsd?: number }
@@ -7,7 +8,7 @@ export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: nu
 const monthlySeconds = 730 * 3600;
 
 /** Approximate list prices for an AWS testing environment (us-east-1). Never a quote. */
-export function awsCostReview(environment: EnvironmentSpec) {
+export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec?: ProjectSpec) {
   const lines: CostLine[] = [];
   const workloads = Object.values(environment.services);
   const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
@@ -22,7 +23,12 @@ export function awsCostReview(environment: EnvironmentSpec) {
   }
   const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
   if (cron) lines.push({ item: `${cron} scheduled job(s) on Fargate`, estimate: 'Compute is billed when a scheduled job runs, even with zero incoming requests.' });
-  if (environment.database) lines.push({ item: 'Aurora Serverless Postgres that pauses when idle', estimate: '$0 compute while paused, plus about $0.10 per GB stored per month; about 6–12 cents per hour while in use' });
+  if (environment.database) {
+    const { minCapacity, maxCapacity, pauseAfterSeconds } = { ...sharedDatabaseServerDefaults.aws, ...spec?.databaseServers?.aws };
+    lines.push({ item: `Aurora Serverless Postgres, ${minCapacity}–${maxCapacity} capacity units${minCapacity === 0 ? `, pauses after ${pauseAfterSeconds} seconds idle` : ''}`,
+      estimate: minCapacity === 0 ? '$0 compute while paused. Active compute, storage and I/O are billed separately.'
+        : `Compute is billed for at least ${minCapacity} capacity units even when idle. Storage and I/O are billed separately.` });
+  }
   const buckets = Object.keys(environment.storage ?? {}).length;
   if (buckets) lines.push({ item: `${buckets} S3 bucket(s)`, estimate: 'about $0.023 per GB stored per month' });
   lines.push({ item: 'Image registry, builds, settings, logs', estimate: 'Costs depend on retained data, builds and operations.' });
@@ -35,8 +41,16 @@ export function awsCostReview(environment: EnvironmentSpec) {
   });
 }
 
+export function azureDatabaseCost(settings?: NonNullable<ProjectSpec['databaseServers']>['azure']): CostLine {
+  const { skuName, storageMb } = { ...sharedDatabaseServerDefaults.azure, ...settings };
+  const standard = skuName === sharedDatabaseServerDefaults.azure.skuName && storageMb === sharedDatabaseServerDefaults.azure.storageMb;
+  return { item: `Private Postgres (${skuName}, ${storageMb / 1024} GiB) shared by the project's testing environments`,
+    ...(standard ? { estimate: 'about $24 per month for the project, including its private endpoint', sharedMonthlyUsd: 24 }
+      : { estimate: `Monthly price depends on the Azure region for ${skuName}, ${storageMb / 1024} GiB and its private endpoint.` }) };
+}
+
 /** Approximate list prices for an Azure testing environment (East US 2). Never a quote. */
-export function azureCostReview(environment: EnvironmentSpec) {
+export function azureCostReview(environment: EnvironmentSpec, _name?: string, spec?: ProjectSpec) {
   const lines: CostLine[] = [];
   const workloads = Object.values(environment.services);
   const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
@@ -49,7 +63,9 @@ export function azureCostReview(environment: EnvironmentSpec) {
   const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
   if (cron) lines.push({ item: `${cron} scheduled job(s)`, estimate: 'Compute is billed when a scheduled job runs, even with zero incoming requests.' });
   lines.push({ item: 'Private network for the apps (load balancer and two public addresses), shared by all of the project\'s testing environments', estimate: 'about $26 per month for the project', sharedMonthlyUsd: 26 });
-  if (environment.database) lines.push({ item: 'Postgres (Burstable B1ms, 32 GB) that the internet cannot reach, shared by all of the project\'s testing environments', estimate: 'about $24 per month for the project, including its private endpoint', sharedMonthlyUsd: 24 });
+  if (environment.database || (spec && azureTestingEnvironments(spec).some(name => spec.environments[name]!.database))) {
+    lines.push(azureDatabaseCost(spec?.databaseServers?.azure));
+  }
   lines.push({ item: 'Container Registry (Basic), shared by the project', estimate: 'about $5 per month for the project', sharedMonthlyUsd: 5 });
   if (environment.deploy?.strategy === 'branch') lines.push({ item: 'Dedicated Container Registry (Basic) for this CI environment', estimate: 'about $5 per month for its Basic registry', fixedMonthlyUsd: 5 });
   const buckets = Object.keys(environment.storage ?? {}).length;

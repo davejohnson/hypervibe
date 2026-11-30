@@ -6,6 +6,7 @@ import { azureCiRegistry, azureSelectedBuildRegistry, type AzureBuildRegistry } 
 import { azureBuildTaskContent, azureBuildTaskName } from '../azure-build-task.js';
 import crypto from 'crypto';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
+import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
 import { addAzureObserverConfiguration } from './azure-observer.config.js';
 import { addAzureCiConfiguration } from './azure-engine-ci.config.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
@@ -271,7 +272,8 @@ export function buildAzureSharedConfiguration(input: AzureSharedInput): EngineCo
       resource: {
         azurerm_postgresql_flexible_server: { postgres: {
           name: names.server, ...placed, version: String(input.database.version),
-          sku_name: input.database.skuName ?? 'B_Standard_B1ms', storage_mb: input.database.storageMb ?? 32768, auto_grow_enabled: true,
+          sku_name: input.database.skuName ?? sharedDatabaseServerDefaults.azure.skuName,
+          storage_mb: input.database.storageMb ?? sharedDatabaseServerDefaults.azure.storageMb, auto_grow_enabled: true,
           backup_retention_days: 7, geo_redundant_backup_enabled: false,
           // Never reachable from the internet. Hypervibe creates logins from a job inside the network (runAzureSetupSql).
           public_network_access_enabled: false,

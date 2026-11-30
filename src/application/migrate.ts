@@ -1,3 +1,4 @@
+import { declaresSharedCloudSql } from '../domain/services/infrastructure-engine-selection.js';
 import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapters/db/migration-target-lease.js';
@@ -383,7 +384,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     && (activeCopy.from !== params.from || (!params.cutover && !finalPause))) {
     return { status: 'blocked', message: `This copy belongs to the cutover from ${activeCopy.from} to ${params.to}. Resume that hv_migrate with cutover=true to continue its release and traffic move.` };
   }
-  const onSharedServer = (environment: typeof sourceEnvironment | null, declared: typeof declaredTarget) => declared?.database?.placement === 'app'
+  const onSharedServer = (environment: typeof sourceEnvironment | null, declared: typeof declaredTarget) => declaresSharedCloudSql(declared)
     || gcpDatabaseOnSharedServer((environment?.platformBindings as { engine?: EngineBinding } | undefined)?.engine);
   const sharedSide = onSharedServer(sourceEnvironment, sourceSpec) ? params.from : onSharedServer(targetEnvironment, declaredTarget) ? params.to : undefined;
   if (sharedSide) {

@@ -127,6 +127,30 @@ describe.each(providers)('$label self-migration boundary', (provider) => {
   });
 });
 
+describe('the migration source’s recorded placement', () => {
+  it.each(['aws', 'azure'])('prepares a Google target for the %s testing database on the app’s server', async provider => {
+    const f = fixture(providers[0]);
+    f.store.merge(f.project, { environments: { preview: {
+      hosting: { provider }, database: { placement: 'app' },
+    } } });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'preview' });
+    expect(await f.migrate({ from: 'preview', to: 'replacement' })).toEqual(preparationStop);
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16 });
+  });
+
+  it.each(['declaration', 'binding'])('refuses a shared Google source recorded only in its %s before creating a target', async evidence => {
+    const f = fixture(providers[1]);
+    if (evidence === 'declaration') {
+      f.store.merge(f.project, { environments: { production: { database: { placement: 'app' } } } });
+    } else {
+      f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { database: { instanceName: 'shared-db', placement: 'app' } } });
+    }
+    expect(await f.migrate({ to: 'replacement' })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/shared database server/) });
+    expect(f.store.get(f.project)!.spec.environments.replacement).toBeUndefined();
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+  });
+});
+
 describe('resuming a saved Railway migration', () => {
   it.each(['importedSecrets', 'pendingImportedSecrets'])('requires a target mapping before reusing an old %s database name', async field => {
     const f = fixture(providers[0]!);

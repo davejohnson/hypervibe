@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { sharedCloudSqlMajor as SHARED_SERVER_MAJOR_VERSION } from '../../domain/spec/database-defaults.js';
 import type { EngineConfiguration, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
 import { GCP_SHARED_DATABASE_LABEL as SHARED_SERVER_LABEL } from '../../domain/services/gcp-database-location.js';
 import { gcpSmallestDatabaseSize } from '../gcp-database-shape.js';
@@ -17,12 +18,11 @@ export interface SharedServerScope {
   region: string;
 }
 
-export { SHARED_SERVER_LABEL };
+export { SHARED_SERVER_LABEL, SHARED_SERVER_MAJOR_VERSION };
 /** PostgreSQL 16 lets only the role that created a role manage it, so this never changes. */
 export const ADMINISTRATOR_LOGIN = 'hv_admin';
 /** Every administrator session uses this database: the tenant module's lock is per database. */
 export const MAINTENANCE_DATABASE = 'postgres';
-export const SHARED_SERVER_MAJOR_VERSION = 16;
 const SERVER_ADDRESS = 'google_sql_database_instance.shared';
 /** Daily backups and days of point-in-time recovery a new server starts with: what a dedicated production database gets. */
 const RETAINED_BACKUPS = 14;

@@ -1,6 +1,6 @@
 import { newEnvironmentIsProduction } from '../domain/spec/production-environment.js';
 import { commandEnvironment } from '../application/command-environment.js';
-import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
+import { recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
@@ -608,16 +608,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             }
           }
         }
-        // An existing project has already imported its repository bindings during resolution.
-        // A new local project can still have retained infrastructure in the checkout.
-        for (const [name, { hosting, database }] of Object.entries(candidateSpec.environments)) {
-          if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql' || database.placement === 'app'
-            || (previousSpec ?? existingRepositorySpec?.spec)?.environments[name]?.database) continue;
-          const bindings = project ? ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings
-            : careRoot ? readRepoBindingsFile(projectName, careRoot)?.document.environments[name]?.platformBindings : undefined;
-          if (asRecord(bindings?.engine)?.database) continue;
-          database.size ??= newCloudSqlSettings.size;
-          database.deletionProtection ??= newCloudSqlSettings.deletionProtection;
+        if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
+          const retained = project ? ctx.repos.environments.findByProjectId(project.id)
+            : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
+              .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
+          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
+            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])));
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
@@ -897,7 +893,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
-        const costs = desired && engine?.costReview(desired, environmentName);
+        const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
         return commandSuccess({
           planId: planned.planRunId,
           ...ctx.repos.runs.planReport(planned.planRunId),

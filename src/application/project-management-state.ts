@@ -1,4 +1,5 @@
 import { hasCreateAttempt } from '../adapters/engine/opentofu/create-attempt.js';
+import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { currentBinding, samePartition, sharedProjectPartitions, type Partition } from './project-state-partitions.js';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -121,6 +122,8 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
     return binding ? { blocked: ['This environment uses project-managed state. Keep hosting.managementState set to project.'] } : undefined;
   }
   if (binding?.stage === 'active') return;
+  const placement = reviewSharedDatabasePlacements(ctx, params);
+  if (placement.blocked.length) return { blocked: placement.blocked };
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl)?.toLowerCase();
   if (!repository) return { blocked: ['The project needs its Git repository identity before sharing management state.'] };
   const target = await prepare(ctx, params, repository);
@@ -132,7 +135,8 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
   const sources = sourcesFor(target, inherited);
   if (originalMissing(target, sources, inherited)) return { blocked: ['The original engine state for this existing environment is missing here. Run this one-time transfer from the installation that still has its infrastructure state, then commit the generated bindings.'] };
   const descriptor = { configuration: configurationDigest(target.configuration), repository, sources, ...(inherited.length > 0 && { sharedDigest: canonicalJsonSha256(inherited) }), bindingDigest: bindingDigest(target), ...(target.googleOperator && { googleOperatorDigest: canonicalJsonSha256(target.googleOperator) }), label: target.label };
-  const base = { scope: 'project-engine-state' as const, projectId: params.project.id, environmentId: target.environment.id, environmentName: params.environmentName, specRevision: params.specRevision };
+  const base = { scope: 'project-engine-state' as const, projectId: params.project.id, environmentId: target.environment.id,
+    environmentName: params.environmentName, specRevision: params.specRevision, warnings: placement.warnings };
   if (binding) {
     if (!target.accepts(binding.store)) return { blocked: ['The project store does not match the connected cloud account.'] };
     const core = target.partitions[0]!;
@@ -144,14 +148,14 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
       if (!ownership.ok) return { blocked: [ownership.error] };
       if (ownership.digest) source.ownershipDigest = ownership.digest;
     }
-    return recordEnginePlan({ ...base, warnings: [], actions: [{ id: 'project-state:transfer', type: 'update', verified: true, requiresConfirm: true,
+    return recordEnginePlan({ ...base, actions: [{ id: 'project-state:transfer', type: 'update', verified: true, requiresConfirm: true,
       resource: { kind: 'storage', provider: target.backend.provider, name: target.label },
       reason: sources.length ? `Move the reviewed encrypted infrastructure state for ${sources.map(s => s.environmentId).join(', ')} to ${target.label}. This includes verified workload ownership for later removal. The original files stay on this computer. Application data and personal credentials remain in place.` : `Verify the shared infrastructure already in ${target.label} and finish connecting this environment.` }],
       engine: { projectManagement: { ...descriptor, step: 'transfer' } satisfies Review } });
   }
   if (projectStore) {
     if (!projectStore.partitions.some(p => p.lineage)) return { blocked: ['Finish the first infrastructure apply for the existing project store before connecting another environment.'] };
-    return recordEnginePlan({ ...base, warnings: [], actions: [{ id: 'project-state:reuse', type: 'update', verified: true, requiresConfirm: true,
+    return recordEnginePlan({ ...base, actions: [{ id: 'project-state:reuse', type: 'update', verified: true, requiresConfirm: true,
       resource: { kind: 'storage', provider: target.backend.provider, name: target.label },
       reason: `Use the project's existing ${target.label} for ${params.environmentName}'s infrastructure state.` }],
       engine: { projectManagement: { ...descriptor, step: 'reuse', existingStore: canonicalJsonSha256(projectStore.store) } satisfies Review } });
@@ -178,7 +182,7 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
     target.prerequisite ?? (stateExists ? `Finish the setup for ${target.label}. Preserve existing resources and create only the following missing resources: ${creates.join(', ')}. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}` : `Create ${target.label} for the project's reviewed infrastructure state, with version history, encryption and access for authorized infrastructure operators. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}`) }));
   if (!actions.length) actions.push({ id: 'project-state:bind', type: 'update', verified: true, requiresConfirm: true,
     resource: { kind: 'storage', provider: target.backend.provider, name: target.label }, reason: 'Verify the saved setup and record the project state location in this repository.' });
-  return recordEnginePlan({ ...base, warnings: [], actions, engine: { projectManagement: { ...descriptor, step: 'setup', setupPlanId } satisfies Review } });
+  return recordEnginePlan({ ...base, actions, engine: { projectManagement: { ...descriptor, step: 'setup', setupPlanId } satisfies Review } });
 }
 
 export async function applyProjectManagement(ctx: CommandContext, params: EngineApplyParams, envName: string, input: unknown,

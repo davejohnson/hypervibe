@@ -87,7 +87,7 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
-  costReview(environment: EnvironmentSpec, environmentName: string): EnvironmentCostReview;
+  costReview(environment: EnvironmentSpec, environmentName: string, spec?: ProjectSpec): EnvironmentCostReview;
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
   readSpend?(context: SpendContext): Promise<BillingReport>;

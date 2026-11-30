@@ -36,6 +36,17 @@ describe('desired-state object strictness', () => {
     expectUnknownKeyRejected(schema.safeParse(value), key);
   });
 
+  it.each([
+    { aws: { minCapacity: 3, maxCapacity: 2 } },
+    { aws: { maxCapacity: 0.25 } },
+    { aws: { pauseAfterSeconds: 60 } },
+    { aws: { deletionProtection: true } },
+    { azure: { storageMb: 1024 } },
+    { azure: { sku: 'B_Standard_B1ms' } },
+  ])('rejects unsupported shared database settings %#', databaseServers => {
+    expect(currentProjectSpecSchema.safeParse({ version: 1, project: 'sample', environments: {}, databaseServers }).success).toBe(false);
+  });
+
   it.each([['aws', 's3'], ['cloudrun', 'gcs'], ['azure', 'azureblob']])(
     'reads an older %s project and keeps its database and bucket backups enabled',
     (provider, bucketProvider) => {
