@@ -11,6 +11,8 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
+import { hasPrivateEngineProject } from '../adapters/engine/opentofu/workspace.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
@@ -82,6 +84,23 @@ export function createCommandContext(): CommandContext {
     let bindings;
     try {
       bindings = readRepoBindingsFile(projectName, startDir);
+      if (bindings && Object.values(bindings.document.environments).some(entry => entry.platformBindings.projectState !== undefined)) {
+        const repository = parseGitHubRepoFromRemote(detectGitRemoteUrl(startDir) ?? undefined)?.toLowerCase();
+        const project = repos.projects.findByName(projectName);
+        const seen = new Set<string>();
+        for (const [name, entry] of Object.entries(bindings.document.environments)) {
+          if (entry.platformBindings.projectState === undefined) continue;
+          const identity = projectStateBindingSchema.parse(entry.platformBindings.projectState);
+          if (identity.repository !== repository) throw new Error('Project state bindings must identify this checkout’s Git remote.');
+          const existing = project && repos.environments.findByProjectAndName(project.id, name);
+          if (seen.has(identity.environment) || project && (identity.project !== project.id ||
+            identity.repository !== parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase()) ||
+            (existing ? existing.id !== identity.environment : repos.environments.findById(identity.environment))) {
+            throw new Error('The shared cloud state belongs to a different recorded repository or environment.');
+          }
+          seen.add(identity.environment);
+        }
+      }
     } catch (error) {
       throw new HvError(
         'VALIDATION',
@@ -209,11 +228,22 @@ export function createCommandContext(): CommandContext {
       });
     }
 
+    const identities = Object.values(repoBindings?.document.environments ?? {})
+      .flatMap(entry => entry.platformBindings.projectState === undefined ? [] : [projectStateBindingSchema.parse(entry.platformBindings.projectState)]);
+    const ids = new Set(identities.map(identity => identity.project));
+    const [sharedId] = ids;
+    if (ids.size > 1 || identities.some(identity => identity.repository !== parseGitHubRepoFromRemote(gitRemoteUrl)?.toLowerCase())
+      || sharedId && repos.projects.findById(sharedId)) {
+      throw new HvError('VALIDATION', 'The shared cloud state belongs to a different recorded project.');
+    }
+    if (sharedId && identities.some(identity => hasPrivateEngineProject(identity.store.provider, sharedId))) {
+      throw new HvError('VALIDATION', 'Private engine files already use this project ID on this installation. Recover its existing project record before connecting the repository.');
+    }
     const project = repos.projects.create({
       name: repoSpec.spec.project,
       defaultPlatform: firstHostingProvider(repoSpec.spec),
       ...(gitRemoteUrl ? { gitRemoteUrl } : {}),
-    });
+    }, sharedId);
     hydrateRepoBindings(project, repoBindings);
     return project;
   };

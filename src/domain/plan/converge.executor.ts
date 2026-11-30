@@ -1,3 +1,4 @@
+import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
 import { productionSourceSchema } from '../../lib/production-source.js';
 import { billingReadAction } from './billing-read.contract.js';
@@ -271,6 +272,7 @@ export const planRunDocumentSchema = z.object({
     'managed-ci-publication',
     'managed-ci-credentials',
     'infrastructure-engine',
+    'project-engine-state',
     'domain-handoff',
     'dns-engine',
     'domain-adoption',
@@ -426,6 +428,22 @@ export const planRunDocumentSchema = z.object({
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
+  const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
+  if (document.scope === 'project-engine-state') {
+    const review = projectStateReviewSchema.safeParse(management).data;
+    const action = document.actions[0];
+    const segment = action && engineSegmentOf(action);
+    const exact = action && review && document.actions.length === 1 && action.requiresConfirm === true && action.verified === true && action.resource.kind === 'storage'
+      && (review.step !== 'setup' ? action.id === 'project-state:' + review.step && action.type === 'update' && !segment
+        : review.setupPlanId && (action.id === 'project-state:bind' && action.type === 'update' && !segment
+          || action.id === 'project-state:setup' && action.type === 'create' && action.billable === true && segment?.id === 'opentofu:' + review.setupPlanId));
+    if (!exact || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
+      ctx.addIssue({ code: 'custom', message: 'Project state requires its exact reviewed setup or transfer action.' });
+    return;
+  }
+  if (management !== undefined || document.actions.some(a => a.id.startsWith('project-state:'))) {
+    ctx.addIssue({ code: 'custom', message: 'Project state setup and transfer require their own review.' });
+  }
   if (document.scope === 'infrastructure-engine') {
     const engine = (document as { engine?: { planId?: unknown } }).engine;
     if (typeof engine?.planId !== 'string' || document.overrides || document.inputRequired?.length || document.sourceCommitSha

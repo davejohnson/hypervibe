@@ -9,7 +9,7 @@ export async function runEngineCiReleaseFromProcess(env: NodeJS.ProcessEnv = pro
     if (env.GITHUB_ACTIONS !== 'true') throw new Error('This entry point requires GitHub Actions.');
     const sha = env.GITHUB_SHA ?? ''; const sourceDirectory = resolve(env.GITHUB_WORKSPACE ?? '.');
     const input = await engineCiCommitInputs(sourceDirectory, sha);
-    receipt = await executeEngineCiRelease({ ...input, sourceDirectory, environmentName: env.HYPERVIBE_CI_ENVIRONMENT ?? '', github: {
+    receipt = await executeEngineCiRelease({ ...input, sourceDirectory, githubToken: env.GITHUB_TOKEN, environmentName: env.HYPERVIBE_CI_ENVIRONMENT ?? '', github: {
       repository: env.GITHUB_REPOSITORY ?? '', ref: env.GITHUB_REF ?? '', sha, eventName: env.GITHUB_EVENT_NAME ?? '', runId: env.GITHUB_RUN_ID ?? '', runAttempt: env.GITHUB_RUN_ATTEMPT ?? '',
       requestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL ?? '', requestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? '',
     } });

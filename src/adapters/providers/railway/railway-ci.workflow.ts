@@ -1,3 +1,4 @@
+import { productionReleaseSourceScript } from '../../../domain/services/production-release-source.js';
 import type { BranchDeployStepResult, BranchDeployTarget, CiWorkflowDiagnostic } from '../../../domain/ports/ci-deploy.port.js';
 import {
   buildDockerfileStep,
@@ -167,7 +168,10 @@ ${buildDockerfileStep(target, buildCondition)}      - uses: docker/setup-buildx-
         id: runtime_deploy
         uses: actions/github-script@v9
         env:
-          RAILWAY_API_TOKEN: \${{ secrets.RAILWAY_API_TOKEN }}
+${target.kind === 'production' ? `          HYPERVIBE_RELEASE_BRANCH_BASE64: ${JSON.stringify(Buffer.from(target.branch).toString('base64'))}
+          HYPERVIBE_SOURCE_SHA: \${{ steps.deploy.outputs.sha }}
+          HYPERVIBE_DEPLOY_OPERATION: \${{ steps.deploy.outputs.operation }}
+` : ''}          RAILWAY_API_TOKEN: \${{ secrets.RAILWAY_API_TOKEN }}
           RAILWAY_ENVIRONMENT_ID: ${railwayEnvironmentId}
           RAILWAY_SERVICE_IDS: ${railwayServiceIds}
           IMAGE_REGISTRY_USERNAME: \${{ secrets.IMAGE_REGISTRY_USERNAME }}
@@ -389,7 +393,10 @@ ${buildDockerfileStep(target, buildCondition)}      - uses: docker/setup-buildx-
 
             for (const serviceId of serviceIds) {
               await ensureServiceInstance(serviceId, process.env.RAILWAY_ENVIRONMENT_ID);
-              await railway(updateMutation, {
+${target.kind === 'production' ? `              if (process.env.HYPERVIBE_DEPLOY_OPERATION !== 'rollback') {
+${productionReleaseSourceScript.split('\n').map(line => '                ' + line).join('\n')}
+              }
+` : ''}              await railway(updateMutation, {
                 serviceId,
                 environmentId: process.env.RAILWAY_ENVIRONMENT_ID,
                 input: {

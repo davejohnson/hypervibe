@@ -1,0 +1,133 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
+import * as hostingEnv from '../../domain/services/hosting-env.service.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { createCommandRegistry } from '../commands.js';
+import { createCommandContext } from '../context.js';
+import * as engineSecrets from '../engine-secrets.js';
+import * as engine from '../infrastructure-engine.js';
+import * as launch from '../launch.js';
+import * as transfer from '../migration-transfer-gcp.js';
+
+let directory: string;
+beforeEach(() => {
+  directory = mkdtempSync(path.join(tmpdir(), 'hv-migrate-empty-'));
+  SqliteAdapter.resetInstance();
+  SqliteAdapter.getInstance(path.join(directory, 'state.db')).migrate();
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected provider request'));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  SqliteAdapter.resetInstance();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create({ name: 'empty-selection', defaultPlatform: 'railway' });
+  const services = { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } };
+  for (const name of Object.keys(services)) ctx.repos.services.create({ projectId: project.id, name });
+  ctx.repos.environments.create({ projectId: project.id, name: 'source', platformBindings: bucket ? {
+    storage: { files: { provider: 's3', externalId: 'source-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' } } },
+  } : {} });
+  const target = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: {
+    engine: { kind: 'opentofu', storage: bucket ? ['files'] : [] },
+  } });
+  new SpecStore().replace(project, { version: 1, project: project.name, environments: {
+    source: { hosting: { provider: 'railway' }, services,
+      ...(bucket && { storage: { files: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } }) },
+    target: { hosting: { provider, engine: 'opentofu' }, services,
+      ...(bucket && { storage: { files: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } } }) },
+  } });
+  const read = vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({
+    success: true, provider: 'railway', variables: { PORT: '3000', DATABASE_URL: 'postgres://private.example/source' },
+  });
+  const adapter = new CloudRunAdapter();
+  const token = vi.spyOn(adapter, 'engineAccessToken').mockResolvedValue('token');
+  vi.spyOn(engine, 'resolveEngineContext').mockImplementation(async () => ({
+    environment: ctx.repos.environments.findById(target.id)!, gcpProjectId: 'fixture-project', region: 'us-central1',
+    adapter, runtimeServiceAccountEmail: 'fixture@fixture.invalid', auth: { env: {}, redact: [] },
+    state: { provider: 'cloudrun', projectId: project.id, environmentId: target.id, partition: 'environment' },
+  }));
+  const launched = vi.spyOn(launch, 'launchEnvironment').mockImplementation(async (_ctx, params) => params.stopAfter
+    ? { status: 'ready', phase: params.stopAfter, infrastructureRounds: 0 }
+    : { status: 'live', urls: { web: 'https://target.invalid' }, releases: [], infrastructureRounds: 0 });
+  const write = vi.spyOn(engine, 'writeSecretVersion').mockResolvedValue(undefined);
+  const transferJob = vi.spyOn(transfer, 'runTransferJob');
+  const writeAws = vi.fn(async () => undefined);
+  vi.spyOn(engineSecrets, 'engineSecretStore').mockResolvedValue({
+    name: 'AWS Parameter Store', observe: async () => 'absent', write: writeAws,
+  });
+  const commands = createCommandRegistry(ctx);
+  const run = (options = {}) => commands.execute('hv_migrate', { project: project.id, from: 'source', to: 'target', ...options });
+  const binding = () => ctx.repos.environments.findById(target.id)!.platformBindings.engine as engine.EngineBinding;
+  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx };
+}
+
+describe('hv_migrate empty selections', () => {
+  it('releases a target with no transferable settings or data, without a secret token or transfer job', async () => {
+    const f = fixture();
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'migrated', secretsImported: 0, storage: [] } });
+    expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare', 'infrastructure', undefined]);
+    expect(f.binding().migration?.copyAttempt?.status).toBe('complete');
+    expect(f.token).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+    expect(f.transferJob).not.toHaveBeenCalled();
+  });
+
+  it('requests approval for the selected files when there are no settings to import', async () => {
+    const f = fixture('cloudrun', true);
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_copy_approval', storage: ['files'] } });
+    expect(f.binding().migration?.copyAttempt).toBeUndefined();
+    expect(f.transferJob).not.toHaveBeenCalled();
+  });
+
+  it('requests approval for a real secret and proceeds to release after approval when no data is selected', async () => {
+    const f = fixture();
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { API_KEY: 'fixture-value' } });
+    const preview = await f.run();
+    expect(preview).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['API_KEY'] } });
+    expect(JSON.stringify(preview)).not.toContain('fixture-value');
+    expect(f.write).not.toHaveBeenCalled();
+    expect(await f.run({ importSecrets: true })).toMatchObject({ ok: true, data: { status: 'migrated', secretsImported: 1, storage: [] } });
+    expect(f.write).toHaveBeenCalledTimes(1);
+    expect(f.transferJob).not.toHaveBeenCalled();
+  });
+
+  it.each(['cloudrun', 'aws'] as const)('reports skipped setting names without an import approval or any values on %s', async provider => {
+    const f = fixture(provider);
+    f.read.mockImplementation(async ({ service }) => ({
+      success: true, provider: 'railway', unresolvedKeys: ['UNRESOLVED_KEY'],
+      variables: { SOURCE_TOKEN: 'scoped-value', SERVICE_KEY: service.name + '-private-value' },
+    }));
+    const result = await f.run();
+    if (provider === 'cloudrun') expect(result).toMatchObject({ ok: true, data: { status: 'migrated' } });
+    else {
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('hv_deploy') } });
+      expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();
+    }
+    const rendered = (result.warnings ?? []).join(' ');
+    for (const key of ['SOURCE_TOKEN', 'SERVICE_KEY', 'UNRESOLVED_KEY']) expect(rendered).toContain(key);
+    for (const value of ['scoped-value', 'private-value']) expect(JSON.stringify(result)).not.toContain(value);
+    expect(f.write).not.toHaveBeenCalled();
+    expect(f.writeAws).not.toHaveBeenCalled();
+  });
+
+  it('does not infer an empty selection when a declared source service has no local record', async () => {
+    const f = fixture();
+    vi.spyOn(f.ctx.repos.services, 'findByProjectAndName').mockReturnValue(null);
+    expect(await f.run()).toMatchObject({ ok: false, error: { message: expect.stringContaining('web') } });
+    expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare']);
+  });
+
+  it('stops before release when the source settings cannot be read', async () => {
+    const f = fixture();
+    f.read.mockResolvedValue({ success: false, provider: 'railway', error: 'access denied' });
+    expect(await f.run()).toMatchObject({ ok: false, error: { message: expect.stringContaining('access denied') } });
+    expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare']);
+  });
+});
