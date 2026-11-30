@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { azureDomainDnsReady, readAzureDomain, type AzureDomainObservation } from '../adapters/providers/azure/azure-domain.client.js';
+import { azureDomainDnsReady, azureDomainRouteRetired, readAzureDomain, type AzureDomainObservation } from '../adapters/providers/azure/azure-domain.client.js';
 import { AZURE_CERTIFICATE, AZURE_HOSTNAME, AZURE_SNI, azureCertificateId, azureDomainBackend, azureDomainConfiguration, type AzureDomainScope } from '../adapters/providers/azure/tofu/azure-domain.config.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
@@ -12,7 +12,7 @@ import { domainServiceFor } from '../domain/services/infrastructure-engine-selec
 import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { cloudDomainRemovalPending, type CloudDomainObservation } from './cloud-domain.js';
-import { cloudDomainDnsOwner, hasOwnedDnsRecords } from './dns-engine.js';
+import { cloudDomainDnsOwner, hasPublishedDomainDns } from './dns-engine.js';
 import { openTofuEngine, recordEnginePlan } from './engine-shared.js';
 import { azureBinding, azureBindingToSave, azureResourceName, resolveAzureEngineContext, type AzureEngineContext } from './infrastructure-engine-azure.js';
 import type { EnginePlanParams } from './cloud-engines.js';
@@ -115,8 +115,9 @@ export async function planAzureDomain(context: AzureEngineContext, params: Engin
   if (!retiring && prior && !isDeepStrictEqual(scoped(context, env), scope)) return { blocked: ['Retire the existing Azure hostname before changing its service or validation method.'] };
   const read = await observed(context, scope, engine);
   if ('blocked' in read) return { blocked: [read.blocked] };
+  if (retiring && !await azureDomainRouteRetired(scope.domain, read.native)) return { blocked: ['Public DNS still points to the Azure ingress or its route is unknown. Keep the hostname until the change propagates.'] };
   if (!retiring && read.native.certificate === 'failed') return { blocked: [azureIssuanceFailure] };
-  const managedDns = hasOwnedDnsRecords(context.environment, cloudDomainDnsOwner('azure', scope.domain));
+  const managedDns = hasPublishedDomainDns(context.environment, cloudDomainDnsOwner('azure', scope.domain), scope.domain);
   const dnsReady = !retiring && managedDns && await azureDomainDnsReady(read.native.records);
   if (!retiring && !dnsReady) return; // The DNS engine owns the next reviewed step.
   const desired = azureDomainStage(read.owned, read.native, retiring, dnsReady);
@@ -156,8 +157,9 @@ export async function applyAzureDomain(ctx: CommandContext, context: AzureEngine
       || cloudDomainRemovalPending(context.environment, env, teardown)) return 'The reviewed Azure hostname or DNS retirement changed. Review a fresh plan.';
     const read = await observed(context, scope, engine);
     if ('blocked' in read) return read.blocked;
+    if (retiring && !await azureDomainRouteRetired(scope.domain, read.native)) return 'Public DNS still points to this Azure ingress or cannot be verified. Keep the reviewed hostname.';
     if (read.native.fingerprint !== review.fingerprint) return 'Azure hostname, certificate or ingress evidence changed after review. Plan again.';
-    if (!retiring && (!hasOwnedDnsRecords(context.environment, cloudDomainDnsOwner('azure', scope.domain)) || !await azureDomainDnsReady(read.native.records)))
+    if (!retiring && (!hasPublishedDomainDns(context.environment, cloudDomainDnsOwner('azure', scope.domain), scope.domain) || !await azureDomainDnsReady(read.native.records)))
       return 'The reviewed traffic and verification records have not propagated. Plan again after DNS is ready.';
   }
   function save(value: { scope: AzureDomainScope; certificateCreatedAt?: string } | undefined) {

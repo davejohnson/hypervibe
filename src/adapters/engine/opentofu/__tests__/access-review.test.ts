@@ -24,7 +24,7 @@ function sourceFiles(directory: string): string[] {
 describe('access review covers every resource type Hypervibe can generate', () => {
   it('requires an access class for each provider resource type named in the source', () => {
     const named = new Set(sourceFiles(join(process.cwd(), 'src')).flatMap(file =>
-      readFileSync(file, 'utf8').match(/\b(?:google|aws|azurerm|azuread|cloudflare)_[a-z0-9]+(?:_[a-z0-9]+)*\b/g) ?? []));
+      readFileSync(file, 'utf8').match(/\b(?:google|aws|azurerm|azuread|azapi|cloudflare)_[a-z0-9]+(?:_[a-z0-9]+)*\b/g) ?? []));
     const unclassified = [...named].filter(type => !Object.hasOwn(accessClasses, type) && !notResourceTypes.includes(type)).sort();
     expect(unclassified, 'Give each new resource type an access class in access-review.ts, or list it in notResourceTypes').toEqual([]);
   });

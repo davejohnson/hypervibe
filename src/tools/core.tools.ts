@@ -883,6 +883,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? await teardown!(ctx, { ...plannerParams, ...(deleteFinalSnapshot ? { deleteFinalSnapshot } : {}) })
           : await planInfrastructureEngine(ctx, plannerParams);
         if ('blocked' in planned) {
+          if ('suggestedDns' in planned && planned.suggestedDns) return commandSuccess({
+            status: 'needs_dns', environment: environmentName, suggestedDns: planned.suggestedDns,
+          }, {
+            hint: planned.blocked.join(' '), next: ['hv_spec', 'hv_plan'],
+            agentInstruction: { action: 'continue', message: 'Set this environment’s dns to suggestedDns with hv_spec. Run hv_plan again and show the exact traffic change for separate approval.' },
+          });
           return commandError('VALIDATION', 'The infrastructure plan is blocked.', {
             details: { blocked: planned.blocked },
             agentInstruction: { action: 'stop_and_report', message: 'Report each blocker in plain language. Do not work around it with provider CLIs or APIs.' },

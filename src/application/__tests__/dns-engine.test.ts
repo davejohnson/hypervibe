@@ -96,6 +96,56 @@ function fixture(provider: 'gcp' | 'aws' | 'cloudflare' = 'gcp') {
 
 describe('DNS shared application authority', () => {
   const traffic = { key: 'route', name, type: 'A' as const, purpose: 'traffic' as const, values: ['192.0.2.8'], ttl: 300 };
+  it('returns only an exact public traffic record for a fresh custom hostname, then separately reviews the saved DNS choice', async () => {
+    const f = fixture('cloudflare'); f.spec.hosting.provider = 'aws'; delete f.spec.dns!.policy;
+    const owner = cloudDomainDnsOwner('aws', name);
+    const route = { ...traffic, type: 'CNAME' as const, values: ['d123example.cloudfront.net'] };
+    const id = cfZoneId + '/' + cfRecordId;
+    f.observe(['old.example.net'], id, 'CNAME');
+    const draft = await f.prepare([route], owner);
+    expect(draft).toMatchObject({ ready:false, actions:[], suggestedDns:{
+      ...f.spec.dns, policy:{proxy:'off'}, adoptRecords:[{id, name, type:'CNAME', values:['old.example.net']}],
+    } });
+    expect(f.plan).not.toHaveBeenCalled();
+    f.spec.dns = draft.suggestedDns!;
+    f.actionType('update');
+    expect((await f.prepare([route], owner)).actions[0]).toMatchObject({ requiresConfirm:true,
+      reason: expect.stringContaining('from old.example.net to d123example.cloudfront.net') });
+    f.observe(['changed.example.net'], id, 'CNAME');
+    expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+    f.spec.dns!.adoptRecords![0]!.id = 'wrong-id';
+    expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+    delete f.spec.dns!.adoptRecords;
+    f.observe(['192.0.2.9'], 'second', 'A');
+    expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+  });
+  it('preserves the existing apex A route when Azure needs a certificate and effective CAA allows only Let’s Encrypt', async () => {
+    const f = fixture();
+    const domain = 'example.com';
+    const id = 'projects/dns-project/managedZones/dns-zone/rrsets/example.com./A';
+    const old = { nativeId: id, name: domain, type: 'A' as const, values: ['192.0.2.20'], ttl: 300 };
+    f.observations.set(domain + '|A', { status: 'present', value: [old] });
+    f.spec.hosting.provider = 'azure';
+    f.spec.domain = domain;
+    f.spec.dns!.adoptRecords = [{ id, name: domain, type: 'A', values: old.values }];
+    f.actionType('update');
+    const { inspectDomainSecurity } = await import('../../domain/services/domain-security.service.js');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const u = new URL(String(input)), name = u.searchParams.get('name')!, type = Number(u.searchParams.get('type'));
+      return Response.json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ name, type }],
+        Answer: type === 257 && name === domain ? [{ name, type, data: '0 issue "letsencrypt.org"' }] : [] });
+    });
+    try {
+      const plan = await prepareDnsEnginePlan({ ctx: f.ctx, project: f.project, environment: f.fresh(), environmentSpec: f.spec,
+        domain, owner: cloudDomainDnsOwner('azure', domain), requiredCertificateIssuer: 'digicert.com',
+        records: [{ key: 'azure_traffic', name: domain, type: 'A', values: ['20.1.2.3'], ttl: 300, purpose: 'traffic' }],
+      }, { ...f.deps, security: inspectDomainSecurity });
+      expect(plan.blocked?.join(' ')).toMatch(/CAA.*digicert.com/i);
+      expect(plan.actions).toEqual([]);
+      expect(f.plan).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
+  });
+
   it('plans a single A route takeover only with the exact existing record and current addresses for review', async () => {
     const f = fixture();
     const nativeId = gcpNativeId.replace(/TXT$/, 'A');

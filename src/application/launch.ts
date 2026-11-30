@@ -248,7 +248,11 @@ async function runLaunch(ctx: CommandContext, params: {
       if (collected.status !== 'collected') return collected;
       planned = await planInfrastructureEngine(ctx, params);
     }
-    if ('blocked' in planned) return { status: 'blocked', message: planned.blocked.join('\n') };
+    if ('blocked' in planned) {
+      if (planned.suggestedDns && environmentSpec.domain) return { status: 'needs_dns', hostname: environmentSpec.domain,
+        dns: planned.suggestedDns, message: planned.blocked.join(' ') };
+      return { status: 'blocked', message: planned.blocked.join('\n') };
+    }
     const pending = planned.actions.filter((action) => action.type !== 'noop');
     const onlyCertificate = pending.length > 0 && pending.every((action) => action.metadata?.operation === 'gcpDomainReady');
     if (!pending.length) {

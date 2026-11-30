@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { azureDomainDnsReady, readAzureDomain } from '../azure-domain.client.js';
+import { azureDomainDnsReady, azureDomainRouteRetired, readAzureDomain } from '../azure-domain.client.js';
 import { azureCertificateId, azureDomainConfiguration, type AzureDomainScope } from '../tofu/azure-domain.config.js';
 import { azureDomainStage } from '../../../../application/azure-domain.js';
 import type { AzureTokenProvider } from '../azure-ops.client.js';
@@ -60,6 +60,21 @@ describe('Azure Container Apps managed domains', () => {
     ['another ingress', (b: any[]) => { b[0].properties.configuration.ingress.fqdn = 'elsewhere.example.com'; }],
   ] as const)('preserves %s', async (_label, modify) => {
     expect(await readAzureDomain(fixture(scope, modify), scope, 'testing')).toHaveProperty('blocked');
+  });
+
+  it('preserves the old Azure origin during propagation and releases a hostname that has moved elsewhere', async () => {
+    const native = { ingressHostname: 'test.azurecontainerapps.io', environmentIp: '20.1.2.3' };
+    const dns = new PublicDnsClient();
+    const query = vi.spyOn(dns, 'query');
+    const known = (type: number, data: string) => ({ status: 'known' as const, code: 0, authenticated: false, answers: [{ name: scope.domain, type, data }] });
+    query.mockResolvedValue(known(5, native.ingressHostname + '.'));
+    expect(await azureDomainRouteRetired(scope.domain, native, dns)).toBe(false);
+    query.mockResolvedValue(known(1, native.environmentIp));
+    expect(await azureDomainRouteRetired(scope.domain, native, dns)).toBe(false);
+    query.mockResolvedValue({ status: 'unknown' });
+    expect(await azureDomainRouteRetired(scope.domain, native, dns)).toBe(false);
+    query.mockResolvedValue(known(5, 'new.example.org.'));
+    expect(await azureDomainRouteRetired(scope.domain, native, dns)).toBe(true);
   });
 
   it('stages the Azure validation sequence and drops a certificate only after observed hostname removal', async () => {

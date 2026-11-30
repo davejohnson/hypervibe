@@ -30,6 +30,9 @@ it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engin
     vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(dnsPlan);
     expect(await planInfrastructureEngine(ctx, input)).toEqual(dnsPlan);
     expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ domain, records, environment }));
+    const suggestedDns = { ...input.spec.environments.site!.dns!, adoptRecords: [{ id: 'verified-id', name:domain, type:'CNAME' as const, values:['original.example.org'] }] };
+    prepare.mockResolvedValue({actions:[],ready:false,blocked:['save the exact record'],suggestedDns});
+    expect(await planInfrastructureEngine(ctx, input)).toEqual({blocked:['save the exact record'],suggestedDns});
     prepare.mockResolvedValue({ actions: [], ready: true });
     const fetch = vi.spyOn(network, 'fetchWithRetry').mockResolvedValue(new Response('wrong', { status: 503 }));
     expect(await planInfrastructureEngine(ctx, input)).toMatchObject({ customDomain: { name: domain, status: 'pending' } });

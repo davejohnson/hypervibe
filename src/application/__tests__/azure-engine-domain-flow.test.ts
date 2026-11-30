@@ -24,10 +24,11 @@ it('reviews each Azure hostname transition and stops a saved apply when the orig
   const env = { domain, dns: { zone: { name: 'example.com' } }, hosting: { provider: 'azure' }, services: { web: { workloadKind: 'web' } } };
   const params = { project: { id: 'p' }, environmentName: 'test', specRevision: 1, spec: { environments: { test: env } } } as unknown as EnginePlanParams;
   const scope: AzureDomainScope = { owner: 'e1', domain, service: 'web', appId: app.serviceId, appCreatedAt: app.resourceCreatedAt, environmentId: app.managedEnvironmentId, validation: 'CNAME' };
-  const native: azure.AzureDomainObservation = { identity: 'source', records: [], fingerprint: 'reviewed', serving: false, attached: false, certificate: 'absent' };
+  const native: azure.AzureDomainObservation = { identity: 'source', ingressHostname: 'demo.azurecontainerapps.io', environmentIp: '20.1.2.3', records: [], fingerprint: 'reviewed', serving: false, attached: false, certificate: 'absent' };
   vi.spyOn(azure, 'readAzureDomain').mockImplementation(async () => native);
   vi.spyOn(azure, 'azureDomainDnsReady').mockResolvedValue(true);
-  vi.spyOn(dns, 'hasOwnedDnsRecords').mockReturnValue(true);
+  vi.spyOn(azure, 'azureDomainRouteRetired').mockResolvedValue(true);
+  vi.spyOn(dns, 'hasPublishedDomainDns').mockReturnValue(true);
   let review: AzureDomainReview | undefined;
   vi.spyOn(shared, 'recordEnginePlan').mockImplementation(input => {
     review = input.engine.azureDomain as AzureDomainReview;
@@ -82,4 +83,16 @@ it('reviews each Azure hostname transition and stops a saved apply when the orig
   native.attached = native.serving = false;
   await planAzureDomain(c, params, engine, true);
   expect(planned.at(-1)).toEqual([AZURE_CERTIFICATE]);
+});
+
+it('requires an acknowledged DNS publication on the exact hostname before requesting its Azure certificate', () => {
+  const domain = 'shop.example.com';
+  const owner = dns.cloudDomainDnsOwner('azure', domain);
+  const recorded = { version: 1, zone: {}, recordsEncrypted: 'private', ownersEncrypted: 'private', configurationEncrypted: 'private',
+    ownerDomains: { [owner]: domain }, ownedOwners: [owner] };
+  const envWith = (record: object) => ({ platformBindings: { ['dnsEngine_' + owner]: record } }) as AzureEngineContext['environment'];
+  expect(dns.hasPublishedDomainDns(envWith(recorded), owner, domain)).toBe(true);
+  expect(dns.hasPublishedDomainDns(envWith(recorded), owner, 'other.example.com')).toBe(false);
+  expect(dns.hasPublishedDomainDns(envWith({ ...recorded, attempt: { owner } }), owner, domain)).toBe(false);
+  expect(dns.hasPublishedDomainDns(envWith({ ...recorded, ownedOwners: [] }), owner, domain)).toBe(false);
 });

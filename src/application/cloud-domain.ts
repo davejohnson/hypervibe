@@ -74,7 +74,7 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
         trafficChangeNotice: 'Azure issues the certificate after public traffic points to the app. HTTPS on this hostname may be unavailable while Azure issues it.',
       }),
       ...(!traffic && { retainExistingTypes: ['A', 'AAAA', 'CNAME'] }) });
-    if (prepared.blocked) return { blocked: prepared.blocked };
+    if (prepared.blocked) return { blocked: prepared.blocked, ...(prepared.suggestedDns && { suggestedDns: prepared.suggestedDns }) };
     if (!prepared.ready) return persistDnsPlanRun(ctx, { ...params, environment, prepared,
       source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach', fingerprint: sourceDigest(observation) } });
   }
