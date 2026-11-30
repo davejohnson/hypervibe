@@ -43,7 +43,9 @@ export function summarizeCharges(rows: DailyCharge[], endExclusive: string, sour
   const elapsed = Number(through.slice(-2));
   const monthToDate = current.reduce((sum, row) => sum + row.amount, 0);
   const previous = rows.filter(row => !row.day.startsWith(currentMonth));
-  const cutoff = from.slice(0, 8) + through.slice(-2);
+  // Last month may be shorter than the day reached this month; compare with all of it then.
+  const lastDayOfPrevious = new Date(Date.UTC(asOf.getUTCFullYear(), new Date(through).getUTCMonth(), 0)).getUTCDate();
+  const cutoff = from.slice(0, 8) + String(Math.min(elapsed, lastDayOfPrevious)).padStart(2, '0');
   let biggestChange: 'unknown' | { service: string; amount: number; comparison: string } = 'unknown';
   if (previous.some(row => row.day >= cutoff)) {
     const deltas = new Map<string, number>();

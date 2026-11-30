@@ -1,5 +1,6 @@
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
@@ -13,6 +14,21 @@ import type { EngineBinding } from './infrastructure-engine.js';
 
 function hostname(url: string | undefined) {
   try { return url ? new URL(url).hostname : undefined; } catch { return undefined; }
+}
+
+/** Everything else in the project that still points at the source being retired. */
+export function sourceDependants(spec: ProjectSpec, from: string): string[] {
+  const found: string[] = [];
+  for (const [name, env] of Object.entries(spec.environments)) {
+    if (name === from) continue;
+    if (env.deploy?.promoteFrom === from || env.domainTarget?.environment === from) found.push(`${name} still uses ${from} for releases or traffic.`);
+    if (env.dataMigration?.fromEnvironment === from) found.push(`${name} still copies its data from ${from}.`);
+    if (env.ios?.release?.promoteFrom === from) found.push(`${name} still promotes its iOS build from ${from}.`);
+  }
+  if ([spec.github, spec.devops, spec.collaboration].some(settings => settings?.canonicalEnvironment === from)) {
+    found.push(`Project-level repository settings are still planned through ${from}.`);
+  }
+  return found;
 }
 
 /** This assessment never creates a migration target, plan, lock or receipt. */
@@ -103,9 +119,7 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   if (old.database && (!copy || !migration?.database?.match) || buckets.some(name => !copy || !migration?.storage?.some(item => item.name === name && item.match))) {
     unknown.push('Verify the final copy of each source database and application bucket.');
   }
-  for (const [name, env] of Object.entries(saved.spec.environments)) {
-    if (name !== from && (env.deploy?.promoteFrom === from || env.domainTarget?.environment === from)) blockers.push(`${name} still uses ${from} for releases or traffic.`);
-  }
+  blockers.push(...sourceDependants(saved.spec, from));
   const declaredTargets = Object.entries(next.services).map(([service, settings]) => ({ service,
     databaseAliases: Object.keys(settings.databaseEnvAliases ?? {}),
     buckets: Object.entries(next.storage ?? {}).filter(([, bucket]) => bucket.injectInto.includes(service)).map(([name]) => name) }));
