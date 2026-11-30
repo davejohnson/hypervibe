@@ -8,7 +8,8 @@
 export const RELEASE_SCRIPT = String.raw`
 const [resource, image, healthPath, kind = 'services', startCommand = '-'] = process.argv.slice(2);
 const token = process.env.GCP_TOKEN;
-const base = 'https://run.googleapis.com/v2/projects/' + process.env.GCP_PROJECT + '/locations/' + process.env.GCP_REGION + '/' + kind + '/' + resource;
+const resourceName = 'projects/' + process.env.GCP_PROJECT + '/locations/' + process.env.GCP_REGION + '/' + kind + '/' + resource;
+const base = 'https://run.googleapis.com/v2/' + resourceName;
 const call = async (url, init = {}) => fetch(url, { ...init, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } });
 const isJob = kind === 'jobs';
 const current = await (await call(base)).json();
@@ -32,6 +33,7 @@ for (let i = 0; i < 200 && !operation.done; i++) { await new Promise((r) => setT
 if (!operation.done || operation.error) throw new Error('Rollout failed: ' + (operation.error?.message ?? 'did not finish'));
 const after = await (await call(base)).json();
 const running = isJob ? after.template?.template?.containers?.[0]?.image : after.template?.containers?.[0]?.image;
+if (current.uid && (after.uid !== current.uid || after.name !== current.name)) throw new Error('The Cloud Run workload was replaced during release.');
 if (running !== image || (!isJob && after.latestReadyRevision !== after.latestCreatedRevision)) throw new Error('The new image is not active.');
 // A release command (migrations) runs now on the new image and must succeed before any service is switched.
 if (isJob && process.env.HYPERVIBE_RUN_JOB === '1') {
@@ -62,6 +64,11 @@ if (!isJob && healthPath) {
   // Mirrors healthCheckFailed in release-health.ts: a declared path on a public service must answer below 400.
   if (response.status >= (process.env.HYPERVIBE_HEALTH_STRICT === '1' ? 400 : 500)) throw new Error(healthPath + ' returned HTTP ' + response.status);
   console.log('Health ' + healthPath + ': HTTP ' + response.status);
+}
+// The receipt can identify this instance even when the Cloud Run name is reused.
+if (process.env.GITHUB_OUTPUT && typeof current.uid === 'string' && /^[0-9a-f-]{36}$/i.test(current.uid) && current.uid === after.uid && current.name === resourceName && current.etag) {
+  const { appendFileSync } = await import('node:fs');
+  appendFileSync(process.env.GITHUB_OUTPUT, 'uid=' + current.uid + '\n');
 }
 console.log('Released ' + image + ' to ' + resource + (isJob ? ' (next scheduled run)' : after.uri ? ' at ' + after.uri : ''));
 `.trim();

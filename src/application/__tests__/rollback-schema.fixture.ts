@@ -29,8 +29,8 @@ export async function withRollbackSchemaFixture(hostname: string, servingRelease
   try {
     if (!postgres) await db.connect();
     const record = randomUUID();
-    await db.query('CREATE TEMP TABLE conformance_release_record (id integer PRIMARY KEY, marker uuid NOT NULL)');
-    await db.query('INSERT INTO conformance_release_record VALUES (1, $1)', [record]);
+    await db.query('CREATE TEMP TABLE conformance_release_record (id integer PRIMARY KEY, marker uuid NOT NULL, record uuid NOT NULL)');
+    await db.query('INSERT INTO conformance_release_record VALUES (1, $1, $1)', [record]);
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     const read = () => new Promise<Proof>((resolve, reject) => {
       const port = (server.address() as AddressInfo).port;
@@ -42,7 +42,7 @@ export async function withRollbackSchemaFixture(hostname: string, servingRelease
         });
       }).on('error', reject);
     });
-    await verify({ record, read, migrate: async () => { await db.query('ALTER TABLE conformance_release_record RENAME COLUMN marker TO record'); } });
+    await verify({ record, read, migrate: async () => { await db.query('ALTER TABLE conformance_release_record DROP COLUMN marker'); } });
   } finally {
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     if (!postgres) await db.end();

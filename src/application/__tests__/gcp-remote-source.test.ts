@@ -1,8 +1,13 @@
+import YAML from 'yaml';
+import { serveReleaseArtifact } from './engine-ci-rollback.fixture.js';
+import { gcpBoundRelease } from '../launch.js';
+import { renderReleaseWorkflow } from '../infrastructure-engine-ci.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -30,6 +35,7 @@ import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
 // and https://docs.github.com/en/rest/commits/commits#get-a-commit.
 let directory: string;
 const sha = 'a'.repeat(40);
+const webUid = 'ca4ed8b7-df82-4e4d-a8d4-4a822da3c87f';
 const token = 'synthetic-private-repository-token';
 const root = `owner-app-${sha.slice(0, 7)}`;
 let archive: Buffer;
@@ -48,7 +54,7 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
   const project = ctx.repos.projects.create({ name: 'remote-release', defaultPlatform: 'cloudrun', gitRemoteUrl: 'https://github.com/owner/app.git' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
   ctx.repos.environments.updatePlatformBindings(environment.id, { projectId: 'demo-project', environmentId: 'us-central1',
-    engine: { kind: 'opentofu' }, services: { web: { serviceId: 'web-staging', resourceUid: 'original-web' } } });
+    engine: { kind: 'opentofu' }, services: { web: { serviceId: 'web-staging', resourceUid: webUid } } });
   const connections = new ConnectionRepository();
   const connection = connections.create({ provider: 'cloudrun', scope: 'owner/app', credentialsEncrypted: getSecretStore().encryptObject({
     projectId: 'demo-project', runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com',
@@ -71,7 +77,7 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
       headers: { location: `https://codeload.github.com/owner/app/legacy.tar.gz/${sha}?token=private-receipt` } });
     if (url.startsWith('https://codeload.github.com/')) return new Response(new Uint8Array(archive), { headers: { 'content-type': 'application/gzip' } });
     if (url.endsWith('/services/web-staging')) return Response.json({ name: 'projects/demo-project/locations/us-central1/services/web-staging',
-      uid: 'original-web', etag: 'service-etag', labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' } });
+      uid: webUid, etag: 'service-etag', labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' } });
     throw new Error('Unexpected request');
   });
   vi.stubGlobal('fetch', fetch);
@@ -90,7 +96,7 @@ describe('GCP release without a local checkout', () => {
     git('remote', 'add', 'origin', f.project.gitRemoteUrl!);
     writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify(f.spec));
     writeFileSync(path.join(checkout, '.hypervibe', 'bindings.json'), JSON.stringify({
-      version: 1, project: f.project.name, environments: { staging: { platformBindings: { ...env.platformBindings, services: { web: { serviceId: 'web-staging', resourceUid: 'original-web' } } } } }
+      version: 1, project: f.project.name, environments: { staging: { platformBindings: { ...env.platformBindings, services: { web: { serviceId: 'web-staging', resourceUid: webUid } } } } }
     }));
     git('add', '.');
     git('-c', 'user.name=Teammate', '-c', 'user.email=teammate@example.invalid', 'commit', '--quiet', '-m', 'New release');
@@ -118,7 +124,7 @@ describe('GCP release without a local checkout', () => {
       expect(f.fetch).toHaveBeenCalled();
 
       const image = 'registry.example/site@sha256:' + 'c'.repeat(64);
-      const resource = { name: url.slice('https://run.googleapis.com/v2/'.length), uid: 'original-web', etag: 'service-etag',
+      const resource = { name: url.slice('https://run.googleapis.com/v2/'.length), uid: webUid, etag: 'service-etag',
         labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' }, template: { containers: [{ image }] },
         uri: 'https://ready.example.test', terminalCondition: { state: 'CONDITION_SUCCEEDED' }, latestReadyRevision: 'web-1', latestCreatedRevision: 'web-1' };
       f.fetch.mockImplementation(async () => Response.json({ ...resource, labels: { 'managed-by': 'someone-else', 'hv-service': 'web' } }));
@@ -182,7 +188,7 @@ describe('GCP release without a local checkout', () => {
       }
       const tofu = Object.create(OpenTofuEngine.prototype) as OpenTofuEngine;
       vi.spyOn(sharedEngine, 'openTofuEngine').mockResolvedValue(tofu);
-      const values = { id: 'projects/another-project/locations/us-central1/services/web-staging', uid: 'original-web' };
+      const values = { id: 'projects/another-project/locations/us-central1/services/web-staging', uid: webUid };
       vi.spyOn(tofu, 'inspectState').mockImplementation(async input => ({ ok: true, present: true, value: input.project({
         values: { root_module: { resources: [{ address: 'google_cloud_run_v2_service.web', type: 'google_cloud_run_v2_service', mode: 'managed', values }] } }
       }) }));
@@ -191,7 +197,7 @@ describe('GCP release without a local checkout', () => {
       values.id = 'projects/demo-project/locations/us-central1/services/web-staging';
       expect(await f.release()).not.toHaveProperty('blocked');
       expect(f.uploadBuild).toHaveBeenCalledOnce();
-      expect(f.ctx.repos.environments.findById(env.id)?.platformBindings.services).toMatchObject({ web: { resourceUid: 'original-web' } });
+      expect(f.ctx.repos.environments.findById(env.id)?.platformBindings.services).toMatchObject({ web: { resourceUid: webUid } });
     } finally { vi.unstubAllEnvs(); }
   });
 
@@ -275,7 +281,7 @@ describe('Google release command results and logs', () => {
   const executionPrefix = `projects/${projectId}/locations/${region}/jobs/${job}/executions/`;
   const jobIdentity = { name: `projects/${projectId}/locations/${region}/jobs/${job}`, uid: 'original-job',
     labels: { 'managed-by': 'hypervibe', 'hv-service': 'release' } };
-  const webIdentity = { name: `projects/${projectId}/locations/${region}/services/web-staging`, uid: 'original-web',
+  const webIdentity = { name: `projects/${projectId}/locations/${region}/services/web-staging`, uid: webUid,
     labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' } };
   const logs = { source: 'release-command', project: 'remote-release', env: 'staging' };
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -284,7 +290,7 @@ describe('Google release command results and logs', () => {
     const f = fixture('owner/app', true, privateKey);
     const environment = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
     const bindings = { projectId, environmentId: region, engine: { kind: 'opentofu', releaseJob: job, releaseJobIdentity: { resourceUid: 'original-job' } },
-      services: { web: { serviceId: 'web-staging', resourceUid: 'original-web' }, 'release-command': { serviceId: 'a-real-service' } } };
+      services: { web: { serviceId: 'web-staging', resourceUid: webUid }, 'release-command': { serviceId: 'a-real-service' } } };
     f.ctx.repos.environments.updatePlatformBindings(environment.id, bindings);
     f.spec.environments.staging!.hosting.region = region;
     f.spec.environments.staging!.migrations = { mode: 'releaseCommand', command: 'npm run migrate' };
@@ -305,7 +311,7 @@ describe('Google release command results and logs', () => {
           ...(outcome === 'success' ? { succeededCount: 1 } : { failedCount: 1 }) } });
       }
       if (String(url).split('?')[0] === `${prefix}/services/web-staging`) return Response.json(init?.method === 'PATCH' ? { done: true } :
-        { ...webIdentity, etag: 'service-etag', generation: '1', observedGeneration: '1', template: { containers: [{ image }] }, uri: 'https://web.example.test',
+        { ...webIdentity, trafficStatuses: [{ percent: 100, revision: 'web-1' }], etag: 'service-etag', generation: '1', observedGeneration: '1', template: { containers: [{ image }] }, uri: 'https://web.example.test',
           latestReadyRevision: 'web-1', latestCreatedRevision: 'web-1', terminalCondition: { state: 'CONDITION_SUCCEEDED' } });
       if (String(url) === 'https://web.example.test/') return new Response(null, { status: httpStatus });
       if (url === 'https://logging.googleapis.com/v2/entries:list') return Response.json({ entries: [{
@@ -319,6 +325,142 @@ describe('Google release command results and logs', () => {
     registerHvObservabilityTools(commands, f.ctx);
     return { ...f, commands, environment, bindings, prefix };
   }
+
+  it('consumes the generated GitHub workflow receipt through hv_rollback and rejects altered source programs', async () => {
+    const f = setup();
+    const environmentName = 'staging';
+    // A successful older local release has a digest but no provider instance identifier.
+    const addReceipt = RunRepository.prototype.addReceipt;
+    const legacyWriter = vi.spyOn(RunRepository.prototype, 'addReceipt').mockImplementation(function (this: RunRepository, id, receipt) {
+      if (receipt.step === 'release:web' && receipt.result) {
+        const { resourceUid: omitted, ...legacy } = receipt.result;
+        expect(omitted).toBe(webUid);
+        return addReceipt.call(this, id, { ...receipt, result: legacy });
+      }
+      return addReceipt.call(this, id, receipt);
+    });
+    expect(await f.commands.execute('hv_deploy', { project: f.project.name, env: environmentName })).toMatchObject({ ok: true });
+    legacyWriter.mockRestore();
+    f.fetch.mockClear();
+    f.uploadBuild.mockClear();
+    f.spec.environments.staging!.deploy = { strategy: 'branch', branch: 'main', trigger: 'ci' };
+    new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+    const ci = { repository: 'owner/app', provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g', releaseIdentity: 'release@demo-project.iam.gserviceaccount.com' };
+    const bindings = { ...f.bindings, engine: { ...f.bindings.engine, kind: 'opentofu' as const, ci } };
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, bindings);
+    const config = gcpBoundRelease(f.spec, environmentName, bindings, { gcpProjectId: projectId, region }, ci);
+    if ('blocked' in config) throw new Error(config.blocked);
+    const workflow = renderReleaseWorkflow(config);
+    const steps = YAML.parse(workflow).jobs.release.steps;
+    const produce = steps.find((s: { name?: string }) => s.name === 'Record released images');
+    const digest = 'sha256:' + 'b'.repeat(64);
+    const released = steps.find((s: { name?: string }) => s.name === 'Release web');
+    const uid = 'ca4ed8b7-df82-4e4d-a8d4-4a822da3c87f';
+    const resourceName = JSON.parse(produce.env.RELEASE_RESULTS)[0].serviceId;
+    const fetchStub = path.join(directory, 'cloud-run-fetch.mjs');
+    writeFileSync(fetchStub, `const service = { name: ${JSON.stringify(resourceName)}, uid: ${JSON.stringify(uid)}, etag: 'etag',
+      template: { containers: [{ image: 'previous' }] }, uri: 'https://web.example.test/',
+      latestReadyRevision: 'web-1', latestCreatedRevision: 'web-1' };
+      globalThis.fetch = async (url, init = {}) => {
+        if (String(url).startsWith(service.uri)) return new Response(null, { status: 200 });
+        if (!String(url).startsWith('https://run.googleapis.com/v2/' + service.name)) throw new Error('Unexpected Cloud Run target');
+        if (init.method === 'PATCH') {
+          const body = JSON.parse(init.body);
+          if (body.etag !== service.etag) throw new Error('Missing Cloud Run precondition');
+          service.template = body.template;
+          return Response.json({ done: true });
+        }
+        return Response.json(service);
+      };`);
+    const output = path.join(directory, 'release-output');
+    execFileSync('bash', ['-e', '-c', released.run.replace('${{ steps.build_web.outputs.digest }}', digest)], {
+      cwd: directory, env: { ...process.env, NODE_OPTIONS: '--import=' + pathToFileURL(fetchStub).href,
+        GCP_PROJECT: projectId, GCP_REGION: region, GITHUB_OUTPUT: output },
+    });
+    const producedUid = readFileSync(output, 'utf8').trim().split('=')[1];
+    expect(producedUid).toBe(uid);
+    execFileSync('bash', ['-e', '-c', produce.run], { env: { ...process.env, RUNNER_TEMP: directory, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_SHA: sha, GITHUB_REPOSITORY: ci.repository, ...produce.env, RELEASE_RESULTS: produce.env.RELEASE_RESULTS.replace('${{ steps.build_web.outputs.digest }}', digest).replace('${{ steps.release_web.outputs.uid }}', producedUid!) } });
+    const receipt = JSON.parse(readFileSync(path.join(directory, 'hypervibe-release.json'), 'utf8'));
+    const historical = { sha, repository: ci.repository, environment: environmentName, spec: f.spec, workflow, receipt,
+      bindings: { version: 1, project: f.project.name, environments: { staging: { platformBindings: bindings } } } };
+    const { artifact } = serveReleaseArtifact(historical);
+    const restore = { project: f.project.name, env: environmentName, toSha: sha, confirm: true };
+    const expected = config.services[0]!.image + '@' + digest;
+    const transport = f.fetch.getMockImplementation()!;
+    f.fetch.mockImplementation(async (url, init) => {
+      const response = await transport(url, init);
+      if (!String(url).startsWith(f.prefix + '/services/web-staging') || init?.method === 'PATCH') return response;
+      const service = await response.json() as { uid: string; template: { containers: Array<{ image: string }> } };
+      service.template.containers[0]!.image = expected;
+      return Response.json(service);
+    });
+    const preview = await f.commands.execute('hv_rollback', { ...restore, action: 'preview' });
+    expect(preview, JSON.stringify(preview.error)).toMatchObject({ ok: true, data: { sourceRunId: '123', workloads: [{ image: expected }] } });
+    historical.workflow += '\n# modified';
+    expect(await f.commands.execute('hv_rollback', restore)).toMatchObject({ ok: false });
+    expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toEqual([]);
+    historical.workflow = workflow;
+    artifact.expired = true;
+    expect(await f.commands.execute('hv_rollback', restore)).toMatchObject({ ok: false });
+    artifact.expired = false;
+    expect(await f.commands.execute('hv_rollback', { ...restore, confirm: true })).toMatchObject({ ok: true, data: { restoreVerified: true,
+      results: [{ service: 'web', imageUri: expected, status: 'released' }] } });
+    expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(1);
+    expect(f.uploadBuild).not.toHaveBeenCalled();
+  });
+
+  it('rolls a data-backed app back by SHA without rebuilding or running its release command', async () => {
+    const f = setup();
+    f.spec.environments.staging!.database = { provider: 'cloudsql', engine: 'postgres' };
+    new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+    const args = { project: f.project.name, env: 'staging' };
+    const deploy = await f.commands.execute('hv_deploy', args);
+    expect(deploy.ok, JSON.stringify(deploy.error)).toBe(true);
+    const otherImage = image.replace('b'.repeat(64), 'c'.repeat(64));
+    const beforeRollback = f.fetch.getMockImplementation()!;
+    let serving = otherImage;
+    let uid = 'replacement-web';
+    let replaceOnPatch = false;
+    f.fetch.mockImplementation(async (url, init) => {
+      const response = await beforeRollback(url, init);
+      if (!String(url).startsWith(f.prefix + '/services/web-staging')) return response;
+      if (init?.method === 'PATCH') {
+        serving = JSON.parse(String(init.body)).template.containers[0].image;
+        if (replaceOnPatch) uid = 'replacement-web';
+        return response;
+      }
+      const service = await response.json() as { uid: string; template: { containers: Array<Record<string, unknown>> } };
+      service.uid = uid;
+      service.template.containers[0] = { image: serving, env: [{ name: 'DATABASE', value: 'current' }], args: ['serve'] };
+      return Response.json(service);
+    });
+    const restore = { ...args, toSha: sha, confirm: true };
+    f.fetch.mockClear();
+    const preview = await f.commands.execute('hv_rollback', { ...restore, action: 'preview' });
+    expect(preview, JSON.stringify(preview.error)).toMatchObject({ ok: true, data: { rollbackToSha: sha, restoreVerified: false } });
+    expect(f.fetch).not.toHaveBeenCalled();
+    expect((await f.commands.execute('hv_rollback', restore)).ok).toBe(false);
+    expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toEqual([]);
+    uid = 'ca4ed8b7-df82-4e4d-a8d4-4a822da3c87f';
+    replaceOnPatch = true;
+    expect((await f.commands.execute('hv_rollback', restore)).ok).toBe(false);
+    expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(1);
+    f.fetch.mockClear();
+    replaceOnPatch = false;
+    uid = 'ca4ed8b7-df82-4e4d-a8d4-4a822da3c87f';
+    const result = await f.commands.execute('hv_rollback', restore);
+    expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true, data: { status: 'succeeded', rollbackToSha: sha } });
+    const mutations = f.fetch.mock.calls.filter(([url, init]) => init?.method === 'PATCH' || String(url).endsWith(':run'));
+    expect(mutations.map(([url, init]) => [String(url), JSON.parse(String(init?.body)).template.containers[0].image])).toEqual([
+      [f.prefix + '/services/web-staging?updateMask=template.containers', image],
+    ]);
+    expect(JSON.parse(String(mutations[0]![1]?.body)).template.containers).toEqual([
+      { image, env: [{ name: 'DATABASE', value: 'current' }], args: ['serve'] },
+    ]);
+    expect(serving).toBe(image);
+    expect(f.uploadBuild).toHaveBeenCalledTimes(1);
+  });
 
   it.each([
     ['success', 200, true, 'released'],
@@ -438,8 +580,23 @@ describe('Google release command results and logs', () => {
     expect(f.fetch.mock.calls.some(([url]) => String(url).endsWith(':run'))).toBe(false);
   });
 
-  it('reads a cutover release completed by another caller before acquiring the apply lock', async () => {
+  it.each([false, true])('preserves a cutover completed by another caller before acquiring the lock (recover legacy job: %s)', async legacy => {
     const f = setup();
+    if (legacy) {
+      f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { kind: 'opentofu', releaseJob: job } });
+      const bucket = 'hv-state-' + canonicalJsonSha256(['owner/app', f.project.name, projectId, region]).slice(0, 24);
+      f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { projectState: {
+        version: 1, project: f.project.id, environment: f.environment.id, repository: 'owner/app', stage: 'active',
+        store: { provider: 'gcp', project: projectId, region, bucket },
+        partitions: [{ environmentId: f.environment.id, partition: 'environment' }],
+      } });
+      const tofu = Object.create(OpenTofuEngine.prototype) as OpenTofuEngine;
+      vi.spyOn(sharedEngine, 'openTofuEngine').mockResolvedValue(tofu);
+      vi.spyOn(tofu, 'inspectState').mockImplementation(async input => ({ ok: true, present: true, value: input.project({
+        values: { root_module: { resources: [{ address: 'google_cloud_run_v2_job.release_command', type: 'google_cloud_run_v2_job',
+          mode: 'managed', values: { id: jobIdentity.name, uid: jobIdentity.uid } }] } },
+      }) }));
+    }
     let enterSource!: () => void;
     let resumeSource!: () => void;
     const sourceRead = new Promise<void>(resolve => { enterSource = resolve; });

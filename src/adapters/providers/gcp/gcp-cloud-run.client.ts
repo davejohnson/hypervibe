@@ -60,7 +60,7 @@ function commandMatches(container: Record<string, unknown>, startCommand: string
     && JSON.stringify(container.args ?? []) === JSON.stringify(desired.args ?? []);
 }
 
-type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url'> & { etag?: string };
+type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url' | 'resourceUid'> & { etag?: string };
 
 export function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string, reuseCurrent = false,
   expectedCommand?: string, reviewed?: Record<string, any>): Promise<ImageRelease> {
@@ -126,7 +126,9 @@ async function updateWorkloadImage(
   if (!reuse || reviewed) observed = await get();
 
   if (observed.state !== 'present') return { status: 'unknown', message: `The release finished but ${resource} could not be observed.` };
-  if (reviewed && (observed.value.uid !== reviewed.uid || (job && !observed.value.etag) || (reuse && observed.value.etag !== reviewed.etag))) {
+  const identityChanged = (reviewed || current.uid) && (observed.value.uid !== current.uid || observed.value.name !== current.name);
+  const versionUnverified = reviewed && ((job && !observed.value.etag) || (reuse && observed.value.etag !== reviewed.etag));
+  if (identityChanged || versionUnverified) {
     return { status: 'unknown', message: `The released workload identity or version could not be verified for ${resource}.` };
   }
   const running = workloadContainers(kind, observed.value)[0];
@@ -139,6 +141,7 @@ async function updateWorkloadImage(
     status: 'released',
     message: reuse ? `Cloud Run verified the cutover image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`,
     ...(job && (reviewed || expectedJobCommand) && { etag: observed.value.etag }),
+    ...(typeof current.uid === 'string' && { resourceUid: current.uid }),
     ...(!job && typeof observed.value.uri === 'string' && { url: observed.value.uri }),
   };
 }
