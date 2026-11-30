@@ -1,4 +1,4 @@
-import type { EngineAuthentication, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
+import type { EngineAuthentication, EngineConfiguration, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { AzureEngineCredentials } from '../azure-engine.adapter.js';
 import { buildAzureConfiguration, type AzureEngineInput, type AzureSharedInput } from './azure-engine.config.js';
 
@@ -52,19 +52,47 @@ const TIME_PROVIDER_LOCK_HASHES = [
   'h1:hv6Fp4zk1JQ7Dj+cmUJZmuI3aLEGjw4VSFyqgUvisDg=', 'h1:oMHgtUYEDs1DJrTXNPgSNoQ0f+0FZ+nAYJWJYpHBtAI=', 'h1:qdSn+kIg2bcZkgGLJ5zQ1K03qoRWYYBxGv6J7SWlShY=',
 ];
 
-/**
- * OpenTofu runs as the project's deploy identity. azurerm takes the client
- * secret itself (it has no way to accept a pre-issued access token), so the
- * secret is passed only through the engine process environment and redacted
- * from every output; the deploy identity's roles stop at the project's resource group.
- */
+/** Bind state access to the separate group reviewed during connection setup. */
+export function azureStateAccess(connection: AzureEngineCredentials, group: unknown) {
+  const access = connection.projectStateAccess;
+  if (!access || access.resourceGroup !== group || group === connection.resourceGroup ||
+    access.clientId.toLowerCase() === connection.clientId.toLowerCase() || access.principalId.toLowerCase() === connection.deployPrincipalId.toLowerCase() ||
+    Date.parse(access.clientSecretExpiresAt) <= Date.now()) {
+    throw new Error('Connect your Azure account with hv_connections provider="azure" action="connect" to manage this project’s infrastructure.');
+  }
+  return access;
+}
+
+/** OpenTofu's Blob backend and Key Vault use ARM_*; the workload provider keeps the
+ * existing deployment identity. Ephemeral inputs stay out of saved plans and state. */
+function workloadProviderCredentials(configuration: EngineConfiguration): EngineConfiguration {
+  const files = { ...configuration.files };
+  for (const [name, raw] of Object.entries(files)) {
+    const document = raw as { provider?: { azurerm?: object[] } };
+    if (!document?.provider?.azurerm) continue;
+    files[name] = { ...document, provider: { ...document.provider, azurerm: document.provider.azurerm.map(provider => ({
+      ...provider, client_id: '${var.hv_workload_client}', client_secret: '${var.hv_workload_secret}',
+    })) } };
+    files['workload-credentials.tf.json'] = { variable: {
+      hv_workload_client: { type: 'string', ephemeral: true }, hv_workload_secret: { type: 'string', sensitive: true, ephemeral: true },
+    } };
+  }
+  return { ...configuration, files };
+}
+
 export function azureEngineAuthentication(connection: AzureEngineCredentials): EngineAuthentication {
   return {
     env: {
       ARM_TENANT_ID: connection.tenantId, ARM_SUBSCRIPTION_ID: connection.subscriptionId,
       ARM_CLIENT_ID: connection.clientId, ARM_CLIENT_SECRET: connection.clientSecret,
     },
-    redact: [connection.clientSecret],
+    redact: [connection.clientSecret, ...(connection.projectStateAccess ? [connection.projectStateAccess.clientSecret] : [])],
+    projectSession(backend, configuration) {
+      const access = azureStateAccess(connection, backend.azurerm?.resource_group_name);
+      return { env: { ARM_CLIENT_ID: access.clientId, ARM_CLIENT_SECRET: access.clientSecret,
+        TF_VAR_hv_workload_client: connection.clientId, TF_VAR_hv_workload_secret: connection.clientSecret },
+        configuration: workloadProviderCredentials(configuration) };
+    },
   };
 }
 

@@ -252,7 +252,19 @@ requires explicit intent to adopt and the exact reviewed mapping.
 Clone the project repository and connect GitHub and the project’s cloud account
 using your own credentials. Hypervibe reads the project settings and resource
 IDs from the committed `.hypervibe/spec.json` and `.hypervibe/bindings.json`.
-Use `hv_plan` to review infrastructure changes from this checkout.
+For a new GitHub-linked GCP, AWS or Azure project, review the state storage and encryption key
+in the first ordinary `hv_plan`, approve the displayed actions with `hv_apply`,
+then plan the application. Commit the generated bindings after the first apply
+and whenever a new state partition is recorded. A teammate can then plan and
+apply with their own verified project cloud access.
+
+For an existing app using local state, set the environment’s
+`hosting.managementState` to `"project"` with `hv_spec` on the installation holding
+its existing infrastructure state. Review setup and the following state transfer
+as separate plans. Commit the resulting bindings after transfer. The original
+files stay on that computer. The project pays its provider for storage,
+retained versions and applicable encryption key usage. Personal credentials
+and the Hypervibe database stay local.
 
 ## Domains and DNS
 

@@ -8,6 +8,12 @@ import { healthCheckFailed, strictHealthCheck } from '../domain/services/release
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { statSync } from 'node:fs';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
+import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
+import { googleOperatorToken } from '../adapters/providers/gcp/gcp-project-operator.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { readGoogleProjectManagementAccess } from '../adapters/providers/gcp/gcp-project-management-access.js';
+import { recordProjectStateLineage } from './project-management-state.js';
+import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import { domainServiceFor, environmentDomains, engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { secretTargetsService } from '../domain/services/secret-service-scope.js';
 import { buildDatabaseAliasEnvVars, databaseEnvAliasKeys } from '../domain/services/database-env.js';
@@ -233,12 +239,33 @@ export interface EngineContext {
   state: EngineStateIdentity;
 }
 
-export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'>, environmentProjectId?: string): Promise<CloudRunAdapter | undefined> {
+export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & Partial<Pick<Project, 'id' | 'name'>>, environmentProjectId?: string, selectedEnvironment?: Environment | null): Promise<CloudRunAdapter | undefined> {
   const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl);
   if (!repository) return undefined;
   const scope = gcpConnectionScope(repository, environmentProjectId);
   const connection = new ConnectionRepository().findByProviderAndScope('cloudrun', scope);
-  if (!connection || connection.status !== 'verified') return undefined;
+  if (!connection || connection.status !== 'verified') {
+    if (!project.id || !project.name) return undefined;
+    const projectName = project.name;
+    const environments = selectedEnvironment ? [selectedEnvironment] : new EnvironmentRepository().findByProjectId(project.id);
+    const eligible = environments.flatMap(environment => {
+      if (!environment.platformBindings.projectState) return [];
+      const binding = projectStateBindingSchema.parse(environment.platformBindings.projectState);
+      if (binding.stage !== 'active' || binding.store.provider !== 'gcp' || !binding.googleOperator ||
+        environmentProjectId && environmentProjectId !== binding.store.project) return [];
+      const { store, googleOperator } = binding;
+      // Verify the repository, selected environment and deterministic store before an identity exchange.
+      withProjectState({env:{},redact:[]}, environment, repository, {provider:'gcp', project:store.project, region:store.region}, projectName);
+      return [{store, googleOperator}];
+    });
+    const target = eligible[0];
+    if (!target || eligible.some(e => e.store.project !== target.store.project || e.googleOperator.deployment.id !== target.googleOperator.deployment.id ||
+      e.googleOperator.runtime.id !== target.googleOperator.runtime.id)) return undefined;
+    const adapter = new CloudRunAdapter();
+    await adapter.connectProjectOperator(target.store.project, target.store.region, target.googleOperator.deployment.email, target.googleOperator.runtime.email,
+      async scope => googleOperatorToken(target.googleOperator, await getDefaultAdminAccessToken(), scope));
+    return adapter;
+  }
   const credentials = getSecretStore().decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
   if (environmentProjectId && !gcpCredentialsMatchProject(credentials, environmentProjectId)) return undefined;
   const adapter = new CloudRunAdapter();
@@ -292,7 +319,9 @@ export async function resolveEngineContext(
       ?? gcpUnboundStateConflict(existing, environmentProjectId);
     if (conflict) return { blocked: conflict };
   }
-  const adapter = await engineGcpAdapter(project, environmentProjectId);
+  let adapter;
+  try { adapter = await engineGcpAdapter(project, environmentProjectId, existing); }
+  catch (error) { return { blocked: error instanceof Error ? error.message : 'Google project sign-in could not be verified.' }; }
   if (!adapter) {
     if (environmentProjectId) return { blocked: `Run hv_launch for ${environmentName} to connect its selected Google Cloud project ${environmentProjectId}.` };
     return { blocked: 'This project has no Google Cloud connection of its own yet. Run hv_launch (or hv_connections action="bootstrap") to set one up.' };
@@ -323,7 +352,7 @@ export async function resolveEngineContext(
     gcpProjectId: connection.projectId,
     region,
     runtimeServiceAccountEmail: connection.runtimeServiceAccountEmail,
-    auth,
+    auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'gcp', project: connection.projectId, region }, project.name, recordProjectStateLineage(ctx, environment.id)),
     state: gcpEnvironmentState(environment),
   };
 }
@@ -878,6 +907,10 @@ export async function planInfrastructureEngine(ctx: CommandContext, params: {
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { blocked: [handoff] };
   if (!engine) return { blocked: [`Environment ${params.environmentName} is not managed by the OpenTofu engine. Its hosting provider is not Google Cloud, AWS or Azure.`] };
+  if (params.spec.environments[params.environmentName]?.hosting.managementState || ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName)?.platformBindings.projectState) {
+    const stage = await (await import('./project-management-state.js')).planProjectManagement(ctx, params, engine.projectManagement);
+    if (stage) return stage;
+  }
   return engine.plan(ctx, params);
 }
 
@@ -1067,7 +1100,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (environmentSpec!.spendWarning && !isCloudPreparedForBudgets(preparation, environmentProjectId)) {
     return { blocked: ['Review Google project billing warning access with hv_launch, or hv_connections provider="cloudrun" action="prepare" budgetAccess=true.'] };
   }
-  if (Object.keys(environmentSpec!.storage ?? {}).length && !isCloudPreparedForStorage(preparation, environmentProjectId)) {
+  const checkStorage = !!Object.keys(environmentSpec!.storage ?? {}).length && !isCloudPreparedForStorage(preparation, environmentProjectId);
+  const checkQueues = !!Object.keys(environmentSpec!.queues ?? {}).length && !isCloudPreparedForQueues(preparation, 'cloudrun', environmentProjectId);
+  const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues)
+    ? await readGoogleProjectManagementAccess({ project: context.gcpProjectId, deployment: JSON.parse(context.adapter.engineConnection().credentials).client_email,
+      runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues }) : undefined;
+  if (checkStorage && !sharedAccess?.storage) {
     return { blocked: [ENGINE_STORAGE_ACCESS_BLOCKER] };
   }
   if (environmentSpec!.cache && !isCloudPreparedForCache(preparation, environmentProjectId)) {
@@ -1076,7 +1114,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (Object.values(environmentSpec!.services).some((service) => service.onDemand) && !isCloudPreparedForWorkerWake(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_WORKER_ACCESS_BLOCKER] };
   }
-  if (Object.keys(environmentSpec!.queues ?? {}).length && !isCloudPreparedForQueues(preparation, 'cloudrun', environmentProjectId)) {
+  if (checkQueues && !sharedAccess?.queues) {
     return { blocked: ['Queues need one more Google Cloud permission for Hypervibe. Approve it with hv_launch approveAccess=["queues"], or run hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle" (preview, then confirm).'] };
   }
 
@@ -1744,6 +1782,15 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: {
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   if (loaded.document.scope === 'domain-registration') {
     return applyRegistrarStage(ctx, executor, loaded, params.project, params.spec.environments[loaded.document.environmentName], params.specRevision, params.confirmActions);
+  }
+  const management = (loaded.document as PlanRunDocument & { engine?: { projectManagement?: unknown } }).engine?.projectManagement;
+  if (management) {
+    if (loaded.run.projectId !== params.project.id || loaded.document.scope !== 'project-engine-state') {
+      return { kind: 'blocked', reason: 'The project state review belongs to a different project or operation.' };
+    }
+    const cloud = cloudEngineFor(params.spec, loaded.document.environmentName);
+    if (!cloud) return { kind: 'blocked', reason: 'The connected cloud changed after reviewing project state.' };
+    return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, loaded.document.environmentName, management, cloud.projectManagement);
   }
   return cloudEngineForPlan(loaded.document as PlanRunDocument & { engine?: Record<string, unknown> }, params.spec).apply(ctx, params);
 }
