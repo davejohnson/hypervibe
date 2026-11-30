@@ -1,0 +1,88 @@
+{
+  "spec": {
+    "version": 1,
+    "project": "app",
+    "gitRemoteUrl": "https://github.com/owner/app",
+    "runtime": {
+      "kind": "node",
+      "version": "22",
+      "installCommand": "npm ci",
+      "buildCommand": "npm run build"
+    },
+    "environments": {
+      "production": {
+        "hosting": {
+          "provider": "aws",
+          "region": "eu-west-1"
+        },
+        "deploy": {
+          "strategy": "branch",
+          "trigger": "ci",
+          "branch": "main"
+        },
+        "services": {
+          "web": {
+            "workloadKind": "web",
+            "public": true,
+            "healthCheckPath": "/health"
+          }
+        }
+      }
+    }
+  },
+  "bindings": {
+    "version": 1,
+    "project": "app",
+    "environments": {
+      "production": {
+        "platformBindings": {
+          "engineCi": {
+            "version": 1,
+            "provider": "aws",
+            "repository": "owner/app",
+            "branch": "main",
+            "environmentName": "production",
+            "environmentId": "env1",
+            "appliedContractHash": "6603c068dabf7484050cb71996d396183d82a8bfc1f43ba75de69fc9c3cc4dfd",
+            "region": "eu-west-1",
+            "prefix": "hv-app-production",
+            "services": {
+              "web": {
+                "serviceId": "arn:aws:ecs:eu-west-1:111122223333:service/hv-app-production/hv-app-production-web",
+                "resourceType": "ecs-express",
+                "workloadKind": "web",
+                "region": "eu-west-1"
+              }
+            },
+            "aws": {
+              "accountId": "111122223333",
+              "roleArn": "arn:aws:iam::111122223333:role/hypervibe/app/hv-app-production-ci",
+              "buildProjectArn": "arn:aws:codebuild:eu-west-1:111122223333:project/hv-app-production-images",
+              "sourceBucket": "hv-app-production-build-111122223333",
+              "repositoryUrl": "111122223333.dkr.ecr.eu-west-1.amazonaws.com/hv-app-production"
+            }
+          }
+        }
+      }
+    }
+  },
+  "receipt": {
+    "version": 1,
+    "repository": "owner/app",
+    "environment": "production",
+    "revision": "af86f091a304b6423da02c4a85f7a82d529d0d82",
+    "runId": "123",
+    "runAttempt": "1",
+    "status": "released",
+    "results": [
+      {
+        "service": "web",
+        "status": "released",
+        "serviceId": "arn:aws:ecs:eu-west-1:111122223333:service/hv-app-production/hv-app-production-web",
+        "imageUri": "111122223333.dkr.ecr.eu-west-1.amazonaws.com/hv-app-production@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "url": "https://app.example/"
+      }
+    ],
+    "message": "The admitted commit was released to the exact applied workloads."
+  }
+}

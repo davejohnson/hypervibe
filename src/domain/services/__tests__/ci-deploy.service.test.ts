@@ -803,30 +803,37 @@ describe('ci-deploy.service', () => {
       expect(listEnvironmentSecrets).not.toHaveBeenCalled();
     });
 
-    it('reviews removal of a previously published default staging promotion before the new workflow takes effect', async () => {
+    it.each(['implicit staging', 'explicit staging', 'explicit qa'])('accepts the published %s promotion for rollback while its upgrade is reviewed', async mode => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       seedVerifiedConnections();
+      const source = mode === 'explicit qa' ? 'qa' : 'staging';
+      const explicit = mode !== 'implicit staging';
+      const production = explicit ? { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: source } } : CI_ENVIRONMENT_SPEC;
       new SpecStore().replace(project, {
         version: 1, project: project.name,
-        environments: { production: CI_ENVIRONMENT_SPEC, staging: CI_ENVIRONMENT_SPEC },
+        environments: { production, [source]: CI_ENVIRONMENT_SPEC },
       });
-      envRepo.create({ projectId: project.id, name: 'staging', platformBindings: {
+      envRepo.create({ projectId: project.id, name: source, platformBindings: {
         provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
       } });
       // Archived output and accepted input hash from 9a2c3f88, with this unchanged spec.
-      const acceptedContent = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
-      const oldHash = '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48';
+      const archivedStaging = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
+      // The same historical renderer changed only these source references and its native bindings fingerprint for qa.
+      const acceptedContent = source === 'staging' ? archivedStaging : archivedStaging.replaceAll('staging', 'qa')
+        .replace('d3c5b62156a19cb15f861b4cf7c6b4aa1df047f742b46db762b71f0e10f2c717', '35bd5be6d7a12a719827ea4f29da93d36233f234faed572e06ce971dfebf0340');
+      if (source === 'qa') expect(sha256(acceptedContent)).toBe('1ba68f177e6cc2c2f51531a15336382c24f41b68f3c2f320d5e1b96f8c9a94b2');
+      const oldHash = source === 'qa' ? 'c6bd3d0b2d0ec7c7b908f604989c314865b13e72fde88ee6e92c98ad113bb376' : '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48';
       const { targets, migration } = resolveBranchDeployTargets(project);
       const target = targets.find(target => target.environmentName === 'production')!;
       const workflow = buildBranchDeployWorkflow('railway', target, migration);
       acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
         binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
       const params = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
-      expect(workflow.content).not.toContain('Verify promotion release evidence');
+      expect(workflow.content.includes('Verify promotion release evidence')).toBe(explicit);
       const installed = resolveManagedWorkflowContract(params, 'rollback');
       if (!installed.ok) throw new Error(installed.error);
       expect(installed.inputHash).toBe(oldHash);
-      expect(installed.workflow.promoteFromEnvironment).toBe('staging');
+      expect(installed.workflow.promoteFromEnvironment).toBe(source);
       const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
       expect(observed.acceptance).toBe('pinned');
       // This installation predates the branch-head check required for a new production release.
@@ -834,7 +841,7 @@ describe('ci-deploy.service', () => {
       expect(release.action?.metadata?.blockedReason).toBe('github_release_workflow_drift');
 
       const plan = await planGitHubActionsDeploy(params);
-      expect(plan.action).toMatchObject({ type: 'update', verified: true, reason: expect.stringContaining('staging release'),
+      expect(plan.action).toMatchObject({ type: 'update', verified: true,
         metadata: { workflowPublicationRequired: true } });
       mockVerifiedGitHub();
       const { write, createPull } = mockManagedPublication(73);
@@ -843,7 +850,11 @@ describe('ci-deploy.service', () => {
       const publication = await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
       expect(publication).toMatchObject({ success: false, status: 'pending' });
       expect(write.mock.calls[0][4]).toEqual([{path: workflow.path, content: workflow.content}]);
-      expect(createPull.mock.calls[0][2]).toMatchObject({ base: 'main', body: expect.stringContaining('staging release') });
+      expect(createPull.mock.calls[0][2]).toMatchObject({ base: 'main' });
+      if (!explicit) {
+        expect(plan.action!.reason).toContain('staging release');
+        expect(createPull.mock.calls[0][2].body).toContain('staging release');
+      }
       expect(dispatch).not.toHaveBeenCalled();
 
       vi.mocked(GitHubAdapter.prototype.getFileContent).mockResolvedValue(acceptedContent + '\n# edit');
