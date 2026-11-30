@@ -113,6 +113,15 @@ describe('production source', () => {
     expect((await run('hv_deploy', { env: 'storefront' })).ok).toBe(true);
   });
 
+  it('allows a preview against an empty Git origin and requires the live setup to be published', async () => {
+    const { stale, run } = fixture();
+    const empty = path.join(base, 'new-app.git');
+    git(base, 'init', '--bare', '--quiet', '--initial-branch=main', empty);
+    git(stale, 'remote', 'set-url', 'origin', empty);
+    expect((await run('hv_plan', { env: 'staging' })).ok).toBe(true);
+    expect((await run('hv_deploy', { env: 'production' })).ok).toBe(false);
+  });
+
   it('requires the same reviewed revision on apply even after pulling a newer commit', async () => {
     const { current, stale, run, ran, project } = fixture();
     const review = await run('hv_plan', { project: project.id, env: 'production' });

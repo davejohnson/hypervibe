@@ -19,6 +19,10 @@ export async function readPublishedSetup(root: string) {
   const refs = await git(root, ['ls-remote', '--symref', '--', 'origin', 'HEAD'], 10_000);
   const defaultCommit = /^([0-9a-f]{40})\tHEAD$/m.exec(refs.out)?.[1];
   const defaultBranch = /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(refs.out)?.[1];
+  if (refs.ok && !refs.out) {
+    const advertised = await git(root, ['ls-remote', '--refs', '--', 'origin'], 10_000);
+    if (advertised.ok && !advertised.out) return {};
+  }
   if (!refs.ok || !defaultCommit || !defaultBranch) {
     throw new HvError('VALIDATION', 'Hypervibe could not read the project’s default branch from origin. Check repository access and retry.');
   }
@@ -43,7 +47,7 @@ export async function verifyProductionCheckout(root: string, project: string, en
   { published, localReleaseExport }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean } = {}): Promise<ProductionSource> {
   const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
   const repository = repositoryIdentity(detectGitRemoteUrl(root));
-  if (!repository || spec?.project !== project || !spec.environments[environment]) {
+  if (!repository || !defaultCommit || !defaultBranch || spec?.project !== project || !spec.environments[environment]) {
     throw new HvError('VALIDATION', 'Publish the production environment in the project setup on the repository’s default branch, then preview it again.');
   }
   const branch = spec.environments[environment].deploy?.branch ?? 'main';
