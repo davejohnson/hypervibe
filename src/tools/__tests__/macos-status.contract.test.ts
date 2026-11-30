@@ -2,6 +2,7 @@ import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import '../../application/providers.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,7 +74,7 @@ it('captures current registered hv_status responses for the companion decoder co
 const refreshFixture = fixture.replace('current-core-status.json', 'current-core-refresh.json');
 it('captures the other answers the companion refresh decodes', async () => {
   directory = mkdtempSync(join(tmpdir(), 'hv-companion-refresh-'));
-  mkdirSync(join(directory, '.git')); mkdirSync(join(directory, '.hypervibe'));
+  execFileSync('git', ['init', '-q', directory]); mkdirSync(join(directory, '.hypervibe'));
   SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(join(directory, 'data.sqlite')).migrate();
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-17T12:00:00.000Z'));
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('No network in companion contract capture.'); }));
@@ -96,7 +97,9 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.runs = await commands.execute('hv_runs', { action: 'list', project: project.name, limit: 10 });
     captures.connections = await commands.execute('hv_connections', { project: project.name });
     captures.catalog = await commands.execute('hv_connections', { repositoryContext: true });
-    ctx.repos.projects.update(project.id, { gitRemoteUrl: 'https://github.com/example/companion-refresh.git' });
+    const origin = 'https://github.com/example/companion-refresh.git';
+    execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', origin]);
+    ctx.repos.projects.update(project.id, { gitRemoteUrl: origin });
     vi.stubGlobal('fetch', vi.fn(async (url: unknown, init: RequestInit = {}) => {
       if (init.method === 'POST' && String(url).endsWith('/actions/workflows/101/dispatches')) return new Response(null, { status: 204 });
       if (String(url).startsWith('https://web.example.com')) return new Response('ok', { status: 200 });

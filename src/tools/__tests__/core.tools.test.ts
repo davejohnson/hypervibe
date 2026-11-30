@@ -1674,6 +1674,7 @@ describe('hv_spec', () => {
         },
       },
     };
+    execFileSync('git', ['remote', 'add', 'origin', repoSpec.gitRemoteUrl], { cwd: repoDir });
     writeFileSync(specPath, `${JSON.stringify(repoSpec, null, 2)}\n`, 'utf8');
     writeFileSync(path.join(repoDir, '.hypervibe', 'bindings.json'), `${JSON.stringify({
       version: 1,

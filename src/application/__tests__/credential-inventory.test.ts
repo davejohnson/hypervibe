@@ -1,4 +1,5 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +26,9 @@ let cwd: string;
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), 'hv-inventory-'));
   cwd = process.cwd(); process.chdir(root);
-  mkdirSync(path.join(root, '.git')); mkdirSync(path.join(root, '.hypervibe'));
+  execFileSync('git', ['init', '-q', root]);
+  execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'https://github.com/owner/inventory-app']);
+  mkdirSync(path.join(root, '.hypervibe'));
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
   SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(root, 'test.db')).migrate();
 });

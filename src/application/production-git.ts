@@ -1,7 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import path from 'node:path';
-import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, repositoryIdentity as canonicalRepositoryIdentity } from '../lib/git-remote.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
 import type { ProductionSource } from '../lib/production-source.js';
 import { HvError } from './results.js';
@@ -16,9 +14,7 @@ function git(root: string, args: string[], timeout = 5_000): Promise<{ ok: boole
 }
 
 export function repositoryIdentity(remote?: string | null): string | null {
-  if (!remote) return null;
-  // Local Git servers (including offline mirrors) have no host/path identity.
-  return normalizeGitRemoteIdentity(remote) ?? (path.isAbsolute(remote) ? createHash('sha256').update(remote).digest('hex') : null);
+  return canonicalRepositoryIdentity(remote);
 }
 
 export async function readPublishedSetup(root: string) {

@@ -54,6 +54,28 @@ describe('project resolution when several projects share one repository', () => 
     expect((await resolve()).name).toBe('app');
   });
 
+  it.each([false, true])('requires the recorded repository before consuming a same-name checkout (named=%s)', async named => {
+    const ctx = createCommandContext();
+    const owner = ctx.repos.projects.create({ name: 'app', gitRemoteUrl: 'https://github.com/another/app' });
+    fs.mkdirSync(path.join(repoDir, '.hypervibe'));
+    fs.writeFileSync(path.join(repoDir, '.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'app', environments: {} }));
+    await expect(runWithWorkspaceDirectories([repoDir], async () => ctx.resolveProjectOrThrow(
+      named ? { project: owner.id } : {}))).rejects.toMatchObject({ code: 'VALIDATION' });
+    expect(ctx.repos.projects.findById(owner.id)?.gitRemoteUrl).toBe(owner.gitRemoteUrl);
+  });
+
+  it.each([true, false])('records the first observed origin of a local project on mutable selection (named=%s)', async named => {
+    const ctx = createCommandContext();
+    const existing = ctx.repos.projects.create({ name: 'app' });
+    fs.mkdirSync(path.join(repoDir, '.hypervibe'));
+    fs.writeFileSync(path.join(repoDir, '.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'app', environments: {} }));
+    const select = (readOnly: boolean) => runWithWorkspaceDirectories([repoDir],
+      async () => ctx.resolveProjectOrThrow({ project: named ? existing.id : undefined, readOnly }));
+    expect((await select(true)).gitRemoteUrl).toBeUndefined();
+    expect((await select(false)).gitRemoteUrl).toBe(REMOTE);
+    expect(ctx.repos.projects.findById(existing.id)?.gitRemoteUrl).toBe(REMOTE);
+  });
+
   it('asks for the project instead of guessing when the repository does not say', async () => {
     await seedTwoProjects();
 

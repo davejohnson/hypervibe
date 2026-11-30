@@ -5,7 +5,7 @@ import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import {
   detectGitRemoteUrl,
-  normalizeGitRemoteIdentity,
+  repositoryIdentity,
   parseRepositoryPathFromRemote,
 } from '../../lib/git-remote.js';
 import {
@@ -101,8 +101,8 @@ export function repositoryMatchesProjectIdentity(
   expectedGitRemoteUrl?: string
 ): boolean {
   const identity = repositoryProjectIdentity(root);
-  const actualRemote = normalizeGitRemoteIdentity(identity.gitRemoteUrl);
-  const expectedRemote = normalizeGitRemoteIdentity(expectedGitRemoteUrl);
+  const actualRemote = repositoryIdentity(identity.gitRemoteUrl);
+  const expectedRemote = repositoryIdentity(expectedGitRemoteUrl);
   if (expectedGitRemoteUrl?.trim()) {
     // A stored remote is stronger identity evidence than a coincidental
     // checkout basename. If the current origin cannot be read or either side
