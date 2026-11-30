@@ -145,6 +145,20 @@ it('authenticates with the exact OIDC role, verifies native identity before buil
   expect(JSON.stringify(result)).not.toMatch(/private-cloud|github-private|signature|client_secret|WebIdentityToken/);
   expect(execFileSync('git', ['-C', directory, 'status', '--porcelain'], { encoding: 'utf8' })).toBe('');
 });
+it('resolves the receipt from the archived production runner workflow at its producing commit', async () => {
+  // Captured by running b1b9fbc1's producer with its workflow, spec and bindings committed in a synthetic repository.
+  const archived = new URL('./fixtures/production-workflows-v0.1.52/', import.meta.url);
+  const { receipt, spec, bindings } = JSON.parse(readFileSync(new URL('engine-run.json', archived), 'utf8'));
+  const workflow = readFileSync(new URL('engine.yml', archived), 'utf8');
+  const source = { sha: receipt.revision, repository: receipt.repository, environment: receipt.environment, spec, bindings, workflow, receipt };
+  serveReleaseArtifact(source);
+  const candidate = () => ciRollbackCandidate(projectSpecSchema.parse(spec), source.environment, source.sha);
+  expect(await candidate()).toMatchObject({ commit: source.sha, sourceRunId: '123', runStartedAt: '2026-07-10T10:00:00Z',
+    workloads: [{ resource: bindings.environments.production.platformBindings.engineCi.services.web.serviceId,
+      image: bindings.environments.production.platformBindings.engineCi.aws.repositoryUrl + '@' + digest }] });
+  source.workflow = workflow + '\n# unrecognized producer';
+  expect(await candidate()).toHaveProperty('blocked');
+});
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });
   expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'blocked' }); expect(calls.some((r) => r.target.endsWith('StartBuild') || r.host.includes('.s3.'))).toBe(false);

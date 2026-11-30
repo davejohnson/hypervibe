@@ -8,7 +8,7 @@ import { repoBindingsFileSchema } from '../domain/spec/repo-bindings.schema.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { taskDefinitionIdentity } from '../adapters/providers/aws/aws-task-identity.js';
 import { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
-import { renderEngineCiWorkflow } from './engine-ci-workflow.js';
+import { isEngineCiReceiptProducer } from './engine-ci-workflow.js';
 import { renderReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { gcpBoundRelease } from './launch.js';
 import { immutableImage, type EngineRollbackCandidate, type RollbackWorkload } from './engine-rollback.js';
@@ -42,8 +42,7 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const admitted = admitEngineCiRelease({ ...input, environmentName: name, ref: 'refs/heads/' + branch });
     if (admitted.status !== 'ready') throw new Error('The original CI environment is not applied.');
     const { binding } = admitted;
-    const version = /@hypervibe\/hypervibe@(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/.exec(input.workflow)?.[1];
-    if (!version || input.workflow !== renderEngineCiWorkflow(binding, version)) throw new Error('The producing workflow is not recognized.');
+    if (!isEngineCiReceiptProducer(binding, input.workflow)) throw new Error('The producing workflow is not recognized.');
     const registry = binding.aws?.repositoryUrl ?? binding.azure!.registryLoginServer + '/' + AZURE_IMAGE_REPOSITORY;
     const bound = z.object({ services: z.record(z.string(), z.object({ serviceId: z.string(), resourceCreatedAt: z.string().min(1).optional() })).optional() })
       .parse(repoBindingsFileSchema.parse(input.bindings).environments[name]?.platformBindings);
