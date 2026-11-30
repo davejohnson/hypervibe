@@ -21,7 +21,7 @@ const envSchema = resource.extend({ properties: z.object({ provisioningState: z.
 const certSchema = resource.extend({ properties: z.object({ subjectName: dnsHostnameSchema, domainControlValidation: z.string(), provisioningState: nativeId }) });
 const sameId = (a: string | null | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
 export interface AzureDomainObservation {
-  identity: string; records: DesiredDnsRecord[]; serving: boolean;
+  identity: string; records: DesiredDnsRecord[]; serving: boolean; ingressHostname: string; environmentIp: string;
   attached: boolean; certificateCreatedAt?: string; certificate: 'absent' | 'issued' | 'pending' | 'failed'; fingerprint: string;
 }
 
@@ -61,16 +61,17 @@ export async function readAzureDomain(tokens: AzureTokenProvider, scope: AzureDo
       certificate = status === 'succeeded' ? 'issued' : ['failed', 'canceled', 'cancelled', 'deleted'].includes(status) ? 'failed' : 'pending';
     }
     const apex = scope.validation === 'HTTP';
-    const route = apex ? env.data.properties.staticIp : ingress.fqdn;
-    if (!route || (apex && !isIPv4(route))) return { blocked: 'Azure did not return the environment IPv4 address for this apex hostname.' };
+    const environmentIp = env.data.properties.staticIp;
+    if (!environmentIp || !isIPv4(environmentIp)) return { blocked: 'Azure did not return the public environment IPv4 address.' };
+    const route = apex ? environmentIp : ingress.fqdn;
     const records: DesiredDnsRecord[] = [
       { key: 'azure_verification', purpose: 'verification', name: 'asuid.' + scope.domain, type: 'TXT', values: [app.data.properties.customDomainVerificationId], ttl: 300, proxied: false },
       { key: 'azure_traffic', purpose: 'traffic', name: scope.domain, type: apex ? 'A' : 'CNAME', values: [route], ttl: 300, proxied: false },
     ];
     const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-    const identity = digest([scope, env.data.systemData.createdAt, ingress.fqdn, records]);
+    const identity = digest([scope, env.data.systemData.createdAt, ingress.fqdn, environmentIp, records]);
     const serving = binding?.bindingType === 'SniEnabled' && certificate === 'issued';
-    return { identity, records, serving, attached: Boolean(binding), certificate, certificateCreatedAt: certCreation, fingerprint: digest([identity, binding, certificate, certCreation]) };
+    return { identity, records, serving, ingressHostname: ingress.fqdn, environmentIp, attached: Boolean(binding), certificate, certificateCreatedAt: certCreation, fingerprint: digest([identity, binding, certificate, certCreation]) };
   } catch { return { blocked: 'Azure domain identities could not be read completely. Review the connection and plan again.' }; }
 }
 
@@ -90,4 +91,11 @@ export async function azureDomainDnsReady(records: DesiredDnsRecord[], dns = new
     return (type === 16 || values.length === 1) && values.includes(record.values[0]!);
   }));
   return checks.every(Boolean);
+}
+
+/** Traffic may already have moved. Keep the claim while the public resolver sees this Azure origin or cannot answer. */
+export async function azureDomainRouteRetired(domain: string, native: Pick<AzureDomainObservation, 'ingressHostname' | 'environmentIp'>, dns = new PublicDnsClient()): Promise<boolean> {
+  const reads = await Promise.all(([1, 5, 28] as const).map(type => dns.query(domain, type, AbortSignal.timeout(15_000))));
+  return reads.every(read => read.status === 'known' && [0, 3].includes(read.code) && !read.answers.some(answer =>
+    answer.type === 1 && answer.data === native.environmentIp || answer.type === 5 && normalizeDnsName(answer.data) === native.ingressHostname));
 }

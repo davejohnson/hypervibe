@@ -119,6 +119,10 @@ describe('hv_launch on AWS and Azure', () => {
       { status: 'released', service: 'web', url: 'https://provider.example.net' } as never,
     ], applyRunId: 'release' });
     try {
+      const suggestedDns = { ...dns, adoptRecords: [{ id:'owned-traffic-record',name:domain,type:'A' as const,values:['192.0.2.5'] }] };
+      planner.mockResolvedValueOnce({blocked:['Save the exact DNS record before reviewing traffic.'],suggestedDns});
+      expect(await launch(provider, 'shop', {domain,dns})).toMatchObject({status:'needs_dns',hostname:domain,dns:suggestedDns});
+      expect(release).not.toHaveBeenCalled();
       for (const status of [undefined, 'pending', 'serving'] as const) {
         planner.mockResolvedValueOnce({ ...saved, ...(status && { customDomain: { name: domain, status } }) });
         const result = await launch(provider, 'shop', { domain, dns });

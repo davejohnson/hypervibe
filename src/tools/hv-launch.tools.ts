@@ -69,7 +69,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         case 'needs_dns':
           return commandSuccess(result, result.dns ? {
             hint: result.message, next: ['hv_spec', 'hv_launch'],
-            agentInstruction: { action: 'continue', message: 'Set environment.dns to the returned selection with hv_spec, then resume hv_launch.' },
+            agentInstruction: { action: 'continue', message: 'Set environment.dns to the returned selection with hv_spec, then resume hv_launch and show any traffic change for separate approval.' },
           } : { hint: result.message, next: ['hv_connections', 'hv_launch'],
             agentInstruction: { action: 'ask_user', message: result.message } });
         case 'needs_connection':

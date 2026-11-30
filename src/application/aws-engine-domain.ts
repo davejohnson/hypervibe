@@ -72,11 +72,11 @@ export async function observeAwsDomainContext(context: AwsEngineContext, env: En
     }
     const live = await readAwsDomain({ region: scope.region, credentials: context.credentials }, scope, state, origin, Boolean(retiring));
     const records: DesiredDnsRecord[] = [];
-    if (live.verification) records.push({ key: 'aws_certificate_validation', name: live.verification.name, type: 'CNAME',
+    if (live.verification) records.push({ key: 'certificate_validation', name: live.verification.name, type: 'CNAME',
       values: [live.verification.value], purpose: 'verification', ttl: 60, proxied: false });
     if (live.delivery && !retiring) {
       const alias = env.dns!.provider === 'aws';
-      records.push({ key: 'aws_domain_traffic', name: scope.domain, purpose: 'traffic', type: alias ? 'A' : 'CNAME',
+      records.push({ key: 'domain_traffic', name: scope.domain, purpose: 'traffic', type: alias ? 'A' : 'CNAME',
         values: [live.delivery], ttl: 60, ...(alias ? { route53Alias: { hostedZoneId: cloudFrontAliasZoneId, evaluateTargetHealth: false } }
           : { proxied: false }) });
     }

@@ -33,7 +33,7 @@ export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/i
 import { createCommandContext } from './context.js';
 import { isProductionEnvironment } from '../domain/spec/production-environment.js';
 import { productionSource } from '../lib/production-source.js';
-import { cloudEngineFor, cloudEngineForPlan, type EngineReleaseParams } from './cloud-engines.js';
+import { cloudEngineFor, cloudEngineForPlan, type EnginePlanOutcome, type EngineReleaseParams } from './cloud-engines.js';
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
@@ -916,7 +916,7 @@ export async function planInfrastructureEngine(ctx: CommandContext, params: {
   spec: ProjectSpec;
   specRevision: number;
   environmentName: string;
-}): Promise<InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] }> {
+}): Promise<EnginePlanOutcome> {
   const engine = cloudEngineFor(params.spec, params.environmentName);
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { blocked: [handoff] };

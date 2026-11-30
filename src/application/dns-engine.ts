@@ -10,6 +10,7 @@ import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
+import { dnsSpecSchema, type DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { DomainHandoffBlocked, exactHandoffDnsChanges, handoffDnsTarget, type HandoffDnsStage, type HandoffReview } from '../domain/plan/domain-handoff.js';
@@ -67,7 +68,7 @@ export interface DnsPlanInput {
   /** Import exact existing records without authorizing a provider mutation. */
   adoptOnly?: { mode: 'plan' | 'verify'; providerDomainId: string };
 }
-export interface DnsPreparedPlan { actions: PlanAction[]; descriptor?: DnsPlanDescriptor; ready: boolean; blocked?: string[] }
+export interface DnsPreparedPlan { actions: PlanAction[]; descriptor?: DnsPlanDescriptor; ready: boolean; blocked?: string[]; suggestedDns?: DnsSpec }
 export interface DnsEngineDependencies {
   connect: typeof resolveDnsConnection;
   engine: () => Promise<OpenTofuEngine>;
@@ -165,6 +166,10 @@ export function getDnsBindingSelection(environment: Environment, owner?: string)
 export function getDnsOwnedDomain(environment: Environment, owner: string): string | undefined {
   const saved = binding(environment, owner);
   return hasOwnedDnsRecords(environment, owner) ? saved?.ownerDomains?.[owner] ?? saved?.domain : undefined;
+}
+export function hasPublishedDomainDns(environment: Environment, owner: string, domain: string): boolean {
+  const saved = binding(environment, owner);
+  return Boolean(saved && !saved.attempt && saved.ownerDomains?.[owner] === domain && saved.ownedOwners?.includes(owner));
 }
 export function hasOwnedDnsRecords(environment: Environment, owner?: string): boolean {
   const saved = binding(environment, owner);
@@ -410,6 +415,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     owners[input.owner].push(...retained.filter(record => !owners[input.owner]!.some(entry => entry.key === record.key)));
     const desired = Object.values(owners).flat();
     if (desired.some(record => !record || !Array.isArray(record.values))) return blocked('Saved DNS consumer records are unreadable.');
+    let suggestedDns: DnsSpec | undefined;
     const proxyValues = new Set<boolean>();
     const records: DnsRecordIntent[] = [];
     const trafficBefore: Record<string, DnsObservedRecord> = {};
@@ -448,8 +454,24 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       } else {
         // Cloudflare's native identity is zone/record; the record ID alone, as its dashboard and API show it, selects the same record.
         const selects = (id: string, nativeId: string) => nativeId === id || (identity.provider === 'cloudflare' && nativeId === `${identity.zoneId}/${id}`);
-        const adoption = effective.dns.adoptRecords?.find(entry => normalized(entry.name) === normalized(record.name) && entry.type === record.type
+        let adoption = effective.dns.adoptRecords?.find(entry => normalized(entry.name) === normalized(record.name) && entry.type === record.type
           && present.some(observed => selects(entry.id, observed.nativeId)));
+        const live = present[0];
+        const cloud = effective.hosting.provider;
+        const existing = effective.dns.adoptRecords ?? [];
+        if (!adoption && live && present.length === 1 && live.nativeId && normalized(live.name) === record.name && live.type === record.type
+          && record.purpose === 'traffic' && record.name === normalized(input.domain) && ownerOf(record.key) === input.owner
+          && (cloud === 'aws' || cloud === 'azure') && input.owner === cloudDomainDnsOwner(cloud, input.domain)
+          && !input.remove && !input.adoptOnly && !input.handoff && !effective.domainProxy && effective.dns.policy?.proxy !== 'on'
+          && !existing.some(entry => selects(entry.id, live.nativeId) || normalized(entry.name) === record.name && trafficTypes.includes(entry.type))) {
+          const candidate = { name: record.name, type: record.type, id: live.nativeId, values: sorted(live.values) };
+          const draft = dnsSpecSchema.safeParse({ ...effective.dns, adoptRecords: [...existing, candidate],
+            ...(identity.provider === 'cloudflare' && { policy: { ...effective.dns.policy, proxy: 'off' } }) });
+          if (draft.success) {
+            adoption = candidate;
+            suggestedDns = draft.data;
+          }
+        }
         const exact = adoption && present.find(entry => selects(adoption.id, entry.nativeId));
         if (record.purpose === 'traffic' && !exact && (present.length || effective.dns.adoptRecords?.some(entry => normalized(entry.name) === record.name && entry.type === record.type))) {
           return blocked(`Review the existing ${record.type} record for ${record.name} in dns.adoptRecords with its exact native ID and current targets before redirecting traffic.`);
@@ -477,7 +499,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const caaIssuers = caaRecords.flatMap(record => record.values.flatMap(value => {
       const match = /^0\s+issue\s+"([^";]+)"$/.exec(value); return match ? [match[1]!] : [];
     }));
-    const policy = resolveDnsPolicy({ environmentSpec: effective, existingIdentity: saved?.zone,
+    const policy = resolveDnsPolicy({ environmentSpec: suggestedDns ? { ...effective, dns: suggestedDns } : effective, existingIdentity: saved?.zone,
       securityObservation: { dnssec: zone.value.dnssec, dnssecValidation: publicSecurity?.dnssec,
         caa: publicSecurity?.caa.status === 'unrestricted' ? { state: 'known', issuers: [] }
           : publicSecurity?.caa.status === 'restricted' && !publicSecurity.caa.inherited && caaIssuers.length ? { state: 'known', issuers: caaIssuers } : { state: 'unknown' },
@@ -528,6 +550,9 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       }
     }
     const configuration = buildDnsConfiguration({ zone: identity, records, retiredRecords: retired });
+    if (suggestedDns) return { actions: [], ready: false, suggestedDns, blocked: [
+      'Save the observed traffic record with hv_spec, then review the current and proposed destinations before approving a DNS change.',
+    ] };
     const engine = await deps.engine();
     const state = dnsEngineState(current, identity.provider, input.owner);
     const publicTarget = input.handoff ? handoffDnsTarget(input.handoff.review, input.handoff) : undefined;
