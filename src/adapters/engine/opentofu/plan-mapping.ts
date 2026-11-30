@@ -218,6 +218,8 @@ export function translateEnginePlan(params: {
       : undefined;
     const access = changes.flatMap(change => (change.access ?? []).map(fact => ({ ...fact, field: change.address + '.' + fact.field })));
     const accessChanges = access.filter(fact => fact.from !== fact.to);
+    const confirmAccess = changes.some(change => change.type === 'google_cloud_run_v2_service_iam_member' && change.action === 'create')
+      || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent');
     diff.push(...accessChanges);
     actions.push({
       id: actionId,
@@ -233,7 +235,7 @@ export function translateEnginePlan(params: {
         && mappings[change.address]?.dataBearing) ? { dataBearing: true } : {}),
       ...(costChange || (mapping.billable && (dominant.action === 'create' || dominant.action === 'replace')) ? { billable: true } : {}),
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
-      ...(destructive || adopting || majorUpgrade || costChange || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent') || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
+      ...(destructive || adopting || majorUpgrade || costChange || confirmAccess || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
       ...(type === 'noop' ? (access.length ? { metadata: { access } } : {}) : {
         metadata: { ...(access.length ? { access } : {}), engineSegment: { ...params.segment, addresses: mutating, ...(operations ? { operations } : {}) } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
       }),
