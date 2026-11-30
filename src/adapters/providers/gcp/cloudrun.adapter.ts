@@ -287,15 +287,6 @@ interface CloudBuildStatus {
     exitCode?: number;
     args?: string[];
   }>;
-  sourceProvenance?: {
-    resolvedRepoSource?: {
-      commitSha?: string;
-    };
-    /** A gitSource build reports its resolved commit here. */
-    resolvedGitSource?: {
-      revision?: string;
-    };
-  };
   results?: {
     images?: Array<{
       name?: string;
@@ -542,7 +533,7 @@ export class CloudRunAdapter implements
       const imageName = this.sanitizeName(`${environment.name}-${service.name}`);
       const imageUri = `${region}-docker.pkg.dev/${projectId}/${repository}/${imageName}:${source.commitSha.slice(0, 12)}-${new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)}`;
       const build = await this.submitCloudBuild({
-        token, service, sourceRepoUrl: '', revision: source.commitSha, imageUri,
+        token, service, imageUri,
         storageSource: { bucket: source.bucket, object },
         ...(source.sourceDirectory ? { sourceDirectory: source.sourceDirectory } : {}),
         ...(source.packageTokenVersion ? { packageTokenVersion: source.packageTokenVersion } : {}),
@@ -551,18 +542,6 @@ export class CloudRunAdapter implements
     } catch (error) {
       return { success: false, error: this.formatError(error) };
     }
-  }
-
-  /** Builds an immutable image in the configured region without touching any Cloud Run resource. */
-  async buildReleaseImage(
-    service: Service,
-    environment: Environment,
-    source: { repoUrl: string; revision: string; packageTokenVersion?: string }
-  ): Promise<CloudBuildResult> {
-    return this.buildImageForService(service, environment, {
-      HYPERVIBE_SOURCE_REPO_URL: source.repoUrl,
-      HYPERVIBE_SOURCE_REVISION: source.revision,
-    }, source.packageTokenVersion);
   }
 
   async resolveRuntimeIdentity(environment: Environment, service: Pick<Service, 'name' | 'buildConfig'>): Promise<ProviderRuntimeIdentity> {
@@ -2416,66 +2395,6 @@ export class CloudRunAdapter implements
     return `projects/${projectId}/locations/${region}/services/${serviceName}`;
   }
 
-  private async buildImageForService(
-    service: Service,
-    environment: Environment,
-    envVars: Record<string, string>,
-    packageTokenVersion?: string
-  ): Promise<CloudBuildResult> {
-    if (!this.credentials) {
-      return { success: false, error: 'Not connected. Call connect() first.' };
-    }
-
-    const sourceRepoUrl = envVars['HYPERVIBE_SOURCE_REPO_URL']?.trim();
-    if (!sourceRepoUrl) {
-      return {
-        success: false,
-        error: 'Cloud Run builds are automatic, but this project has no gitRemoteUrl. Set the project gitRemoteUrl so Cloud Build can build from source.',
-      };
-    }
-    if (envVars['HYPERVIBE_GITHUB_TOKEN']?.trim()) {
-      return {
-        success: false,
-        error: 'A GitHub credential cannot be embedded in Cloud Build metadata. Use the managed-CI deployment path for private repositories and private packages.',
-      };
-    }
-
-    try {
-      const token = await this.getAccessToken();
-      const { projectId, region } = this.credentials;
-      const repository = this.sanitizeName(envVars['HYPERVIBE_ARTIFACT_REPOSITORY']?.trim() || 'hypervibe');
-      const imageName = this.sanitizeName(`${environment.name}-${service.name}`);
-      const revision = envVars['HYPERVIBE_SOURCE_REVISION']?.trim() || 'main';
-      const tag = this.sanitizeName(
-        `${revision.replace(/^refs\/heads\//, '')}-${new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)}`
-      );
-      const imageUri = `${region}-docker.pkg.dev/${projectId}/${repository}/${imageName}:${tag}`;
-
-      await this.verifyArtifactRepository(repository, token);
-      const build = await this.submitCloudBuild({
-        token,
-        service,
-        sourceRepoUrl,
-        revision,
-        imageUri,
-        ...(packageTokenVersion ? { packageTokenVersion } : {}),
-      });
-
-      return {
-        success: true,
-        imageUri: build.imageUri,
-        buildId: build.id,
-        logsUrl: build.logsUrl,
-        resolvedCommitSha: build.resolvedCommitSha,
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: this.formatError(error),
-      };
-    }
-  }
-
   /** Releases may use an existing repository, but never create infrastructure. */
   private async verifyArtifactRepository(repository: string, token: string): Promise<void> {
     if (!this.credentials) throw new Error('Not connected. Call connect() first.');
@@ -2491,11 +2410,8 @@ export class CloudRunAdapter implements
   private async submitCloudBuild(params: {
     token: string;
     service: Service;
-    sourceRepoUrl: string;
-    revision: string;
     imageUri: string;
-    /** Build from an uploaded archive instead of cloning a git URL. */
-    storageSource?: { bucket: string; object: string };
+    storageSource: { bucket: string; object: string };
     /** Single validated wrapper directory in repository-hosted archives. */
     sourceDirectory?: string;
     packageTokenVersion?: string;
@@ -2503,7 +2419,6 @@ export class CloudRunAdapter implements
     id?: string;
     logsUrl?: string;
     imageUri: string;
-    resolvedCommitSha?: string;
   }> {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
@@ -2517,14 +2432,7 @@ export class CloudRunAdapter implements
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        source: params.storageSource
-          ? { storageSource: params.storageSource }
-          : {
-            gitSource: {
-              url: params.sourceRepoUrl,
-              revision: params.revision,
-            },
-          },
+        source: { storageSource: params.storageSource },
         steps: [{
           name: 'gcr.io/cloud-builders/docker',
           entrypoint: 'bash',
@@ -2578,7 +2486,6 @@ export class CloudRunAdapter implements
     id?: string;
     logsUrl?: string;
     imageUri: string;
-    resolvedCommitSha?: string;
   }> {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
@@ -2628,14 +2535,10 @@ export class CloudRunAdapter implements
       const status = (current.status ?? '').toUpperCase();
       if (status === 'SUCCESS') {
         const imageUri = this.cloudBuildDigestImageUri(current, submittedImageUri);
-        const resolvedCommitSha = current.sourceProvenance?.resolvedGitSource?.revision ?? current.sourceProvenance?.resolvedRepoSource?.commitSha;
         return {
           id: current.id,
           logsUrl: current.logsUrl ?? current.logUrl,
           imageUri,
-          ...(/^[0-9a-f]{40}$/i.test(resolvedCommitSha ?? '')
-            ? { resolvedCommitSha: resolvedCommitSha!.toLowerCase() }
-            : {}),
         };
       }
       if (['FAILURE', 'INTERNAL_ERROR', 'TIMEOUT', 'CANCELLED', 'EXPIRED'].includes(status)) {

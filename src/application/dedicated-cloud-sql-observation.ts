@@ -41,16 +41,15 @@ export async function observeDedicatedCloudSql(project: Project, destination: En
   const instancePath = `instances/${encodeURIComponent(database.instanceName)}`;
   const read = (suffix: string, query: URLSearchParams) => sqlAdmin(token, database.gcpProjectId,
     `${instancePath}${suffix}?${query}`, options);
-  const result = await read('', new URLSearchParams({ fields: 'project,region,name,connectionName,createTime,state,instanceType,databaseVersion,settings(userLabels,backupConfiguration(enabled,backupTier))' }));
+  const result = await read('', new URLSearchParams({ fields: 'project,region,name,connectionName,createTime,state,instanceType,databaseVersion,settings(userLabels)' }));
   if (result.status !== 200) return;
   const instance = await result.json() as {
     project?: string; region?: string; name?: string; connectionName?: string; createTime?: string; state?: string; instanceType?: string; databaseVersion?: string;
-    settings?: { userLabels?: Record<string, string>; backupConfiguration?: { enabled?: boolean; backupTier?: string } };
+    settings?: { userLabels?: Record<string, string> };
   };
-  const backups = instance.settings?.backupConfiguration;
   if (instance.project !== database.gcpProjectId || instance.region !== database.region
     || instance.name !== database.instanceName || instance.connectionName !== database.connectionName
     || instance.state !== 'RUNNABLE' || instance.instanceType !== 'CLOUD_SQL_INSTANCE' || !/^POSTGRES_[0-9]+$/.test(instance.databaseVersion ?? '')
     || !gcpDedicatedDatabaseOwner(instance.settings?.userLabels, destination.id)) return;
-  return { database, createdAt: instance.createTime, standardBackupsEnabled: backups?.enabled === true && backups.backupTier === 'STANDARD', read };
+  return { database, createdAt: instance.createTime, read };
 }

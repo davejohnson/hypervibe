@@ -123,6 +123,8 @@ export async function launchEnvironment(ctx: CommandContext, params: Parameters<
 
 async function runLaunch(ctx: CommandContext, params: {
   project: Project;
+  /** Internal identity of the matched, paused-source copy for a cutover release. */
+  cutoverReleaseId?: string;
   spec: ProjectSpec;
   specRevision: number;
   environmentName: string;
@@ -288,11 +290,15 @@ async function runLaunch(ctx: CommandContext, params: {
   // 3. Release the current code and verify it.
   const released = await releaseEngineServices(ctx, {
     project: params.project, spec: params.spec, specRevision: params.specRevision,
+    ...(params.cutoverReleaseId && { cutoverReleaseId: params.cutoverReleaseId }),
     environmentName: params.environmentName, ...(params.revision ? { revision: params.revision } : {}),
     ...(params.sourceDirectory ? { sourceDirectory: params.sourceDirectory } : {}),
   });
   if ('blocked' in released) return { status: 'blocked', message: released.blocked };
   const failedRelease = released.results.find((result) => result.status !== 'released');
+  if (params.cutoverReleaseId && failedRelease?.status === 'unknown') {
+    return { status: 'pending', receipts: [], message: 'The target release is still unverified. Resume the cutover to check the same release.' };
+  }
   if (failedRelease) return { status: 'blocked', message: failedRelease.message, details: released.results };
   const urls: Record<string, string> = Object.fromEntries(released.results.filter((r) => r.url).map((r) => [r.service, r.url!]));
 
