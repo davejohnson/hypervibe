@@ -3,14 +3,6 @@ import { pointsAtSourceData, proposeTargetEnvironment, scopedToEnvironment } fro
 import { environmentSpecSchema, type EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 
 describe('proposed migration target', () => {
-  it('gives a newly proposed standalone Google database the same explicit defaults as a new declaration', () => {
-    const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, database: {} });
-    expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true });
-    const retained = proposeTargetEnvironment(source, { existingDatabase: true }).database;
-    expect(retained).not.toHaveProperty('size');
-    expect(retained).not.toHaveProperty('deletionProtection');
-  });
-
   it('preserves the database variable names each workload reads', () => {
     const source = {
       hosting: { provider: 'railway' }, database: { provider: 'railway' }, envVars: {},
@@ -51,6 +43,14 @@ describe('proposed migration target', () => {
     // Features the engine cannot manage yet are not silently carried over.
     expect(target.email).toBeUndefined();
     expect(Object.keys(target.services)).toEqual(['staging-web', 'staging-worker']);
+  });
+
+  it('gives a newly proposed standalone Google database the same explicit defaults as a new declaration', () => {
+    const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, database: {} });
+    expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true });
+    const retained = proposeTargetEnvironment(source, { existingDatabase: true }).database;
+    expect(retained).not.toHaveProperty('size');
+    expect(retained).not.toHaveProperty('deletionProtection');
   });
 
   it('requests backups for the database and application buckets in a daily backup policy', () => {
