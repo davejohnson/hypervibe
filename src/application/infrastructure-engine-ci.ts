@@ -1,3 +1,5 @@
+import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
+import { productionReleaseSourceStep } from '../domain/services/production-release-source.js';
 import { effectiveBranchCiAutoDeploy } from '../domain/spec/spec.schema.js';
 import type { GcpCiReleaseScope } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { PINNED_ACTIONS } from '../domain/services/pinned-actions.js';
@@ -111,6 +113,8 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   }
   if (!/^[A-Za-z0-9_-]+$/.test(input.environmentName)) throw new Error('Environment name is not supported in a workflow.');
   if (!/^[A-Za-z0-9._/-]+$/.test(input.branch)) throw new Error('Branch name is not supported in a workflow trigger.');
+  const verifySource = (step: string) => classifyManagedCiEnvironment(input.environmentName) === 'production'
+    ? [productionReleaseSourceStep(step, input.branch).trimEnd()] : [];
   const lines: string[] = [
     `# Managed by Hypervibe. Releases ${input.environmentName} from ${input.branch}.`,
     '# Authenticates without stored keys (Workload Identity Federation) and changes only the running image.',
@@ -133,6 +137,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     `    environment: ${JSON.stringify(input.environmentName)}`,
     '    runs-on: ubuntu-latest',
     '    steps:',
+    ...verifySource('Verify production branch head'),
     '      - uses: actions/checkout@v7',
     '      - id: auth',
     `        uses: ${PINNED_ACTIONS.googleAuth}`,
@@ -170,6 +175,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     if (!source) throw new Error('The release command needs the image of a released service.');
     // Every image is built first, so a failed migration leaves all services on the previous release.
     lines.push(
+      ...verifySource('Recheck production branch before release command'),
       '      - name: Run release command',
       '        env:',
       '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
@@ -182,6 +188,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   for (const service of input.services) {
     const id = stepId(service.name);
     lines.push(
+      ...verifySource(`Recheck production branch before releasing ${service.name}`),
       `      - name: Release ${service.name}`,
       `        id: release_${id}`,
       '        env:',

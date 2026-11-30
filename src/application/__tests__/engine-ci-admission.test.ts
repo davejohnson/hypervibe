@@ -59,6 +59,20 @@ describe('applied engine CI admission', () => {
 });
 
 describe('native engine CI workflow', () => {
+  it('upgrades a previous production workflow with the Actions read token for the pinned runner', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-production-workflow-'));
+    const destination = path.join(dir, '.github/workflows/hypervibe-release-production.yml');
+    try {
+      fs.mkdirSync(path.dirname(destination), {recursive: true});
+      fs.copyFileSync(new URL('./fixtures/production-workflows-v0.1.52/engine.yml', import.meta.url), destination);
+      const production = {...binding, environmentName: 'production'};
+      expect(writeEngineCiWorkflow(dir, production).changed).toBe(true);
+      const steps = YAML.parse(fs.readFileSync(destination, 'utf8')).jobs.release.steps;
+      expect(steps.find((step: {name?: string}) => step.name === 'Release the applied environment').env)
+        .toEqual({GITHUB_TOKEN: '${{ github.token }}'});
+      expect(writeEngineCiWorkflow(dir, production).changed).toBe(false);
+    } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+  });
   it('writes a workflow that teardown recognises as its own and deletes', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-workflow-'));
     try {

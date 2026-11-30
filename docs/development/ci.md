@@ -44,6 +44,10 @@ Treat a project-level generated CI program as one shared multi-environment contr
 
 For push deploys, `deploy.trigger: "ci"` is the portable default. Provider-native deploys are explicit opt-in and may require provider-specific external app access.
 
+Production defaults to manual release. Staging and production can deploy independently.
+Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
+An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.
+
 ## DG-103
 
 For a task that explicitly includes CI deployment or deployment verification,
@@ -150,6 +154,15 @@ native repository deploy sources. Source reconciliation is an isolated reviewed
 stage; unknown source state cannot authorize other infrastructure changes.
 Default production promotion is explicit and uses the exact verified artifact.
 A required candidate test gate runs before migrations and provider effects.
+
+For a normal production deployment, the run revision and the selected application
+revision must both equal GitHub’s current commit on the configured production
+branch. Check inside the release job after queueing or environment approval, and
+again before migrations and workload updates after a build. A missing branch or
+an inconclusive read stops the release. Reviewed immutable rollback keeps its
+separate evidence requirements below. Existing Actions runs keep the workflow
+and runner they started with. Install the updated managed workflow on the release
+branch and start a fresh run to use these checks.
 
 Rollback freezes the selected artifact, successful producing run, immutable
 source, target identities and current execution state, then re-observes them

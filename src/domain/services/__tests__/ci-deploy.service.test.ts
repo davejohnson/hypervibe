@@ -4,6 +4,7 @@ import '../../../application/providers.js';
 import * as githubCredentialActivation from '../../../adapters/providers/github/github-credential-activation.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'crypto';
+import { gunzipSync } from 'node:zlib';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -31,6 +32,8 @@ import {
   environmentUsesGitHubActionsDeploy,
   githubActionsWorkflowInputHash,
   githubCiDeployPermissionProblem,
+  observeManagedWorkflowFiles,
+  resolveManagedWorkflowContract,
   managedWorkflowPublicationBranch,
   missingProviderSecretsMessage,
   planGitHubActionsAppliedSpecHash,
@@ -798,6 +801,82 @@ describe('ci-deploy.service', () => {
         'main'
       );
       expect(listEnvironmentSecrets).not.toHaveBeenCalled();
+    });
+
+    it('reviews removal of a previously published default staging promotion before the new workflow takes effect', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      new SpecStore().replace(project, {
+        version: 1, project: project.name,
+        environments: { production: CI_ENVIRONMENT_SPEC, staging: CI_ENVIRONMENT_SPEC },
+      });
+      envRepo.create({ projectId: project.id, name: 'staging', platformBindings: {
+        provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+      } });
+      // Archived output and accepted input hash from 9a2c3f88, with this unchanged spec.
+      const acceptedContent = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
+      const oldHash = '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48';
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const target = targets.find(target => target.environmentName === 'production')!;
+      const workflow = buildBranchDeployWorkflow('railway', target, migration);
+      acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
+        binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
+      const params = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
+      expect(workflow.content).not.toContain('Verify promotion release evidence');
+      const installed = resolveManagedWorkflowContract(params);
+      if (!installed.ok) throw new Error(installed.error);
+      expect(installed.inputHash).toBe(oldHash);
+      expect(installed.workflow.promoteFromEnvironment).toBe('staging');
+      const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
+      expect(observed.acceptance).toBe('pinned');
+
+      const plan = await planGitHubActionsDeploy(params);
+      expect(plan.action).toMatchObject({ type: 'update', verified: true, reason: expect.stringContaining('staging release'),
+        metadata: { workflowPublicationRequired: true } });
+      mockVerifiedGitHub();
+      const { write, createPull } = mockManagedPublication(73);
+      vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue({ sha: 'accepted-file', content: acceptedContent });
+      const dispatch = vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow');
+      const publication = await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
+      expect(publication).toMatchObject({ success: false, status: 'pending' });
+      expect(write.mock.calls[0][4]).toEqual([{path: workflow.path, content: workflow.content}]);
+      expect(createPull.mock.calls[0][2]).toMatchObject({ base: 'main', body: expect.stringContaining('staging release') });
+      expect(dispatch).not.toHaveBeenCalled();
+    });
+
+    it('keeps a matching installed staging workflow available for verified rollback while a removal is being reviewed', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      const store = new SpecStore();
+      const spec = { version: 1, project: project.name, environments: { production: CI_ENVIRONMENT_SPEC, staging: CI_ENVIRONMENT_SPEC } };
+      const protectedProduction = { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'staging' } };
+      store.replace(project, { ...spec, environments: { ...spec.environments, production: protectedProduction } });
+      // Explicit promotion has the same execution inputs as the historical default. Use current versions of all other guards.
+      const selection = { project, environmentName: 'production', environmentSpec };
+      const protectedContract = resolveManagedWorkflowContract(selection);
+      if (!protectedContract.ok) throw new Error(protectedContract.error);
+      store.replace(project, spec);
+      const desired = resolveManagedWorkflowContract(selection);
+      if (!desired.ok) throw new Error(desired.error);
+      const protectedTarget = { ...protectedContract.target, deploymentContractFingerprint: desired.target.deploymentContractFingerprint };
+      const acceptedWorkflow = buildBranchDeployWorkflow('railway', protectedTarget, { includeStep: false });
+      const binding = { contentHash: sha256(acceptedWorkflow.content), inputHash: protectedContract.inputHash, managedPaths: [acceptedWorkflow.path] };
+      acceptWorkflow(project, envRepo, environmentId, acceptedWorkflow, { binding });
+      const inspect = async () => {
+        const contract = resolveManagedWorkflowContract(selection);
+        if (!contract.ok) throw new Error(contract.error);
+        const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract });
+        return { supported: contract.workflow.supportsImmutableRollback, inputHash: contract.inputHash, acceptance: observed.acceptance };
+      };
+      expect(await inspect()).toEqual({ supported: true, inputHash: protectedContract.inputHash, acceptance: 'pinned' });
+      vi.mocked(GitHubAdapter.prototype.getFileContent).mockResolvedValue(acceptedWorkflow.content + '\n# unreviewed edit');
+      expect((await inspect()).acceptance).toBe('drift');
+      acceptWorkflow(project, envRepo, environmentId, acceptedWorkflow, { binding: { ...binding, inputHash: 'a'.repeat(64) } });
+      expect((await inspect()).acceptance).toBe('drift');
+      // A newly explicit opposite direction is valid. Trying the historical default would create a cycle.
+      store.replace(project, { ...spec, environments: { ...spec.environments, staging: {
+        ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, autoDeploy: false, promoteFrom: 'production' },
+      } } });
+      expect((await inspect()).acceptance).toBe('drift');
     });
 
     it.each([

@@ -1,3 +1,7 @@
+import { GitHubAdapter } from '../adapters/providers/github/github.adapter.js';
+import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
+import { productionReleaseSourceProblem } from '../domain/services/production-release-source.js';
+import { releaseSource } from '../domain/services/github-release-source.js';
 import { assertHealthCheckPath } from '../domain/spec/health-check-path.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -24,7 +28,7 @@ export interface EngineCiReleaseReceipt {
   baseImage?: string; hasDockerfile?: boolean;
   results?: Array<{ service: string; status: EngineReleaseResult['status']; serviceId: string; imageUri?: string; taskDefinitionArn?: string; url?: string; resourceCreatedAt?: string }>;
 }
-export interface EngineCiReleaseInput { sourceDirectory: string; rawSpec: unknown; bindings: unknown; environmentName: string; github: GitHubOidcContext }
+export interface EngineCiReleaseInput { sourceDirectory: string; rawSpec: unknown; bindings: unknown; environmentName: string; github: GitHubOidcContext; githubToken?: string }
 
 /** Read tracked admission documents from the exact commit; dirty workspace files are never authority. */
 export async function engineCiCommitInputs(directory: string, sha: string): Promise<{ rawSpec: unknown; bindings: unknown }> {
@@ -62,6 +66,17 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
     if (environment.migrations?.mode === 'releaseCommand' || Object.values(environment.services).some((s) => s.releaseCommand)) throw new Error('Release commands are not implemented for these engine CI releases.');
     const workloads = selectReleaseWorkloads(environment, undefined);
     if ('blocked' in workloads || workloads.selected.length === 0 || workloads.selected.length > 20) throw new Error('CI release requires between one and twenty exact workload bindings.');
+    const sourceProblem = async () => {
+      if (classifyManagedCiEnvironment(binding.environmentName) !== 'production') return;
+      if (!input.githubToken) return 'The release runner needs read access to the production branch. Update the managed release workflow and start a new run.';
+      const github = new GitHubAdapter();
+      github.connect({ apiToken: input.githubToken });
+      const [owner, repo] = binding.repository.split('/');
+      return productionReleaseSourceProblem(binding.branch, input.github.ref, input.github.sha, head,
+        ref => github.getRef(owner!, repo!, ref), releaseSource.trustedReleaseHead);
+    };
+    let sourceBlock = await sourceProblem();
+    if (sourceBlock) return {version: 1, ...context, status: 'blocked', message: sourceBlock};
     const provider = cloudEngines.find((entry) => entry.hostingProvider === binding.provider);
     if (!provider?.ciRelease) throw new Error('The selected engine does not implement CI image releases.');
     const target = await provider.ciRelease(binding, { ...input.github, deadlineMs: Date.now() + 35 * 60_000 }, spec);
@@ -85,6 +100,8 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
         cloudName: target.cloudName, provider: binding.provider, environmentId: localEnvironment.id, buildPhrase: target.buildPhrase, firstImage: false, createdNoun: 'workloads',
         resourceOf: (name) => binding.services[name]!.serviceId,
         build: async (packaged) => {
+          sourceBlock = await sourceProblem();
+          if (sourceBlock) { stopped = true; return { error: sourceBlock }; }
           attempted = true;
           try {
             const built = await target.build(packaged);
@@ -97,6 +114,8 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
         recordImage: () => undefined,
         releaseWorkload: async (workload) => {
           if (stopped || Date.now() - started > 35 * 60_000) { stopped = true; return { service: workload.name, status: 'unknown', message: 'An earlier release step or the release deadline stopped further workload updates.' }; }
+          sourceBlock = await sourceProblem();
+          if (sourceBlock) { stopped = true; return { service: workload.name, status: 'failed', message: sourceBlock }; }
           try {
             const result = await target.releaseWorkload(workload); if (result.status !== 'released') stopped = true;
             const safe: EngineReleaseResult = { service: workload.name, status: result.status, imageUri: workload.image,
@@ -111,7 +130,9 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
       const results = execution.results.map((result) => ({ ...(result.resourceCreatedAt ? { resourceCreatedAt: result.resourceCreatedAt } : {}), service: result.service, status: result.status, serviceId: binding.services[result.service]?.serviceId ?? 'image',
         ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) }));
       const status = results.some((r) => r.status === 'unknown') ? 'unknown' : results.some((r) => r.status === 'failed') ? 'failed' : 'released';
-      return { version: 1, ...context, status, results, ...(status === 'released' && baseImage ? { baseImage, hasDockerfile: source.hasDockerfile } : {}), message: status === 'released' ? 'The admitted commit was released to the exact applied workloads.' : 'The release did not finish successfully. Inspect the returned workload states before retrying.' };
+      return { version: 1, ...context, status, results,
+        ...(status === 'released' && baseImage ? { baseImage, hasDockerfile: source.hasDockerfile } : {}),
+        message: sourceBlock ?? (status === 'released' ? 'The admitted commit was released to the exact applied workloads.' : 'The release did not finish successfully. Inspect the returned workload states before retrying.') };
     } finally {
       SqliteAdapter.resetInstance(); SecretStore.resetInstance();
       for (const [key, value] of Object.entries({ HYPERVIBE_DATA_DIR: previous.data, HYPERVIBE_SECRET_KEY: previous.key, HYPERVIBE_DISABLE_REPO_SPEC: previous.repo })) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

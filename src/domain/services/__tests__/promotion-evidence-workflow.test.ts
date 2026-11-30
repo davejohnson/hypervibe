@@ -737,14 +737,14 @@ describe('generated managed-CI promotion evidence gate', () => {
     expect(gate.core.setOutput).not.toHaveBeenCalled();
   });
 
-  it('requires reviewed publication for promotion workflows while preserving other workflow locks', () => {
+  it('requires reviewed publication when the production promotion renderer changes', () => {
     const target = productionTarget();
     delete target.programFingerprint;
     delete target.deploymentContractFingerprint;
     const migration = { includeStep: false };
-    // Hold the reviewed server contract fixed while comparing promotion revisions.
+    // Keep the production branch check in both contracts to isolate the promotion revision.
     const previousHash = (inputTarget: BranchDeployTarget) => canonicalJsonSha256({
-      version: 1, rendererRevision: 9,
+      version: 1, rendererRevision: 9, productionSourceRevision: 1,
       ...(inputTarget.promoteFromEnvironment ? { promotionRendererRevision: 1 } : {}),
       provider: 'railway', target: inputTarget, migration,
     });

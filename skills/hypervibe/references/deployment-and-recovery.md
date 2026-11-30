@@ -32,6 +32,11 @@ and `hv_ci_status` to monitor the result. Verify service health after a successf
 release. Do not dispatch or inspect managed CI through a code-host connector,
 provider CLI, browser, or direct API to work around a Hypervibe blocker.
 
+Production can release independently when the project also has staging. Set
+`deploy.promoteFrom` when the owner requests promotion of a verified release.
+If an installed workflow already requires staging, explain the effect of
+removing that requirement in the workflow pull request.
+
 ### Change a setting without releasing new code
 
 Save the value first, then apply it. Non-secret values go in the environment's
