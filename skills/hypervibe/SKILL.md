@@ -199,8 +199,11 @@ govern ongoing backups. Keep the source archive for earlier recovery points.
 
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
-the pause and the final copy before forwarding traffic. Scheduled database and
-file backups run independently of cutover. Preserve required staging promotion.
+the pause and the final copy, finishes the target release, then forwards traffic.
+Resume a pending release or traffic move with the same approved cutover. If
+the source pause or destination changes, show the replacement copy for approval
+before using `refreshData=true`. Scheduled backups run independently of cutover.
+Preserve required staging promotion.
 
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.

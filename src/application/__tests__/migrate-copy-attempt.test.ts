@@ -12,6 +12,7 @@ import { PlanService } from '../../domain/plan/plan.service.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import * as access from '../../domain/services/database-access.service.js';
+import { parseEnvironmentMaintenanceBinding } from '../../domain/services/environment-maintenance.service.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { createCommandContext } from '../context.js';
 import * as launch from '../launch.js';
@@ -192,6 +193,110 @@ describe('cutover under a verified pause', () => {
     expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
   });
 
+  it('stops before releasing if the source pause changes during the final transfer', async () => {
+    const f = cutover();
+    vi.mocked(transfer.runTransferJob).mockImplementationOnce(async () => {
+      const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
+      f.ctx.repos.environments.updatePlatformBindings(source.id, { maintenance: {
+        ...parseEnvironmentMaintenanceBinding(source), updatedAt: '2026-11-02T00:01:00Z',
+      } });
+      return successfulDatabase as never;
+    });
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: false });
+    expect(f.releaseCalls()).toHaveLength(0);
+    expect(f.route.forwarded).toBe(false);
+  });
+
+  it('waits for a previous cutover command that can still write the destination database', async () => {
+    const f = cutover();
+    const target = f.ctx.repos.environments.findById(f.target.id)!;
+    f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...target.platformBindings.engine as engine.EngineBinding,
+      releaseRun: { cutoverReleaseId: 'earlier-copy', image: 'prior-image', startedAt: oldCopiedAt },
+    } });
+    vi.spyOn(engine, 'reconcileCutoverReleaseCommand').mockResolvedValueOnce({ pending: 'The earlier command is still running.' }).mockResolvedValue({ done: true });
+    const approved = { confirmCutover: true };
+    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'pending' } });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the verified final transfer when target launch is pending and the cutover is resumed twice', async () => {
+    const f = cutover();
+    const approved = { confirmCutover: true };
+    const releaseAttempts: string[] = [];
+    vi.mocked(launch.launchEnvironment).mockImplementation(async (_ctx, params) => {
+      if (params.stopAfter) return { status: 'ready', phase: params.stopAfter, infrastructureRounds: 0 };
+      releaseAttempts.push(f.current().copyAttempt!.id);
+      expect(params.cutoverReleaseId).toBe(f.current().copyAttempt!.id);
+      return releaseAttempts.length === 1
+        ? { status: 'pending', receipts: [], message: 'Target launch is still settling.' }
+        : { status: 'live', urls: {}, releases: [], infrastructureRounds: 0 };
+    });
+    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'pending' } });
+    const verified = f.current().copyAttempt!;
+    expect(verified.status).toBe('complete');
+    expect(f.sourceSpec().domainTarget).toBeUndefined();
+    expect(f.route.forwarded).toBe(false);
+    expect(await f.migrate()).toMatchObject({ status: 'blocked', message: expect.stringContaining('cutover=true') });
+    new SpecStore().merge(f.project, { environments: { other: { hosting: { provider: 'railway' }, services: {} } } });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'other', platformBindings: {} });
+    expect(await f.migrate({ from: 'other' })).toMatchObject({ status: 'blocked' });
+    expect(f.current().finalCopy?.copyAttemptId).toBe(verified.id);
+    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
+    expect(releaseAttempts).toEqual([verified.id, verified.id]);
+    expect(f.current().finalCopy?.copyAttemptId).toBe(verified.id);
+    expect(f.route.forwarded).toBe(true);
+    expect(f.apply).toHaveBeenCalledTimes(2); // One pause and one route switch.
+  });
+
+  it.each(['source pause', 'destination database', 'selected buckets'] as const)(
+    'cannot resume a pending release with the previous verified copy after the %s changes', async change => {
+      const f = cutover();
+      const approved = { confirmCutover: true };
+      vi.mocked(launch.launchEnvironment).mockImplementation(async (_ctx, params) => params.stopAfter
+        ? { status: 'ready', phase: params.stopAfter, infrastructureRounds: 0 }
+        : { status: 'pending', receipts: [], message: 'Target launch is still settling.' });
+      expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'pending' } });
+      if (change === 'source pause') {
+        const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
+        f.ctx.repos.environments.updatePlatformBindings(source.id, { maintenance: {
+          ...parseEnvironmentMaintenanceBinding(source), updatedAt: '2026-11-02T00:01:00Z',
+        } });
+      } else if (change === 'destination database') {
+        const target = f.ctx.repos.environments.findById(f.target.id)!;
+        const binding = target.platformBindings.engine as engine.EngineBinding;
+        f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: {
+          ...binding, database: { instanceName: 'replacement-db' },
+        } });
+      } else {
+        new SpecStore().merge(f.project, { environments: {
+          source: { storage: { uploads: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
+          target: { storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } } },
+        } });
+        const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
+        f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: { uploads: {
+          provider: 's3', externalId: 'source-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' },
+        } } });
+        const target = f.ctx.repos.environments.findById(f.target.id)!;
+        f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...target.platformBindings.engine as engine.EngineBinding, storage: ['uploads'] } });
+      }
+      vi.mocked(launch.launchEnvironment).mockImplementation(async (_ctx, params) => params.stopAfter
+        ? { status: 'ready', phase: params.stopAfter, infrastructureRounds: 0 }
+        : { status: 'live', urls: {}, releases: [], infrastructureRounds: 0 });
+      expect(await f.run(approved)).toMatchObject({ ok: false, error: { message: expect.stringContaining('refreshData=true') } });
+      expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
+      expect(f.releaseCalls()).toHaveLength(1);
+      expect(f.sourceSpec().domainTarget).toBeUndefined();
+      expect(f.route.forwarded).toBe(false);
+      expect(f.apply).toHaveBeenCalledTimes(1);
+      expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_cutover_approval', steps: expect.arrayContaining([expect.stringContaining('refreshData=true')]) } });
+      expect(await f.run({ ...approved, refreshData: true })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+      expect(transfer.runTransferJob).toHaveBeenCalledTimes(change === 'selected buckets' ? 3 : 2);
+    });
+
   it.each([
     { legacy: false, routeRequested: true }, { legacy: true, routeRequested: true }, { legacy: true, routeRequested: false },
   ])('reviews and reuses the final copy (legacy $legacy, route requested $routeRequested)', async ({ legacy, routeRequested }) => {
@@ -217,7 +322,8 @@ describe('cutover under a verified pause', () => {
       const binding = destination.platformBindings.engine as engine.EngineBinding;
       const migration = binding.migration!;
       const storage = migration.storage!.map(bucket => ({ ...bucket, firstVerifiedAt: oldCopiedAt }));
-      const finalCopy = { ...migration.finalCopy!, backupReviewId: 'earlier-review',
+      const { continuation: _newFormat, ...oldReceipt } = migration.finalCopy!;
+      const finalCopy = { ...oldReceipt, backupReviewId: 'earlier-review',
         dataFingerprint: canonicalJsonSha256({ database: migration.database, storage }) };
       f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...binding, migration: { ...migration, storage, finalCopy } } });
     }
@@ -325,6 +431,87 @@ describe.each(['database', 'files', 'both'] as const)('%s refresh attempts', (ki
     const transfersAfterRecovery = vi.mocked(transfer.runTransferJob).mock.calls.length;
     await expect(f.migrate()).resolves.toMatchObject({ status: 'migrated', dataCopiedAt: f.current().copiedAt });
     expect(transfer.runTransferJob).toHaveBeenCalledTimes(transfersAfterRecovery);
+  });
+});
+
+describe('read-only migration comparisons', () => {
+  function comparison() {
+    const f = fixture('files');
+    const command = commands.createCommandRegistry(f.ctx);
+    const run = (options = {}) => command.execute('hv_migrate', {
+      project: f.project.id, from: 'source', to: 'target', verifyOnly: true, ...options,
+    });
+    return { ...f, run, store: new SpecStore() };
+  }
+
+  it.each(['source route', 'other source route', 'incoming handoff', 'target hostname'] as const)(
+    'compares a routed copy without preparing or releasing the app (%s)', async route => {
+      const f = comparison();
+      const hostname = 'source.example.com';
+      if (route === 'source route' || route === 'other source route') {
+        const services = { web: { workloadKind: 'web', public: true } };
+        const site = route === 'source route' ? 'source' : 'other';
+        f.store.merge(f.project, { environments: { [site]: { services, hosting: { provider: 'railway' },
+          domain: site + '.example.com', domainTarget: { environment: 'target', service: 'web' },
+          maintenance: { enabled: true, mode: 'application', page: 'off' } }, target: { services } } });
+      } else {
+        const key = route === 'incoming handoff' ? 'domainHandoffIncoming' : 'edgeDomain';
+        f.ctx.repos.environments.updatePlatformBindings(f.target.id, { [key]: { hostname, fromEnvironment: 'source', service: 'web' } });
+      }
+      const saved = f.ctx.repos.environments.findById(f.target.id)!.platformBindings;
+      // Releasing the app would require a review of imported settings. The file comparison only needs the bucket bindings.
+      const binding = { ...saved.engine as engine.EngineBinding };
+      delete binding.importedSecrets;
+      f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: binding });
+      const before = f.ctx.repos.environments.findById(f.target.id)!.platformBindings;
+      const spec = f.store.get(f.project);
+      expect(await f.run()).toMatchObject({ ok: true, data: { status: 'verified', storage: [{ name: 'files', match: true }] } });
+      expect(await f.run({ verifyOnly: false, refreshData: true, copyData: true })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/traffic|hostname/i) } });
+      expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(transfer.runTransferJob).mock.calls[0]![1].script).toBe(transfer.storageCheckScript());
+      expect(launch.launchEnvironment).not.toHaveBeenCalled();
+      expect(f.ctx.repos.environments.findById(f.target.id)!.platformBindings).toEqual(before);
+      expect(f.store.get(f.project)).toEqual(spec);
+    });
+
+  it.each([{ cutover: true, confirmCutover: true }, { copyData: true, refreshData: true }, { importSecrets: true }])(
+    'rejects a comparison combined with write options %j', async options => {
+      const f = comparison();
+      const before = f.store.get(f.project);
+      expect(await f.run(options)).toMatchObject({ ok: false, error: { message: expect.stringMatching(/separately/i) } });
+      expect(f.store.get(f.project)).toEqual(before);
+      expect(launch.launchEnvironment).not.toHaveBeenCalled();
+      expect(transfer.runTransferJob).not.toHaveBeenCalled();
+    });
+
+  it('reports changes on a live target without directing another copy', async () => {
+    const f = comparison();
+    f.ctx.repos.environments.updatePlatformBindings(f.target.id, {
+      edgeDomain: { hostname: 'source.example.com', fromEnvironment: 'source', service: 'web' },
+    });
+    vi.mocked(transfer.runTransferJob).mockResolvedValue({ ...successfulStorage, differences: 1 } as never);
+    const result = await f.run();
+    expect(result).toMatchObject({ ok: true, data: { status: 'differs', storage: [{ differences: 1 }] } });
+    expect(result.hint).not.toContain('refreshData');
+  });
+
+  it('leaves a missing target undeclared when asked for a comparison', async () => {
+    const f = comparison();
+    const before = f.store.get(f.project);
+    expect(await f.run({ to: 'future-target' })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/copied|copy/i) } });
+    expect(f.store.get(f.project)).toEqual(before);
+    expect(f.ctx.repos.environments.findByProjectAndName(f.project.id, 'future-target')).toBeNull();
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+
+  it.each(['aws', 'azure'])('keeps data comparison out of the %s setup workflow', async provider => {
+    const f = comparison();
+    f.store.merge(f.project, { environments: { target: { hosting: { provider } } } });
+    expect(await f.run()).toMatchObject({ ok: false, error: { message: expect.stringMatching(/data comparisons.*Google Cloud/i) } });
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+    expect(engine.resolveEngineContext).not.toHaveBeenCalled();
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
 });
 

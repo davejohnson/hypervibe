@@ -32,24 +32,32 @@ export interface FinalCopyReceipt {
   copyAttemptId: string;
   copiedAt: string;
   dataFingerprint: string;
+  /** Receipts from earlier versions were written only after a successful release. */
+  continuation?: { next: 'release' | 'route'; resources: string };
   /** Older receipts included a separate approval for backup coverage. */
   backupReviewId?: string;
 }
 
 export function finalCopyReceipt(source: Environment, target: Environment, domain: string, targetService: string,
-  pauseFingerprint: string | undefined): FinalCopyReceipt | undefined {
-  const migration = (target.platformBindings.engine as EngineBinding | undefined)?.migration;
+  pauseFingerprint: string | undefined, migration = (target.platformBindings.engine as EngineBinding | undefined)?.migration): FinalCopyReceipt | undefined {
   if (!pauseFingerprint || migration?.from !== source.name || migration.copyAttempt?.status !== 'complete' || !migration.copiedAt) return undefined;
   return { sourceEnvironmentId: source.id, targetEnvironmentId: target.id, domain, targetService, pauseFingerprint,
     copyAttemptId: migration.copyAttempt.id, copiedAt: migration.copiedAt,
     dataFingerprint: canonicalJsonSha256({ database: migration.database, storage: migration.storage ?? [] }) };
 }
 
-export function verifiedFinalCopy(source: Environment, target: Environment, domain: string, web: string, pauseFingerprint?: string) {
+export function currentCutoverCopy(source: Environment, target: Environment, domain: string, web: string, pauseFingerprint?: string) {
   const saved = (target.platformBindings.engine as EngineBinding | undefined)?.migration?.finalCopy;
   if (!saved) return;
-  const { backupReviewId: _legacyApproval, ...copy } = saved;
+  const { backupReviewId: _legacyApproval, continuation, ...copy } = saved;
+  if (continuation !== undefined && (!continuation?.resources || !['release', 'route'].includes(continuation.next))) return;
   return isDeepStrictEqual(copy, finalCopyReceipt(source, target, domain, web, pauseFingerprint)) ? saved : undefined;
+}
+
+/** Routing and retirement require the release as well as the copy. */
+export function verifiedFinalCopy(...args: Parameters<typeof currentCutoverCopy>) {
+  const copy = currentCutoverCopy(...args);
+  return copy?.continuation?.next === 'release' ? undefined : copy;
 }
 
 function observedPause(source: Environment, spec: EnvironmentSpec, domain: string, actions: PlanAction[]): string | undefined {
@@ -175,7 +183,7 @@ export function reviewCutover(from: string, to: string, domain: string, web: str
 /** Observe a possible live route before offering a refresh, preparing the
  * target, or interpreting a missing, interrupted, or pre-cutover copy receipt. */
 export async function protectForwardingTarget(project: Project, spec: ProjectSpec, source: Environment, destination: Environment | null,
-  to: string, options: { cutover?: boolean; verifyOnly?: boolean }): Promise<
+  to: string, options: { cutover?: boolean }): Promise<
     { status: 'blocked'; message: string } | { status: 'cut_over'; domain: string; target: string; message: string } | undefined
   > {
   const from = source.name;
@@ -196,7 +204,6 @@ export async function protectForwardingTarget(project: Project, spec: ProjectSpe
   if (!declared && !unresolvedRoute) return undefined;
   const target = spec.environments[to];
   if (!declared || !destination || !target || !options.cutover) {
-    if (options.verifyOnly && !options.cutover && declared && migration?.copiedAt && migration.copyAttempt?.status === 'complete') return undefined;
     return { status: 'blocked', message: `Traffic from ${from} may already reach ${to}. Inspect the current route before using this target for another copy. ${targetWriteRecovery}` };
   }
   const web = origin.domainTarget!.service;

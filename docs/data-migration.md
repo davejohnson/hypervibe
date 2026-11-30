@@ -38,8 +38,12 @@ bucket of any real size.
 
 Review the maintenance window with `hv_migrate cutover=true`. After approval,
 pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies the Railway
-workloads are paused, copies the database and files again, and checks that
-they match before forwarding the hostname to Google Cloud. Any required
+workloads are paused, makes the final copy, and saves the result when the
+database and files match. It then finishes the Google Cloud release and
+forwards the hostname. If the release or traffic switch is still pending,
+continue the same cutover. Hypervibe reuses the matched copy while the
+same source pause and destination are in effect. If either changes, the
+next preview describes the replacement copy for approval. Any required
 staging promotion still applies. The guided copy covers PostgreSQL and application
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
