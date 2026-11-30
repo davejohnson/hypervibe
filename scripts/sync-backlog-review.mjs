@@ -20,9 +20,23 @@ try {
   if (workflow.split(guard).length !== 2) throw new Error('Review the changed Hyperteam workflow repository guard.');
   // Hypervibe compiles repository files before GitHub has necessarily supplied its numeric ID.
   const scoped = workflow.replace(guard, "github.repository == '{{REPOSITORY}}'");
+  // Keep the Hypervibe publication limits when refreshing the upstream standalone bundle.
+  const runner = body('.github/hyperteam/backlog-review.mjs');
+  const publish = '\tlet actions = [];\n\tif (publisher) {';
+  if (runner.split(publish).length !== 2) throw new Error('Review the changed Hyperteam backlog publication step.');
+  const checkedRunner = runner.replace(publish, [
+    '\tconst runNumber = Number(process.env.GITHUB_RUN_NUMBER);',
+    '\tconst closes = proposed.filter(change => change.operation !== "prioritize").length;',
+    '\tif (publisher && (!Number.isSafeInteger(runNumber) || runNumber < 2 || publisher.runAttempt !== "1" || closes > 3)) {',
+    '\t\tconst reason = closes > 3 ? "More than three closures were proposed. Review these items individually."',
+    '\t\t\t: "The first workflow run and all reruns preview changes.";',
+    '\t\treturn { actions: [], markdown: renderBacklog(repository.full_name, proposed, items.length, true, notes + " " + reason) };',
+    '\t}',
+    publish,
+  ].join('\n'));
   const target = new URL('../templates/hyperteam/', import.meta.url);
   writeFileSync(new URL('backlog.yml', target), '# Managed by Hypervibe. Generated from Hyperteam backlog --install.\n' + scoped);
-  writeFileSync(new URL('backlog-review.mjs', target), body('.github/hyperteam/backlog-review.mjs'));
+  writeFileSync(new URL('backlog-review.mjs', target), checkedRunner);
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }
