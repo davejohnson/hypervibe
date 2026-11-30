@@ -1,4 +1,4 @@
-import { legacyEnvironmentName, resolveLegacyDeployBranch } from '../services/spec.service.js';
+import { legacyEnvironmentName, resolveLegacyDeployBranch, retainInstalledRepositoryOwner } from '../services/spec.service.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
 import { HvError } from '../../application/results.js';
 import type { Project } from '../entities/project.entity.js';
@@ -268,12 +268,21 @@ function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'wr
 export class SpecStore {
   private repo = new ProjectSpecRepository();
 
+  private withRepositoryOwner(projectId: string, spec: ProjectSpec, previous?: ProjectSpec): ProjectSpec {
+    const issue = retainInstalledRepositoryOwner(projectId, spec, previous);
+    if (issue) throw new HvError('VALIDATION', issue);
+    return spec;
+  }
+
   /** Read desired input for editing without recording a revision or creating local files. */
   preview(project: Project, proposed?: unknown): ProjectSpec | null {
     const repoSpec = readRepoSpecFile();
-    if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) return repoSpec.spec;
+    if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
+      return this.withRepositoryOwner(project.id, repoSpec.spec);
+    }
     const latest = this.repo.findLatest(project.id);
-    return latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project, proposed);
+    const spec = latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project, proposed);
+    return spec && this.withRepositoryOwner(project.id, spec);
   }
 
   /** Read settings for observation. A new checkout may preview settings before its first recorded revision. */
@@ -291,9 +300,9 @@ export class SpecStore {
       if (!sameSpec(spec, repoSpec.spec)) {
         throw new Error('Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.');
       }
-      return { spec, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
+      return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
     }
-    return { spec, revision: latest.revision, source: { kind: 'local' } };
+    return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'local' } };
   }
 
   /**
@@ -304,26 +313,20 @@ export class SpecStore {
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);
-      if (latest) {
-        // The validated repository document is authoritative. An older cached
-        // revision may no longer satisfy the current schema; retain its history
-        // and adopt the repository as a new revision instead of blocking repair.
-        // Corrupt JSON still fails in the repository reader, and cache-only
-        // reads below continue to fail closed on invalid desired state.
-        const parsed = projectSpecSchema.safeParse(latest.document);
-        if (parsed.success && sameSpec(parsed.data, repoSpec.spec)) {
-          return { spec: repoSpec.spec, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
-        }
+      const effective = this.withRepositoryOwner(project.id, structuredClone(repoSpec.spec));
+      // A repaired repository document can supersede an invalid historical revision.
+      const previous = latest && projectSpecSchema.safeParse(latest.document);
+      if (latest && previous?.success && sameSpec(previous.data, repoSpec.spec)) {
+        return { spec: effective, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
       }
-
       const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, repoSpec.spec);
-      return { spec: repoSpec.spec, revision: row.revision, source: { kind: 'repo', path: repoSpec.path }, adopted: true };
+      return { spec: effective, revision: row.revision, source: { kind: 'repo', path: repoSpec.path }, adopted: true };
     }
 
     const latest = this.repo.findLatest(project.id);
     if (latest) {
       return {
-        spec: parseStoredSpec(latest, project.id),
+        spec: this.withRepositoryOwner(project.id, parseStoredSpec(latest, project.id)),
         revision: latest.revision,
         source: { kind: 'local' },
       };
@@ -357,8 +360,10 @@ export class SpecStore {
     // Validate the repository source of truth and local-env safety boundary
     // before appending a revision. A failed repo write must not leave the
     // journal claiming desired state that never reached the checkout.
-    const preflight = preflightRepoSpecWrite(parsed, undefined, project.gitRemoteUrl);
     const latest = this.repo.findLatest(project.id);
+    const previous = latest && projectSpecSchema.safeParse(latest.document);
+    this.withRepositoryOwner(project.id, parsed, previous?.success ? previous.data : undefined);
+    const preflight = preflightRepoSpecWrite(parsed, undefined, project.gitRemoteUrl);
     const written = preflight ? writePreflightedRepoSpecFile(parsed, preflight) : null;
     const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, parsed);
     return {

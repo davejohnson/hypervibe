@@ -38,6 +38,7 @@ function seedProjectAndSpec(specPatch: Partial<ProjectSpec> = {}) {
     version: 1,
     project: project.name,
     collaboration: {
+      canonicalEnvironment: 'production',
       collaborators: [{ username: 'teammate', permission: 'push' }],
     },
     environments: {
@@ -64,8 +65,8 @@ describe('repo-collaboration.service', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('uses production as the canonical collaboration planning environment by default', () => {
-    const { spec } = seedProjectAndSpec();
+  it('uses the saved collaboration owner independently of the primary site', () => {
+    const { spec } = seedProjectAndSpec({ primaryEnvironment: 'staging' });
     expect(shouldPlanGitHubCollaboration(spec, 'production')).toBe(true);
     expect(shouldPlanGitHubCollaboration(spec, 'staging')).toBe(false);
   });

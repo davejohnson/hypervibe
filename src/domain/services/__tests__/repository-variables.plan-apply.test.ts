@@ -120,6 +120,19 @@ describe('repository variables through persisted spec, plan and apply', () => {
       specRevision: fixture.stored.revision, planId: plan.planRunId, confirmActions: [] });
   }
 
+  it('blocks a reviewed repository write when a different owner appears before apply', async () => {
+    const fixture = setup();
+    const plan = await new PlanService().plan(fixture.project, 'repository');
+    expect(plan).not.toHaveProperty('error');
+    new EnvironmentRepository().create({ projectId: fixture.project.id, name: 'older', platformBindings: {
+      github: { delegatedActionsBindings: [{ name: 'CI_TOKEN', target: 'repository', principal: 'github:owner',
+        valueHash: hash('fixture'), actionId: 'secret:github:repository:CI_TOKEN', syncedAt: timestamp }] },
+    } });
+    expect(await applyPlan(fixture, plan)).toMatchObject({ kind: 'blocked',
+      applyBlocked: [expect.objectContaining({ reason: expect.stringContaining('older') })] });
+    expect(writes).toEqual([]);
+  });
+
   it('creates only the declared variable, verifies readback and repeats with zero writes', async () => {
     const fixture = setup();
     const first = await planAndApply(fixture);

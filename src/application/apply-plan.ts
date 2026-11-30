@@ -1,3 +1,4 @@
+import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -811,6 +812,16 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
+  const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment
+    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
+  if (repositoryChanges) {
+    const canonical = repositoryEnvironment(spec);
+    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), planScope === 'credentials' ? canonical : envName);
+    if (issue || planScope !== 'credentials' && envName !== canonical) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+        reason: issue ?? 'This plan targets a different repository owner. Review the repository settings and plan again.' }] };
+    }
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);

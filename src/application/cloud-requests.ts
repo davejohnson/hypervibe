@@ -111,7 +111,7 @@ function matchesProposal(request: CredentialRequest, proposal: Proposal, exactTi
 
 export function registerCloudRequestCommands(commands: CommandRegistrar, context: CommandContext): void {
   commands.register('hv_cloud_requests',
-    'Collect declared credentials with browser-approved access. Infer repository, staging, branch, delegated keys and email owner. Review an invitation before confirm=true sends it. Resume lists current readiness and exact-source private import calls without request IDs; it never imports, deploys or wakes an agent automatically. Matching requests are reused, including consumed requests; replace explicitly reviews a new request after consumption, expiry or revocation. List reads history and revoke confirms cancellation. Values stay in the secure form and separately approved hv_cloud_secrets import.',
+    'Collect declared credentials with browser-approved access. Use the repository, selected environment, branch, delegated keys and owner. Review an invitation before confirm=true sends it. Resume lists current readiness and exact-source private import calls without request IDs; it never imports, deploys or wakes an agent automatically. Matching requests are reused, including consumed requests; replace explicitly reviews a new request after consumption, expiry or revocation. List reads history and revoke confirms cancellation. Values stay in the secure form and separately approved hv_cloud_secrets import.',
     inputShape, wrapCommandHandler(async input => {
       const action = input.action ?? 'create';
       if (['revoke', 'replace'].includes(action) && !input.requestId) throw new HvError('VALIDATION', 'Select the requestId from list or resume for this action.');

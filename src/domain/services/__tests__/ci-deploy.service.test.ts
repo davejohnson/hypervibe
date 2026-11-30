@@ -892,10 +892,14 @@ describe('ci-deploy.service', () => {
       expect(unrecognized.acceptance).toBe('drift');
     });
 
-    it('keeps a matching installed staging workflow available for verified rollback while a removal is being reviewed', async () => {
+    it.each([false, true])('keeps an exact installed promotion available during reviewed removal, including a source with an upstream release (%s)', async (hasUpstream) => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       const store = new SpecStore();
-      const spec = { version: 1, project: project.name, environments: { production: CI_ENVIRONMENT_SPEC, staging: CI_ENVIRONMENT_SPEC } };
+      const staging = hasUpstream ? { ...CI_ENVIRONMENT_SPEC,
+        deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'review', autoDeploy: false } } : CI_ENVIRONMENT_SPEC;
+      const spec = { version: 1, project: project.name, environments: {
+        production: CI_ENVIRONMENT_SPEC, staging, ...(hasUpstream ? { review: CI_ENVIRONMENT_SPEC } : {}),
+      } };
       const protectedProduction = { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'staging' } };
       store.replace(project, { ...spec, environments: { ...spec.environments, production: protectedProduction } });
       // Explicit promotion has the same execution inputs as the historical default. Use current versions of all other guards.

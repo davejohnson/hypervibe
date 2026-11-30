@@ -268,16 +268,14 @@ public struct ProjectStatus: Equatable, Sendable {
     }
 
     private static func liveURL(in snapshot: ProjectSnapshot) -> URL? {
-        let ordered = snapshot.environments.filter(\.isPrimary)
-            + snapshot.environments.filter { !$0.isPrimary && $0.isProductionTarget }
-            + snapshot.environments.filter { !$0.isPrimary && !$0.isProductionTarget }
-        for environment in ordered {
-            for resource in environment.resources where resource.kind == .service {
-                if let url = environment.observation?
-                    .service(named: resource.name)?
-                    .preferredURL {
-                    return url
-                }
+        let primary = snapshot.environments.filter(\.isPrimary)
+        let candidates = snapshot.environments.count == 1
+            ? snapshot.environments
+            : (primary.isEmpty ? snapshot.environments.filter(\.isProductionTarget) : primary)
+        guard candidates.count == 1, let environment = candidates.first else { return nil }
+        for resource in environment.resources where resource.kind == .service && resource.isPublic != false {
+            if let url = environment.observation?.service(named: resource.name)?.preferredURL {
+                return url
             }
         }
         return nil

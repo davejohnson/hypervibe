@@ -1,4 +1,4 @@
-import { primaryEnvironment } from './environment-purpose.js';
+import { repositoryEnvironment } from './repository-environment.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
@@ -2643,8 +2643,7 @@ export const currentProjectSpecSchema = z.object({
     });
   }
   if (restoreDrillEnvironments.length === 1) {
-    const canonicalEnvironment = spec.github?.canonicalEnvironment
-      ?? primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0];
+    const canonicalEnvironment = repositoryEnvironment(spec);
     if (restoreDrillEnvironments[0] !== canonicalEnvironment) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

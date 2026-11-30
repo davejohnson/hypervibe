@@ -1,3 +1,4 @@
+import { repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { planServiceInstances } from '../services/service-instance.service.js';
@@ -1761,8 +1762,10 @@ export class PlanService {
     const pendingCredential = pendingCredentialUpdate(project.id);
     if (pendingCredential && scope !== 'database-credential-aliases' && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
     if (scope === 'repository') {
+      const issue = repositoryOwnershipIssue(specResult.spec, this.envRepo.findByProjectId(project.id));
+      if (issue) return { error: issue };
       const canonical = githubCanonicalEnvironment(specResult.spec);
-      if (!canonical) return { error: 'Enable GitHub repository management with hv_spec before planning repository changes.' };
+      if (!canonical) return { error: specResult.spec.github?.enabled ? repositoryEnvironmentGuidance : 'Enable GitHub repository management with hv_spec before planning repository changes.' };
       if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
       return this.planRepositoryInfrastructure(project, canonical, specResult, options);
     }

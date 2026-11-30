@@ -1,4 +1,4 @@
-import { primaryEnvironment } from '../spec/environment-purpose.js';
+import { repositoryEnvironment, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import type { GitHubPullRequestSummary, PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { publishManagedWorkflow } from './managed-workflow-publication.js';
 import { hasCustomCodeQL, publiclyVisible, scanningAvailable } from './github-scanning-availability.js';
@@ -1307,9 +1307,7 @@ export function resolveGitHubInfrastructureRepository(project: Project, spec: Pr
 
 export function githubCanonicalEnvironment(spec: ProjectSpec): string | undefined {
   if (!spec.github || spec.github.enabled === false) return undefined;
-  if (spec.devops?.canonicalEnvironment) return spec.devops.canonicalEnvironment;
-  if (spec.github.canonicalEnvironment) return spec.github.canonicalEnvironment;
-  return primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository';
+  return repositoryEnvironment(spec);
 }
 
 export function shouldPlanGitHubInfrastructure(spec: ProjectSpec, environmentName: string): boolean {
@@ -1808,6 +1806,10 @@ export async function planGitHubInfrastructure(params: {
   const plansDelegatedSecrets = params.includeDelegatedSecrets !== false && shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
   if (!plansInfrastructure && !plansDelegatedSecrets && !params.backupEnvironment) {
     return { actions: [], warnings: [], blocked: [], inputRequired: [] };
+  }
+  if (!params.backupEnvironment) {
+    const issue = repositoryOwnershipIssue(params.spec, new EnvironmentRepository().findByProjectId(params.project.id), params.environmentName);
+    if (issue) return { actions: [], warnings: [issue], blocked: [], inputRequired: [] };
   }
   const repository = resolveGitHubInfrastructureRepository(params.project, params.spec);
   if (!repository) {

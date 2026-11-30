@@ -11,6 +11,7 @@ import { SpecStore, desiredStateToSpec, deepMergeSpec } from '../spec.store.js';
 import { projectSpecSchema } from '../spec.schema.js';
 import { githubActionsCanonicalEnvironment } from '../devops-selection.js';
 import { githubCanonicalEnvironment } from '../../services/github-infrastructure.service.js';
+import { PlanService } from '../../plan/plan.service.js';
 import { commandEnvironment } from '../../../application/command-environment.js';
 import { writeRepoSpecFile } from '../repo-spec-file.js';
 import type { Project } from '../../entities/project.entity.js';
@@ -164,6 +165,34 @@ describe('SpecStore', () => {
     expect(() => store.merge(project, { primaryEnvironment: 'alpha' })).toThrow(/canonicalEnvironment/);
     const explicit = store.merge(project, { github: { canonicalEnvironment: 'zebra' } });
     expect(commandEnvironment(explicit.spec, undefined, 'repository')).toBe('zebra');
+  });
+
+  it('can inspect repository ownership conflicts and repair a stale canonical setting', async () => {
+    const project = makeProject();
+    const store = new SpecStore();
+    const app = { hosting: { provider: 'railway' } };
+    const stale = projectSpecSchema.parse({ version: 1, project: project.name, github: { canonicalEnvironment: 'one' },
+      environments: { one: app, two: app } });
+    new ProjectSpecRepository().insert(project.id, 1, stale);
+    const envs = new EnvironmentRepository();
+    const earlier = envs.create({ projectId: project.id, name: 'one', platformBindings: { github: { delegatedActionsBindings: [{}] } } });
+    envs.create({ projectId: project.id, name: 'two', platformBindings: { github: { delegatedActionsBindings: [{}] } } });
+    expect(store.get(project)!.spec).toEqual(stale);
+    expect(store.getForInspection(project)!.spec).toEqual(stale);
+    expect(await new PlanService().plan(project, 'one', { scope: 'repository' })).toMatchObject({ error: expect.stringMatching(/conflicting records/) });
+    // Once local records agree, reads can still display the stale field while the owner corrects it.
+    envs.updatePlatformBindings(earlier.id, { github: { delegatedActionsBindings: [] } });
+    expect(store.get(project)!.spec.github?.canonicalEnvironment).toBe('one');
+    expect(store.merge(project, { github: { canonicalEnvironment: 'two' } }).spec.github?.canonicalEnvironment).toBe('two');
+  });
+
+  it('assigns fresh repository-only work its own stable scope in a multi-app project', () => {
+    const project = makeProject();
+    const app = { hosting: { provider: 'railway' } };
+    const store = new SpecStore();
+    const created = store.replace(project, { version: 1, project: project.name, github: {}, environments: { one: app, two: app } });
+    expect(created.spec.github?.canonicalEnvironment).toBe('repository');
+    expect(store.merge(project, { primaryEnvironment: 'two' }).spec.github?.canonicalEnvironment).toBe('repository');
   });
 
   it('returns null for a project with no spec or legacy state', () => {

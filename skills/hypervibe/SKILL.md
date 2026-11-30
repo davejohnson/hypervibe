@@ -309,8 +309,10 @@ Plan DNS through `hv_plan`, apply its saved stage, and plan again to continue th
 consumer workflow. Hypervibe manages OpenTofu privately; no separate installation
 or direct record-writing workaround is needed.
 
-Use `environment.domain` and `environment.dns` for the primary hostname.
-On Cloud Run, put additional hostnames on the same public service with
+On Cloud Run, set `environment.domain` and `environment.dns` for the main
+custom hostname. AWS and Azure currently issue a native HTTPS address. If a
+custom hostname is required on either, explain the hosting limitation before
+creating resources. On Cloud Run, put additional hostnames on the same public service with
 `environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
 zone and connection scope. Each mapping and certificate has its own readiness
 check. SendGrid records wait for an observed domain authorization. Existing

@@ -1,4 +1,4 @@
-import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
+import { repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { githubPackagePullSetupKeys, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
 import type { CommandContext } from './context.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -10,7 +10,7 @@ import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory
 import { gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 
-type ConnectionUse = { environment: string; reason: string; packagePull: boolean };
+type ConnectionUse = { environment: string | undefined; reason: string; packagePull: boolean };
 type ChecklistItem = {
   provider: string;
   status: string;
@@ -25,7 +25,7 @@ type ChecklistItem = {
 
 function summarizeUses(uses: ConnectionUse[]) {
   return {
-    environments: [...new Set(uses.map(use => use.environment))].sort(),
+    environments: [...new Set(uses.flatMap(use => use.environment ? [use.environment] : []))].sort(),
     reasons: [...new Set(uses.map(use => use.reason))].sort(),
   };
 }
@@ -36,9 +36,9 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
 } = {}) {
   const repository = parseGitHubRepoFromRemote(options.gitRemoteUrl ?? spec.gitRemoteUrl);
   const required = new Map<string, { provider: string; gcpProjectId?: string; scopeHints: string[]; uses: ConnectionUse[] }>();
-  const add = (provider: string, environment: string, reason: string, scopeHints: string[] = [], packagePull = false) => {
-    if (options.environments && !options.environments.includes(environment)) return;
-    const gcpProjectId = usesGcpEnvironmentConnection(provider) ? spec.environments[environment]?.hosting.gcpProjectId : undefined;
+  const add = (provider: string, environment: string | undefined, reason: string, scopeHints: string[] = [], packagePull = false) => {
+    if (options.environments && (!environment || !options.environments.includes(environment))) return;
+    const gcpProjectId = environment && usesGcpEnvironmentConnection(provider) ? spec.environments[environment]?.hosting.gcpProjectId : undefined;
     const key = `${provider}:${gcpProjectId ?? ''}:${scopeHints.join('|')}`;
     const entry = required.get(key) ?? { provider, gcpProjectId, scopeHints, uses: [] };
     entry.uses.push({ environment, reason, packagePull });
@@ -49,7 +49,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   if (devops?.ci && Object.keys(spec.devops?.ci?.repositoryVariables ?? {}).length > 0) {
     const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
     add(registration?.connectionProvider ?? devops.ci.provider,
-      spec.devops?.canonicalEnvironment ?? (primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository'),
+      repositoryEnvironment(spec),
       'Repository configuration variables', [devops.code.scope]);
   }
   for (const [envName, envSpec] of Object.entries(spec.environments)) {
@@ -80,8 +80,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
 
   if (spec.github && spec.github.enabled !== false) {
     const repository = spec.github.repository ?? parseGitHubRepoFromRemote(spec.gitRemoteUrl);
-    const environment = spec.github.canonicalEnvironment
-      ?? (primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository');
+    const environment = repositoryEnvironment(spec);
     add('github', environment, 'GitHub repository infrastructure', repository ? [repository] : []);
   }
 

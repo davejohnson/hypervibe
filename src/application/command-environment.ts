@@ -1,13 +1,17 @@
 import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
 import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
-import { githubCanonicalEnvironment } from '../domain/services/github-infrastructure.service.js';
+import { repositoryEnvironment, repositoryEnvironmentGuidance } from '../domain/spec/repository-environment.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { HvError } from './results.js';
 
 /** Launch, release and their checkout checks must choose the same target. */
 export function commandEnvironment(spec: ProjectSpec, requested?: string, scope?: string): string {
   if (requested?.trim()) return requested.trim();
-  if (scope === 'repository') return githubCanonicalEnvironment(spec) ?? githubActionsCanonicalEnvironment(spec) ?? 'repository';
+  if (scope === 'repository') {
+    const owner = repositoryEnvironment(spec);
+    if (!owner) throw new HvError('VALIDATION', repositoryEnvironmentGuidance);
+    return owner;
+  }
   const selected = primaryEnvironment(spec);
   if (selected) return selected;
   if (!Object.keys(spec.environments).length) return githubActionsCanonicalEnvironment(spec) ?? 'repository';

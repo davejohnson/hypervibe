@@ -472,8 +472,12 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
     // Some installations required a successful release in a second environment before the
     // promotion source was recorded in the spec. Only the exact reviewed input hash identifies it.
     if (intent !== 'publish' && !target.promoteFromEnvironment && !target.autoDeployOnPush) {
+      const promotionSources = new Map(targets.map(source => [source.environmentName, source.promoteFromEnvironment]));
       for (const source of targets) {
-        if (source.environmentName === target.environmentName || source.promoteFromEnvironment) continue;
+        // The current spec is acyclic. The candidate edge can only create a cycle by reaching this target.
+        let upstream: string | undefined = source.environmentName;
+        while (upstream && upstream !== target.environmentName) upstream = promotionSources.get(upstream);
+        if (upstream === target.environmentName) continue;
         const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName });
         const promoted = historical.targets.find(t => t.environmentName === target.environmentName)!;
         const confirmed = accepted(promoted);

@@ -1,4 +1,4 @@
-import { primaryEnvironment } from '../spec/environment-purpose.js';
+import { repositoryEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -52,9 +52,7 @@ function matchesIdentity(metadata: Metadata, repository: CodeRepositoryIdentity)
     && metadata.repositoryScope === repository.path;
 }
 
-export function repositoryVariablesEnvironment(spec: ProjectSpec): string {
-  return spec.devops?.canonicalEnvironment ?? (primaryEnvironment(spec) ?? Object.keys(spec.environments).sort()[0] ?? 'repository');
-}
+export { repositoryEnvironment as repositoryVariablesEnvironment };
 
 /** Retained uncertainty is a project-level prerequisite, even after spec edits. */
 export function pendingRepositoryVariableEnvironment(projectId: string): string | null {
@@ -136,12 +134,14 @@ export async function planRepositoryVariables(params: { project: Project; spec: 
 }> {
   const environments = new EnvironmentRepository();
   const records = environments.findByProjectId(params.project.id);
-  const canonical = repositoryVariablesEnvironment(params.spec);
+  const canonical = repositoryEnvironment(params.spec);
   // Retained uncertainty cannot be hidden by moving or omitting the declaration.
   const previousOwner = records.find(record => record.platformBindings[ownershipKey] !== undefined);
   const declared = params.spec.devops?.ci?.repositoryVariables;
   if (!declared && !previousOwner) return { actions: [], stageRequired: false };
   try {
+    const issue = repositoryOwnershipIssue(params.spec, records);
+    if (issue || !canonical) throw new Error(issue ?? repositoryEnvironmentGuidance);
     if (previousOwner && previousOwner.name !== canonical) throw new Error('Repository-variable ownership belongs to another canonical environment; preserve that environment to reconcile it.');
     const state = ownership(previousOwner?.platformBindings[ownershipKey]);
     if (params.environmentName !== canonical) {
@@ -189,7 +189,7 @@ export async function applyRepositoryVariable(params: { project: Project; spec: 
   if (!isRepositoryVariableAction(params.action) || params.action.type === 'noop') return blocked('The action has no repository-variable mutation authority.');
   const metadata = metadataSchema.parse(params.action.metadata);
   try {
-    if (params.environmentName !== repositoryVariablesEnvironment(params.spec)) return blocked('The repository-variable action is outside its canonical environment.');
+    if (params.environmentName !== repositoryEnvironment(params.spec)) return blocked('The repository-variable action is outside its canonical environment.');
     const environments = new EnvironmentRepository();
     const environment = environments.findByProjectAndName(params.project.id, params.environmentName);
     if (!environment) return blocked('The reviewed environment is missing.');

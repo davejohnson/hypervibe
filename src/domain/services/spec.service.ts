@@ -1,3 +1,5 @@
+import { retainRepositoryEnvironment } from '../spec/repository-environment.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
 import { legacyDeployBranch } from './legacy-deploy-branch.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
@@ -50,6 +52,11 @@ export interface DesiredState {
 
 // Pre-spec projects with no installed environment used this name for their first environment.
 const legacyInitialEnvironmentName = 'staging';
+
+export function retainInstalledRepositoryOwner(projectId: string, spec: ProjectSpec, previous?: ProjectSpec): string | undefined {
+  if (!spec.github && !spec.devops && !spec.collaboration) return;
+  return retainRepositoryEnvironment(spec, envRepo.findByProjectId(projectId), previous);
+}
 
 export function legacyEnvironmentName(projectId: string, recorded?: string, proposedPrimary?: unknown): string | undefined {
   if (recorded?.trim()) return recorded.trim();
