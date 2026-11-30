@@ -160,11 +160,13 @@ describe('saved AWS access', () => {
     if (result.status !== 'needs_approval') throw new Error('Missing connection review');
     for (const approval of [page, result.message]) {
       if (customDomains) {
+        expect(approval).toMatch(/custom origin header values.{0,45}(every|all|other) CloudFront distribution/i);
         expect(approval).toMatch(/existing CloudFront distribution/i);
         expect(approval).toMatch(/redirect.{0,18}traffic.{0,15}delete/i);
         expect(approval).toMatch(/existing AWS-issued ACM certificate.{0,35}us-east-1/i);
         expect(approval).toMatch(/delete (it|them|that certificate)/i);
       } else {
+        expect(approval).toMatch(/export.{0,25}private keys.{0,20}exportable certificates/i);
         expect(approval).toMatch(/full access to AWS Certificate Manager \(ACM\) in every region/i);
       }
     }

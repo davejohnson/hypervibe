@@ -65,6 +65,29 @@ describe('hv_launch on AWS and Azure', () => {
     expect(gcpBootstrap).not.toHaveBeenCalled();
   });
 
+  it('shows the role authority and setup cost in the registered AWS launch approval', async () => {
+    const { registerHvLaunchTools } = await import('../../tools/hv-launch.tools.js');
+    const { CommandRegistry } = await import('../commands.js');
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const access = 'Setup costs nothing. This role can read sensitive data on existing resources.';
+    resolveAwsEngineContext.mockResolvedValue({ blocked: 'no access' });
+    connectAws.mockResolvedValueOnce({ status: 'needs_approval', accountId: '123456789012', region: 'us-east-1',
+      signedInAs: 'operator', changes: [], message: access });
+    const spec = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({ spec: { environments: { dev: environment('aws') } },
+      revision: 1, source: { kind: 'local' } } as never);
+    try {
+      const commands = new CommandRegistry();
+      registerHvLaunchTools(commands, Object.assign({}, ctx, { resolveProjectOrThrow: () => project }));
+      const reply = await commands.execute('hv_launch', { project: 'demo', env: 'dev' });
+      expect(reply.data).toMatchObject({ status: 'needs_access', access });
+      for (const instruction of [reply.hint, reply.agentInstruction?.message]) {
+        expect(instruction).toContain('data.access');
+        expect(instruction).toMatch(/read, change or delete/i);
+        expect(instruction).toMatch(/each proposed change and the setup cost/i);
+      }
+    } finally { spec.mockRestore(); }
+  });
+
   it.each(['aws', 'azure'] as const)('launches the live app on %s independently of its label', async provider => {
     const resolve = provider === 'aws' ? resolveAwsEngineContext : resolveAzureConnection;
     const connect = provider === 'aws' ? connectAws : connectAzure;

@@ -120,8 +120,8 @@ function customDomainStatements(account: string) {
 /** This is the authority of the shared deploy policy, including its reach beyond resources created by Hypervibe. */
 export function awsCertificateAccessReview(customDomains = false): string {
   return customDomains
-    ? 'This role can create CloudFront distributions and request HTTPS certificates. It can tag an existing CloudFront distribution in this account, redirect its traffic or delete it. It can also tag an existing AWS-issued ACM certificate in us-east-1 and delete it. This can affect resources created outside Hypervibe when ownership tags are missing or match. The role can delete any certificate in that region that already carries all four Hypervibe ownership tags.'
-    : 'This role has full access to AWS Certificate Manager (ACM) in every region of this account, including exporting eligible certificates and deleting certificates.';
+    ? 'This role can create CloudFront distributions and request HTTPS certificates. It can read custom origin header values on every CloudFront distribution in this account. Those headers can contain secrets. It can tag an existing CloudFront distribution in this account, redirect its traffic or delete it. It can also tag an existing AWS-issued ACM certificate in us-east-1 and delete it. This can affect resources created outside Hypervibe when ownership tags are missing or match. The role can delete any certificate in that region that already carries all four Hypervibe ownership tags.'
+    : 'This role has full access to AWS Certificate Manager (ACM) in every region of this account, including exporting the private keys of exportable certificates and deleting certificates.';
 }
 
 /** What OpenTofu needs to manage the app: compute, database, storage, schedules and capped app roles. */
