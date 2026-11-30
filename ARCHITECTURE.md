@@ -59,10 +59,11 @@ bound native identities. Changing a label in Git does not move infrastructure.
 5. **Verify the result.** Report the reachable app URL. When a custom hostname
    was requested, distinguish an issued provider URL from confirmed HTTPS on the
    requested hostname. Review any paid allocation or DNS change before applying.
-   Cloud Run supports attaching a fresh hostname. On AWS and Azure, the remaining
-   work is to bind the hostname and its certificate to the app, publish the
-   reviewed DNS records, and verify HTTPS at that hostname through the same launch
-   command. Until then, return the provider address and explain the limit.
+   The hosting engine supplies the native route and certificate requirements.
+   The shared DNS engine owns the approved record changes. Launch reports the
+   provider address while custom HTTPS is pending. Cloud Run, AWS and Azure use
+   this workflow. AWS and Azure custom hostnames have offline coverage. Their
+   live issuance, traffic switch and teardown still need a disposable run.
 
 The acceptance cases are a fresh live site, adding a preview, two arbitrary
 labels with identical settings, an explicit resource override, an existing

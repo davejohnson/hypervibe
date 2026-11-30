@@ -327,8 +327,13 @@ apply any remaining reviewed changes. Share the custom URL once it is serving.
 On Cloud Run, put additional hostnames on the same public service with
 `environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
 zone and connection scope. Each mapping and certificate has its own readiness
-check. SendGrid records wait for an observed domain authorization. Existing
-records require explicit exact-ID adoption and preservation of unrelated values.
+check. SendGrid records wait for an observed domain authorization. For an existing, unambiguous traffic record,
+the agent can save the proposed native ID and its current public targets, then
+show the exact traffic change for approval. Conflicting record types or several
+competing routes require separate review. Verification values stay private.
+DNS ownership state currently requires the installation that managed the
+records. Project-owned DNS state for teammates is tracked in
+[the DNS ownership issue](https://github.com/davejohnson/hypervibe/issues/953).
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.

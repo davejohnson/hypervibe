@@ -9,9 +9,10 @@ import type { CommandContext } from './context.js';
 import { cloudDomainDnsOwner, ownedCloudDnsDomains, prepareDnsEnginePlan, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
 import { persistDnsPlanRun } from './dns-hosting.js';
 import { domainHttpsReady } from './infrastructure-engine-domain.js';
+import { certificateIssuerProblem, inspectDomainSecurity } from '../domain/services/domain-security.service.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 
-export type CloudDomainObservation = { blocked: string } | { identity: string; records: DesiredDnsRecord[]; serving: boolean; responseHeader?: string };
+export type CloudDomainObservation = { blocked: string } | { identity: string; records: DesiredDnsRecord[]; serving: boolean; needsCertificateIssuance?: boolean; responseHeader?: string };
 type Observer = NonNullable<CloudEngine['observeDomain']>;
 type Cloud = 'aws' | 'azure';
 const hostname = (domain?: string) => domain?.trim().toLowerCase().replace(/\.$/, '');
@@ -70,6 +71,7 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
   if (observation.records.length) {
     const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: env,
       owner: cloudDomainDnsOwner(cloud, domain), domain, records: observation.records,
+      ...(cloud === 'azure' && observation.needsCertificateIssuance && traffic && { requiredCertificateIssuer: 'digicert.com' as const }),
       ...(cloud === 'azure' && !observation.serving && traffic && {
         trafficChangeNotice: 'Azure issues the certificate after public traffic points to the app. HTTPS on this hostname may be unavailable while Azure issues it.',
       }),
@@ -100,4 +102,9 @@ export async function verifyCloudDomainDns(ctx: CommandContext, params: EnginePl
   const current = await observe(ctx, params);
   if ('blocked' in current) return current.blocked;
   if (sourceDigest(current) !== source.fingerprint) return changed;
+  const route = current.records.find(r => r.purpose === 'traffic' && r.name === domain);
+  if (cloud === 'azure' && current.needsCertificateIssuance && route) {
+    const cname = route.type === 'CNAME' && route.values[0];
+    return certificateIssuerProblem((await inspectDomainSecurity(domain, cname ? { cnameTarget: cname } : undefined))?.caa, 'digicert.com');
+  }
 }

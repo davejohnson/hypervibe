@@ -115,6 +115,9 @@ describe('DNS shared application authority', () => {
     expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
     f.spec.dns!.adoptRecords![0]!.id = 'wrong-id';
     expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+    f.spec.dns!.adoptRecords = [{ id: 'existing-proof', name: '_verify.example.com', type: 'TXT', values: ['previous-verification-material'] }];
+    const otherSelection = await f.prepare([route], owner);
+    expect(JSON.stringify(otherSelection)).not.toContain('previous-verification-material');
     delete f.spec.dns!.adoptRecords;
     f.observe(['192.0.2.9'], 'second', 'A');
     expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();

@@ -84,6 +84,46 @@ export function appBoundaryDocument(runtimeObservation = false): Record<string, 
   };
 }
 
+function customDomainStatements(account: string) {
+  const distribution = `arn:aws:cloudfront::${account}:distribution/*`;
+  const certificate = `arn:aws:acm:us-east-1:${account}:certificate/*`;
+  const scope = ['hv-environment', 'hv-domain', 'hv-service'];
+  const tagKeys = ['managed-by', ...scope];
+  const nonemptyScope = (kind: 'RequestTag' | 'ResourceTag') => Object.fromEntries(scope.map(key => [`aws:${kind}/${key}`, '?*']));
+  return [
+    { Effect: 'Allow', Action: 'cloudfront:ListDistributions', Resource: '*' },
+    { Effect: 'Allow', Action: 'cloudfront:CreateDistribution', Resource: '*',
+      Condition: { StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe' } } },
+    { Effect: 'Allow', Action: 'acm:ListCertificates', Resource: '*', Condition: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } } },
+    { Effect: 'Allow', Action: 'acm:ListTagsForCertificate', Resource: certificate },
+    { Effect: 'Allow', Action: 'acm:RequestCertificate', Resource: '*', Condition: {
+      StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe', 'aws:RequestedRegion': 'us-east-1', 'acm:ValidationMethod': 'DNS' },
+      'ForAllValues:StringEquals': { 'acm:DomainNames': '${aws:RequestTag/hv-domain}' },
+      StringEqualsIfExists: { 'acm:Export': 'DISABLED' }, Null: { 'acm:CertificateAuthority': 'true' },
+    } },
+    // Both create APIs authorize the tag action too. Restrict its keys and preserve every existing identity tag.
+    // A resource with none of these tags can still be claimed; both setup approvals disclose that authority.
+    { Effect: 'Allow', Action: ['cloudfront:TagResource', 'acm:AddTagsToCertificate'], Resource: [distribution, certificate], Condition: {
+      StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe' }, StringLike: nonemptyScope('RequestTag'),
+      'ForAllValues:StringEquals': { 'aws:TagKeys': tagKeys },
+      StringEqualsIfExists: Object.fromEntries(tagKeys.map(key => ['aws:ResourceTag/' + key, '${aws:RequestTag/' + key + '}'])),
+    } },
+    { Effect: 'Deny', Action: 'acm:AddTagsToCertificate', Resource: certificate,
+      Condition: { StringNotEquals: { 'acm:CertificateKeyPairOrigin': 'AWS_MANAGED' } } },
+    { Effect: 'Allow', Resource: [distribution, certificate], Action: [
+      'cloudfront:GetDistribution', 'cloudfront:GetDistributionConfig', 'cloudfront:UpdateDistribution', 'cloudfront:DeleteDistribution',
+      'cloudfront:ListTagsForResource', 'acm:DescribeCertificate', 'acm:DeleteCertificate',
+    ], Condition: { StringEquals: { 'aws:ResourceTag/managed-by': 'hypervibe' }, StringLike: nonemptyScope('ResourceTag') } },
+  ];
+}
+
+/** This is the authority of the shared deploy policy, including its reach beyond resources created by Hypervibe. */
+export function awsCertificateAccessReview(customDomains = false): string {
+  return customDomains
+    ? 'This role can create CloudFront distributions and request HTTPS certificates. It can tag an existing CloudFront distribution in this account, redirect its traffic or delete it. It can also tag an existing AWS-issued ACM certificate in us-east-1 and delete it. This can affect resources created outside Hypervibe when ownership tags are missing or match. The role can delete any certificate in that region that already carries all four Hypervibe ownership tags.'
+    : 'This role has full access to AWS Certificate Manager (ACM) in every region of this account, including exporting eligible certificates and deleting certificates.';
+}
+
 /** What OpenTofu needs to manage the app: compute, database, storage, schedules and capped app roles. */
 export function deployPolicyDocument(accountId: string, spendWarnings = false, customDomains = false): Record<string, unknown> {
   const boundaryArn = `arn:aws:iam::${accountId}:policy${AWS_PATH}${BOUNDARY}`;
@@ -95,20 +135,10 @@ export function deployPolicyDocument(accountId: string, spendWarnings = false, c
         Resource: `arn:aws:budgets::${accountId}:budget/hv-budget-*`,
         Action: ['budgets:ModifyBudget', 'budgets:TagResource', 'budgets:UntagResource', 'budgets:ListTagsForResource'] },
         { Effect: 'Allow', Resource: '*', Action: ['organizations:DescribeOrganization'] }] : []),
-      ...(customDomains ? [
-        { Sid: 'CustomDomainInventory', Effect: 'Allow', Resource: '*', Action: ['cloudfront:ListDistributions'] },
-        { Effect: 'Allow', Resource: '*', Action: ['cloudfront:CreateDistribution'],
-          Condition: { StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe' } } },
-        { Effect: 'Allow', Resource: `arn:aws:cloudfront::${accountId}:distribution/*`, Action: ['cloudfront:TagResource'],
-          Condition: { StringEquals: { 'aws:RequestTag/managed-by': 'hypervibe' } } },
-        { Effect: 'Allow', Resource: `arn:aws:cloudfront::${accountId}:distribution/*`,
-          Action: ['cloudfront:GetDistribution', 'cloudfront:GetDistributionConfig', 'cloudfront:UpdateDistribution', 'cloudfront:DeleteDistribution',
-            'cloudfront:ListTagsForResource', 'cloudfront:TagResource', 'cloudfront:UntagResource'],
-          Condition: { StringEquals: { 'aws:ResourceTag/managed-by': 'hypervibe' } } },
-      ] : []),
+      ...(customDomains ? customDomainStatements(accountId) : []),
       { Sid: 'Workloads', Effect: 'Allow', Resource: '*', Action: [
         'lambda:*', 'ecs:*', 'ecr:*', 'rds:*', 'rds-data:*', 's3:*', 'scheduler:*', 'events:*', 'logs:*', 'cloudwatch:*',
-        'application-autoscaling:*', 'elasticloadbalancing:*', 'sqs:*', 'acm:*',
+        'application-autoscaling:*', 'elasticloadbalancing:*', 'sqs:*', ...(customDomains ? [] : ['acm:*']),
         'ec2:Describe*', 'ec2:CreateSecurityGroup', 'ec2:DeleteSecurityGroup', 'ec2:AuthorizeSecurityGroupIngress', 'ec2:AuthorizeSecurityGroupEgress',
         'ec2:RevokeSecurityGroupIngress', 'ec2:RevokeSecurityGroupEgress', 'ec2:CreateTags', 'ec2:DeleteTags',
         'ssm:DescribeParameters', 'sts:GetCallerIdentity', 'ce:GetCostAndUsage', 'budgets:ViewBudget', 'codebuild:*', 'states:*', 'kms:DescribeKey',
@@ -260,7 +290,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const boundary = await policyMatches(iam, arn, appBoundaryDocument(runtimeObservation));
   changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update', change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access)${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
   const { matches: deploy, spendWarnings, customDomains } = await reviewDeployPolicy(iam, account, params.spendWarnings, params.customDomains);
-  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions, tagging distributions in this account and managing Hypervibe-tagged HTTPS routes" : ""}` });
+  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions in this account and ACM certificates and their tags in us-east-1" : ""}` });
   const webRole = await webInfrastructureRoleReady(iam);
   changes.push({ id: 'web-infrastructure-role', state: webRole === undefined ? 'create' : webRole ? 'ok' : 'update',
     change: `Role ${AWS_WEB_INFRASTRUCTURE_ROLE}: lets Amazon ECS (and nothing else) manage the load balancer, HTTPS certificate and scaling of your web services` });

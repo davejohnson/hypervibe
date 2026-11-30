@@ -17,7 +17,7 @@ import { DomainHandoffBlocked, exactHandoffDnsChanges, handoffDnsTarget, type Ha
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { resolveDnsPolicy } from '../domain/services/dns-policy.service.js';
 import { additionalGcpDomainDnsOwner } from '../domain/services/domain-scope.js';
-import { inspectDomainSecurity } from '../domain/services/domain-security.service.js';
+import { certificateIssuerProblem, effectiveCaaRecords, inspectDomainSecurity } from '../domain/services/domain-security.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
 
@@ -62,6 +62,7 @@ export function verifyHandoffDnsPayload(ctx: CommandContext, descriptor: DnsPlan
 }
 export interface DnsPlanInput {
   trafficChangeNotice?: string;
+  requiredCertificateIssuer?: 'digicert.com';
   handoff?: { review: HandoffReview } & HandoffDnsStage;
   ctx: CommandContext; project: Project; environment: Environment; environmentSpec: EnvironmentSpec;
   owner: string; domain: string; records: DesiredDnsRecord[]; remove?: boolean; retainExistingTypes?: DnsRecordType[];
@@ -463,7 +464,8 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
           && record.purpose === 'traffic' && record.name === normalized(input.domain) && ownerOf(record.key) === input.owner
           && (cloud === 'aws' || cloud === 'azure') && input.owner === cloudDomainDnsOwner(cloud, input.domain)
           && !input.remove && !input.adoptOnly && !input.handoff && !effective.domainProxy && effective.dns.policy?.proxy !== 'on'
-          && !existing.some(entry => selects(entry.id, live.nativeId) || normalized(entry.name) === record.name && trafficTypes.includes(entry.type))) {
+          // A suggested spec is public output. An earlier verification selection may contain a private value.
+          && !existing.length) {
           const candidate = { name: record.name, type: record.type, id: live.nativeId, values: sorted(live.values) };
           const draft = dnsSpecSchema.safeParse({ ...effective.dns, adoptRecords: [...existing, candidate],
             ...(identity.provider === 'cloudflare' && { policy: { ...effective.dns.policy, proxy: 'off' } }) });
@@ -494,15 +496,19 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         if ((await read(record.name, other)).length) return blocked(`Existing ${other} records conflict with the desired CNAME for ${record.name}; preserve them and resolve the conflict explicitly.`);
       } else if (conflicts.includes(record.type) && (await read(record.name, 'CNAME')).length) return blocked(`An existing CNAME conflicts with ${record.type} at ${record.name}.`);
     }
-    const publicSecurity = input.remove ? undefined : await deps.security(input.domain);
+    const cname = input.requiredCertificateIssuer && input.records.find(r => r.purpose === 'traffic' && r.type === 'CNAME')?.values[0];
+    const publicSecurity = input.remove ? undefined : await deps.security(input.domain, cname ? { cnameTarget: cname } : undefined);
     const caaRecords = input.remove ? [] : await read(input.domain, 'CAA');
-    const caaIssuers = caaRecords.flatMap(record => record.values.flatMap(value => {
-      const match = /^0\s+issue\s+"([^";]+)"$/.exec(value); return match ? [match[1]!] : [];
-    }));
+    const authoritativeCaa = caaRecords.length ? effectiveCaaRecords(caaRecords.flatMap(r => r.values), false) : undefined;
+    if (!input.remove && input.requiredCertificateIssuer) {
+      const problem = certificateIssuerProblem(publicSecurity?.caa, input.requiredCertificateIssuer)
+        ?? (authoritativeCaa && certificateIssuerProblem(authoritativeCaa, input.requiredCertificateIssuer));
+      if (problem) return blocked(problem);
+    }
     const policy = resolveDnsPolicy({ environmentSpec: suggestedDns ? { ...effective, dns: suggestedDns } : effective, existingIdentity: saved?.zone,
       securityObservation: { dnssec: zone.value.dnssec, dnssecValidation: publicSecurity?.dnssec,
         caa: publicSecurity?.caa.status === 'unrestricted' ? { state: 'known', issuers: [] }
-          : publicSecurity?.caa.status === 'restricted' && !publicSecurity.caa.inherited && caaIssuers.length ? { state: 'known', issuers: caaIssuers } : { state: 'unknown' },
+          : publicSecurity?.caa.status === 'restricted' && publicSecurity.caa.issuers ? { state: 'known', issuers: publicSecurity.caa.issuers } : { state: 'unknown' },
         ...(proxyValues.size === 1 ? { proxy: [...proxyValues][0] }
           : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false } : {}) },
       capabilities: { proxy: effective.hosting.provider !== 'cloudrun' && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner)) && identity.provider === 'cloudflare' },

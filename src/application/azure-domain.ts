@@ -81,7 +81,7 @@ export async function observeAzureEngineDomain(ctx: CommandContext, params: Engi
   const read = await observed(context, scope, engine);
   if ('blocked' in read) return read;
   if (read.native.certificate === 'failed') return { blocked: azureIssuanceFailure };
-  return { identity: read.native.identity, records: read.native.records, serving: read.native.serving && await azureDomainDnsReady(read.native.records) };
+  return { identity: read.native.identity, records: read.native.records, needsCertificateIssuance: read.native.certificate !== 'issued', serving: read.native.serving && await azureDomainDnsReady(read.native.records) };
 }
 
 // Each pass is a separate saved native plan. Azure validates DNS before accepting a

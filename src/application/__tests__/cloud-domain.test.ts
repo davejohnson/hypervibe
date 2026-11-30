@@ -47,6 +47,28 @@ it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engin
   }
 });
 
+it('rechecks issuer authorization before applying Azure traffic and leaves an already-issued certificate alone', async () => {
+  const input = params('azure');
+  const observe = vi.fn().mockResolvedValue({ identity: 'original-app', records, serving: false, needsCertificateIssuance: true });
+  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
+  const persist = vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(saved);
+  await planCloudDomain(ctx, input, saved, observe);
+  expect(prepare.mock.lastCall?.[0].requiredCertificateIssuer).toBe('digicert.com');
+  const descriptor = { owner: dns.cloudDomainDnsOwner('azure', domain), domain,
+    zone: { provider: 'cloudflare', zoneName: 'example.org', zoneId: 'zone', scope: { accountId: 'acct' } } } as dns.DnsPlanDescriptor;
+  const source = persist.mock.lastCall![1].source!;
+  const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const u = new URL(String(input)), name = u.searchParams.get('name')!, type = Number(u.searchParams.get('type'));
+    return Response.json({ Status: 0, TC: false, AD: true, CD: false, Question: [{ name, type }],
+      Answer: name === 'example.org' && type === 257 ? [{ name, type, data: '0 issue "letsencrypt.org"' }] : [] });
+  });
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toMatch(/CAA.*digicert.com/);
+  transport.mockClear();
+  observe.mockResolvedValue({ identity: 'original-app', records, serving: false, needsCertificateIssuance: false });
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toBeUndefined();
+  expect(transport).not.toHaveBeenCalled();
+});
+
 it('rejects stale hosting and changed zones when an approved DNS stage runs', async () => {
   const input = params('azure');
   const observe = vi.fn().mockResolvedValue({ identity: 'original-app', records, serving: false });
