@@ -101,10 +101,12 @@ describe('production source', () => {
     const config = path.join(current, '.hypervibe/spec.json');
     const spec = JSON.parse(readFileSync(config, 'utf8'));
     spec.environments.storefront = { ...spec.environments.staging, production: true };
+    spec.environments.staging.production = true;
     spec.environments.preprod = { ...spec.environments.staging, production: false };
     writeFileSync(config, JSON.stringify(spec));
     git(current, 'commit', '-qam', 'Mark the customer-facing environment'); git(current, 'push', '-q');
     expect((await run('hv_deploy', { env: 'storefront' })).ok).toBe(false);
+    expect((await run('hv_deploy')).ok).toBe(false);
     expect(ran).toEqual([]);
     expect((await run('hv_deploy', { env: 'preprod' })).ok).toBe(true);
     git(stale, 'pull', '-q');

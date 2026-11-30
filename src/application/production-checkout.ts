@@ -50,6 +50,7 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   }
   const requested = typeof input.env === 'string' ? input.env.trim() : undefined;
   if (command === 'hv_launch') return [requested || envs[0]?.[0]];
+  if (command === 'hv_deploy' || command === 'hv_rollback') return [requested || 'staging'];
   if (command === 'hv_plan' && spec) return [commandEnvironment(spec, requested, String(input.scope))];
   return [requested];
 }

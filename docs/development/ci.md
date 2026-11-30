@@ -52,6 +52,10 @@ development environment. The agent records the intended role during setup. An
 older spec keeps its installed release policy until the role is set. Git-backed
 release and infrastructure commands read this setting from the published default
 branch so a stale checkout cannot skip a live environment's release checks.
+This lookup requires Git access even for preview deploys. Inspection and local
+spec editing still work offline. When making an existing preview live, finish its
+in-flight releases, apply the new role and publish the updated workflow. Jobs
+already running use the workflow and settings from their original commit.
 
 Production defaults to manual release. Staging and production can deploy independently.
 Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
