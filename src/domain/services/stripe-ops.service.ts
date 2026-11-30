@@ -19,8 +19,11 @@ function stripeConnection(environment?: string, verifiedOnly = false): Connectio
 
 export function getStripeAdapter(
   environment?: string,
-  options: { verifiedOnly?: boolean; mode?: StripeMode; boundMode?: StripeMode } = {}
+  options: { verifiedOnly?: boolean; mode?: StripeMode; boundMode?: StripeMode; boundScope?: string } = {}
 ): { adapter: StripeAdapter; credentials: StripeCredentials; connection: Connection; mode: StripeMode } | { error: string } {
+  if (options.boundScope && options.boundScope !== environment) {
+    return { error: `Existing Stripe resources are bound to "${options.boundScope}". Restore that payment connection scope before planning changes to those resources.` };
+  }
   const connection = stripeConnection(environment, options.verifiedOnly === true);
   if (!connection) {
     return {
@@ -76,7 +79,7 @@ export type StripeWebhookStatusRead =
 export async function fetchStripeWebhookStatuses(
   environment: string,
   requestedMode?: StripeMode,
-  settings: { mode?: StripeMode; boundMode?: StripeMode } = {}
+  settings: { mode?: StripeMode; boundMode?: StripeMode; boundScope?: string } = {}
 ): Promise<StripeWebhookStatusRead> {
   const stripe = getStripeAdapter(environment, { ...settings, verifiedOnly: true });
   if ('error' in stripe) {

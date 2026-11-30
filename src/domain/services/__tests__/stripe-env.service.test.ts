@@ -217,8 +217,18 @@ describe('Stripe hosting environment sync', () => {
     spec.payments!.stripe!.environment = 'blue';
     const base = { environmentName: 'blue', spec: spec.payments!.stripe!, environment };
     expect(await resolveStripeEnvironmentValues(base)).toMatchObject({ success: true, mode: 'sandbox' });
-    expect(await resolveStripeEnvironmentValues({ ...base, spec: { ...base.spec, environment: 'another-account' } }))
-      .toMatchObject({ success: false, error: expect.stringContaining('payments.stripe.mode') });
+    const other = repo.create({ provider: 'stripe', scope: 'another-account', credentialsEncrypted: getSecretStore().encryptObject({
+      secretKey: 'sk_live_new', publishableKey: 'pk_live_new',
+    }) });
+    repo.updateStatus(other.id, 'verified');
+    const read = vi.spyOn(StripeAdapter.prototype, 'listProducts');
+    read.mockClear();
+    for (const mode of [undefined, 'live'] as const) {
+      const redirected = await planStripeEnvironmentSync({ environmentName: 'blue', environment, observed: null,
+        environmentSpec: { ...spec, payments: { stripe: { ...base.spec, mode, environment: 'another-account' } } } });
+      expect(redirected.blocked).toMatchObject([{ provider: 'stripe', policy: 'hard', reason: expect.stringContaining('bound to') }]);
+      expect(read).not.toHaveBeenCalled();
+    }
     expect(await resolveStripeEnvironmentValues({ ...base, spec: { ...base.spec, mode: 'live' } }))
       .toMatchObject({ success: false, error: expect.stringContaining('existing catalog') });
     expect(getStripeAdapter('staging', { mode: 'live' })).toMatchObject({ error: expect.stringContaining('does not match') });

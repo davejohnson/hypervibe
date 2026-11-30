@@ -210,10 +210,10 @@ export function parseStripeBindings(
   };
 }
 
-/** A retained resource must stay in its reviewed payment mode through updates and teardown. */
-export function retainedStripeMode(bindings: StripeBindings, target: string): StripeMode | undefined {
-  if (bindings.environment !== target) return undefined;
-  return Object.keys(bindings.catalog.products).length || Object.keys(bindings.webhooks).length ? bindings.mode : undefined;
+/** Retained provider IDs belong to the original connection scope and payment mode. */
+export function retainedStripeSettings(bindings: StripeBindings): { boundScope?: string; boundMode?: StripeMode } {
+  if (!Object.keys(bindings.catalog.products).length && !Object.keys(bindings.webhooks).length) return {};
+  return { boundScope: bindings.environment, boundMode: bindings.mode };
 }
 
 function persistStripeBindings(
@@ -399,7 +399,7 @@ export async function resolveStripeEnvironmentValues(params: {
   const stripe = getStripeAdapter(target, {
     verifiedOnly: params.verifiedConnection === true,
     mode: params.spec.mode,
-    boundMode: retainedStripeMode(parseStripeBindings(params.environment ?? null), target),
+    ...retainedStripeSettings(parseStripeBindings(params.environment ?? null)),
   });
   if ('error' in stripe) {
     return { success: false, stripeEnvironment: target, error: stripe.error };
@@ -463,7 +463,7 @@ export async function resolveStripeIntegrationState(params: {
   const stripe = getStripeAdapter(target, {
     verifiedOnly: params.verifiedConnection === true,
     mode: params.spec?.mode,
-    boundMode: retainedStripeMode(bindings, target),
+    ...retainedStripeSettings(bindings),
   });
   if ('error' in stripe) {
     return { success: false, stripeEnvironment: target, error: stripe.error };
@@ -1459,7 +1459,7 @@ export async function applyStripeCatalogAction(params: {
     };
   }
   const stripe = getStripeAdapter(plannedEnvironment, {
-    verifiedOnly: true, mode: stripeSpec?.mode, boundMode: retainedStripeMode(bindings, plannedEnvironment),
+    verifiedOnly: true, mode: stripeSpec?.mode, ...retainedStripeSettings(bindings),
   });
   if ('error' in stripe) {
     return {
@@ -2152,7 +2152,7 @@ export async function applyStripeWebhookAction(params: {
   }
 
   const stripe = getStripeAdapter(plannedEnvironment, {
-    verifiedOnly: true, mode: stripeSpec?.mode, boundMode: retainedStripeMode(currentBindings, plannedEnvironment),
+    verifiedOnly: true, mode: stripeSpec?.mode, ...retainedStripeSettings(currentBindings),
   });
   if ('error' in stripe) {
     return {

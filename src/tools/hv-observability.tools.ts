@@ -16,7 +16,7 @@ import {
 } from '../domain/services/provider-logs.service.js';
 import { fetchStripeWebhookStatuses } from '../domain/services/stripe-ops.service.js';
 import { fetchSendGridEmailLogs } from '../domain/services/sendgrid-ops.service.js';
-import { parseStripeBindings, retainedStripeMode, stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
+import { parseStripeBindings, retainedStripeSettings, stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
 import {
   resolveHealthEnvironment,
   resolveHealthService,
@@ -168,7 +168,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           : bindings.environment ?? environment.name;
         const result = await fetchStripeWebhookStatuses(stripeEnvironment, mode, {
           mode: environmentSpec?.payments?.stripe?.mode,
-          boundMode: retainedStripeMode(bindings, stripeEnvironment),
+          ...retainedStripeSettings(bindings),
         });
         if (!result.success) {
           throw new HvError(result.code, result.error, {
