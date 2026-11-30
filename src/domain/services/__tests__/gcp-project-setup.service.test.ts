@@ -201,6 +201,9 @@ describe('one saved project setup plan', () => {
           recordStateWrite(paths, planId);
         }
         fs.writeFileSync(paths.statePath, 'resulting encrypted state');
+        // The simulated native write finishes between its receipt and terminal journal entry.
+        const writtenAt = new Date();
+        fs.utimesSync(paths.statePath, writtenAt, writtenAt);
         return apply(input);
       });
       if (status === 'interrupted terminal write') {
