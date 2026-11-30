@@ -290,6 +290,9 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var id: String { name }
 
     public let name: String
+    /// Older caches and unmarked specs have no recorded live role.
+    public let production: Bool?
+    public let isPrimary: Bool
     public let specRevision: Int
     public let resources: [ResourceSummary]
     public let deployment: DeploymentConfiguration?
@@ -304,12 +307,16 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         name: String,
         specRevision: Int,
         resources: [ResourceSummary],
+        production: Bool? = nil,
+        isPrimary: Bool = false,
         deployment: DeploymentConfiguration? = nil,
         deploymentKnown: Bool = true,
         observation: ObservationSummary?,
         publicEndpointHealth: [PublicEndpointHealth]? = nil
     ) {
         self.name = name
+        self.production = production
+        self.isPrimary = isPrimary
         self.specRevision = specRevision
         self.resources = resources
         self.deployment = deployment
@@ -319,12 +326,14 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
+        case name, production, isPrimary, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decode(String.self, forKey: .name)
+        production = try container.decodeIfPresent(Bool.self, forKey: .production)
+        isPrimary = try container.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
         specRevision = try container.decode(Int.self, forKey: .specRevision)
         resources = try container.decode([ResourceSummary].self, forKey: .resources)
         deployment = try container.decodeIfPresent(DeploymentConfiguration.self, forKey: .deployment)
@@ -334,8 +343,7 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isProductionTarget: Bool {
-        name.localizedCaseInsensitiveContains("prod")
-            || deployment?.promoteFrom != nil
+        production == true
     }
 }
 
@@ -454,6 +462,8 @@ public struct ProjectSnapshot: Codable, Equatable, Sendable {
                     name: environment.name,
                     specRevision: environment.specRevision,
                     resources: environment.resources,
+                    production: environment.production,
+                    isPrimary: environment.isPrimary,
                     deployment: environment.deployment,
                     deploymentKnown: environment.deploymentKnown,
                     observation: ObservationSummary(

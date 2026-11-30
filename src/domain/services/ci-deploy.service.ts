@@ -16,6 +16,7 @@ import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import {
+  branchDeployWorkflowPath,
   buildBranchDeployWorkflow,
   getGitHubAdapter,
   githubActionsWorkflowInputHash,
@@ -395,9 +396,8 @@ export async function observeManagedWorkflowFiles(params: {
         ? 'pinned'
         : 'drift';
   const primary = desiredObserved.find(file => file.path === params.contract.workflow.path)?.content;
-  const removesStagingGate = !params.contract.workflow.promoteFromEnvironment
-    && primary?.includes('      - name: Verify promotion release evidence\n')
-    && primary.includes('          HYPERVIBE_PROMOTE_FROM_ENVIRONMENT: "staging"\n');
+  const previousSource = !params.contract.workflow.promoteFromEnvironment && primary?.includes('      - name: Verify promotion release evidence\n')
+    && /^          HYPERVIBE_PROMOTE_FROM_ENVIRONMENT: "([^"\r\n]+)"$/m.exec(primary)?.[1];
   return {
     desiredFiles,
     observedHashes: Object.fromEntries(observed.map(file => [file.path, file.content === null ? null : sha256(file.content)])),
@@ -405,7 +405,7 @@ export async function observeManagedWorkflowFiles(params: {
     retiredPaths,
     retiredFilePresent,
     acceptance,
-    ...(removesStagingGate ? { promotionChange: `Merging this change removes the successful staging release requirement for ${params.contract.workflow.environment}.` } : {}),
+    ...(previousSource ? { promotionChange: `Merging this change removes the successful ${previousSource} release requirement for ${params.contract.workflow.environment}.` } : {}),
   };
 }
 
@@ -418,24 +418,7 @@ type WorkflowSelection = {
 type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string } | ({ ok: true } & ManagedWorkflowContract);
 
 export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' | 'rollback' = 'use-installed'): WorkflowResolution {
-  const desired = compileManagedWorkflowContract(params);
-  if (intent === 'publish' || !desired.ok || !desired.binding?.inputHash || !desired.binding.contentHash || desired.inputHash === desired.binding.inputHash
-    || desired.target.kind !== 'production') return desired;
-  if (intent !== 'rollback' && (desired.target.autoDeployOnPush || desired.target.promoteFromEnvironment)) return desired;
-  // Resolve the installed target using the original staging default and any explicitly configured source.
-  try {
-    const previous = compileManagedWorkflowContract(params, intent);
-    if (previous.ok && previous.inputHash === desired.binding.inputHash) {
-      return { ...previous, useRecordedContent: true };
-    }
-  } catch {
-    // Some valid current specs cannot use staging as a source, for example if staging promotes from production.
-  }
-  return desired;
-}
-
-function compileManagedWorkflowContract(params: WorkflowSelection, installedPromotion?: 'use-installed' | 'rollback'): WorkflowResolution {
-  const { targets, migration } = resolveBranchDeployTargets(params.project, installedPromotion ? params.environmentName : undefined);
+  const { targets, migration } = resolveBranchDeployTargets(params.project);
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
     return {
@@ -452,34 +435,57 @@ function compileManagedWorkflowContract(params: WorkflowSelection, installedProm
       error: `Managed CI workflow for ${params.environmentName} cannot be compiled because its current provider bindings are incomplete, malformed, duplicated, or outside the exact desired service set (${missingBindings.join(', ')}). Reconcile hosting identities, then re-run hv_plan.`,
     };
   }
-  const workflow = buildBranchDeployWorkflow(
-    params.environmentSpec.hosting.provider,
-    target,
-    migration,
-    params.environmentSpec.ios
-  );
-  const inputs = {
-    provider: params.environmentSpec.hosting.provider,
-    target,
-    migration,
-    ios: params.environmentSpec.ios,
-  };
+  const provider = params.environmentSpec.hosting.provider;
+  const ios = params.environmentSpec.ios;
   const environment = params.environment === undefined
     ? new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName)
     : params.environment;
-  const binding = ciBindings(environment)[workflow.path];
-  // The production branch-head check applies to forward releases. A rollback may
-  // still use an exact accepted production workflow that predates that check.
-  const historicalHash = installedPromotion === 'rollback' ? githubActionsWorkflowInputHash(inputs, 0) : undefined;
-  return {
-    ok: true,
-    target,
-    workflow,
-    inputHash: historicalHash && historicalHash === binding?.inputHash ? historicalHash : githubActionsWorkflowInputHash(inputs),
-    renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)),
-    environment,
-    binding,
+  const binding = ciBindings(environment)[branchDeployWorkflowPath(provider, target.environmentName)];
+  const compile = (candidate: NonNullable<typeof target>, inputHash: string, pinned = false): WorkflowResolution => {
+    const workflow = buildBranchDeployWorkflow(provider, candidate, migration, ios);
+    return { ok: true, target: candidate, workflow, inputHash, binding, environment,
+      renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)), ...(pinned && { useRecordedContent: true }) };
   };
+  const hash = (candidate: NonNullable<typeof target>, revision: 0 | 1 = 1) =>
+    githubActionsWorkflowInputHash({ provider, target: candidate, migration, ios }, revision);
+  const desiredHash = hash(target);
+  if (binding?.inputHash && binding.contentHash && binding.inputHash !== desiredHash) {
+    // Historical kind and trigger values are authenticated by the accepted input hash. The caller
+    // checks the corresponding installed files before using the result for release or rollback.
+    const roles = params.environmentSpec.production;
+    const kinds = roles === true ? ['production'] as const : roles === false
+      ? ['custom', 'development', 'test', 'staging'] as const
+      : ['production', 'custom', 'development', 'test', 'staging'] as const;
+    function accepted(candidate: NonNullable<typeof target>): WorkflowResolution | undefined {
+      for (const kind of kinds) {
+        const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
+        const previous = { ...candidate, kind, autoDeployOnPush };
+        const previousHash = hash(previous);
+        if (previousHash === binding?.inputHash) return compile(previous, previousHash, intent !== 'publish');
+        if (intent === 'rollback' && kind === 'production' && hash(previous, 0) === binding?.inputHash) {
+          return compile(previous, binding.inputHash, true);
+        }
+      }
+    }
+    const previous = accepted(target);
+    if (previous) return previous;
+    // Some installations required a successful release in a second environment before the
+    // promotion source was recorded in the spec. Only the exact reviewed input hash identifies it.
+    if (intent !== 'publish' && !target.promoteFromEnvironment && !target.autoDeployOnPush) {
+      const promotionSources = new Map(targets.map(source => [source.environmentName, source.promoteFromEnvironment]));
+      for (const source of targets) {
+        // The current spec is acyclic. The candidate edge can only create a cycle by reaching this target.
+        let upstream: string | undefined = source.environmentName;
+        while (upstream && upstream !== target.environmentName) upstream = promotionSources.get(upstream);
+        if (upstream === target.environmentName) continue;
+        const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName });
+        const promoted = historical.targets.find(t => t.environmentName === target.environmentName)!;
+        const confirmed = accepted(promoted);
+        if (confirmed) return confirmed;
+      }
+    }
+  }
+  return compile(target, desiredHash);
 }
 
 function appStoreSecretsForGitHubActions(environmentSpec: EnvironmentSpec): {

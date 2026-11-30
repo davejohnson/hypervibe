@@ -5,20 +5,25 @@ const alertCost = ['criteria', 'frequency', 'window_size', 'scopes'];
 const serverAlert = 'azurerm_monitor_metric_alert.postgres_storage';
 const serverMapping = { kind: 'service' as const, name: 'shared PostgreSQL storage alert', actionId: 'monitor:postgres-storage', billable: true, requiresConfirm: true, costAttributes: alertCost };
 
-export function addAzureSharedDatabaseMonitoring(input: AzureSharedInput, files: EngineConfiguration['files'], resources: EngineConfiguration['resources']) {
-  resources[serverAlert] = serverMapping;
+export const dedicatedServerAlertMapping = { ...serverMapping, name: 'dedicated PostgreSQL storage alert', actionId: 'monitor:dedicated-postgres-storage' };
+
+export function addAzureDatabaseMonitoring(input: Pick<AzureSharedInput, 'resourceGroup'>, name: string, tags: Record<string, string>, files: EngineConfiguration['files'], resources: EngineConfiguration['resources']) {
+  const dedicated = Boolean(tags['hv-environment']);
+  resources[serverAlert] = dedicated ? dedicatedServerAlertMapping : serverMapping;
   files['runtime-monitoring.tf.json'] = { resource: { azurerm_monitor_metric_alert: { postgres_storage: {
-    name: input.prefix + '-postgres-storage', resource_group_name: input.resourceGroup, tags: { 'managed-by': 'hypervibe', 'hv-shared': input.label },
+    name, resource_group_name: input.resourceGroup, tags,
     scopes: ['${azurerm_postgresql_flexible_server.postgres.id}'], severity: 2, frequency: 'PT5M', window_size: 'PT15M',
-    description: 'Shared PostgreSQL storage reached 85%. Check growth across all databases and provision capacity before the server fills.',
+    description: dedicated ? 'PostgreSQL storage reached 85%. Check database growth and available capacity.' : 'Shared PostgreSQL storage reached 85%. Check growth across all databases and provision capacity before the server fills.',
     criteria: [{ metric_namespace: 'Microsoft.DBforPostgreSQL/flexibleServers', metric_name: 'storage_percent', aggregation: 'Maximum', operator: 'GreaterThanOrEqual', threshold: 85 }],
   } } } };
 }
 
 /** Verify the target in the refreshed private plan. The saved plan is the only artifact authorized for apply. */
-export function reviewAzureSharedMonitoring(config: EngineConfiguration, input: AzureSharedInput, onlyAlertRemoval = false) {
+export function reviewAzureSharedMonitoring(config: EngineConfiguration, input: AzureSharedInput, allowedRemovals?: ReadonlySet<string>) {
   config.resources[serverAlert] = serverMapping;
   const group = '/subscriptions/' + input.subscriptionId + '/resourceGroups/' + input.resourceGroup + '/providers/';
+  const serverId = group + 'Microsoft.DBforPostgreSQL/flexibleServers/' + azureSharedNames(input).server;
+  const dns = group + 'Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com';
   const same = (value: unknown, expected: string) => typeof value === 'string' && value.toLowerCase() === expected.toLowerCase();
   const verifyPlannedChanges = (document: unknown): boolean => {
     const changes = (document as { resource_changes?: { address: string; mode: string; change?: { actions?: string[]; before?: Record<string, unknown> } }[] })?.resource_changes;
@@ -26,13 +31,28 @@ export function reviewAzureSharedMonitoring(config: EngineConfiguration, input: 
     return Array.isArray(changes) && changes.every(row => {
       const actions = row.change?.actions, previous = row.change?.before;
       if (row.mode === 'data' || actions?.length === 1 && actions[0] === 'no-op') return true;
-      if (row.address !== serverAlert) return !onlyAlertRemoval;
-      if (!actions?.includes('delete')) return !onlyAlertRemoval;
+      if (allowedRemovals && (!allowedRemovals.has(row.address) || actions?.length !== 1 || actions[0] !== 'delete')) return false;
+      if (!actions?.includes('delete')) return true;
       const tags = previous?.tags as Record<string, unknown> | undefined;
+      const projectOwned = tags?.['managed-by'] === 'hypervibe' && tags?.['hv-shared'] === input.label;
+      if (row.address !== serverAlert) {
+        if (!allowedRemovals) return true;
+        switch (row.address) {
+          case 'azurerm_postgresql_flexible_server.postgres': return projectOwned && same(previous?.id, serverId);
+          case 'azurerm_private_endpoint.postgres': return projectOwned && same(previous?.id, group + 'Microsoft.Network/privateEndpoints/' + input.prefix + '-postgres');
+          case 'azurerm_private_dns_zone.postgres': return projectOwned && same(previous?.id, dns);
+          case 'azurerm_private_dns_zone_virtual_network_link.postgres': return projectOwned && same(previous?.id, dns + '/virtualNetworkLinks/' + input.prefix + '-net');
+          case 'azurerm_postgresql_flexible_server_active_directory_administrator.deploy':
+            return same(previous?.id, serverId + '/administrators/' + input.deployPrincipalId) && same(previous?.tenant_id, input.tenantId);
+          case 'azurerm_postgresql_flexible_server_firewall_rule.public':
+            return same(previous?.server_id, serverId) && typeof previous?.name === 'string' && same(previous.id, serverId + '/firewallRules/' + previous.name);
+          default: return false;
+        }
+      }
       return actions.length === 1 && same(previous?.id, group + 'Microsoft.Insights/metricAlerts/' + input.prefix + '-postgres-storage')
-        && tags?.['managed-by'] === 'hypervibe' && tags?.['hv-shared'] === input.label
+        && projectOwned
         && Array.isArray(previous?.scopes) && previous.scopes.length === 1
-        && same(previous.scopes[0], group + 'Microsoft.DBforPostgreSQL/flexibleServers/' + azureSharedNames(input).server);
+        && same(previous.scopes[0], serverId);
     });
   };
   return { configuration: config, verifyPlannedChanges };
@@ -86,7 +106,8 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
   }
   if (postgres) {
     tiles.push({ id: postgres, metric: 'storage_percent' });
-    scopeNotes.push('PostgreSQL storage usage covers all databases on the shared testing server.');
+    // The established project server is tagged 'testing'. Preserve its existing dashboard on an unchanged plan.
+    scopeNotes.push(input.dedicatedDatabase ? 'PostgreSQL storage usage is measured on this environment’s dedicated server.' : 'PostgreSQL storage usage covers all databases on the shared testing server.');
   }
   const position = (index: number) => ({ x: (index % 2) * 6, y: Math.floor(index / 2) * 4, colSpan: 6, rowSpan: 4 });
   const parts: Record<string, unknown> = Object.fromEntries(tiles.map(({ id, metric }, index) => [String(index), { position: position(index),

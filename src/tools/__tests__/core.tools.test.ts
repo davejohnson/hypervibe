@@ -431,12 +431,28 @@ describe('hv_spec', () => {
     try {
       const host = { hosting: { provider: 'railway' } };
       const environments = { storefront: host, live: host, preprod: host, 'product-demo': host, rehearsal: { ...host, production: false } };
-      expect((await t.call('hv_spec', { project, spec: { environments } })).ok).toBe(true);
+      expect((await t.call('hv_spec', { project, spec: { primaryEnvironment: 'preprod', environments } })).ok).toBe(true);
       const roles = async () => Object.fromEntries(Object.entries((await t.call('hv_spec', { project })).data.spec.environments)
         .map(([name, env]) => [name, (env as { production?: boolean }).production]));
-      expect(await roles()).toEqual({ storefront: true, live: true, preprod: false, 'product-demo': false, rehearsal: false });
+      expect(await roles()).toEqual({ storefront: false, live: false, preprod: true, 'product-demo': false, rehearsal: false });
       expect((await t.call('hv_spec', { project, replace: true, spec: { project, environments: { rehearsal: host } } })).ok).toBe(true);
       expect(await roles()).toEqual({ rehearsal: false });
+    } finally { await t.close(); }
+  });
+
+  it('records the first site as primary and keeps a later test environment separate', async () => {
+    const t = await makeClient();
+    const project = 'purpose-defaults';
+    const app = { hosting: { provider: 'aws' }, database: {}, services: { web: {} } };
+    try {
+      const site = await t.call('hv_spec', { project, spec: { environments: { sandbox: app } } });
+      expect(site.ok, JSON.stringify(site)).toBe(true);
+      const extra = await t.call('hv_spec', { project, spec: { environments: { production: app } } });
+      expect(extra.ok, JSON.stringify(extra)).toBe(true);
+      const saved = (await t.call('hv_spec', { project })).data.spec;
+      expect(saved.primaryEnvironment).toBe('sandbox');
+      expect(saved.environments.sandbox).toMatchObject({ production: true, database: { placement: 'dedicated', server: { minCapacity: 0.5 } } });
+      expect(saved.environments.production).toMatchObject({ production: false, database: { placement: 'app' } });
     } finally { await t.close(); }
   });
 
@@ -609,6 +625,7 @@ describe('hv_spec', () => {
           },
           environments: {
             staging: {
+              production: false,
               hosting: { provider: 'railway' },
               services: { web: { startCommand: 'npm start' } },
               deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
@@ -659,7 +676,7 @@ describe('hv_spec', () => {
         project: 'fresh-agent-app',
         env: 'staging',
       });
-      expect(plan.ok).toBe(true);
+      expect(plan.ok, JSON.stringify(plan)).toBe(true);
       expect(plan.data.scope).toBe('managed-ci-bindings');
       expect(plan.data.blocked).toContainEqual(expect.objectContaining({
         provider: 'railway',
@@ -773,12 +790,14 @@ describe('hv_spec', () => {
           },
           environments: {
             production: {
+              production: true,
               hosting: { provider: 'railway' },
               services: { web: { startCommand: 'npm start' } },
               envFile: { mode: 'off' },
               envVarExceptions: ['PORTABLE_RUNTIME_VALUE'],
             },
             staging: {
+              production: false,
               hosting: { provider: 'railway' },
               services: { preview: { startCommand: 'npm start' } },
               envFile: { mode: 'explicit', include: ['PORTABLE_RUNTIME_VALUE'] },
@@ -828,7 +847,7 @@ describe('hv_spec', () => {
         includeEnvFile: false,
       });
 
-      expect(plan.ok).toBe(true);
+      expect(plan.ok, JSON.stringify(plan)).toBe(true);
       expect(plan.data.inputRequired.map((entry: { key: string }) => entry.key)).toEqual([
         'OWNER_MANAGED_SECRET',
         'PUBLIC_WIDGET_KEY',

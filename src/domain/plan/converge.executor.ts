@@ -1,4 +1,5 @@
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
+import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
 import { productionSourceSchema } from '../../lib/production-source.js';
 import { billingReadAction } from './billing-read.contract.js';
@@ -311,8 +312,10 @@ export const planRunDocumentSchema = z.object({
     const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewBlockers'];
     const invalidAction = document.actions.some(action => action.resource.kind !== 'repo' || action.resource.provider !== 'github'
       || action.resource.name !== action.metadata?.repository
-      || !(isGitHubInfrastructureAction(action) || isGitHubNativeSettingAction(action))
-      || (action.type !== 'noop' && !['github.infrastructure.sync', 'github.setting.sync'].includes(resolvePlanActionAuthority(action)?.capability ?? '')));
+      || !(isGitHubInfrastructureAction(action) || isGitHubNativeSettingAction(action)
+        || isGitHubCollaborationAction(action) && action.id === 'repo:github-collaboration'
+          && action.metadata?.canonicalEnvironment === document.environmentName && /^[a-f0-9]{64}$/.test(String(action.metadata?.reviewedSettingsHash)))
+      || (action.type !== 'noop' && !['github.infrastructure.sync', 'github.setting.sync', 'github.collaboration.sync'].includes(resolvePlanActionAuthority(action)?.capability ?? '')));
     if (invalidAction || Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null) {
       ctx.addIssue({ code: 'custom', message: 'A repository plan may contain only GitHub file publication and native repository settings.' });
     }

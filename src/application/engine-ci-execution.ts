@@ -1,5 +1,5 @@
 import { GitHubAdapter } from '../adapters/providers/github/github.adapter.js';
-import { isProductionEnvironment } from '../domain/spec/production-environment.js';
+import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionReleaseSourceProblem } from '../domain/services/production-release-source.js';
 import { releaseSource } from '../domain/services/github-release-source.js';
 import { assertHealthCheckPath } from '../domain/spec/health-check-path.js';
@@ -71,7 +71,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
     const workloads = selectReleaseWorkloads(environment, undefined);
     if ('blocked' in workloads || workloads.selected.length === 0 || workloads.selected.length > 20) throw new Error('CI release requires between one and twenty exact workload bindings.');
     const sourceProblem = async () => {
-      if (!isProductionEnvironment(binding.environmentName, environment.production)) return;
+      if (!requiresPublishedSource(environment.production)) return;
       if (!input.githubToken) return 'The release runner needs read access to the production branch. Update the managed release workflow and start a new run.';
       const github = new GitHubAdapter();
       github.connect({ apiToken: input.githubToken });

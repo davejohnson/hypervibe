@@ -11,11 +11,11 @@ import {
   collectProjectDeploymentHealth,
   joinUrl,
   normalizeBaseUrl,
-  resolveHealthEnvironment,
   resolveHealthService,
   resolveServiceBaseUrl,
   runHttpCheck,
 } from '../health.service.js';
+import { createCommandContext } from '../../../application/context.js';
 import { adapterFactory } from '../adapter.factory.js';
 import '../../../application/providers.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
@@ -123,7 +123,7 @@ describe('health.service', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const environment = resolveHealthEnvironment(project.id, 'production');
+    const environment = createCommandContext().resolveEnvironmentOrThrow(project, 'production');
     expect(environment).not.toBeNull();
     const service = resolveHealthService(project.id, 'web');
     expect(service).not.toBeNull();
@@ -179,7 +179,7 @@ describe('health.service', () => {
   it('returns no base URL when no service URL is stored', () => {
     const project = createCloudRunProject('');
 
-    const environment = resolveHealthEnvironment(project.id);
+    const environment = createCommandContext().resolveEnvironmentOrThrow(project);
     expect(environment?.name).toBe('production');
     const service = resolveHealthService(project.id);
     expect(service?.name).toBe('web');
@@ -189,7 +189,7 @@ describe('health.service', () => {
 
   it('uses a declared domain when a provider URL binding is unavailable', () => {
     const project = createCloudRunProject('');
-    const environment = resolveHealthEnvironment(project.id);
+    const environment = createCommandContext().resolveEnvironmentOrThrow(project);
     const service = resolveHealthService(project.id);
 
     expect(resolveServiceBaseUrl(

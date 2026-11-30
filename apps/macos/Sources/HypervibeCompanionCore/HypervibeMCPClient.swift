@@ -192,6 +192,8 @@ public actor HypervibeMCPClient {
                         name: environment.name,
                         specRevision: topology.specRevision,
                         resources: environment.resources,
+                        production: environment.production,
+                        isPrimary: environment.isPrimary,
                         deployment: environment.deployment,
                         observation: observation,
                         publicEndpointHealth: endpointHealth
@@ -321,9 +323,14 @@ public actor HypervibeMCPClient {
                 "The deployment settings for \(environment.name) have not been read yet. Refresh the project, then try again."
             )
         }
-        guard environment.isProductionTarget else {
+        guard let production = environment.production else {
             throw HypervibeClientError.invalidDeployment(
-                "\(environment.name) is not declared as a production promotion target."
+                "Refresh the project to read its live environment settings. If the environment has no recorded role, review its settings in Hypervibe."
+            )
+        }
+        guard production else {
+            throw HypervibeClientError.invalidDeployment(
+                "\(environment.name) is configured as a preview environment."
             )
         }
         let branch = environment.deployment?.branch ?? "main"
@@ -354,6 +361,7 @@ public actor HypervibeMCPClient {
                 environment: environment.name,
                 specRevision: environment.specRevision,
                 branch: branch,
+                hostingProvider: environment.resources.first { $0.kind == .service }?.desiredProvider,
                 definitions: catalog.definitions,
                 requiresExactRefSHA: catalog.usesCanonicalBindings
             )
@@ -407,7 +415,7 @@ public actor HypervibeMCPClient {
                 options: .regularExpression
             ) != nil else {
                 throw HypervibeClientError.invalidDeployment(
-                    "Enter the full 40-character commit SHA that was verified in staging."
+                    "Enter the full 40-character SHA of the reviewed release commit."
                 )
             }
 
@@ -452,7 +460,7 @@ public actor HypervibeMCPClient {
         var inputs: [String: Value] = [
             "commit_sha": .string(commitSHA),
         ]
-        if !definition.isExplicitlyScoped(to: environment) {
+        if !definition.isExplicitlyScoped(to: environment, hostingProvider: preparation.hostingProvider) {
             inputs["environment"] = .string(environment)
         }
         var arguments: [String: Value] = [

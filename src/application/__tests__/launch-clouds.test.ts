@@ -26,6 +26,18 @@ const launch = (provider: 'aws' | 'azure', name = 'dev', extra: Record<string, u
 describe('hv_launch on AWS and Azure', () => {
   beforeEach(() => { for (const mock of [gcpBootstrap, connectAzure, resolveAzureConnection, connectAws, resolveAwsEngineContext]) mock.mockReset(); });
 
+  it('returns the public app address for a new live site after release', async () => {
+    resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
+    const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);
+    const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [
+      { service: 'web', status: 'released', message: 'verified', url: 'https://app.example.org' },
+    ] } as never);
+    try {
+      const result = await launch('aws', 'demo', { production: true });
+      expect(result).toMatchObject({ status: 'live', primaryUrl: 'https://app.example.org' });
+    } finally { release.mockRestore(); planner.mockRestore(); }
+  });
+
   it('plans AWS resource-only monitoring on an existing connection without requiring the GitHub workload role', async () => {
     resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
     const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue({ unknown: 'Should not need workload OIDC.' });
@@ -51,8 +63,18 @@ describe('hv_launch on AWS and Azure', () => {
     expect(gcpBootstrap).not.toHaveBeenCalled();
   });
 
+  it.each(['aws', 'azure'] as const)('launches the live app on %s independently of its label', async provider => {
+    const resolve = provider === 'aws' ? resolveAwsEngineContext : resolveAzureConnection;
+    const connect = provider === 'aws' ? connectAws : connectAzure;
+    resolve.mockReturnValue({ blocked: 'no access' });
+    connect.mockResolvedValue({ status: 'waiting', url: 'http://localhost/sign-in', message: 'Sign in' });
+    for (const name of ['production', 'staging', 'storefront']) {
+      await expect(launch(provider, name, { production: true })).resolves.toMatchObject({ status: 'needs_connection', provider });
+    }
+  });
+
   it.each(['aws', 'azure'] as const)('refuses %s environments it cannot finish before connecting anything', async (provider) => {
-    await expect(launch(provider, 'staging')).resolves.toMatchObject({ status: 'blocked', message: expect.stringMatching(/production profile/) });
+    await expect(launch(provider, 'staging', { production: false, deploy: { strategy: 'branch' } })).resolves.toMatchObject({ status: 'blocked', message: expect.stringMatching(/gitRemoteUrl/) });
     await expect(launch(provider, 'dev', { deploy: { strategy: 'branch' } })).resolves.toMatchObject({ status: 'blocked', message: expect.stringMatching(/gitRemoteUrl/) });
     expect(connectAzure).not.toHaveBeenCalled();
     expect(connectAws).not.toHaveBeenCalled();

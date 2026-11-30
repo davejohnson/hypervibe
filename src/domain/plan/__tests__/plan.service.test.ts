@@ -446,7 +446,7 @@ describe('PlanService.plan', () => {
       version: 1,
       project: project.name,
       gitRemoteUrl: project.gitRemoteUrl,
-      collaboration: {},
+      collaboration: { canonicalEnvironment: 'production' },
       environments: {
         staging: { hosting: { provider: 'railway' }, services: { web: {} } },
         production: { hosting: { provider: 'railway' }, services: { web: {} } },

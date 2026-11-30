@@ -722,6 +722,29 @@ describe('hv_health', () => {
     await t.close();
   });
 
+  it('checks the selected primary endpoint when a preview is named production', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 200 })));
+    const project = new ProjectRepository().create({ name: 'primary-health' });
+    new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
+    const services = { production: 'web', storefront: 'shop' };
+    for (const [name, service] of Object.entries(services)) {
+      new EnvironmentRepository().create({ projectId: project.id, name, platformBindings: {
+        provider: 'railway', services: { [service]: { serviceId: 'svc-' + name, url: `https://${name}.example.com` } },
+      } });
+    }
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1, project: project.name, primaryEnvironment: 'storefront',
+      environments: Object.fromEntries(Object.entries(services).map(([name, service]) => [name, { hosting: { provider: 'railway' }, services: { [service]: {} } }])),
+    }));
+    const t = await makeClient();
+    try {
+      const check = await t.call('hv_health', { project: project.name });
+      expect(check.data?.baseUrl).toBe('https://storefront.example.com');
+      const preview = await t.call('hv_health', { project: project.name, env: 'production' });
+      expect(preview.data?.baseUrl).toBe('https://production.example.com');
+    } finally { await t.close(); }
+  });
+
   it('checks a repo-backed service without a cached service row or provider connection', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 200 })));
     const project = new ProjectRepository().create({ name: 'fresh-clone-health' });

@@ -131,7 +131,7 @@ run "ordinary_plan" {
   }, 300_000);
 
   function gcpConfiguration(size?: 'medium', automatedBackups?: true, adopt?: boolean) {
-    const shape = gcpDatabaseShape('production', { provider: 'cloudsql', engine: 'postgres', ...(size ? { size } : {}) });
+    const shape = gcpDatabaseShape({ provider: 'cloudsql', engine: 'postgres', ...(size ? { size } : {}) });
     return buildCloudRunConfiguration({ projectId: 'demo-project', region: 'us-central1', environmentId: 'env-1', services: [],
       ...(adopt ? { adopt: { databaseInstance: 'existing-production-db' } } : {}),
       database: { instanceName: 'existing-production-db', databaseName: 'app', wireServices: false, ...shape, automatedBackups } });
@@ -159,7 +159,7 @@ run "ordinary_plan" {
       }
       response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
         name, project, region, connectionName: `${project}:${region}:${name}`, databaseVersion: 'POSTGRES_16', instanceType: 'CLOUD_SQL_INSTANCE', state: 'RUNNABLE',
-        settings: { tier: 'db-custom-1-3840', edition: 'ENTERPRISE', availabilityType: enabled ? 'REGIONAL' : 'ZONAL', deletionProtectionEnabled: true,
+        settings: { tier: 'db-custom-1-3840', edition: 'ENTERPRISE', availabilityType: enabled ? 'REGIONAL' : 'ZONAL', deletionProtectionEnabled: false,
           ipConfiguration: { ipv4Enabled: true }, userLabels: ownerLabels,
           retainBackupsOnDelete: true, finalBackupConfig: { enabled: true, retentionDays: 30 },
           backupConfiguration: { enabled, backupTier, startTime: '04:00', location: 'us-east4', pointInTimeRecoveryEnabled: enabled,
@@ -173,7 +173,7 @@ run "ordinary_plan" {
         'provider.tf.json': { provider: { google: [{ project, region, sql_custom_endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/sql/v1beta4/` }] } },
       } } });
       fs.writeFileSync(path.join(work, 'terraform.tfstate'), JSON.stringify({ version: 4, serial: 1, resources: [{ mode: 'managed', type: 'google_sql_database_instance', name: 'db',
-        provider: 'provider["registry.opentofu.org/hashicorp/google"]', instances: [{ schema_version: 0, attributes: { id, project, name, region, deletion_protection: true } }] }] }));
+        provider: 'provider["registry.opentofu.org/hashicorp/google"]', instances: [{ schema_version: 0, attributes: { id, project, name, region, deletion_protection: false } }] }] }));
       const initEnv: Record<string, string> = {};
       for (const key of ['TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR']) if (process.env[key]) initEnv[key] = process.env[key];
       const options = { binary, workingDirectory: work, redact: [], timeoutMs: 300_000 };
@@ -207,6 +207,9 @@ run "ordinary_plan" {
             diff: expect.arrayContaining([{ field: 'google_sql_database_instance.settings.0.backup_configuration.0.enabled' }]) }]);
         }
         expect(after.settings[0].backup_configuration[0]).toEqual({ ...before.settings[0].backup_configuration[0], enabled: true });
+        expect(after.settings[0].tier).toBe('db-custom-1-3840');
+        expect(after.deletion_protection).toBe(false);
+        expect(after.settings[0].deletion_protection_enabled).toBe(false);
         expect(after.settings[0].retain_backups_on_delete).toBe(true);
         expect(after.settings[0].final_backup_config).toEqual(before.settings[0].final_backup_config);
         expect(after.settings[0].availability_type).toBe(before.settings[0].availability_type);
@@ -234,7 +237,12 @@ run "ordinary_plan" {
       expect(reviewDedicatedBackupPlan(await planDocument(), name, scope)).toEqual({ blocked: expect.stringMatching(/ownership|verify/i) });
       fs.writeFileSync(path.join(work, 'imports.tf.json'), '{}');
       fs.writeFileSync(path.join(work, 'database.tf.json'), JSON.stringify({ resource: { google_sql_database_instance: { db: gcpInstance(undefined, true) } } }));
-      expect(reviewDedicatedBackupPlan(await planDocument(), name, scope)).toEqual({ instance: 'create' });
+      const fresh = await planDocument();
+      expect(reviewDedicatedBackupPlan(fresh, name, scope)).toEqual({ instance: 'create' });
+      const creating = fresh.resource_changes[0].change.after;
+      expect(creating.settings[0].tier).toBe('db-f1-micro');
+      expect(creating.deletion_protection).toBe(true);
+      expect(creating.settings[0].deletion_protection_enabled).toBe(true);
       // A same-name SQL server from another owner cannot be used to make a copy.
       fs.writeFileSync(path.join(work, 'database.tf.json'), '{}');
       const copy: EngineConfiguration = { files: {}, resources: {} };
@@ -255,8 +263,8 @@ run "ordinary_plan" {
     }
   }, 300_000);
 
-  it('blocks the actual Enterprise-only default size for an existing Enterprise Plus database', async () => {
-    const instance = gcpInstance();
+  it('blocks an explicitly chosen Enterprise-only size for an existing Enterprise Plus database', async () => {
+    const instance = gcpInstance('medium');
     const backup = instance.settings[0].backup_configuration[0];
     // Seed an independently specified existing database; the second run uses the
     // exact ordinary defaults emitted above, through the same resource address.

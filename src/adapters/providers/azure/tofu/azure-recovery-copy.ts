@@ -3,6 +3,7 @@ import { addRecoveryCopy, type DatabaseRecoverySource } from '../../database-res
 
 export interface AzureRecoverySource extends DatabaseRecoverySource {
   sharedLabel: string;
+  ownerEnvironmentId?: string;
   privateSubnetId: string;
   dnsZoneId: string;
   principalId: string;
@@ -17,6 +18,7 @@ export function addAzureRecoveryCopy(configuration: EngineConfiguration,
     if (!('at' in recovery.point)) throw new Error('Azure PostgreSQL restores require a recovery time.');
     const placed = { resource_group_name: placement.resourceGroup, location: placement.location };
     const db = 'data.azurerm_postgresql_flexible_server.restore_source';
+    const ownerTag = recovery.ownerEnvironmentId ? 'hv-environment' : 'hv-shared';
     return { data: { azurerm_postgresql_flexible_server: { restore_source: {
       name: recovery.source.split('/').at(-1), resource_group_name: placement.resourceGroup,
     } } }, resource: {
@@ -26,7 +28,7 @@ export function addAzureRecoveryCopy(configuration: EngineConfiguration,
         authentication: [{ active_directory_auth_enabled: true, password_auth_enabled: true, tenant_id: placement.tenantId }],
         lifecycle: [{ create_before_destroy: true, ignore_changes: ['zone'], precondition: [{
           condition: '${lower(' + db + '.id) == lower(' + JSON.stringify(recovery.source) + ') && lookup(' + db
-            + '.tags, "managed-by", "") == "hypervibe" && lookup(' + db + '.tags, "hv-shared", "") == ' + JSON.stringify(recovery.sharedLabel) + '}',
+            + '.tags, "managed-by", "") == "hypervibe" && lookup(' + db + '.tags, ' + JSON.stringify(ownerTag) + ', "") == ' + JSON.stringify(recovery.ownerEnvironmentId ?? recovery.sharedLabel) + '}',
           error_message: 'The PostgreSQL server must belong to this project in the selected subscription and resource group.',
         }] }],
       } },

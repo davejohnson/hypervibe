@@ -12,7 +12,7 @@ export function addAwsMonitoring(input: AwsEngineInput, files: EngineConfigurati
     ['aws_cloudwatch_dashboard.runtime', 'CloudWatch runtime dashboard'],
     ['aws_cloudwatch_log_metric_filter.runtime_errors', 'CloudWatch application error metric'],
     ['aws_cloudwatch_metric_alarm.runtime_errors', 'CloudWatch application error alarm'],
-    ['aws_cloudwatch_metric_alarm.runtime_database_capacity', 'CloudWatch shared Aurora writer capacity alarm'],
+    ['aws_cloudwatch_metric_alarm.runtime_database_capacity', input.database?.dedicated ? 'CloudWatch dedicated Aurora writer capacity alarm' : 'CloudWatch shared Aurora writer capacity alarm'],
   ]) map(address, name);
 
   const services = [...input.services ?? [], ...input.workers ?? []];
@@ -82,15 +82,16 @@ export function addAwsMonitoring(input: AwsEngineInput, files: EngineConfigurati
   }
 
   if (input.database) {
-    // Hypervibe provisions one Aurora Serverless v2 writer for a shared testing cluster.
+    // Hypervibe provisions one Aurora Serverless v2 writer for either placement.
     // AWS publishes capacity for the instance, shared by all logical databases on it.
     const clusterScope = `arn:aws:rds:${input.region}:${input.accountId}:cluster:`;
     const identifier = input.database.clusterArn.slice(clusterScope.length);
     if (!input.database.clusterArn.startsWith(clusterScope) || !/^[a-z][a-z0-9-]*$/.test(identifier)) throw new Error('Invalid managed Aurora cluster identity for runtime monitoring.');
     const writer = identifier + '-1';
-    addWidget({ title: 'Shared Aurora writer — capacity and CPU utilization (%)', stat: 'Average', period: 300, view: 'timeSeries',
+    addWidget({ title: (input.database.dedicated ? 'Dedicated' : 'Shared') + ' Aurora writer — capacity and CPU utilization (%)', stat: 'Average', period: 300, view: 'timeSeries',
       metrics: ['ACUUtilization', 'CPUUtilization'].map(name => ['AWS/RDS', name, 'DBInstanceIdentifier', writer]) });
-    alarms.runtime_database_capacity = { ...alarm, alarm_name: input.prefix + '-shared-db-capacity', alarm_description: 'The shared Aurora writer has sustained high capacity use across its databases.',
+    alarms.runtime_database_capacity = { ...alarm, alarm_name: input.prefix + (input.database.dedicated ? '-db-capacity' : '-shared-db-capacity'),
+      alarm_description: input.database.dedicated ? 'The environment’s Aurora writer has sustained high capacity use.' : 'The shared Aurora writer has sustained high capacity use across its databases.',
       namespace: 'AWS/RDS', metric_name: 'ACUUtilization', dimensions: { DBInstanceIdentifier: writer }, statistic: 'Average', threshold: 90, evaluation_periods: 3 };
   }
 

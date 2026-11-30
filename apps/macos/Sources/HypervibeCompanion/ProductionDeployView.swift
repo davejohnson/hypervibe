@@ -133,7 +133,7 @@ struct ProductionDeployView: View {
                     .labelsHidden()
                     .clickTargetCursor()
                     if preparation.eligibleDefinitions.isEmpty {
-                        Text("No CI definitions were returned. Run hv_plan/hv_apply to converge the reviewed production workflow first.")
+                        Text("No active release workflow matches this environment. Use Hypervibe to review and sync its CI configuration.")
                             .font(.caption)
                             .foregroundStyle(CompanionColor.warning)
                     }
@@ -150,7 +150,7 @@ struct ProductionDeployView: View {
                     Text(
                         preparation.requiresExactRefSHA
                             ? "Hypervibe will verify that the reviewed ref points to this exact commit before dispatch."
-                            : "Use the exact commit that already passed staging; the reviewed workflow receives it as commit_sha."
+                            : "Use the exact reviewed release commit. The workflow receives it as commit_sha."
                     )
                     .font(.caption2)
                     .foregroundStyle(.secondary)

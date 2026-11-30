@@ -1,3 +1,5 @@
+import { SpecStore } from '../domain/spec/spec.store.js';
+import { commandEnvironment } from './command-environment.js';
 import { productionSource } from '../lib/production-source.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -55,7 +57,7 @@ export interface CommandContext {
   /** Like resolveProject but throws HvError(NOT_FOUND | AMBIGUOUS_PROJECT). */
   resolveProjectOrThrow(opts?: ProjectResolutionOptions): Project;
 
-  /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
+  /** Resolve environment by explicit name or the project’s primary selection; throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
 }
 
@@ -422,11 +424,13 @@ export function createCommandContext(): CommandContext {
       });
     },
     resolveEnvironmentOrThrow(project, envName) {
-      const name = envName?.trim() || 'staging';
+      const spec = !envName?.trim() && new SpecStore().preview(project);
+      const existing = repos.environments.findByProjectId(project.id).map(e => e.name);
+      const name = envName?.trim() || (spec && commandEnvironment(spec)) || (existing.length === 1 && existing[0]);
+      if (!name) throw new HvError('VALIDATION', 'Select the environment for this project.', { details: { available: existing } });
       const environment = repos.environments.findByProjectAndName(project.id, name);
       if (environment) return environment;
 
-      const existing = repos.environments.findByProjectId(project.id).map((e) => e.name);
       throw new HvError('NOT_FOUND', `Environment "${name}" not found in project "${project.name}".`, {
         hint: existing.length
           ? `Available environments: ${existing.join(', ')}.`

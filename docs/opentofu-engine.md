@@ -750,8 +750,8 @@ Rules it enforces:
 - Tearing down an environment, or removing its database from the spec, deletes
   only its own database after confirmation, and keeps its record until its
   logins are gone too. "Server not found" is never read as "database gone".
-- Connection limits: 15 for an environment whose name contains "prod", 5 for
-  every other, so a test environment cannot use up production's.
+- Each new tenant database allows five simultaneous connections. Existing
+  databases keep their allocation.
 
 Removing the server has its own plan, apart from any environment:
 `hv_plan project="<name>" scope="shared-database" intent="remove"`, then

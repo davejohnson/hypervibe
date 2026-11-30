@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { hardenPrivateFile } from '../adapters/storage/paths.js';
 import { withBackupEnrollmentProvider } from '../adapters/providers/backup-enrollment-witness.js';
-import { isEnvironmentBackupPartition, projectStateConfiguration } from '../adapters/providers/project-engine-state.js';
+import { isDedicatedAwsDatabasePartition, isEnvironmentBackupPartition, projectStateConfiguration } from '../adapters/providers/project-engine-state.js';
 import { engineStatePaths, fileDigest, configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { engineSegmentOf, engineStateKey, type EngineAuthentication, type EngineConfiguration, type EngineStateIdentity, type EngineRetirementScope, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
@@ -69,7 +69,7 @@ export function recordProjectStateLineage(ctx: CommandContext, envId: string) {
     const binding = currentBinding(current);
     if (!binding || binding.project !== state.projectId || binding.store.provider !== state.provider) throw new Error('The recorded state scope changed.');
     let partition = binding.partitions.find(p => p.environmentId === state.environmentId && p.partition === state.partition);
-    if (!partition && isEnvironmentBackupPartition(state, binding)) {
+    if (!partition && (isEnvironmentBackupPartition(state, binding) || isDedicatedAwsDatabasePartition(state, binding))) {
       partition = { environmentId: state.environmentId, partition: state.partition };
       binding.partitions.push(partition);
     }

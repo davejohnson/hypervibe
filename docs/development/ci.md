@@ -47,9 +47,11 @@ Treat a project-level generated CI program as one shared multi-environment contr
 For push deploys, `deploy.trigger: "ci"` is the portable default. Provider-native deploys are explicit opt-in and may require provider-specific external app access.
 
 The project's environment setting `production` identifies where the real app runs.
-New environments default to live unless their name indicates a preview, test or
-development environment. The agent records the intended role during setup. An
-older spec keeps its installed release policy until the role is set. Git-backed
+Hypervibe records the intended role in the repository during setup. A live
+environment gets a branch-head check regardless of its label. If an older
+spec has no role, checkout and release default to the same protection. Accepted
+managed workflows can retain their recorded trigger and promotion policies
+when the installed files and reviewed inputs match. Git-backed
 release and infrastructure commands read this setting from the published default
 branch so a stale checkout cannot skip a live environment's release checks.
 This lookup requires Git access even for preview deploys. Inspection and local
@@ -57,7 +59,7 @@ spec editing still work offline. When making an existing preview live, finish it
 in-flight releases, apply the new role and publish the updated workflow. Jobs
 already running use the workflow and settings from their original commit.
 
-Production defaults to manual release. Staging and production can deploy independently.
+Hypervibe records whether a new branch deployment runs automatically. A live site defaults to manual release and a preview can deploy on push. The user can request either policy for any environment.
 Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
 An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.
 If that workflow predates the production branch-head check, Hypervibe can still

@@ -401,13 +401,14 @@ export async function observeTenant(server: TenantServer, params: TenantIdentity
  * allocation: logins are created unable to log in, and only
  * `setTenantLoginPassword` switches one on.
  * `connectionLimit` caps the tenant's database and, separately, each login
- * across the whole server.
+ * across the whole server. When repairing credentials, preserveExistingLimits keeps each installed budget.
  */
-export async function ensureTenant(server: TenantServer, params: TenantIdentity & { connectionLimit: number; allocate: boolean }): Promise<{ database: 'created' | 'existing' }> {
+export async function ensureTenant(server: TenantServer, params: TenantIdentity & { connectionLimit: number; allocate: boolean; preserveExistingLimits?: boolean }): Promise<{ database: 'created' | 'existing' }> {
   const { names, tenantId } = checked(params);
   const limit = checkedLimit(params.connectionLimit);
   // Read once: a caller's object is never consulted again after the first wait.
   const allocate = params.allocate;
+  const preserveExistingLimits = params.preserveExistingLimits === true;
   if (typeof allocate !== 'boolean') throw new Error('Say whether a new database may be created: `allocate` must be true or false.');
   const { admin } = server;
   const sessionWaitMs = waitOption(server.sessionWaitMs, 5000, 'session');
@@ -439,7 +440,7 @@ export async function ensureTenant(server: TenantServer, params: TenantIdentity 
       if (!role.actsAsOwner) await admin.query(grantRole(state.v16, names.owner, ident(role.name)));
       if (!role.defaultsToOwner) await admin.query(`ALTER ROLE ${ident(role.name)} SET role = ${literal(names.owner)}`);
       // A database's own limit does not count sessions the login opens elsewhere on the server; this one does.
-      if (role.connectionLimit !== limit) await admin.query(`ALTER ROLE ${ident(role.name)} CONNECTION LIMIT ${limit}`);
+      if (!preserveExistingLimits && role.connectionLimit !== limit) await admin.query(`ALTER ROLE ${ident(role.name)} CONNECTION LIMIT ${limit}`);
     }
 
     const database = ident(names.database);
@@ -453,7 +454,9 @@ export async function ensureTenant(server: TenantServer, params: TenantIdentity 
     if (now.publicAccess) await admin.query(`REVOKE ALL ON DATABASE ${database} FROM PUBLIC`);
     // CREATE on the database is also what lets the owner role be given the `public` schema below.
     if (!now.ownerAccess) await admin.query(`GRANT CONNECT, TEMPORARY, CREATE ON DATABASE ${database} TO ${ident(names.owner)}`);
-    if (now.connectionLimit !== limit) await admin.query(`ALTER DATABASE ${database} CONNECTION LIMIT ${limit}`);
+    // A creating database starts at zero until allocation completes. A finished database's limit may intentionally be zero.
+    const keepDatabaseLimit = preserveExistingLimits && (finished || now.connectionLimit !== 0);
+    if (!keepDatabaseLimit && now.connectionLimit !== limit) await admin.query(`ALTER DATABASE ${database} CONNECTION LIMIT ${limit}`);
     if (!finished) {
       await server.inDatabase(names.database, async (session) => {
         await session.query(PIN);

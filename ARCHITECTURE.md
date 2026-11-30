@@ -27,6 +27,48 @@ rollback, recovery, observability, secrets and third-party integrations belong i
 that same experience. Ask for access and meaningful decisions, not a DevOps setup
 checklist. Follow the [product rules](docs/development/product.md).
 
+### How Hypervibe chooses an environment
+
+An environment name is an identifier. Renaming an otherwise identical proposal
+must have no effect on capacity, availability, release checks, sharing or routing.
+Cloud resource identifiers can include the label. Applied resources keep their
+bound native identities. Changing a label in Git does not move infrastructure.
+
+1. **Choose from intent.** For “put this site online,” inspect the app and existing
+   routes, then propose a single live environment on the requested cloud. For
+   “give me a copy to test,” propose a separate environment. Do not create a
+   staging environment merely because a live one exists.
+2. **Record the decision in Git.** `primaryEnvironment` identifies the normal
+   target for operating the site. The environment's `production` flag describes
+   its release policy. Its domain and DNS declarations identify the hostname
+   that should serve the app. A preview can have its own hostname. A change
+   to the primary selection alone never transfers a hostname or copies data.
+3. **Choose resources once.** Honor stated cost, latency and isolation needs.
+   Give a new live database its own server by default. A test environment on AWS
+   or Azure can use its own database and credentials on a shared server.
+   Write the chosen capacity and placement into the spec. Use the existing
+   project settings for logging and backups, and the deploy settings for branch,
+   automatic releases and promotion. Explicit choices win. Changing a role
+   does not silently rewrite an existing resource configuration.
+4. **Run the recorded configuration.** The same target selector serves preview,
+   launch, apply and rollback. An explicit target takes precedence. A project
+   with multiple plausible live targets needs the agent to identify the intended
+   one from the request before taking action. Provider adapters implement
+   the selected resources. Teardown uses the recorded owners and checks for
+   remaining tenants, including those still bound after a spec edit.
+5. **Verify the result.** Report the reachable app URL. When a custom hostname
+   was requested, distinguish an issued provider URL from confirmed HTTPS on the
+   requested hostname. Review any paid allocation or DNS change before applying.
+   Cloud Run supports attaching a fresh hostname. On AWS and Azure, the remaining
+   work is to bind the hostname and its certificate to the app, publish the
+   reviewed DNS records, and verify HTTPS at that hostname through the same launch
+   command. Until then, return the provider address and explain the limit.
+
+The acceptance cases are a fresh live site, adding a preview, two arbitrary
+labels with identical settings, an explicit resource override, an existing
+checkout on a second machine, and removing either environment while its sibling
+continues serving. Test release and rollback against the same Git selection.
+
 The central loop remains:
 
 1. `hv_spec` records the intended app and infrastructure.

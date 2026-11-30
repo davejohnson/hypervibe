@@ -1,3 +1,4 @@
+import type { EnvironmentSpec, ProjectSpec } from './spec.schema.js';
 import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js';
 
 /** Applied on a new declaration, independently of the environment's name. */
@@ -8,6 +9,26 @@ export const sharedDatabaseServerDefaults = {
   aws: { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false },
   azure: { skuName: 'B_Standard_B1ms', storageMb: 32768 },
 } as const;
+
+export const dedicatedAuroraDefaults = { minCapacity: 0.5, maxCapacity: 2, deletionProtection: false } as const;
+
+type DatabaseBinding = { databasePlacement?: unknown; database?: unknown; databaseLoginAt?: unknown; sharedDatabase?: unknown };
+export function boundDatabasePlacement(cloud: string, binding?: DatabaseBinding): 'app' | 'dedicated' | undefined {
+  if (binding?.databasePlacement === 'app' || binding?.databasePlacement === 'dedicated') return binding.databasePlacement;
+  if (cloud === 'aws' && binding?.databaseLoginAt && !binding.sharedDatabase) return 'dedicated';
+  const database = binding?.database as { serverId?: string; clusterArn?: string; name?: string } | undefined;
+  if (binding?.sharedDatabase === true || binding?.databaseLoginAt || (database?.name && (database.serverId || database.clusterArn))) return 'app';
+  return undefined;
+}
+
+/** Bindings identify the resource we own across retries, including projects created before placement was recorded. */
+export function effectiveDatabasePlacement(env: Pick<EnvironmentSpec, 'hosting' | 'database'>, binding?: DatabaseBinding) {
+  return boundDatabasePlacement(env.hosting.provider, binding) ?? env.database?.placement ?? 'app';
+}
+
+type Servers = NonNullable<ProjectSpec['databaseServers']>;
+export function awsDatabaseServerSettings(env: EnvironmentSpec): Servers['aws'] { return env.database?.server as Servers['aws']; }
+export function azureDatabaseServerSettings(env: EnvironmentSpec): Servers['azure'] { return env.database?.server as Servers['azure']; }
 
 export function nativeDatabaseProvider(host: string): string | undefined {
   const matches = Object.entries(nativeDatabaseConnectivity).filter(([, connectivity]) =>

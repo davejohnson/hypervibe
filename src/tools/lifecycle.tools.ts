@@ -24,7 +24,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
     {
       provider: z.string().trim().min(1).optional().describe('Registered provider name. Required whenever any selector is supplied. Use hv_inspect({})—no parameters—for provider discovery.'),
       project: z.string().optional().describe('Hypervibe project name or id. Requires provider. Required with env; without env it may help choose the project-scoped provider connection.'),
-      env: z.string().optional().describe('Exact environment name. Live environment inspection requires provider, project, and env; this command does not default to staging.'),
+      env: z.string().optional().describe('Exact environment name. To inspect live resources, supply the provider, project and environment.'),
       scope: z.string().trim().min(1).optional().describe('Provider connection/account/repository/domain scope, such as owner/repo or example.com.'),
       resource: z.string().trim().min(1).optional().describe('Provider-owned resource class returned by the provider listing, such as project, ref, zone, or dns.'),
       id: z.string().trim().min(1).optional().describe('Exact durable provider resource id.'),

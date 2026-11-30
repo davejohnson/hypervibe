@@ -14,7 +14,7 @@ import {
   SERVER_ENGINE_ACTION, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
 } from './server.js';
 import {
-  CONNECTION_LIMITS, SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, runStep, settled, tenantFor,
+  DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, runStep, settled, tenantFor,
   type ReviewedServerPlan, type RunningSecretVersions, type SharedDatabaseRecord, type SharedDatabaseStep, type StepMetadata,
 } from './tenancy.js';
 
@@ -269,14 +269,13 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
     const secret = { secretId: request.secret.id, labels: request.secret.labels };
     const finished = recorded === 'finished';
     if (!finished || !credential.ready) {
-      // Staging counts as "other" here: on one server its connections come out of production's.
-      const limit = /prod/i.test(name) ? CONNECTION_LIMITS.production : CONNECTION_LIMITS.other;
+      const limit = DEFAULT_CONNECTION_LIMIT;
       actions.push({ id: 'shared-database:allocate', type: finished ? 'update' : 'create', resource, verified: true,
         ...(server ? { dependsOn: ['shared-database:server'] } : {}),
         reason: finished
           ? `Give ${name}'s database on the app's shared database server a working login again and store its connection URL in Secret Manager (${request.secret.id}). Its data is not touched.`
           : `Create ${name}'s own database on the app's shared database server (up to ${limit} connections), with two logins that take turns, and store its connection URL in Secret Manager (${request.secret.id}). No extra server charge. Passwords never enter OpenTofu.`,
-        metadata: metadata('allocate', instanceName, { ...secret, generation, connectionLimit: limit }) });
+        metadata: metadata('allocate', instanceName, { ...secret, generation, ...(!finished && { connectionLimit: limit }) }) });
     } else if (credential.retirePending) {
       const running = await request.runningSecretVersions();
       if ('blocked' in running) return running;

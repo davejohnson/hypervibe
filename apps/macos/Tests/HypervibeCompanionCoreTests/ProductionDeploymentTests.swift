@@ -6,26 +6,22 @@ import Testing
 @Suite
 struct ProductionDeploymentTests {
     @Test
-    func productionTargetUsesPromotionIntentAsWellAsConventionalName() {
-        let promoted = EnvironmentSnapshot(
-            name: "live",
-            specRevision: 1,
-            resources: [],
-            deployment: DeploymentConfiguration(
-                strategy: "branch",
-                promoteFrom: "staging"
-            ),
-            observation: nil
-        )
-        let ordinary = EnvironmentSnapshot(
-            name: "preview",
-            specRevision: 1,
-            resources: [],
-            observation: nil
-        )
-
-        #expect(promoted.isProductionTarget)
-        #expect(!ordinary.isProductionTarget)
+    func productionTargetsComeFromTheSpecAndOlderCachesKeepTheirRoleUnknown() throws {
+        let data = Data(#"""
+        {"ok":true,"data":{"project":{"name":"sample"},"revision":7,"spec":{
+          "primaryEnvironment":"blue",
+          "environments":{
+            "blue":{"production":true,"hosting":{"provider":"gcp"}},
+            "product-review":{"production":false,"hosting":{"provider":"gcp"},"deploy":{"strategy":"manual","promoteFrom":"blue"}},
+            "production":{"hosting":{"provider":"gcp"}}
+          }}}}
+        """#.utf8)
+        let environments = try HypervibeResponseMapper.decodeTopology(data).environments
+        #expect(environments.filter(\.isProductionTarget).map(\.name) == ["blue"])
+        let cached = try JSONDecoder().decode(EnvironmentSnapshot.self, from: Data(
+            #"{"name":"production","specRevision":1,"resources":[],"deploymentKnown":true}"#.utf8
+        ))
+        #expect(!cached.isProductionTarget)
     }
 
     @Test
@@ -53,6 +49,26 @@ struct ProductionDeploymentTests {
         )
 
         #expect(preparation.suggestedDefinitionID() == nil)
+    }
+
+    @Test
+    func aSimilarEnvironmentWorkflowCannotBeSuggestedOrLoseItsEnvironmentInput() throws {
+        let preview = CIDefinitionSummary(
+            id: "102", name: "Deploy production preview", path: ".github/workflows/deploy-production-preview.yml", state: "active"
+        )
+        let release = ProductionDeploymentPreparation(
+            mechanism: .managedCI, environment: "production", specRevision: 2, branch: "main", definitions: [preview]
+        )
+        #expect(release.eligibleDefinitions.isEmpty)
+        #expect(!preview.isExplicitlyScoped(to: "production"))
+    }
+
+    @Test
+    func generatedWorkflowUsesTheRecordedHostingProviderAndExactEnvironment() {
+        let definition = CIDefinitionSummary(id: "12", name: "Deploy app", path: ".github/workflows/deploy-gcp-blue.yml", state: "active")
+        #expect(definition.isExplicitlyScoped(to: "blue", hostingProvider: "gcp"))
+        #expect(!definition.isExplicitlyScoped(to: "blue", hostingProvider: "aws"))
+        #expect(!definition.isExplicitlyScoped(to: "blu", hostingProvider: "gcp"))
     }
 
     @Test

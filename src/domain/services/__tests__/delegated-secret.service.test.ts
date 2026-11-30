@@ -138,8 +138,10 @@ describe('delegated-secret.service', () => {
         ci: { provider: 'github-actions' },
       },
     });
-    expect(delegatedGitHubSecretsForEnvironment(fallback, 'production').map(([name]) => name))
-      .toEqual(['NODE_AUTH_TOKEN']);
+    expect(delegatedGitHubSecretsForEnvironment(fallback, 'production')).toEqual([]);
+    expect(delegatedGitHubSecretsForEnvironment(fallback, 'staging')).toEqual([]);
+    expect(delegatedGitHubSecretsForEnvironment({ ...fallback, primaryEnvironment: 'production' }, 'production')
+      .map(([name]) => name)).toEqual(['NODE_AUTH_TOKEN']);
   });
 
   it('plans a first-time missing random secret without user input or confirmation', () => {

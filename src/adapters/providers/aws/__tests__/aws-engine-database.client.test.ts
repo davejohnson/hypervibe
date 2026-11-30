@@ -14,10 +14,18 @@ vi.mock('@aws-sdk/client-rds', async (original) => ({ ...(await original<object>
 vi.mock('@aws-sdk/client-ssm', async (original) => ({ ...(await original<object>()), SSMClient: class { async send(command: { input: Record<string, unknown> }) { if ('WithDecryption' in command.input) return { Parameter: { Name: command.input.Name, Value: existingUrl } }; ssmWrites.push(command.input); return {}; } destroy() {} } }));
 vi.mock('@aws-sdk/client-secrets-manager', async (original) => ({ ...(await original<object>()), SecretsManagerClient: class { async send(command: { input: Record<string, unknown> }) { if ('SecretString' in command.input) { secretWrites.push(command.input); return { ARN: credentialArn, VersionId: 'current' }; } return { ARN: credentialArn, Name: 'hypervibe/env/database-query', Tags: [{ Key: 'managed-by', Value: 'hypervibe' }, { Key: 'hv-environment', Value: 'env' }], VersionIdsToStages: { current: ['AWSCURRENT'] } }; } destroy() {} } }));
 
-const { clusterSnapshotState, dropAuroraEnvironmentDatabase, ensureDatabaseLogin } = await import('../aws-engine.client.js');
+const { describeDatabaseCluster, clusterSnapshotState, dropAuroraEnvironmentDatabase, ensureDatabaseLogin } = await import('../aws-engine.client.js');
 const access = { region: 'us-west-2', credentials: { accessKeyId: 'a', secretAccessKey: 'b', sessionToken: 'c' } };
 const database = { name: 'app_demo', owner: 'app_demo_owner', waker: 'app_demo_waker' };
 const cluster = { clusterArn: 'arn:aws:rds:us-west-2:111122223333:cluster:hv-app-shared-postgres', masterSecretArn: 'arn:secret' };
+
+it('accepts only the reviewed Aurora owner tag before using its administrator credential', async () => {
+  const row = { DBClusterIdentifier: 'hv-app-shared-postgres', DBClusterArn: cluster.clusterArn, Engine: 'aurora-postgresql',
+    MasterUserSecret: { SecretArn: cluster.masterSecretArn }, TagList: [{ Key: 'managed-by', Value: 'hypervibe' }, { Key: 'hv-environment', Value: 'shared-testing' }] };
+  rdsReply = async () => ({ DBClusters: [row] });
+  expect(await describeDatabaseCluster(access, row.DBClusterIdentifier, 'dedicated-environment')).toEqual({});
+  expect(await describeDatabaseCluster(access, row.DBClusterIdentifier, 'shared-testing')).toMatchObject({clusterArn: cluster.clusterArn, secretArn: cluster.masterSecretArn});
+});
 
 describe('testing environments on the shared Aurora cluster', () => {
   beforeEach(() => { statements.length = 0; ssmWrites.length = 0; secretWrites.length = 0; existingUrl = 'postgresql://app_demo_owner:private-existing-password@db.example:5432/app_demo?sslmode=require'; });

@@ -20,7 +20,7 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  * RDS itself, so no secret ever enters engine state.
  */
 export interface AwsEngineInput {
-  recoveryCopy?: DatabaseRecoverySource;
+  recoveryCopy?: DatabaseRecoverySource & { environmentTag?: string };
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
   payerBudget?: boolean;
@@ -37,7 +37,7 @@ export interface AwsEngineInput {
   environmentId: string;
   /** SSM path holding this environment's runtime secrets, e.g. `/hypervibe/<env-id>/`. */
   parameterPath: string;
-  /** The environment's own database on the project's shared testing cluster. */
+  /** The environment's own database on its selected Aurora cluster. */
   database?: AwsEnvironmentDatabaseInput;
   storage?: Array<{ name: string; bucket: string; versioning?: boolean; browserUploads?: boolean; autoTiering?: boolean }>;
   /** Web services on Fargate; public ones get an HTTPS address through ECS Express Mode. */
@@ -114,14 +114,16 @@ export interface AwsWebServiceInput extends AwsTaskInput {
 }
 
 export interface AwsEnvironmentDatabaseInput {
-  /** The shared cluster's ARN (deterministic, so it can be named before the cluster exists). */
+  dedicated?: true;
+  /** The selected cluster's ARN (deterministic, so it can be named before the cluster exists). */
   clusterArn: string;
   /** This environment's database on it. */
   name: string;
 }
 
-/** The project's testing cluster: one Aurora Serverless cluster that every testing environment has its own database on. */
+/** One Aurora Serverless cluster, either dedicated to an environment or shared by app tenants. */
 export interface AwsSharedInput {
+  placement?: 'app' | 'dedicated';
   accountId: string;
   region: string;
   /** Prefix of the shared resources, e.g. `hv-billforge-shared`. */
@@ -360,7 +362,7 @@ export function awsSharedClusterArn(input: Pick<AwsSharedInput, 'accountId' | 'r
 }
 
 /**
- * The project's shared testing cluster, in its own state so each testing
+ * An Aurora cluster, in its own state so each
  * environment adds only a database and logins (seconds, not a new cluster).
  * Aurora Serverless v2 with no public address: only workloads in the same network can connect (see docs/opentofu-engine-aws.md).
  */
@@ -370,7 +372,7 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
   const version = input.database.engineVersion;
   if (!/^\d+\.\d+$/.test(version)) throw new Error(`Aurora PostgreSQL version ${version} is invalid.`);
   const major = version.split('.')[0];
-  const mapping: EngineResourceMapping = { actionId: 'shared:database', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
+  const mapping: EngineResourceMapping = { actionId: input.placement === 'dedicated' ? 'database:cluster' : 'shared:database', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
     costAttributes: ['serverlessv2_scaling_configuration.*.min_capacity', 'serverlessv2_scaling_configuration.*.max_capacity',
       'serverlessv2_scaling_configuration.*.seconds_until_auto_pause', 'instance_class'] };
   for (const address of ['aws_rds_cluster.postgres', 'aws_rds_cluster_instance.postgres', 'aws_rds_cluster_parameter_group.postgres', 'aws_db_subnet_group.postgres', 'aws_security_group.postgres']) {
@@ -387,7 +389,7 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
       aws_rds_cluster_parameter_group: { postgres: { name: `${input.prefix}-postgres`, family: `aurora-postgresql${major}`,
         ...(input.database.tlsRequiredByDefault ? {} : { parameter: [{ name: 'rds.force_ssl', value: '1' }] }) } },
       aws_rds_cluster: { postgres: {
-        // No initial database: each testing environment gets its own.
+        // No initial database: each tenant gets its own.
         cluster_identifier: `${input.prefix}-postgres`, engine: 'aurora-postgresql', engine_mode: 'provisioned', engine_version: version,
         master_username: 'hvadmin',
         // RDS keeps the master password in Secrets Manager; it never enters engine state.

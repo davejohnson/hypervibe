@@ -1,4 +1,4 @@
-import { isProductionEnvironment } from '../domain/spec/production-environment.js';
+import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import YAML from 'yaml';
 import { engineCiDeploysPush, parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import { writeReleaseWorkflow } from './infrastructure-engine-ci.js';
@@ -15,7 +15,7 @@ export function isEngineCiReceiptProducer(value: unknown, workflow: string): boo
   if (!version) return false;
   const binding = parseEngineCiBinding(value);
   return workflow === renderEngineCiWorkflow(binding, version)
-    || binding.production === undefined && binding.autoDeploy === undefined && workflow === renderPinnedRunner(binding, version, false);
+    || binding.production === undefined && workflow === renderPinnedRunner(binding, version, false);
 }
 
 function renderPinnedRunner(value: unknown, version: string, provideSourceToken: boolean): string {
@@ -34,7 +34,7 @@ function renderPinnedRunner(value: unknown, version: string, provideSourceToken:
         { uses: 'actions/checkout@v7', with: { 'persist-credentials': false } },
         { uses: 'actions/setup-node@v6', with: { 'node-version': '22' } },
         { name: 'Install the pinned Hypervibe release runner', run: `npm install --prefix "$RUNNER_TEMP/hypervibe-ci" --no-audit --no-fund @hypervibe/hypervibe@${version}` },
-        { name: 'Release the applied environment', ...(provideSourceToken && isProductionEnvironment(binding.environmentName, binding.production)
+        { name: 'Release the applied environment', ...(provideSourceToken && requiresPublishedSource(binding.production)
           ? {env: {GITHUB_TOKEN: '${{ github.token }}'}} : {}), run: 'node --input-type=module -e \'const {pathToFileURL}=await import("node:url"); const m=await import(pathToFileURL(process.env.RUNNER_TEMP+"/hypervibe-ci/node_modules/@hypervibe/hypervibe/dist/ci/engine-release.js").href); await m.runEngineCiReleaseFromProcess();\'' },
         { name: 'Save release evidence', if: 'always()', uses: 'actions/upload-artifact@v7', with: { name: `hypervibe-release-${binding.environmentName}`, path: '${{ runner.temp }}/hypervibe-release.json', 'if-no-files-found': 'warn', 'retention-days': 14 } },
       ],

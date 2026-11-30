@@ -37,10 +37,10 @@ limits:
   current infrastructure cutover and does not prove the complete journey.
 - [AWS](docs/opentofu-engine-aws.md) records a live guided launch of a testing
   environment with existing access, plus earlier deployments and teardown.
-  Production-profile databases, CI releases, data copy and custom domains remain gaps.
+  Dedicated Aurora and branch releases have offline coverage. Data copy and fresh custom domains remain gaps.
 - [Azure](docs/opentofu-engine-azure.md) records a live guided launch of a testing
-  environment with existing access, followed by teardown. Production, CI releases,
-  migration and custom domains remain gaps; repository Dockerfiles requiring
+  environment with existing access, followed by teardown. Dedicated PostgreSQL and
+  branch releases have offline coverage. Data copy and fresh custom domains remain gaps; repository Dockerfiles requiring
   BuildKit are unsupported.
 
 Local and provider-contract checks do not establish a live deployment. The linked

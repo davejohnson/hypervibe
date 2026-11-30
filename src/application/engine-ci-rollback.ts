@@ -36,7 +36,10 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const bound = gcpBindings.parse(envelope.environments[name]?.platformBindings);
     if (envelope.project !== spec.project || bound.engine.ci.repository.toLowerCase() !== repository.toLowerCase()) throw new Error('Different source repository.');
     const config = gcpBoundRelease(spec, name, bound, { gcpProjectId: bound.projectId, region: bound.environmentId }, bound.engine.ci);
-    if ('blocked' in config || input.workflow !== renderReleaseWorkflow(config)) throw new Error('The producing Google Cloud workflow is not recognized.');
+    if ('blocked' in config || !(input.workflow === renderReleaseWorkflow(config)
+      || config.production === undefined && input.workflow === renderReleaseWorkflow({ ...config, production: false }))) {
+      throw new Error('The producing Google Cloud workflow is not recognized.');
+    }
     for (const w of config.services) expected.set(w.name, { resource: `projects/${bound.projectId}/locations/${bound.environmentId}/${w.kind}/${w.resource}`, registry: w.image, resourceUid: bound.services[w.name]?.resourceUid });
   } else {
     const admitted = admitEngineCiRelease({ ...input, environmentName: name, ref: 'refs/heads/' + branch });
