@@ -22,7 +22,7 @@ import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
 import { backupPolicyAttempts, mergeBackupPolicyAttempts } from '../services/backup-policy-attempts.js';
 import { projectRecoveryDatabases, recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
-import { taskDefinitionIdentity } from '../../adapters/providers/aws/aws-task-identity.js';
+import { taskDefinitionIdentity } from './aws-task-definition.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 
 // Bindings are the inverse of the spec's source-of-truth contract: the DB
