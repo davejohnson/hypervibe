@@ -141,6 +141,7 @@ export function proposeTargetEnvironment(source: EnvironmentSpec, options: { reg
     }
   }
   const target: Record<string, unknown> = {
+    ...(source.production !== undefined && { production: source.production }),
     hosting: { provider: 'cloudrun', region: options.region ?? 'us-central1', ...(options.gcpProjectId ? { gcpProjectId: options.gcpProjectId } : {}) },
     services: Object.fromEntries(Object.entries(source.services).map(([name, service]) => [name, {
       workloadKind: service.workloadKind,
@@ -369,7 +370,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if ('blocked' in source) return { status: 'blocked', message: source.blocked };
   let { specResult } = source;
   const { sourceEnvironment } = source;
-  const sourceSpec = specResult.spec.environments[params.from]!;
+  const source = specResult.spec.environments[params.from]!;
+  const sourceSpec = { ...source, production: isProductionEnvironment(params.from, source.production) };
   const declaredTarget = specResult.spec.environments[params.to];
   // Copy, verification and cutover all identify a database by its server; two databases on one server look the same to them.
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.
@@ -424,7 +426,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // 1. Target: proposed from the source when it does not exist yet.
   if (!specResult.spec.environments[params.to]) {
     const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId });
-    specResult = store.merge(params.project, { environments: { [params.to]: { ...proposed, production: isProductionEnvironment(params.from, sourceSpec.production) } } });
+    specResult = store.merge(params.project, { environments: { [params.to]: proposed } });
   }
   const pendingTransfer = lease.pending();
   let sourcePlanApproval = false;
