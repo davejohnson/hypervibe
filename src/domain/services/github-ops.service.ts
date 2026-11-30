@@ -1,4 +1,5 @@
 import { iosReleaseAttemptRuntimeBase64 } from './ios-release-attempt.js';
+import { productionReleaseSourceStep } from './production-release-source.js';
 import { releaseSourceRuntimeBase64 } from './github-release-source.js';
 import { iosBuildContractFingerprint } from './ios-release-evidence.js';
 import { API_RELEASE_WORKFLOW_RENDERER_REVISION, buildApiReleaseWorkflowSteps } from './api-release-workflow.js';
@@ -80,7 +81,7 @@ export function githubActionsWorkflowInputHash(params: {
   target: BranchDeployTarget;
   migration: { includeStep: boolean; command?: string };
   ios?: IosSpec;
-}): string {
+}, productionSourceRevision: 0 | 1 = 1): string {
   const target = { ...params.target };
   delete target.providerImageUris;
   delete target.programFingerprint;
@@ -97,6 +98,7 @@ export function githubActionsWorkflowInputHash(params: {
   return canonicalJsonSha256({
     version: 1,
     rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
+    ...(target.kind === 'production' && productionSourceRevision === 1 ? { productionSourceRevision } : {}),
     ...(providerRendererRevision !== undefined ? { providerRendererRevision } : {}),
     provider: params.provider,
     target,
@@ -139,7 +141,7 @@ export function githubActionsServerProgramFingerprint(params: {
   });
 }
 
-export function resolveBranchDeployTargets(project: Project): {
+export function resolveBranchDeployTargets(project: Project, previousStagingPromotionFor?: string): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -148,7 +150,7 @@ export function resolveBranchDeployTargets(project: Project): {
   const specRow = projectSpecRepo.findLatest(project.id);
   const parsedSpec = specRow ? projectSpecSchema.safeParse(specRow.document) : null;
   if (parsedSpec?.success) {
-    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data);
+    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, previousStagingPromotionFor);
     const byEnvironment = new Map(resolved.targets.map((target) => [target.environmentName, target]));
     const resolving = new Set<string>();
     const resolveProgram = (target: BranchDeployTarget): string => {
@@ -178,7 +180,7 @@ export function resolveBranchDeployTargets(project: Project): {
   throw new Error(`Managed CI for project "${project.name}" requires a valid reviewed project spec.`);
 }
 
-function buildMigrationStep(command: string, runtime: ProjectRuntime): string {
+function buildMigrationStep(command: string, runtime: ProjectRuntime, target: BranchDeployTarget): string {
   // Migrations run app tooling (prisma, node scripts), so the runner needs
   // dependencies installed — the deploy steps that follow build a container
   // image and never run npm ci on the runner themselves.
@@ -203,7 +205,7 @@ function buildMigrationStep(command: string, runtime: ProjectRuntime): string {
         if: steps.deploy.outputs.operation != 'rollback'
         run: ${installCommand}`;
   return `${setup}
-      - name: Run migrations
+${target.kind === 'production' ? productionReleaseSourceStep('Recheck production branch before migrations', target.branch, true) : ''}      - name: Run migrations
         if: steps.deploy.outputs.operation != 'rollback'
         run: ${command}
         env:
@@ -1045,7 +1047,7 @@ export function buildBranchDeployWorkflow(
     );
   }
   const migrationStep = migration.includeStep && migration.command && target.runtime
-    ? buildMigrationStep(migration.command, target.runtime)
+    ? buildMigrationStep(migration.command, target.runtime, target)
     : '';
   const deployBlock = buildProviderDeploySteps(provider, target);
   const immutableRollback = Boolean(deployBlock.releaseImageUri);
@@ -1144,7 +1146,7 @@ ${permissionsBlock.trimEnd()}
             core.setOutput('sha', sha);
             core.setOutput('operation', operation);
             core.info((operation === 'rollback' ? 'Restoring' : 'Deploying') + ' commit ' + sha);
-${buildReleaseEvidenceRuntimeStep()}      - name: Verify rollback release evidence
+${target.kind === 'production' ? productionReleaseSourceStep('Verify production branch head', target.branch, true) : ''}${buildReleaseEvidenceRuntimeStep()}      - name: Verify rollback release evidence
         if: steps.deploy.outputs.operation == 'rollback'
         uses: actions/github-script@v9
         env:
