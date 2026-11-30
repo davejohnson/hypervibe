@@ -175,6 +175,14 @@ Project context selects the command's repository; it does not widen a connection
 durable scope. Keep control-plane inputs out of runtime dotenv projection and
 preserve the [reserved runtime namespace](../reserved-runtime-env.md).
 
+A Stripe key scoped to the selected payment connection identifies its own live
+or sandbox mode. If the connection is shared or supplies both keys, read
+`payments.stripe.mode` or the mode recorded with the environment's existing
+catalog and webhook bindings. A conflicting selection stops planning and apply.
+Old shared connections without a recorded mode need that setting before the
+next payment change. Treat a declared hosted environment named `local` like
+other environments when checking secret and ordinary variable coverage.
+
 The existing Stripe Projects credential source is read-only. It may inspect the
 active environment's redacted metadata and select declared keys from an existing,
 owner-only regular file inside the linked repository. Ambiguous configurations,

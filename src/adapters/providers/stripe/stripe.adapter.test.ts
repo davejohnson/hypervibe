@@ -93,6 +93,17 @@ describe('StripeAdapter observation semantics', () => {
     });
   });
 
+  it('verifies the same configured keys for every connection scope', async () => {
+    const stripe = new StripeAdapter();
+    stripe.connect({ sandboxSecretKey: 'rk_test_example', liveSecretKey: 'rk_live_example' });
+    const fetch = vi.fn(async () => Response.json({ id: 'acct_example' }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(stripe.verify('sandbox')).resolves.toMatchObject({ success: true });
+    expect(fetch.mock.calls).toHaveLength(2);
+    expect(fetch).toHaveBeenCalledWith('https://api.stripe.com/v1/account',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer rk_live_example' }) }));
+  });
+
   it('enumerates timeout failures at the Stripe boundary', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => {
       throw new DOMException('timed out', 'TimeoutError');

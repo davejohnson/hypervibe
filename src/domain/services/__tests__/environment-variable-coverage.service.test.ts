@@ -28,7 +28,7 @@ describe('environmentVariableCoverage', () => {
     }
   );
 
-  it('requires new ordinary keys in every non-local environment with matching services', () => {
+  it('requires new ordinary keys in every declared environment with matching services', () => {
     const report = environmentVariableCoverage(spec({
       environments: {
         staging: { hosting: { provider: 'railway' }, services: web, envVars: {} },
@@ -102,7 +102,18 @@ describe('environmentVariableCoverage', () => {
     ]);
   });
 
-  it('does not couple local or unrelated-service environments', () => {
+  it('keeps the secret boundary for a hosted environment named local', () => {
+    const report = environmentVariableCoverage(spec({
+      secrets: { TOKEN: { principal: 'github:operator', environments: ['local'] } },
+      environments: {
+        local: { hosting: { provider: 'railway' }, services: web },
+        blue: { hosting: { provider: 'railway' }, services: web, envVars: { TOKEN: 'ordinary' } },
+      },
+    }));
+    expect(report.issues).toEqual([expect.objectContaining({ reason: 'mixed_secret_boundary', key: 'TOKEN' })]);
+  });
+
+  it('treats local as a declared hosted environment and skips unrelated services', () => {
     const report = environmentVariableCoverage(spec({
       environments: {
         local: { hosting: { provider: 'railway' }, services: web, envVars: {} },
@@ -115,6 +126,6 @@ describe('environmentVariableCoverage', () => {
       },
     }));
 
-    expect(report).toEqual({ complete: true, issues: [] });
+    expect(report.issues).toEqual([expect.objectContaining({ environment: 'local', key: 'WEB_ONLY' })]);
   });
 });
