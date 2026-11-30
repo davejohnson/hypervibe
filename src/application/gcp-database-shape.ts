@@ -2,9 +2,8 @@ import { environmentProfile } from '../domain/services/infrastructure-engine-sel
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 
 /**
- * What a Google Cloud database looks like for an environment. Production and
- * staging share one shape (dedicated cores, deletion protection, two weeks of
- * backups on creation); every other environment gets the cheapest instance.
+ * New declarations record their capacity and protection in the spec. Older
+ * declarations retain the original interpretation of their omitted fields.
  * Existing native backup policy and PITR are preserved by the engine lifecycle.
  *
  * Prices are Cloud SQL Enterprise list prices for the instance alone in a US
@@ -21,20 +20,20 @@ export interface GcpDatabaseShape {
 }
 
 const SIZES = {
+  micro: { tier: 'db-f1-micro', label: 'shared CPU, 0.6 GB', monthlyUsd: 10 },
   small: { tier: 'db-custom-1-3840', label: '1 vCPU, 3.75 GB', monthlyUsd: 50 },
   medium: { tier: 'db-custom-2-7680', label: '2 vCPU, 7.5 GB', monthlyUsd: 100 },
   large: { tier: 'db-custom-4-15360', label: '4 vCPU, 15 GB', monthlyUsd: 200 },
 } as const;
-const SHARED = { tier: 'db-f1-micro', label: 'shared CPU, 0.6 GB', monthlyUsd: 10 } as const;
 
 /** The cheapest instance Google offers, with the same list price the plan quotes for it elsewhere. */
 export function gcpSmallestDatabaseSize(): { tier: string; label: string; monthlyUsd: number } {
-  return SHARED;
+  return SIZES.micro;
 }
 
 export function gcpDatabaseShape(environmentName: string, database: NonNullable<EnvironmentSpec['database']>): GcpDatabaseShape {
   const production = environmentProfile(environmentName) === 'production';
-  const size = database.size ? SIZES[database.size] : production ? SIZES.small : SHARED;
+  const size = database.size ? SIZES[database.size] : production ? SIZES.small : SIZES.micro;
   const deletionProtection = database.deletionProtection ?? production;
   const retainedBackups = production ? 14 : 7;
   const transactionLogDays = 7;

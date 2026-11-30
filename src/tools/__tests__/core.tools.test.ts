@@ -218,6 +218,76 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('records explicit defaults for new standalone Cloud SQL databases while preserving existing databases', async () => {
+    const t = await makeClient();
+    const name = 'database-settings';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'cloudrun' });
+      const gcp = { hosting: { provider: 'cloudrun' } };
+      new SpecStore().replace(project, { version: 1, project: name, environments: {
+        staging: { ...gcp, database: {} }, existing: gcp, retained: gcp,
+      } });
+      new EnvironmentRepository().create({ projectId: project.id, name: 'retained', platformBindings: {
+        engine: { kind: 'opentofu', database: { instanceName: 'existing-cloudsql' } },
+      } });
+      const result = await t.call('hv_spec', { project: name, spec: { environments: {
+        existing: { database: {} }, retained: { database: {} }, production: { ...gcp, database: {} }, sandbox: { ...gcp, database: {} },
+        custom: { ...gcp, database: { size: 'large', deletionProtection: false } },
+        shared: { ...gcp, database: { placement: 'app' } },
+        aws: { hosting: { provider: 'aws' }, database: {} }, azure: { hosting: { provider: 'azure' }, database: {} },
+      } } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec.environments;
+      for (const target of ['existing', 'production', 'sandbox']) {
+        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true });
+      }
+      expect(saved.custom.database).toMatchObject({ size: 'large', deletionProtection: false });
+      for (const target of ['staging', 'retained', 'shared', 'aws', 'azure']) {
+        expect(saved[target].database).not.toHaveProperty('size');
+        expect(saved[target].database).not.toHaveProperty('deletionProtection');
+      }
+      const moved = await t.call('hv_spec', { project: name, spec: { environments: {
+        sandbox: { database: { placement: 'app', size: null, deletionProtection: null } },
+      } } });
+      expect(moved.ok, JSON.stringify(moved)).toBe(true);
+      const movedDatabase = (await t.call('hv_spec', { project: name })).data.spec.environments.sandbox.database;
+      expect(movedDatabase.placement).toBe('app');
+      expect(movedDatabase).not.toHaveProperty('size');
+      expect(movedDatabase).not.toHaveProperty('deletionProtection');
+    } finally { await t.close(); }
+  });
+
+  it('keeps the Cloud SQL instance recorded in a checkout when its spec declaration is restored', async () => {
+    const oldCwd = process.cwd();
+    const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'hv-restored-db-')));
+    const name = 'restore-bound-instance';
+    const t = await makeClient();
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/apps/' + name + '.git'], { cwd: root });
+      mkdirSync(path.join(root, '.hypervibe'));
+      writeFileSync(path.join(root, '.hypervibe', 'bindings.json'), JSON.stringify({ version: 1, project: name,
+        environments: { production: { platformBindings: { engine: { kind: 'opentofu', database: { instanceName: 'existing-cloudsql' } } } } },
+      }));
+      process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
+      process.chdir(root);
+      const gcp = { hosting: { provider: 'cloudrun' }, database: {} };
+      const result = await t.call('hv_spec', { project: name, spec: { environments: { production: gcp, new: gcp } } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const { environments } = JSON.parse(readFileSync(path.join(root, '.hypervibe', 'spec.json'), 'utf8'));
+      expect(environments.production.database).not.toHaveProperty('size');
+      expect(environments.production.database).not.toHaveProperty('deletionProtection');
+      expect(environments.new.database).toMatchObject({ size: 'micro', deletionProtection: true });
+    } finally {
+      process.chdir(oldCwd);
+      if (oldDisable === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+      else process.env.HYPERVIBE_DISABLE_REPO_SPEC = oldDisable;
+      await t.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('persists native backups and source-aware monitoring on a fresh cloud project and respects later exclusions', async () => {
     const t = await makeClient();
     const name = 'first-cloud-care';

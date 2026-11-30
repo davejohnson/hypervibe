@@ -1,5 +1,8 @@
 import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js';
 
+/** Applied on a new declaration, independently of the environment's name. */
+export const newCloudSqlSettings = { size: 'micro', deletionProtection: true } as const;
+
 export function nativeDatabaseProvider(host: string): string | undefined {
   const matches = Object.entries(nativeDatabaseConnectivity).filter(([, connectivity]) =>
     connectivity.compatibleHostingProviders.includes(host));

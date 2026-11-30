@@ -1,4 +1,6 @@
 import { commandEnvironment } from '../application/command-environment.js';
+import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
+import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -587,8 +589,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
           ? careCheckout : null;
         const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
+        const previousEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
         if (parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)) {
-          const previousEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
           const existing = Object.values(previousEnvironments);
           for (const [name, { hosting }] of Object.entries(candidateSpec.environments)) {
             if (previousEnvironments[name] || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
@@ -597,6 +599,17 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               hosting.managementState ??= 'project';
             }
           }
+        }
+        // An existing project has already imported its repository bindings during resolution.
+        // A new local project can still have retained infrastructure in the checkout.
+        for (const [name, { hosting, database }] of Object.entries(candidateSpec.environments)) {
+          if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql' || database.placement === 'app'
+            || previousEnvironments[name]?.database) continue;
+          const bindings = project ? ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings
+            : careRoot ? readRepoBindingsFile(projectName, careRoot)?.document.environments[name]?.platformBindings : undefined;
+          if (asRecord(bindings?.engine)?.database) continue;
+          database.size ??= newCloudSqlSettings.size;
+          database.deletionProtection ??= newCloudSqlSettings.deletionProtection;
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };

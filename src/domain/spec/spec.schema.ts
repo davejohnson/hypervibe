@@ -299,13 +299,13 @@ export const databaseSpecSchema = z.object({
   /** OpenTofu-managed databases: PostgreSQL major version (default 16). Never lower than a migration source. */
   version: z.number().int().min(13).max(18).optional(),
   /**
-   * Dedicated capacity: small (1 vCPU), medium (2) or large (4). Omitted, production
-   * and staging get small and other environments the cheapest shared instance.
+   * Cloud SQL capacity: micro uses shared CPU, small has one dedicated vCPU, medium two and large four.
+   * New standalone databases record micro unless the owner selects a size.
    */
-  size: z.enum(['small', 'medium', 'large']).optional(),
+  size: z.enum(['micro', 'small', 'medium', 'large']).optional(),
   /**
    * Refuse to delete the database until this is turned off in its own reviewed
-   * change. On by default for production and staging.
+   * change. New standalone Cloud SQL declarations record this as enabled.
    */
   deletionProtection: z.boolean().optional(),
   /**

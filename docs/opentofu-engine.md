@@ -998,8 +998,9 @@ copy job. Again the next round is read from what exists:
    really does (as Google reports it; one not created yet gets version 16), or if
    it uses any extension beyond `plpgsql`. What the spec cannot have on the
    shared server (`size`, `version`, `deletionProtection: true`, a worker that
-   counts pending work) is refused where specs are checked, as for any
-   environment there. Then the shared server is created if the app has none
+   counts pending work) is refused where specs are checked. Move a newly
+   defaulted database with `{"database":{"placement":"app","size":null,"deletionProtection":null}}`
+   in its environment’s `hv_spec` patch. Then the shared server is created if the app has none
    (billable, confirmed) and the environment's database and logins are made on
    it. The new login is stored as a new version of the environment's one
    connection secret; services stay on their own server, pinned to the version
@@ -1011,7 +1012,7 @@ copy job. Again the next round is read from what exists:
    and the next plan finishes whatever is left.
 3. **Clean up**: the own server is deleted only when workloads are positively
    seen on the shared database (the same rule as the other direction). A
-   server with deletion protection on (production's default) takes two plans:
+   server with deletion protection on takes two plans:
    one turns the protection off, the next deletes the server, confirmed. The
    deletion waits for a step of its own that looks at the workloads once more
    when the plan is applied. (The engine's own check that no service changed
