@@ -47,13 +47,8 @@ export interface StepMetadata {
 
 export interface ReviewedServerPlan { planId: string; state: EngineStateIdentity; segment: EngineActionSegment }
 
-/**
- * Connections one environment's database may hold open. The smallest server
- * accepts few in total (25 on Google's smallest tier, per its documentation;
- * not measured here), so production gets most of them and each other
- * environment a handful: a test environment cannot use up production's.
- */
-export const CONNECTION_LIMITS = { production: 15, other: 5 } as const;
+/** New tenants each get a bounded share of the server’s connections. */
+export const DEFAULT_CONNECTION_LIMIT = 5;
 
 const usableTenantId = (id: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id);
 
@@ -270,7 +265,8 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
         throw blocked(`${name}'s database (${identity.names.database}) is recorded but is no longer on the app's shared database server. Hypervibe will not put an empty database in its place.`);
       }
       // A new database is made only when the server itself says none exists and none was ever finished for this environment.
-      await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? CONNECTION_LIMITS.other, allocate: recorded !== 'finished' && seen.database === 'absent' });
+      await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? DEFAULT_CONNECTION_LIMIT,
+        preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' });
       const current = await credential();
       if (current.ready) {
         context.record(recordOf(context, identity, { activeLogin: current.login! }));

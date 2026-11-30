@@ -65,7 +65,7 @@ describe('production source', () => {
   function fixture() {
     const { current, stale } = repositories(0);
     const spec = specOf('app', ['web']);
-    writeFileSync(path.join(current, '.hypervibe/spec.json'), JSON.stringify({ ...spec, environments: { ...spec.environments, production: spec.environments.staging } }));
+    writeFileSync(path.join(current, '.hypervibe/spec.json'), JSON.stringify({ ...spec, environments: { staging: { ...spec.environments.staging, production: false }, production: { ...spec.environments.staging, production: true } } }));
     git(current, 'commit', '-qam', 'Production'); git(current, 'push', '-q');
     git(stale, 'pull', '-q'); process.chdir(stale);
     const ctx = createCommandContext();

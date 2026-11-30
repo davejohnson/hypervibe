@@ -133,7 +133,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       if (cleanupOnly && !(existsSync(journalFile) && existsSync(baselineFile))) throw new Error('Cleanup-only requires the existing fixture journal and baseline.');
       mkdirSync(workspace, { recursive: true, mode: 0o700 });
       const existingJournal = existsSync(journalFile) ? readFixtureJournal(journalFile) : undefined;
-      // Short and never "prod" or "stag": the engines pick the cheap testing shape from the name.
+      // The fixture saves its testing purpose and placement. The journal retains its environment name for cleanup.
       const environmentName = existingJournal?.environment ?? `fx-${randomUUID().replaceAll('-', '').slice(0, 8)}`;
       const journal: FixtureJournal = existingJournal ?? { version: 1, profile: profile.id, project: projectName, environment: environmentName, phase: 'prepared', resources: [],
         checks: { created: false, noop: false, updated: false, absent: false } };

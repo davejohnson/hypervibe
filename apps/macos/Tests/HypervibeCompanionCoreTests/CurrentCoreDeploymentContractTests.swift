@@ -49,11 +49,17 @@ struct CurrentCoreDeploymentContractTests {
         #expect(liveRoute.branch == "live")
 
         // No deploy settings declared: a direct deploy, and known to be one.
-        let direct = try environment("production-eu")
+        let direct = try environment("blue")
+        #expect(direct.isPrimary)
+        #expect(direct.production == true)
         #expect(direct.deployment == nil)
         #expect(try await client.prepareProductionDeployment(project: project, environment: direct).mechanism == .direct)
 
-        // Staging is not a promotion target.
+        // A preview remains a preview regardless of its label.
+        #expect(try environment("product-review").production == false)
+        await #expect(throws: HypervibeClientError.self) {
+            try await client.prepareProductionDeployment(project: project, environment: try environment("product-review"))
+        }
         await #expect(throws: HypervibeClientError.self) {
             try await client.prepareProductionDeployment(project: project, environment: try environment("staging"))
         }

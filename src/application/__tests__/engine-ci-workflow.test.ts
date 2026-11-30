@@ -7,7 +7,7 @@ import { renderReleaseWorkflow, writeReleaseWorkflow } from '../infrastructure-e
 
 describe('keyless release workflow', () => {
   const workflow = renderReleaseWorkflow({
-    environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+    environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
     provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
     releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com',
     services: [
@@ -108,7 +108,7 @@ describe('keyless release workflow', () => {
   // #557: only a service whose health path was declared gets the strict rule in its release step.
   it('marks the release step strict only when the service asks for it', () => {
     const steps = YAML.parse(renderReleaseWorkflow({
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com',
       services: [
         { name: 'web', resource: 'web-abc', healthPath: '/health', strictHealth: true, image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web' },
@@ -122,7 +122,7 @@ describe('keyless release workflow', () => {
 
   it('mounts a declared package token into each build from the repository secret of the same name', () => {
     const withToken = YAML.parse(renderReleaseWorkflow({
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com', packageTokenSecret: 'NODE_AUTH_TOKEN',
       services: [{ name: 'web', resource: 'web-abc', image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web' }],
     }));
@@ -133,7 +133,7 @@ describe('keyless release workflow', () => {
 
   it('runs the migration job on the new image, and waits for it, before any service is released', () => {
     const withMigrations = YAML.parse(renderReleaseWorkflow({
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com', releaseCommand: { job: 'release-command-abc', service: 'web' },
       services: [
         { name: 'web', resource: 'web-abc', image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web' },
@@ -172,7 +172,7 @@ describe('keyless release workflow', () => {
   // #543: spec values become shell source in steps that hold the release token.
   describe('values that reach the release shell', () => {
     const base = {
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
       provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com',
     };

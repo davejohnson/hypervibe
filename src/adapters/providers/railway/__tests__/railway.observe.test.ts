@@ -635,54 +635,32 @@ describe('RailwayAdapter observe', () => {
     expect(request).toHaveBeenCalledTimes(5);
   });
 
-  it('maps Hypervibe-created environment-suffixed Railway service names back to desired names', async () => {
-    const stagingProject = structuredClone(projectDetailsResponse);
-    stagingProject.project.services.edges.push({
-      node: {
-        id: 'svc-web-staging',
-        name: 'web-staging',
-        repoTriggers: { edges: [], pageInfo: { hasNextPage: false } },
-        serviceInstances: {
-          edges: [
-            {
-              node: {
-                environmentId: 'env-staging',
-                domains: {
-                  serviceDomains: [{ domain: 'web-staging.up.railway.app' }],
-                  customDomains: [],
-                },
-                startCommand: 'npm start',
-                healthcheckPath: '/api/health',
-              },
-            },
-          ],
-        },
-      },
-    });
+  it.each<[string, string, string[], string | null]>([
+    ['production', 'web-production', ['web'], 'web'],
+    ['staging', 'web-staging', ['web'], 'web'],
+    ['rehearsal', 'web-rehearsal', ['web-rehearsal'], 'web-rehearsal'],
+    ['rehearsal', 'owner-rehearsal', [], 'owner-rehearsal'],
+    ['rehearsal', 'web-rehearsal', ['web', 'web-rehearsal'], null],
+  ])('observes the logical identity in %s for %s', async (environment, providerName, declared, expected) => {
+    const details = structuredClone(projectDetailsResponse);
+    details.project.plugins.edges = [];
+    details.project.environments.edges[0]!.node.name = environment;
+    details.project.services.edges = [details.project.services.edges[0]!];
+    details.project.services.edges[0]!.node.name = providerName;
     const request = vi.fn()
-      .mockResolvedValueOnce(stagingProject)
-      .mockResolvedValueOnce({
-        serviceInstance: {
-          startCommand: 'npm start',
-          healthcheckPath: '/api/health',
-          latestDeployment: { status: 'SUCCESS' },
-        },
-      })
+      .mockResolvedValueOnce(details)
+      .mockResolvedValueOnce({ serviceInstance: { latestDeployment: { status: 'SUCCESS' } } })
       .mockResolvedValueOnce({ variables: {} });
-
     const adapter = new RailwayAdapter();
-    (adapter as unknown as { client: { request: ReturnType<typeof vi.fn> } }).client = { request };
-
-    const result = await adapter.observe(
-      makeEnvironment({ projectId: 'rail-project-1', environmentId: 'env-staging' }, 'staging')
-    );
-
-    expect(result.services).toHaveLength(1);
-    expect(result.services[0]).toMatchObject({
-      name: 'web',
-      externalId: 'svc-web-staging',
-      url: 'https://web-staging.up.railway.app',
-    });
+    (adapter as unknown as { client: { request: typeof request } }).client = { request };
+    const observation = adapter.observe(makeEnvironment({ projectId: 'rail-project-1', environmentId: 'env-prod' }, environment),
+      { desiredServiceNames: declared });
+    if (expected === null) {
+      await expect(observation).rejects.toThrow('matches multiple declared services');
+      return;
+    }
+    const result = await observation;
+    expect(result.services.map(({ name, externalId }) => ({ name, externalId }))).toEqual([{ name: expected, externalId: 'svc-web' }]);
   });
 
   it('sets partial true with warnings when a sub-query fails', async () => {

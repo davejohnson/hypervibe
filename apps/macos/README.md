@@ -45,6 +45,12 @@ The person installing the app does not need Node.js, npm, or a separate
 Hypervibe installation. The app does not read Hypervibe's SQLite database,
 run a local HTTP server, or replace the Hypervibe MCP with a second server.
 
+The dashboard’s Open app link follows the recorded primary environment, or a
+sole environment or unique live environment in older specs. It appears once
+that environment has a known public address. Its production
+deployment control uses the live role from the project spec. An old cached
+snapshot keeps its last observations and needs a refresh to read that role.
+
 Production deployment is the narrow lifecycle exception to the otherwise
 observational dashboard. The app never calls a provider directly: it requires
 an explicit final confirmation, passes protected direct deployments through

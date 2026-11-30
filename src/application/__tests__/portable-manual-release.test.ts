@@ -55,7 +55,7 @@ async function clone(provider: 'aws' | 'azure', bindings: (owner: string) => Rec
   const original = directory();
   git(original, 'init', '-q', '-b', 'main'); git(original, 'remote', 'add', 'origin', remote);
   mkdirSync(path.join(original, '.hypervibe'));
-  const spec = { version: 1, project: 'site', gitRemoteUrl: remote, environments: { testing: { hosting: { provider }, services: { web: service } } },
+  const spec = { version: 1, project: 'site', gitRemoteUrl: remote, environments: { testing: { production: false, hosting: { provider }, services: { web: service } } },
     ...(provider === 'aws' ? { secrets: { NPM_TOKEN: { ownership: 'delegated', principal: 'user:package-admin', environments: ['testing'] } } } : {}) };
   writeFileSync(path.join(original, '.hypervibe/spec.json'), JSON.stringify(spec));
   writeFileSync(path.join(original, 'Dockerfile'), 'FROM scratch\n');
@@ -229,7 +229,7 @@ it.each(['worker', 'cron'] as const)('verifies an older %s binding against its e
   const familyArn = arn + ':task-definition/' + resource, clusterArn = arn + ':cluster/' + prefix;
   const serviceArn = arn + ':service/' + prefix + '/' + resource;
   const scheduleArn = 'arn:aws:scheduler:' + region + ':' + account + ':schedule/default/' + resource;
-  const spec = projectSpecSchema.parse({ version: 1, project: 'site', environments: { testing: { hosting: { provider: 'aws' },
+  const spec = projectSpecSchema.parse({ version: 1, project: 'site', environments: { testing: { production: false, hosting: { provider: 'aws' },
     services: { background: { workloadKind: kind, startCommand: 'node job.js', ...(kind === 'cron' ? { cronSchedule: '0 5 * * *' } : {}) } } } } });
   const target = { accountId: account, region, prefix, credentials: { accessKeyId: 'test', secretAccessKey: 'test', sessionToken: 'test' } };
   const role = awsWorkloadRoleArn(spec, environment, target, 'background', resource);

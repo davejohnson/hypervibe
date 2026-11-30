@@ -22,6 +22,11 @@ it.each(['aws', 'azure'] as const)('uses %s project state for original and later
     partitions: [{ environmentId, partition: source.partition }, { environmentId: enrollment.environmentId, partition: enrollment.partition, lineage }] };
   const env = { id: environmentId, projectId, platformBindings: { projectState } } as unknown as Environment;
   const auth = withProjectState({ env: {}, redact: [] }, env, repository, scope, name);
+  if (provider === 'aws') {
+    const database = { ...source, partition: 'project-shared' as const };
+    expect(auth.projectState?.(database)).toEqual(projectStateConfiguration(store, database));
+    expect(auth.projectState?.({ ...database, environmentId: randomUUID() })).toBeUndefined();
+  }
   expect(auth.projectState?.(enrollment)).toEqual({ ...projectStateConfiguration(store, enrollment), lineage });
   expect(auth.projectState?.(cloudBucketBackupNames(source, 'photos', 'site').state)?.backend).toBeDefined();
   expect(auth.projectState?.({ ...source, environmentId: 'private-identity-bootstrap', partition: 'project-shared' })).toBeUndefined();

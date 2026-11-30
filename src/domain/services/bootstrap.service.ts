@@ -107,6 +107,11 @@ export async function executeBootstrap(params: {
       },
     };
   }
+  const deploySource = resolveGitDeploySource(project, params.environmentName, params.deploy);
+  const deployTrigger = params.deploy?.trigger ?? 'ci';
+  if (deploySource.error && (deployTrigger === 'native' || params.deploy?.branches)) {
+    return { success: false, summary: { blocked: true, error: deploySource.error } };
+  }
   let environment = envRepo.findByProjectAndName(project.id, params.environmentName);
   if (!environment) {
     environment = envRepo.create({ projectId: project.id, name: params.environmentName });
@@ -309,8 +314,6 @@ export async function executeBootstrap(params: {
   }
 
   const orchestrator = new DeployOrchestrator();
-  const deploySource = resolveGitDeploySource(project, params.environmentName, params.deploy);
-  const deployTrigger = params.deploy?.trigger ?? 'ci';
   if (params.provisionOnly && hostingAdapter.capabilities.supportsDeferredDeploy !== true) {
     return { success: false, summary: { error: 'Hosting adapter cannot provision identities without deploying code.' } };
   }
@@ -322,7 +325,6 @@ export async function executeBootstrap(params: {
     hostingAdapter,
     deploySource.source?.branch
       ?? params.deploy?.branch
-      ?? params.deploy?.branches?.production
       ?? 'main'
   );
   const deployEnvVars = {
@@ -515,8 +517,6 @@ export async function executeBootstrap(params: {
   } else if (params.deploy?.strategy === 'branch') {
     const branch = deploySource.source?.branch
       ?? params.deploy.branch
-      ?? params.deploy.branches?.production
-      ?? params.deploy.branches?.staging
       ?? 'main';
     summary.deploymentMode = 'provision';
     summary.appDeployment = {

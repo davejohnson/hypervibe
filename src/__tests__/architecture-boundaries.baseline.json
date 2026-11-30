@@ -125,7 +125,6 @@
     "src/domain/services/github-ops.service.ts -> src/adapters/db/repositories/spec.repository",
     "src/domain/services/github-ops.service.ts -> src/adapters/providers/github/github.adapter",
     "src/domain/services/github-ops.service.ts -> src/adapters/secrets/secret-store",
-    "src/domain/services/health.service.ts -> src/adapters/db/repositories/environment.repository",
     "src/domain/services/health.service.ts -> src/adapters/db/repositories/service.repository",
     "src/domain/services/hypervibe-secret-value.ts -> src/adapters/secrets/secret-store",
     "src/domain/services/import.service.ts -> src/adapters/db/repositories/audit.repository",

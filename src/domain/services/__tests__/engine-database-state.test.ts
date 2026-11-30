@@ -34,6 +34,19 @@ it('recovers native AWS identity from exact shared state and the environment-own
   expect(JSON.stringify(binding)).not.toContain('private-');
   expect(engine.inspectState.mock.calls.map(([request]) => request.state)).toContainEqual({ provider: 'aws', projectId: project.id, environmentId: environment.id, partition: 'environment' });
 });
+it.each([true, false])('recovers only the dedicated AWS cluster from the environment’s own partition (owner matches: %s)', async matches => {
+  engine.inspectState.mockClear();
+  const bound = { ...environment, platformBindings: { aws: { databasePlacement: 'dedicated' } } };
+  shared = document([resource('aws_rds_cluster.postgres', 'aws_rds_cluster', {
+    arn: clusterArn, endpoint: 'original.cluster.us-west-2.rds.amazonaws.com',
+    tags_all: { 'managed-by': 'hypervibe', 'hv-environment': matches ? environment.id : 'different' },
+  })]);
+  const recovery = recoverEngineDatabaseBinding(project, bound, 'aws', aws);
+  if (matches) await expect(recovery).resolves.toMatchObject({ clusterArn, name: 'original_database' });
+  else await expect(recovery).rejects.toThrow(/different owner/);
+  expect(engine.inspectState.mock.calls[0]?.[0].state).toMatchObject({ environmentId: environment.id, partition: 'project-shared' });
+});
+
 it('recovers worker-only AWS credential references without a web workload', async () => {
   own = document([resource('aws_ecs_task_definition.worker', 'aws_ecs_task_definition', { container_definitions: JSON.stringify([{ environment: [{ name: 'HYPERVIBE_PARAMETER_PATH', value: '/hypervibe/environment-id/' }] }]) })]);
   expect((await recoverEngineDatabaseBinding(project, environment, 'aws', aws)).name).toBe('original_database');
@@ -46,7 +59,7 @@ it.each(['duplicate', 'scope', 'missing-reference', 'other-environment'])('refus
   await expect(recoverEngineDatabaseBinding(project, environment, 'aws', aws)).rejects.toThrow();
   expect(calls.some(host => host.startsWith('ssm.'))).toBe(false);
 });
-it('recovers the Azure shared server and exact per-environment Key Vault reference', async () => {
+it.each(['legacy', 'app', 'dedicated'] as const)('recovers the Azure %s server and exact per-environment Key Vault reference', async placement => {
   const subscriptionId = '11111111-1111-4111-8111-111111111111';
   const serverId = `/subscriptions/${subscriptionId}/resourceGroups/hv-original/providers/Microsoft.DBforPostgreSQL/flexibleServers/original`;
   const secretUrl = 'https://original-vault.vault.azure.net/secrets/original-environment-database-url';
@@ -59,7 +72,14 @@ it('recovers the Azure shared server and exact per-environment Key Vault referen
     return String(input).includes('login.microsoftonline.com') ? Response.json({ access_token: 'private-token' })
       : Response.json({ id: `${secretUrl}/version`, value: 'postgresql://original_owner:private-runtime-password@original.postgres.database.azure.com:5432/original_db' });
   }));
-  const binding = await recoverEngineDatabaseBinding(project, environment, 'azure', connection);
+  if (placement === 'dedicated') {
+    const privateState = document([resource('azurerm_postgresql_flexible_server.postgres', 'azurerm_postgresql_flexible_server', {
+      id: serverId, fqdn: 'original.postgres.database.azure.com', tags: { 'managed-by': 'hypervibe', 'hv-environment': environment.id },
+    })]);
+    engine.inspectState.mockImplementation(async ({ state, project: projectState }) => ({ ok: true, present: true,
+      value: projectState(state.environmentId === environment.id + '-build' ? privateState : own) }));
+  }
+  const binding = await recoverEngineDatabaseBinding(project, { ...environment, platformBindings: placement === 'legacy' ? {} : { azure: { databasePlacement: placement } } }, 'azure', connection);
   expect(binding).toEqual({ serverId, subscriptionId, resourceGroup: 'hv-original', host: 'original.postgres.database.azure.com', name: 'original_db', owner: 'original_owner', secretUrl });
   expect(requests.at(-1)).toBe(`${secretUrl}?api-version=7.4`); expect(JSON.stringify(binding)).not.toContain('private-');
 });

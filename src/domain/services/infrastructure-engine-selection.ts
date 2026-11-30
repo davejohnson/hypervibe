@@ -12,16 +12,8 @@ export function isEngineManaged(environment: EnvironmentSpec | undefined): boole
   return environment !== undefined && ENGINE_HOSTING_PROVIDERS.includes(environment.hosting.provider);
 }
 
-export type EnvironmentProfile = 'production' | 'testing';
-
-/** production and staging share one shape; everything else is a cheap testing environment. */
-export function environmentProfile(environmentName: string): EnvironmentProfile {
-  return /prod|stag/i.test(environmentName) ? 'production' : 'testing';
-}
-
-export function azureTestingEnvironments(spec: ProjectSpec): string[] {
-  return Object.keys(spec.environments).filter(name => spec.environments[name]!.hosting.provider === 'azure'
-    && environmentProfile(name) === 'testing').sort();
+export function azureProjectEnvironments(spec: ProjectSpec): string[] {
+  return Object.keys(spec.environments).filter(name => spec.environments[name]!.hosting.provider === 'azure').sort();
 }
 
 const present = (value: unknown): boolean => value !== undefined && value !== null
@@ -72,9 +64,6 @@ function googleOnlyProblems(environment: EnvironmentSpec): string[] {
   const cloud = environment.hosting.provider === 'aws' ? 'AWS' : 'Azure';
   const problems: string[] = [];
   if (environment.migrations?.mode === 'releaseCommand') problems.push(`migrations.mode="releaseCommand" is not yet supported on ${cloud}.`);
-  for (const [name, service] of Object.entries(environment.services)) {
-    if (service.alwaysOn) problems.push(`Service ${name}: alwaysOn is not yet supported on ${cloud}.`);
-  }
   if (environment.database?.size) problems.push(`database.size is not yet supported on ${cloud}.`);
   if (environment.database?.deletionProtection !== undefined) problems.push(`database.deletionProtection is not yet supported on ${cloud}.`);
   return problems;
@@ -129,11 +118,7 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   // A secret limited to named services must never fall back to every service.
   const scopeProblems = secretServiceScopeProblems(spec, environmentName);
   if (environment.hosting.provider === 'aws' || environment.hosting.provider === 'azure') {
-    const problems = [...commonEngineProblems(environment), ...scopeProblems];
-    if (environment.database?.placement === 'app' && environmentProfile(environmentName) !== 'testing') {
-      problems.push('database.placement="app" is available only for testing environments on AWS and Azure.');
-    }
-    return problems;
+    return [...commonEngineProblems(environment), ...scopeProblems];
   }
   const problems: string[] = [...scopeProblems, ...gcpSecretScopeProblems(spec, environmentName), ...gcpDatabaseAliasProblems(environment), ...sharedDatabaseSpecProblems(spec, environmentName)];
   if (!isEngineManaged(environment)) problems.push('The OpenTofu engine currently supports only hosting.provider="cloudrun".');
@@ -185,8 +170,6 @@ export function domainServiceFor(environment: EnvironmentSpec): string | undefin
     .map(([name]) => name);
   return candidates.length === 1 ? candidates[0] : undefined;
 }
-
-
 
 /** Preserve the primary hostname used by existing specs and DNS integrations. */
 export function environmentDomains(environment: EnvironmentSpec) {

@@ -22,17 +22,18 @@ if (!existsSync('.git')) {
   execFileSync('git', ['init', '--quiet']);
   execFileSync('git', ['remote', 'add', 'origin', gitRemoteUrl]);
   const project = new ProjectRepository().create({ name, gitRemoteUrl, defaultPlatform: 'railway' });
-  const spec = projectSpecSchema.parse({ version: 1, project: name, gitRemoteUrl, environments: {
-    staging: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+  const spec = projectSpecSchema.parse({ version: 1, project: name, gitRemoteUrl, primaryEnvironment: 'blue', environments: {
+    staging: { production: false, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
     // Promotes through CI from the release branch.
-    production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+    production: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'release', autoDeploy: false, promoteFrom: 'staging' } },
     // A custom promotion target: only its settings mark it as one.
-    live: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
+    live: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } },
       deploy: { strategy: 'branch', trigger: 'ci', branch: 'live', autoDeploy: false, promoteFrom: 'staging' } },
     // No deploy settings at all: a direct deploy.
-    'production-eu': { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
+    blue: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
+    'product-review': { production: false, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
   } });
   new ProjectSpecRepository().insert(project.id, 1, spec);
   writeFileSync('.hypervibe/spec.json', JSON.stringify(spec));

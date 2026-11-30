@@ -1,4 +1,4 @@
-import { newEnvironmentIsProduction } from '../domain/spec/production-environment.js';
+import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
@@ -427,7 +427,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     'Read or update the desired-state ProjectSpec used by hv_plan. Omit spec to read. In a fresh git repository, that read returns a successful uninitialized contract with native runtime, lockfile/package-manager, build-script, and start-script evidence; one unambiguous concrete Node or Python selection plus reviewed install/build commands is persisted on initial write. Missing/conflicting commands, custom languages, and ambiguous projects require an explicit decision or repository Dockerfile. Later native drift is suggested for review, never applied silently. When spec is supplied, it merges by default; use replace=true for full replacement and null to delete a field. In a git worktree Hypervibe syncs .hypervibe/spec.json. Secret declarations contain ownership and targets, never values.',
     {
       project: projectField,
-      spec: z.record(z.string(), z.unknown()).optional().describe('Full ProjectSpec or partial patch. Omit to read the current spec. Main fields are project, runtime, github, secrets, and environments; a secret may list services so only those services receive it and only their cloud identities can read it (Google Cloud, AWS and Azure; refused where hosting cannot enforce it; on Google Cloud hv_plan names one administrator setup step); environment resources include hosting, services, databases, caches, storage, queues, domains, email, deploy, migrations, and iOS.'),
+      spec: z.record(z.string(), z.unknown()).optional().describe('Full ProjectSpec or partial patch. Omit to read the current spec. Main fields are project, runtime, github, secrets, primaryEnvironment and environments; a secret may list services so only those services receive it and only their cloud identities can read it (Google Cloud, AWS and Azure; refused where hosting cannot enforce it; on Google Cloud hv_plan names one administrator setup step); environment resources include hosting, services, databases, caches, storage, queues, domains, email, deploy, migrations, and iOS.'),
       replace: z.boolean().optional().describe('Replace the entire spec instead of merging'),
       confirmNativeDeploy: z.boolean().optional().describe('Required when introducing deploy.trigger="native"; acknowledges provider-native deploys are provider-specific and may require external repository-app access.'),
     },
@@ -461,8 +461,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               required: true,
               nextCommand: 'hv_spec',
               requiredSpecFields: ['project', 'environments'],
-              suggestedEnvironments: ['production', 'staging'],
-              guidance: 'Use the request and repository to identify which environment serves real users. Set production=true there and false on previews. Choose names for the user and respect a request for a single environment. Review consequential actions through hv_plan before applying.',
+              guidance: 'For a site launch, create one environment, record it as primaryEnvironment and give it a live release policy. Add a preview only when requested. Choose names for the user and respect a request for a single environment. Review consequential actions through hv_plan before applying.',
               ...(repositoryRuntime.runtime
                 ? { suggestedRuntime: repositoryRuntime.runtime }
                 : {}),
@@ -548,7 +547,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let coverageReport: EnvironmentVariableCoverageReport = { complete: true, issues: [] };
       try {
         const projectName = project?.name ?? newProject!.name;
-        const previousSpec = project ? specStore.preview(project) : null;
+        const previousSpec = project ? specStore.preview(project, spec) : null;
         const baseSpec = previousSpec ?? { version: 1 as const, project: projectName, environments: {} };
         const mergedInput = replace
           ? {
@@ -579,14 +578,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? careCheckout : null;
         const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
         const existingEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
-        for (const [name, raw] of Object.entries(asRecord(asRecord(initialInput)?.environments) ?? {})) {
-          const env = asRecord(raw);
-          if (!env || env.production !== undefined) continue;
-          const prior = existingEnvironments[name];
-          const production = prior ? prior.production : newEnvironmentIsProduction(name);
-          if (production !== undefined) env.production = production;
-        }
         const candidateSpec = currentProjectSpecSchema.parse(initialInput);
+        recordEnvironmentPurpose(candidateSpec, previousSpec ?? existingRepositorySpec?.spec);
+        for (const [name, env] of Object.entries(candidateSpec.environments)) {
+          if (!existingEnvironments[name] && env.deploy?.strategy === 'branch') {
+            env.deploy.autoDeploy ??= effectiveBranchCiAutoDeploy(undefined, env.production);
+          }
+        }
         if (!replace && previousSpec) {
           const patches = asRecord(spec.environments);
           for (const gap of environmentVariableCoverage(candidateSpec).issues) {
@@ -774,7 +772,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
         return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
-      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || 'staging';
+      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || ctx.resolveEnvironmentOrThrow(project).name;
       const cloudRunEnvironment = routingSpec?.spec.environments[routingEnvironment]?.hosting.provider === 'cloudrun';
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, routingEnvironment);
       const selected = routingSpec?.spec.environments[routingEnvironment];
@@ -1430,7 +1428,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const ciWorkflow = asRecord(ciMetadata?.workflow);
       const ciNeedsSync = Boolean(ciAction && ciAction.type !== 'noop');
       const ciAutoDeployOnPush = booleanField(ciWorkflow, 'autoDeployOnPush')
-        ?? effectiveBranchCiAutoDeploy(envName, envSpec.deploy?.autoDeploy, envSpec.production);
+        ?? effectiveBranchCiAutoDeploy(envSpec.deploy?.autoDeploy, envSpec.production);
       const ciProvider = resolveDevOpsSelection(specResult.spec)?.ci?.provider;
       const ciDeploySource = deployStrategy === 'branch' && deployTrigger === 'ci'
         ? {

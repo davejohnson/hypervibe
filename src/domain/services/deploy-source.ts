@@ -5,7 +5,7 @@ import { parseGitHubRepoFromRemote, normalizeGitRemoteForBuild } from '../../lib
 import type { Project } from '../entities/project.entity.js';
 import type { BuildConfig, WorkloadKind } from '../entities/service.entity.js';
 import { isDeploySourceCredentialAdapter } from '../ports/deploy-source.port.js';
-import type { DesiredState } from './spec.service.js';
+import { resolveLegacyDeployBranch, type DesiredState } from './spec.service.js';
 
 const connectionRepo = new ConnectionRepository();
 
@@ -14,32 +14,13 @@ export interface GitDeploySource {
   branch: string;
 }
 
-export function classifyDeployEnvironment(environmentName: string): 'staging' | 'production' | null {
-  const normalized = environmentName.trim().toLowerCase();
-  if (normalized === 'production' || normalized === 'prod' || normalized.includes('prod')) {
-    return 'production';
-  }
-  if (normalized === 'staging' || normalized === 'stage' || normalized.includes('stag')) {
-    return 'staging';
-  }
-  return null;
-}
-
 export function resolveGitDeploySource(
-  project: { gitRemoteUrl?: string },
+  project: { id?: string; gitRemoteUrl?: string },
   environmentName: string,
   deploy?: DesiredState['deploy']
 ): { source: GitDeploySource | null; error?: string } {
   if (deploy?.strategy !== 'branch') {
     return { source: null };
-  }
-
-  const kind = classifyDeployEnvironment(environmentName);
-  if (!deploy.branch && deploy.branches && !kind) {
-    return {
-      source: null,
-      error: `Legacy staging/production branch mapping cannot select a branch for environment "${environmentName}". Set deploy.branch explicitly.`,
-    };
   }
 
   const repo = parseGitHubRepoFromRemote(project.gitRemoteUrl);
@@ -50,15 +31,12 @@ export function resolveGitDeploySource(
     };
   }
 
-  const branch = deploy.branch
-    ?? (kind === 'production' ? deploy.branches?.production : undefined)
-    ?? (kind === 'staging' ? deploy.branches?.staging : undefined)
-    ?? 'main';
-
+  const selection = resolveLegacyDeployBranch(project, environmentName, deploy);
+  if ('error' in selection) return { source: null, error: selection.error };
   return {
     source: {
       repo,
-      branch,
+      branch: selection.branch,
     },
   };
 }

@@ -8,6 +8,7 @@ import '../../../application/devops-providers.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
+import { ProjectSpecRepository } from '../../../adapters/db/repositories/spec.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { executePlanApply } from '../../../application/apply-plan.js';
@@ -119,6 +120,35 @@ describe('repository variables through persisted spec, plan and apply', () => {
     return executePlanApply(createToolContext(), { project: fixture.project, spec: fixture.stored.spec,
       specRevision: fixture.stored.revision, planId: plan.planRunId, confirmActions: [] });
   }
+
+  it.each([false, true])('keeps preview planning independent of variables assigned to the live app (declared: %s)', async declared => {
+    const project = new ProjectRepository().create({ name: 'legacy-app', defaultPlatform: 'railway' });
+    const app = { hosting: { provider: 'railway' }, services: { web: {} } };
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'shop',
+      devops: { code: { provider: 'github', scope }, ci: { provider: 'github-actions',
+        repositoryVariables: declared ? { FEATURE: { value: 'true' } } : {} } },
+      environments: { shop: app, preview: app } });
+    new ProjectSpecRepository().insert(project.id, 1, spec);
+    new EnvironmentRepository().create({ projectId: project.id, name: 'preview' });
+    const plan = await new PlanService().plan(project, 'preview');
+    expect(plan).toMatchObject({ environmentName: 'preview', scope: 'full' });
+    if ('error' in plan) throw new Error(plan.error);
+    expect(plan.actions.some(action => action.metadata?.operation === 'ci.repository-variable.sync')).toBe(false);
+    expect(writes).toEqual([]);
+  });
+
+  it('blocks a reviewed repository write when a different owner appears before apply', async () => {
+    const fixture = setup();
+    const plan = await new PlanService().plan(fixture.project, 'repository');
+    expect(plan).not.toHaveProperty('error');
+    new EnvironmentRepository().create({ projectId: fixture.project.id, name: 'older', platformBindings: {
+      github: { delegatedActionsBindings: [{ name: 'CI_TOKEN', target: 'repository', principal: 'github:owner',
+        valueHash: hash('fixture'), actionId: 'secret:github:repository:CI_TOKEN', syncedAt: timestamp }] },
+    } });
+    expect(await applyPlan(fixture, plan)).toMatchObject({ kind: 'blocked',
+      applyBlocked: [expect.objectContaining({ reason: expect.stringContaining('older') })] });
+    expect(writes).toEqual([]);
+  });
 
   it('creates only the declared variable, verifies readback and repeats with zero writes', async () => {
     const fixture = setup();

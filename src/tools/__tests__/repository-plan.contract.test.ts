@@ -71,7 +71,7 @@ it.each(['aws', 'cloudrun', 'azure'])('reviews and applies new %s app repository
 
   const plan = () => commands.execute('hv_plan', { project, scope: 'repository' });
   const first = await plan();
-  expect(first, JSON.stringify(first.error)).toMatchObject({ ok: true, data: { environment: 'production', scope: 'repository', blocked: [] } });
+  expect(first, JSON.stringify(first.error)).toMatchObject({ ok: true, data: { environment: 'repository', scope: 'repository', blocked: [] } });
   expect(saved.hint).toContain('hv_plan scope="repository"');
   const planId = (first.data as { planId: string }).planId;
   const reviewed = new ConvergeExecutor().loadPlan(planId);
@@ -87,7 +87,7 @@ it.each(['aws', 'cloudrun', 'azure'])('reviews and applies new %s app repository
   ]));
 
   const wrongEnvironment = await commands.execute('hv_plan', { project, scope: 'repository', env: 'staging' });
-  expect(wrongEnvironment).toMatchObject({ ok: false, error: { message: expect.stringContaining('production') } });
+  expect(wrongEnvironment).toMatchObject({ ok: false, error: { message: expect.stringContaining('repository') } });
   const wrongInput = await commands.execute('hv_plan', { project, scope: 'repository', secretRefs: { UNRELATED_TOKEN: 'env:SECRET' } });
   expect(wrongInput).toMatchObject({ ok: false });
 
@@ -102,7 +102,7 @@ it.each(['aws', 'cloudrun', 'azure'])('reviews and applies new %s app repository
   const next = await plan();
   expect(next).toMatchObject({ ok: true, data: { actions: [expect.objectContaining({ id: 'repo:github-branch-cleanup' })] } });
   const applied = await commands.execute('hv_apply', { project, planId: (next.data as { planId: string }).planId });
-  expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true, data: { applied: true, environment: 'production' } });
+  expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true, data: { applied: true, environment: 'repository' } });
   expect(setCleanup).toHaveBeenCalledExactlyOnceWith('acme', 'sample');
   expect(await plan()).toMatchObject({ ok: true, data: { pendingActionCount: 0 } });
   expect(enableScanning).not.toHaveBeenCalled();

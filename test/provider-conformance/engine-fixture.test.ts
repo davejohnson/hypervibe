@@ -3,7 +3,6 @@ import { awsEngineProblems } from '../../src/application/infrastructure-engine-a
 import { azureEngineProblems } from '../../src/application/infrastructure-engine-azure.js';
 import type { AzureTokenProvider } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { projectSpecSchema } from '../../src/domain/spec/spec.schema.js';
-import { environmentProfile } from '../../src/domain/services/infrastructure-engine-selection.js';
 import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAzureDatabaseExposure,
   readAzureInventory, sinceBaseline } from './engine-fixture.js';
 import { resourceKey, runDisposableFixture, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
@@ -25,7 +24,8 @@ describe('engine fixture desired state', () => {
   it.each([['aws', awsEngineProblems], ['azure', azureEngineProblems]] as const)('is a testing environment the %s planner admits', (cloud, problems) => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'fixture', environments: { 'fx-0a1b2c3d': engineFixtureEnvironment(cloud, 'create', cloud === 'aws' ? 'us-east-1' : 'eastus2') } });
     expect(problems(spec, 'fx-0a1b2c3d')).toEqual([]);
-    expect(environmentProfile('fx-0a1b2c3d')).toBe('testing');
+    expect(spec.environments['fx-0a1b2c3d']).toMatchObject({ production: false, database: { placement: 'app' } });
+    expect(problems({ ...spec, environments: { production: spec.environments['fx-0a1b2c3d']! } }, 'production')).toEqual([]);
     expect(Object.keys(spec.environments['fx-0a1b2c3d']!.services)).toEqual(['web', 'worker', 'ondemand', 'scheduled']);
     expect(spec.environments['fx-0a1b2c3d']!.storage!.files).toMatchObject({ region: cloud === 'aws' ? 'us-east-1' : 'eastus2', injectInto: ['web'] });
     expect(spec.environments['fx-0a1b2c3d']!.database).toBeTruthy();
@@ -57,7 +57,7 @@ describe('second environment', () => {
       'fx-0a1b2c3d': engineFixtureEnvironment(cloud, 'create', cloud === 'aws' ? 'us-east-1' : 'eastus2'), 'fx-0a1b2c3db': engineFixtureSiblingEnvironment(cloud) } });
     expect(problems(spec, 'fx-0a1b2c3db')).toEqual([]);
     expect(problems(spec, 'fx-0a1b2c3d')).toEqual([]);
-    expect(environmentProfile('fx-0a1b2c3db')).toBe('testing');
+    expect(spec.environments['fx-0a1b2c3db']).toMatchObject({ production: false, database: { placement: 'app' } });
   });
 
   it('passes only with its own settings and a database the first environment does not write to', () => {

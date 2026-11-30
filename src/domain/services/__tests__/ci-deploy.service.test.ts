@@ -803,6 +803,29 @@ describe('ci-deploy.service', () => {
       expect(listEnvironmentSecrets).not.toHaveBeenCalled();
     });
 
+    it('recovers the exact installed preview trigger from accepted inputs for an unmarked environment', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
+      const workflow = buildBranchDeployWorkflow('railway', preview, migration);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration });
+      acceptWorkflow(project, envRepo, environmentId, workflow, { binding: { inputHash, contentHash: sha256(workflow.content) } });
+      const select = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
+      for (const intent of ['use-installed', 'publish', 'rollback'] as const) {
+        const contract = resolveManagedWorkflowContract(select, intent);
+        if (!contract.ok) throw new Error(contract.error);
+        expect(contract.target.autoDeployOnPush).toBe(true);
+        expect(contract.workflow.content).toEqual(workflow.content);
+        const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract });
+        expect(observed.acceptance).not.toBe('drift');
+      }
+      new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: { ...CI_ENVIRONMENT_SPEC, production: true } } });
+      const guarded = resolveManagedWorkflowContract({ ...select, environmentSpec: { ...environmentSpec, production: true } });
+      if (!guarded.ok) throw new Error(guarded.error);
+      expect(guarded.target.autoDeployOnPush).toBe(false);
+      expect(guarded.workflow.content).toContain('Verify production branch head');
+    });
+
     it.each(['implicit staging', 'explicit staging', 'explicit qa'])('accepts the published %s promotion for rollback while its upgrade is reviewed', async mode => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       seedVerifiedConnections();
@@ -869,10 +892,14 @@ describe('ci-deploy.service', () => {
       expect(unrecognized.acceptance).toBe('drift');
     });
 
-    it('keeps a matching installed staging workflow available for verified rollback while a removal is being reviewed', async () => {
+    it.each([false, true])('keeps an exact installed promotion available during reviewed removal, including a source with an upstream release (%s)', async (hasUpstream) => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       const store = new SpecStore();
-      const spec = { version: 1, project: project.name, environments: { production: CI_ENVIRONMENT_SPEC, staging: CI_ENVIRONMENT_SPEC } };
+      const staging = hasUpstream ? { ...CI_ENVIRONMENT_SPEC,
+        deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'review', autoDeploy: false } } : CI_ENVIRONMENT_SPEC;
+      const spec = { version: 1, project: project.name, environments: {
+        production: CI_ENVIRONMENT_SPEC, staging, ...(hasUpstream ? { review: CI_ENVIRONMENT_SPEC } : {}),
+      } };
       const protectedProduction = { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'staging' } };
       store.replace(project, { ...spec, environments: { ...spec.environments, production: protectedProduction } });
       // Explicit promotion has the same execution inputs as the historical default. Use current versions of all other guards.

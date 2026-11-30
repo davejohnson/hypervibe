@@ -4,7 +4,7 @@ import path from 'node:path';
 import { environmentRetirementMappings } from '../../../../engine/opentofu/environment-retirement.js';
 import { configurationDigest } from '../../../../engine/opentofu/workspace.js';
 import { expect, it } from 'vitest';
-import { azureEngineLayout, azureTestingEnvironments, buildAzureEngineInput, buildAzureSharedInput } from '../../../../../application/infrastructure-engine-azure.js';
+import { azureEngineLayout, azureProjectEnvironments, buildAzureEngineInput, buildAzureSharedInput } from '../../../../../application/infrastructure-engine-azure.js';
 import { projectSpecSchema } from '../../../../../domain/spec/spec.schema.js';
 import { parseEnginePlan, translateEnginePlan } from '../../../../engine/opentofu/plan-mapping.js';
 import { reviewAzureSharedMonitoring } from '../azure-monitoring.config.js';
@@ -23,7 +23,7 @@ const obs = { branch: 'main' };
 const spec = (test: Record<string, unknown>, sibling = env({})) => projectSpecSchema.parse({ version: 1, project: 'shop',
   gitRemoteUrl: 'https://github.com/example/shop', environments: { test, 'pr-12': sibling } });
 const config = (source: ReturnType<typeof spec>) => buildAzureEnvironmentConfiguration(buildAzureEngineInput(source, 'test', context, { secretKeys: [] }));
-const shared = (source: ReturnType<typeof spec>) => buildAzureSharedConfiguration(buildAzureSharedInput(source, context, azureTestingEnvironments(source)));
+const shared = (source: ReturnType<typeof spec>) => buildAzureSharedConfiguration(buildAzureSharedInput(source, context, azureProjectEnvironments(source)));
 const native = (configuration: ReturnType<typeof config>) => (configuration.files['runtime-monitoring.tf.json'] as {resource: Record<string, Record<string, any>>} | undefined)?.resource;
 
 it('monitors database and Blob Storage with zero workloads or GitHub identity and no hosted collector grant', () => {
@@ -64,7 +64,7 @@ it('updates the monitored bucket membership on rename and retains one shared ser
 
 it('refuses shared-alarm removal if its refreshed identity, ownership or PostgreSQL scope differ, or a sibling teardown would change other resources', () => {
   const input = fullSharedInput;
-  const { verifyPlannedChanges: verify } = reviewAzureSharedMonitoring(buildAzureSharedConfiguration(input), input, true);
+  const { verifyPlannedChanges: verify } = reviewAzureSharedMonitoring(buildAzureSharedConfiguration(input), input, new Set(['azurerm_monitor_metric_alert.postgres_storage']));
   const prefix = '/subscriptions/' + input.subscriptionId + '/resourceGroups/' + input.resourceGroup + '/providers/';
   const before = { id: prefix + 'Microsoft.Insights/metricAlerts/' + input.prefix + '-postgres-storage', tags: { 'managed-by': 'hypervibe', 'hv-shared': input.label },
     scopes: [prefix + 'Microsoft.DBforPostgreSQL/flexibleServers/' + azureSharedNames(input).server] };

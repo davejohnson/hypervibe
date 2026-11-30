@@ -1,3 +1,4 @@
+import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -76,6 +77,8 @@ import { resolveDevOpsSelection, resolveGitHubActionsSelection } from '../domain
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import {
   applyGitHubCollaboration,
+  isGitHubCollaborationAction,
+  shouldPlanGitHubCollaboration,
   resolveCollaborationRepository,
 } from '../domain/services/repo-collaboration.service.js';
 import {
@@ -701,13 +704,15 @@ async function executeRepositoryPlanApply(
         error: 'Re-run hv_plan.',
       };
     }
+    const actionRepository = authority.capability === 'github.collaboration.sync'
+      ? resolveCollaborationRepository(projectForApply, params.spec) : expectedRepository;
     if (
-      action.resource.name !== expectedRepository
+      action.resource.name !== actionRepository
       && authority.capability !== 'github.delegated-secret.sync'
     ) {
       return blockedActionIdentity(
         action,
-        `Reviewed repository is ${action.resource.name}; desired state currently targets ${expectedRepository ?? 'no repository'}.`
+        `Reviewed repository is ${action.resource.name}; desired state currently targets ${actionRepository ?? 'no repository'}.`
       );
     }
     switch (authority.capability) {
@@ -811,6 +816,16 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
+  const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
+    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
+  if (repositoryChanges) {
+    const canonical = repositoryEnvironment(spec);
+    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), planScope === 'credentials' ? canonical : envName);
+    if (issue || planScope !== 'credentials' && envName !== canonical) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+        reason: issue ?? 'This plan targets a different repository owner. Review the repository settings and plan again.' }] };
+    }
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);
@@ -941,7 +956,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     ? withBackupStorageDefaults(rawEnvironmentSpec) : rawEnvironmentSpec;
   if (planScope === 'repository' || !envSpec) {
     if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id
-      || !environment || loaded.run.environmentId !== environment.id || !shouldPlanGitHubInfrastructure(spec, envName))) {
+      || !environment || loaded.run.environmentId !== environment.id
+      || !(shouldPlanGitHubInfrastructure(spec, envName) || shouldPlanGitHubCollaboration(spec, envName)))) {
       return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
         reason: 'Repository changes require a saved plan for this project and its canonical GitHub environment.' }] };
     }
@@ -951,6 +967,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     }
     if (secretsOnly) return { kind: 'env_missing', envName };
     return shouldPlanGitHubInfrastructure(spec, envName)
+      || shouldPlanGitHubCollaboration(spec, envName)
       || shouldPlanGitHubDelegatedSecrets(spec, envName)
       ? executeRepositoryPlanApply(ctx, {
           project,

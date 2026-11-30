@@ -26,20 +26,16 @@ and runs. They do not verify other profiles, workloads or subsequent revisions.
 | On-demand worker and cron (Fargate) | Built; verified live (demo app) while web ran on Lambda: generated secret, storage with the runtime role, worker woken by the next-due timer while Aurora was paused, no drift after releases. The waker's web-request check now reads load balancer metrics and is not yet run live |
 | Environment teardown (`hv_plan scope="teardown"`) | Built; verified live (demo and billforge `aws`): a read-only sweep found nothing left |
 | Removing Hypervibe's setup from the account (`hv_connections provider="aws" action="remove-project"`) | Built 2026-11-22; offline tests only against a stand-in account that answers in the shapes of AWS's API reference. **Never run against AWS.** See [removing the setup](#removing-hypervibes-setup-from-the-account) |
-| `hv_launch` for testing environments (one reviewed plan: registry and build project in their own state, the first image built inside the apply, then everything else) | Built; verified live (demo app, 2026-11-14): one round, no sign-in (account access reused), web health-checked, database, secret, storage and cron working, worker jobs done 87 s (cold start) and 0.7 s after due, empty plan after |
+| `hv_launch` (one reviewed plan: registry and build project in their own state, the first image built inside the apply, then everything else) | Built; verified live (demo app, 2026-11-14): one round, no sign-in (account access reused), web health-checked, database, secret, storage and cron working, worker jobs done 87 s (cold start) and 0.7 s after due, empty plan after |
 | One custom HTTPS hostname | ACM, CloudFront and saved DNS plans implemented. Pinned provider schema and offline checks verified. Live issuance and traffic unverified. |
 | Runtime settings copy (`hv_migrate`) | Built; not yet run live |
-| Production-profile database (RDS `db.t4g.micro`) | Not built; planning blocks it |
+| Dedicated Aurora Serverless database (`database.placement: "dedicated"`) | Implemented. Planning, binding and teardown checked offline. |
 | CI releases | Implemented; offline verification, live unverified; see [branch releases](engine-ci-releases.md) |
-| Data copy, `hv_launch` for staging and production | Not built |
+| Data copy | Not built |
 | Live worker state in `hv_status` | Not built; use `hv_health` and `hv_plan` |
 
-Current planner limits (code reviewed 2026-11-13):
-[`awsEngineProblems`](../src/application/infrastructure-engine-aws.ts) blocks a
-database in an environment whose name matches `/prod|stag/i`, as well as Redis
-and queues. The production database design below is not
-implemented. These guards and the recorded testing runs do not prove production
-readiness for an environment without a database either.
+The AWS planner supports Aurora Serverless for environments with any name.
+Redis and queues remain outside the AWS engine's capabilities.
 
 ## Custom HTTPS
 
@@ -111,26 +107,21 @@ not current quotes.
 - **Worker: on demand.** A Fargate service at zero tasks, woken by an
   EventBridge Scheduler check, like the GCP worker pool and Workflows waker.
 - **Cron:** EventBridge Scheduler running a Fargate task.
-- **Database profiles (design recorded 2026-11-10).** Names matching
-  `/prod|stag/i` select the production profile, but its proposed always-on RDS
-  `db.t4g.micro` Postgres (estimated about $12/mo at the time) is not built and
-  planning blocks it. Other names (`test`, `preview`, `pr-*`, `dev`, pilots) use
-  the implemented testing profile: Aurora Serverless v2 at 0 ACU, which pauses
-  when idle so only storage is billed. The recorded wake time was about 15 s.
-  Aurora kept awake (minimum 0.5 ACU, estimated about $44/mo at the time) was
-  rejected as the default. This is an AWS implementation decision, not a
-  cross-cloud support guarantee.
-- **Testing environments share one cluster (decided 2026-11-14).** Creating an
-  Aurora cluster and its instance takes about 10 minutes, most of a first
-  launch. So a project's testing environments share one cluster
-  (`hv-<project>-shared-postgres`, in its own OpenTofu state), as they share one
-  Postgres server on Azure. Each environment gets its own database
-  (`app_<env>`), owner login and worker-waker login. `CONNECT` is revoked from
-  `PUBLIC`, so no environment's logins can reach another's database. A new testing
-  environment adds only a database and logins, which takes seconds. Testing
-  environments must use the same Postgres major. Staging and production will
-  get their own databases. An environment created with its own cluster before
-  this change is blocked from planning until it is torn down and launched again.
+- **Aurora placement and capacity.** Each environment gets its own PostgreSQL
+  database, owner login and worker login. With `database.placement: "app"`,
+  these databases run on the app's Aurora Serverless cluster. Its tenants share
+  an AWS account, region and PostgreSQL major. Set cluster capacity and the
+  idle pause delay in `databaseServers.aws`. Existing app clusters keep their
+  resource names, state and database logins.
+- With `database.placement: "dedicated"`, the environment gets its own Aurora
+  cluster, writer and final snapshot, managed in a separate OpenTofu state.
+  Its region, PostgreSQL major and `database.server` capacity are independent of
+  other environments. New live database declarations default to this placement and
+  0.5–2 capacity units. Setting the minimum to zero enables idle pausing.
+  Older dedicated clusters recorded in the original workload state retain
+  their existing bindings. The current planner cannot reconfigure those clusters.
+- **App-shared database verification.** The app and worker logins can connect
+  only to their own database. Each tenant revokes the public connection grant.
   Verified live 2026-11-15 in us-west-2: the first launch created the cluster;
   a second testing environment launched in 3m12s with no cluster change. Its
   waker login was refused on the other environment's database
@@ -190,11 +181,11 @@ plan; every action needs its own confirmation:
 4. The environment's bindings are cleared and it is removed from the spec, so the
    next plan does not recreate it. Hypervibe also deletes its release workflow (`.github/workflows/hypervibe-release-<environment>.yml`) from the local repository, when Hypervibe wrote it; commit and push that deletion, or the next push tries to release an environment that is gone.
 
-While other testing environments use the shared cluster, teardown drops only
-the environment's database and logins (no snapshot; the cluster's one-day
-backups can restore the whole cluster). The last testing environment's teardown
-removes the cluster too, which keeps a final snapshot
-(`hv-<project>-shared-postgres-final`) unless the plan
+While another environment uses the app cluster, teardown drops only the
+selected environment's database and logins. Aurora backs up the whole cluster.
+Teardown removes a dedicated cluster or an app cluster whose last tenant is
+being removed. The cluster keeps a final snapshot
+(`<cluster-identifier>-final`) unless the plan
 uses `deleteFinalSnapshot=true`, which adds its deletion as its own confirmed
 action; for an environment already torn down, it plans just that deletion.
 Cleanup confirms the environment's roles are gone (`iam:ListRoles` on

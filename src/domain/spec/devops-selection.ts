@@ -1,3 +1,4 @@
+import { repositoryEnvironment } from './repository-environment.js';
 import type { ProjectSpec } from './spec.schema.js';
 import { normalizeGitRemoteIdentity, parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 
@@ -90,9 +91,7 @@ export function githubActionsCanonicalEnvironment(spec: ProjectSpec): string | u
     : null;
   if (spec.devops && !selection) return undefined;
   if (!spec.devops && (!spec.github || spec.github.enabled === false)) return undefined;
-  return (selection?.canonicalEnvironment ?? spec.github?.canonicalEnvironment)
-    ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0])
-    ?? 'repository';
+  return repositoryEnvironment(spec);
 }
 
 export function devOpsScopeMatchesRemote(spec: ProjectSpec): boolean {

@@ -90,6 +90,7 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
 describe('GCP release without a local checkout', () => {
   it('checks the bound Cloud Run workload before paying for a build from a teammate’s clean clone', async () => {
     const f = fixture();
+    f.spec.environments.staging!.production = false;
     const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
     const checkout = path.join(directory, 'clone');
     mkdirSync(path.join(checkout, '.hypervibe'), { recursive: true });
@@ -407,7 +408,9 @@ describe('Google release command results and logs', () => {
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, bindings);
     const config = gcpBoundRelease(f.spec, environmentName, bindings, { gcpProjectId: projectId, region }, ci);
     if ('blocked' in config) throw new Error(config.blocked);
-    const workflow = renderReleaseWorkflow(config);
+    // This older producing commit has an accepted push workflow and predates recorded roles.
+    expect(config.production).toBeUndefined();
+    const workflow = renderReleaseWorkflow({ ...config, production: false });
     const steps = YAML.parse(workflow).jobs.release.steps;
     const produce = steps.find((s: { name?: string }) => s.name === 'Record released images');
     const digest = 'sha256:' + 'b'.repeat(64);

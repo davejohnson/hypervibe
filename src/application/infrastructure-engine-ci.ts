@@ -1,4 +1,4 @@
-import { isProductionEnvironment } from '../domain/spec/production-environment.js';
+import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionReleaseSourceStep } from '../domain/services/production-release-source.js';
 import { effectiveBranchCiAutoDeploy } from '../domain/spec/spec.schema.js';
 import type { GcpCiReleaseScope } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
@@ -114,14 +114,14 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   }
   if (!/^[A-Za-z0-9_-]+$/.test(input.environmentName)) throw new Error('Environment name is not supported in a workflow.');
   if (!/^[A-Za-z0-9._/-]+$/.test(input.branch)) throw new Error('Branch name is not supported in a workflow trigger.');
-  const verifySource = (step: string) => isProductionEnvironment(input.environmentName, input.production)
+  const verifySource = (step: string) => requiresPublishedSource(input.production)
     ? [productionReleaseSourceStep(step, input.branch).trimEnd()] : [];
   const lines: string[] = [
     `# Managed by Hypervibe. Releases ${input.environmentName} from ${input.branch}.`,
     '# Authenticates without stored keys (Workload Identity Federation) and changes only the running image.',
     `name: Hypervibe release (${input.environmentName})`,
     'on:',
-    ...(effectiveBranchCiAutoDeploy(input.environmentName, input.autoDeploy, input.production) ? ['  push:', `    branches: [${JSON.stringify(input.branch)}]`] : []),
+    ...(effectiveBranchCiAutoDeploy(input.autoDeploy, input.production) ? ['  push:', `    branches: [${JSON.stringify(input.branch)}]`] : []),
     '  workflow_dispatch: {}',
     'permissions:',
     '  contents: read',

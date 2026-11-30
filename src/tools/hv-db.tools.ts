@@ -188,7 +188,7 @@ export function registerHvDbTools(commands: CommandRegistrar, ctx: CommandContex
           ? `connection: ${connectionName}`
           : connectionUrl
             ? 'direct URL'
-            : `${project ?? 'auto-detected project'}/${env ?? 'staging'}${service ? `/${service}` : ''}`;
+            : `${project ?? 'auto-detected project'}/${env ?? 'primary environment'}${service ? `/${service}` : ''}`;
         return commandError('CONFIRM_REQUIRED', 'Mutation query blocked for safety.', {
           details: { source: requestedSource, warnings: analysis.warnings },
           hint: 'Re-run with allowMutations=true to execute INSERT/UPDATE/DELETE/DDL.',

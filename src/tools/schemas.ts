@@ -13,7 +13,7 @@ export const projectField = z
 export const envField = z
   .string()
   .optional()
-  .describe('Environment name (e.g. "staging", "production"). Defaults to "staging".');
+  .describe('Environment name. Omit it to use the project’s primary environment.');
 
 export const confirmField = z
   .boolean()

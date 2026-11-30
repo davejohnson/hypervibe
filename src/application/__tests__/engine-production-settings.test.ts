@@ -195,42 +195,30 @@ describe('production settings on Google Cloud', () => {
     expect(engineEnvironmentProblems(specFor('cloudrun'), 'staging')).toEqual([]);
     for (const [provider, cloud] of [['aws', 'AWS'], ['azure', 'Azure']] as const) {
       expect(engineEnvironmentProblems(specFor(provider), 'staging')).toEqual([
-        `Service web: alwaysOn is not yet supported on ${cloud}.`,
         `database.size is not yet supported on ${cloud}.`,
         `database.deletionProtection is not yet supported on ${cloud}.`,
       ]);
     }
   });
 
-  it('preserves the original size and protection of older database declarations without explicit settings', () => {
-    const database = { provider: 'cloudsql', engine: 'postgres' } as const;
-    expect(gcpDatabaseShape('production', database)).toMatchObject({ tier: 'db-custom-1-3840', deletionProtection: true, retainedBackups: 14, transactionLogDays: 7 });
-    expect(gcpDatabaseShape('staging', database).tier).toBe('db-custom-1-3840');
-    expect(gcpDatabaseShape('preview-42', database)).toMatchObject({ tier: 'db-f1-micro', deletionProtection: false, retainedBackups: 7 });
-    expect(gcpDatabaseShape('preview-42', { ...database, size: 'large', deletionProtection: true })).toMatchObject({ tier: 'db-custom-4-15360', deletionProtection: true });
-    expect(gcpDatabaseShape('production', { ...database, deletionProtection: false }).deletionProtection).toBe(false);
-  });
-
-  it('states size, monthly cost, backups and protection in one plan sentence', () => {
-    expect(gcpDatabaseShape('production', { provider: 'cloudsql', engine: 'postgres' }).summary).toBe(
-      'Database: 1 vCPU, 3.75 GB, about US$50 a month plus storage. New databases start with 14 daily backups and 7 days of point-in-time recovery; existing backup and recovery settings are preserved. Deletion protection is on.');
+  it('retains unspecified capacity and protection on a bound database when its name or role changes', () => {
+    const sql = (buildCloudRunConfiguration({ projectId: 'demo-project', region: 'us-west1', services: [], database: {
+      instanceName: 'existing', databaseName: 'app', wireServices: false, preserveTier: true, preserveProtection: true,
+    } }).files['cloudsql.tf.json'] as any).resource.google_sql_database_instance.db;
+    expect(sql.lifecycle[0].ignore_changes).toEqual(expect.arrayContaining(['settings[0].tier', 'settings[0].deletion_protection_enabled', 'deletion_protection']));
   });
 
   it.each([
-    ['production', {}, 'db-custom-1-3840', true, 14],
-    ['production', { size: 'micro', deletionProtection: true }, 'db-f1-micro', true, 14],
-    ['sandbox', { size: 'micro', deletionProtection: true }, 'db-f1-micro', true, 7],
-    ['sandbox', { size: 'medium', deletionProtection: false }, 'db-custom-2-7680', false, 7],
-  ] as const)('passes %s database settings through to OpenTofu and Google', (environment, settings, tier, protection, backups) => {
-    const shape = gcpDatabaseShape(environment, { provider: 'cloudsql', engine: 'postgres', ...settings });
+    [{}, 'db-f1-micro', true], [{ size: 'medium', deletionProtection: false }, 'db-custom-2-7680', false],
+  ] as const)('passes configured Cloud SQL settings to OpenTofu', (settings, tier, protection) => {
+    const shape = gcpDatabaseShape({ provider: 'cloudsql', engine: 'postgres', ...settings });
+    expect(shape).toMatchObject({ tier, deletionProtection: protection, retainedBackups: 14, transactionLogDays: 7 });
     const sql = (buildCloudRunConfiguration({ projectId: 'demo-project', region: 'us-west1', services: [], database: {
-      instanceName: 'hv-production-db-a1', databaseName: 'app', wireServices: false, tier: shape.tier,
+      instanceName: 'owner-database', databaseName: 'app', wireServices: false, tier: shape.tier,
       deletionProtection: shape.deletionProtection, retainedBackups: shape.retainedBackups, transactionLogDays: shape.transactionLogDays,
     } }).files['cloudsql.tf.json'] as any).resource.google_sql_database_instance.db;
     expect(sql.deletion_protection).toBe(protection);
     expect(sql.settings[0]).toMatchObject({ tier, deletion_protection_enabled: protection });
-    expect(sql.settings[0].backup_configuration).toEqual([{ enabled: true, point_in_time_recovery_enabled: true,
-      transaction_log_retention_days: 7, backup_retention_settings: [{ retained_backups: backups, retention_unit: 'COUNT' }] }]);
   });
 
   it('plans the deletion of a database only when Google confirms it is unprotected or gone', async () => {

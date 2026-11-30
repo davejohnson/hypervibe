@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { AzureTokens } from '../../adapters/providers/azure/azure-ops.client.js';
 import * as engine from '../engine-shared.js';
+import type { EngineConfiguration, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
 import * as acr from '../../adapters/providers/azure/azure-release.client.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -108,7 +109,7 @@ function fixture(withJob = false, environmentName = 'testing') {
     shared: { ...layout.shared, registryId: 'registry', registryLoginServer: 'registry.azurecr.io' },
   } as azure.AzureEngineContext));
   const build = vi.spyOn(acr, 'buildWithAcrTasks').mockImplementation(async (_tokens, params) => ({ image: params.source.commitSha === original ? a : b }));
-  const plan = async (change: 'create' | 'noop' = 'create') => {
+  const connect = () => {
     vi.stubGlobal('fetch', tokens.fetchImpl);
     if (!ctx.repos.connections.findBestVerifiedMatch('azure', project.name)) {
       const connection = ctx.repos.connections.create({ provider: 'azure', scope: project.name, credentialsEncrypted: ctx.secretStore.encryptObject({
@@ -117,6 +118,9 @@ function fixture(withJob = false, environmentName = 'testing') {
       }) });
       ctx.repos.connections.updateStatus(connection.id, 'verified');
     }
+  };
+  const plan = async (change: 'create' | 'noop' = 'create') => {
+    connect();
     let initialImage: string | undefined;
     vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async ({ configuration }: { configuration: { files: Record<string, unknown> } }) => {
       const apps = configuration.files['apps.tf.json'] as { resource: { azurerm_container_app?: Record<string, { template: Array<{ container: Array<{ image: string }> }> }> } } | undefined;
@@ -136,8 +140,64 @@ function fixture(withJob = false, environmentName = 'testing') {
     if ('blocked' in result) throw new Error(result.blocked);
     return result.results[0]!;
   };
-  return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan };
+  return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan, connect };
 }
+
+it.each([false, true])('rechecks Azure ownership before both plan and apply when a retained declaration is incomplete (missing database: %s)', async missingDatabase => {
+  const f = fixture(false, 'staging');
+  f.connect();
+  if (missingDatabase) f.spec.environments.omitted = { ...f.spec.environments.staging! };
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], actions: [] }));
+  const apply = vi.fn();
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan, apply } as never);
+  const params = { project: f.project, spec: f.spec, environmentName: 'staging', specRevision: 1 };
+  const reviewed = await azure.planAzureTeardown(f.ctx, params);
+  if ('blocked' in reviewed) throw new Error(reviewed.blocked.join(' '));
+  plan.mockClear();
+  const sibling = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'omitted' });
+  f.ctx.repos.environments.updatePlatformBindings(sibling.id, { azure: { kind: 'opentofu', databaseLoginAt: '2026-11-20' } });
+  expect(await azure.planAzureTeardown(f.ctx, params)).toMatchObject({ blocked: [expect.stringContaining('omitted')] });
+  expect(plan).not.toHaveBeenCalled();
+  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }))
+    .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('omitted') });
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it.each(['app', 'dedicated'] as const)('tears down %s placement while retaining a sibling with the other placement', async (placement) => {
+  const f = fixture(false, 'staging');
+  f.connect();
+  const selected = f.spec.environments.staging!;
+  selected.database = { provider: 'azure-postgres', engine: 'postgres', placement };
+  f.spec.environments.customer = { ...selected, database: { ...selected.database, placement: placement === 'app' ? 'dedicated' : 'app' } };
+  const requests: Array<{ state: EngineStateIdentity; configuration: EngineConfiguration; destroy?: boolean; verifyPlannedChanges?: (v: unknown) => boolean }> = [];
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async (request: typeof requests[number]) => {
+    requests.push(request);
+    return { ok: true, blockers: [], actions: [] };
+  } } as never);
+  const result = await azure.planAzureTeardown(f.ctx, { project: f.project, spec: f.spec, environmentName: 'staging', specRevision: 1 });
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  const prerequisites = requests.find(req => req.state.environmentId === f.environment.id + '-build')!;
+  expect(prerequisites.destroy).toBe(true);
+  expect(Boolean(prerequisites.configuration.files['database.tf.json'])).toBe(placement === 'dedicated');
+  const shared = requests.find(req => req.state.partition === 'project-shared');
+  if (placement === 'app') {
+    expect(shared!.destroy).toBeUndefined();
+    expect(shared!.configuration.files['database.tf.json']).toBeUndefined();
+    expect(shared!.configuration.files['database-dns.tf.json']).toBeDefined();
+    const removal = (address: string, id = f.layout.shared.serverId) => ({ resource_changes: [{ mode: 'managed', address, change: {
+      actions: ['delete'], before: { id, tags: { 'managed-by': 'hypervibe', 'hv-shared': f.layout.shared.label } },
+    } }] });
+    expect(shared!.verifyPlannedChanges!(removal('azurerm_postgresql_flexible_server.postgres'))).toBe(true);
+    expect(shared!.verifyPlannedChanges!(removal('azurerm_postgresql_flexible_server.postgres', f.layout.shared.serverId + '-foreign'))).toBe(false);
+    for (const retained of ['azurerm_private_dns_zone.postgres', 'azurerm_virtual_network.main', 'azurerm_container_registry.images']) {
+      expect(shared!.verifyPlannedChanges!(removal(retained))).toBe(false);
+    }
+  } else {
+    expect(shared).toBeUndefined();
+  }
+  expect(result.actions.some(action => action.id === 'database-drop:postgres')).toBe(false);
+  expect(result.actions.find(action => action.id === 'cleanup:leftovers')?.metadata?.sharedRemoved).toBe(false);
+});
 
 it('explains the legacy dedicated label for a bound shared Azure tenant on a noop plan', async () => {
   const f = fixture();

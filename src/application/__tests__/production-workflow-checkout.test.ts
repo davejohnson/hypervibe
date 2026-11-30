@@ -34,7 +34,7 @@ afterEach(() => {
 });
 
 // The host's default branch holds the setup; the separate release branch selects the production commit.
-function fixture({ handoff = false } = {}) {
+function fixture({ handoff = false, liveName = 'production' } = {}) {
   const remote = path.join(directory, 'upstream.git');
   const checkout = path.join(directory, 'app');
   getGit(directory)('init', '--bare', '-q', '-b', 'trunk', remote);
@@ -43,14 +43,14 @@ function fixture({ handoff = false } = {}) {
   git('remote', 'add', 'origin', remote);
   const specFile = path.join(checkout, '.hypervibe', 'spec.json');
   mkdirSync(path.dirname(specFile));
-  const staging = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const staging = { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } };
   writeFileSync(specFile, JSON.stringify({ version: 1, project, environments: { staging } }));
   git('add', '.');
   git('commit', '-qm', 'Start with staging only');
   const stagingOnly = git('rev-parse', 'HEAD');
-  const spec = { version: 1, project, github: { repository: 'acme/app' }, environments: {
-    production: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', branch: 'release' } },
-    staging: { ...staging, ...(handoff && { edgeDomain: { hostname: 'example.com', service: 'web', fromEnvironment: 'production' } }) },
+  const spec = { version: 1, project, github: { repository: 'acme/app', canonicalEnvironment: liveName }, environments: {
+    [liveName]: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', branch: 'release' } },
+    staging: { ...staging, ...(handoff && { edgeDomain: { hostname: 'example.com', service: 'web', fromEnvironment: liveName } }) },
   } };
   writeFileSync(specFile, JSON.stringify(spec));
   git('commit', '-qam', 'Add production');
@@ -91,6 +91,13 @@ describe('published source for production workflows and shared plans', () => {
     }
     expect(lookup).toHaveBeenCalledWith('acme', 'app', '13');
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('checks the published release branch for a legacy environment absent from the stale checkout', async () => {
+    const { git, stagingOnly, execute } = fixture({ liveName: 'blue' });
+    git('checkout', '-q', '--detach', stagingOnly);
+    const result = await execute('hv_deploy', { project, env: 'blue' });
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('origin/release') } });
   });
 
   it('checks both explicit commit fields and dispatches the numeric workflow on the configured release branch', async () => {

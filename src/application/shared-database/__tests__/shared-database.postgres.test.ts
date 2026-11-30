@@ -265,7 +265,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(plan.actions.map((action) => [action.id, action.type, action.billable === true, action.requiresConfirm === true])).toEqual([
       ['shared-database:server', 'create', true, true], ['shared-database:allocate', 'create', false, false]]);
     expect(plan.actions[0]!.reason).toMatch(/^Create the app's shared database server \(shared CPU, 0\.6 GB, about US\$10 a month plus storage, charged once however many/);
-    expect(plan.actions[1]!.reason).toMatch(/^Create production's own database on the app's shared database server \(up to 15 connections\).*No extra server charge/);
+    expect(plan.actions[1]!.reason).toMatch(/^Create production's own database on the app's shared database server \(up to 5 connections\).*No extra server charge/);
     expect(plan.actions[1]!.dependsOn).toEqual(['shared-database:server']);
     expect(plan.connection!.wireServices).toBe(false);
     expect(plan.credential).toEqual({ ready: false });
@@ -315,6 +315,29 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(plan.credential).toEqual({ ready: true, version: '1' });
   });
 
+  it('preserves existing database and role connection limits when repairing a missing login secret', async () => {
+    const tenant = { id: 'env-bound-budget', name: 'archived-role' };
+    const id = secretIdOf(tenant);
+    google.connectionSecrets.set(id, { labels: labelsOf(tenant), versions: [] });
+    try {
+      expect((await applyAll(tenant, await planned(planFor(tenant, shared)))).every(step => step.success)).toBe(true);
+      const name = record(tenant).databaseName!;
+      // This is the budget the existing PostgreSQL server enforces, regardless of the current spec or release.
+      await boot.query(`ALTER DATABASE "${name}" CONNECTION LIMIT 15`);
+      for (const login of [name + '_a', name + '_b']) await boot.query(`ALTER ROLE "${login}" CONNECTION LIMIT 12`);
+      google.connectionSecrets.set(id, { labels: labelsOf(tenant), versions: [] });
+      const repair = await planned(planFor(tenant, shared));
+      expect(repair.actions.map(action => action.id)).toEqual(['shared-database:allocate']);
+      expect((await applyAll(tenant, repair))[0]).toMatchObject({ success: true });
+      expect((await boot.query('SELECT datconnlimit FROM pg_database WHERE datname = $1', [name])).rows[0].datconnlimit).toBe(15);
+      expect((await boot.query('SELECT rolconnlimit FROM pg_roles WHERE rolname = ANY($1)', [[name + '_a', name + '_b']])).rows)
+        .toEqual([{ rolconnlimit: 12 }, { rolconnlimit: 12 }]);
+    } finally {
+      if (bindings.has(tenant.id)) await applyAll(tenant, await planned(planFor(tenant, undefined, { teardown: true })));
+      google.connectionSecrets.delete(id);
+    }
+  });
+
   it('gives staging its own database on the same server, with no server step and nothing billable', async () => {
     const plan = await planned(planFor(staging, shared));
     shown.push(plan);
@@ -324,7 +347,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(google.servers).toHaveLength(1);
     expect(google.engineApplies).toBe(1);
     const limits = (await boot.query(`SELECT datname, datconnlimit FROM pg_database WHERE datname LIKE 'app\\_%' ORDER BY 1`)).rows.map((row) => [row.datname, row.datconnlimit]);
-    expect(limits).toEqual([[record(production).databaseName, 15], [record(staging).databaseName, 5]].sort());
+    expect(limits).toEqual([[record(production).databaseName, 5], [record(staging).databaseName, 5]].sort());
   });
 
   it('each environment\'s secret opens its own database and not the other\'s', async () => {

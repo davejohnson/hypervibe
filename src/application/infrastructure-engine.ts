@@ -31,7 +31,7 @@ import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js'
 import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.js';
 export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { createCommandContext } from './context.js';
-import { isProductionEnvironment } from '../domain/spec/production-environment.js';
+import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionSource } from '../lib/production-source.js';
 import { cloudEngineFor, cloudEngineForPlan, type EngineReleaseParams } from './cloud-engines.js';
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
@@ -1210,7 +1210,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     instanceName: lastAttemptedDatabaseInstance(context.environment.id)
       ?? `hv-${environmentName}-db-${crypto.randomBytes(3).toString('hex')}`.toLowerCase().replace(/[^a-z0-9-]/g, '-') } })!;
   const instanceName = database.instanceName;
-  const databaseShape = databaseSpec ? gcpDatabaseShape(environmentName, databaseSpec) : undefined;
+  const databaseShape = databaseSpec ? gcpDatabaseShape(databaseSpec) : undefined;
   // During a move, only the requested destination owns this intent.
   const dedicatedAutomatedBackups = databaseSpec?.automatedBackups && !placed && !move?.ownServer;
   if (!databaseSpec && boundDatabase) {
@@ -1431,6 +1431,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(placed?.connection ? { databaseConnection: placed.connection } : {}),
     ...(move?.workloads?.connection ? { workloadDatabase: { connection: move.workloads.connection, credential: { secretId: databaseSecretId, version: move.workloads.secretVersion }, databaseSecretIds: [databaseSecretId] } } : {}),
     ...(databaseSpec && databaseShape && !placed && move?.ownServer !== 'remove' ? { database: { instanceName, databaseName: database.databaseName, wireServices: databaseCredentialReady,
+      // ignore_changes applies only after creation, including when the old instance is rediscovered by import.
+      preserveTier: databaseShape.preserveTier || Boolean(move?.ownServer),
+      preserveProtection: move?.ownServer === 'keep' || (move?.ownServer !== 'unprotect' && databaseShape.preserveProtection),
       tier: databaseShape.tier, deletionProtection: move?.ownServer === 'unprotect' ? false : databaseShape.deletionProtection,
       retainedBackups: databaseShape.retainedBackups, transactionLogDays: databaseShape.transactionLogDays,
       ...(dedicatedAutomatedBackups ? { automatedBackups: true } : {}),
@@ -1667,7 +1670,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     gcpInfrastructureNotes.release,
     ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys)] : []),
     ...(!anyService ? ['This environment declares no services; any previously created services will be deleted.'] : []),
-    ...(databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt) ? [databaseShape.summary] : []),
+    ...(databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt) ? [boundDatabase && !move && (databaseSpec?.size === undefined || databaseSpec.deletionProtection === undefined)
+        ? 'The existing Cloud SQL instance keeps its current size and deletion protection wherever those settings are omitted.' : databaseShape.summary] : []),
     ...(cacheSpec && !cacheReady && anyService
       ? [gcpInfrastructureNotes.redis] : []),
     ...(databaseSpec && !databaseCredentialReady && anyService
@@ -2295,7 +2299,7 @@ async function recordServiceBindings(
  */
 export async function releaseEngineServices(ctx: CommandContext, input: Omit<EngineReleaseParams, 'reviewedCommit'>): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
   const reviewed = productionSource.getStore();
-  const protectedTarget = isProductionEnvironment(input.environmentName, input.spec.environments[input.environmentName]?.production);
+  const protectedTarget = requiresPublishedSource(input.spec.environments[input.environmentName]?.production);
   const params = reviewed && (reviewed.environment === input.environmentName || protectedTarget)
     ? { ...input, reviewedCommit: reviewed.commit } : input;
   const engine = cloudEngineFor(params.spec, params.environmentName);

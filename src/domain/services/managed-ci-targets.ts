@@ -1,4 +1,4 @@
-import { isProductionEnvironment } from '../spec/production-environment.js';
+import { requiresPublishedSource } from '../spec/production-environment.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import type { Project } from '../entities/project.entity.js';
@@ -112,16 +112,6 @@ export function missingManagedCiReleaseBindings(
   return [];
 }
 
-export function classifyManagedCiEnvironment(name: string, production?: boolean): BranchDeployEnvironmentKind | null {
-  const normalized = name.trim().toLowerCase();
-  if (!normalized || normalized === 'local') return null;
-  if (isProductionEnvironment(name, production)) return 'production';
-  if (normalized === 'staging' || normalized === 'stage' || normalized.includes('stag')) return 'staging';
-  if (normalized === 'development' || normalized === 'dev' || normalized.includes('develop')) return 'development';
-  if (normalized === 'test' || normalized.includes('test')) return 'test';
-  return 'custom';
-}
-
 export function managedCiEnvironmentBindings(
   projectId: string,
   environmentName: string,
@@ -220,7 +210,7 @@ export function managedCiEnvironmentBindings(
   };
 }
 
-export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec, previousStagingPromotionFor?: string): {
+export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec, installedPromotion?: { target: string; source: string }): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -233,26 +223,17 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
   const runtime = spec.runtime;
 
   for (const [environmentName, environment] of Object.entries(spec.environments)) {
-    const kind = classifyManagedCiEnvironment(environmentName, environment.production);
-    if (!kind || environment.deploy?.strategy !== 'branch' || environment.deploy.trigger === 'native') {
+    const kind = requiresPublishedSource(environment.production) ? 'production' : 'custom';
+    if (environment.deploy?.strategy !== 'branch' || environment.deploy.trigger === 'native') {
       skippedEnvironments.push(environmentName);
       continue;
     }
     const branch = environment.deploy.branch ?? 'main';
     const autoDeployOnPush = effectiveBranchCiAutoDeploy(
-      environmentName,
       environment.deploy.autoDeploy, environment.production
     );
-    const defaultPromotionSource = spec.environments.staging;
-    const promoteFromEnvironment = environment.deploy.promoteFrom ?? (
-      environmentName === previousStagingPromotionFor
-      && kind === 'production'
-      && !autoDeployOnPush
-      && defaultPromotionSource?.deploy?.strategy === 'branch'
-      && defaultPromotionSource.deploy.trigger !== 'native'
-        ? 'staging'
-        : undefined
-    );
+    const promoteFromEnvironment = environment.deploy.promoteFrom
+      ?? (environmentName === installedPromotion?.target ? installedPromotion.source : undefined);
     const promoteFromEnvironmentSpec = promoteFromEnvironment
       ? withMigrationReleaseCommand(spec.environments[promoteFromEnvironment]!)
       : undefined;
@@ -379,7 +360,7 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
     }
   }
 
-  const order: BranchDeployEnvironmentKind[] = ['development', 'test', 'staging', 'production', 'custom'];
+  const order: BranchDeployEnvironmentKind[] = ['custom', 'production'];
   const targets = Array.from(targetsByEnvironment.values()).sort((left, right) => (
     order.indexOf(left.kind) - order.indexOf(right.kind)
     || left.environmentName.localeCompare(right.environmentName)

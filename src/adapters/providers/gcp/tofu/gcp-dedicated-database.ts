@@ -14,6 +14,9 @@ export interface GcpCloudSqlInput {
   instanceName: string;
   databaseName: string;
   tier?: string;
+  /** Old declarations left these unset. Retain what the bound instance actually uses. */
+  preserveTier?: boolean;
+  preserveProtection?: boolean;
   /** Refuse deletion, both in the engine and on Google's side, until turned off in a reviewed change. */
   deletionProtection?: boolean;
   /** Creation-only backup/PITR defaults; ordinary plans preserve existing native policy. */
@@ -87,7 +90,9 @@ export function dedicatedDatabase(params: {
       lifecycle: [{
         // An opted-in environment owns only the on/off switch. Keep the existing policy on updates and adoption,
         // including location, final backups, backups retained after deletion and the edition supporting longer PITR.
-        ignore_changes: adoptOnly ? 'all' : [...(automatedBackups ? [...preserveBackupSettings, 'settings[0].retain_backups_on_delete',
+        ignore_changes: adoptOnly ? 'all' : [...(params.database.preserveTier ? ['settings[0].tier'] : []),
+          ...(params.database.preserveProtection ? ['deletion_protection', 'settings[0].deletion_protection_enabled'] : []),
+          ...(automatedBackups ? [...preserveBackupSettings, 'settings[0].retain_backups_on_delete',
           'settings[0].final_backup_config', 'settings[0].availability_type'] : [backupBlock]), 'settings[0].edition'],
         // Enterprise-only defaults cannot resize a retained Plus instance.
         // Evaluate the effective plan values, after ignore_changes preserves its

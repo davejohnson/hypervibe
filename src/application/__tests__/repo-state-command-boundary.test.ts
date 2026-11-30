@@ -152,6 +152,7 @@ describe('canonical command repository-state boundary', () => {
       project: 'unsafe-app',
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           database: { provider: 'fixture-database' },
@@ -198,6 +199,7 @@ describe('canonical command repository-state boundary', () => {
       project: 'edited-before-apply',
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           database: { provider: 'railway' },
@@ -267,6 +269,7 @@ describe('canonical command repository-state boundary', () => {
       project: 'stale-provider-metadata',
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           database: { provider: 'railway' },

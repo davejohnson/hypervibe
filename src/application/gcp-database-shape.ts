@@ -1,4 +1,4 @@
-import { environmentProfile } from '../domain/services/infrastructure-engine-selection.js';
+import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 
 /**
@@ -13,6 +13,8 @@ export interface GcpDatabaseShape {
   tier: string;
   monthlyUsd: number;
   deletionProtection: boolean;
+  preserveTier: boolean;
+  preserveProtection: boolean;
   retainedBackups: number;
   transactionLogDays: number;
   /** One sentence for the plan: size, monthly cost and protection. */
@@ -31,14 +33,14 @@ export function gcpSmallestDatabaseSize(): { tier: string; label: string; monthl
   return SIZES.micro;
 }
 
-export function gcpDatabaseShape(environmentName: string, database: NonNullable<EnvironmentSpec['database']>): GcpDatabaseShape {
-  const production = environmentProfile(environmentName) === 'production';
-  const size = database.size ? SIZES[database.size] : production ? SIZES.small : SIZES.micro;
-  const deletionProtection = database.deletionProtection ?? production;
-  const retainedBackups = production ? 14 : 7;
+export function gcpDatabaseShape(database: NonNullable<EnvironmentSpec['database']>): GcpDatabaseShape {
+  const size = SIZES[database.size ?? newCloudSqlSettings.size];
+  const deletionProtection = database.deletionProtection ?? newCloudSqlSettings.deletionProtection;
+  const retainedBackups = 14;
   const transactionLogDays = 7;
   return {
     tier: size.tier, monthlyUsd: size.monthlyUsd, deletionProtection, retainedBackups, transactionLogDays,
+    preserveTier: database.size === undefined, preserveProtection: database.deletionProtection === undefined,
     summary: `Database: ${size.label}, about US$${size.monthlyUsd} a month plus storage. `
       + (database.automatedBackups
         ? `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery. Automated backups stay enabled. Existing backup retention, location and point-in-time recovery settings are preserved. `

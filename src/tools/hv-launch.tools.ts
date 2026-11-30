@@ -1,3 +1,4 @@
+import { commandEnvironment } from '../application/command-environment.js';
 import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
@@ -10,7 +11,7 @@ import { projectField, envField } from './schemas.js';
 export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_launch',
-    'Take a Google Cloud (Cloud Run) environment, or an AWS or Azure testing environment, from spec to a working app in one guided command: connect the cloud, create or update infrastructure in as many reviewed rounds as needed, release the current code, and verify health and the custom domain. It stops only for decisions a person must make: choosing a billing account (status=needs_billing_choice → ask, then call again with billingAccountName), choosing an Azure subscription (status=needs_subscription → ask, then call again with azureSubscriptionId) and approving actions that cost money or delete data (status=needs_confirmation → show the changes and estimated monthly cost, then call again with the returned planId and exactly confirmActions). Call it again after pending results. Never substitute provider CLIs for a stop point.',
+    'Launch the selected site on Google Cloud, AWS or Azure. Connect the cloud, review infrastructure changes, release the code and return its public address. For a custom hostname, report HTTPS readiness separately. It stops only for decisions a person must make: choosing a billing account (status=needs_billing_choice → ask, then call again with billingAccountName), choosing an Azure subscription (status=needs_subscription → ask, then call again with azureSubscriptionId) and approving actions that cost money or delete data (status=needs_confirmation → show the changes and estimated monthly cost, then call again with the returned planId and exactly confirmActions). Call it again after pending results. Never substitute provider CLIs for a stop point.',
     {
       project: projectField,
       env: envField,
@@ -37,7 +38,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = new SpecStore().get(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
-      const environmentName = env?.trim() || Object.keys(specResult.spec.environments)[0] || 'staging';
+      const environmentName = commandEnvironment(specResult.spec, env);
       const result = await launchEnvironment(ctx, {
         ...(stopAfter && { stopAfter }),
         project, spec: specResult.spec, specRevision: specResult.revision, environmentName,
@@ -125,7 +126,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             ...(result.ciWorkflow?.changed ? { warnings: [`Hypervibe wrote ${result.ciWorkflow.path}. Commit and push it to ${result.ciWorkflow.branch} to turn on automatic releases.`] } : {}),
             hint: result.domain?.status === 'certificate_pending'
               ? `The app is live at its provider address. HTTPS is still pending for ${result.domain.name}; check hv_plan for the next domain step and confirm https://${result.domain.name}.`
-              : 'The app is live.',
+              : result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.',
             next: result.domain?.status === 'certificate_pending' ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });
       }

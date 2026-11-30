@@ -141,7 +141,7 @@ export function githubActionsServerProgramFingerprint(params: {
   });
 }
 
-export function resolveBranchDeployTargets(project: Project, previousStagingPromotionFor?: string): {
+export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -150,7 +150,7 @@ export function resolveBranchDeployTargets(project: Project, previousStagingProm
   const specRow = projectSpecRepo.findLatest(project.id);
   const parsedSpec = specRow ? projectSpecSchema.safeParse(specRow.document) : null;
   if (parsedSpec?.success) {
-    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, previousStagingPromotionFor);
+    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, installedPromotion);
     const byEnvironment = new Map(resolved.targets.map((target) => [target.environmentName, target]));
     const resolving = new Set<string>();
     const resolveProgram = (target: BranchDeployTarget): string => {
@@ -692,7 +692,7 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
 `;
 }
 
-function branchDeployWorkflowPath(provider: string, environmentName: string): string {
+export function branchDeployWorkflowPath(provider: string, environmentName: string): string {
   const safeEnvironment = environmentName.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
   return `.github/workflows/deploy-${provider}-${safeEnvironment}.yml`;
 }

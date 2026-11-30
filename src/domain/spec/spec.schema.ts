@@ -1,4 +1,4 @@
-import { isProductionEnvironment } from './production-environment.js';
+import { repositoryEnvironment } from './repository-environment.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
@@ -276,6 +276,18 @@ const databaseRestoreCopySchema = z.union([
 ]);
 export type DatabaseRestoreCopy = z.infer<typeof databaseRestoreCopySchema>;
 
+const awsDatabaseServerSchema = z.object({
+  minCapacity: z.number().min(0).max(256).multipleOf(0.5).optional(),
+  maxCapacity: z.number().min(0.5).max(256).multipleOf(0.5).optional(),
+  pauseAfterSeconds: z.number().int().min(300).max(86400).optional(),
+  deletionProtection: z.literal(false, { error: "Hypervibe currently supports Aurora deletion protection off. Removing the server requires a final snapshot." }).optional(),
+}).strict().refine(s => (s.minCapacity ?? sharedDatabaseServerDefaults.aws.minCapacity) <= (s.maxCapacity ?? sharedDatabaseServerDefaults.aws.maxCapacity),
+  { message: 'Aurora minimum capacity must be at most its maximum capacity.' });
+const azureDatabaseServerSchema = z.object({
+  skuName: z.string().regex(/^(B|GP|MO)_Standard_[A-Za-z0-9_]+$/, 'Use an Azure PostgreSQL server SKU such as B_Standard_B1ms.').optional(),
+  storageMb: z.number().int().min(32768).max(67108864).optional(),
+}).strict();
+
 export const databaseSpecSchema = z.object({
   provider: providerIdSchema,
   engine: z.literal('postgres').default('postgres'),
@@ -304,6 +316,7 @@ export const databaseSpecSchema = z.object({
    * New standalone databases record micro unless the owner selects a size.
    */
   size: z.enum(['micro', 'small', 'medium', 'large']).optional(),
+  server: z.union([awsDatabaseServerSchema, azureDatabaseServerSchema]).optional(),
   /**
    * Refuse to delete the database until this is turned off in its own reviewed
    * change. New standalone Cloud SQL declarations record this as enabled.
@@ -311,7 +324,7 @@ export const databaseSpecSchema = z.object({
   deletionProtection: z.boolean().optional(),
   /**
    * 'dedicated' gives an environment its own Cloud SQL instance. 'app' puts its
-   * database on a project server. AWS and Azure testing databases use 'app'.
+   * database on a project server. New dedicated databases retain per-environment settings.
    */
   placement: z.enum(['app', 'dedicated']).optional(),
 }).strict();
@@ -336,9 +349,9 @@ export const deploySpecSchema = z.object({
   trigger: z.enum(['ci', 'native']).optional(),
   /** The owner declares this release reads and writes no persistent application data, including external stores. */
   statelessRollback: z.literal(true).optional(),
-  /** Git branch used as the source ref. Defaults to main for staging and production. */
+  /** Git branch used as the source ref. Defaults to main. */
   branch: z.string().min(1).optional(),
-  /** CI branch deploys default to true for staging and false for production. */
+  /** New branch deploys default to automatic on previews and manual for a live site. */
   autoDeploy: z.boolean().optional(),
   /** Environment whose verified exact-SHA release is required before this manual deployment. */
   promoteFrom: z.string().min(1).optional(),
@@ -354,11 +367,10 @@ export const deploySpecSchema = z.object({
 }).strict();
 
 export function effectiveBranchCiAutoDeploy(
-  environmentName: string,
   configured: boolean | undefined,
   production?: boolean
 ): boolean {
-  return configured ?? !isProductionEnvironment(environmentName, production);
+  return configured ?? production === false;
 }
 
 export const collaborationLabelSpecSchema = z.object({
@@ -2308,19 +2320,8 @@ export const currentProjectSpecSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
-  databaseServers: z.object({
-    aws: z.object({
-      minCapacity: z.number().min(0).max(256).multipleOf(0.5).optional(),
-      maxCapacity: z.number().min(0.5).max(256).multipleOf(0.5).optional(),
-      pauseAfterSeconds: z.number().int().min(300).max(86400).optional(),
-      deletionProtection: z.literal(false, { error: "Hypervibe currently supports Aurora deletion protection off. Removing the server requires a final snapshot." }).optional(),
-    }).strict().refine(s => (s.minCapacity ?? sharedDatabaseServerDefaults.aws.minCapacity) <= (s.maxCapacity ?? sharedDatabaseServerDefaults.aws.maxCapacity),
-      { message: 'Aurora minimum capacity must be at most its maximum capacity.' }).optional(),
-    azure: z.object({
-      skuName: z.string().regex(/^(B|GP|MO)_Standard_[A-Za-z0-9_]+$/, 'Use an Azure PostgreSQL server SKU such as B_Standard_B1ms.').optional(),
-      storageMb: z.number().int().min(32768).max(67108864).optional(),
-    }).strict().optional(),
-  }).strict().optional(),
+  primaryEnvironment: z.string().min(1).optional(),
+  databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
   projectCare: z.object({
     runtimeObservation: z.boolean(),
     backups: z.boolean(),
@@ -2340,7 +2341,16 @@ export const currentProjectSpecSchema = z.object({
   ).default({}),
   environments: z.record(z.string().min(1), environmentSpecSchema),
 }).strict().superRefine((spec, ctx) => {
+  if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
+    ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
+  }
   for (const [environmentName, env] of Object.entries(spec.environments)) {
+    if (env.database?.server && (env.database.placement === 'app'
+      || !(env.hosting.provider === 'aws' && awsDatabaseServerSchema.safeParse(env.database.server).success
+        || env.hosting.provider === 'azure' && azureDatabaseServerSchema.safeParse(env.database.server).success))) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'server'],
+        message: 'Per-environment server settings belong to a dedicated database on the selected provider. Configure shared servers in databaseServers.' });
+    }
     if (env.runtimeObservation && (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(environmentName)
       || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider))) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'runtimeObservation'],
@@ -2476,7 +2486,7 @@ export const currentProjectSpecSchema = z.object({
         path: promotionIssuePath(targetName),
       });
     }
-    if (effectiveBranchCiAutoDeploy(targetName, target.deploy?.autoDeploy, target.production)) {
+    if (effectiveBranchCiAutoDeploy(target.deploy?.autoDeploy, target.production)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'an environment with deploy.promoteFrom must have effective autoDeploy=false',
@@ -2633,8 +2643,7 @@ export const currentProjectSpecSchema = z.object({
     });
   }
   if (restoreDrillEnvironments.length === 1) {
-    const canonicalEnvironment = spec.github?.canonicalEnvironment
-      ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0]);
+    const canonicalEnvironment = repositoryEnvironment(spec);
     if (restoreDrillEnvironments[0] !== canonicalEnvironment) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
