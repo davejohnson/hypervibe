@@ -22,6 +22,7 @@ import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as sharedEngine from '../engine-shared.js';
 import { createCommandContext } from '../context.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
+import * as publishedSetup from '../production-git.js';
 import { switchedProductionCheckout } from './production-archive.fixture.js';
 import { releaseEngineServices, releaseGcpEngineServices } from '../infrastructure-engine.js';
 import { formatCommandResult } from '../presentation.js';
@@ -116,6 +117,8 @@ describe('GCP release without a local checkout', () => {
       expect(String(target)).toBe(url);
       return new Response(null, { status: 404 });
     });
+    vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({ defaultBranch: 'main',
+      defaultCommit: git('rev-parse', 'HEAD').toString().trim(), spec: f.spec });
     const commands = createCommandRegistry(createCommandContext());
     vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
     try {
@@ -153,7 +156,7 @@ describe('GCP release without a local checkout', () => {
       writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify({ ...f.spec, gitRemoteUrl: 'https://github.com/other/repository' }));
       git('add', '.');
       git('-c', 'user.name=Teammate', '-c', 'user.email=teammate@example.invalid', 'commit', '--quiet', '-m', 'Different source repository');
-      expect(await deploy()).toMatchObject({ ok: false, error: { message: expect.stringMatching(/different.*repositor/i) } });
+      expect(await deploy()).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('Git origin') } });
       expect(f.uploadBuild).toHaveBeenCalledOnce();
     } finally { vi.unstubAllEnvs(); }
   });

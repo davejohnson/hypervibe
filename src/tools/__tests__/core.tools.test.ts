@@ -5,6 +5,7 @@ import '../../application/providers.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as publishedSetup from '../../application/production-git.js';
 import * as careBranch from '../../application/project-care-defaults.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
@@ -257,6 +258,21 @@ describe('hv_spec', () => {
     } finally { vi.restoreAllMocks(); await t.close(); }
   });
 
+  it('records where a new app is live and preserves that choice on a full spec replacement', async () => {
+    const t = await makeClient();
+    const project = 'environment-roles';
+    try {
+      const host = { hosting: { provider: 'railway' } };
+      const environments = { storefront: host, live: host, preprod: host, 'product-demo': host, rehearsal: { ...host, production: false } };
+      expect((await t.call('hv_spec', { project, spec: { environments } })).ok).toBe(true);
+      const roles = async () => Object.fromEntries(Object.entries((await t.call('hv_spec', { project })).data.spec.environments)
+        .map(([name, env]) => [name, (env as { production?: boolean }).production]));
+      expect(await roles()).toEqual({ storefront: true, live: true, preprod: false, 'product-demo': false, rehearsal: false });
+      expect((await t.call('hv_spec', { project, replace: true, spec: { project, environments: { rehearsal: host } } })).ok).toBe(true);
+      expect(await roles()).toEqual({ rehearsal: false });
+    } finally { await t.close(); }
+  });
+
   it.each(['railway', 'fixture-hosting'])(
     'warns about resource differences on spec write/read without copying them for %s', async (provider) => {
       const t = await makeClient();
@@ -322,6 +338,7 @@ describe('hv_spec', () => {
   });
 
   it('bootstraps the read-first MCP workflow in a completely new git repository', async () => {
+    vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({});
     const oldCwd = process.cwd();
     const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'hypervibe-fresh-project-')));
@@ -551,6 +568,7 @@ describe('hv_spec', () => {
   // requests. Under the full serial suite it can exceed the global 10-second
   // unit-test budget without a product failure; retain a finite local deadline.
   it('keeps delegated base values out of the environment scaffold while syncing explicit deploy inputs', async () => {
+    vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({});
     const oldCwd = process.cwd();
     const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'hypervibe-environment-secret-inputs-')));
@@ -1659,6 +1677,7 @@ describe('hv_spec', () => {
         },
       },
     };
+    execFileSync('git', ['remote', 'add', 'origin', repoSpec.gitRemoteUrl], { cwd: repoDir });
     writeFileSync(specPath, `${JSON.stringify(repoSpec, null, 2)}\n`, 'utf8');
     writeFileSync(path.join(repoDir, '.hypervibe', 'bindings.json'), `${JSON.stringify({
       version: 1,

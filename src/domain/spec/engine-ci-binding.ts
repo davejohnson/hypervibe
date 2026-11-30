@@ -14,7 +14,7 @@ const workload = z.object({
 }).strict();
 export const engineCiBindingSchema = z.object({
   version: z.literal(1), provider: z.enum(['aws', 'azure']), repository: id, branch: id,
-  environmentName: id, environmentId: z.string().regex(/^[a-zA-Z0-9-]+$/),
+  environmentName: id, production: z.boolean().optional(), autoDeploy: z.boolean().optional(), environmentId: z.string().regex(/^[a-zA-Z0-9-]+$/),
   appliedContractHash: z.string().regex(/^[a-f0-9]{64}$/), region: z.string().regex(/^[a-z0-9-]+$/), prefix: z.string().regex(/^[a-z0-9-]+$/),
   services: z.record(z.string(), workload),
   aws: z.object({ accountId: z.string().regex(/^\d{12}$/), roleArn: id, buildProjectArn: id, sourceBucket: id, repositoryUrl: id, packageParameter: id.optional() }).strict().optional(),
@@ -22,6 +22,11 @@ export const engineCiBindingSchema = z.object({
     registryId: id, registryLoginServer: z.string().regex(/^[a-z0-9]+\.azurecr\.io$/), buildTaskId: id.optional() }).strict().optional(),
 }).strict();
 export type EngineCiBinding = z.infer<typeof engineCiBindingSchema>;
+
+// Before roles were recorded, AWS and Azure branch workflows always deployed pushes.
+export function engineCiDeploysPush(binding: Pick<EngineCiBinding, 'autoDeploy' | 'production'>): boolean {
+  return binding.autoDeploy ?? binding.production !== true;
+}
 
 /** Only public native identities belong in the committed release contract. */
 export function parseEngineCiBinding(value: unknown): EngineCiBinding {
@@ -75,6 +80,8 @@ export function admitEngineCiRelease(input: { rawSpec: unknown; bindings: unknow
   if (value === undefined || value === null) return { status: 'skipped', message: 'No applied CI binding is recorded. Apply the infrastructure and commit its bindings before enabling releases.' };
   const binding = parseEngineCiBinding(value); const intent = engineCiIntent(spec, input.environmentName);
   if (envelope?.version !== 1 || envelope.project !== spec.project || !intent
+    || binding.production !== spec.environments[input.environmentName]?.production
+    || binding.autoDeploy !== undefined && binding.autoDeploy !== spec.environments[input.environmentName]?.deploy?.autoDeploy
     || binding.environmentName !== input.environmentName || binding.repository !== intent.repository || binding.branch !== intent.branch
     || input.repository !== binding.repository || input.ref !== `refs/heads/${binding.branch}` || !/^[a-f0-9]{40}$/.test(input.sha)
     || spec.environments[input.environmentName]?.hosting.provider !== binding.provider

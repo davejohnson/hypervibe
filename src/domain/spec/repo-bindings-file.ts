@@ -22,6 +22,7 @@ import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
 import { backupPolicyAttempts, mergeBackupPolicyAttempts } from '../services/backup-policy-attempts.js';
 import { projectRecoveryDatabases, recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
+import { taskDefinitionIdentity } from './aws-task-definition.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 
 // Bindings are the inverse of the spec's source-of-truth contract: the DB
@@ -496,12 +497,96 @@ export function bindingSourceCommit(file: BindingExport, published = false): str
   } catch { return null; }
 }
 
+/** Preserve every binding except observations that a release can change on the same workload. */
+function releaseTargets(bindings: Record<string, unknown>): Record<string, unknown> {
+  const provider = bindings.provider;
+  if (provider !== 'aws' && provider !== 'azure') return bindings;
+  const data = asRecord(bindings[provider]);
+  if (!data || data.kind !== 'opentofu') return bindings;
+  const target = { ...data };
+  const services = asRecord(bindings.services);
+  if (provider === 'azure') {
+    for (const field of ['image', 'imageCommit', 'imageEvidence']) delete target[field];
+    const releases = asRecord(data.verifiedWebReleases);
+    if (releases) {
+      const retained = { ...releases };
+      for (const [name, revision] of Object.entries(releases)) {
+        const receipt = asRecord(revision);
+        if (receipt && asRecord(services?.[name])?.url === 'https://' + receipt.hostname
+          && Object.keys(receipt).every(key => ['image', 'commit', 'hostname', 'revisionId'].includes(key))) delete retained[name];
+      }
+      if (Object.keys(retained).length) target.verifiedWebReleases = retained;
+      else delete target.verifiedWebReleases;
+    }
+  } else {
+    for (const field of ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile']) delete target[field];
+  }
+  const result = { ...bindings, [provider]: target };
+  if (provider === 'aws' && services) {
+    result.services = Object.fromEntries(Object.entries(services).map(([name, value]) => {
+      const service = asRecord(value);
+      if (!service || !['ecs-service', 'ecs-task'].includes(String(service.resourceType))) return [name, value];
+      const stable = { ...service };
+      for (const key of service.resourceType === 'ecs-task' ? ['taskDefinitionArn', 'serviceId'] : ['taskDefinitionArn']) {
+        const family = typeof service[key] === 'string' && taskDefinitionIdentity(service[key])?.familyArn;
+        if (family) stable[key] = family;
+      }
+      return [name, stable];
+    }));
+  }
+  return result;
+}
+
+export function sameReleaseTargets(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return isDeepStrictEqual(releaseTargets(a), releaseTargets(b));
+}
+
+/** Rollback can use its own release receipt when the rest of the tracked export still matches HEAD. */
+export function matchesLocalReleaseExport(root: string, project: string, environment: Environment,
+  published: string, recorded: Record<string, unknown>): boolean {
+  const file = bindingsPath(root);
+  const raw = bindingGit(root, ['show', published + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
+  const original = repoBindingsFileSchema.parse(parseBindingsJson(raw, file));
+  const previous = original.environments[environment.name];
+  if (original.project !== project || !previous || isDeepStrictEqual(previous.platformBindings, recorded)
+    || !sameReleaseTargets(previous.platformBindings, recorded)) return false;
+  original.environments[environment.name] = { platformBindings: recorded };
+  return readExistingBindingsFile(file) === JSON.stringify(original, null, 2) + '\n';
+}
+
+/** A local provider write must appear in Git after this checkout before another device can replace it. */
+export function pendingBindingExport(file: string): string | null {
+  const root = path.dirname(path.dirname(file));
+  try {
+    const base = bindingGit(root, ['rev-parse', '--verify', 'HEAD']);
+    return `export:${base}`;
+  } catch { return null; }
+}
+
 export function bindingSourceAdvances(
   file: BindingExport, previous: string, published: string, environment: string, recorded: Record<string, unknown>,
 ): boolean {
   if (previous === published) return false;
   try {
-    bindingGit(path.dirname(path.dirname(file.path)), ['merge-base', '--is-ancestor', previous, published]);
+    const root = path.dirname(path.dirname(file.path));
+    const pending = /^export:([0-9a-f]{40,64})$/.exec(previous);
+    const base = pending?.[1] ?? previous;
+    bindingGit(root, ['merge-base', '--is-ancestor', base, published]);
+    if (pending) {
+      const pathspec = HYPERVIBE_DIR + '/' + BINDINGS_FILE;
+      const commits = bindingGit(root, ['rev-list', '--reverse', '--first-parent', '--ancestry-path', base + '..' + published, '--', pathspec]);
+      const matches = (commit: string) => !!bindingGit(root, ['ls-tree', commit, '--', pathspec])
+        && isDeepStrictEqual(bindingsAt(file, commit).environments[environment]?.platformBindings, recorded);
+      // Another environment can be published in the same commit. Prove a change
+      // to these exact IDs after the local write, including after a Git revert.
+      let matched = matches(base);
+      for (const commit of commits.split('\n').filter(Boolean)) {
+        const next = matches(commit);
+        if (next && !matched) return true;
+        matched = next;
+      }
+      return false;
+    }
     return isDeepStrictEqual(bindingsAt(file, previous).environments[environment]?.platformBindings, recorded);
   } catch { return false; }
 }
@@ -568,6 +653,7 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
     }
     return null;
   }
+  if (raw !== null && isDeepStrictEqual(JSON.parse(raw), current)) return file;
   const dir = path.dirname(file);
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`, 'utf8');

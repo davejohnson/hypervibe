@@ -96,6 +96,32 @@ describe('production source', () => {
     expect((await run('hv_status')).ok).toBe(true);
     expect((await run('hv_deploy', { env: 'staging' })).ok).toBe(true);
   });
+  it('protects the published live environment even when a teammate has its older spec', async () => {
+    const { current, stale, run, ran } = fixture();
+    const config = path.join(current, '.hypervibe/spec.json');
+    const spec = JSON.parse(readFileSync(config, 'utf8'));
+    spec.environments.storefront = { ...spec.environments.staging, production: true };
+    spec.environments.staging.production = true;
+    spec.environments.preprod = { ...spec.environments.staging, production: false };
+    writeFileSync(config, JSON.stringify(spec));
+    git(current, 'commit', '-qam', 'Mark the customer-facing environment'); git(current, 'push', '-q');
+    expect((await run('hv_deploy', { env: 'storefront' })).ok).toBe(false);
+    expect((await run('hv_deploy')).ok).toBe(false);
+    expect(ran).toEqual([]);
+    expect((await run('hv_deploy', { env: 'preprod' })).ok).toBe(true);
+    git(stale, 'pull', '-q');
+    expect((await run('hv_deploy', { env: 'storefront' })).ok).toBe(true);
+  });
+
+  it('allows a preview against an empty Git origin and requires the live setup to be published', async () => {
+    const { stale, run } = fixture();
+    const empty = path.join(base, 'new-app.git');
+    git(base, 'init', '--bare', '--quiet', '--initial-branch=main', empty);
+    git(stale, 'remote', 'set-url', 'origin', empty);
+    expect((await run('hv_plan', { env: 'staging' })).ok).toBe(true);
+    expect((await run('hv_deploy', { env: 'production' })).ok).toBe(false);
+  });
+
   it('requires the same reviewed revision on apply even after pulling a newer commit', async () => {
     const { current, stale, run, ran, project } = fixture();
     const review = await run('hv_plan', { project: project.id, env: 'production' });
@@ -118,6 +144,41 @@ describe('production source', () => {
     writeFileSync(path.join(stale, '.hypervibe/bindings.json'), '{}');
     expect((await run('hv_deploy', { env: 'production' })).ok).toBe(false);
   });
+  it.each(['aws', 'azure'] as const)('admits rollback after a local %s release export, and checks edits to that export', async provider => {
+    const { current } = repositories(0);
+    process.chdir(current);
+    const origin = 'file://mirror' + path.join(base, 'remote.git');
+    git(current, 'remote', 'set-url', 'origin', origin);
+    const services = { web: { serviceId: 'bound-service', url: 'https://service.example.test' } };
+    writeFileSync(path.join(current, '.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'app',
+      environments: { production: { hosting: { provider }, services: { web: {} } } } }));
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({});
+    const initial = { provider, projectId: 'account', environmentId: 'region', services, [provider]: { kind: 'opentofu' } };
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: initial });
+    git(current, 'add', '.hypervibe'); git(current, 'commit', '-qm', 'Publish bound production service'); git(current, 'push', '-q');
+    const digest = 'example.registry/app@sha256:' + 'a'.repeat(64);
+    const result = provider === 'aws' ? { imageUri: digest, imageHasDockerfile: true } : { image: digest, imageCommit: 'a'.repeat(40), imageEvidence: 'release',
+      verifiedWebReleases: { web: { image: digest, commit: 'a'.repeat(40), hostname: 'service.example.test', revisionId: 'prior-revision' } } };
+    ctx.repos.environments.updatePlatformBindings(env.id, { [provider]: { kind: 'opentofu', ...result } });
+    const registry = new CommandRegistry(ctx);
+    registry.register('hv_rollback', 'Resolve the selected rollback environment', { env: z.string() }, () => {
+      expect(ctx.resolveProjectOrThrow({}).id).toBe(project.id);
+      return { ok: true };
+    });
+    const rollback = () => registry.execute('hv_rollback', { env: 'production' });
+    expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toContain('M');
+    const restored = await rollback();
+    expect(restored.ok, JSON.stringify(restored.error)).toBe(true);
+    const file = path.join(current, '.hypervibe/bindings.json');
+    const raw = readFileSync(file, 'utf8');
+    writeFileSync(file, raw.replace(digest, 'edited-image'));
+    expect((await rollback()).ok).toBe(false);
+    writeFileSync(file, raw);
+    ctx.repos.environments.updatePlatformBindings(env.id, { services: { web: { ...services.web, serviceId: 'different-service' } } });
+    expect((await rollback()).ok).toBe(false);
+  });
+
   it('checks the matching origin even when an older checkout has no setup file', async () => {
     const { stale, project, ctx, run, ran } = fixture();
     ctx.repos.projects.update(project.id, { gitRemoteUrl: git(stale, 'remote', 'get-url', 'origin') });
@@ -256,6 +317,59 @@ describe('repository setup and recorded provider bindings', () => {
     utimesSync(path.join(stale, bindingsFile), oldTime, oldTime);
     expect(ctx.resolveProjectOrThrow({ project: project.id }).id).toBe(project.id);
     expect(ctx.repos.environments.findById(env.id)!.platformBindings).toEqual(next);
+  });
+
+  it('reads status after two devices release and publish in turn', async () => {
+    const { current, stale } = repositories(0);
+    for (const checkout of [current, stale]) git(checkout, 'remote', 'set-url', 'origin', 'file://mirror' + path.join(base, 'remote.git'));
+    const spec = { version: 1, project: 'app', environments: { staging: { hosting: { provider: 'azure' }, services: {} } } };
+    writeFileSync(path.join(current, '.hypervibe/spec.json'), JSON.stringify(spec));
+    git(current, 'commit', '-qam', 'Configure Azure'); git(current, 'push', '-q');
+    const first = { provider: 'azure', projectId: 'subscription', environmentId: 'group', azure: { kind: 'opentofu', imageCommit: 'a'.repeat(40) } };
+    writeFileSync(path.join(current, bindingsFile), JSON.stringify({ version: 1, project: 'app', environments: { staging: { platformBindings: first } } }, null, 2) + '\n');
+    git(current, 'add', bindingsFile); git(current, 'commit', '-qm', 'Bind application'); git(current, 'push', '-q');
+    const open = (checkout: string, database: string) => {
+      process.chdir(checkout);
+      SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(base, database)).migrate();
+      const ctx = createCommandContext();
+      const project = ctx.resolveProjectOrThrow({ project: 'app' });
+      new SpecStore().get(project);
+      return { ctx, project, env: ctx.repos.environments.findByProjectAndName(project.id, 'staging')! };
+    };
+    const release = (checkout: string, database: string, letter: string) => {
+      const { ctx, env } = open(checkout, database);
+      ctx.repos.environments.updatePlatformBindings(env.id, { azure: { ...first.azure, imageCommit: letter.repeat(40) } });
+      if (letter === 'b') ctx.repos.environments.create({ projectId: env.projectId, name: 'testing', platformBindings: { projectId: 'separate' } });
+      git(checkout, 'commit', '-qam', 'Publish release ' + letter); git(checkout, 'push', '-q');
+    };
+    release(current, 'first.db', 'b');
+    git(stale, 'pull', '-q'); release(stale, 'second.db', 'c');
+    process.chdir(current); git(current, 'pull', '-q');
+    SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(base, 'first.db')).migrate();
+    const ctx = createCommandContext();
+    const env = ctx.repos.environments.findByProjectId(ctx.repos.projects.findAll()[0]!.id)[0]!;
+    const status = await createCommandRegistry(ctx).execute('hv_status', { env: 'staging' });
+    expect(status.ok, JSON.stringify(status.error)).toBe(true);
+    expect(ctx.repos.environments.findById(env.id)).toEqual(env);
+    expect(ctx.resolveProjectOrThrow({}).name).toBe('app');
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings.azure).toMatchObject({ imageCommit: 'c'.repeat(40) });
+  });
+
+  it('keeps an unpublished release on the same workload when another checkout still contains a published image', () => {
+    const { current, stale } = repositories(0);
+    for (const checkout of [current, stale]) git(checkout, 'remote', 'set-url', 'origin', 'file://mirror' + path.join(base, 'remote.git'));
+    const initial = { provider: 'azure', projectId: 'subscription', environmentId: 'group', azure: { kind: 'opentofu', imageCommit: 'a'.repeat(40) } };
+    writeFileSync(path.join(current, bindingsFile), JSON.stringify({ version: 1, project: 'app', environments: { staging: { platformBindings: initial } } }, null, 2) + '\n');
+    git(current, 'add', bindingsFile); git(current, 'commit', '-qm', 'First release'); git(current, 'push', '-q'); git(stale, 'pull', '-q');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({});
+    const env = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
+    const next = { ...initial.azure, imageCommit: 'b'.repeat(40) };
+    ctx.repos.environments.updatePlatformBindings(env.id, { azure: next });
+    process.chdir(stale);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings.azure).toEqual(next);
   });
 
   it('keeps the published A after A → B → A when a second checkout still contains B', () => {

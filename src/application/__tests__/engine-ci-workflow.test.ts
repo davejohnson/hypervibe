@@ -33,6 +33,17 @@ describe('keyless release workflow', () => {
     expect(workflow.jobs.release.if).toContain('refs/heads/release');
   });
 
+  it('uses the declared role for the live service and a preview with prod in its name', () => {
+    const config = { branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+      provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g', releaseIdentity: 'release@demo-project.iam.gserviceaccount.com', services: [] };
+    const live = renderReleaseWorkflow({ ...config, environmentName: 'storefront', production: true });
+    expect(YAML.parse(live).on).toEqual({ workflow_dispatch: {} });
+    expect(live).toContain('Verify production branch head');
+    const preview = renderReleaseWorkflow({ ...config, environmentName: 'preprod', production: false });
+    expect(YAML.parse(preview).on.push).toEqual({ branches: ['main'] });
+    expect(preview).not.toContain('Verify production branch head');
+  });
+
   it('upgrades the published production workflow with a rollback receipt for the same build and release target', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-production-workflow-'));
     const destination = path.join(dir, '.github/workflows/hypervibe-release-production.yml');

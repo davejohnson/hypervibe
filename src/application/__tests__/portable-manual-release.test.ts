@@ -16,6 +16,7 @@ import { azureCiRegistry } from '../../domain/spec/engine-ci-registry.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
+import * as publishedGit from '../production-git.js';
 import * as awsRelease from '../../adapters/providers/aws/aws-release.client.js';
 import * as azureRelease from '../../adapters/providers/azure/azure-release.client.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -66,6 +67,9 @@ async function clone(provider: 'aws' | 'azure', bindings: (owner: string) => Rec
     return env.id;
   });
   git(original, 'add', '.'); git(original, 'commit', '-qm', 'existing bound service');
+  vi.spyOn(publishedGit, 'readPublishedSetup').mockResolvedValue({
+    defaultBranch: 'main', defaultCommit: git(original, 'rev-parse', 'HEAD'), spec: projectSpecSchema.parse(spec),
+  });
   const checkout = directory();
   git(checkout, 'clone', '-q', original, '.'); git(checkout, 'remote', 'set-url', 'origin', remote); vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
   writeFileSync(path.join(checkout, 'app.txt'), 'new code'); git(checkout, 'add', 'app.txt'); git(checkout, 'commit', '-qm', 'unbuilt application commit');

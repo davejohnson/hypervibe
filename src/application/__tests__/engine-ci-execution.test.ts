@@ -23,12 +23,12 @@ const webDigest = `sha256:${'b'.repeat(64)}`;
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(`${tmpdir()}/hv-ci-execution-`); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); rmSync(directory, { recursive: true, force: true }); process.exitCode = 0; });
-function fixture(options: { environmentName?: string; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
+function fixture(options: { environmentName?: string; production?: boolean; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
   const environmentName = options.environmentName ?? 'preview';
   const rawSpec = { version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`, runtime: { kind: 'node', version: '22', installCommand: 'npm ci', buildCommand: 'npm run build' },
-    environments: { [environmentName]: { hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    environments: { [environmentName]: { production: options.production, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
       services: { web: { workloadKind: 'web', public: options.public ?? true, healthCheckPath: options.path ?? '/health', ...(options.serviceCommand ? { releaseCommand: options.serviceCommand } : {}), ...(options.startCommand ? { startCommand: options.startCommand } : {}) } }, ...(options.migrations ? { migrations: options.migrations } : {}) } } };
-  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
+  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, production: options.production, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
     services: { web: { serviceId: webArn, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`, sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
   const bindings = { version: 1, project: 'app', environments: { [environmentName]: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
@@ -105,6 +105,12 @@ it.each(['queued', 'moved during build', 'current', 'old workflow without token'
   expect(result.status).toBe(mode === 'current' ? 'released' : mode === 'moved during build' ? 'failed' : 'blocked');
   if (mode !== 'current') expect(result.message).toMatch(/branch/i);
 });
+it('keeps a push to a manually released storefront from starting a build', async () => {
+  const f = fixture({ environmentName: 'storefront', production: true });
+  const calls = transport(f.github);
+  expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'skipped' });
+  expect(calls).toEqual([]);
+});
 it('skips a missing applied marker with zero authentication and provider requests', async () => {
   const f = fixture({ marker: false }); const calls = transport(f.github);
   expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'skipped' }); expect(calls).toEqual([]); expect(fetch).not.toHaveBeenCalled();
@@ -138,6 +144,20 @@ it('authenticates with the exact OIDC role, verifies native identity before buil
   expect(update.body.primaryContainer).toMatchObject({ containerPort: 8080, environment: [{ name: 'UNCHANGED', value: 'retained' }] });
   expect(JSON.stringify(result)).not.toMatch(/private-cloud|github-private|signature|client_secret|WebIdentityToken/);
   expect(execFileSync('git', ['-C', directory, 'status', '--porcelain'], { encoding: 'utf8' })).toBe('');
+});
+it('resolves the receipt from the archived production runner workflow at its producing commit', async () => {
+  // Captured by running b1b9fbc1's producer with its workflow, spec and bindings committed in a synthetic repository.
+  const archived = new URL('./fixtures/production-workflows-v0.1.52/', import.meta.url);
+  const { receipt, spec, bindings } = JSON.parse(readFileSync(new URL('engine-run.json', archived), 'utf8'));
+  const workflow = readFileSync(new URL('engine.yml', archived), 'utf8');
+  const source = { sha: receipt.revision, repository: receipt.repository, environment: receipt.environment, spec, bindings, workflow, receipt };
+  serveReleaseArtifact(source);
+  const candidate = () => ciRollbackCandidate(projectSpecSchema.parse(spec), source.environment, source.sha);
+  expect(await candidate()).toMatchObject({ commit: source.sha, sourceRunId: '123', runStartedAt: '2026-07-10T10:00:00Z',
+    workloads: [{ resource: bindings.environments.production.platformBindings.engineCi.services.web.serviceId,
+      image: bindings.environments.production.platformBindings.engineCi.aws.repositoryUrl + '@' + digest }] });
+  source.workflow = workflow + '\n# unrecognized producer';
+  expect(await candidate()).toHaveProperty('blocked');
 });
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });

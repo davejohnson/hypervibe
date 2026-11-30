@@ -1,5 +1,4 @@
 import { productionSource } from '../lib/production-source.js';
-import { repositoryIdentity } from './production-git.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
@@ -18,9 +17,9 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
-import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, parseGitHubRepoFromRemote, repositoryIdentity } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, sameReleaseTargets, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
@@ -58,6 +57,13 @@ export interface CommandContext {
 
   /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
+}
+
+function requireCheckoutOwner(origin: string | null, recorded?: string, declared?: string): void {
+  const actual = repositoryIdentity(origin);
+  if ([recorded, declared].some(expected => expected && (!actual || repositoryIdentity(expected) !== actual))) {
+    throw new HvError('VALIDATION', 'Open the checkout with the Git origin recorded for this project.');
+  }
 }
 
 export function createCommandContext(): CommandContext {
@@ -152,20 +158,22 @@ export function createCommandContext(): CommandContext {
       const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
       const unchanged = isDeepStrictEqual(existing.platformBindings, merged);
       const previous = repos.environments.bindingSource(existing.id);
-      if (unchanged && (previous || readOnly)) continue;
+      const imported = previous?.startsWith('export:') ? null : previous;
+      if (unchanged && (imported || readOnly)) continue;
       // The public export may include data derived from component records.
       const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
         ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
       const recorded = publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id));
       const differs = !isDeepStrictEqual(recorded, platformBindings);
+      const sameTargets = differs && sameReleaseTargets(recorded, platformBindings);
       if (readOnly) {
-        if (differs) throw readOnlyConflict();
+        if (differs && !sameTargets) throw readOnlyConflict();
         continue;
       }
       let source: string | null;
       if (Object.keys(recorded).length && differs) {
         if (unchanged) continue; // This device already retains the newer recovery receipt.
-        source = previous && publishedCommit(envName);
+        source = publishedCommit(envName);
         if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
           throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
             hint: 'Pull the published bindings for this environment. If this device holds newer verified resource IDs, publish those bindings first.',
@@ -174,7 +182,7 @@ export function createCommandContext(): CommandContext {
       } else {
         // A provider write clears the previous commit. Before re-establishing its
         // baseline, verify that the published export agrees with the recorded IDs.
-        source = Object.keys(recorded).length ? previous ?? publishedCommit(envName) : localCommit();
+        source = Object.keys(recorded).length ? imported ?? publishedCommit(envName) : localCommit();
       }
       if (unchanged && !source) continue;
       verify.push(() => repos.environments.bindingSource(existing.id) === previous
@@ -203,25 +211,12 @@ export function createCommandContext(): CommandContext {
     }
     if (!repoSpec) return null;
     if (ref && ref !== repoSpec.spec.project) return null;
-    // Validate repository identity state before creating or updating local
-    // project records. Corrupt bindings must not leave a partial resolution
-    // side effect behind when the command ultimately fails closed.
-    const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
-
     const existing = repos.projects.findByName(repoSpec.spec.project);
-    const gitRemoteUrl = repoSpec.spec.gitRemoteUrl ?? detectGitRemoteUrl(startDir) ?? undefined;
-    if (existing) {
-      if (readOnly && gitRemoteUrl && existing.gitRemoteUrl !== gitRemoteUrl) {
-        throw new HvError('VALIDATION', 'Repository identity differs from the recorded project.', {
-          hint: 'Reconcile the reviewed project identity before read-only inspection.',
-        });
-      }
-      const project = gitRemoteUrl && existing.gitRemoteUrl !== gitRemoteUrl
-        ? repos.projects.update(existing.id, { gitRemoteUrl }) ?? existing
-        : existing;
-      hydrateRepoBindings(project, repoBindings, Boolean(readOnly));
-      return project;
-    }
+    const origin = detectGitRemoteUrl(startDir);
+    requireCheckoutOwner(origin, existing?.gitRemoteUrl, repoSpec.spec.gitRemoteUrl);
+    const gitRemoteUrl = origin ?? undefined;
+    if (existing) return existing;
+    const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
     if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
         hint: 'Initialize the intended project through the reviewed spec workflow before read-only inspection. Preview will not create it or select another project.',
@@ -249,9 +244,23 @@ export function createCommandContext(): CommandContext {
   };
 
   const hydrateAndReturn = (project: Project | null, startDir?: string, readOnly = false): Project | null => {
-    if (project) {
-      if (startDir) selectWorkspaceDirectory(startDir);
-      hydrateRepoBindings(project, readRepoBindingsOrThrow(project.name, startDir), readOnly);
+    if (project && startDir) {
+      const spec = readRepoSpecFile(startDir)?.spec;
+      const origin = detectGitRemoteUrl(startDir);
+      if (spec) requireCheckoutOwner(origin, project.gitRemoteUrl, spec.gitRemoteUrl);
+      const bindings = readRepoBindingsOrThrow(project.name, startDir);
+      selectWorkspaceDirectory(startDir);
+      if (spec?.project === project.name && !project.gitRemoteUrl && !readOnly && origin && repositoryIdentity(origin)) {
+        const id = project.id;
+        return getDb().transaction(() => {
+          const latest = repos.projects.findById(id)!;
+          requireCheckoutOwner(origin, latest.gitRemoteUrl, spec.gitRemoteUrl);
+          const owner = latest.gitRemoteUrl ? latest : repos.projects.update(id, { gitRemoteUrl: origin })!;
+          hydrateRepoBindings(owner, bindings);
+          return owner;
+        }).immediate();
+      }
+      hydrateRepoBindings(project, bindings, readOnly);
     }
     return project;
   };
@@ -266,12 +275,6 @@ export function createCommandContext(): CommandContext {
         { hint: 'Repair the existing .hypervibe/spec.json file before retrying. Hypervibe will not treat unreadable desired state as an uninitialized repository.' }
       );
     }
-  };
-
-  const workspaceMatchesProject = (project: Project, startDir: string): boolean => {
-    if (repoSpecProjectName(startDir) === project.name) return true;
-    const remoteUrl = detectGitRemoteUrl(startDir);
-    return Boolean(remoteUrl && repos.projects.findAllByGitRemoteUrl(remoteUrl).some(({ id }) => id === project.id));
   };
 
   /**
@@ -324,9 +327,19 @@ export function createCommandContext(): CommandContext {
     // Accept either a project id or name in one field.
     const stored = repos.projects.findById(ref) ?? repos.projects.findByName(ref);
     if (stored) {
-      const matchingDirectory = workspaceDirectories()
-        .find((startDir) => workspaceMatchesProject(stored, startDir));
-      return hydrateAndReturn(stored, matchingDirectory, Boolean(readOnly));
+      const owner = repositoryIdentity(stored.gitRemoteUrl);
+      let conflictingName = false;
+      for (const startDir of workspaceDirectories()) {
+        const named = repoSpecProjectName(startDir);
+        const origin = repositoryIdentity(detectGitRemoteUrl(startDir));
+        if (named && named !== stored.name) continue;
+        if (named && !stored.gitRemoteUrl || owner && origin === owner) {
+          return hydrateAndReturn(stored, startDir, Boolean(readOnly));
+        }
+        if (named) conflictingName = true;
+      }
+      if (conflictingName) throw new HvError('VALIDATION', 'Open the checkout with the Git origin recorded for this project.');
+      return stored;
     }
     for (const startDir of workspaceDirectories()) {
       const repoBacked = resolveRepoBackedProject(ref, startDir, readOnly);

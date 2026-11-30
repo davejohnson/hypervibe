@@ -420,11 +420,12 @@ type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-inco
 export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' | 'rollback' = 'use-installed'): WorkflowResolution {
   const desired = compileManagedWorkflowContract(params);
   if (intent === 'publish' || !desired.ok || !desired.binding?.inputHash || !desired.binding.contentHash || desired.inputHash === desired.binding.inputHash
-    || desired.target.kind !== 'production' || desired.target.autoDeployOnPush || desired.target.promoteFromEnvironment) return desired;
-  // An unchanged installation can keep operating its reviewed staging workflow until its replacement PR is accepted.
+    || desired.target.kind !== 'production') return desired;
+  if (intent !== 'rollback' && (desired.target.autoDeployOnPush || desired.target.promoteFromEnvironment)) return desired;
+  // Resolve the installed target using the original staging default and any explicitly configured source.
   try {
     const previous = compileManagedWorkflowContract(params, intent);
-    if (previous.ok && previous.target.promoteFromEnvironment === 'staging' && previous.inputHash === desired.binding.inputHash) {
+    if (previous.ok && previous.inputHash === desired.binding.inputHash) {
       return { ...previous, useRecordedContent: true };
     }
   } catch {
@@ -468,7 +469,7 @@ function compileManagedWorkflowContract(params: WorkflowSelection, installedProm
     : params.environment;
   const binding = ciBindings(environment)[workflow.path];
   // The production branch-head check applies to forward releases. A rollback may
-  // still use an exact accepted staging workflow that predates that check.
+  // still use an exact accepted production workflow that predates that check.
   const historicalHash = installedPromotion === 'rollback' ? githubActionsWorkflowInputHash(inputs, 0) : undefined;
   return {
     ok: true,

@@ -595,7 +595,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   const repositoryId = String(observed.id);
   const releases = Object.entries(params.spec.environments).filter(([, env]) => env.hosting.provider === 'cloudrun' && env.deploy?.strategy === 'branch')
     .sort(([a], [b]) => a.localeCompare(b)).map(([environmentName, env]) => ({
-      environmentName, branch: env.deploy!.branch ?? 'main', autoDeploy: effectiveBranchCiAutoDeploy(environmentName, env.deploy!.autoDeploy),
+      environmentName, branch: env.deploy!.branch ?? 'main', autoDeploy: effectiveBranchCiAutoDeploy(environmentName, env.deploy!.autoDeploy, env.production),
     }));
   const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
   if (!ci || ci.trust !== trust) {
@@ -640,7 +640,7 @@ export function gcpBoundRelease(spec: ProjectSpec, environmentName: string,
   const releaseCommand = ciReleaseCommand(environmentSpec, binding.engine?.releaseJob, services);
   if (releaseCommand && 'blocked' in releaseCommand) return releaseCommand;
   return {
-    environmentName, branch, autoDeploy: environmentSpec.deploy?.autoDeploy, gcpProjectId: context.gcpProjectId, region: context.region,
+    environmentName, branch, production: environmentSpec.production, autoDeploy: environmentSpec.deploy?.autoDeploy, gcpProjectId: context.gcpProjectId, region: context.region,
     provider: ci.provider, releaseIdentity: ci.releaseIdentity, services,
     ...(packageTokenSecret ? { packageTokenSecret } : {}),
     ...(releaseCommand ? { releaseCommand } : {}),

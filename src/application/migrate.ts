@@ -11,6 +11,7 @@ import type { CommandContext } from './context.js';
 import { gcpDatabaseConnectionName, gcpDatabaseLocation, gcpDatabaseOnSharedServer, type GcpDatabaseLocation } from './gcp-database-location.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isProductionEnvironment } from '../domain/spec/production-environment.js';
 import { SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
@@ -140,6 +141,7 @@ export function proposeTargetEnvironment(source: EnvironmentSpec, options: { reg
     }
   }
   const target: Record<string, unknown> = {
+    ...(source.production !== undefined && { production: source.production }),
     hosting: { provider: 'cloudrun', region: options.region ?? 'us-central1', ...(options.gcpProjectId ? { gcpProjectId: options.gcpProjectId } : {}) },
     services: Object.fromEntries(Object.entries(source.services).map(([name, service]) => [name, {
       workloadKind: service.workloadKind,
@@ -368,7 +370,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if ('blocked' in source) return { status: 'blocked', message: source.blocked };
   let { specResult } = source;
   const { sourceEnvironment } = source;
-  const sourceSpec = specResult.spec.environments[params.from]!;
+  const declaredSource = specResult.spec.environments[params.from]!;
+  const sourceSpec = { ...declaredSource, production: isProductionEnvironment(params.from, declaredSource.production) };
   const declaredTarget = specResult.spec.environments[params.to];
   // Copy, verification and cutover all identify a database by its server; two databases on one server look the same to them.
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.

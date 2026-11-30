@@ -3,6 +3,11 @@ import { pointsAtSourceData, proposeTargetEnvironment, scopedToEnvironment } fro
 import { environmentSpecSchema, type EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 
 describe('proposed migration target', () => {
+  it.each([true, false])('preserves the source release role when proposing a new target (%s)', production => {
+    const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, production });
+    expect(proposeTargetEnvironment(source, {}).production).toBe(production);
+  });
+
   it('preserves the database variable names each workload reads', () => {
     const source = {
       hosting: { provider: 'railway' }, database: { provider: 'railway' }, envVars: {},

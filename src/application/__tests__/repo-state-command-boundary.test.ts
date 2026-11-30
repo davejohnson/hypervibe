@@ -138,7 +138,7 @@ describe('canonical command repository-state boundary', () => {
 
     expect(result).toMatchObject({
       ok: false,
-      error: { code: 'VALIDATION', message: expect.stringContaining('is not valid JSON') },
+      error: { code: 'VALIDATION', message: expect.stringContaining('Git origin') },
     });
     expect(JSON.stringify(result)).not.toContain('must-not-cross-output');
     expect(ctx.repos.projects.findAll()).toHaveLength(1);

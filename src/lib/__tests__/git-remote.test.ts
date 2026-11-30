@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   normalizeGitRemoteForBuild,
   normalizeGitRemoteIdentity,
+  repositoryIdentity,
   parseGitHubRepoFromRemote,
   parseRepositoryPathFromRemote,
   resolveGitHeadCommitSha,
@@ -15,6 +16,11 @@ describe('resolveGitHeadCommitSha', () => {
   it('returns null outside a repository', () => {
     expect(resolveGitHeadCommitSha('/private/tmp')).toBeNull();
   });
+});
+
+it('keeps a file transport separate from a hosted repository with the same host and path', () => {
+  expect(repositoryIdentity('file://mirror.example/acme/site')).not.toEqual(repositoryIdentity('https://mirror.example/acme/site'));
+  expect(repositoryIdentity('file:///private/tmp/team')).toEqual(repositoryIdentity('/private/tmp/team'));
 });
 
 describe('normalizeGitRemoteIdentity', () => {
