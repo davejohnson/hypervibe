@@ -1,5 +1,6 @@
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
@@ -593,7 +594,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const careCheckout = repositoryRootForProject(projectName);
         const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
           ? careCheckout : null;
-        if (newProject && !(careRoot && readRepoSpecFile(careRoot))) {
+        const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
+        if (parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)) {
+          const previousEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
+          const existing = Object.values(previousEnvironments);
+          for (const [name, { hosting }] of Object.entries(candidateSpec.environments)) {
+            if (previousEnvironments[name] || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
+            const sameCloud = existing.filter(env => env.hosting.provider === hosting.provider);
+            if (!existing.length || (sameCloud.length > 0 && sameCloud.every(env => env.hosting.managementState === 'project'))) {
+              hosting.managementState ??= 'project';
+            }
+          }
+        }
+        if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
           if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
         }

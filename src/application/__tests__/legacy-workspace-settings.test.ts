@@ -1,3 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import * as awsLogin from '../aws-sign-in.js';
+import * as sharedEngine from '../engine-shared.js';
+import { cloudEngines } from '../cloud-engines.js';
+import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -65,6 +71,114 @@ it.each([false, true])('uses ordinary settings, planning and release on a fresh 
     error: { details: { blocked: [expect.stringContaining('no AWS access')] } } });
   expect(await call('hv_deploy', { env: 'staging' })).toMatchObject({ ok: false,
     error: { message: expect.stringContaining('no AWS access') } });
+});
+
+it.each(['cloudrun', 'aws', 'azure'])('gives a new %s project cloud-owned state on the first settings write', async provider => {
+  const { call, checkout } = freshClone(false);
+  rmSync(path.join(checkout, '.hypervibe/spec.json'));
+  const result = await call('hv_spec', { spec: { project: 'site', gitRemoteUrl: 'https://github.com/example/site',
+    environments: { staging: { hosting: { provider }, services: {} } } } });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+  expect(JSON.parse(readFileSync(path.join(checkout, '.hypervibe/spec.json'), 'utf8')).environments.staging.hosting.managementState).toBe('project');
+});
+
+it.each([['project', 'project'], ['local', undefined], [undefined, undefined]])(
+  'uses the project’s existing Azure management choice for a later environment (%s)', async (existingMode, expected) => {
+    const { call, checkout } = freshClone(false);
+    const specFile = path.join(checkout, '.hypervibe/spec.json');
+    const initial = JSON.parse(readFileSync(specFile, 'utf8'));
+    initial.environments = { first: { hosting: { provider: 'azure', managementState: existingMode }, services: {} } };
+    writeFileSync(specFile, JSON.stringify(initial));
+    expect(await call('hv_spec', { spec: { environments: { second: { hosting: {provider: 'azure'}, services: {} } } } })).toMatchObject({ok: true});
+    const saved = JSON.parse(readFileSync(specFile, 'utf8'));
+    expect(saved.environments.first.hosting.managementState).toBe(existingMode);
+    expect(saved.environments.second.hosting.managementState).toBe(expected);
+  });
+
+it('keeps a new project with a local-only origin on its existing management path', async () => {
+  const { call, checkout } = freshClone(false);
+  rmSync(path.join(checkout, '.hypervibe/spec.json'));
+  execFileSync('git', ['remote', 'set-url', 'origin', path.join(path.dirname(checkout), 'upstream')], {cwd: checkout});
+  const result = await call('hv_spec', { spec: { project: 'site', environments: { staging: { hosting: { provider: 'aws' }, services: {} } } } });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+  const read = await call('hv_spec');
+  const current = read.data as {spec: {environments: {staging: {hosting: Record<string, unknown>}}}};
+  expect(current.spec.environments.staging.hosting.managementState).toBeUndefined();
+});
+
+it('rejects two Git environment bindings claiming the same cloud state before it creates local records', async () => {
+  const { ctx, call, checkout } = freshClone(false);
+  const project = randomUUID(), environment = randomUUID(), repository = 'example/site', account = '111122223333', region = 'us-east-1';
+  const bucket = 'hv-state-' + canonicalJsonSha256([repository, 'site', account, region]).slice(0, 24);
+  const projectState = {version: 1, repository, project, environment, stage: 'active',
+    store: { provider: 'aws', account, region, bucket, key: 'arn:aws:kms:' + region + ':' + account + ':key/' + randomUUID() },
+    partitions: [{environmentId: environment, partition: 'environment'}]};
+  const entry = {platformBindings:{projectState}};
+  writeFileSync(path.join(checkout, '.hypervibe/bindings.json'), JSON.stringify({version:1,project:'site',environments:{staging:entry,production:entry}}));
+  expect(await call('hv_plan', {env:'staging'})).toMatchObject({ok:false, error:{code:'VALIDATION'}});
+  expect(ctx.repos.projects.findByName('site')).toBeNull();
+  expect(ctx.repos.environments.findById(environment)).toBeNull();
+});
+
+it('uses the ordinary approval to provision a project store and loads its identities from a second clone with independent access', async () => {
+  const { ctx, call, checkout } = freshClone(false);
+  const aws = cloudEngines.find(c => c.id === 'aws')!;
+  const account = '111122223333', region = 'us-east-1';
+  const bucket = 'hv-state-' + canonicalJsonSha256(['example/site', 'site', account, region]).slice(0,24);
+  const store = { provider: 'aws' as const, account, region, bucket, key: 'arn:aws:kms:' + region + ':' + account + ':key/' + randomUUID() };
+  const apply = vi.fn(async () => ({ outcomes: { 'terraform_data.store': 'succeeded' }, diagnostics: [] }));
+  const mockEngine = vi.spyOn(sharedEngine, 'openTofuEngine').mockResolvedValue({
+    plan: async ({ planId }: { planId: string }) => ({ ok: true, blockers: [], actions: apply.mock.calls.length ? [] : [{
+      id: 'project-state:setup', type: 'create', billable: true, requiresConfirm: true, verified: true, reason: 'Create project state storage.',
+      resource: { provider: 'aws', kind: 'storage', name: bucket },
+      metadata: { engineSegment: { id: 'opentofu:' + planId, engine: 'opentofu', planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64),
+        engineVersion: '1', providerVersions: {}, addresses: ['terraform_data.store'] } },
+    }] }),
+    apply, inspectState: async () => ({ ok: true, present: true, value: store }),
+  } as unknown as OpenTofuEngine);
+  const setup = vi.spyOn(aws, 'projectManagement').mockImplementation(async (context, params) => {
+    const environment = context.repos.environments.findByProjectAndName(params.project.id, params.environmentName)
+      ?? context.repos.environments.create({ projectId: params.project.id, name: params.environmentName });
+    const auth = { env: {}, redact: [] };
+    return { environment, auth, backend: { provider: 'aws', engine: 'opentofu', providerRequirements: {}, capabilities: [], buildConfiguration: () => ({ files: {}, resources: {} }),
+      buildAuthenticationProbe: () => ({ files: {}, resources: {} }) }, configuration: { files: {}, resources: {} },
+      partitions: [{ provider: 'aws', projectId: params.project.id, environmentId: environment.id, partition: 'environment' }],
+      label: bucket, available: async () => 'absent', administrator: async () => auth, storeFromState: () => store, accepts: () => true };
+  });
+  try {
+    expect(await call('hv_spec', { spec: { environments: { staging: { hosting: { provider: 'aws', managementState: 'project' } } } } })).toMatchObject({ ok: true });
+    const preview = await call('hv_plan', { env: 'staging' });
+    expect(preview).toMatchObject({ ok: true, data: { confirmActions: ['project-state:setup'] } });
+    const planId = (preview.data as { planId: string }).planId;
+    await call('hv_apply', { planId });
+    expect(apply).not.toHaveBeenCalled();
+    const next = await call('hv_plan', { env: 'staging' });
+    const accepted = await call('hv_apply', { planId: (next.data as { planId: string }).planId, confirmActions: ['project-state:setup'] });
+    expect(accepted, JSON.stringify(accepted)).toMatchObject({ ok: true });
+    expect(apply).toHaveBeenCalledOnce();
+    const project = ctx.repos.projects.findByName('site')!;
+    const original = ctx.repos.environments.findByProjectAndName(project.id, 'staging')!;
+    const exported = JSON.parse(readFileSync(path.join(checkout, '.hypervibe/bindings.json'), 'utf8'));
+    expect(exported.environments.staging.platformBindings.projectState).toMatchObject({ project: project.id, environment: original.id, stage: 'active', store });
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+    git(checkout, 'add', '.hypervibe');
+    git(checkout, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-m', 'Shared project settings');
+    const second = path.join(path.dirname(checkout), 'teammate');
+    git(checkout, 'clone', checkout, second);
+    git(second, 'remote', 'rename', 'origin', 'upstream'); git(second, 'remote', 'add', 'origin', 'https://github.com/example/site');
+    SqliteAdapter.resetInstance(); SecretStore.resetInstance();
+    vi.stubEnv('HYPERVIBE_DATA_DIR', path.join(path.dirname(checkout), 'second-device')); initializeDatabase();
+    const newContext = createCommandContext();
+    const signIn = vi.spyOn(awsLogin, 'signInToAws').mockResolvedValue({ status: 'waiting', url: 'http://127.0.0.1/sign-in', message: 'Sign in to AWS' });
+    try {
+      const result = await runWithWorkspaceDirectories([second], () => createCommandRegistry(newContext).execute('hv_plan', { env: 'staging' }));
+      expect(result).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringContaining('Finish your AWS sign-in')] } } });
+      expect(signIn).toHaveBeenCalledOnce();
+    } finally { signIn.mockRestore(); }
+    expect(newContext.repos.projects.findByName('site')?.id).toBe(project.id);
+    expect(newContext.repos.environments.findByProjectAndName(project.id, 'staging')?.id).toBe(original.id);
+    expect(apply).toHaveBeenCalledOnce();
+  } finally { setup.mockRestore(); mockEngine.mockRestore(); }
 });
 
 it.each([

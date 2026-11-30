@@ -6,7 +6,9 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { EngineAuthentication, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
-import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { withProjectState } from '../adapters/providers/project-engine-state.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { gcpEngineAuthentication, gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { gcpSetupBackend } from '../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { backupAddresses, gcpBucketBackupProgram } from '../adapters/providers/gcp/tofu/gcp-bucket-backups.js';
 import { GoogleBucketBackupError, GoogleBackupRuntimeExposure, readGoogleBackupApplicationAccount, googleBackupOwnershipFromState, googleBackupSourceFromState, observeGoogleBackupProgram, verifyGoogleRecoveryArchive, type GoogleBackupOwnership } from '../adapters/providers/gcp/gcp-bucket-backup-evidence.js';
@@ -54,10 +56,12 @@ async function inspect<T>(engine: OpenTofuEngine, auth: EngineAuthentication, st
   return result.present ? result.value : undefined;
 }
 async function readProgram(project: Project, env: Environment, spec: EnvironmentSpec, storageName: string, engine: OpenTofuEngine,
-  token: string, accounts: ReturnType<typeof connectionAccounts>) {
+  token: string, accounts: ReturnType<typeof connectionAccounts>, connection: {projectId: string; credentials: string}) {
   const target = { ...selectedTarget(project, env, spec, storageName), ...accounts };
   const auth = { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: target.projectId }, redact: [token] };
-  const source = await inspect(engine, auth, { provider: 'gcp', projectId: project.id, environmentId: env.id, partition: 'environment' },
+  const sourceAuth = env.platformBindings.projectState ? withProjectState(gcpEngineAuthentication(connection), env,
+    parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'gcp', project: target.projectId, region: target.region }, project.name) : auth;
+  const source = await inspect(engine, sourceAuth, { provider: 'gcp', projectId: project.id, environmentId: env.id, partition: 'environment' },
     raw => googleBackupSourceFromState(raw, target));
   if (!source) throw new GoogleBucketBackupError('The selected bucket has no original private environment state. Apply it before setting up daily backups.');
   const program = gcpBucketBackupProgram(source);
@@ -143,7 +147,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
       if (!env) throw new GoogleBucketBackupError('Apply the Google Cloud environment and its data bucket before setting up daily backup copies.');
       const declared = spec.environments[environmentName]!;
       const selected = selectedTarget(project, env, declared, storageName);
-      const connected = await engineGcpAdapter(project, declared.hosting.gcpProjectId);
+      const connected = await engineGcpAdapter(project, declared.hosting.gcpProjectId, env);
       if (!connected || connected.engineConnection().projectId !== selected.projectId) {
         return { blocked: 'Reconnect the original Google Cloud project for this environment before reviewing its bucket backups.' };
       }
@@ -152,7 +156,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
       ownerToken ??= getDefaultAdminAccessToken().catch(() => { throw new GoogleBucketBackupError('Sign in to Google with an account that can set up the backup worker and scheduler in ' + selected.projectId + '.'); });
       const token = await ownerToken, engine = await openTofuEngine();
       if ('blocked' in engine) return engine;
-      const read = () => readProgram(project, env, declared, storageName, engine, token, accounts);
+      const read = () => readProgram(project, env, declared, storageName, engine, token, accounts, connected.engineConnection());
       const target = await read().catch(async error => {
         if (error instanceof GoogleBackupRuntimeExposure && needAccess) {
           needAccess(await reviewApplicationAccess(error, project, token, env.id, async () => !!await read().catch(() => undefined)));
@@ -174,7 +178,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
         beforeApply: async () => {
           const current = ctx.repos.environments.findById(env.id);
           if (!current) return false;
-          const fresh = await readProgram(project, current, declared, storageName, engine, token, accounts);
+          const fresh = await readProgram(project, current, declared, storageName, engine, token, accounts, connected.engineConnection());
           if (!equal(fresh.source, source) || !equal(fresh.owned, owned)) return false;
           // An interrupted apply can leave a real archive before it returns an ID. Keep a cleanup warning
           // across teardown; this possible target never stands in for native ownership or backup evidence.
@@ -190,7 +194,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
             try {
               const current = ctx.repos.environments.findById(env.id);
               if (!current) return false;
-              const observed = await readProgram(project, current, declared, storageName, engine, token, accounts);
+              const observed = await readProgram(project, current, declared, storageName, engine, token, accounts, connected.engineConnection());
               if (!observed.identity || !equal(observed.source, source)) continue;
               const latest = ctx.repos.environments.findById(env.id);
               if (!latest) return false;
@@ -268,12 +272,12 @@ export async function applyGcpBucketBackups(ctx: CommandContext, params: EngineA
 export async function observeGcpBucketBackups(project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
   try {
     const selected = selectedTarget(project, env, spec, storageName);
-    const adapter = await engineGcpAdapter(project, spec.hosting.gcpProjectId);
+    const adapter = await engineGcpAdapter(project, spec.hosting.gcpProjectId, env);
     if (!adapter || adapter.engineConnection().projectId !== selected.projectId) return;
     const engine = await openTofuEngine();
     if ('blocked' in engine) return;
     const getToken = () => adapter.engineAccessToken();
-    const { program, identity } = await readProgram(project, env, spec, storageName, engine, await getToken(), connectionAccounts(adapter.engineConnection()));
+    const { program, identity } = await readProgram(project, env, spec, storageName, engine, await getToken(), connectionAccounts(adapter.engineConnection()), adapter.engineConnection());
     if (!identity) return;
     const { points } = await readGcsDailyBucketBackups(program.runtime(identity.archiveCreated), getToken);
     const latest = points[0];

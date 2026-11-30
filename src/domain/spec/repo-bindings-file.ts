@@ -1,3 +1,4 @@
+import { projectStateBindingSchema } from './project-engine-state.js';
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
 import { serviceInstanceIntentsSchema } from '../ports/service-instance.port.js';
@@ -166,6 +167,24 @@ export function mergeRepoPlatformBindings(
   const incomingVolumes = parseServiceVolumeBindings({ platformBindings: repoBindings });
   if (!localVolumes || !incomingVolumes) {
     throw new Error('Malformed retained service-volume bindings; refusing to overwrite recovery state.');
+  }
+  if (existing.projectState !== undefined) {
+    const local = projectStateBindingSchema.parse(existing.projectState);
+    if (repoBindings.projectState !== undefined) {
+      const incoming = projectStateBindingSchema.parse(repoBindings.projectState);
+      for (const previous of local.partitions) {
+        const next = incoming.partitions.find(p => p.partition === previous.partition && p.environmentId === previous.environmentId);
+        if (!next || previous.lineage && next.lineage !== previous.lineage)
+          throw new Error('The repository would discard or change an established project state lineage.');
+      }
+      if (local.googleOperator && canonicalJsonSha256(local.googleOperator) !== canonicalJsonSha256(incoming.googleOperator ?? null)) {
+        throw new Error('The repository changed the verified Google deployment or runtime identity.');
+      }
+      if (local.repository !== incoming.repository || local.project !== incoming.project || local.environment !== incoming.environment
+        || canonicalJsonSha256(local.store) !== canonicalJsonSha256(incoming.store) || local.stage === 'active' && incoming.stage !== local.stage) {
+        throw new Error('The repository project state conflicts with the recorded cloud store.');
+      }
+    }
   }
   const merged: Record<string, unknown> = { ...existing, ...repoBindings };
   const localInstances = serviceInstanceIntentsSchema.parse(existing.serviceInstanceCreates ?? {});
@@ -353,6 +372,7 @@ function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, 
     }
     sanitized.services = services;
   }
+  if (raw.projectState !== undefined) sanitized.projectState = projectStateBindingSchema.parse(raw.projectState);
   if (raw.serviceInstanceCreates !== undefined) sanitized.serviceInstanceCreates = Object.fromEntries(
     Object.entries(serviceInstanceIntentsSchema.parse(raw.serviceInstanceCreates)).filter(([, intent]) => intent.completed !== true));
   if (raw.recoveryDatabases !== undefined) sanitized.recoveryDatabases = recoveryDatabaseBindings(raw.recoveryDatabases);

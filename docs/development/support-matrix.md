@@ -37,8 +37,14 @@ volumes exist only on Railway and are not offered on the cloud engines.
 explicit message. Capabilities no engine builds yet are refused by one shared list,
 `commonEngineProblems`, so a new engine cannot silently drop them.
 
+The teammate workflow has been rehearsed with two local installations and
+validated against the three providers’ schemas. Two-person access and resource
+removal in a live cloud account remain unverified.
+[Infrastructure management from a clone](../opentofu-engine.md#infrastructure-management-from-a-clone)
+
 | Capability | GCP | AWS | Azure |
 | --- | --- | --- | --- |
+| Manage existing infrastructure from a teammate’s clone | Project state in Cloud Storage, personal Google sign-in | Project state in S3, personal AWS sign-in | Project state in Blob Storage, individually issued Azure credentials |
 | Web services | yes | yes: always-on containers with an HTTPS address; built 2026-11-17, not yet run live | yes |
 | Background workers, on-demand workers | yes | yes | yes |
 | Pause one fixed-size worker (`workerPaused`) | yes, Cloud Run worker pool manual count | yes, ECS service desired count. Offline plan and CI release coverage | blocked ([#791](https://github.com/davejohnson/hypervibe/issues/791)) |
