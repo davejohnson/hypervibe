@@ -112,3 +112,19 @@ it.each(['structured', 'legacy'])('recovers only surviving addresses in a mixed 
     expect(applied()).toEqual([]);
   }
 });
+
+it('uses the original service identity in shared state and rejects changed ownership and neighboring data', async () => {
+  const { projectDeclarationOutput, previousProjectMappings } = await import('../project-declarations.js');
+  const info = projectDeclarationOutput(prior) as { output: {hypervibe_managed_resources_v1: { value: { definitions: string; managed: Record<string, {id: string}> } } } };
+  const saved = info.output.hypervibe_managed_resources_v1.value;
+  const id = 'arn:aws:ecs:us-west-2:111122223333:task-definition/hv-check-nightly:1';
+  saved.managed[address]!.id = id;
+  const check = (kind: string, native: string, family: string) => previousProjectMappings(JSON.stringify({
+    output_changes: { hypervibe_managed_resources_v1: { before: saved } },
+    resource_changes: [{ mode: 'managed', address, type: kind, change: { actions: ['delete'], before: { id: native, family } } }],
+  }), state, scope);
+  expect(check(type, id, 'hv-check-nightly')[address]).toMatchObject({ actionId: 'service:nightly', requiresConfirm: true });
+  expect(check(type, id + '2', 'hv-check-nightly')).toEqual({});
+  expect(check(type, id, 'other-workload')).toEqual({});
+  expect(check('aws_db_instance', id, 'hv-check-nightly')).toEqual({});
+});

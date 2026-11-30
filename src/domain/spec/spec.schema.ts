@@ -1678,11 +1678,15 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     provider: z.string().min(1),
     /** Optional desired placement. Omit to use the provider's sensible default. */
     region: z.string().trim().min(1).optional(),
+    /** Keep reviewed infrastructure state in the project's cloud so authorized teammates can operate from a clone. */
+    managementState: z.enum(['project', 'local']).optional(),
     /** A dedicated Google Cloud project for this environment. Omit to use the repository connection. */
     gcpProjectId: z.string().regex(GCP_PROJECT_ID_PATTERN, 'Invalid Google Cloud project ID').optional(),
     /** Prepare explicit access on each secret the app consumes before project IAM is narrowed separately. */
     gcpRuntimeSecretGrants: z.literal('per-secret').optional(),
-  }).strict().refine(hosting => !hosting.gcpProjectId || hosting.provider === 'cloudrun', {
+  }).strict().refine(hosting => !hosting.managementState || ['cloudrun', 'aws', 'azure'].includes(hosting.provider), {
+    path: ['managementState'], message: 'Project state requires GCP, AWS or Azure hosting',
+  }).refine(hosting => !hosting.gcpProjectId || hosting.provider === 'cloudrun', {
     path: ['gcpProjectId'], message: 'gcpProjectId requires Cloud Run hosting',
   }).refine(hosting => !hosting.gcpRuntimeSecretGrants || hosting.provider === 'cloudrun', {
     path: ['gcpRuntimeSecretGrants'], message: 'gcpRuntimeSecretGrants requires Cloud Run hosting',

@@ -23,7 +23,7 @@ async function adapter(): Promise<CloudRunAdapter> {
 describe('Artifact Registry release prerequisite', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
-  it.each(['git', 'archive'] as const)('does not create infrastructure or start a %s release when the repository is absent', async (source) => {
+  it('stops the archive release before any mutation when the repository is absent', async () => {
     const subject = await adapter();
     const calls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -36,9 +36,7 @@ describe('Artifact Registry release prerequisite', () => {
       // the helper under test or inferring absence from an arbitrary exception.
       return Response.json({ error: { code: 403, status: 'PERMISSION_DENIED' } }, { status: 403 });
     }));
-    const result = source === 'git'
-      ? await subject.buildReleaseImage(service, environment, { repoUrl: 'https://github.com/example/app.git', revision: commitSha })
-      : await subject.buildReleaseImageFromArchive(service, environment, { archive: Buffer.from('archive'), commitSha, bucket: 'gcp-project-build-source' });
+    const result = await subject.buildReleaseImageFromArchive(service, environment, { archive: Buffer.from('archive'), commitSha, bucket: 'gcp-project-build-source' });
 
     expect(result.success).toBe(false);
     expect(calls).toEqual([`GET https://artifactregistry.googleapis.com/v1/${repositoryName}`]);
@@ -69,14 +67,17 @@ describe('Artifact Registry release prerequisite', () => {
     expect(calls).toEqual([`GET https://artifactregistry.googleapis.com/v1/${repositoryName}`]);
   });
 
-  it.each(['git', 'archive'] as const)('builds an immutable %s release with an existing exact DOCKER repository', async (source) => {
+  it('builds an immutable release from the selected archive in the existing DOCKER repository', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(createdAt);
     const subject = await adapter();
     const calls: string[] = [];
-    const imageUri = source === 'git'
-      ? 'us-central1-docker.pkg.dev/gcp-project/hypervibe/staging-web:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-20261111000000'
-      : 'us-central1-docker.pkg.dev/gcp-project/hypervibe/staging-web:aaaaaaaaaaaa-20261111000000';
+    const bucket = 'gcp-project-build-source';
+    const object = `source/staging/web/${commitSha}-${createdAt.getTime()}.tar.gz`;
+    const uploadUrl = `https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o?uploadType=media&name=${encodeURIComponent(object)}`;
+    const buildsUrl = 'https://cloudbuild.googleapis.com/v1/projects/gcp-project/builds';
+    const archive = Buffer.from('archive');
+    const imageUri = 'us-central1-docker.pkg.dev/gcp-project/hypervibe/staging-web:aaaaaaaaaaaa-20261111000000';
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       const location = String(url);
@@ -84,23 +85,23 @@ describe('Artifact Registry release prerequisite', () => {
       if (location === `https://artifactregistry.googleapis.com/v1/${repositoryName}` && method === 'GET') {
         return Response.json({ name: repositoryName, format: 'DOCKER' });
       }
-      if (source === 'archive' && location.startsWith('https://storage.googleapis.com/upload/storage/v1/b/gcp-project-build-source/o?') && method === 'POST') {
-        return Response.json({ bucket: 'gcp-project-build-source', name: 'source-archive' });
+      if (location === uploadUrl && method === 'POST') {
+        expect(init?.body).toEqual(new Uint8Array(archive));
+        return Response.json({ bucket, name: object });
       }
-      if (location === 'https://cloudbuild.googleapis.com/v1/projects/gcp-project/builds' && method === 'POST') {
-        expect(JSON.parse(String(init?.body)).images).toEqual([imageUri]);
-        return Response.json({ id: 'build-1', status: 'SUCCESS', results: { images: [{ name: imageUri, digest: `sha256:${'b'.repeat(64)}` }] }, sourceProvenance: source === 'git' ? { resolvedGitSource: { url: 'https://github.com/example/app.git', revision: commitSha } } : {} });
+      if (location === buildsUrl && method === 'POST') {
+        const build = JSON.parse(String(init?.body));
+        expect(build.images).toEqual([imageUri]);
+        expect(build.source).toEqual({ storageSource: { bucket, object } });
+        return Response.json({ id: 'build-1', status: 'SUCCESS', results: { images: [{ name: imageUri, digest: `sha256:${'b'.repeat(64)}` }] } });
       }
       throw new Error(`Unexpected ${method} ${location}`);
     }));
-    const result = source === 'git'
-      ? await subject.buildReleaseImage(service, environment, { repoUrl: 'https://github.com/example/app.git', revision: commitSha })
-      : await subject.buildReleaseImageFromArchive(service, environment, { archive: Buffer.from('archive'), commitSha, bucket: 'gcp-project-build-source' });
+    const result = await subject.buildReleaseImageFromArchive(service, environment, { archive, commitSha, bucket });
     expect(result).toMatchObject({ success: true, buildId: 'build-1', imageUri: `us-central1-docker.pkg.dev/gcp-project/hypervibe/staging-web@sha256:${'b'.repeat(64)}`, resolvedCommitSha: commitSha });
-    expect(calls[0]).toBe(`GET https://artifactregistry.googleapis.com/v1/${repositoryName}`);
-    expect(calls.filter((call) => call.includes('artifactregistry.googleapis.com'))).toHaveLength(1);
+    expect(calls).toEqual([`GET https://artifactregistry.googleapis.com/v1/${repositoryName}`, `POST ${uploadUrl}`, `POST ${buildsUrl}`]);
   });
-  it.each(['archive', 'git'] as const)('gives a %s build a private package token only as a mounted build secret, never in the request', async (source) => {
+  it('mounts the private package token as a build secret', async () => {
     const subject = await adapter();
     const version = 'projects/gcp-project/secrets/hv-staging-node-auth-token/versions/3';
     let submitted: Record<string, unknown> = {};
@@ -113,9 +114,7 @@ describe('Artifact Registry release prerequisite', () => {
       }
       return Response.json(location.includes('artifactregistry') ? { name: repositoryName, format: 'DOCKER' } : {});
     }));
-    const result = source === 'archive'
-      ? await subject.buildReleaseImageFromArchive(service, environment, { archive: Buffer.from('archive'), commitSha, bucket: 'gcp-project-build-source', packageTokenVersion: version })
-      : await subject.buildReleaseImage(service, environment, { repoUrl: 'https://github.com/example/app.git', revision: commitSha, packageTokenVersion: version });
+    const result = await subject.buildReleaseImageFromArchive(service, environment, { archive: Buffer.from('archive'), commitSha, bucket: 'gcp-project-build-source', packageTokenVersion: version });
     expect(result.success, result.error).toBe(true);
     expect(submitted.availableSecrets).toEqual({ secretManager: [{ versionName: version, env: 'NPM_TOKEN' }] });
     const step = (submitted.steps as Array<{ secretEnv?: string[]; args: string[] }>)[0]!;

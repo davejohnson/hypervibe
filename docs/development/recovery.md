@@ -25,11 +25,11 @@ isolated application restore drills. Surface this gap alongside the recovery poi
 An environment may explicitly request cloud-managed PostgreSQL backups with
 `database.automatedBackups: true`. A change to the database's backup switch
 requires an infrastructure plan and exact action confirmation. Preserve the
-provider's retention, recovery settings and shared-server ownership. At a
-guided cutover, accepting these backups in place of the source's database-only
-daily program requires fresh evidence for the destination database and a review
-that explains the change in independent copies and restore tests. Require
-separate recovery coverage for each protected bucket, volume or retained database.
+provider's retention, recovery settings and shared-server ownership. The
+destination's database and bucket settings govern ongoing backups after a
+Railway-to-Google Cloud migration. Cutover admission is independent of
+scheduled backup configuration, health and completion. Traffic moves only
+after the final copy from the paused source has been verified.
 
 Use the normal infrastructure plan and exact billable approval for an explicitly
 requested PostgreSQL recovery copy. Show the cloud server or cluster and the

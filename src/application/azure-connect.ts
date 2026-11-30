@@ -1,5 +1,5 @@
 import type { EngineConnectStep } from './cloud-engines.js';
-import { AzureEngineCredentialsSchema } from '../adapters/providers/azure/azure-engine.adapter.js';
+import { AzureEngineCredentialsSchema, inspectAzureCredential, verifyAzureDeployAccess } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -74,6 +74,7 @@ export async function connectAzure(params: {
   };
   const planFor = (session: AzureSignInSession, subscription: AzureSubscription) =>
     planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}),
+      ...(repository && Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' && env.hosting.managementState === 'project') ? { projectState: true } : {}),
       ...(monitored.length ? { monitoringResourceProviders: true } : {}),
       ...(monitored.some(env => Object.keys(env.services).length) ? { runtimeObservation: true } : {}),
       ...(Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' &&
@@ -118,22 +119,49 @@ export async function connectAzure(params: {
 }
 
 async function finishSetup(project: Project, session: AzureSignInSession, plan: AzureSetupPlan): Promise<AzureConnectResult> {
-  const scope = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
+  const scope = (plan.stateOperator ? plan.repository : undefined) ?? parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
   // Reuse this computer's secret for the same deploy identity while it is valid for another month.
   const secretStore = getSecretStore();
-  const stored = new ConnectionRepository().findAllByProvider('azure').map((connection) => {
-    try { return AzureEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)); } catch { return undefined; }
-  }).find((credentials) => credentials?.subscriptionId === plan.subscriptionId && credentials.resourceGroup === plan.resourceGroup
-    && Date.parse(credentials.clientSecretExpiresAt) - Date.now() > 30 * 24 * 3600 * 1000);
-  const applied = await applyAzureSetup(session, plan, { createSecret: !stored });
-  const secret = applied.secret ? { clientSecret: applied.secret.value, clientSecretExpiresAt: applied.secret.expiresAt }
-    : stored && stored.clientId === applied.clientId ? { clientSecret: stored.clientSecret, clientSecretExpiresAt: stored.clientSecretExpiresAt } : undefined;
-  if (!secret) return { status: 'failed', message: 'Hypervibe could not create or find its Azure client secret. Run setup again.' };
-  const saved = await saveConnection('azure', {
-    ...(plan.monitoringResourceProviders || stored?.monitoringResourceProviders ? { monitoringResourceProviders: true } : {}),
-    tenantId: plan.tenantId, subscriptionId: plan.subscriptionId, clientId: applied.clientId, deployPrincipalId: applied.servicePrincipalId, ...secret, resourceGroup: plan.resourceGroup, location: plan.location,
-  }, scope, { credentialsSource: 'azure-setup' });
-  if (!saved.success) return { status: 'failed', message: 'Azure access was created, but Hypervibe could not save it on this computer. Run setup again; it reuses what exists.' };
+  const connections = new ConnectionRepository().findAllByProvider('azure').flatMap(connection => {
+    try { return [{ scope: connection.scope, credentials: AzureEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)) }]; }
+    catch { return []; }
+  });
+  const recorded = connections.find(c => c.scope?.toLowerCase() === scope.toLowerCase() && c.credentials.tenantId === plan.tenantId &&
+    c.credentials.subscriptionId === plan.subscriptionId && c.credentials.resourceGroup === plan.resourceGroup)?.credentials;
+  const reusableUntil = Date.now() + 30 * 24 * 3600_000;
+  let stored;
+  if (plan.stateOperator) {
+    const expected = plan.operatorEnrollment ?? plan.workloadIdentity;
+    if (expected && recorded?.clientId === expected.clientId && recorded.deployPrincipalId === expected.principalId && Date.parse(recorded.clientSecretExpiresAt) > reusableUntil) {
+      const status = await inspectAzureCredential(recorded);
+      if (status === 'unknown') return { status: 'failed', message: 'Azure could not verify this computer’s existing deployment credential. Check the connection and retry.' };
+      if (status === 'verified') stored = recorded;
+    }
+  } else {
+    stored = connections.map(c => c.credentials).find(credentials => credentials.subscriptionId === plan.subscriptionId && credentials.resourceGroup === plan.resourceGroup &&
+      Date.parse(credentials.clientSecretExpiresAt) > reusableUntil);
+  }
+  const applied = await applyAzureSetup(session, plan, { createSecret: !stored, ...(plan.stateOperator && recorded?.projectStateAccess && { storedOperator: recorded.projectStateAccess }) });
+  let persisted = false;
+  try {
+    const secret = applied.secret ? { clientSecret: applied.secret.value, clientSecretExpiresAt: applied.secret.expiresAt }
+      : stored && stored.clientId === applied.clientId && (!plan.stateOperator || stored.deployPrincipalId === applied.servicePrincipalId) ? { clientSecret: stored.clientSecret, clientSecretExpiresAt: stored.clientSecretExpiresAt } : undefined;
+    if (!secret) return { status: 'failed', message: 'Hypervibe could not create or find its Azure client secret. Run setup again.' };
+    const operator = applied.projectStateAccess ?? (recorded?.clientId === applied.clientId && recorded.deployPrincipalId === applied.servicePrincipalId ? recorded.projectStateAccess : undefined);
+    const credentials = {
+      ...(plan.monitoringResourceProviders || stored?.monitoringResourceProviders ? { monitoringResourceProviders: true } : {}),
+      ...(operator && { projectStateAccess: operator }), tenantId: plan.tenantId, subscriptionId: plan.subscriptionId, clientId: applied.clientId,
+      deployPrincipalId: applied.servicePrincipalId, ...secret, resourceGroup: plan.resourceGroup, location: plan.location,
+    };
+    if (plan.stateOperator && (!applied.projectStateAccess || !(await verifyAzureDeployAccess(credentials)).ok)) {
+      return { status: 'failed', message: 'Azure could not verify both identities. Review the project connection and retry.' };
+    }
+    const saved = await saveConnection('azure', credentials, scope, { credentialsSource: 'azure-setup' });
+    if (!saved.success) return { status: 'failed', message: 'Azure access was created, but Hypervibe could not save it on this computer. Run setup again; it reuses what exists.' };
+    persisted = true;
+  } finally {
+    if (!persisted) await applied.cleanup?.();
+  }
   const verified = await verifyConnection('azure', scope);
   if (verified.kind !== 'verified') return { status: 'failed', message: 'Azure access was created and saved, but the deploy identity could not be used yet. Run setup again in a few minutes.' };
   return { status: 'connected', subscriptionId: plan.subscriptionId, location: plan.location, resourceGroup: plan.resourceGroup,

@@ -14,6 +14,8 @@ import { commonEngineProblems, environmentProfile, type EnvironmentProfile } fro
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
+import { recordProjectStateLineage } from './project-management-state.js';
+import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import { ARM, AZURE_SCOPES, azureRest, azureVaultUri } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureSelectedBuildRegistry, projectAzureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
 import { AZURE_IMAGE_REPOSITORY, inspectAzureWorkloadImage } from '../adapters/providers/azure/azure-release.client.js';
@@ -246,7 +248,7 @@ export async function resolveAzureEngineContext(ctx: CommandContext, project: Pr
   const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName)
     ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
   return {
-    project, environmentName, connection: access.connection, auth: azureEngineAuthentication(access.connection), tokens: new AzureTokens(access.connection),
+    project, environmentName, connection: access.connection, auth: withProjectState(azureEngineAuthentication(access.connection), environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'azure', tenant: access.connection.tenantId, subscription: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup }, project.name, recordProjectStateLineage(ctx, environment.id)), tokens: new AzureTokens(access.connection),
     environment, ...azureEngineLayout(project, environmentName, environment.id, access.connection, azureLegacyNames(environment)),
   };
 }

@@ -17,6 +17,11 @@ export type AwsSignInReview = BrowserSignInReview;
 
 const held: BrowserSignInState<AwsSignInSession> = {};
 
+/** Permit a fresh browser choice when the previous sign-in is for the wrong account or no longer authorized. */
+export function discardAwsSignInSession(session: AwsSignInSession) {
+  if (held.current === session) held.current = undefined;
+}
+
 /**
  * Opens Hypervibe's sign-in page and waits for the person to sign in to AWS.
  * Reuses a live session from this process. Under MCP a later call picks up a

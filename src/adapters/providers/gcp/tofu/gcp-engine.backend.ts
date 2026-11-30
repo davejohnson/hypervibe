@@ -877,12 +877,15 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
 }
 
 /** Builds engine process credentials from a saved GCP connection. */
-export function gcpEngineAuthentication(connection: { projectId: string; credentials: string }): EngineAuthentication {
+export function gcpEngineAuthentication(connection: { projectId: string; credentials: string; operatorToken?: string }): EngineAuthentication {
   let parsed: { type?: string; private_key?: string; client_email?: string };
   try {
     parsed = JSON.parse(connection.credentials);
   } catch {
     throw new Error('The GCP connection credential is not valid JSON.');
+  }
+  if (connection.operatorToken && parsed.type === 'service_account' && parsed.client_email) {
+    return { env: { GOOGLE_OAUTH_ACCESS_TOKEN: connection.operatorToken, GOOGLE_PROJECT: connection.projectId }, redact: [connection.operatorToken] };
   }
   if (parsed.type !== 'service_account' || !parsed.private_key || !parsed.client_email) {
     throw new Error('The GCP connection must hold a Hypervibe-generated deployment service account.');
