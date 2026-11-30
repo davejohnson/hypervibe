@@ -82,6 +82,15 @@ describe('engine plan translation', () => {
     expect(relabel.billable).toBeUndefined(); expect(relabel.requiresConfirm).toBeUndefined();
   });
 
+  it('requires confirmation when an existing service gains its first public grant', () => {
+    const address = 'google_cloud_run_v2_service_iam_member.web_public';
+    const parsed = parseEnginePlan(plan([{ address, type: 'google_cloud_run_v2_service_iam_member', actions: ['create'],
+      after: { member: 'allUsers', role: 'roles/run.invoker' } }]));
+    const { actions } = translateEnginePlan({ provider: 'gcp', parsed, configuration, segment });
+    expect(actions).toMatchObject([{ id: 'service:web', requiresConfirm: true,
+      diff: expect.arrayContaining([expect.objectContaining({ to: 'anyone on the internet' })]) }]);
+  });
+
   it('maps service and IAM changes to one reviewed action', () => {
     const parsed = parseEnginePlan(plan([
       { address: 'google_cloud_run_v2_service.web', type: 'google_cloud_run_v2_service', actions: ['create'], after: { name: 'web-staging' } },
@@ -90,7 +99,7 @@ describe('engine plan translation', () => {
     const { actions, blockers } = translateEnginePlan({ provider: 'gcp', parsed, configuration, segment });
     expect(blockers).toEqual([]);
     expect(actions).toHaveLength(1);
-    expect(actions[0]).toMatchObject({ id: 'service:web', type: 'create', billable: true });
+    expect(actions[0]).toMatchObject({ id: 'service:web', type: 'create', billable: true, requiresConfirm: true });
     expect((actions[0]!.metadata!.engineSegment as any).addresses).toHaveLength(2);
   });
 

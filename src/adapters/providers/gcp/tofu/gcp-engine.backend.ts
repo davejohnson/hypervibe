@@ -626,7 +626,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
         role: 'roles/run.invoker',
         member: 'allUsers',
       };
-      resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = mapping;
+      resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = { ...mapping, requiresConfirm: true };
     }
   }
   // The database's own resources come from its module; this generator only places them.
@@ -763,7 +763,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     if (seen.has(key)) continue;
     const mapping: EngineResourceMapping = { actionId: `service:${retired}`, kind: 'service', name: retired };
     resources[`google_cloud_run_v2_service.${key}`] = mapping;
-    resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = mapping;
+    resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = { ...mapping, requiresConfirm: true };
     resources[`google_cloud_run_v2_worker_pool.${key}`] = mapping;
     for (const address of [...jobAddresses(key), ...wakerAddresses(key)]) resources[address] = mapping;
   }

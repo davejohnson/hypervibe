@@ -233,7 +233,7 @@ export function translateEnginePlan(params: {
         && mappings[change.address]?.dataBearing) ? { dataBearing: true } : {}),
       ...(costChange || (mapping.billable && (dominant.action === 'create' || dominant.action === 'replace')) ? { billable: true } : {}),
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
-      ...(destructive || adopting || majorUpgrade || costChange || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent') || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
+      ...(destructive || adopting || majorUpgrade || costChange || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent') || mutating.some(address => mappings[address]?.requiresConfirm) ? { requiresConfirm: true } : {}),
       ...(type === 'noop' ? (access.length ? { metadata: { access } } : {}) : {
         metadata: { ...(access.length ? { access } : {}), engineSegment: { ...params.segment, addresses: mutating, ...(operations ? { operations } : {}) } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
       }),
