@@ -5,6 +5,7 @@ import { DEFAULT_MAX_PLAN_AGE_MS, planRunDocumentSchema } from '../../domain/pla
 import type { PlanReport } from '../../domain/plan/plan-report.js';
 import { getDataDir } from './paths.js';
 import { savedRunReport } from './plan-report-files.js';
+import { savedWorkflowReviewActions } from './saved-workflow-review.js';
 import { addSavedFiles, localReviewId, nativeId, resolveLocalReview, unreadableReview, type NativeReviewArtifact, type ReviewArtifact } from './local-review-files.js';
 import { matchingRunEngineFiles } from './local-review-engine.js';
 import { migrationResults } from './local-review-migration.js';
@@ -52,7 +53,8 @@ function runReviews(root: string, wanted?: string): NativeReviewArtifact[] {
         const createdAt = new Date(row.created_at), age = Date.now()-createdAt.getTime();
         if (!Number.isFinite(age)) continue;
         const plan = JSON.parse(row.plan);
-        const report = savedRunReport({id:row.id, type:'plan', createdAt, plan},row.name);
+        const actions = wanted ? savedWorkflowReviewActions(db, row.id, plan.actions) : plan.actions;
+        const report = savedRunReport({id:row.id, type:'plan', createdAt, plan},row.name,actions);
         const apply = latest.get(JSON.stringify([row.id,row.project_id,row.environment_id]));
         const fresh = row.status === 'succeeded' && age >= 0 && age <= DEFAULT_MAX_PLAN_AGE_MS
           && plan.specRevision === row.revision && plan.environmentName === row.environment;
@@ -140,7 +142,8 @@ export class LocalReviewCatalog {
       } finally { db.close(); }
       return;
     }
-    return resolveLocalReview(this.list(),id);
+    const item = resolveLocalReview(this.list(),id);
+    return item?.kind === 'plan' && nativeId.test(item.id) ? this.get(item.id) : item;
   }
 
   approve(id: string, digest: string): ReviewArtifact {

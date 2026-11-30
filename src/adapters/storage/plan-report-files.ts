@@ -5,6 +5,7 @@ import type { Run } from '../../domain/entities/run.entity.js';
 import { makePlanReport, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
 import { getDb } from '../db/sqlite.adapter.js';
 import { ProjectRepository } from '../db/repositories/project.repository.js';
+import { savedWorkflowReviewActions } from './saved-workflow-review.js';
 import { planReportPath, writePlanReport } from './write-plan-report.js';
 
 export { findTransferAccessProbeReport } from './transfer-access-probe.js';
@@ -51,7 +52,7 @@ function savedTarget(engine: Record<string, unknown> | undefined): { target?: st
   return { target };
 }
 
-export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'plan'>, projectName: string): PlanReport {
+export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'plan'>, projectName: string, actions?: unknown): PlanReport {
   const document = run.plan as Record<string, unknown>;
   if (run.type !== 'plan' || document.kind !== 'hv_plan') throw new Error('This run does not contain a saved infrastructure plan.');
   const engine = document.engine as Record<string, unknown> | undefined;
@@ -71,11 +72,12 @@ export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'pla
     environment: typeof document.environmentName === 'string' ? document.environmentName : undefined,
     ...savedTarget(engine),
     scope: typeof document.scope === 'string' ? document.scope : 'full',
-    actions: document.actions, confirmActions, blocked: blockers, warnings: document.warnings,
+    actions: actions ?? document.actions, confirmActions, blocked: blockers, warnings: document.warnings,
   });
 }
 
 export function writeRunPlanReport(run: Run): { htmlPath: string } {
   const project = new ProjectRepository().findById(run.projectId);
-  return writePlanReport(reportDirectory(), savedRunReport(run, project?.name ?? run.projectId));
+  const actions = savedWorkflowReviewActions(getDb(), run.id, (run.plan as Record<string, unknown>).actions);
+  return writePlanReport(reportDirectory(), savedRunReport(run, project?.name ?? run.projectId, actions));
 }

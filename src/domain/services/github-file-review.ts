@@ -1,46 +1,210 @@
-import { parseDocument } from 'yaml';
+import { isScalar, parseDocument } from 'yaml';
 import { isDeepStrictEqual } from 'node:util';
 import type { PlanFieldDiff } from '../plan/plan.types.js';
+import { PINNED_ACTIONS } from './pinned-actions.js';
 
 const sections: Record<string, string> = {on: 'event triggers', permissions: 'permissions', concurrency: 'concurrency', env: 'workflow environment', defaults: 'defaults', name: 'display name', 'run-name': 'run display name'};
 const jobSections: Record<string, string> = {steps: 'job steps', permissions: 'job permissions', needs: 'job dependencies', if: 'job conditions', 'runs-on': 'runner selection', strategy: 'job strategy', environment: 'deployment environment', env: 'job environment', uses: 'reusable workflows', with: 'workflow inputs', secrets: 'secret references'};
+const knownSections = new Set([...Object.values(sections), ...Object.values(jobSections), 'workflow settings', 'job membership', 'job settings']);
+
+const actionNames: Record<string, string> = {
+  codex: 'the OpenAI action', googleAuth: 'the Google authentication action', setupGcloud: 'the Google Cloud CLI setup action',
+};
+const actionPins = Object.entries(PINNED_ACTIONS).flatMap(([key, reference]) => {
+  const [pinned, release] = reference.split(' # ');
+  const [action, commit] = pinned.split('@');
+  return [...new Set([release, release.split('.')[0]])].map(tag => ({
+    action, release, before: action + '@' + tag, after: pinned, comment: `Pin ${action} from ${tag} to commit ${commit}`,
+    display: `Pin ${actionNames[key] ?? action} to revision ${commit.slice(0, 7)} so this step keeps using it even if ${tag} changes.`,
+  }));
+});
+
+// Match the entire generated install step. A command that merely mentions the package is not evidence of an install.
+const runners = [
+  { name: 'environment task runner', purpose: 'environment tasks', prefix: 'npm install --prefix "$RUNNER_TEMP/hypervibe-environment-task" --omit=dev --no-audit --no-fund @hypervibe/hypervibe@' },
+  { name: 'release runner', purpose: 'releases', prefix: 'npm install --prefix "$RUNNER_TEMP/hypervibe-ci" --no-audit --no-fund @hypervibe/hypervibe@' },
+  { name: 'runtime observer', purpose: 'runtime observation', prefix: 'npm install --prefix "$RUNNER_TEMP/hv-observer-cli" --registry=https://registry.npmjs.org --no-audit --no-fund @hypervibe/hypervibe@' },
+];
+const stableVersion = /^(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}$/;
+const runnerChange = (runner: string, before: string, after: string) =>
+  `Update the Hypervibe ${runner} (@hypervibe/hypervibe) from ${before} to ${after}`;
+
+const headerChange = 'Update the generator header from hv_spec_set to hv_spec; behavior stays the same';
+const uncomparable = 'Workflow contents change; syntax could not be compared';
+const workflowChange = 'Workflow contents change';
+const formattingChange = 'Only YAML comments or formatting change';
+const otherFormatting = 'Also changes YAML comments or formatting';
+const remainingUnknown = 'The remaining file contents could not be compared.';
+const fileChange = 'Update file contents';
+const unreadFile = 'Read the file before changing it';
+const newFile = 'Create the declared file';
+const removedFile = 'Remove the retired file';
+const noChange = 'No change';
+const unavailable = 'The saved plan has no comparison details for this file.';
+const existingFileComments = new Set([headerChange, uncomparable, workflowChange, formattingChange, otherFormatting, remainingUnknown, fileChange, noChange]);
+const maxWorkflowLength = 512_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stepDependency(step: unknown) {
+  if (!isRecord(step)) return;
+  if (typeof step.uses === 'string' && !Object.hasOwn(step, 'run')) {
+    const pin = actionPins.find(pin => step.uses === pin.before || step.uses === pin.after);
+    if (pin) return { name: pin.action, field: 'uses' as const, version: step.uses };
+  }
+  if (typeof step.run === 'string' && !Object.hasOwn(step, 'uses')) {
+    const command = step.run.replace(/\n$/, '');
+    const runner = runners.find(runner => command.startsWith(runner.prefix));
+    if (!runner) return;
+    const version = command.slice(runner.prefix.length);
+    if (stableVersion.test(version)) return { name: runner.name, field: 'run' as const, version };
+  }
+}
+
+function dependenciesByName(steps: unknown[]) {
+  const dependencies = new Map<string, { index: number; field: 'uses' | 'run'; version: string }[]>();
+  steps.forEach((step, index) => {
+    const dependency = stepDependency(step);
+    if (!dependency) return;
+    const matches = dependencies.get(dependency.name) ?? [];
+    matches.push({ ...dependency, index });
+    dependencies.set(dependency.name, matches);
+  });
+  return dependencies;
+}
+
+interface DependencyEdit { job: string; field: 'run' | 'uses'; before: number; after: number }
+
+/** Account for exact dependency edits, then compare all remaining step fields and ordering. */
+function compareSteps(before: unknown, after: unknown, job: string, comments: Set<string>, edits: DependencyEdit[]): boolean {
+  if (!Array.isArray(before) || !Array.isArray(after)) return false;
+  const accounted = [...before];
+  const desired = dependenciesByName(after);
+  for (const [name, previous] of dependenciesByName(before)) {
+    const next = desired.get(name);
+    if (!next || next.length !== previous.length) continue;
+    for (const [i, oldStep] of previous.entries()) {
+      const newStep = next[i];
+      // A single occurrence can be tracked through an insertion. Repeated dependencies need a stable position.
+      if (oldStep.version === newStep.version || (previous.length > 1 && oldStep.index !== newStep.index)) continue;
+      const comment = oldStep.field === 'uses'
+        ? actionPins.find(pin => pin.before === oldStep.version && pin.after === newStep.version)?.comment
+        : runnerChange(name, oldStep.version, newStep.version);
+      if (!comment) continue;
+      comments.add(comment);
+      edits.push({ job, field: oldStep.field, before: oldStep.index, after: newStep.index });
+      accounted[oldStep.index] = { ...before[oldStep.index], [oldStep.field]: after[newStep.index][oldStep.field] };
+    }
+  }
+  return isDeepStrictEqual(accounted, after);
+}
+
+/** Keep the bytes outside the compared YAML scalars local. They can include arbitrary repository text. */
+function outsideDependencyEdits(text: string, doc: ReturnType<typeof parseDocument>, edits: DependencyEdit[], side: 'before' | 'after') {
+  const ranges: [number, number][] = [];
+  for (const edit of edits) {
+    const node = doc.getIn(['jobs', edit.job, 'steps', edit[side], edit.field], true);
+    if (!isScalar(node) || !node.range) return;
+    const [start, valueEnd, nodeEnd] = node.range;
+    let end = valueEnd;
+    const pin = edit.field === 'uses' && actionPins.find(pin => node.value === pin.after);
+    if (pin) {
+      const suffix = text.slice(valueEnd, nodeEnd);
+      const releaseComment = ' # ' + pin.release;
+      if (suffix.replace(/\r?\n$/, '') === releaseComment) end += releaseComment.length;
+    }
+    ranges.push([start, end]);
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const [start, end] of ranges.sort((a, b) => a[0] - b[0])) {
+    parts.push(text.slice(cursor, start));
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts;
+}
 
 function describeWorkflow(before: string, after: string): string {
   // Never echo repository text, job IDs, commands or environment values.
-  if (Math.max(before.length, after.length) > 512_000) return 'Workflow contents change';
+  if (Math.max(before.length, after.length) > maxWorkflowLength) return workflowChange;
   try {
     const documents = [before, after].map(bytes => parseDocument(bytes, {uniqueKeys: true}));
-    if (documents.some(doc => doc.errors.length || doc.warnings.length)) return 'Workflow contents change; syntax could not be compared';
+    if (documents.some(doc => doc.errors.length || doc.warnings.length)) return uncomparable;
     const [left, right] = documents.map(doc => doc.toJS({maxAliasCount: 0}));
-    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return 'Workflow contents change';
-    if (isDeepStrictEqual(left, right)) return 'Only YAML comments or formatting change';
+    if (!isRecord(left) || !isRecord(right)) return workflowChange;
+    if (isDeepStrictEqual(left, right)) return formattingChange;
+    const comments = new Set<string>();
+    const edits: DependencyEdit[] = [];
     const changed = new Set<string>();
     for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
       if (isDeepStrictEqual(left[key], right[key])) continue;
       if (key !== 'jobs') { changed.add(Object.hasOwn(sections, key) ? sections[key] : 'workflow settings'); continue; }
       const previous = left.jobs ?? {};
       const desired = right.jobs ?? {};
+      if (!isRecord(previous) || !isRecord(desired)) { changed.add('job settings'); continue; }
       for (const id of new Set([...Object.keys(previous), ...Object.keys(desired)])) {
-        if (!previous[id] || !desired[id]) { changed.add('job membership'); continue; }
-        for (const field of new Set([...Object.keys(previous[id]), ...Object.keys(desired[id])])) {
-          if (!isDeepStrictEqual(previous[id][field], desired[id][field])) changed.add(Object.hasOwn(jobSections, field) ? jobSections[field] : 'job settings');
+        if (!Object.hasOwn(previous, id) || !Object.hasOwn(desired, id)) { changed.add('job membership'); continue; }
+        const oldJob = previous[id];
+        const newJob = desired[id];
+        if (isDeepStrictEqual(oldJob, newJob)) continue;
+        if (!isRecord(oldJob) || !isRecord(newJob)) { changed.add('job settings'); continue; }
+        for (const field of new Set([...Object.keys(oldJob), ...Object.keys(newJob)])) {
+          if (isDeepStrictEqual(oldJob[field], newJob[field])) continue;
+          if (field === 'steps' && compareSteps(oldJob.steps, newJob.steps, id, comments, edits)) continue;
+          changed.add(Object.hasOwn(jobSections, field) ? jobSections[field] : 'job settings');
         }
       }
     }
-    return 'Changes ' + [...changed].join(', ');
-  } catch { return 'Workflow contents change; syntax could not be compared'; }
+    if (changed.size) comments.add((comments.size ? 'Also changes ' : 'Changes ') + [...changed].join(', '));
+    else if (edits.length) {
+      const oldText = outsideDependencyEdits(before, documents[0], edits, 'before');
+      const newText = outsideDependencyEdits(after, documents[1], edits, 'after');
+      if (!oldText || !newText) comments.add(remainingUnknown);
+      else if (!isDeepStrictEqual(oldText, newText)) comments.add(otherFormatting);
+    }
+    return [...comments].join('\n') || workflowChange;
+  } catch { return uncomparable; }
 }
 
 export function reviewGitHubFile(path: string, before: string | null | undefined, after: string | null): PlanFieldDiff {
   const field = 'file:' + path;
-  if (before === undefined) return {field, from: 'unknown', to: 'Read the file before changing it'};
-  if (after === null) return {field, from: 'Managed file', to: 'Remove the retired file'};
-  if (before === null) return {field, from: 'Absent', to: 'Create the declared file'};
+  if (before === undefined) return {field, from: 'unknown', to: unreadFile};
+  if (before === after) return {field, from: before === null ? 'Absent' : 'Existing file', to: noChange};
+  if (after === null) return {field, from: 'Managed file', to: removedFile};
+  if (before === null) return {field, from: 'Absent', to: newFile};
   const oldHeader = before.split('\n', 1)[0];
   const newHeader = oldHeader.replace(/\bhv_spec_set\b/, 'hv_spec');
-  const onlyHeader = /Managed by Hypervibe/i.test(oldHeader) && oldHeader !== newHeader
+  const onlyHeader = /^# Managed by Hypervibe\. Change desired state with hv_spec_set\b/.test(oldHeader) && oldHeader !== newHeader
     && newHeader + before.slice(oldHeader.length) === after;
-  const summary = onlyHeader ? 'Update the generator header from hv_spec_set to hv_spec; behavior stays the same'
-    : /^\.github\/workflows\/.+\.ya?ml$/.test(path) ? describeWorkflow(before, after) : 'Update file contents';
+  const summary = onlyHeader ? headerChange
+    : /^\.github\/workflows\/.+\.ya?ml$/.test(path) ? describeWorkflow(before, after) : fileChange;
   return {field, from: 'Existing file', to: summary};
+}
+
+function displayFileComment(comment: string): string | undefined {
+  if (existingFileComments.has(comment)) return comment;
+  const pin = actionPins.find(pin => pin.comment === comment);
+  if (pin) return pin.display;
+  const sectionPrefix = ['Changes ', 'Also changes '].find(prefix => comment.startsWith(prefix));
+  if (sectionPrefix && comment.slice(sectionPrefix.length).split(', ').every(section => knownSections.has(section))) return comment;
+  const versions = / from ([0-9.]{5,14}) to ([0-9.]{5,14})$/.exec(comment);
+  if (!versions) return;
+  const [, before, after] = versions;
+  if (before === after || !stableVersion.test(before) || !stableVersion.test(after)) return;
+  const runner = runners.find(runner => comment === runnerChange(runner.name, before, after));
+  if (runner) return `Update the Hypervibe helper for ${runner.purpose} from ${before} to ${after}.`;
+}
+
+/** Stored plans are also untrusted: only display the vocabulary and exact public dependencies this version recognizes. */
+export function githubFileReviewComments(diff: unknown): string[] {
+  if (!isRecord(diff) || typeof diff.field !== 'string' || !diff.field.startsWith('file:')) return [];
+  if (diff.from === 'unknown') return [unreadFile];
+  if (diff.from === 'Absent' && (diff.to === newFile || diff.to === noChange)) return [diff.to];
+  if (diff.from === 'Managed file' && diff.to === removedFile) return [removedFile];
+  if (diff.from !== 'Existing file' || typeof diff.to !== 'string' || diff.to.length > maxWorkflowLength) return [unavailable];
+  const comments = diff.to.split('\n').map(displayFileComment);
+  return comments.every(comment => comment !== undefined) ? comments : [unavailable];
 }

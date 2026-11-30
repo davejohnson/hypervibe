@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ReviewArtifact } from '../adapters/storage/local-review-catalog.js';
-import { renderPlanReportContent } from './plan-report-html.js';
+import { onlyPullRequestFiles, renderPlanReportContent, repositoryPullRequestReview } from './plan-report-html.js';
 import { planReportBrowser } from './plan-report-browser.js';
 import { planReportStyle } from './plan-report-style.js';
 import { LOCAL_PAGE_ICON_LINK } from '../utils/local-page-icon.js';
@@ -148,12 +148,14 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
     .filter(([, value]) => value).map(([key, value]) => `<div><dt>${key}</dt><dd>${value}</dd></div>`).join('');
   const details = item.details.length ? `<section class="evidence"><h2>${item.kind === 'result' ? 'Recorded outcome' : 'Plan summary'}</h2>
 <ul>${item.details.map(detail => `<li>${escape(detail)}</li>`).join('')}</ul></section>` : '';
-  const report = item.report ? `<section class="plan-details" aria-label="Plan details">${renderPlanReportContent(item.report, { localReview: true })}</section>` : '';
+  const workflowReview = item.report ? repositoryPullRequestReview(item.report) : '';
+  const approveLabel = item.report && onlyPullRequestFiles(item.report.actions)?.length ? 'Approve pull request plan' : 'Approve plan';
+  const report = item.report ? `<section class="plan-details" aria-label="Plan details">${renderPlanReportContent(item.report, { localReview: true, repositoryReviewInHeading: true })}</section>` : '';
   const approval = csrf && item.approval ? `<div class="decision"><form hidden id="approval" method="post" action="${path}/approve">
-<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">Approve plan</button></form>
+<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button></form>
 <p id="approval-note">Once you approve, your agent carries out exactly what is listed here, nothing more.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
     : item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}.</p></div>` : '';
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
-  const heading = `<div class="review-heading"><div><p class="kind">${kind(item)}</p><h1>${escape(item.title)}</h1><dl class="review-meta">${meta}</dl><div class="current-state">${state(item)}</div></div>${approval}</div>`;
-  return page(item.title, home, heading + details + report + links, csrf ? approvalScript : undefined, Boolean(item.report));
+  const heading = `<div class="review-heading"><div><p class="kind">${kind(item)}</p><h1>${escape(item.title)}</h1><dl class="review-meta">${meta}</dl><div class="current-state">${state(item)}</div></div>${workflowReview ? '' : approval}</div>`;
+  return page(item.title, home, heading + workflowReview + (workflowReview ? approval : '') + details + report + links, csrf ? approvalScript : undefined, Boolean(item.report));
 }

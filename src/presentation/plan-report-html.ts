@@ -92,18 +92,62 @@ const listed = (parts: string[]) => parts.length < 2 ? parts.join('') : `${parts
 /** Already as it should be, and nothing for the reader to decide. */
 const leftAlone = (action: PlanReportAction) => action.type === 'noop' && !action.requiresConfirm;
 
+export function onlyPullRequestFiles(actions: PlanReportAction[]) {
+  const pending = actions.filter(action => !leftAlone(action));
+  return pending.length === 1 ? pending[0]!.repositoryFiles : undefined;
+}
+
 /** One sentence in everyday words, so the reader knows the size of the plan before any detail. Deletion is always stated. */
 function headline(actions: PlanReportAction[]): string {
+  const alone = actions.filter(leftAlone).length;
+  const untouched = alone ? ` ${alone === 1 ? '1 other thing already matches and is' : `${alone} other things already match and are`} left alone.` : '';
+  const files = onlyPullRequestFiles(actions);
+  if (files?.length) {
+    const noun = files.every(file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file.path)) ? 'workflow file' : 'repository file';
+    return `One pull request covers ${quantity(files.length, noun)}.${untouched}`;
+  }
   const count = (type: ReviewActionType) => actions.filter(action => reviewType(action) === type).length;
   const verbs: Array<[ReviewActionType, string]> = [['create', 'adds'], ['update', 'changes'], ['replace', 'replaces'], ['destroy', 'deletes'], ['grant', 'grants access for'], ['revoke', 'removes access for']];
   const parts = verbs.filter(([type]) => count(type)).map(([type, verb]) => `${verb} ${quantity(count(type), 'thing')}`);
   if (!parts.length) return actions.length ? 'Nothing needs to change. Everything already matches.' : 'This plan has nothing in it.';
   const removal = count('destroy') ? '' : count('replace') ? ' Replacing removes the old one; nothing else is deleted.' : ' Nothing is deleted.';
-  const alone = actions.filter(leftAlone).length;
-  const untouched = alone ? ` ${alone === 1 ? '1 other thing already matches and is' : `${alone} other things already match and are`} left alone.` : '';
   return `This plan ${listed(parts)}.${removal}${untouched}`;
 }
 
+function repositoryFileLabel(path: string): string {
+  const managed = /^\.github\/workflows\/hypervibe-([a-z0-9-]+)\.ya?ml$/.exec(path);
+  if (!managed) return path;
+  const name = managed[1]!.replace(/^fix-/, '').split('-').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+  return managed[1]!.startsWith('fix-') ? name + ' repair' : name;
+}
+
+export function repositoryPullRequestReview(report: PlanReport): string {
+  return report.actions.flatMap(action => {
+    if (!action.repositoryFiles?.length) return [];
+    const filesByChange = new Map<string, string[]>();
+    for (const file of action.repositoryFiles) {
+      const comment = file.comments.join(' ') || 'Review the changes to this file in the pull request.';
+      const names = filesByChange.get(comment) ?? [];
+      names.push(repositoryFileLabel(file.path));
+      filesByChange.set(comment, names);
+    }
+    const edits = [...filesByChange].map(([comment, files]) =>
+      `<li><strong>${escape(listed(files))}</strong><span>${escape(comment)}</span></li>`).join('');
+    const paths = action.repositoryFiles.filter(file => repositoryFileLabel(file.path) !== file.path)
+      .map(file => `<li><code>${escape(file.path)}</code></li>`).join('');
+    const keys = new Set(report.actions.filter(other => other.kind === 'secret' && other.provider === 'github'
+      && other.type !== 'noop' && other.dependsOn.includes(action.id)).map(other => other.name));
+    const consequence = keys.size
+      ? `The pull request must merge before Hypervibe can change ${listed([...keys].map(key => `<code>${escape(key)}</code>`))} in GitHub Actions.`
+      : report.scope === 'repository'
+        ? 'If GitHub Actions secrets also need updating, those updates wait for this pull request to merge.'
+        : '';
+    return [`<section class="repository-review" aria-label="Proposed repository changes"><h2>Proposed pull request</h2>
+<p>Hypervibe proposes opening or updating a pull request in <strong>${escape(action.name)}</strong>. The files change when it merges.</p>
+<ul>${edits}</ul>${consequence ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the proposed automation can incur charges.</p>' : ''}
+${paths ? `<details><summary>Show workflow file paths</summary><ul>${paths}</ul></details>` : ''}</section>`];
+  }).join('');
+}
 
 function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean) {
   const type = reviewType(action);
@@ -122,13 +166,13 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     <details><summary><span class="status">${types[type]}</span>
     <span class="action-main"><span class="action-name">${escape(title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span></span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
-    ${action.reason ? `<p>${escape(action.reason)}</p>` : ''}<dl>
+    ${action.reason && !action.repositoryFiles?.length ? `<p>${escape(action.reason)}</p>` : ''}<dl>
     ${name}
     ${accessCheck ? '' : fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
     ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}</dl></div></details></li>`;
 }
 
-export function renderPlanReportContent(report: PlanReport, options: { localReview?: boolean } = {}): string {
+export function renderPlanReportContent(report: PlanReport, options: { localReview?: boolean; repositoryReviewInHeading?: boolean } = {}): string {
   const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
   // Things that already match are not listed: nothing happens to them, so they are only counted in the sentence.
   // One that still needs the reader's OK stays. An access check is a list of checks, not changes, so it shows every one.
@@ -174,6 +218,7 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
     .map(([count, kind, label, tip]) => `<span class="badge" data-badge="${kind}" title="${escape(tip(count))}" aria-label="${escape(tip(count))}">${count} ${label(count)}</span>`).join('');
   const lead = [accessCheck ? '' : `<span>${escape(headline(report.actions))}</span>`, badges ? `<span class="badges">${badges}</span>` : ''].join('');
   return `${lead ? `<p class="headline">${lead}</p>` : ''}${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}
+${options.repositoryReviewInHeading ? '' : repositoryPullRequestReview(report)}
 ${notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : ''}
 ${mapSection(map, accessCheck)}
 <section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2><span class="muted">${quantity(actions.length, 'action')}</span></div>

@@ -1,5 +1,6 @@
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import { requiresActionConfirmation, type PlanActionType } from './plan.types.js';
+import { githubFileReviewComments } from '../services/github-file-review.js';
 
 export const transferAccessCheckScope = 'Google Cloud transfer access check';
 export const transferFileAccessCheckScope = 'Google Cloud export file access check';
@@ -18,6 +19,7 @@ export interface PlanReportAction {
   verified: boolean;
   reason?: string;
   addresses: string[];
+  repositoryFiles?: Array<{ path: string; comments: string[] }>;
 }
 
 export type ReportCloudTarget =
@@ -83,6 +85,12 @@ function strings(value: unknown, format = display): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string').map(format) : [];
 }
 
+function repositoryPath(value: string): string {
+  const valid = value.length <= 512 && !/[^A-Za-z0-9._/-]/.test(value)
+    && value.split('/').every(part => part && part !== '.' && part !== '..');
+  return valid ? display(value) : 'Unrecognized file path';
+}
+
 // Older plan records embed unrestricted shell commands in these descriptions.
 // The review can explain their effect without copying command arguments to disk.
 function reviewMessage(value: string): string {
@@ -103,7 +111,15 @@ function actionForReport(value: unknown, confirmIds: ReadonlySet<string> | 'all'
     || typeof resource?.kind !== 'string' || typeof resource.name !== 'string' || typeof resource.provider !== 'string') return;
   const segment = record(record(action.metadata)?.engineSegment);
   const fields = Array.isArray(action.diff) ? action.diff.map(entry => record(entry)?.field) : [];
-  // Raw field values, provider metadata, engine inputs and execution credentials never enter the renderer.
+  // Only the workflow reviewer's validated descriptions may accompany the field names.
+  // Raw commands, field values and execution credentials stay outside the report.
+  const publication = action.type === 'update' && resource.kind === 'repo' && resource.provider === 'github'
+    && record(action.metadata)?.operation === 'githubInfrastructurePullRequest';
+  const repositoryFiles = publication && Array.isArray(action.diff) ? action.diff.flatMap(entry => {
+    const field = record(entry)?.field;
+    if (typeof field !== 'string' || !field.startsWith('file:')) return [];
+    return [{ path: repositoryPath(field.slice(5)), comments: githubFileReviewComments(entry) }];
+  }) : [];
   const flags = { type: action.type as PlanActionType, billable: action.billable === true,
     dataBearing: action.dataBearing === true, requiresConfirm: action.requiresConfirm === true };
   const requiresConfirm = confirmIds === 'all' || (confirmIds?.has(action.id) ?? requiresActionConfirmation(flags));
@@ -111,6 +127,7 @@ function actionForReport(value: unknown, confirmIds: ReadonlySet<string> | 'all'
     id: display(action.id), type: action.type as PlanActionType,
     kind: display(resource.kind), name: display(resource.name), provider: display(resource.provider),
     fields: strings(fields), dependsOn: strings(action.dependsOn), addresses: strings(segment?.addresses),
+    ...(repositoryFiles.length > 0 && { repositoryFiles }),
     billable: flags.billable, dataBearing: flags.dataBearing, requiresConfirm, verified: action.verified === true,
     ...(typeof action.reason === 'string' ? { reason: action.id === 'release-command:migrations'
       ? 'Run the configured release command before switching services to the new code.' : reviewMessage(action.reason) } : {}),
