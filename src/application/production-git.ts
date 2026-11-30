@@ -21,7 +21,8 @@ export function repositoryIdentity(remote?: string | null): string | null {
   return normalizeGitRemoteIdentity(remote) ?? (path.isAbsolute(remote) ? createHash('sha256').update(remote).digest('hex') : null);
 }
 
-export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource): Promise<ProductionSource> {
+export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
+  localReleaseExport?: (commit: string) => boolean): Promise<ProductionSource> {
   const repository = repositoryIdentity(detectGitRemoteUrl(root));
   const refs = await git(root, ['ls-remote', '--symref', '--', 'origin', 'HEAD'], 10_000);
   const defaultCommit = /^([0-9a-f]{40})\tHEAD$/m.exec(refs.out)?.[1];
@@ -57,7 +58,7 @@ export async function verifyProductionCheckout(root: string, project: string, en
     throw new HvError('VALIDATION', 'Production changed since this plan was reviewed. Preview it again before applying.');
   }
   const changes = await git(root, ['status', '--porcelain', '--untracked-files=all', '--', '.hypervibe/spec.json', '.hypervibe/bindings.json', '.github/workflows']);
-  if (!changes.ok || changes.out) {
+  if (!changes.ok || changes.out && !(changes.out === 'M .hypervibe/bindings.json' && localReleaseExport?.(commit))) {
     throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.`);
   }
   return { repository, environment, branch, commit };
