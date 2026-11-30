@@ -12,10 +12,10 @@ import type { CommandContext } from './context.js';
 import { commandError, commandSuccess } from './results.js';
 
 const image = z.string().regex(/^[a-z0-9.-]+\/[a-z0-9./_-]+@sha256:[0-9a-f]{64}$/);
-const receiptSchema = z.object({ version: z.literal(1), commit: z.string().regex(/^[a-f0-9]{40}$/),
+export const statelessReleaseSchema = z.object({ version: z.literal(1), commit: z.string().regex(/^[a-f0-9]{40}$/),
   provider: z.string(), service: z.string(), serviceId: z.string(), configuration: z.string().regex(/^[a-f0-9]{64}$/), createdAt: z.iso.datetime(),
   baseImage: image, image, url: z.string().refine(url => Boolean(publicOrigin(url))), hasDockerfile: z.boolean(), specRevision: z.number().int().positive() }).strict();
-export type StatelessRelease = z.infer<typeof receiptSchema>;
+export type StatelessRelease = z.infer<typeof statelessReleaseSchema>;
 
 export function statelessWebService(env: EnvironmentSpec): string | undefined {
   const services = Object.entries(env.services);
@@ -46,7 +46,7 @@ export async function rollbackStatelessRelease(ctx: CommandContext, project: Pro
     return commandError('VALIDATION', 'The selected run is not a successful release in this environment.');
   }
   const released = run.receipts.filter(r => r.step === 'release:' + logical && r.status === 'success');
-  const evidence = receiptSchema.safeParse(released.length === 1 ? released[0]!.result?.rollback : null);
+  const evidence = statelessReleaseSchema.safeParse(released.length === 1 ? released[0]!.result?.rollback : null);
   if (!evidence.success) return commandError('VALIDATION', 'This run lacks the original immutable image and verified workload identity needed for rollback.');
   const target = evidence.data;
   const historical = store.getRevision(project.id, target.specRevision);

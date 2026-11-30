@@ -55,10 +55,26 @@ Save the value first, then apply it. Non-secret values go in the environment's
   Do not dispatch an older `commit_sha` through `hv_ci_trigger` for this: a
   forward deploy is blocked whenever the spec changed after that commit.
 
-`hv_rollback` is not a restart. It only restores an earlier release and refuses
-the one already running. Do not push a commit, re-run a provider deployment or use
+The existing Railway rollback workflow refuses the release already running. Do not push a commit, re-run a provider deployment or use
 a provider console to force a restart. If the deploy workflow needs a sync first,
 the tools say so: complete that reviewed `hv_plan`/`hv_apply` before dispatching.
+
+### Roll back application code
+
+On Google Cloud, AWS and Azure, pass the full Git commit SHA to
+`hv_rollback project=<project> env=<env> action=preview toSha=<sha>`.
+Hypervibe looks for a successful complete deployment in this environment. It
+first checks local deploy receipts, then the configured GitHub release workflow
+and its original image artifact. Show the target services, image digests and
+source run to the owner. Execute the same SHA with `action=execute` and
+`confirm=true` for a protected environment.
+
+This operation switches the app images and keeps the current database, files
+and runtime settings. Check whether the older code can use the current schema.
+Hypervibe skips the release-command job. Any migration embedded in application
+startup still runs when the app starts. If one workload fails, inspect the
+returned results and `hv_status` to see which workloads switched. Check a
+representative record through the restored app before reporting data recovery.
 
 For a manual AWS deployment with one public stateless web service, an owner can
 declare `deploy.statelessRollback: true` and a public readiness route. When the

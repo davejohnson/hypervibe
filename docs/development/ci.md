@@ -173,6 +173,14 @@ retry. An older run can redeploy after a newer one. Read the complete workflow
 history and verify the order of deployment attempts for current and automatic
 previous-release selection. Newer or running work, workflow drift and ambiguous evidence
 block. A dispatch remains pending until completion and application checks.
+Engine release workflows record the exact workload identities and image digests
+after deployment. An explicit SHA can select the original successful receipt
+for an image-only rollback through the same local cloud connection used by
+`hv_deploy`. Verify the producer against its committed workflow, spec, bindings
+and release attempt, including the application SHA's membership on the release
+branch. Keep data, current runtime settings and the release-command job out of
+the rollback plan. Application data compatibility requires separate verification.
+
 Direct-provider receipts and an old spec revision cannot authorize rollback
 without an immutable release capability. [Read-only recovery preparation](../rollback-recovery-preparation.md)
 does not create that authority or certify historical artifacts as executable.

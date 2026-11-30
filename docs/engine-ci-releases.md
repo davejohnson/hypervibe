@@ -65,7 +65,10 @@ Neither path adds the token to runtime secrets or committed CI bindings.
 ## Remaining limits
 
 This path does not add release-command migrations, production profiles, custom
-domains, promotion, rollback or deployment-history listing to AWS/Azure.
+domains, promotion or deployment-history listing to AWS/Azure. For an app rollback,
+`hv_rollback toSha=<sha>` verifies this workflow's original release receipt and
+restores its per-workload image digests through the configured cloud connection.
+The local rollback skips builds, release commands and data recovery.
 Provider-specific refusals remain in force. A receipt establishes what the
 runner observed; it does not prove a later scheduled job succeeded or qualify
 backup/recovery readiness. Live qualification remains tracked separately from

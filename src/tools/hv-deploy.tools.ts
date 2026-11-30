@@ -20,6 +20,7 @@ import {
   planBlockRecovery,
 } from '../application/apply-plan.js';
 import { projectField, envField, confirmField } from './schemas.js';
+import { rollbackEngineRelease } from '../application/engine-rollback.js';
 import { rollbackStatelessRelease } from '../application/stateless-rollback.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
 import { resolveReviewedBranchDeployTargets } from '../domain/services/managed-ci-targets.js';
@@ -353,7 +354,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
 
   commands.register(
     'hv_rollback',
-    'Restore a previously verified release. An enrolled manual stateless AWS web service accepts a successful toRunId to restore the exact image and verify public readiness. Use action="preview" with that run to inspect the candidate. Managed CI uses toSha and its verified release evidence and returns pending while the workflow runs. Managed CI preview needs exact sourceWorkflowRunId and sourceArtifactId. Rollback cannot reverse migrations. An unknown data contract blocks stateless rollback. Protected environments require confirm=true.',
+    'Restore the complete application release by full Git SHA with toSha on Google Cloud, AWS or Azure. Includes data-backed apps and skips release commands. Use action="preview" to inspect its images and source run. Enrolled manual stateless AWS web services also accept toRunId and check the original workload configuration and readiness. Legacy managed CI dispatches its rollback workflow and returns pending; its preview requires exact sourceWorkflowRunId and sourceArtifactId. Protected environments require confirm=true.',
     {
       project: projectField,
       env: envField,
@@ -361,14 +362,14 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
       sourceWorkflowRunId: z.string().regex(/^[1-9][0-9]*$/).optional().describe('Exact successful source workflow run; required only for preview.'),
       sourceArtifactId: z.string().regex(/^[1-9][0-9]*$/).optional().describe('Exact unexpired release artifact from that run; required only for preview.'),
       toRunId: z.string().uuid().optional().describe('Exact successful manual apply run for an enrolled stateless web deployment. Historical runs without a verified image/target receipt cannot be restored. Managed CI uses toSha.'),
-      toSha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe('Specific previously verified exact Git SHA for a managed CI rollback. Mutually exclusive with toRunId.'),
+      toSha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe('Exact Git SHA of a successful app deployment or managed CI release. Mutually exclusive with toRunId.'),
       services: z.array(z.string()).optional().describe('Legacy service selector. Both managed CI and verified stateless restoration require the complete release.'),
       confirm: confirmField,
     },
     wrapCommandHandler(async ({ project: projectRef, env, toRunId, toSha, services, confirm, action, sourceWorkflowRunId, sourceArtifactId }) => {
       if (toRunId && toSha) {
         throw new HvError('VALIDATION', 'Pass either toRunId or toSha, not both.', {
-          hint: 'Use toSha for a managed CI release or toRunId for an enrolled manual stateless web service.',
+          hint: 'Use toSha for an app release or toRunId for an enrolled manual stateless web service.',
         });
       }
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: action === 'preview' });
@@ -380,6 +381,11 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
         if (manual) return manual;
       }
 
+      if (toSha && !services?.length && !sourceWorkflowRunId && !sourceArtifactId) {
+        if (action !== 'preview') assertConfirmed(project, environment, confirm, 'hv_rollback');
+        const restored = await rollbackEngineRelease(ctx, project, environment, toSha, action === 'preview');
+        if (restored) return restored;
+      }
       if (action === 'preview') {
         if (!toSha || toRunId || services?.length || !sourceWorkflowRunId || !sourceArtifactId
             || !Number.isSafeInteger(Number(sourceWorkflowRunId)) || !Number.isSafeInteger(Number(sourceArtifactId))) {
