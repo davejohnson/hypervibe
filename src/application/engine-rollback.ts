@@ -99,6 +99,26 @@ function localCandidate(ctx: CommandContext, project: Project, environment: Envi
   }
 }
 
+/**
+ * Workloads are restored one at a time, so a rollback that stops early leaves some on the
+ * earlier release and some on the later one. Name every workload, including those never reached.
+ */
+export function partialRollback(workloads: Pick<RollbackWorkload, 'name' | 'image'>[], results: Pick<EngineReleaseResult, 'service' | 'status' | 'imageUri'>[]) {
+  const outcome = (name: string) => results.find(result => result.service === name);
+  const restored = workloads.filter(w => outcome(w.name)?.status === 'released' && outcome(w.name)?.imageUri === w.image).map(w => w.name);
+  const notAttempted = workloads.filter(w => !outcome(w.name)).map(w => w.name);
+  const unverified = workloads.map(w => w.name).filter(name => !restored.includes(name) && !notAttempted.includes(name));
+  if (!restored.length && !notAttempted.length) return { workloads: { restored, unverified, notAttempted } };
+  const parts = [
+    restored.length ? `Restored to the earlier release: ${restored.join(', ')}.` : '',
+    unverified.length ? `Outcome not verified: ${unverified.join(', ')}.` : '',
+    notAttempted.length ? `Not attempted, still on the release they had before: ${notAttempted.join(', ')}.` : '',
+    restored.length ? 'The app may now be running two releases at once.' : '',
+    unverified.length ? `Check ${unverified.join(', ')} with hv_status, then preview this rollback again to finish it.` : 'Preview this rollback again to finish it.',
+  ];
+  return { workloads: { restored, unverified, notAttempted }, message: parts.filter(Boolean).join(' ') };
+}
+
 /** Restores only the digests of an earlier successful release. Application data remains in its current stores. */
 export async function rollbackEngineRelease(ctx: CommandContext, project: Project, environment: Environment, sha: string, preview: boolean) {
   const store = new SpecStore();
@@ -157,6 +177,10 @@ export async function rollbackEngineRelease(ctx: CommandContext, project: Projec
     },
   });
   const data = { ...summary, planId: plan.id, applyRunId: execution.applyRunId, results };
-  if (!execution.success) return commandError('PROVIDER_ERROR', execution.error ?? execution.receipts.find(r => r.status !== 'succeeded')?.message ?? 'Rollback could not be verified.', { details: data });
+  if (!execution.success) {
+    const partial = partialRollback(candidate.workloads, results);
+    const reason = execution.error ?? execution.receipts.find(r => r.status !== 'succeeded')?.message ?? 'Rollback could not be verified.';
+    return commandError('PROVIDER_ERROR', [reason, partial.message].filter(Boolean).join(' '), { details: { ...data, ...partial.workloads } });
+  }
   return commandSuccess({ ...data, status: 'succeeded', restoreVerified: true });
 }

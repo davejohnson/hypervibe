@@ -57,6 +57,12 @@ export async function verifyProductionCheckout(root: string, project: string, en
     const branchRef = await git(root, ['ls-remote', '--refs', '--', 'origin', ref], 10_000);
     const [sha, name] = branchRef.out.split('\t');
     commit = branchRef.ok && name === ref && /^[0-9a-f]{40}$/.test(sha) ? sha : undefined;
+    // Updating the checkout cannot help when the branch production deploys from was never published.
+    if (branchRef.ok && !branchRef.out) {
+      throw new HvError('VALIDATION', `Production deploys from the branch ${branch}, which origin does not have. The repository’s default branch is ${defaultBranch}. `
+        + (spec.environments[environment].deploy?.branch ? `Publish ${branch}, or change` : `Hypervibe uses main when no branch is chosen. Set`)
+        + ` deploy.branch for ${environment} to the branch production should deploy from, publish that setup on ${defaultBranch}, then preview again.`);
+    }
   }
   const head = await git(root, ['rev-parse', '--verify', 'HEAD']);
   if (!commit || !head.ok || head.out !== commit) {
