@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildAzureEnvironmentConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
+import { buildAzureEnvironmentConfiguration, buildAzureSharedConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
 import * as sharedEngine from '../engine-shared.js';
 import { azureCiRegistry } from '../../adapters/providers/azure/azure-ci-registry.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -32,6 +32,25 @@ const spec = (environments: Record<string, unknown>) => projectSpecSchema.parse(
 });
 
 describe('Azure engine planning', () => {
+  it.each([
+    { name: 'an earlier project spec', settings: undefined, sku: 'B_Standard_B1ms', storage: 32768 },
+    { name: 'a project with only a storage override', settings: { storageMb: 65536 }, sku: 'B_Standard_B1ms', storage: 65536 },
+    { name: 'a project with explicit server capacity', settings: { skuName: 'B_Standard_B2ms', storageMb: 65536 }, sku: 'B_Standard_B2ms', storage: 65536 },
+  ])('builds the shared server from $name for either environment', ({ settings, sku, storage }) => {
+    const desired = projectSpecSchema.parse({
+      project: 'billforge', version: 1,
+      environments: { test: testing({ database: {} }), preview: testing({ database: {} }) },
+      ...(settings && { databaseServers: { azure: settings } }),
+    });
+    for (const name of ['test', 'preview']) {
+      const { shared } = azureEngineLayout(project, name, name, connection);
+      const input = buildAzureSharedInput(desired, { connection, shared, project }, azureTestingEnvironments(desired));
+      expect(buildAzureSharedConfiguration(input).files['database.tf.json']).toMatchObject({
+        resource: { azurerm_postgresql_flexible_server: { postgres: { sku_name: sku, storage_mb: storage, version: '17' } } },
+      });
+    }
+  });
+
   // Observed live on 2026-11-19: project hvlive, environments fx-604326d6 and fx-604326d6b. The second apply failed with
   // 'azurerm_user_assigned_identity.runtime: a resource with the ID ".../hv-hvlive-fx-604326d-runtime" already exists'.
   it('keeps environments apart when their names differ only past the length Azure allows', () => {

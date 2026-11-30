@@ -6,12 +6,14 @@ import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
+import { azureDatabaseCost } from './environment-costs.js';
+import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
-import { commonEngineProblems, environmentProfile, type EnvironmentProfile } from '../domain/services/infrastructure-engine-selection.js';
+import { azureTestingEnvironments, commonEngineProblems, environmentProfile, type EnvironmentProfile } from '../domain/services/infrastructure-engine-selection.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -38,6 +40,7 @@ import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { sharedPostgresMajor } from '../domain/spec/database-defaults.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
@@ -136,10 +139,7 @@ export function azureContainerName(storage: string): string {
   return storage.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').padEnd(3, '0').slice(0, 63);
 }
 
-/** Azure engine environments in the testing profile: they share one network, app environment, server and registry. */
-export function azureTestingEnvironments(spec: ProjectSpec): string[] {
-  return Object.keys(spec.environments).filter((name) => isAzureEngineEnvironment(spec, name) && azureProfileFor(name) === 'testing').sort();
-}
+export { azureTestingEnvironments };
 
 /** Desired state the Azure engine cannot build yet; listed problems block planning instead of being ignored. */
 /**
@@ -168,7 +168,7 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string):
     problems.push(`${environmentName} uses the production profile (its own server and registry, web always on), which the Azure engine does not build yet. Testing environments are supported.`);
   }
   if (environment.database && environment.database.provider !== 'azure-postgres') problems.push('The Azure engine manages databases only with provider "azure-postgres".');
-  const versions = new Set(azureTestingEnvironments(spec).map((name) => spec.environments[name]!.database).filter(Boolean).map((database) => database!.version ?? 17));
+  const versions = new Set(azureTestingEnvironments(spec).map((name) => spec.environments[name]!.database).filter(Boolean).map((database) => database!.version ?? sharedPostgresMajor));
   if (azureProfileFor(environmentName) === 'testing' && versions.size > 1) {
     problems.push(`Testing environments share one PostgreSQL server, so they need one version; the spec asks for ${[...versions].sort().join(' and ')}.`);
   }
@@ -292,7 +292,11 @@ export function buildAzureSharedInput(spec: ProjectSpec, context: Pick<AzureEngi
     kind: 'shared', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     location, prefix: context.shared.prefix, label: context.shared.label,
     deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(context.project.name),
-    ...(database ? { database: { version: database.version ?? 17, ...(monitorStorage ? { monitorStorage: true as const } : {}) } } : {}),
+    ...(database ? { database: {
+      version: database.version ?? sharedPostgresMajor,
+      ...spec.databaseServers?.azure,
+      ...(monitorStorage ? { monitorStorage: true as const } : {}),
+    } } : {}),
   };
 }
 
@@ -575,7 +579,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
 }): Promise<InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] }> {
   const { project, spec, environmentName } = params;
   const environmentSpec = spec.environments[environmentName]!;
-  const problems = azureEngineProblems(spec, environmentName);
+  const placement = reviewSharedDatabasePlacements(ctx, params);
+  const problems = [...azureEngineProblems(spec, environmentName), ...placement.blocked];
   if (problems.length) return { blocked: problems };
   const context = await resolveAzureEngineContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
@@ -696,8 +701,10 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const prerequisites = [...sharedChanging, ...changing(secretActions), ...changing(buildInfrastructureActions), ...changing(buildActions), ...changing(loginActions)];
   const actions = [...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
   const warnings = [
+    ...placement.warnings,
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
-    `Azure ${azureLocationFor(spec, environmentName, context.connection)}, testing profile: workloads scale to zero. All testing environments share one private network (about $26/month) and one database server (about $24/month with its private endpoint), which the internet cannot reach.`,
+    `Azure ${azureLocationFor(spec, environmentName, context.connection)}, testing profile: workloads scale to zero. All testing environments share one private network (about $26/month).`,
+    ...(sharedInput.database ? [`Testing environments share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Azure PostgreSQL automatically backs up the whole server. A new server starts with seven days of retention. An existing server keeps its retention and backup redundancy.'] : []),
     ...(planned.actions.some((action) => action.id === 'environment:base' && action.type !== 'noop') ? [`${environmentName}'s apps move into the project's shared private app environment: they are recreated, are briefly unavailable, and get new addresses.`] : []),
     ...(networkingUnchecked ? ['Hypervibe could not check that networking (Microsoft.Network) is turned on for this subscription. If the apply reports that the subscription is not registered for it, run hv_connections provider="azure" action="connect" and apply again.'] : []),

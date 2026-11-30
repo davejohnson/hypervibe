@@ -1,7 +1,13 @@
 import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js';
 
 /** Applied on a new declaration, independently of the environment's name. */
-export const newCloudSqlSettings = { size: 'micro', deletionProtection: true } as const;
+export const newCloudSqlSettings = { placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true } as const;
+export const sharedCloudSqlMajor = 16;
+export const sharedPostgresMajor = 17;
+export const sharedDatabaseServerDefaults = {
+  aws: { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false },
+  azure: { skuName: 'B_Standard_B1ms', storageMb: 32768 },
+} as const;
 
 export function nativeDatabaseProvider(host: string): string | undefined {
   const matches = Object.entries(nativeDatabaseConnectivity).filter(([, connectivity]) =>

@@ -219,7 +219,7 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
-  it('records explicit defaults for new standalone Cloud SQL databases while preserving existing databases', async () => {
+  it('records new managed database defaults and leaves existing database declarations alone', async () => {
     const t = await makeClient();
     const name = 'database-settings';
     try {
@@ -238,9 +238,17 @@ describe('hv_spec', () => {
         aws: { hosting: { provider: 'aws' }, database: {} }, azure: { hosting: { provider: 'azure' }, database: {} },
       } } });
       expect(result.ok, JSON.stringify(result)).toBe(true);
-      const saved = (await t.call('hv_spec', { project: name })).data.spec.environments;
+      const recorded = (await t.call('hv_spec', { project: name })).data.spec;
+      const saved = recorded.environments;
+      expect(recorded.databaseServers).toEqual({
+        aws: { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false },
+        azure: { skuName: 'B_Standard_B1ms', storageMb: 32768 },
+      });
+      expect(saved.aws.database).toMatchObject({ provider: 'rds', engine: 'postgres', version: 17, placement: 'app' });
+      expect(saved.azure.database).toMatchObject({ provider: 'azure-postgres', engine: 'postgres', version: 17, placement: 'app' });
+      expect(saved.shared.database).toMatchObject({ version: 16, placement: 'app' });
       for (const target of ['existing', 'production', 'sandbox']) {
-        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true });
+        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true, version: 16, placement: 'dedicated' });
       }
       expect(saved.custom.database).toMatchObject({ size: 'large', deletionProtection: false });
       for (const target of ['staging', 'retained', 'shared', 'aws', 'azure']) {
@@ -258,7 +266,85 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
-  it('keeps the Cloud SQL instance recorded in a checkout when its spec declaration is restored', async () => {
+  it.each(['explicit first', 'implicit first'])('records shared database versions and project capacity with the %s in one write', async (order) => {
+    const t = await makeClient();
+    const name = 'custom-shared-database';
+    const servers = {
+      aws: { minCapacity: 1, maxCapacity: 4, pauseAfterSeconds: 900, deletionProtection: false },
+      azure: { skuName: 'B_Standard_B2ms', storageMb: 65536 },
+    };
+    const explicit = {
+      'aws-owner': { hosting: { provider: 'aws' }, database: { version: 16 } },
+      'azure-owner': { hosting: { provider: 'azure' }, database: { version: 15 } },
+    };
+    const implicit = {
+      'aws-sibling': { hosting: { provider: 'aws' }, database: {} },
+      'azure-sibling': { hosting: { provider: 'azure' }, database: {} },
+    };
+    try {
+      const environments = order === 'explicit first' ? { ...explicit, ...implicit } : { ...implicit, ...explicit };
+      const write = await t.call('hv_spec', { project: name, spec: { databaseServers: servers, environments } });
+      expect(write.ok, JSON.stringify(write)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec;
+      expect(saved.databaseServers).toEqual(servers);
+      for (const tenant of ['owner', 'sibling']) {
+        expect(saved.environments['aws-' + tenant].database).toMatchObject({ version: 16, placement: 'app' });
+        expect(saved.environments['azure-' + tenant].database).toMatchObject({ version: 15, placement: 'app' });
+      }
+      const enablePause = await t.call('hv_spec', { project: name, spec: { databaseServers: { aws: { minCapacity: 0 } } } });
+      expect(enablePause.ok, JSON.stringify(enablePause)).toBe(true);
+      expect((await t.call('hv_spec', { project: name })).data.spec.databaseServers.aws)
+        .toEqual({ ...servers.aws, minCapacity: 0 });
+    } finally { await t.close(); }
+  });
+
+  it('keeps existing shared database capacity implicit when a new tenant joins an older project spec', async () => {
+    const t = await makeClient();
+    const name = 'existing-shared-database';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'aws' });
+      const aws = { hosting: { provider: 'aws' } };
+      const azure = { hosting: { provider: 'azure' } };
+      new SpecStore().replace(project, { version: 1, project: name, environments: {
+        'old-aws': { ...aws, database: { version: 16 } }, 'old-azure': { ...azure, database: {} },
+      } });
+      const write = await t.call('hv_spec', { project: name, spec: { environments: {
+        'new-aws': { ...aws, database: {} }, 'new-azure': { ...azure, database: {} },
+      } } });
+      expect(write.ok, JSON.stringify(write)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec;
+      expect(saved).not.toHaveProperty('databaseServers');
+      expect(saved.environments['old-aws'].database).toEqual({ provider: 'rds', engine: 'postgres', version: 16 });
+      expect(saved.environments['old-azure'].database).toEqual({ provider: 'azure-postgres', engine: 'postgres' });
+      expect(saved.environments['new-aws'].database).toMatchObject({ version: 16, placement: 'app' });
+      expect(saved.environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
+    } finally { await t.close(); }
+  });
+
+  it.each([true, false])('records the first shared Aurora server alongside a retained dedicated cluster (legacy database declared: %s)', async declared => {
+    const t = await makeClient();
+    const name = 'first-shared-aurora';
+    const hosting = { provider: 'aws' };
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'aws' });
+      new SpecStore().replace(project, { version: 1, project: name, environments: {
+        legacy: { hosting, ...(declared ? { database: { version: 16 } } : {}) },
+      } });
+      new EnvironmentRepository().create({ projectId: project.id, name: 'legacy', platformBindings: {
+        aws: { kind: 'opentofu', databaseLoginAt: '2026-10-01T00:00:00Z' },
+      } });
+      const write = await t.call('hv_spec', { project: name, spec: { environments: {
+        preview: { hosting, database: {} },
+      } } });
+      expect(write.ok, JSON.stringify(write)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec;
+      expect(saved.databaseServers?.aws).toEqual({ minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false });
+      expect(saved.environments.preview.database).toMatchObject({ placement: 'app', version: 17 });
+      if (declared) expect(saved.environments.legacy.database).toEqual({ provider: 'rds', engine: 'postgres', version: 16 });
+    } finally { await t.close(); }
+  });
+
+  it('keeps database defaults implicit for a retained Cloud SQL instance and existing shared servers in a fresh checkout', async () => {
     const oldCwd = process.cwd();
     const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'hv-restored-db-')));
@@ -269,14 +355,25 @@ describe('hv_spec', () => {
       execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/apps/' + name + '.git'], { cwd: root });
       mkdirSync(path.join(root, '.hypervibe'));
       writeFileSync(path.join(root, '.hypervibe', 'bindings.json'), JSON.stringify({ version: 1, project: name,
-        environments: { production: { platformBindings: { engine: { kind: 'opentofu', database: { instanceName: 'existing-cloudsql' } } } } },
+        environments: {
+          production: { platformBindings: { engine: { kind: 'opentofu', database: { instanceName: 'existing-cloudsql' } } } },
+          'previous-aws': { platformBindings: { aws: { kind: 'opentofu', sharedDatabase: true, databaseLoginAt: '2026-10-01T00:00:00Z' } } },
+          'previous-azure': { platformBindings: { azure: { kind: 'opentofu', databaseLoginAt: '2026-10-01T00:00:00Z' } } },
+        },
       }));
       process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
       process.chdir(root);
       const gcp = { hosting: { provider: 'cloudrun' }, database: {} };
-      const result = await t.call('hv_spec', { project: name, spec: { environments: { production: gcp, new: gcp } } });
+      const result = await t.call('hv_spec', { project: name, spec: { environments: { production: gcp, new: gcp,
+        'new-aws': { hosting: { provider: 'aws' }, database: {} },
+        'new-azure': { hosting: { provider: 'azure' }, database: {} },
+      } } });
       expect(result.ok, JSON.stringify(result)).toBe(true);
-      const { environments } = JSON.parse(readFileSync(path.join(root, '.hypervibe', 'spec.json'), 'utf8'));
+      const saved = JSON.parse(readFileSync(path.join(root, '.hypervibe', 'spec.json'), 'utf8'));
+      expect(saved).not.toHaveProperty('databaseServers');
+      const { environments } = saved;
+      expect(environments['new-aws'].database).toMatchObject({ version: 17, placement: 'app' });
+      expect(environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
       expect(environments.production.database).not.toHaveProperty('size');
       expect(environments.production.database).not.toHaveProperty('deletionProtection');
       expect(environments.new.database).toMatchObject({ size: 'micro', deletionProtection: true });

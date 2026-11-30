@@ -132,10 +132,11 @@ describe('the spec field', () => {
     expect(databaseSpecSchema.safeParse({ provider: 'cloudsql', placement: 'account' }).success).toBe(false);
   });
 
-  it.each(['aws', 'azure'])('is refused on %s with a pointer to the issue that tracks it', (provider) => {
-    const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { production: {
-      hosting: { provider, region: 'us-east-1' }, services: {}, database: { provider: provider === 'aws' ? 'aurora' : 'azure-postgres', placement: 'app' } } } });
-    expect(engineEnvironmentProblems(spec, 'production').join(' ')).toMatch(/placement="app".*not yet supported.*#831/);
+  it.each(['aws', 'azure'])('accepts app placement on %s testing databases only', provider => {
+    const environment = { hosting: { provider }, services: {}, database: { placement: 'app' } };
+    const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { preview: environment, production: environment } });
+    expect(engineEnvironmentProblems(spec, 'preview')).toEqual([]);
+    expect(engineEnvironmentProblems(spec, 'production').join(' ')).toMatch(/placement="app".*testing/);
   });
 });
 
@@ -155,8 +156,9 @@ describe('what the spec alone shows is refused where specs are checked', () => {
     production: { hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { web: {} }, database: { provider: 'cloudsql', placement: 'app', ...database }, ...more },
     staging: { hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { web: {} }, database: { provider: 'cloudsql', placement: 'app' } } } });
 
-  it('accepts the plain case, and an explicit deletionProtection: false', () => {
+  it('accepts the shared server’s PostgreSQL 16 and an explicit deletionProtection: false', () => {
     expect(sharedDatabaseSpecProblems(spec({}), 'production')).toEqual([]);
+    expect(sharedDatabaseSpecProblems(spec({ version: 16 }), 'production')).toEqual([]);
     expect(sharedDatabaseSpecProblems(spec({ deletionProtection: false }), 'production')).toEqual([]);
   });
 
@@ -169,6 +171,14 @@ describe('what the spec alone shows is refused where specs are checked', () => {
   ])('refuses %s', (_what, database, more, message) => {
     const problems = engineEnvironmentProblems(spec(database, more), 'production');
     expect(problems.join(' ')).toMatch(message);
+  });
+
+  it.each(['aws', 'azure'])('keeps %s source databases eligible for normal migration checks', provider => {
+    const target = projectSpecSchema.parse({ version: 1, project: 'demo', environments: {
+      preview: { hosting: { provider }, services: {}, database: { placement: 'app' } },
+      copy: { hosting: { provider: 'cloudrun' }, services: {}, database: {},
+        dataMigration: { id: 'copy-1', fromEnvironment: 'preview', include: { database: true } } } } });
+    expect(engineEnvironmentProblems(target, 'copy')).toEqual([]);
   });
 
   it('refuses a declared data migration out of a shared database, whatever the target is', () => {

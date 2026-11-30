@@ -244,7 +244,7 @@ async function runLaunch(ctx: CommandContext, params: {
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
     const approvedExactly = usingReviewedPlan && JSON.stringify([...(params.confirmActions ?? [])].sort()) === JSON.stringify([...tokens].sort());
     if (tokens.length && !approvedExactly) {
-      const costReview = engine.costReview(environmentSpec, params.environmentName);
+      const costReview = engine.costReview(environmentSpec, params.environmentName, params.spec);
       return {
         status: 'needs_confirmation',
         planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId),

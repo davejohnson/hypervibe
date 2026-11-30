@@ -44,6 +44,8 @@ import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { hasDedicatedAwsCluster, reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
@@ -149,7 +151,7 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
-export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
+export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, scope?: 'teardown'):
   (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
   const remote = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined);
   const repository = remote?.toLowerCase();
@@ -202,6 +204,7 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   if (spec && desired?.database) {
     for (const name of awsSharedDatabaseEnvironments(spec)) {
       const sibling = ctx.repos.environments.findByProjectAndName(project.id, name);
+      if (scope !== 'teardown' && hasDedicatedAwsCluster(sibling?.platformBindings)) continue;
       const existing = sibling ? awsBinding(sibling).database : undefined;
       const siblingRegion: string = spec.environments[name]!.hosting.region ?? existing?.region ?? local?.data.region ?? region;
       if (siblingRegion !== region || existing && (existing.accountId !== accountId || existing.region !== region)) {
@@ -213,8 +216,8 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   return { connection: { accountId, region }, access, environment };
 }
 
-export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
-  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
+export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal, scope?: 'teardown'): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
+  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec, scope);
   if ('blocked' in target) return target;
   const { connection, environment } = target;
   let auth: EngineAuthentication;
@@ -254,7 +257,7 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     problems.push('This environment still owns a database on its shared Aurora cluster. Restore the database declaration to preserve it. To retire the entire environment, review hv_plan with scope="teardown", including its separate database removal action.');
   }
   if (environment.database && awsProfileFor(environmentName) === 'production') {
-    problems.push(`${environmentName} uses the production profile (RDS db.t4g.micro), which the AWS engine does not build yet. Testing environments (Aurora that pauses when idle) are supported.`);
+    problems.push(`${environmentName} uses the production profile (RDS db.t4g.micro), which the AWS engine does not build yet. Testing environments use a shared Aurora Serverless cluster.`);
   }
   for (const key of Object.keys(awsSecretScopes(spec, environmentName) ?? {}).filter(isBuildTokenKey)) {
     problems.push(`Secret ${key} is a package token read by the image build, not by a running service, so it cannot be limited to named services. Remove "services" from it.`);
@@ -264,7 +267,7 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
   if (environment.domain) problems.push('Custom domains are not available on the AWS engine yet; use the service URL or route traffic with domainTarget.');
   for (const [name, service] of Object.entries(environment.services)) {
     if (environment.database && service.onDemand && !service.onDemand.nextWorkAtQuery) {
-      problems.push(`${name} starts on demand, and this database pauses when idle: add onDemand.nextWorkAtQuery (one SELECT returning the earliest time queued work becomes due) so work scheduled for later starts on time.`);
+      problems.push(`Add onDemand.nextWorkAtQuery to ${name} so AWS can wake the worker when its next job is due. Use one SELECT returning the earliest time queued work becomes due.`);
     }
   }
   for (const [name, storage] of Object.entries(environment.storage ?? {})) {
@@ -374,7 +377,7 @@ export function awsSharedDatabaseEnvironments(spec: ProjectSpec): string[] {
 
 /** The shared cluster's input, sized for the testing environments in the spec (which must agree on the Postgres major). */
 async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, environments: string[]): Promise<AwsSharedInput | { blocked: string[] }> {
-  const majors = [...new Set(environments.map((name) => (spec.environments[name]!.database as { version?: number }).version ?? 17))];
+  const majors = [...new Set(environments.map((name) => spec.environments[name]!.database!.version ?? sharedPostgresMajor))];
   if (majors.length > 1) return { blocked: [`The AWS testing environments share one database cluster, so they must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).`] };
   const major = majors[0]!;
   const engineVersion = await newestAuroraVersion(awsAccess(context), major).catch(() => undefined);
@@ -382,7 +385,7 @@ async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, e
   // Only a confirmed default of 1 skips the explicit setting; unknown keeps it (TLS stays required either way).
   const tlsDefault = await tlsRequiredByDefault(awsAccess(context), engineVersion.split('.')[0]!).catch(() => undefined);
   return { accountId: context.connection.accountId, region: context.connection.region, prefix: context.shared.prefix, environmentId: 'shared-testing',
-    database: { engineVersion, minCapacity: 0, maxCapacity: 2, ...(tlsDefault ? { tlsRequiredByDefault: true } : {}) } };
+    database: { ...sharedDatabaseServerDefaults.aws, ...spec.databaseServers?.aws, engineVersion, ...(tlsDefault ? { tlsRequiredByDefault: true } : {}) } };
 }
 
 /** The engine configuration for an environment as it stands: what plans compare against and teardown destroys. */
@@ -423,7 +426,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     if (!tornDown.finalSnapshot) return { blocked: [`${environmentName} was torn down and has no final database snapshot to remove.`] };
     if (!params.deleteFinalSnapshot) return { blocked: [`${environmentName} was torn down; only its final database snapshot (${tornDown.finalSnapshot.identifier}) remains. Plan again with deleteFinalSnapshot=true to delete it.`] };
   }
-  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, 'teardown');
   if ('blocked' in context) return { blocked: [context.blocked] };
   const access = await awsAccessCurrent(context.credentials, context.connection.accountId);
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
@@ -446,7 +449,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   const built = await awsEngineConfigurationFor(context, spec, environmentName, [...engineSecretKeys(spec, environmentName), ...imported]);
   if ('blocked' in built) return { blocked: built.blocked! };
   // The shared cluster goes with the last testing environment that uses it; otherwise only this environment's database is dropped.
-  const ownCluster = Boolean(awsBinding(context.environment).databaseLoginAt && !awsBinding(context.environment).sharedDatabase);
+  const ownCluster = hasDedicatedAwsCluster(context.environment.platformBindings);
   const usesShared = Boolean(spec.environments[environmentName]!.database) && !ownCluster;
   const lastOnShared = usesShared && awsSharedDatabaseEnvironments(spec).every((name) => name === environmentName);
   const engine = await openTofuEngine();
@@ -539,7 +542,8 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const { project, spec, environmentName } = params;
   const environmentSpec = spec.environments[environmentName]!;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
-  const problems = awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined);
+  const placement = reviewSharedDatabasePlacements(ctx, params);
+  const problems = [...awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined), ...placement.blocked];
   if (problems.length) return { blocked: problems };
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };
@@ -596,7 +600,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const built = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], firstImage, webImage);
   if ('blocked' in built) return { blocked: built.blocked! };
   const { binding, input, configuration } = built;
-  if (environmentSpec.database && binding.databaseLoginAt && !binding.sharedDatabase) {
+  if (environmentSpec.database && hasDedicatedAwsCluster(context.environment.platformBindings)) {
     return { blocked: [`${environmentName} was created with its own database cluster, before testing environments shared one. Tear it down (hv_plan scope="teardown") and launch it again to move it onto the shared cluster.`] };
   }
 
@@ -606,7 +610,9 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const sharedPlanId = crypto.randomUUID();
   let sharedActions: PlanAction[] = [];
   if (environmentSpec.database) {
-    const sharedInput = await awsSharedInputFor(context, spec, awsSharedDatabaseEnvironments(spec));
+    const tenants = awsSharedDatabaseEnvironments(spec).filter(name =>
+      !hasDedicatedAwsCluster(ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings));
+    const sharedInput = await awsSharedInputFor(context, spec, tenants);
     if ('blocked' in sharedInput) return sharedInput;
     const sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
@@ -689,6 +695,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const actions = [...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...laterLoginActions];
   const warnings = [
     `AWS ${context.connection.region}, ${awsProfileFor(environmentName)} profile.`,
+    ...placement.warnings,
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     ...(environmentSpec.database ? [`Testing environments share one Aurora Serverless cluster (${context.shared.clusterIdentifier}); ${environmentName} gets its own database and logins on it.`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),
@@ -707,9 +714,10 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   const document = loaded.document as PlanRunDocument & { engine?: { observerRepository?: ObserverRepository; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
-  const snapshotOnly = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown) && !params.spec.environments[environmentName];
+  const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
+  const snapshotOnly = teardown && !params.spec.environments[environmentName];
   if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
-  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec);
+  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec, undefined, teardown ? 'teardown' : undefined);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
     || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))

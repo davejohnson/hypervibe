@@ -139,6 +139,17 @@ function fixture(withJob = false, environmentName = 'testing') {
   return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan };
 }
 
+it('explains the legacy dedicated label for a bound shared Azure tenant on a noop plan', async () => {
+  const f = fixture();
+  f.spec.environments.testing!.database = { provider: 'azure-postgres', engine: 'postgres', placement: 'dedicated' };
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { ...f.binding(), databaseLoginAt: '2026-11-20T00:00:00Z' } });
+  const { result } = await f.plan('noop');
+  expect(result).toHaveProperty('warnings');
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  expect(result.actions.every(action => action.type === 'noop')).toBe(true);
+  expect(result.warnings).toContainEqual(expect.stringMatching(/dedicated.*shared.*placement.*app/i));
+});
+
 it('builds the admitted production archive on Azure after the checkout changes', async () => {
   const f = fixture(false, 'production');
   retainLocalEngineState(directory, f.layout.state);

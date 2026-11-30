@@ -9,8 +9,23 @@ import { fullEnvironmentInput } from '../../adapters/providers/azure/tofu/__test
 import { describe, expect, it, vi } from 'vitest';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { estimateMonthlyCost } from '../launch.js';
+import { cloudEngineFor } from '../cloud-engines.js';
 
 describe('the cost an owner reviews before launch', () => {
+  it('uses the selected shared server capacity in the estimate', () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'sample',
+      databaseServers: { aws: { minCapacity: 1, maxCapacity: 4 }, azure: { skuName: 'B_Standard_B2ms', storageMb: 65536 } },
+      environments: { dev: { hosting: { provider: 'aws' }, database: {} }, test: { hosting: { provider: 'azure' }, database: {} }, worker: { hosting: { provider: 'azure' } } } });
+    const aurora = cloudEngineFor(spec, 'dev')!.costReview(spec.environments.dev!, 'dev', spec).items.find(line => line.item.includes('Aurora'));
+    expect(aurora).toMatchObject({ item: expect.stringContaining('1–4'), estimate: expect.stringContaining('even when idle') });
+    spec.databaseServers!.aws = { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 900 };
+    expect(cloudEngineFor(spec, 'dev')!.costReview(spec.environments.dev!, 'dev', spec).items)
+      .toContainEqual(expect.objectContaining({ item: expect.stringMatching(/900 seconds/) }));
+    const postgres = cloudEngineFor(spec, 'worker')!.costReview(spec.environments.worker!, 'worker', spec).items.find(line => line.item.includes('Postgres'));
+    expect(postgres?.item).toContain('B_Standard_B2ms, 64 GiB');
+    expect(postgres).not.toHaveProperty('sharedMonthlyUsd');
+  });
+
   it('prices an always-on web instance separately from scale-to-zero web and scheduled jobs', () => {
     const environment = projectSpecSchema.parse({ version: 1, project: 'sample', environments: { production: {
       hosting: { provider: 'cloudrun' }, services: { web: { alwaysOn: true, cpu: '2', memory: '2Gi' }, public: {},

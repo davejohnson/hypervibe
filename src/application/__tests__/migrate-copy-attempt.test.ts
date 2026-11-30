@@ -516,6 +516,20 @@ describe('read-only migration comparisons', () => {
 });
 
 describe('copy evidence preservation', () => {
+  it('raises the dedicated target major to the observed source major while preserving its other settings', async () => {
+    const f = fixture('database');
+    const store = new SpecStore();
+    const settings = { placement: 'dedicated', version: 16, size: 'small', deletionProtection: false };
+    store.merge(f.project, { environments: { target: { database: settings } } });
+    vi.mocked(access.acquireManagedDatabaseAccess).mockResolvedValue({ ok: true, lease: {
+      query: async () => ({ success: true, rows: [{ version: '180001', tables: '1', rows: '1' }] }),
+      release: async () => ({ status: 'no_op' }),
+    } } as never);
+    expect(await f.migrate({ refreshData: true })).toMatchObject({ status: 'needs_copy_approval' });
+    expect(store.get(f.project)!.spec.environments.target!.database).toMatchObject({ ...settings, version: 18 });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+
   it('reuses an unchanged completed copy and preserves it while fresh approval is pending', async () => {
     const f = fixture('database');
     await expect(f.migrate()).resolves.toMatchObject({ status: 'migrated', dataCopiedAt: oldCopiedAt });
