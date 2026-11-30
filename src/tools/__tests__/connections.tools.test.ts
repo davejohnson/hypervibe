@@ -203,8 +203,10 @@ describe('hv_connections', () => {
     const previousCwd = process.cwd();
     const previousDisabled = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     process.chdir(tempDir); process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
-    mkdirSync(path.join(tempDir, '.git')); mkdirSync(path.join(tempDir, '.hypervibe'));
-    const project = new ProjectRepository().create({ name: 'selected-app', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/acme/selected-app' });
+    execFileSync('git', ['init', '-q', tempDir]); mkdirSync(path.join(tempDir, '.hypervibe'));
+    const origin = 'https://github.com/acme/selected-app';
+    execFileSync('git', ['-C', tempDir, 'remote', 'add', 'origin', origin]);
+    const project = new ProjectRepository().create({ name: 'selected-app', defaultPlatform: 'railway', gitRemoteUrl: origin });
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       environments: { production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } } } });
     const journal = new ProjectSpecRepository(); journal.insert(project.id, 1, spec);
