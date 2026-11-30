@@ -182,7 +182,7 @@ it('rolls back the exact Azure image by Git SHA and verifies the routed revision
 it('accepts legacy receipt paths only when Azure confirms the workload predates the GitHub attempt and pins it for the write', async () => {
   const f = fixture();
   expect(await f.run()).toMatchObject({ status: 'released' });
-  const workload = { name: 'web', kind: 'web' as const, resource: appId, image: a };
+  const workload = { name: 'web', kind: 'web' as const, resource: f.appId, image: a };
   const prepare = (runStartedAt?: string) => prepareAzureRollback(f.ctx, {
     project: f.project, spec: f.spec, environmentName: 'testing',
     candidate: { commit: f.original, sourceRunId: '123', runStartedAt, workloads: [workload] },
