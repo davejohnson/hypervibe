@@ -2338,7 +2338,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
     if (!/^[a-z][a-z0-9-]{0,62}$/.test(resource)) return { blocked: 'The bound Cloud Run workload name is invalid.' };
     const expected = `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}`;
     const saved = retained?.get(releaseAddress(kind, name, target.releaseJob));
-    if (target.identity?.releaseIdentityUnknown) return { blocked: `Hypervibe lost the original Cloud Run identity for ${resource}. Restore its verified bindings from a backup before releasing.` };
+    if (target.identity?.releaseIdentityUnknown) return { blocked: `The binding for ${resource} no longer identifies its original Cloud Run UID. Release requires a previously verified binding for that UID.` };
     const needsRecovery = target.repair || target.identity?.resourceUid === undefined;
     const knownOwner = target.identity?.environmentLabel;
     const originalUid = target.identity?.resourceUid;

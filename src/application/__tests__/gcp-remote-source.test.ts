@@ -244,7 +244,8 @@ describe('GCP release without a local checkout', () => {
       const originalFetch = f.fetch.getMockImplementation()!;
       f.fetch.mockImplementation(async (url, init) => url.endsWith('/' + kind + '/web-staging') ? Response.json({ name: id, uid: 'replacement', etag: 'current',
         labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' } }) : originalFetch(url, init));
-      expect(await f.release()).toHaveProperty('blocked');
+      expect(await f.release()).toMatchObject({ blocked: worker ? expect.stringContaining('worker pool identity')
+        : expect.stringContaining('previously verified binding for that UID') });
       expect(f.uploadBuild).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
   });
