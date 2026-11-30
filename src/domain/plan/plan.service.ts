@@ -1,4 +1,4 @@
-import { repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
+import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { planServiceInstances } from '../services/service-instance.service.js';
@@ -1143,7 +1143,8 @@ export class PlanService {
       suppliedSecretValues: delegatedSecretValues,
       includeDelegatedSecrets: scope !== 'repository',
     });
-    const actions = github.actions;
+    const collaboration = await planGitHubCollaboration({ project: projectForPlan, spec: specResult.spec, environmentName });
+    const actions = collaboration.action ? [...github.actions, collaboration.action] : github.actions;
     try {
       orderActions(actions);
     } catch (error) {
@@ -1164,7 +1165,7 @@ export class PlanService {
       observedFingerprint: null,
       actions,
       unmanaged: [],
-      warnings: [...specWarnings, ...github.warnings],
+      warnings: [...specWarnings, ...github.warnings, ...collaboration.warnings],
       ...(scope === 'repository' && blocked.length ? { reviewBlockers: blocked.map(block => block.reason) } : {}),
       ...(github.inputRequired.length > 0 ? { inputRequired: github.inputRequired } : {}),
       ...(Object.keys(delegatedSecretValues).length > 0
@@ -1762,9 +1763,12 @@ export class PlanService {
     const pendingCredential = pendingCredentialUpdate(project.id);
     if (pendingCredential && scope !== 'database-credential-aliases' && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
     if (scope === 'repository') {
-      const issue = repositoryOwnershipIssue(specResult.spec, this.envRepo.findByProjectId(project.id));
-      if (issue) return { error: issue };
-      const canonical = githubCanonicalEnvironment(specResult.spec);
+      const collaboration = collaborationCanonicalEnvironment(specResult.spec);
+      if (!collaboration) {
+        const issue = repositoryOwnershipIssue(specResult.spec, this.envRepo.findByProjectId(project.id));
+        if (issue) return { error: issue };
+      }
+      const canonical = collaboration ?? githubCanonicalEnvironment(specResult.spec);
       if (!canonical) return { error: specResult.spec.github?.enabled ? repositoryEnvironmentGuidance : 'Enable GitHub repository management with hv_spec before planning repository changes.' };
       if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
       return this.planRepositoryInfrastructure(project, canonical, specResult, options);
@@ -1857,6 +1861,7 @@ export class PlanService {
       if (
         shouldPlanGitHubInfrastructure(specResult.spec, environmentName)
         || shouldPlanGitHubDelegatedSecrets(specResult.spec, environmentName)
+        || collaborationCanonicalEnvironment(specResult.spec) === environmentName
       ) {
         return this.planRepositoryInfrastructure(project, environmentName, specResult, options);
       }

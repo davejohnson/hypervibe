@@ -5,6 +5,11 @@ import path from 'path';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
+import { executePlanApply } from '../../../application/apply-plan.js';
+import { createToolContext } from '../../../application/context.js';
+import { commandEnvironment } from '../../../application/command-environment.js';
+import { PlanService } from '../../plan/plan.service.js';
+import { SpecStore } from '../../spec/spec.store.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { GitHubAdapter } from '../../../adapters/providers/github/github.adapter.js';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
@@ -69,6 +74,37 @@ describe('repo-collaboration.service', () => {
     const { spec } = seedProjectAndSpec({ primaryEnvironment: 'staging' });
     expect(shouldPlanGitHubCollaboration(spec, 'production')).toBe(true);
     expect(shouldPlanGitHubCollaboration(spec, 'staging')).toBe(false);
+  });
+
+  it.each([
+    { scope: 'full', owner: 'repository' },
+    { scope: 'repository', owner: 'repository' },
+    { scope: 'repository', owner: 'two' },
+  ] as const)('plans and applies collaboration in its own $owner environment under $scope scope', async ({scope, owner}) => {
+    seedGitHubConnection();
+    const { project } = seedProjectAndSpec();
+    const app = { hosting: { provider: 'railway' } };
+    const independentlyOwned = owner === 'two';
+    const stored = new SpecStore().replace(project, { version: 1, project: project.name,
+      ...(independentlyOwned && { devops: { code: { provider: 'github', scope: REPO }, canonicalEnvironment: 'one' } }),
+      collaboration: { repository: REPO, ...(independentlyOwned && { canonicalEnvironment: 'two' }) },
+      environments: { one: app, two: app } });
+    expect(stored.spec.collaboration?.canonicalEnvironment).toBe(owner);
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'davejohnson', scopes: ['repo'] });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    vi.spyOn(GitHubAdapter.prototype, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(GitHubAdapter.prototype, 'getBranchProtection').mockResolvedValue(null);
+    vi.spyOn(GitHubAdapter.prototype, 'createOrUpdateFile').mockResolvedValue({ created: true, updated: false });
+    vi.spyOn(GitHubAdapter.prototype, 'createOrUpdateLabel').mockResolvedValue({ created: true, updated: false });
+    const protect = vi.spyOn(GitHubAdapter.prototype, 'updateBranchProtection').mockResolvedValue();
+    const environment = scope === 'repository' ? commandEnvironment(stored.spec, undefined, scope) : owner;
+    const plan = await new PlanService().plan(project, environment, { scope });
+    expect(plan).toMatchObject({ environmentName: owner, scope, actions: [{ id: 'repo:github-collaboration' }] });
+    if ('error' in plan) throw new Error(plan.error);
+    const result = await executePlanApply(createToolContext(), { project, spec: stored.spec,
+      specRevision: stored.revision, planId: plan.planRunId, confirmActions: [plan.actions[0]!.id] });
+    expect(result).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(protect).toHaveBeenCalledOnce();
   });
 
   it('reports a GitHub connection block with token URL and permissions guidance', () => {

@@ -1,4 +1,4 @@
-import { repositoryEnvironment } from '../spec/repository-environment.js';
+import { collaborationCanonicalEnvironment } from '../spec/repository-environment.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import type { GitHubAdapter, GitHubLabel } from '../../adapters/providers/github/github.adapter.js';
@@ -154,10 +154,7 @@ export function resolveCollaborationRepository(project: Project, spec: ProjectSp
   return spec.collaboration?.repository ?? parseGitHubRepoFromRemote(project.gitRemoteUrl) ?? undefined;
 }
 
-export function collaborationCanonicalEnvironment(spec: ProjectSpec): string | undefined {
-  if (!spec.collaboration || spec.collaboration.enabled === false) return undefined;
-  return spec.collaboration.canonicalEnvironment ?? repositoryEnvironment(spec);
-}
+export { collaborationCanonicalEnvironment };
 
 export function shouldPlanGitHubCollaboration(spec: ProjectSpec, environmentName: string): boolean {
   return Boolean(spec.collaboration && spec.collaboration.enabled !== false && collaborationCanonicalEnvironment(spec) === environmentName);
@@ -416,7 +413,7 @@ export async function applyGitHubCollaboration(params: {
 }): Promise<{ success: boolean; message: string; error?: string; data?: Record<string, unknown> }> {
   const collaboration = params.spec.collaboration;
   if (!collaboration || !shouldPlanGitHubCollaboration(params.spec, params.environmentName)) {
-    return { success: true, message: 'GitHub collaboration setup is not enabled for this environment' };
+    return { success: false, message: 'This environment does not own the reviewed GitHub collaboration settings. Run hv_plan again.' };
   }
   const repo = resolveCollaborationRepository(params.project, params.spec);
   if (!repo) {

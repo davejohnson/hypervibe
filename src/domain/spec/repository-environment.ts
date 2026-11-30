@@ -27,6 +27,11 @@ export function repositoryEnvironment(spec: RepositoryProject): string | undefin
   return primaryEnvironment(spec) ?? (drills.length === 1 ? drills[0]![0] : undefined);
 }
 
+export function collaborationCanonicalEnvironment(spec: ProjectSpec): string | undefined {
+  if (!spec.collaboration || spec.collaboration.enabled === false) return undefined;
+  return spec.collaboration.canonicalEnvironment ?? repositoryEnvironment(spec);
+}
+
 function ownsRepositoryState(environment: Environment): boolean {
   const bindings = environment.platformBindings;
   const github = bindings.github;

@@ -140,15 +140,17 @@ export async function planRepositoryVariables(params: { project: Project; spec: 
   const declared = params.spec.devops?.ci?.repositoryVariables;
   if (!declared && !previousOwner) return { actions: [], stageRequired: false };
   try {
-    const issue = repositoryOwnershipIssue(params.spec, records);
-    if (issue || !canonical) throw new Error(issue ?? repositoryEnvironmentGuidance);
-    if (previousOwner && previousOwner.name !== canonical) throw new Error('Repository-variable ownership belongs to another canonical environment; preserve that environment to reconcile it.');
     const state = ownership(previousOwner?.platformBindings[ownershipKey]);
     if (params.environmentName !== canonical) {
       if (state?.pending) throw new Error('Reconcile the pending repository-variable write in the canonical environment before other work.');
-      return { actions: [], stageRequired: false };
+      if (canonical || params.spec.environments[params.environmentName]) return { actions: [], stageRequired: false };
     }
-    if (!declared && !state?.pending) return { actions: [], stageRequired: false };
+    if (!state?.pending && !Object.keys(declared ?? {}).length) {
+      return { actions: [], stageRequired: Boolean(declared && canonical === params.environmentName && !params.spec.environments[canonical]) };
+    }
+    const issue = repositoryOwnershipIssue(params.spec, records);
+    if (issue || !canonical) throw new Error(issue ?? repositoryEnvironmentGuidance);
+    if (previousOwner && previousOwner.name !== canonical) throw new Error('Repository-variable ownership belongs to another canonical environment; preserve that environment to reconcile it.');
     const adapter = loadAdapter(params.spec);
     const inventory = await observe(params.spec, adapter);
     assertBinding(state, inventory.repository, params.spec.devops!.ci!.provider);

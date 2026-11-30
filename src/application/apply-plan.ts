@@ -77,6 +77,8 @@ import { resolveDevOpsSelection, resolveGitHubActionsSelection } from '../domain
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import {
   applyGitHubCollaboration,
+  isGitHubCollaborationAction,
+  shouldPlanGitHubCollaboration,
   resolveCollaborationRepository,
 } from '../domain/services/repo-collaboration.service.js';
 import {
@@ -702,13 +704,15 @@ async function executeRepositoryPlanApply(
         error: 'Re-run hv_plan.',
       };
     }
+    const actionRepository = authority.capability === 'github.collaboration.sync'
+      ? resolveCollaborationRepository(projectForApply, params.spec) : expectedRepository;
     if (
-      action.resource.name !== expectedRepository
+      action.resource.name !== actionRepository
       && authority.capability !== 'github.delegated-secret.sync'
     ) {
       return blockedActionIdentity(
         action,
-        `Reviewed repository is ${action.resource.name}; desired state currently targets ${expectedRepository ?? 'no repository'}.`
+        `Reviewed repository is ${action.resource.name}; desired state currently targets ${actionRepository ?? 'no repository'}.`
       );
     }
     switch (authority.capability) {
@@ -812,7 +816,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
-  const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment
+  const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
     && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
   if (repositoryChanges) {
     const canonical = repositoryEnvironment(spec);
@@ -952,7 +956,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     ? withBackupStorageDefaults(rawEnvironmentSpec) : rawEnvironmentSpec;
   if (planScope === 'repository' || !envSpec) {
     if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id
-      || !environment || loaded.run.environmentId !== environment.id || !shouldPlanGitHubInfrastructure(spec, envName))) {
+      || !environment || loaded.run.environmentId !== environment.id
+      || !(shouldPlanGitHubInfrastructure(spec, envName) || shouldPlanGitHubCollaboration(spec, envName)))) {
       return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
         reason: 'Repository changes require a saved plan for this project and its canonical GitHub environment.' }] };
     }
@@ -962,6 +967,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     }
     if (secretsOnly) return { kind: 'env_missing', envName };
     return shouldPlanGitHubInfrastructure(spec, envName)
+      || shouldPlanGitHubCollaboration(spec, envName)
       || shouldPlanGitHubDelegatedSecrets(spec, envName)
       ? executeRepositoryPlanApply(ctx, {
           project,
