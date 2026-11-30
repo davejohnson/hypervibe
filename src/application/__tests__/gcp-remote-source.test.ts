@@ -58,7 +58,6 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
     staging: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
   } });
   const uploadBuild = vi.spyOn(CloudRunAdapter.prototype, 'buildReleaseImageFromArchive').mockResolvedValue({ success: false, error: 'Stopped at the build boundary.' });
-  const cloneBuild = vi.spyOn(CloudRunAdapter.prototype, 'buildReleaseImage').mockResolvedValue({ success: false, error: 'Unsafe clone fallback reached.' });
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     expect(init?.method ?? 'GET').toBe('GET');
     if (url.startsWith('https://api.github.com/repos/owner/app/commits/')) return Response.json({ sha, url: `https://api.github.com/repos/owner/app/commits/${sha}` });
@@ -69,7 +68,7 @@ function fixture(githubScope?: string, verified = true, privateKey = 'test-priva
   });
   vi.stubGlobal('fetch', fetch);
   const release = (revision = sha) => releaseGcpEngineServices(ctx, { project, spec, environmentName: 'staging', specRevision: 1, revision });
-  return { project, spec, ctx, uploadBuild, cloneBuild, fetch, release };
+  return { project, spec, ctx, uploadBuild, fetch, release };
 }
 
 describe('GCP release without a local checkout', () => {
@@ -77,7 +76,6 @@ describe('GCP release without a local checkout', () => {
     const f = fixture('owner/app');
     const result = await f.release();
     expect(result).not.toHaveProperty('blocked');
-    expect(f.cloneBuild).not.toHaveBeenCalled();
     expect(f.uploadBuild).toHaveBeenCalledOnce();
     expect(f.uploadBuild.mock.calls[0]![2]).toEqual({ archive, commitSha: sha, bucket: 'demo-project-hv-build-source', sourceDirectory: root });
     expect(JSON.stringify(f.uploadBuild.mock.calls)).not.toContain(token);
@@ -87,10 +85,9 @@ describe('GCP release without a local checkout', () => {
   });
 
   it.each([[undefined, true], ['other/repository', true], ['owner/app', false]] as const)(
-    'blocks before either build when the GitHub connection is missing, unrelated, or unverified (%s)', async (scope, verified) => {
+    'blocks before the build when the GitHub connection is missing, unrelated, or unverified (%s)', async (scope, verified) => {
       const f = fixture(scope, verified);
       expect(await f.release()).toMatchObject({ blocked: expect.stringMatching(/local.*repository.*connect GitHub/i) });
-      expect(f.cloneBuild).not.toHaveBeenCalled();
       expect(f.uploadBuild).not.toHaveBeenCalled();
       expect(f.fetch).not.toHaveBeenCalled();
     });
@@ -106,7 +103,6 @@ describe('GCP release without a local checkout', () => {
     expect(f.fetch.mock.calls[0]![0]).toBe('https://api.github.com/repos/owner/app/commits/release%2Fnext');
     const plan = new RunRepository().findByProjectId(f.project.id).find(run => run.type === 'plan');
     expect(plan?.plan).toMatchObject({ actions: [{ reason: expect.stringContaining(`release/next (${sha})`) }] });
-    expect(f.cloneBuild).not.toHaveBeenCalled();
     expect(f.uploadBuild).toHaveBeenCalledOnce();
   });
 
@@ -115,7 +111,6 @@ describe('GCP release without a local checkout', () => {
     f.spec.gitRemoteUrl = 'https://github.com/other/app.git';
     expect(await f.release()).toMatchObject({ blocked: expect.stringContaining('different source repositories') });
     expect(f.fetch).not.toHaveBeenCalled();
-    expect(f.cloneBuild).not.toHaveBeenCalled();
     expect(f.uploadBuild).not.toHaveBeenCalled();
   });
 });

@@ -39,13 +39,14 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       refreshData: z.boolean().optional().describe('true only after the user approved copying the data again over an earlier verified copy. Without it, a re-run releases using the existing copy.'),
     },
     wrapCommandHandler(async (input) => {
-      if (input.retirementStatus) {
-        const { project, from, to, retirementStatus: _inspect, ...other } = input;
-        if (Object.values(other).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
-        return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project, readOnly: true }), from, to));
+      const { project: projectRef, from, to, retirementStatus: inspectRetirement, ...options } = input;
+      if (inspectRetirement) {
+        if (Object.values(options).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
+        return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true }), from, to));
       }
-      const { project: projectRef, from, to, gcpProjectId, region, domain, billingAccountName, gcpSetupPlanId, browserAccess, approveAccess, planId, confirmActions, inspectSource, importSecrets, copyData, refreshData, verifyOnly, cutover, confirmCutover } = input;
-      if (cutover && input.backupReviewId && (confirmCutover || planId || confirmActions)) {
+      const { backupReviewId, ...migration } = options;
+      const { cutover, confirmCutover, refreshData, verifyOnly, browserAccess, gcpSetupPlanId, approveAccess, billingAccountName } = migration;
+      if (cutover && backupReviewId && (confirmCutover || migration.planId || migration.confirmActions)) {
         return commandError('VALIDATION', 'The earlier approval required backup coverage. Review the current cutover with cutover=true alone, then confirm the displayed steps.');
       }
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
@@ -57,13 +58,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       const specResult = verifyOnly ? store.getForInspection(project) : store.get(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
       const { warnings = [], ...result } = await migrateEnvironment(ctx, {
-        project, from, to, gcpProjectId, ...(inspectSource ? { inspectSource } : {}),
-        ...(region ? { region } : {}), ...(domain ? { domain } : {}),
-        ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
-        ...(browserAccess && { browserAccess }),
-        ...(billingAccountName ? { billingAccountName } : {}), ...(approveAccess ? { approveAccess } : {}),
-        ...(planId ? { planId } : {}), ...(confirmActions ? { confirmActions } : {}), ...(importSecrets ? { importSecrets } : {}), ...(copyData ? { copyData } : {}), ...(refreshData ? { refreshData } : {}), ...(verifyOnly ? { verifyOnly } : {}), ...(cutover ? { cutover } : {}), ...(confirmCutover ? { confirmCutover } : {}),
-        ...(localRepositoryFor(project, specResult.source) ? { sourceDirectory: localRepositoryFor(project, specResult.source)! } : {}),
+        ...migration, project, from, to, sourceDirectory: localRepositoryFor(project, specResult.source),
       });
       let resultRunId: string | undefined;
       if (verifyOnly && (result.status === 'verified' || result.status === 'differs' || result.status === 'blocked')) {

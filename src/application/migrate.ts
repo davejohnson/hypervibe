@@ -35,6 +35,7 @@ import {
   resolveEngineContext,
   writeSecretVersion,
   type EngineBinding,
+  type EngineContext,
   type MigrationCopyEvidence,
 } from './infrastructure-engine.js';
 import { RailwayAdapter } from '../adapters/providers/railway/railway.adapter.js';
@@ -402,8 +403,9 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       return { status: 'blocked', message: `An earlier migration saved ${staleAliases.join(', ')} as source settings. Add these names to databaseEnvAliases on the services that read them in ${params.to}, then resume the migration. Hypervibe will use the target database connection.` };
     }
   }
-  if (!params.verifyOnly) {
-    const liveTarget = await protectForwardingTarget(params.project, specResult.spec, sourceEnvironment, targetEnvironment, params.to, params);
+  const routeCheck = !params.verifyOnly && protectForwardingTarget(params.project, specResult.spec, sourceEnvironment, targetEnvironment, params.to, params);
+  if (routeCheck) {
+    const liveTarget = await routeCheck;
     if (store.get(params.project)?.revision !== specResult.revision) return { status: 'blocked', message: `The routing configuration changed during the migration check. Verify the current route first. ${targetWriteRecovery}` };
     if (liveTarget) return liveTarget;
   }
@@ -456,6 +458,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const context = await resolveEngineContext(ctx, params.project, spec, params.to);
   if ('blocked' in context) return { status: 'blocked', message: context.blocked };
   const environmentLabel = context.environment.id.toLowerCase();
+  const scope = { token: () => context.adapter.engineAccessToken(), gcpProjectId: context.gcpProjectId, region: context.region };
+  const transfer: TransferContext = {
+    ...scope, runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, environmentLabel, recordTransferResources: lease.record,
+  };
 
   const targetSpec = spec.environments[params.to]!;
   if (sourceSpec.database && targetSpec.database?.provider !== 'cloudsql') {
@@ -468,8 +474,6 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // 3. Review runtime-secret names. Containers are prepared through the engine before values move.
   let pendingSecretValues: Record<string, string> | undefined;
   if (pendingTransfer) {
-    const scope = { gcpProjectId: context.gcpProjectId, region: context.region,
-      token: () => context.adapter.engineAccessToken() };
     const retry = params.copyData && params.refreshData && !params.verifyOnly && !params.cutover;
     const copyJob = !pendingTransfer.probe;
     const wait = copyJob ? transferSettleMinutes(pendingTransfer) : 0;
@@ -523,8 +527,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     if (missing) return { status: 'blocked', message: missing };
     const prepared = await prepareMigrationBuckets(params.project, sourceEnvironment, buckets);
     if (!prepared.prepared) return { status: 'blocked', message: prepared.blocked };
-    const result = await verifyMigratedCopy({ lease, buckets: prepared.prepared, project: params.project, from: params.from, to: params.to, sourceSpec, sourceEnvironment, spec, context, environmentLabel,
-      database: gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine), copiedAt: copy.copiedAt });
+    const result = await verifyMigratedCopy({ transfer, buckets: prepared.prepared, project: params.project, from: params.from, to: params.to, sourceEnvironment,
+      includeDatabase: !!sourceSpec.database, database: gcpDatabaseLocation(context.gcpProjectId, environment().platformBindings.engine as EngineBinding), copiedAt: copy.copiedAt });
     if (!sameAttempt(copy)) return supersededResult;
     const change = selectionProblem();
     return change ? { status: 'blocked', message: change } : result;
@@ -714,11 +718,6 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
         message: `Hypervibe will copy ${what} into ${params.to}, replacing anything there now. ${params.from}'s app, data and settings are not changed. ${TRANSFER_SECRET_NOTICE}`,
       };
     }
-    const transfer: TransferContext = {
-      recordTransferResources: lease.record,
-      token: () => context.adapter.engineAccessToken(), gcpProjectId: context.gcpProjectId, region: context.region,
-      runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, environmentLabel,
-    };
     const prepared = await prepareMigrationBuckets(params.project, sourceEnvironment, buckets);
     if (!prepared.prepared) return { status: 'blocked', message: prepared.blocked };
     const change = selectionProblem();
@@ -748,20 +747,18 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       database = copied;
     } else if (sourceAccess && summary) {
       const major = Math.max(16, Math.floor(Number(summary.version) / 10000));
-      const targetDatabase = gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine);
-      const secret = await observeSecret(await transfer.token(), context.gcpProjectId, engineSecretId(params.to, ENGINE_DATABASE_URL_KEY));
-      if (!targetDatabase || secret.state !== 'present' || !secret.value.latestVersion) return { status: 'blocked', message: 'The target database is not ready yet. Run hv_migrate again.' };
+      const target = await transferDatabaseTarget(transfer, params.to, gcpDatabaseLocation(context.gcpProjectId, environment().platformBindings.engine as EngineBinding));
+      if (!target) return { status: 'blocked', message: 'The target database is not ready yet. Run hv_migrate again.' };
       if (superseded()) return supersededResult;
       const result = await sourceAccess.lease.withConnection((sourceUrl) => runTransferJob<DatabaseTransferResult>(transfer, {
         purpose: 'database', image: postgresToolsImage(major), script: databaseTransferScript(), env: {},
         sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
-        secretRefs: { DATABASE_URL: { secretId: engineSecretId(params.to, ENGINE_DATABASE_URL_KEY), version: secret.value.latestVersion! } },
-        cloudSqlConnectionName: gcpDatabaseConnectionName(targetDatabase, context.region), timeoutSeconds: 3600,
+        ...target, timeoutSeconds: 3600,
       }));
       if (!result.ok) return { status: 'blocked', message: result.error ?? 'The database copy failed.' };
-      const compared = manifestsMatch(result.source, result.target);
-      database = { tables: Object.keys(result.source?.tables ?? {}).length, rows: result.source?.totalRows ?? '0', match: compared.match, differences: compared.differences, restoreWarnings: result.restoreWarnings ?? 0 };
-      if (!compared.match) return { status: 'blocked', message: `The copied database does not match the source: ${compared.differences.slice(0, 5).join('; ')}`, details: database };
+      const checked = checkedCopy(result.source, result.target, result.restoreWarnings);
+      if ('blocked' in checked) return { status: 'blocked', message: checked.blocked, details: checked.details };
+      database = checked;
     }
     const storage: NonNullable<MigrationCopyEvidence['storage']> = [];
     for (const bucket of prepared.prepared) {
@@ -805,13 +802,12 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
  */
 async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   project: Project; sourceEnvironment: Environment; to: string;
-  context: Awaited<ReturnType<typeof resolveEngineContext>> & { gcpProjectId: string };
+  context: EngineContext;
   transfer: TransferContext; database?: GcpDatabaseLocation;
   /** PostgreSQL major versions of the two servers: the source's from its reviewed inspection, the target's as it was created. */
   sourceMajor?: number; targetMajor?: number;
 }): Promise<NonNullable<Extract<MigrateResult, { status: 'migrated' }>['database']> | { blocked: string; details?: unknown }> {
   const { context, transfer } = params;
-  if (!('adapter' in context)) return { blocked: 'The target environment is not ready.' };
   const tools = databaseCopyTools(params.sourceMajor, params.targetMajor);
   if ('problem' in tools) return { blocked: tools.problem };
   const component = ctx.repos.components.findByEnvironmentAndType(params.sourceEnvironment.id, 'postgres');
@@ -821,9 +817,8 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   if (!railway.success || !(railway.adapter instanceof RailwayAdapter)) return { blocked: 'Hypervibe needs its Railway connection to export the database.' };
   const databaseServiceName = await railway.adapter.serviceName(component.externalId);
   if (!databaseServiceName) return { blocked: 'The source Railway database service could not be found.' };
-  const secret = await observeSecret(await transfer.token(), context.gcpProjectId, engineSecretId(params.to, ENGINE_DATABASE_URL_KEY));
-  if (!params.database || secret.state !== 'present' || !secret.value.latestVersion) return { blocked: 'The target database is not ready yet. Run hv_migrate again.' };
-  const targetDatabase = params.database;
+  const target = await transferDatabaseTarget(transfer, params.to, params.database);
+  if (!target) return { blocked: 'The target database is not ready yet. Run hv_migrate again.' };
 
   const key = JSON.parse(context.adapter.engineConnection().credentials) as { client_email: string; private_key: string };
   const bucket = buildSourceBucketName(context.gcpProjectId);
@@ -835,7 +830,6 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   if (!await noExports()) return { blocked: `${exportsLeft} Nothing was exported or changed.` };
   const source = railway.adapter;
   const railwayScope = { projectId: bindings.projectId, environmentId: bindings.environmentId };
-  const targetSecretVersion = secret.value.latestVersion;
   const exportAndRestore = async (): Promise<NonNullable<Extract<MigrateResult, { status: 'migrated' }>['database']> | { blocked: string; details?: unknown }> => {
   const links = [sign('PUT'), sign('GET')];
   // What Railway or the task reports may quote the request it was given, links included.
@@ -859,15 +853,10 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   const restored = await runTransferJob<{ ok: boolean; error?: string; target?: DatabaseManifest; restoreWarnings?: number }>(transfer, {
     purpose: 'database', image: tools.restoreImage, script: databaseRestoreScript(), env: { SOURCE_DATABASE_IDENTITY: sourceIdentity },
     sourceSecrets: { DUMP_URL: links[1]! },
-    secretRefs: { DATABASE_URL: { secretId: engineSecretId(params.to, ENGINE_DATABASE_URL_KEY), version: targetSecretVersion } },
-    cloudSqlConnectionName: gcpDatabaseConnectionName(targetDatabase, context.region), timeoutSeconds: 3600,
+    ...target, timeoutSeconds: 3600,
   });
   if (!restored.ok) return { blocked: restored.error ?? 'Restoring the database in Google Cloud failed.' };
-  const compared = manifestsMatch(exportResult.source, restored.target);
-  const result = { tables: Object.keys(exportResult.source.tables).length, rows: exportResult.source.totalRows, match: compared.match,
-    differences: compared.differences, restoreWarnings: restored.restoreWarnings ?? 0 };
-  if (!compared.match) return { blocked: `The copied database does not match the source: ${compared.differences.slice(0, 5).join('; ')}`, details: result };
-  return result;
+  return checkedCopy(exportResult.source, restored.target, restored.restoreWarnings);
   };
   let outcome: Awaited<ReturnType<typeof exportAndRestore>>;
   try { outcome = await exportAndRestore(); }
@@ -1085,39 +1074,28 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrationRunParam
  * A target app that has been used since the copy differs by design.
  */
 async function verifyMigratedCopy(params: {
-  lease: MigrationTargetLease;
-  project: Project; from: string; to: string; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment; spec: ProjectSpec;
+  transfer: TransferContext; project: Project; from: string; to: string; sourceEnvironment: Environment;
   buckets: NonNullable<Awaited<ReturnType<typeof prepareMigrationBuckets>>['prepared']>;
-  context: Awaited<ReturnType<typeof resolveEngineContext>> & { gcpProjectId: string }; environmentLabel: string; database?: GcpDatabaseLocation; copiedAt?: string;
+  includeDatabase: boolean; database?: GcpDatabaseLocation; copiedAt?: string;
 }): Promise<MigrateResult> {
-  const { context } = params;
-  if (!('adapter' in context)) return { status: 'blocked', message: 'The target environment is not ready.' };
-  const transfer: TransferContext = {
-    recordTransferResources: params.lease.record,
-    token: () => context.adapter.engineAccessToken(), gcpProjectId: context.gcpProjectId, region: context.region,
-    runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, environmentLabel: params.environmentLabel,
-  };
+  const { transfer } = params;
   let database: Extract<MigrateResult, { status: 'verified' | 'differs' }>['database'];
-  if (params.sourceSpec.database && params.spec.environments[params.to]!.database) {
-    const secret = await observeSecret(await transfer.token(), context.gcpProjectId, engineSecretId(params.to, ENGINE_DATABASE_URL_KEY));
-    if (!params.database || secret.state !== 'present' || !secret.value.latestVersion) return { status: 'blocked', message: 'The target database is not ready.' };
-    const targetDatabase = params.database;
+  if (params.includeDatabase) {
+    const target = await transferDatabaseTarget(transfer, params.to, params.database);
+    if (!target) return { status: 'blocked', message: 'The target database is not ready.' };
     const access = await acquireManagedDatabaseAccess(params.project, params.sourceEnvironment);
     if (!access.ok) return { status: 'blocked', message: `Could not open the source database: ${access.error}` };
     let checked: DatabaseTransferResult;
     try {
       checked = await access.lease.withConnection((sourceUrl) => runTransferJob<DatabaseTransferResult>(transfer, {
         purpose: 'database', image: 'postgres:18-alpine', script: databaseManifestScript(), env: {}, sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
-        secretRefs: { DATABASE_URL: { secretId: engineSecretId(params.to, ENGINE_DATABASE_URL_KEY), version: secret.value.latestVersion! } },
-        cloudSqlConnectionName: gcpDatabaseConnectionName(targetDatabase, context.region), timeoutSeconds: 1800,
+        ...target, timeoutSeconds: 1800,
       }));
     } finally {
       await access.lease.release().catch(() => undefined);
     }
     if (!checked.ok) return { status: 'blocked', message: checked.error ?? 'Comparing the databases failed.' };
-    const { source, target } = checked;
-    const compared = manifestsMatch(source, target);
-    database = { tables: Object.keys(source?.tables ?? {}).length, rows: source?.totalRows ?? '0', match: compared.match, differences: compared.differences };
+    database = compareDatabase(checked.source, checked.target);
   }
   const storage: Extract<MigrateResult, { status: 'verified' | 'differs' }>['storage'] = [];
   for (const bucket of params.buckets) {
@@ -1137,6 +1115,25 @@ async function verifyMigratedCopy(params: {
       ? `${params.to} holds the same data as ${params.from}: every table has the same rows and content checksum, and every file matches.`
       : `${params.to} differs from ${params.from}. Writes to either environment since the copy${params.copiedAt ? ` at ${params.copiedAt}` : ''} can account for these differences.`,
   };
+}
+
+async function transferDatabaseTarget(transfer: TransferContext, to: string, database?: GcpDatabaseLocation) {
+  if (!database) return;
+  const secretId = engineSecretId(to, ENGINE_DATABASE_URL_KEY);
+  const secret = await observeSecret(await transfer.token(), transfer.gcpProjectId, secretId);
+  if (secret.state === 'present' && secret.value.latestVersion) return {
+    secretRefs: { DATABASE_URL: { secretId, version: secret.value.latestVersion } },
+    cloudSqlConnectionName: gcpDatabaseConnectionName(database, transfer.region),
+  };
+}
+
+function compareDatabase(source?: DatabaseManifest, target?: DatabaseManifest) {
+  return { tables: Object.keys(source?.tables ?? {}).length, rows: source?.totalRows ?? '0', ...manifestsMatch(source, target) };
+}
+
+function checkedCopy(source?: DatabaseManifest, target?: DatabaseManifest, restoreWarnings = 0) {
+  const data = { ...compareDatabase(source, target), restoreWarnings };
+  return data.match ? data : { blocked: `The copied database does not match the source: ${data.differences.slice(0, 5).join('; ')}`, details: data };
 }
 
 /** Inspect the PostgreSQL major through the source's managed database connection. */

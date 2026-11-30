@@ -8,6 +8,7 @@ import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { healthCheckFailed, strictHealthCheck } from '../domain/services/release-health.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { statSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { googleOperatorToken } from '../adapters/providers/gcp/gcp-project-operator.js';
@@ -2295,6 +2296,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
 
   const results: EngineReleaseResult[] = [];
   const builtImages = new Map<string, { imageUri: string; logsUrl?: string }>();
+  const buildImage = (name: string) => buildServiceImage(context, params.project, spec, environmentName, name, source, builtImages, recordImage);
   const execution = await new ConvergeExecutor().execute({
     planRunId: planRun.id,
     currentSpecRevision: params.specRevision,
@@ -2319,8 +2321,8 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
           || (cutover && pending.image !== checkpoint?.images[name]))) return {
           success: false, status: 'blocked', message: 'The target has a pending release command for another release. Resume that release before starting this one.',
         };
-        const outcome = checkpoint?.command ?? await runReleaseCommand(context, params.project, spec, environmentName, name,
-          String(action.metadata.resource), source, builtImages, cutover?.id, recordImage);
+        const outcome = checkpoint?.command ?? await runReleaseCommand(context, String(action.metadata.resource),
+          await buildImage(name), pending, cutover?.id, cutover ? releaseCommand : undefined);
         return {
           success: outcome.status === 'released',
           message: outcome.message,
@@ -2329,8 +2331,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: {
           ...(outcome.execution ? { data: { execution: outcome.execution } } : {}),
         };
       }
-      const result = await releaseOne(context, params.project, spec, environmentName, name, String(action.metadata?.resource), source,
-        (['jobs', 'workerPools'] as const).find((kind) => kind === action.metadata?.workloadKind) ?? 'services', builtImages, recordImage);
+      const result = await releaseOne(context, workloads.get(name)!, environmentSpec!.services[name]!, await buildImage(name), !!cutover);
       results.push(result);
       const data = { ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.url ? { url: result.url } : {}), ...(result.health ? { health: result.health } : {}) };
       if (result.status === 'released') return { success: true, message: result.message, data };
@@ -2441,29 +2442,39 @@ async function buildServiceImage(
  * the execution. Services switch only after it succeeds.
  */
 async function runReleaseCommand(
-  context: EngineContext, project: Project, spec: ProjectSpec, environmentName: string, primaryService: string,
-  job: string, source: ReleaseSource, builtImages: Map<string, { imageUri: string; logsUrl?: string }>,
-  cutoverReleaseId?: string, recordImage?: (name: string, image: string) => void
+  context: EngineContext, name: string, build: Awaited<ReturnType<typeof buildServiceImage>>,
+  pending?: PendingJobRun, cutoverReleaseId?: string, expectedCommand?: string,
 ): Promise<JobRunResult> {
-  const build = await buildServiceImage(context, project, spec, environmentName, primaryService, source, builtImages, recordImage);
   if (!build.success) return { status: 'failed', message: build.error };
   const token = await context.adapter.engineAccessToken();
-  const updated = await releaseJobImage(token, context, job, build.imageUri, !!cutoverReleaseId,
-    cutoverReleaseId ? releaseCommandFor(spec.environments[environmentName]!) : undefined);
+  const updated = await releaseJobImage(token, context, name, build.imageUri, !!cutoverReleaseId, expectedCommand);
   if (updated.status !== 'released') return updated;
+  const job = { gcpProjectId: context.gcpProjectId, region: context.region, name };
+  const options = cutoverReleaseId ? { verifiedJobEtag: typeof updated.etag === 'string' && updated.etag.trim() ? updated.etag : null } : {};
+  return trackReleaseJob(context, job, build.imageUri, pending, cutoverReleaseId, options);
+}
+
+/** Persist each run transition only while the same attempt is current. Completion clears
+ * the pending execution and records a successful cutover command in the same write. */
+function trackReleaseJob(
+  context: EngineContext, job: NonNullable<PendingJobRun['cutoverJob']>, image: string,
+  pending: PendingJobRun | undefined, cutoverReleaseId: string | undefined,
+  options: { verifiedJobEtag?: string | null; observeOnly?: boolean; deadlineMs?: number },
+): Promise<JobRunResult> {
   const environments = new EnvironmentRepository();
-  const binding = (): EngineBinding => ((environments.findById(context.environment.id) ?? context.environment).platformBindings as { engine?: EngineBinding }).engine ?? {};
-  return runCloudRunJobOnce(() => context.adapter.engineAccessToken(), context, job, build.imageUri, binding().releaseRun, (next) => {
-    const { releaseRun: _previous, ...rest } = binding();
-    environments.updatePlatformBindings(context.environment.id, { engine: { ...rest,
-      ...(next ? { releaseRun: { ...next, ...(cutoverReleaseId && { cutoverReleaseId,
-        cutoverJob: { gcpProjectId: context.gcpProjectId, region: context.region, name: job } }) } } : {}) } });
-  }, cutoverReleaseId ? { verifiedJobEtag: typeof updated.etag === 'string' && updated.etag.trim() ? updated.etag : null, saveSuccess: command => {
-    const { releaseRun: _previous, ...rest } = binding();
-    if (rest.cutoverRelease?.id !== cutoverReleaseId) throw new Error('The cutover release changed while its command was running.');
-    environments.updatePlatformBindings(context.environment.id, { engine: { ...rest,
-      cutoverRelease: { ...rest.cutoverRelease, command } } });
-  } } : {});
+  let expected = pending;
+  return runCloudRunJobOnce(() => context.adapter.engineAccessToken(), job, job.name, image, pending, (next, command) => {
+    const current = environments.findById(context.environment.id);
+    const binding = current?.platformBindings.engine as EngineBinding | undefined;
+    if (!current || !isDeepStrictEqual(binding?.releaseRun, expected)
+      || (cutoverReleaseId && binding?.cutoverRelease?.id !== cutoverReleaseId)) throw new Error('The release command changed.');
+    const releaseRun = next && { ...next, ...(cutoverReleaseId && { cutoverReleaseId, cutoverJob: job }) };
+    const engine = { ...binding, releaseRun };
+    if (command && cutoverReleaseId && binding?.cutoverRelease) engine.cutoverRelease = { ...binding.cutoverRelease, command };
+    if (!environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine })) throw new Error('The release command changed.');
+    environments.syncRepoBindingsForId(current.id);
+    expected = releaseRun;
+  }, options);
 }
 
 /** An interrupted migration job may still write the database. A new copy or
@@ -2480,22 +2491,8 @@ export async function reconcileCutoverReleaseCommand(context: EngineContext): Pr
     || !Object.values(binding.cutoverRelease.images).includes(prior.image)) {
     return { pending: 'The original target and image of the preceding cutover command could not be verified.' };
   }
-  let expected = prior;
-  const save = (next?: PendingJobRun, command?: JobRunResult) => {
-    const current = environments.findById(original.id);
-    const latest = current?.platformBindings.engine as EngineBinding | undefined;
-    if (!current || !latest?.releaseRun || latest.cutoverRelease?.id !== prior.cutoverReleaseId
-      || canonicalJsonSha256(latest.releaseRun) !== canonicalJsonSha256(expected)) throw new Error('Release changed');
-    const { releaseRun: _prior, ...rest } = latest;
-    const engine = { ...rest, ...(next && { releaseRun: next }),
-      ...(command && { cutoverRelease: { ...rest.cutoverRelease, command } }) };
-    if (!environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine })) throw new Error('Binding changed');
-    environments.syncRepoBindingsForId(current.id);
-    if (next) expected = next;
-  };
   try {
-    const outcome = await runCloudRunJobOnce(() => context.adapter.engineAccessToken(), job, job.name, prior.image, prior, save,
-      { observeOnly: true, deadlineMs: 0, saveSuccess: result => save(undefined, result) });
+    const outcome = await trackReleaseJob(context, job, prior.image, prior, prior.cutoverReleaseId, { observeOnly: true, deadlineMs: 0 });
     return outcome.status === 'unknown'
       ? { pending: 'The preceding cutover command has not been verified as finished. Resume to check its original Cloud Run execution.' }
       : { done: true };
@@ -2505,23 +2502,14 @@ export async function reconcileCutoverReleaseCommand(context: EngineContext): Pr
 }
 
 async function releaseOne(
-  context: EngineContext,
-  project: Project,
-  spec: ProjectSpec,
-  environmentName: string,
-  name: string,
-  resource: string,
-  source: ReleaseSource,
-  kind: WorkloadKind = 'services',
-  builtImages: Map<string, { imageUri: string; logsUrl?: string }> = new Map(),
-  recordImage?: (name: string, image: string) => void,
+  context: EngineContext, workload: { name: string; resource: string; kind: WorkloadKind },
+  serviceSpec: EnvironmentSpec['services'][string], build: Awaited<ReturnType<typeof buildServiceImage>>, cutover: boolean,
 ): Promise<EngineReleaseResult> {
-  const serviceSpec = spec.environments[environmentName]!.services[name]!;
-  const build = await buildServiceImage(context, project, spec, environmentName, name, source, builtImages, recordImage);
+  const { name, kind, resource } = workload;
   if (!build.success) return { service: name, status: 'failed', message: build.error, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}) };
   // Scheduled jobs keep their command in infrastructure; services and workers get theirs with the image.
   const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, build.imageUri, kind,
-    kind === 'jobs' ? undefined : { startCommand: serviceSpec.startCommand }, !!recordImage);
+    kind === 'jobs' ? undefined : { startCommand: serviceSpec.startCommand }, cutover);
   const result: EngineReleaseResult = { service: name, imageUri: build.imageUri, ...(build.logsUrl ? { buildLogsUrl: build.logsUrl } : {}), ...released };
   if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
     const path = serviceSpec.healthCheckPath ?? '/';

@@ -182,18 +182,17 @@ export function reviewCutover(from: string, to: string, domain: string, web: str
 
 /** Observe a possible live route before offering a refresh, preparing the
  * target, or interpreting a missing, interrupted, or pre-cutover copy receipt. */
-export async function protectForwardingTarget(project: Project, spec: ProjectSpec, source: Environment, destination: Environment | null,
-  to: string, options: { cutover?: boolean }): Promise<
-    { status: 'blocked'; message: string } | { status: 'cut_over'; domain: string; target: string; message: string } | undefined
-  > {
+export function protectForwardingTarget(project: Project, spec: ProjectSpec, source: Environment, destination: Environment | null,
+  to: string, options: { cutover?: boolean }) {
+  const blocked = (message: string) => ({ status: 'blocked' as const, message: message + ' ' + targetWriteRecovery });
   const from = source.name;
   const targetBindings = destination?.platformBindings;
   if (spec.environments[to]?.edgeDomain || targetBindings?.edgeDomain || targetBindings?.domainHandoffIncoming
     || targetBindings?.['dnsEngine_edge-domain']) {
-    return { status: 'blocked', message: `${to} has a live hostname or a hostname transfer in progress. Review its domain-handoff plan to verify the public route. ${targetWriteRecovery}` };
+    return blocked(`${to} has a live hostname or a hostname transfer in progress. Review its domain-handoff plan to verify the public route.`);
   }
   const other = Object.entries(spec.environments).find(([name, environment]) => name !== from && environment.domainTarget?.environment === to);
-  if (other) return { status: 'blocked', message: `${other[0]} has a traffic route configured to ${to}. Verify that live route before operating on the target. ${targetWriteRecovery}` };
+  if (other) return blocked(`${other[0]} has a traffic route configured to ${to}. Verify that live route before operating on the target.`);
   const origin = spec.environments[from]!;
   const declared = origin.domainTarget?.environment === to;
   const migration = (destination?.platformBindings.engine as EngineBinding | undefined)?.migration;
@@ -204,15 +203,15 @@ export async function protectForwardingTarget(project: Project, spec: ProjectSpe
   if (!declared && !unresolvedRoute) return undefined;
   const target = spec.environments[to];
   if (!declared || !destination || !target || !options.cutover) {
-    return { status: 'blocked', message: `Traffic from ${from} may already reach ${to}. Inspect the current route before using this target for another copy. ${targetWriteRecovery}` };
+    return blocked(`Traffic from ${from} may already reach ${to}. Inspect the current route before using this target for another copy.`);
   }
   const web = origin.domainTarget!.service;
-  const inspected = await migrationCutoverReadiness(project, source, origin, destination, target, web);
-  const forwarded = forwardedCutover(inspected, destination);
-  if (forwarded) return forwarded;
-  if (inspected.problems.length) return { status: 'blocked', message: [...inspected.problems, targetWriteRecovery].join(' ') };
-  const receipt = inspected.domain && verifiedFinalCopy(source, destination, inspected.domain, web, inspected.pauseFingerprint);
-  if (!receipt || !inspected.domain) return { status: 'blocked',
-    message: `Traffic to ${to} needs a verified final copy made during the current source pause. Keep the source paused and reconcile the current route. ${targetWriteRecovery}` };
-  return undefined;
+  return migrationCutoverReadiness(project, source, origin, destination, target, web).then(inspected => {
+    const forwarded = forwardedCutover(inspected, destination);
+    if (forwarded) return forwarded;
+    if (inspected.problems.length) return blocked(inspected.problems.join(' '));
+    if (!inspected.domain || !verifiedFinalCopy(source, destination, inspected.domain, web, inspected.pauseFingerprint)) {
+      return blocked(`Traffic to ${to} needs a verified final copy made during the current source pause. Keep the source paused and reconcile the current route.`);
+    }
+  });
 }
