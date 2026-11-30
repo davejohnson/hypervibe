@@ -43,6 +43,13 @@ async function awsBucketTimestamp(s3: S3Client, bucket: string, region: string) 
   return timestamp;
 }
 
+export async function verifyAwsRecoveryArchive(config: AwsDailyBucketConfig, environmentId: string, credentials: S3ClientConfig['credentials']) {
+  const s3 = new S3Client({ region: config.region, credentials, maxAttempts: 1 });
+  try {
+    if (await observedAwsBackupBucket(s3, config.archiveBucket, config.accountId, config.region, environmentId) !== 'owned') throw new Error(cleanScope);
+  } finally { s3.destroy(); }
+}
+
 export async function observeAwsBackupBuckets(config: AwsDailyBucketConfig, environmentId: string, credentials: S3ClientConfig['credentials']) {
   const { region, accountId, sourceBucket, archiveBucket } = config;
   const s3 = new S3Client({ region, credentials, maxAttempts: 1 });

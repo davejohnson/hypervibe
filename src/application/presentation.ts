@@ -38,6 +38,7 @@ const COMMAND_PRESENTATION = {
   hv_runs: { label: 'RUNS' },
   hv_secrets: { label: 'SECRETS' },
   hv_db_query: { label: 'DATABASE QUERY' },
+  hv_backup_file: { label: 'BACKUP FILE' },
   hv_deploy: { label: 'DEPLOY' },
   hv_rollback: { label: 'ROLLBACK' },
   hv_inspect: { label: 'INSPECT' },
@@ -819,6 +820,22 @@ function specPresentation(data: DataRecord): CommandPresentation {
   };
 }
 
+function backupFilePresentation(data: DataRecord): CommandPresentation {
+  const { files, dates, nextOffset, ...details } = data;
+  const view = commandPresentation('hv_backup_file', details);
+  if (Array.isArray(dates)) {
+    const lines = dates.map(row => `${row.date}  ·  ${row.objectCount} files  ·  ${row.totalBytes} bytes`);
+    view.sections.push({ title: 'BACKUP DATES (UTC)', lines: lines.length ? lines : ['No completed dates are available.'] });
+  }
+  if (Array.isArray(files)) {
+    // Quoting preserves spaces and escapes control characters in object names.
+    const lines = files.map(file => `${JSON.stringify(file.objectKey)}  ·  ${file.bytes} bytes`);
+    if (typeof nextOffset === 'number') lines.push(`To see more files, continue at offset ${nextOffset}.`);
+    view.sections.push({ title: 'FILES', lines: lines.length ? lines : ['No files at this position.'] });
+  }
+  return view;
+}
+
 function rollbackPresentation(data: DataRecord): CommandPresentation {
   const presentation = commandPresentation('hv_rollback', data);
   if (data.mode !== 'preview') return presentation;
@@ -869,6 +886,7 @@ const PRESENTERS: Record<string, (data: DataRecord) => CommandPresentation> = {
   hv_launch: launchPresentation,
   hv_inspect: inspectionPresentation,
   hv_rollback: rollbackPresentation,
+  hv_backup_file: backupFilePresentation,
   hv_spec: specPresentation,
   hv_plan: planPresentation,
   hv_apply: applyPresentation,

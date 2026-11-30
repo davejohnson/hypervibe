@@ -196,6 +196,8 @@ For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
 plan. For uploaded files, set `automatedBackups: true` on each application
 storage entry and review `hv_plan scope="backups"`. The destination settings
 govern ongoing backups. Keep the source archive for earlier recovery points.
+To recover one file, use `hv_backup_file` to list available dates, browse the
+original files for the chosen date, and download the file to a new local path.
 
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies

@@ -206,8 +206,11 @@ The job copies the files once a day and keeps the last seven successful daily
 copies as history builds. Each completed copy has its own manifest listing
 the original file names and where their bytes live in the archive. Once setup
 is complete, `hv_plan scope="backups"` lists the retained dates and manifest
-paths. To recover a file, choose the day, find the original key and download
-the corresponding backup object.
+paths. Use `hv_backup_file` with the same environment and `storageName` to see
+available dates. Select a `date` to browse original file names. Download with
+`action="download"`, that date, the exact `objectKey` and an absolute
+`outputFile` for a new local file. Hypervibe checks the retained revision,
+length and SHA-256 before saving the file.
 
 During a migration, each backup covers the files in its own source bucket.
 Keep backing up the live environment for as long as it receives uploads. A

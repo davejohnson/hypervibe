@@ -167,12 +167,9 @@ function liveJob(raw: Record<string, unknown>, p: GcpBucketBackupProgram, archiv
   return v.uid;
 }
 
-export async function observeGoogleBackupProgram(program: GcpBucketBackupProgram, owned: GoogleBackupOwnership, token: string,
-  options: { fetch?: typeof fetch; managedStorage?: { condition?: BackupGrantCondition; archiveEnrolled: boolean } } = {}) {
-  const { projectId, projectNumber, bucket } = program.source;
-  const evidence: GoogleBackupOwnership = {};
-  const read = async (url: string, allowMissing = false, post = false) => {
-    const response = await (options.fetch ?? fetch)(url, { method: post ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token,
+function googleBackupReader(token: string, fetchImpl = fetch) {
+  return async (url: string, allowMissing = false, post = false) => {
+    const response = await fetchImpl(url, { method: post ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token,
       ...(post && { 'Content-Type': 'application/json' }) }, ...(post && { body: JSON.stringify({ options: { requestedPolicyVersion: 3 } }) }),
       signal: AbortSignal.timeout(15000), redirect: 'error' });
     const data = record.parse(await response.json());
@@ -184,13 +181,39 @@ export async function observeGoogleBackupProgram(program: GcpBucketBackupProgram
     }
     return data;
   };
-  const storage = (name: string) => 'https://storage.googleapis.com/storage/v1/b/' + name;
+}
+const storage = (name: string) => 'https://storage.googleapis.com/storage/v1/b/' + encodeURIComponent(name);
+const bucketPolicyUrl = (name: string) => storage(name) + '/iam?optionsRequestedPolicyVersion=3';
+const projectPolicyUrl = (number: string) => 'https://cloudresourcemanager.googleapis.com/v3/projects/' + number + ':getIamPolicy';
+
+function assertBucketPolicy(raw: Record<string, unknown> | undefined, name: string) {
+  requireMatch(raw?.kind === 'storage#policy' && raw.resourceId === 'projects/_/buckets/' + name,
+    'Google Cloud returned a policy for a different backup bucket.');
+}
+
+export async function verifyGoogleRecoveryArchive(program: GcpBucketBackupProgram, created: string, token: string) {
+  const read = googleBackupReader(token);
+  const [archive, bucketPolicy, projectPolicy] = await Promise.all([
+    read(storage(program.archiveName)), read(bucketPolicyUrl(program.archiveName)), read(projectPolicyUrl(program.source.projectNumber), false, true),
+  ]);
+  requireMatch(assertBucket(archive, program, true) === created, 'The Google Cloud archive was replaced after the original backup setup.');
+  assertBucketPolicy(bucketPolicy, program.archiveName);
+  checkRuntimeStorage(bucketPolicy, program, 'archive');
+  const grant = checkRuntimeStorage(projectPolicy, program, 'project');
+  requireMatch(!grant || grant.excludes, 'The application can change this Google Cloud backup archive through its project storage permission.');
+}
+
+export async function observeGoogleBackupProgram(program: GcpBucketBackupProgram, owned: GoogleBackupOwnership, token: string,
+  options: { fetch?: typeof fetch; managedStorage?: { condition?: BackupGrantCondition; archiveEnrolled: boolean } } = {}) {
+  const { projectId, projectNumber, bucket } = program.source;
+  const evidence: GoogleBackupOwnership = {};
+  const read = googleBackupReader(token, options.fetch);
   const accountUrl = (email: string) => 'https://iam.googleapis.com/v1/projects/' + projectId + '/serviceAccounts/' + encodeURIComponent(email);
   const jobUrl = 'https://run.googleapis.com/v2/' + program.jobName;
   const [source, archive, worker, timer, job, schedule, projectPolicy] = await Promise.all([
     read(storage(bucket)), read(storage(program.archiveName), true), read(accountUrl(program.workerEmail), true),
     read(accountUrl(program.timerEmail), true), read(jobUrl, true), read('https://cloudscheduler.googleapis.com/v1/' + program.jobName, true),
-    read('https://cloudresourcemanager.googleapis.com/v3/projects/' + projectNumber + ':getIamPolicy', false, true),
+    read(projectPolicyUrl(projectNumber), false, true),
   ]);
   assertBucket(source, program, false);
   const runtimeStorage = checkRuntimeStorage(projectPolicy, program, 'project');
@@ -216,8 +239,7 @@ export async function observeGoogleBackupProgram(program: GcpBucketBackupProgram
       'Google Cloud could not verify the enabled daily trigger for the original backup job.');
     evidence[address.schedule] = String(schedule.description);
   }
-  const sourceIam = storage(bucket) + '/iam?optionsRequestedPolicyVersion=3';
-  const [sourcePolicy, archivePolicy, jobPolicy, workerPolicy, timerPolicy] = await Promise.all([read(sourceIam), archive && read(storage(program.archiveName) + '/iam?optionsRequestedPolicyVersion=3'),
+  const [sourcePolicy, archivePolicy, jobPolicy, workerPolicy, timerPolicy] = await Promise.all([read(bucketPolicyUrl(bucket)), archive && read(bucketPolicyUrl(program.archiveName)),
     job && read(jobUrl + ':getIamPolicy?options.requestedPolicyVersion=3'), worker && read(accountUrl(program.workerEmail) + ':getIamPolicy', false, true),
     timer && read(accountUrl(program.timerEmail) + ':getIamPolicy', false, true)]);
   if (archivePolicy) checkRuntimeStorage(archivePolicy, program, 'archive');
@@ -235,8 +257,7 @@ export async function observeGoogleBackupProgram(program: GcpBucketBackupProgram
   }
   for (const [side, raw] of [['source', sourcePolicy], ['archive', archivePolicy], ['job', jobPolicy], ['project', projectPolicy]] as const) {
     if (!raw) continue;
-    if (side === 'source' || side === 'archive') requireMatch(raw.kind === 'storage#policy' && raw.resourceId === 'projects/_/buckets/' +
-      (side === 'source' ? bucket : program.archiveName), 'Google Cloud returned a policy for a different backup bucket.');
+    if (side === 'source' || side === 'archive') assertBucketPolicy(raw, side === 'source' ? bucket : program.archiveName);
     for (const grant of policy.parse(raw).bindings ?? []) {
       for (const member of grant.members) {
         if (![program.workerEmail, program.timerEmail].some(email => member === 'serviceAccount:' + email || member.startsWith('deleted:serviceAccount:' + email + '?uid='))) continue;

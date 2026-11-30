@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { googleBackupOwnershipFromState, googleBackupSourceFromState, observeGoogleBackupProgram } from '../gcp-bucket-backup-evidence.js';
 import { backupAddresses as address, backupBucketRoles, gcpBucketBackupProgram, GCP_BACKUP_CRON } from '../tofu/gcp-bucket-backups.js';
-import { applyGcpBucketBackups, observeGcpBucketBackups, planGcpBucketBackups, reviewGoogleBucketBackupPlan } from '../../../../application/gcp-bucket-backups.js';
+import { applyGcpBucketBackups, openGcpBucketArchive, observeGcpBucketBackups, planGcpBucketBackups, reviewGoogleBucketBackupPlan } from '../../../../application/gcp-bucket-backups.js';
 import { googleBackupTeardownWarnings } from '../../../../application/gcp-bucket-backup-records.js';
 import * as engineAccess from '../../../../application/infrastructure-engine.js';
 import * as shared from '../../../../application/engine-shared.js';
@@ -23,6 +23,10 @@ import { transferSlot } from '../tofu/transfer-slot.js';
 import { backupAccessAddress, backupAccessContribution, restrictedBackupCondition, type BackupGrantCondition, unpackBackupCondition, verifyBackupAccessPlan } from '../tofu/backup-archive-access.js';
 import * as projectSetup from '../../../../domain/services/gcp-project-setup.service.js';
 import { createCommandRegistry } from '../../../../application/commands.js';
+import { writeRepoBindingsForEnvironment } from '../../../../domain/spec/repo-bindings-file.js';
+import type { Environment } from '../../../../domain/entities/environment.entity.js';
+import type { Project } from '../../../../domain/entities/project.entity.js';
+import { runWithWorkspaceDirectories } from '../../../../lib/workspace-context.js';
 import { SpecStore } from '../../../../domain/spec/spec.store.js';
 import { ConvergeExecutor, planRunDocumentSchema } from '../../../../domain/plan/converge.executor.js';
 
@@ -105,6 +109,52 @@ function useEnrolledRuntime(f: ReturnType<typeof fixture>) {
   const policy = f.replies.get(projectPolicyUrl) as { bindings: object[] };
   f.replies.set(projectPolicyUrl, { ...policy, version:3, bindings:[...policy.bindings,{ role:'roles/storage.objectUser',members:['serviceAccount:' + source.runtimeEmail],condition }] });
   return state([row(backupAccessAddress(source.runtimeEmail),{ project:source.projectId, role:'roles/storage.objectUser',member:'serviceAccount:' + source.runtimeEmail,condition:[condition] })]);
+}
+
+async function readExportFromFreshInstallation(originalProject: Project, originalEnvironment: Environment) {
+  const directory = mkdtempSync(path.join(tmpdir(), 'hv-clean-recovery-'));
+  const project = originalProject.name, env = originalEnvironment.name, storageName = 'files';
+  const checkout = path.join(directory, project);
+  mkdirSync(path.join(checkout, '.git'), { recursive: true });
+  mkdirSync(path.join(checkout, '.hypervibe'));
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+  SqliteAdapter.resetInstance();
+  SqliteAdapter.getInstance(path.join(directory, 'new.sqlite')).migrate();
+  try {
+    writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify({ version: 1, project, environments: {
+      staging: { hosting: { provider: 'cloudrun', region: source.region }, storage: { files: { provider: 'gcs', type: 'bucket', region: source.region, injectInto: [] } } },
+    } }));
+    const file = writeRepoBindingsForEnvironment(originalProject, originalEnvironment, checkout);
+    expect(JSON.parse(readFileSync(file!, 'utf8')).environments.staging.platformBindings.bucketArchives.files).toMatchObject({
+      provider: 'gcp', projectNumber: source.projectNumber, environmentId: source.environmentId,
+      runtimeEmail: source.runtimeEmail, sourceCreated: source.timeCreated, archiveCreated: archiveTime,
+    });
+    const f = fixture(true);
+    useEnrolledRuntime(f);
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname === '/storage/v1/b/' + p.archiveName + '/o') return Response.json({ kind: 'storage#objects', items: [] });
+      expect([archiveUrl, archiveUrl + '/iam?optionsRequestedPolicyVersion=3', projectPolicyUrl]).toContain(String(url));
+      return f.request(url, init);
+    });
+    vi.stubGlobal('fetch', request);
+    vi.spyOn(engineAccess, 'engineGcpAdapter').mockResolvedValue({ engineConnection, engineAccessToken: async () => 'read-token' } as never);
+    vi.mocked(shared.openTofuEngine).mockClear();
+    const engine = vi.spyOn(shared, 'openTofuEngine').mockRejectedValue(new Error('No engine installation'));
+    const ctx = createCommandContext();
+    expect(ctx.repos.projects.findAll()).toEqual([]);
+    const run = () => runWithWorkspaceDirectories([checkout], () => createCommandRegistry(ctx).execute('hv_backup_file', { project, env, storageName }));
+    const result = await run();
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, data: { dates: [] } });
+    expect(ctx.repos.environments.findByProjectAndName(ctx.repos.projects.findByName(project)!.id, env)?.id).not.toBe(source.environmentId);
+    f.replies.set(archiveUrl, bucketMetadata(p.archiveName, '2026-07-15T00:00:00Z', p.labels));
+    expect(await run()).toMatchObject({ ok: false });
+    expect(engine).not.toHaveBeenCalled();
+  } finally {
+    SqliteAdapter.resetInstance();
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 describe('Google Cloud daily bucket backups', () => {
@@ -340,6 +390,45 @@ describe('Google Cloud daily bucket backups', () => {
     expect(googleBackupTeardownWarnings({ platformBindings: {} } as never)).toEqual([]);
   });
 
+  it('recovers without the source or scheduler and rejects a writable or replaced archive', async () => {
+    const f = fixture(true);
+    useEnrolledRuntime(f);
+    const archiveIam = archiveUrl + '/iam?optionsRequestedPolicyVersion=3';
+    const fetchArchive = vi.fn<typeof fetch>(async (url, init) => {
+      expect([archiveUrl, archiveIam, projectPolicyUrl]).toContain(String(url));
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer read-token');
+      if (String(url) === projectPolicyUrl) expect(JSON.parse(String(init?.body))).toEqual({ options: { requestedPolicyVersion: 3 } });
+      return f.request(url, init);
+    });
+    vi.stubGlobal('fetch', fetchArchive);
+    vi.spyOn(engineAccess, 'engineGcpAdapter').mockResolvedValue({ engineConnection, engineAccessToken: async () => 'read-token' } as never);
+    const inspectState = vi.fn(async (r: { state: { environmentId: string }; project: (v: unknown) => unknown }) => ({
+      ok: true, present: true, value: r.project(r.state.environmentId === source.environmentId ? sourceState() : state(f.resources)),
+    }));
+    vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ inspectState } as never);
+    const target = { id: source.environmentId, name: 'staging', projectId: 'hv-app',
+      platformBindings: { projectId: source.projectId, environmentId: source.region, provider: 'cloudrun', engine: { kind: 'opentofu', storage: ['files'] } } };
+    const spec = { hosting: { provider: 'cloudrun', region: source.region }, storage: { files: { provider: 'gcs', region: source.region } } };
+    const open = () => openGcpBucketArchive({} as never, { id: 'hv-app' } as never, target as never, spec as never, 'files');
+    const read = await open();
+    expect(read?.destinationIdentity).toMatchObject({ externalId: p.archiveName, instanceScope: { projectNumber: source.projectNumber, timeCreated: archiveTime } });
+    const projectPolicy = f.replies.get(projectPolicyUrl)!;
+    f.replies.set(projectPolicyUrl, { etag: 'changed-project', bindings: [{ role: 'roles/storage.objectUser', members: ['serviceAccount:' + source.runtimeEmail] }] });
+    await expect(read?.verifyIdentity()).rejects.toThrow(/application|runtime/i);
+    f.replies.set(projectPolicyUrl, projectPolicy);
+    const bucketPolicy = f.replies.get(archiveIam) as { resourceId: string; bindings: object[] };
+    f.replies.set(archiveIam, { ...bucketPolicy, bindings: [...bucketPolicy.bindings, { role: 'roles/storage.objectAdmin', members: ['allAuthenticatedUsers'] }] });
+    await expect(open()).rejects.toThrow(/public/i);
+    f.replies.set(archiveIam, { ...bucketPolicy, resourceId: 'projects/_/buckets/' + source.bucket });
+    await expect(open()).rejects.toThrow(/different.*bucket/i);
+    f.replies.set(archiveIam, bucketPolicy);
+    f.replies.set(archiveUrl, bucketMetadata(p.archiveName, '2026-07-15T00:00:00Z', p.labels));
+    await expect(read?.verifyIdentity()).rejects.toThrow(/replaced/);
+    f.replies.set(archiveUrl, { ...bucketMetadata(p.archiveName, archiveTime, p.labels), projectNumber: '999' });
+    await expect(open()).rejects.toThrow(/ownership/);
+    read?.archive.destroy();
+  });
+
   it('reports the newest complete point only after observing the owned live program with the connected environment identity', async () => {
     const f = fixture(true);
     const originalGrant = useEnrolledRuntime(f);
@@ -368,7 +457,7 @@ describe('Google Cloud daily bucket backups', () => {
     expect(reader).not.toHaveBeenCalled();
   });
 
-  it('requires the saved scope and confirmation, rechecks the source before apply, and records the verified schedule independently of any recovery point', async () => {
+  it('requires the saved scope and confirmation, rechecks the source before apply, and recovers its verified archive from the exported bindings in a fresh installation', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'hv-gcp-bucket-plan-'));
     vi.stubEnv('HYPERVIBE_DATA_DIR', dir);
     SqliteAdapter.resetInstance();
@@ -423,6 +512,7 @@ describe('Google Cloud daily bucket backups', () => {
       expect(apply).toHaveBeenCalledTimes(1);
       expect(ctx.repos.environments.findById(source.environmentId)?.platformBindings.gcpBucketBackups)
         .toMatchObject({ files: { sourceCreated: source.timeCreated, archive: p.archiveName, archiveCreated: archiveTime, jobUid: uid } });
+      await readExportFromFreshInstallation(project, ctx.repos.environments.findById(source.environmentId)!);
     } finally {
       SqliteAdapter.resetInstance(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true });
     }

@@ -486,6 +486,13 @@ describe('command presentation', () => {
     expect(output).not.toContain('✅  HYPERVIBE');
   });
 
+  it('shows every file on the recovery page and its continuation in the CLI and MCP text', () => {
+    const files = Array.from({ length: 100 }, (_, i) => ({ objectKey: 'invoice ' + i + '.pdf', bytes: i }));
+    const output = formatCommandResult('hv_backup_file', commandSuccess({ date: '2026-11-01', files, nextOffset: 100 }));
+    for (const file of files) expect(output).toContain(JSON.stringify(file.objectKey));
+    expect(output).toContain('offset 100');
+  });
+
   it('covers the complete registered command surface centrally', () => {
     const ids = [...PRESENTED_COMMAND_IDS].sort();
     ids.forEach((id) => {

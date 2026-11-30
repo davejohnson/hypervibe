@@ -4,10 +4,11 @@ import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, In
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { bucketArchiveBinding, bucketArchiveScope } from '../domain/spec/bucket-archive-bindings.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { cloudBucketBackupBundle } from '../adapters/providers/cloud-bucket-backup-bundle.js';
 import { awsDailyBucketClients, type AwsDailyBucketConfig } from '../adapters/providers/aws/aws-daily-bucket-backup.js';
-import { observeAwsBackupBuckets } from '../adapters/providers/aws/aws-bucket-backup-observation.js';
+import { observeAwsBackupBuckets, verifyAwsRecoveryArchive } from '../adapters/providers/aws/aws-bucket-backup-observation.js';
 import { buildAwsBucketBackup } from '../adapters/providers/aws/tofu/aws-bucket-backup.config.js';
 import { awsEngineBackend } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
 import { awsKey } from '../adapters/providers/aws/tofu/aws-engine.config.js';
@@ -22,7 +23,7 @@ import { checkBucketEnrollment, decodeEnrollmentWitness, enrolledBucketClients, 
 import { withBackupEnrollmentProvider } from '../adapters/providers/backup-enrollment-witness.js';
 import type { StorageObjectClient } from '../domain/ports/storage.port.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
-import { planCloudBucketBackups, applyCloudBucketBackups, type PrepareBucketBackup } from './cloud-bucket-backup-engine.js';
+import { planCloudBucketBackups, applyCloudBucketBackups, saveVerifiedBucketArchive, type PrepareBucketBackup } from './cloud-bucket-backup-engine.js';
 import type { EnginePlanParams, EngineApplyParams } from './cloud-engines.js';
 import { openTofuEngine } from './engine-shared.js';
 import { resolveAwsEngineContext } from './infrastructure-engine-aws.js';
@@ -57,6 +58,18 @@ function retainedEnrollment(rows: ReturnType<typeof stateResources>, cloud: Clou
   return { id, source: !!sourceMarker, archive: !!archiveMarker, witness: witnessRow ? decodeEnrollmentWitness(witnessRow.output) : undefined };
 }
 
+function markerReference(enrollment: NonNullable<ReturnType<typeof retainedEnrollment>>) {
+  if (!enrollment.witness) return;
+  return { id: enrollment.id, sourceRevisionSha256: canonicalJsonSha256(enrollment.witness.source),
+    archiveRevisionSha256: canonicalJsonSha256(enrollment.witness.archive) };
+}
+
+function archiveReference(params: Params, state: EngineStateIdentity, source: string, archive: string, enrollment: ReturnType<typeof retainedEnrollment>) {
+  const marker = enrollment && markerReference(enrollment);
+  if (marker) return { ...marker, scope: bucketArchiveScope(params.project.name, params.environmentName, params.storageName),
+    originProjectId: state.projectId, environmentId: state.environmentId, source, archive };
+}
+
 async function verifyEnrollment(markers: ReturnType<typeof retainedEnrollment>, clients: { source: StorageObjectClient; archive: StorageObjectClient }, archivePresent: boolean) {
   try {
     if (!markers) return;
@@ -83,6 +96,10 @@ async function azureResource(tokens: AzureTokens, id: string, version: string) {
   if (result.status === 404 && (result.body.error as { code?: string } | undefined)?.code === 'ResourceNotFound') return undefined;
   if (result.status !== 200 || String(result.body.id).toLowerCase() !== id.toLowerCase()) throw new Error(cleanScope);
   return result.body;
+}
+function azureAccountCreated(account: Record<string, unknown> | undefined) {
+  const value = (account?.properties as { creationTime?: string } | undefined)?.creationTime;
+  if (value && Number.isFinite(Date.parse(value))) return new Date(value).toISOString();
 }
 const azureAccountId = (container: string) => container.split('/blobServices/')[0]!;
 
@@ -129,7 +146,8 @@ async function awsProgram(ctx: CommandContext, params: Params, engine: OpenTofuE
   await verifyEnrollment(retained?.enrollment, clients(), archivePresent);
   const configuration = buildAwsBucketBackup({ config, prefix, storageName, environmentId: environment.id, programName: named.programName, worker: cloudBucketBackupBundle('s3') });
   const target = { ...backupState, configuration };
-  return { ...target, environmentId: environment.id, source: 'arn:aws:s3:::' + sourceBucket, archive: 'arn:aws:s3:::' + archiveBucket, archiveLocation: 's3://' + archiveBucket,
+  const reference = archiveReference(params, context.state, sourceBucket, archiveBucket, retained?.enrollment);
+  return { ...target, receipt: reference && { ...reference, provider: 'aws' as const }, environmentId: environment.id, source: 'arn:aws:s3:::' + sourceBucket, archive: 'arn:aws:s3:::' + archiveBucket, archiveLocation: 's3://' + archiveBucket,
     sourceEpoch, scopeFingerprint: canonicalJsonSha256([context.state, config, sourceEpoch, archivePresent, retained?.enrollment ?? null]),
     reviewNotes: 'Setup writes one small enrollment marker to the source and archive. The ' + named.programName +
       '-files task role reads the source and manages retained recovery files. The scheduler launches this task daily at 03:17 UTC.',
@@ -188,7 +206,10 @@ async function azureProgram(ctx: CommandContext, params: Params, engine: OpenTof
   const configuration = buildAzureBucketBackup({ config, tenantId, location: source.location, environmentId: environment.id,
     storageName, prefix, programName: named.programName, worker: cloudBucketBackupBundle('azure-blob') });
   const target = { ...backupState, configuration };
-  return { ...target, environmentId: environment.id, source: source.id, archive,
+  const reference = archiveReference(params, context.state, source.id, archive, retained?.enrollment);
+  const accountCreated = azureAccountCreated(account);
+  return { ...target, receipt: reference && accountCreated ? { ...reference, provider: 'azure' as const, accountCreated } : undefined,
+    environmentId: environment.id, source: source.id, archive,
     archiveLocation: 'https://' + config.archiveAccount + '.blob.core.windows.net/' + config.archiveContainer,
     sourceEpoch, scopeFingerprint: canonicalJsonSha256([context.state, config, sourceEpoch, !!account, !!nativeArchive, retained?.enrollment ?? null]),
     reviewNotes: 'Setup writes one small enrollment marker to the source and archive. The ' + named.programName +
@@ -212,7 +233,10 @@ const prepare = (provider: Cloud): PrepareBucketBackup => async (ctx, params) =>
     return !('blocked' in current) && current.scopeFingerprint === target.scopeFingerprint;
   }, verifyApplied: async () => {
     const current = await program(ctx, inputs, provider);
-    return !('blocked' in current) && current.archivePresent && current.enrolled && current.verifyApplied();
+    if ('blocked' in current || !current.archivePresent || !current.receipt || !await current.verifyApplied()) return false;
+    const environment = ctx.repos.environments.findById(current.environmentId);
+    if (!environment) return false;
+    return saveVerifiedBucketArchive(ctx, environment, params.storageName, current.receipt);
   } };
 };
 export const planAwsBucketBackups = (ctx: CommandContext, params: EnginePlanParams) => planCloudBucketBackups(ctx, params, 'aws', prepare('aws'));
@@ -233,4 +257,83 @@ export async function observeAwsAzureBucketBackups(project: Project, environment
     return point ? { source: selected.source, archive: selected.archive, latestAt: point.completedAt, startedAt: point.createdAt, archiveLocation: selected.archiveLocation,
       recoveryPoints: evidence.points.map(({ date, manifestKey }) => ({ date, manifestKey })) } : undefined;
   } finally { clients.source.destroy(); clients.archive.destroy(); }
+}
+
+/** A private backup partition belongs to one environment and one logical bucket.
+ * Its immutable enrollment identifies the original pair even when the source is gone. */
+async function archivedEnrollment(state: StateAccess, cloud: Cloud, archive: string) {
+  const engine = await openTofuEngine();
+  if ('blocked' in engine) return;
+  return stateValue(engine, state, rows => {
+    const source = (rows.get('terraform_data.enrollment')?.input as { source?: unknown } | undefined)?.source;
+    if (typeof source !== 'string') return;
+    const enrollment = retainedEnrollment(rows, cloud, source, archive);
+    const reference = enrollment && markerReference(enrollment);
+    if (reference) return { source, ...reference };
+  });
+}
+
+function enrolledArchive(clients: ReturnType<typeof awsDailyBucketClients> | ReturnType<typeof azureDailyBucketClients>,
+  enrollment: NonNullable<Awaited<ReturnType<typeof archivedEnrollment>>>, verifyArchive?: () => Promise<void>) {
+  clients.source.destroy();
+  // Reconstruct the worker’s persisted identities from both original witnesses.
+  // The source witness comes from enrollment state and needs no live source read.
+  const identity = (side: 'source' | 'archive') => {
+    const base = side === 'source' ? clients.sourceIdentity : clients.destinationIdentity;
+    return { ...base, instanceScope: { ...base.instanceScope, enrollmentId: enrollment.id,
+      enrollmentRevisionSha256: side === 'source' ? enrollment.sourceRevisionSha256 : enrollment.archiveRevisionSha256 } };
+  };
+  return { archive: clients.archive, sourceIdentity: identity('source'), destinationIdentity: identity('archive'),
+    verifyIdentity: async () => {
+      await verifyArchive?.();
+      const observed = await checkBucketEnrollment(clients.archive, enrollment.id);
+      if (canonicalJsonSha256(observed) !== enrollment.archiveRevisionSha256) throw new Error('The archive enrollment marker has changed.');
+    } };
+}
+
+export async function openAwsBucketArchive(ctx: CommandContext, project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
+  const storage = spec.storage?.[storageName];
+  if (project.id !== env.projectId || spec.hosting.provider !== 'aws' || storage?.provider !== 's3') return;
+  const context = await resolveAwsEngineContext(ctx, project, env.name);
+  if ('blocked' in context || context.environment.id !== env.id || storage.region !== context.connection.region) return;
+  const receipt = bucketArchiveBinding(env.platformBindings, storageName);
+  if (receipt && (receipt.provider !== 'aws' || receipt.scope !== bucketArchiveScope(project.name, env.name, storageName))) return;
+  const { accountId, region } = context.connection;
+  const original = receipt ? { ...context.state, projectId: receipt.originProjectId, environmentId: receipt.environmentId } : context.state;
+  const target = cloudBucketBackupNames(original, storageName, context.prefix);
+  const archiveBucket = 'hv-backup-' + target.suffix + '-' + accountId;
+  if (receipt && receipt.archive !== archiveBucket) return;
+  const enrollment = receipt ?? await archivedEnrollment({ auth: context.auth, backend: withBackupEnrollmentProvider(awsEngineBackend), state: target.state }, 'aws', archiveBucket);
+  if (!enrollment) return;
+  const config: AwsDailyBucketConfig = { version: 1, provider: 's3', accountId, region, archiveBucket, sourceBucket: enrollment.source };
+  return enrolledArchive(awsDailyBucketClients(config, context.credentials), enrollment,
+    receipt && (() => verifyAwsRecoveryArchive(config, receipt.environmentId, context.credentials)));
+}
+
+export async function openAzureBucketArchive(ctx: CommandContext, project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
+  const storage = spec.storage?.[storageName];
+  if (project.id !== env.projectId || spec.hosting.provider !== 'azure' || storage?.provider !== 'azureblob') return;
+  const context = await resolveAzureEngineContext(ctx, project, env.name);
+  if ('blocked' in context || context.environment.id !== env.id) return;
+  const receipt = bucketArchiveBinding(env.platformBindings, storageName);
+  if (receipt && (receipt.provider !== 'azure' || receipt.scope !== bucketArchiveScope(project.name, env.name, storageName))) return;
+  const { subscriptionId, resourceGroup } = context.connection;
+  const original = receipt ? { ...context.state, projectId: receipt.originProjectId, environmentId: receipt.environmentId } : context.state;
+  const target = cloudBucketBackupNames(original, storageName, context.prefix);
+  const archiveAccount = 'hvb' + target.suffix, archiveContainer = 'archive';
+  const archiveId = azureBucketId(subscriptionId, resourceGroup, archiveAccount, archiveContainer);
+  if (receipt && receipt.archive !== archiveId) return;
+  const enrollment = receipt ?? await archivedEnrollment({ auth: context.auth, backend: withBackupEnrollmentProvider(azureEngineBackend), state: target.state }, 'azure', archiveId);
+  if (!enrollment) return;
+  const match = /\/storageAccounts\/([a-z0-9]+)\/blobServices\/default\/containers\/([a-z0-9-]+)$/.exec(enrollment.source);
+  if (!match || azureBucketId(subscriptionId, resourceGroup, match[1]!, match[2]!) !== enrollment.source) return;
+  if (!await azureResource(context.tokens, archiveId, '2025-08-01')) return;
+  const clients = azureDailyBucketClients({ version: 1, provider: 'azure-blob', subscriptionId, resourceGroup, archiveAccount, archiveContainer,
+    sourceAccount: match[1], sourceContainer: match[2] }, { getToken: async () => ({
+    token: await context.tokens.get(AZURE_SCOPES.storage), expiresOnTimestamp: Date.now() + 5 * 60_000 }) });
+  return enrolledArchive(clients, enrollment, receipt && (async () => {
+    const account = await azureResource(context.tokens, azureAccountId(archiveId), '2025-06-01');
+    if (!account || !owns(account.tags, receipt.environmentId, 'hv-backup-environment') || azureAccountCreated(account) !== receipt.accountCreated ||
+      String(account.location).toLowerCase() !== storage.region.toLowerCase()) throw new Error(cleanScope);
+  }));
 }
