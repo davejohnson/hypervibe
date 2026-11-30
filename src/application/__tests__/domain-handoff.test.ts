@@ -73,7 +73,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       maintenance: { state: 'active', mode: 'application', edge, workloads: { web: snapshot } }, dnsEngine: { fixture: 'private-state-receipt' },
     } });
     const targetEnv = ctx.repos.environments.create({ projectId: app.id, name: 'next', platformBindings: { provider: 'cloudrun' } });
-    const mutable = { running: false, present: true, marker: true, endpoint: 200, routeTo: original, proof: true, unknown: false, scopedReadUnknown: false, replacedAttachment: false, lostAck: false, refuseRoute: false, requiredCname: original };
+    const mutable = { running: false, present: true, marker: true, endpoint: 200, routeTo: original, proof: true, unknown: false, scopedReadUnknown: false, replacedAttachment: false, lostAck: false, refuseRoute: false, requiredCname: original, targetChanged: false, targetUnreadable: false, latestReady: true };
     const railwayInstance = { activeDeployments: [] as { id: string }[] | undefined };
     const railway = new RailwayAdapter();
     Object.assign(railway, { client: { request: async (query: string, variables: unknown) => {
@@ -89,7 +89,9 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const proofAddress = dnsRecordAddress(zone, proofIntent);
     const proof = { id: 'zone/proof', name: '_railway-verify.example.com', type: 'TXT' as const, value: 'private-verification', address: proofAddress, key: 'proof' };
     const writes: string[] = [];
-    vi.spyOn(origin, 'observeEngineDomainOrigin').mockResolvedValue({ state: 'ready', target: edge });
+    vi.spyOn(origin, 'observeEngineDomainIdentity').mockImplementation(async () => mutable.targetUnreadable
+      ? { unknown: 'Unable to read Cloud Run.' }
+      : { latestRevisionReady: mutable.latestReady, target: { ...edge, targetFingerprint: mutable.targetChanged ? '2'.repeat(64) : edge.targetFingerprint } });
     vi.spyOn(cloudflare, 'getCloudflareAdapter').mockReturnValue({ adapter: { prepareTrafficEdge: vi.fn(), ensureTrafficEdge: vi.fn(),
       observeTrafficEdge: vi.fn(async () => ({ state: mutable.marker ? 'active' : 'unknown', markerVerified: mutable.marker, hostname })) } } as never);
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: mutable.endpoint, headers: mutable.endpoint === 302 ? { Location: '/login' } : {} })));
@@ -160,6 +162,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     registerHvMigrateTools(commands, ctx);
     const report = () => commands.execute('hv_migrate', { project: app.id, from: 'production', to: 'next', retirementStatus: true });
     return { ctx, params, writes, sourceEnv, targetEnv, mutable, railwayInstance, plan, apply, report, detachCustomDomain, native, trafficAddress, proofAddress };
+  }
+
+  async function expectTargetRepairPlan(f: ReturnType<typeof fixture>, commands: CommandRegistry) {
+    const preview = vi.spyOn(cloudEngineFor(f.params.spec, 'next')!, 'plan').mockResolvedValue({
+      planRunId: 'repair-preview', specRevision: f.params.specRevision, environmentName: 'next', actions: [], confirmActions: [], warnings: [],
+    });
+    expect(await commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'infrastructure' }))
+      .toMatchObject({ ok: true, data: { planId: 'repair-preview' } });
+    expect(preview).toHaveBeenCalledOnce();
   }
 
   async function retirementAfterHandoff() {
@@ -323,7 +334,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const current = () => f.ctx.repos.environments.findById(f.targetEnv.id)!;
     expect(current().platformBindings.domainHandoffIncoming).toBeDefined();
     f.mutable.endpoint = 503;
-    vi.mocked(origin.observeEngineDomainOrigin).mockResolvedValue({ state: 'unknown', reason: 'The target needs repair.' });
+    f.mutable.targetUnreadable = true;
     delete f.params.spec.environments.next!.edgeDomain;
     f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
     f.mutable.refuseRoute = false;
@@ -344,11 +355,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(domainHandoffBlocker(f.params.spec, 'next', current())).toBeUndefined();
     const teardown = await commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'teardown' });
     expect(teardown).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringMatching(/target for public traffic/)] } } });
-    const preview = vi.spyOn(cloudEngineFor(f.params.spec, 'next')!, 'plan').mockResolvedValue({
-      planRunId: 'repair-preview', specRevision: f.params.specRevision, environmentName: 'next', actions: [], confirmActions: [], warnings: [],
-    });
-    expect(await engine.planInfrastructureEngine(f.ctx, f.params)).toMatchObject({ planRunId: 'repair-preview' });
-    expect(preview).toHaveBeenCalledOnce();
+    await expectTargetRepairPlan(f, commands);
     expect(f.mutable.routeTo).toBe('123.up.railway.app');
     expect(f.writes).toEqual(refused ? [] : ['replace-cname-value', 'restore-cname-value']);
   });
@@ -395,6 +402,56 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     f.params.spec.environments.next!.edgeDomain = intent;
     expect((await f.plan()).confirmActions).toEqual([`dns:${f.proofAddress}`]);
     expect(f.writes).toEqual(['detach']);
+  });
+
+  it('finishes ownership after a confirmed release when the same target needs repair, and reports health separately', async () => {
+    const f = fixture();
+    const commands = new CommandRegistry();
+    registerCoreTools(commands, f.ctx);
+    const request = { project: f.params.project.id, env: 'next', scope: 'domain-handoff' };
+    const plan = () => commands.execute('hv_plan', request);
+    const apply = async (expected: string) => {
+      const result = await plan();
+      expect(result).toMatchObject({ ok: true, data: { confirmActions: [expected] } });
+      const { planId, confirmActions } = result.data as { planId: string; confirmActions: string[] };
+      return commands.execute('hv_apply', { project: request.project, planId, confirmActions });
+    };
+    await apply(`dns:${f.trafficAddress}`);
+    f.mutable.endpoint = 503;
+    expect(await plan()).toMatchObject({ ok: false });
+    expect(f.detachCustomDomain).not.toHaveBeenCalled();
+    f.mutable.endpoint = 200;
+    f.mutable.lostAck = true;
+    await apply(`domain-handoff:detach:${hostname}`);
+    expect(f.mutable.present).toBe(false);
+    f.mutable.latestReady = false;
+    f.mutable.endpoint = 503;
+    f.mutable.scopedReadUnknown = true;
+    expect(await plan()).toMatchObject({ ok: false });
+    f.mutable.scopedReadUnknown = false;
+    expect(await apply(`dns:${f.proofAddress}`)).toMatchObject({ data: { applied: true } });
+    const claim = await f.plan();
+    for (const failure of ['targetUnreadable', 'targetChanged'] as const) {
+      f.mutable[failure] = true;
+      expect(await f.apply(claim)).toMatchObject({ result: { success: false } });
+      f.mutable[failure] = false;
+    }
+    expect(f.ctx.repos.environments.findById(f.targetEnv.id)!.platformBindings.edgeDomain).toBeUndefined();
+    expect(await apply(`domain-handoff:claim:${hostname}`)).toMatchObject({ data: { applied: true } });
+    const target = f.ctx.repos.environments.findById(f.targetEnv.id)!;
+    expect(target.platformBindings.edgeDomain).toMatchObject({ recordId: 'zone/record' });
+    expect(domainHandoffBlocker(f.params.spec, 'next', target)).toBeUndefined();
+    vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
+    vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret ages in this fixture.' });
+    expect(await commands.execute('hv_status', { project: request.project, env: 'next' })).toMatchObject({
+      data: { edgeDomain: { state: 'unverified', owner: 'target', publicUrl: 'https://example.com' } },
+    });
+    expect(await f.report()).toMatchObject({ data: { decision: 'unverified', routing: { owner: 'target' } } });
+    await expectTargetRepairPlan(f, commands);
+    expect(f.writes).toEqual(['replace-cname-value', 'detach', 'remove-source-proof']);
+    f.mutable.latestReady = true;
+    f.mutable.endpoint = 200;
+    expect((await f.plan()).actions).toMatchObject([{ type: 'noop' }]);
   });
 
   it('blocks changed attachment, incomplete inventories and unhealthy public responses before any source mutation', async () => {

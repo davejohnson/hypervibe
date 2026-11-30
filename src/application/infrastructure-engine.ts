@@ -146,10 +146,10 @@ registerEngineWebServiceResolver(async ({ project, environment, environmentName,
   const observed = await cloudRunGet(await context.adapter.engineAccessToken(), context.gcpProjectId, context.region, binding.serviceId);
   if (observed.state !== 'present') return { unknown: `The target service ${service} could not be read from Cloud Run.` };
   const value = observed.value;
-  if (!value.uri || !value.uid || value.terminalCondition?.state !== 'CONDITION_SUCCEEDED' || value.latestReadyRevision !== value.latestCreatedRevision) {
-    return { unknown: `The target service ${service} is not serving its latest revision.` };
-  }
-  return { provider: 'cloudrun', providerProjectId: context.gcpProjectId, providerEnvironmentId: context.region, serviceId: binding.serviceId, resourceUid: value.uid, url: value.uri };
+  if (!value.uri || !value.uid) return { unknown: `Cloud Run could not verify the native identity and HTTPS endpoint for ${service}.` };
+  const latestRevisionReady = value.terminalCondition?.state === 'CONDITION_SUCCEEDED'
+    && Boolean(value.latestReadyRevision) && value.latestReadyRevision === value.latestCreatedRevision;
+  return { latestRevisionReady, provider: 'cloudrun', providerProjectId: context.gcpProjectId, providerEnvironmentId: context.region, serviceId: binding.serviceId, resourceUid: value.uid, url: value.uri };
 });
 
 export function engineSecretKeys(spec: ProjectSpec, environmentName: string): string[] {

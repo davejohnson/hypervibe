@@ -245,9 +245,16 @@ If a handoff apply already started, run the same target handoff plan. Review
 and apply each step. Hypervibe verifies the original Railway attachment and
 Worker and, if needed, restores the same proxied CNAME to Railway before
 cancelling the transfer. The Worker continues forwarding to the Google target
-throughout. Plan the target repair normally after cancellation. Once Railway
-release has been requested, keep the original `edgeDomain` and continue the
-handoff after verifying the target.
+throughout. Plan the target repair normally after cancellation.
+
+Once Railway release has been requested, keep the target's original
+`edgeDomain` and review the handoff plan again. After Railway confirms the
+attachment is gone, Hypervibe can verify the same native Google service,
+Worker and DNS, remove the obsolete Railway verification records and finish
+transferring ownership even if the app is unhealthy. Use `hv_status` to check
+the app and the ordinary target infrastructure plan for repairs. Verify a
+healthy public response before retiring the source. An unknown attachment or
+changed service identity keeps the transfer pending.
 
 To show the maintenance page again, change `page` to `"active"` while keeping
 application maintenance enabled and the target declared, then plan and apply.

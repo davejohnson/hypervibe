@@ -33,11 +33,11 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   const scope = { project, spec: saved.spec, specRevision: saved.revision, environmentName: to };
   const edge = await publicEdgeStatus(ctx, scope);
   const targetOwns = handoff.success && handoff.data.sourceId === source.id && handoff.data.sourceEnvironment === from
-    && released?.targetId === target.id && released.hostname === handoff.data.hostname && edge?.state === 'serving';
+    && released?.targetId === target.id && released.hostname === handoff.data.hostname && (edge?.state === 'serving' || edge?.state === 'unverified' && edge.owner === 'target');
   const sourceOwns = !targetOwns && Boolean(bindings.domainDns?.providerDomainId && bindings.domainDns.name);
   const domain = targetOwns ? handoff.data.hostname : bindings.domainDns?.name ?? old.domain;
   const recorded = parseEnvironmentMaintenanceBinding(source)?.edge;
-  let serving = targetOwns ? to : undefined;
+  let serving = targetOwns && edge?.state === 'serving' ? to : undefined;
   if (sourceOwns && old.domainTarget?.environment === to && domain && recorded?.hostname === domain && recorded.origin && recorded.targetFingerprint) {
     serving = await verifyRoute(scope, target, { ...recorded, origin: recorded.origin, targetFingerprint: recorded.targetFingerprint },
       { hostname: domain, service: old.domainTarget.service, fromEnvironment: from }).then(() => to, () => undefined);
@@ -48,6 +48,7 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   const blockers: string[] = [];
   const unknown: string[] = [];
   if (sourceOwns) blockers.push('The source still owns the hostname. Complete the domain handoff.');
+  else if (targetOwns && !serving) unknown.push('The target owns this hostname. Verify application health before retiring the source.');
   else if (!targetOwns) unknown.push('Verify the exact source release, target route, DNS and public response.');
   const connection = await ctx.adapterFactory.getProviderAdapter('railway', project, undefined, { environment: source, hosting: old.hosting });
   const adapter = connection.success && connection.adapter?.name === 'railway' ? connection.adapter : undefined;

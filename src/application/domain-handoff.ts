@@ -11,7 +11,7 @@ import { supportsEdgeTraffic, supportsWorkloadMaintenance } from '../domain/port
 import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 import { observedDomainService, supportsCustomDomainDetach, supportsScopedCustomDomainRead } from '../domain/services/domain-attach-policy.js';
 import { normalizeProviderDnsRecord } from '../domain/services/domain-dns-records.js';
-import { observeEngineDomainOrigin } from '../domain/services/domain-target.service.js';
+import { observeEngineDomainIdentity, observeEngineTargetHealth, type EngineDomainIdentity } from '../domain/services/domain-target.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
@@ -19,6 +19,7 @@ import { observeEdgeDomainDns, prepareDnsEnginePlan, verifyHandoffDnsPayload, ty
 import { persistDnsPlanRun, type SavedDnsPlan } from './dns-hosting.js';
 
 interface Params { project: Project; spec: ProjectSpec; environmentName: string; specRevision: number }
+type Route = NonNullable<ProjectSpec['environments'][string]['edgeDomain']>;
 type Dns = Awaited<ReturnType<typeof observeEdgeDomainDns>>;
 const stop = (message: string): never => { throw new DomainHandoffBlocked(message); };
 const blocked = (error: unknown) => ({ blocked: [error instanceof DomainHandoffBlocked || typeof error === 'string' ? String(error instanceof Error ? error.message : error)
@@ -31,20 +32,32 @@ async function verifyWorker(edge: HandoffReview['edge']) {
   if (live.state !== 'active' || !live.markerVerified) stop('The public hostname does not return the verified marker for this exact Worker and destination.');
 }
 
-export async function verifyRoute(params: Params, target: Environment, edge: HandoffReview['edge'],
-  route = params.spec.environments[target.name]?.edgeDomain) {
+async function verifyRouteOwner(params: Params, target: Environment, edge: HandoffReview['edge'], route: Route) {
   const spec = params.spec.environments[target.name]!;
-  if (!route || edge.hostname !== route.hostname) return stop('The recorded Worker must match the target hostname.');
-  const observed = await observeEngineDomainOrigin(params.project, target, spec, route.hostname, route.service);
-  if (!observed.target || observed.target.targetFingerprint !== edge.targetFingerprint || observed.target.origin !== edge.origin) {
-    stop('The exact target web service or its provider HTTPS endpoint has changed or is unavailable.');
+  if (edge.hostname !== route.hostname) return stop('The recorded Worker must match the target hostname.');
+  const identity = await observeEngineDomainIdentity(params.project, target, spec, route.hostname, route.service);
+  if ('unknown' in identity || identity.target.targetFingerprint !== edge.targetFingerprint || identity.target.origin !== edge.origin) {
+    return stop('The exact target web service or its provider HTTPS endpoint has changed or is unavailable.');
   }
   await verifyWorker(edge);
-  const url = new URL(spec.services[route.service]!.healthCheckPath ?? '/', `https://${route.hostname}`);
+  return identity;
+}
+
+async function verifyApplication(params: Params, target: Environment, route: Route, identity: EngineDomainIdentity) {
+  const path = params.spec.environments[target.name]!.services[route.service]!.healthCheckPath ?? '/';
+  const native = await observeEngineTargetHealth(identity, path);
+  if (native.state !== 'ready') return stop(native.reason ?? 'The target web service is unhealthy.');
+  const url = new URL(path, `https://${route.hostname}`);
   if (url.origin !== `https://${route.hostname}` || url.hash) stop('The public health check must stay on the reviewed HTTPS hostname.');
   const response = await fetch(url, { redirect: 'manual', headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(10_000) });
   await response.body?.cancel();
   if (response.status < 200 || response.status >= 400) stop('The public hostname must return a healthy application response or redirect through the verified Worker.');
+}
+
+export async function verifyRoute(params: Params, target: Environment, edge: HandoffReview['edge'],
+  route = params.spec.environments[target.name]?.edgeDomain) {
+  if (!route) return stop('The target route is unknown.');
+  await verifyApplication(params, target, route, await verifyRouteOwner(params, target, edge, route));
 }
 
 async function inspect(ctx: CommandContext, params: Params, observation: 'ownership' | 'serving' = 'ownership') {
@@ -62,13 +75,13 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
     const review = handoffReviewSchema.parse(completed);
     if (review.projectId !== params.project.id || review.targetId !== target.id || review.targetEnvironment !== target.name
       || review.sourceEnvironment !== fromEnvironment || review.hostname !== hostname || review.targetService !== service) return stop('The target intent differs from its durable hostname ownership.');
-    await verifyRoute(params, target, review.edge);
+    const identity = await verifyRouteOwner(params, target, review.edge, routeIntent);
     const dns = await observeEdgeDomainDns(ctx, params.project, target, hostname, true, undefined, observation);
     if (dns.connectionId !== review.dnsConnectionId || !isDeepStrictEqual(dns.zone, review.zone) || dns.traffic.id !== review.recordId
       || dns.traffic.address !== review.recordAddress || dns.traffic.value !== new URL(review.edge.origin).hostname || dns.verification.length || dns.pending) {
       return stop('The transferred DNS record or its saved ownership no longer matches the target.');
     }
-    return { status: 'owned' as const, review, target };
+    return { status: 'owned' as const, review, target, identity };
   }
   const source = ctx.repos.environments.findByProjectAndName(params.project.id, fromEnvironment);
   const sourceSpec = params.spec.environments[fromEnvironment];
@@ -90,8 +103,6 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
     return stop('The source must have a completed, verified forwarding route before ownership can move.');
   }
   const route = { ...edge, origin: edge.origin, targetFingerprint: edge.targetFingerprint };
-  if (cancelling) await verifyWorker(route);
-  else await verifyRoute(params, target, route);
   const bindings = parseHostingBindings(source);
   const attachment = bindings.domainDns;
   if (!bindings.provider || bindings.provider !== sourceSpec.hosting.provider || !bindings.projectId || !bindings.environmentId
@@ -159,15 +170,22 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
     return stop('The source or destination changed during the reviewed handoff. Preserve both ownership receipts.');
   }
   if (cancelling) {
+    await verifyWorker(route);
     if (!sourceHost || sourceHost === directHost || sourceHost === hostname) return stop('The source attachment must identify its own distinct CNAME before cancelling the transfer.');
     return { status: 'cancelling' as const, review, target, source, sourceSpec, dns, sourceHost };
+  }
+  if (owners.length) await verifyRoute(params, target, route, routeIntent);
+  else {
+    if (!started || !incoming) return stop('Both environments must still record the reviewed transfer after the source release.');
+    // Only DNS proof cleanup and local ownership transfer remain. Neither redirects traffic or releases a hosting attachment.
+    await verifyRouteOwner(params, target, route, routeIntent);
   }
   return { status: owners.length ? 'attached' as const : 'released' as const, review, target, source, sourceSpec, dns, adapter: active.adapter };
 }
 
 export type PublicEdgeStatus =
   | { state: 'awaiting_handoff'; hostname: string; service: string }
-  | { state: 'unverified'; reason: string; publicUrl?: string; nativeOrigin?: string; service?: string }
+  | { state: 'unverified'; owner?: 'target'; reason: string; publicUrl?: string; nativeOrigin?: string; service?: string }
   | { state: 'serving'; publicUrl: string; nativeOrigin: string; service: string };
 
 /** Only live provider, DNS and HTTP reads for a recorded transfer. A desired route alone is reported as pending. */
@@ -181,7 +199,15 @@ export async function publicEdgeStatus(ctx: CommandContext, params: Params): Pro
   const endpoint = ownedEdgeEndpoint(target);
   if (!endpoint || !desired) return { state: 'unverified', ...endpoint, reason: 'The recorded public route differs from current intent.' };
   try {
-    if ((await inspect(ctx, params, 'serving')).status === 'owned') return { state: 'serving', ...endpoint };
+    const observed = await inspect(ctx, params, 'serving');
+    if (observed.status === 'owned') {
+      try { await verifyApplication(params, target, desired, observed.identity); }
+      catch (error) {
+        return { state: 'unverified', owner: 'target', ...endpoint, reason: error instanceof DomainHandoffBlocked
+          ? error.message : 'The application health check did not complete.' };
+      }
+      return { state: 'serving', ...endpoint };
+    }
   } catch (error) { return { state: 'unverified', ...endpoint, reason: blocked(error).blocked[0]! }; }
   return { state: 'unverified', ...endpoint, reason: 'The target has no fully verified public route.' };
 }
@@ -222,6 +248,7 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params): Pr
   try {
     const observed = await inspect(ctx, params);
     const { review, target } = observed;
+    if (observed.status === 'owned') await verifyApplication(params, target, params.spec.environments[target.name]!.edgeDomain!, observed.identity);
     const dnsStage = dnsStageFor(observed);
     if (observed.status !== 'owned' && dnsStage) {
       const { stage } = dnsStage;
@@ -302,7 +329,7 @@ async function runStep(ctx: CommandContext, params: Params, step: HandoffStep, r
     const receipt = await observed.adapter.detachCustomDomain({ projectId: review.providerProjectId, environmentId: review.providerEnvironmentId,
       serviceId: review.sourceServiceId, customDomainId: review.attachmentId, domain: review.hostname });
     if (!receipt.success || (await inspect(ctx, params)).status !== 'released') return stop('The source has not confirmed release of the exact attachment. The forwarding route and recovery receipt remain in place.');
-    return { success: true, message: 'The exact source attachment is gone. The target still serves the hostname. Plan again for DNS verification cleanup and ownership transfer.' };
+    return { success: true, message: 'The exact source attachment is gone. The Worker points to the reviewed target. Plan again for DNS verification cleanup and ownership transfer.' };
   }
   if (step !== 'claim' || observed.status !== 'released' || observed.dns.verification.length) return stop('Confirm source absence and finish the reviewed verification-record cleanup before transferring ownership.');
   const sourceBindings = parseHostingBindings(source);
@@ -312,8 +339,8 @@ async function runStep(ctx: CommandContext, params: Params, step: HandoffStep, r
     edgeDomainReleased: { hostname: review.hostname, targetId: target.id, sourceService: review.sourceService } };
   const targetNext = { ...target.platformBindings, domainHandoffIncoming: undefined, edgeDomain: review, 'dnsEngine_edge-domain': source.platformBindings.dnsEngine };
   saveBoth(ctx, source, target, sourceNext, targetNext);
-  if ((await inspect(ctx, params)).status !== 'owned') return stop('The saved ownership needs public verification. Re-run the target handoff plan.');
-  return { success: true, message: `${target.name} owns and serves ${review.hostname}. Remove the obsolete source hostname, DNS and maintenance intent before reviewing source retirement.` };
+  if ((await inspect(ctx, params)).status !== 'owned') return stop('The saved ownership needs DNS and route verification. Re-run the target handoff plan.');
+  return { success: true, message: `${target.name} owns ${review.hostname}. Check target health with hv_status and repair the app as needed before reviewing source retirement.` };
 }
 
 export async function applyDomainHandoff(ctx: CommandContext, params: Params & { planId: string; confirmActions: string[] }) {
