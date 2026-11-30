@@ -17,7 +17,7 @@ import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domai
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
 import { finalCopyReceipt, forwardedCutover, migrationCutoverReadiness, protectForwardingTarget, reviewCutover, targetWriteRecovery, verifiedFinalCopy,
-  type CutoverBackupReview, type FinalCopyReceipt } from './migration-cutover-readiness.js';
+  type FinalCopyReceipt } from './migration-cutover-readiness.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import { observeDomainTarget } from '../domain/services/domain-target.service.js';
 import { migrationVersionReceiptSchema, type MigrationSourceInventory } from '../domain/plan/migration-version.contract.js';
@@ -281,7 +281,6 @@ interface MigrateParams {
    */
   cutover?: boolean;
   confirmCutover?: boolean;
-  backupReviewId?: string;
   sourceDirectory?: string;
 }
 
@@ -546,7 +545,7 @@ async function runMigration(ctx: CommandContext, params: MigrateParams, lease: M
   const needsSourceValue = !!sourceSpec.database || buckets.length > 0;
   if (params.cutover) {
     if (!completedCopy) return { status: 'blocked', message: `Migrate ${params.from} to ${params.to} and check the app there before the cutover.` };
-    return cutoverEnvironment(ctx, params, lease, needsSourceValue);
+    return cutoverEnvironment(ctx, params, lease, needsSourceValue, sourcePlanApproval);
   }
 
   if (params.verifyOnly) {
@@ -696,11 +695,7 @@ async function runMigration(ctx: CommandContext, params: MigrateParams, lease: M
       const checked = compareMigrationBucket(bucket.name, result);
       if (checked.blocked !== undefined) return { status: 'blocked', message: checked.blocked };
       if (!checked.match) return { status: 'blocked', message: `The copied files in ${bucket.name} do not match the source.`, details: checked };
-      const earlier = previousCopy?.storage?.find(item => item.name === bucket.name && item.match
-        && item.downloadVerifiedFor === bucket.identity && (item.files > 0 || checked.files === 0));
-      const firstVerifiedAt = (earlier && (earlier.firstVerifiedAt ?? previousCopy?.copiedAt)) ?? new Date().toISOString();
-      storage.push({ name: bucket.name, files: checked.files, bytes: checked.bytes, match: true, downloadVerifiedFor: bucket.identity,
-        ...(targetSpec.storage?.[bucket.name]?.automatedBackups && { firstVerifiedAt }) });
+      storage.push({ name: bucket.name, files: checked.files, bytes: checked.bytes, match: true, downloadVerifiedFor: bucket.identity });
     }
 
     const current = environment();
@@ -897,7 +892,8 @@ function saveFinalCopy(ctx: CommandContext, destination: Environment, finalCopy:
  * then its existing domain forwards to the target. The source's resources and
  * DNS stay in place. Recovery after target writes needs the newer data.
  */
-async function cutoverEnvironment(ctx: CommandContext, params: MigrateParams, lease: MigrationTargetLease, needsSourceValue: boolean): Promise<MigrateResult> {
+async function cutoverEnvironment(ctx: CommandContext, params: MigrateParams, lease: MigrationTargetLease, needsSourceValue: boolean,
+  sourcePlanApproval: boolean): Promise<MigrateResult> {
   const store = new SpecStore();
   const { spec, revision } = store.get(params.project)!;
   const source = spec.environments[params.from]!;
@@ -933,13 +929,7 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrateParams, le
     return { status: 'blocked', message: `Set ${Object.keys(retarget).join(', ')} on ${params.to} to ${sourceOrigin} before the cutover, apply those settings, and promote the verified release from ${target.deploy.promoteFrom}. Changing the target settings requires a new promotion. Review the cutover again when that release is running.` };
   }
   const routed = source.domainTarget?.environment === params.to && source.maintenance?.page === 'off';
-  const approvedBackupReviewId = params.confirmCutover && params.backupReviewId === readiness.backupReview?.id ? params.backupReviewId : undefined;
-  const moveTraffic = async (destination: Environment, receipt: FinalCopyReceipt, backups?: CutoverBackupReview): Promise<MigrateResult> => {
-    if (backups && receipt.backupReviewId !== backups.id) {
-      if (approvedBackupReviewId !== backups.id) return reviewCutover(params.from, params.to, domain, web, backups);
-      if (!saveFinalCopy(ctx, destination, { ...receipt, backupReviewId: backups.id })) return { status: 'blocked',
-        message: 'The verified final copy changed before traffic moved. Keep the source paused and review the current cutover again.' };
-    }
+  const moveTraffic = async (): Promise<MigrateResult> => {
     const routeRevision = routed ? revision : store.merge(params.project, { environments: { [params.from]: {
       domainTarget: { environment: params.to, service: web }, maintenance: { enabled: true, mode: 'application', page: 'off' },
     } } }).revision;
@@ -955,15 +945,17 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrateParams, le
       message: `Forwarding ${domain} to ${params.to} has not been verified. Keep the source paused and check the current route before another move. ${observed.problems.join(' ')}`.trim() };
   };
   const saved = verifiedFinalCopy(environment(params.from), initialDestination, domain, web, readiness.pauseFingerprint);
-  if (saved) return moveTraffic(initialDestination, saved, readiness.backupReview);
+  if (saved) {
+    if (params.confirmCutover || (routed && sourcePlanApproval)) return moveTraffic();
+    return reviewCutover(params.from, params.to, domain, web);
+  }
   if (routed) return { status: 'blocked', message: `Traffic to ${params.to} needs a verified final copy made during the current source pause. Keep the source paused. Reconcile any writes accepted on the target before reviewing a new final copy under the maintenance page.` };
-  const reviewBeforeCopy = (backups?: CutoverBackupReview, paused = false) => reviewCutover(params.from, params.to, domain, web, backups, [
-    paused ? `Keep ${params.from} paused behind its maintenance page while making the final copy.`
+  if (!params.confirmCutover) return reviewCutover(params.from, params.to, domain, web, [
+    readiness.pauseFingerprint ? `Keep ${params.from} paused behind its maintenance page while making the final copy.`
       : `Pause ${params.from} so ${domain} shows a maintenance page (HTTP 503) and its web and worker services are suspended. Let running jobs and uploads finish first.`,
     `Copy the ${params.from} database and files to ${params.to} again, replacing the earlier copy, and verify every table and file.${needsSourceValue ? ` ${TRANSFER_SECRET_NOTICE}` : ''}`,
     ...(Object.keys(retarget).length ? [`Set ${Object.keys(retarget).join(', ')} on ${params.to} to ${sourceOrigin}, so links and logins use ${domain}.`] : []),
   ]);
-  if (!params.confirmCutover || readiness.backupReview?.id !== approvedBackupReviewId) return reviewBeforeCopy(readiness.backupReview, !!readiness.pauseFingerprint);
   // 1. Pause the source so nothing writes during the final copy.
   let pauseRevision = revision;
   if (!(source.maintenance?.enabled && source.maintenance.mode === 'application')) {
@@ -980,7 +972,6 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrateParams, le
     status: 'blocked', message: [`The final copy requires a verified pause for ${domain} and every source workload.`, ...pausedReadiness.problems].join(' '),
   };
   if (store.get(params.project)?.revision !== pausedRevision) return { status: 'blocked', message: 'The cutover configuration changed during the pause check. Review the current cutover again.' };
-  if (pausedReadiness.backupReview && pausedReadiness.backupReview.id !== approvedBackupReviewId) return reviewBeforeCopy(pausedReadiness.backupReview, true);
   const previousAttempt = (environment(params.to).platformBindings.engine as EngineBinding)?.migration?.copyAttempt?.id;
   // 2. Point the target at the source domain (released with the copy), copy again and prove it matches.
   if (Object.keys(retarget).length) store.merge(params.project, { environments: { [params.to]: { envVars: retarget } } });
@@ -1005,10 +996,10 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrateParams, le
   if (finalReadiness.problems.length) return { status: 'blocked', message: finalReadiness.problems.join(' ') };
   if (store.get(params.project)?.revision !== current.revision) return { status: 'blocked', message: 'The cutover configuration changed before traffic moved. Review the current cutover again.' };
   const destination = environment(params.to);
-  const receipt = finalCopyReceipt(environment(params.from), destination, domain, web, finalReadiness.pauseFingerprint, approvedBackupReviewId);
+  const receipt = finalCopyReceipt(environment(params.from), destination, domain, web, finalReadiness.pauseFingerprint);
   if (!receipt || receipt.copyAttemptId === previousAttempt || receipt.pauseFingerprint !== pausedReadiness.pauseFingerprint
     || !saveFinalCopy(ctx, destination, receipt)) return { status: 'blocked', message: 'The final copy or source pause changed before traffic moved. Keep the source paused and verify the current copy.' };
-  const observed = await moveTraffic(destination, receipt, finalReadiness.backupReview);
+  const observed = await moveTraffic();
   return observed.status === 'cut_over' && copied.database ? { ...observed, database: copied.database } : observed;
 }
 

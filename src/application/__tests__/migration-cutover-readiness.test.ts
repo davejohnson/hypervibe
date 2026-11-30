@@ -12,7 +12,7 @@ import * as engine from '../infrastructure-engine.js';
 import * as launch from '../launch.js';
 import { migrateEnvironment } from '../migrate.js';
 import * as domainTarget from '../../domain/services/domain-target.service.js';
-import * as backupEvidence from '../migration-database-backups.js';
+import * as transfer from '../migration-transfer-gcp.js';
 import * as bucketEvidence from '../cloud-bucket-backups.js';
 import { selectMigrationBuckets } from '../migration-storage.js';
 
@@ -69,99 +69,69 @@ const routeProof: Partial<PlanAction> = { id: 'maintenance:production:traffic', 
   metadata: { hostname: domain, targetEnvironment: 'gcp', targetService: 'web', operation: 'maintenanceEdgeRoute' } };
 
 const dailyDatabase = { backups: { mode: 'daily' }, database: { provider: 'railway' } };
-const nativeDatabase = { database: { provider: 'cloudsql', automatedBackups: true } };
-
-it('describes the narrower protection in the review when the destination database has backups enabled', async () => {
-  const f = fixture({ ...dailyDatabase, storage: { archive: {
-    provider: 'railway', type: 'bucket', purpose: 'backup', region: 'sjc', injectInto: [],
-  } } }, { database: { provider: 'cloudsql' } });
-  const observed = vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(true);
+it('offers cutover from daily Railway backups without requiring Cloud SQL backups', async () => {
+  const f = fixture(dailyDatabase, { database: { provider: 'cloudsql' } });
   f.actions(domainProof);
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringContaining('database.automatedBackups') });
-  expect(observed).not.toHaveBeenCalled();
-  new SpecStore().merge(f.project, { environments: { gcp: { database: { automatedBackups: true } } } });
-  const result = await f.migrate({ cutover: true });
-  expect(result).toMatchObject({ status: 'needs_cutover_approval', steps: expect.arrayContaining([
-    expect.stringMatching(/Google Cloud.*PostgreSQL.*independent.*restore tests/i),
-  ]) });
-  expect(observed).toHaveBeenCalledWith(f.project, expect.objectContaining({ id: f.target.id }), f.spec().environments.gcp);
+  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });
   expect(f.apply).not.toHaveBeenCalled();
 });
 
-it.each([{}, { maintenance: { enabled: true, mode: 'application', page: 'active' } }, desiredRoute])(
-  'requires fresh backup evidence before pausing or resuming traffic %#', async stage => {
-    const f = fixture({ ...dailyDatabase, ...stage }, nativeDatabase);
-    vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(false);
-    f.actions(domainProof, { ...routeProof, type: 'update' });
-    const before = f.spec();
-    expect(await f.migrate({ cutover: true, confirmCutover: true })).toMatchObject({
-      status: 'blocked', message: expect.stringMatching(/could not confirm.*automated backups/i) });
-    expect(f.spec()).toEqual(before);
-    expect(f.apply).not.toHaveBeenCalled();
-  });
-
-it('preserves the staging gate when cloud backups are confirmed', async () => {
-  const f = fixture({ ...dailyDatabase, deploy: promotion }, nativeDatabase);
-  vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(true);
-  f.actions(domainProof);
-  const result = await f.migrate({ cutover: true, confirmCutover: true });
-  expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/promotion.*staging/i) });
-  expect(result).not.toMatchObject({ message: expect.stringMatching(/backup/i) });
-  expect(f.apply).not.toHaveBeenCalled();
-});
-
-it('does not substitute an unrelated database for source file protection', async () => {
-  const f = fixture({ backups: { mode: 'daily' } }, nativeDatabase);
-  vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(true);
-  f.actions(domainProof);
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/daily backup/i) });
-});
-
-it.each(['copied', 'retained'])('preserves the independent backup requirement for a %s document bucket', async state => {
-  const copied = state === 'copied';
-  const storage = (provider: string) => ({ documents: { provider, type: 'bucket', region: provider === 'railway' ? 'sjc' : 'us-central1', injectInto: [] } });
-  const f = fixture({ ...dailyDatabase, ...(copied ? { storage: storage('railway') } : {}) },
-    { ...nativeDatabase, ...(copied ? { storage: storage('gcs') } : {}) });
+it('keeps retained resources outside the current application copy', async () => {
+  const f = fixture(dailyDatabase, { database: { provider: 'cloudsql' } });
   const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
-  const boundSource = f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: {
-    documents: { provider: 'railway', externalId: 'documents-id', instanceScope: { projectId: 'railway-project' } },
-  } })!;
-  if (copied) {
-    const spec = f.spec().environments;
-    const { buckets } = selectMigrationBuckets(spec.production!, spec.gcp!, boundSource, 'fixture', 'gcp');
-    const binding = f.target.platformBindings.engine as engine.EngineBinding;
-    f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...binding, storage: ['documents'],
-      migration: { ...binding.migration, storage: [{ name: 'documents', files: 1, bytes: 10, match: true, downloadVerifiedFor: buckets![0]!.identity }] } } });
+  f.ctx.repos.environments.updatePlatformBindings(source.id, {
+    previousDatabase: { provider: 'railway', externalId: 'old-id', engine: 'postgres', name: 'previous', providerScope: { projectId: 'railway-project' } },
+    storage: { previousFiles: { provider: 'railway', externalId: 'documents-id', instanceScope: { projectId: 'railway-project' } } },
+  });
+  f.actions(domainProof);
+  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });
+  expect(f.apply).not.toHaveBeenCalled();
+});
+
+it.each([
+  { daily: true, declared: true }, { daily: false, declared: true }, { daily: false, declared: false },
+])('keeps the source serving with a web volume (daily $daily, declared $declared)', async ({ daily, declared }) => {
+  const f = fixture({ ...(daily && { backups: { mode: 'daily' } }),
+    services: { web: { ...web.web, ...(declared && { volume: { mountPath: '/uploads' } }) } } });
+  if (!declared) {
+    const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
+    f.ctx.repos.environments.updatePlatformBindings(source.id, { serviceVolumes: { web: {
+      provider: 'railway', state: 'bound', externalId: 'uploads-id',
+      target: { projectId: 'project', environmentId: 'production', serviceId: 'web-id', mountPath: '/uploads' },
+    } } });
   }
-  vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(true);
+  f.actions(domainProof);
+  const before = f.spec();
+  const copy = vi.spyOn(transfer, 'runTransferJob').mockRejectedValue(new Error('Unexpected transfer'));
+  const result = await f.migrate({ cutover: true, confirmCutover: true });
+  expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/volume.*web|web.*volume/i) });
+  expect(f.spec()).toEqual(before);
+  expect(copy).not.toHaveBeenCalled();
+  expect(f.apply).not.toHaveBeenCalled();
+});
+
+it('keeps the web app serving when a removed worker still has a bound volume', async () => {
+  const f = fixture();
+  const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
+  f.ctx.repos.environments.updatePlatformBindings(source.id, { serviceVolumes: { worker: {
+    provider: 'railway', state: 'bound', externalId: 'queue-data',
+    target: { projectId: 'project', environmentId: 'production', serviceId: 'worker-id', mountPath: '/queue' },
+  } } });
   f.actions(domainProof);
   const before = f.spec();
   for (const confirmCutover of [false, true]) {
     expect(await f.migrate({ cutover: true, confirmCutover })).toMatchObject({ status: 'blocked',
-      message: expect.stringMatching(/backup.*bucket documents/i) });
+      message: expect.stringMatching(/volume.*worker|worker.*volume/i) });
   }
   expect(f.spec()).toEqual(before);
   expect(f.apply).not.toHaveBeenCalled();
 });
 
-it('keeps covered service volumes and retained databases in the cutover review', async () => {
-  const f = fixture({ ...dailyDatabase, services: { web: { ...web.web, volume: { mountPath: '/uploads' } } } }, nativeDatabase);
-  const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
-  f.ctx.repos.environments.updatePlatformBindings(source.id, { previousDatabase: {
-    provider: 'railway', externalId: 'old-id', engine: 'postgres', name: 'previous', providerScope: { projectId: 'railway-project' },
-  } });
-  vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(true);
-  f.actions(domainProof);
-  const review = await f.migrate({ cutover: true });
-  expect(review).toMatchObject({ status: 'blocked', message: expect.stringContaining('volume web') });
-  expect(review).toMatchObject({ message: expect.stringContaining('retained database') });
-});
-
-it.each([true, false])('accepts a daily bucket copy in the cutover review, with a database: %s', async database => {
-  const storage = (provider: string) => ({ documents: { provider, type: 'bucket',
-    region: provider === 'railway' ? 'sjc' : 'us-central1', injectInto: [], ...(provider === 'gcs' && { automatedBackups: true }) } });
-  const f = fixture({ backups: { mode: 'daily' }, ...(database ? dailyDatabase : {}), storage: storage('railway') },
-    { ...(database ? nativeDatabase : {}), storage: storage('gcs') });
+it.each([false, true])('offers cutover with verified file copies and no scheduled archive, with bucket backups enabled: %s', async automatedBackups => {
+  const storage = (provider: string, region: string) => ({ documents: { provider, region, type: 'bucket', injectInto: [] } });
+  const sourceStorage = storage('railway', 'sjc');
+  const targetStorage = { documents: { ...storage('gcs', 'us-central1').documents, ...(automatedBackups && { automatedBackups: true }) } };
+  const f = fixture({ ...dailyDatabase, storage: sourceStorage }, { database: { provider: 'cloudsql' }, storage: targetStorage });
   const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
   const boundSource = f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: {
     documents: { provider: 'railway', externalId: 'documents-id', instanceScope: { projectId: 'railway-project' } },
@@ -171,40 +141,31 @@ it.each([true, false])('accepts a daily bucket copy in the cutover review, with 
   const binding = f.target.platformBindings.engine as engine.EngineBinding;
   f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...binding, storage: ['documents'],
     migration: { ...binding.migration, storage: [{ name: 'documents', files: 1, bytes: 10, match: true, downloadVerifiedFor: buckets![0]!.identity }] } } });
-  vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(database);
   const read = vi.spyOn(bucketEvidence, 'observeCloudBucketBackup').mockResolvedValue(undefined);
   f.actions(domainProof);
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/bucket documents/i) });
-  read.mockResolvedValue({ source: 'documents-identity', archive: 'archive-identity', latestAt: '2026-10-31T23:59:59.000Z' });
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/bucket documents/i) });
-  read.mockResolvedValue({ source: 'documents-identity', archive: 'archive-identity', latestAt: new Date().toISOString() });
-  const review = await f.migrate({ cutover: true });
-  expect(review).toMatchObject({ status: 'needs_cutover_approval', steps: expect.arrayContaining([expect.stringMatching(/documents.*daily|daily.*documents/i)]) });
-  expect(read).toHaveBeenCalledWith(f.project, expect.objectContaining({ id: f.target.id }), spec.gcp, 'documents');
-  read.mockResolvedValue({ source: 'documents-identity', archive: 'new-archive-identity', latestAt: new Date().toISOString() });
-  expect((await f.migrate({ cutover: true }) as { backupReviewId?: string }).backupReviewId).not.toBe((review as { backupReviewId?: string }).backupReviewId);
+  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });
+  expect(read).not.toHaveBeenCalled();
   expect(f.apply).not.toHaveBeenCalled();
 });
 
 it.each([{}, { maintenance: { enabled: true, mode: 'application', page: 'active' } }, desiredRoute])(
-  'keeps daily recovery and staging promotion checks ahead of new or resumed cutover %#', async (stage) => {
+  'enforces staging promotion before a new or resumed cutover %#', async (stage) => {
     const f = fixture({ ...protectedSource, ...stage });
     f.actions(domainProof, { ...routeProof, type: 'update' });
     const before = f.spec();
     const result = await f.migrate({ cutover: true, confirmCutover: true });
-    expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/daily backup/i) });
-    expect(result).toMatchObject({ message: expect.stringMatching(/promot.*staging/i) });
+    expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/promot.*staging/i) });
     expect(f.spec()).toEqual(before);
     expect(f.apply).not.toHaveBeenCalled();
   });
 
-it('recognizes verified existing target traffic and reports missing protection without operations', async () => {
+it('recognizes verified existing target traffic and reports the staging policy without operations', async () => {
   const f = fixture({ ...protectedSource, ...desiredRoute });
   f.actions(routeProof);
   const before = f.spec();
   const result = await f.migrate({ cutover: true, confirmCutover: true });
   expect(result).toMatchObject({ status: 'cut_over', message: expect.stringMatching(/already.*gcp/i) });
-  expect(result).toMatchObject({ message: expect.stringMatching(/daily backup/i) });
+  expect(result).toMatchObject({ message: expect.stringMatching(/promot.*staging/i) });
   expect(result).toMatchObject({ message: expect.stringMatching(/target writes|writes accepted/i) });
   expect(f.spec()).toEqual(before);
   expect(f.apply).not.toHaveBeenCalled();
@@ -254,11 +215,10 @@ it('allows a temporary target rehearsal while production protections are pending
   expect(PlanService.prototype.plan).not.toHaveBeenCalled();
 });
 
-it('rejects unsupported guarantees even if the target copies both policy declarations', async () => {
+it('rejects an unsupported staging guarantee even if the target copies the policy declarations', async () => {
   const f = fixture(protectedSource, protectedSource);
   const result = await f.migrate({ cutover: true });
-  expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/engine.*daily backups/i) });
-  expect(result).toMatchObject({ message: expect.stringMatching(/engine.*promotion.*staging/i) });
+  expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/engine.*promotion.*staging/i) });
 });
 
 it.each([{ domain: undefined }, { domain: 'https://app.example.com/other' }, { domainProxy: false }])(
@@ -327,7 +287,7 @@ it('records a final-copy receipt through the normal stateless cutover and preser
   expect(migration.finalCopy).toMatchObject({ sourceEnvironmentId: source.id, targetEnvironmentId: f.target.id,
     domain, targetService: 'web', copyAttemptId: migration.copyAttempt!.id, copiedAt: migration.copiedAt });
   forwarded = false;
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'cut_over' });
+  expect(await f.migrate({ cutover: true, confirmCutover: true })).toMatchObject({ status: 'cut_over' });
   forwarded = false;
   f.ctx.repos.environments.updatePlatformBindings(source.id, { maintenance: { ...binding, updatedAt: '2026-11-02T00:00:00.000Z' } });
   expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/current source pause/) });

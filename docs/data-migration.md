@@ -36,24 +36,21 @@ live: the final cutover, a repeat copy over a verified one, an interrupted
 copy, a source and target on different PostgreSQL versions, and a database or
 bucket of any real size.
 
-When the Railway source has a daily backup policy, a new destination database
-requests `database.automatedBackups: true`. For a previously prepared
-destination, set that field in its spec and review its infrastructure plan.
-Before pausing Railway and again before moving traffic, Hypervibe checks the
-backup setting on the actual destination Cloud SQL instance and the identity
-of its PostgreSQL database. For that database, the
-cutover approval explains that Cloud SQL will back it up without an independent
-Hypervibe copy or restore tests. A new target proposes daily backups for
-application buckets covered on Railway. For an existing target, set
-`storage.<name>.automatedBackups: true` and review `hv_plan scope="backups"`.
-Cutover requires an active daily backup with a completed copy from the past
-24 hours for each protected bucket. Keep the Railway archive for its earlier
-recovery points. Service volumes and retained databases still need their own
-coverage. The source's verified staging release requirement still applies.
+Review the maintenance window with `hv_migrate cutover=true`. After approval,
+pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies the Railway
+workloads are paused, copies the database and files again, and checks that
+they match before forwarding the hostname to Google Cloud. Any required
+staging promotion still applies. The guided copy covers PostgreSQL and application
+buckets. A Railway service with a mounted data volume needs its files moved
+separately before cutover.
 
-When the cutover review includes a `backupReviewId`, return it with
-`confirmCutover: true` after the user approves the displayed steps. A resumed
-traffic move can reuse the accepted review while its backup terms match.
+Ongoing backups run independently of the move. When Railway has a daily policy,
+a new Google Cloud target requests backups for its database and application
+buckets. An existing target keeps its settings. Review
+`database.automatedBackups` in its infrastructure plan and
+`storage.<name>.automatedBackups` for each application bucket with
+`hv_plan scope="backups"`. Check recovery points with `hv_status`.
+Keep the Railway archive for its earlier recovery points.
 
 The database is exported inside Railway by a temporary task and uploaded to the
 Google Cloud project's bucket; a temporary Cloud Run job downloads it and

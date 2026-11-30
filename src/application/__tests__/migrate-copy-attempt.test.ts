@@ -12,15 +12,14 @@ import { PlanService } from '../../domain/plan/plan.service.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import * as access from '../../domain/services/database-access.service.js';
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { createCommandContext } from '../context.js';
 import * as launch from '../launch.js';
 import * as engine from '../infrastructure-engine.js';
 import * as transfer from '../migration-transfer-gcp.js';
 import { migrateEnvironment } from '../migrate.js';
-import type { CommandEnvelope } from '../results.js';
 import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import * as readiness from '../migration-cutover-readiness.js';
-import * as backupEvidence from '../migration-database-backups.js';
 import * as commands from '../commands.js';
 
 const oldCopiedAt = '2026-11-01T00:00:00.000Z';
@@ -94,9 +93,9 @@ function fixture(kind: 'database' | 'files' | 'both') {
   return { ctx, project, target, current, migrate, releaseCalls };
 }
 
-describe('backup consent at cutover', () => {
-  function cutover() {
-    const f = fixture('database');
+describe('cutover under a verified pause', () => {
+  function cutover(kind: 'database' | 'both' = 'database') {
+    const f = fixture(kind);
     const store = new SpecStore();
     const hostname = 'source.example.com';
     const services = { web: { workloadKind: 'web', public: true } };
@@ -108,7 +107,6 @@ describe('backup consent at cutover', () => {
     const run = (options = {}) => command.execute('hv_migrate', { project: f.project.id, from: 'source', to: 'target', cutover: true, ...options });
     const route = { pending: false, forwarded: false };
     let paused = false;
-    vi.spyOn(backupEvidence, 'observeMigrationDatabaseBackups').mockResolvedValue(true);
     const action = (id: string, operation: string, name: string, metadata: Record<string, string> = {}) => ({
       id: `maintenance:source:${id}`, type: 'noop', verified: true, resource: { kind: 'maintenance', name, provider: 'railway' },
       metadata: { operation, ...metadata },
@@ -137,49 +135,48 @@ describe('backup consent at cutover', () => {
     return { ...f, run, sourceSpec, enableDaily, route, plan, apply };
   }
 
-  function review(envelope: CommandEnvelope) {
-    expect(envelope).toMatchObject({ ok: true, data: { status: 'needs_cutover_approval', backupReviewId: expect.any(String),
-      steps: expect.arrayContaining([expect.stringMatching(/independent.*restore tests/i)]) } });
-    const { backupReviewId } = envelope.data as { backupReviewId: string };
-    expect(envelope.agentInstruction?.message).toContain(backupReviewId);
-    return backupReviewId;
-  }
-
-  it('holds an earlier preview when the source gains daily backups before the pause', async () => {
-    const f = cutover();
+  it('moves traffic after the verified final copy when daily backups are enabled before the pause', async () => {
+    const f = cutover('both');
+    new SpecStore().merge(f.project, { environments: { target: { storage: { files: { automatedBackups: true } } } } });
+    expect(await f.migrate({ refreshData: true, copyData: true })).toMatchObject({ status: 'migrated' });
+    vi.mocked(transfer.runTransferJob).mockClear();
     expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_cutover_approval' } });
+    expect(f.apply).not.toHaveBeenCalled();
     f.enableDaily();
-    const id = review(await f.run({ confirmCutover: true }));
-    expect(review(await f.run({ confirmCutover: true, backupReviewId: 'another review' }))).toBe(id);
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(f.current()).toMatchObject({ copyAttempt: { status: 'complete' }, database: { match: true },
+      storage: [{ name: 'files', files: 2, match: true, downloadVerifiedFor: expect.any(String) }] });
+    expect(f.current().finalCopy).toMatchObject({ copyAttemptId: f.current().copyAttempt!.id });
+    expect(vi.mocked(transfer.runTransferJob).mock.calls.map(([, job]) => job.purpose)).toEqual(['database', 'storage']);
+    expect(f.route.forwarded).toBe(true);
+  });
+
+  it('does not use an older approval that promised backup coverage to start a cutover under the new terms', async () => {
+    const f = cutover();
+    const result = await f.run({ confirmCutover: true, backupReviewId: 'earlier-review' });
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/review.*cutover/i) } });
     expect(f.sourceSpec().maintenance).toBeUndefined();
     expect(f.apply).not.toHaveBeenCalled();
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
-    expect(await f.run({ confirmCutover: true, backupReviewId: id })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
-    expect(f.current().finalCopy).toMatchObject({ backupReviewId: id });
   });
 
-  it('keeps a verified final copy paused when the source gains daily backups during transfer', async () => {
+  it('finishes the verified copy and forwards traffic if the source gains daily backups during transfer', async () => {
     const f = cutover();
     vi.mocked(transfer.runTransferJob).mockImplementationOnce(async () => {
+      expect(f.sourceSpec().maintenance?.page).toBe('active');
+      expect(f.route.forwarded).toBe(false);
       f.enableDaily();
       return successfulDatabase as never;
     });
-    const id = review(await f.run({ confirmCutover: true }));
-    const copy = f.current().finalCopy;
-    expect(copy?.copyAttemptId).toBe(f.current().copyAttempt?.id);
-    expect(f.sourceSpec().maintenance?.page).toBe('active');
-    expect(f.sourceSpec().domainTarget).toBeUndefined();
-    expect(f.route.forwarded).toBe(false);
-    expect(review(await f.run({ confirmCutover: true }))).toBe(id);
-    expect(await f.run({ confirmCutover: true, backupReviewId: id })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(f.current().finalCopy).toMatchObject({ copyAttemptId: f.current().copyAttempt!.id });
     expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
-    expect(f.current().finalCopy).toMatchObject({ ...copy, backupReviewId: id });
+    expect(f.route.forwarded).toBe(true);
   });
 
-  it('continues an approved cutover with the same review when the final copy has to wait', async () => {
+  it('resumes the approved cutover after target infrastructure becomes ready', async () => {
     const f = cutover();
     f.enableDaily();
-    const id = review(await f.run());
     let waiting = true;
     vi.mocked(launch.launchEnvironment).mockImplementation(async (_ctx, params) => {
       if (params.stopAfter === 'infrastructure' && waiting) {
@@ -188,32 +185,84 @@ describe('backup consent at cutover', () => {
       }
       return params.stopAfter ? { status: 'ready', stage: params.stopAfter } as never : { status: 'live', urls: {} } as never;
     });
-    const approved = { confirmCutover: true, backupReviewId: id };
-    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'pending' }, hint: expect.stringContaining('backupReviewId') });
+    const approved = { confirmCutover: true };
+    expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
     expect(await f.run(approved)).toMatchObject({ ok: true, data: { status: 'cut_over' } });
-    expect(f.current().finalCopy).toMatchObject({ backupReviewId: id });
-  });
-
-  it('reviews new backup terms on a pending route and remembers the accepted terms across retries', async () => {
-    const f = cutover();
-    f.route.pending = true;
-    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'pending' } });
-    const attempts = f.apply.mock.calls.length;
-    const copy = f.current().finalCopy;
-    f.enableDaily();
-    const id = review(await f.run());
-    expect(review(await f.run({ confirmCutover: true }))).toBe(id);
-    expect(f.apply).toHaveBeenCalledTimes(attempts);
-    expect(f.current().finalCopy).toEqual(copy);
-    expect(await f.run({ confirmCutover: true, backupReviewId: id })).toMatchObject({ ok: true, data: { status: 'pending' } });
-    expect(f.current().finalCopy).toMatchObject({ ...copy, backupReviewId: id });
-    f.route.pending = false;
-    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'cut_over' } });
     expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
   });
 
-  it('stops a traffic apply when the source gains daily backups while its route is being planned', async () => {
+  it.each([
+    { legacy: false, routeRequested: true }, { legacy: true, routeRequested: true }, { legacy: true, routeRequested: false },
+  ])('reviews and reuses the final copy (legacy $legacy, route requested $routeRequested)', async ({ legacy, routeRequested }) => {
+    const f = cutover(legacy ? 'both' : 'database');
+    if (legacy) {
+      new SpecStore().merge(f.project, { environments: { target: { storage: { files: { automatedBackups: true } } } } });
+      expect(await f.migrate({ refreshData: true, copyData: true })).toMatchObject({ status: 'migrated' });
+      vi.mocked(transfer.runTransferJob).mockClear();
+    }
+    f.route.pending = true;
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'pending' } });
+    const attempts = f.apply.mock.calls.length;
+    if (!routeRequested) {
+      // Older cutovers could wait after recording the final copy but before requesting the route.
+      const store = new SpecStore();
+      const spec = store.get(f.project)!.spec;
+      delete spec.environments.source!.domainTarget;
+      spec.environments.source!.maintenance!.page = 'active';
+      store.replace(f.project, spec);
+    }
+    if (legacy) {
+      const destination = f.ctx.repos.environments.findById(f.target.id)!;
+      const binding = destination.platformBindings.engine as engine.EngineBinding;
+      const migration = binding.migration!;
+      const storage = migration.storage!.map(bucket => ({ ...bucket, firstVerifiedAt: oldCopiedAt }));
+      const finalCopy = { ...migration.finalCopy!, backupReviewId: 'earlier-review',
+        dataFingerprint: canonicalJsonSha256({ database: migration.database, storage }) };
+      f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...binding, migration: { ...migration, storage, finalCopy } } });
+    }
+    const receipt = f.current().finalCopy;
+    f.enableDaily();
+    f.route.pending = false;
+    const legacyInput = legacy ? { backupReviewId: 'earlier-review' } : {};
+    expect(await f.run(legacyInput)).toMatchObject({ ok: true, data: { status: 'needs_cutover_approval' } });
+    expect(f.apply).toHaveBeenCalledTimes(attempts);
+    expect(f.route.forwarded).toBe(false);
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
+    expect(f.current().finalCopy).toEqual(receipt);
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(legacy ? 2 : 1);
+    expect(f.route.forwarded).toBe(true);
+  });
+
+  it('keeps a pending route paused when a new application bucket is missing from the saved final copy', async () => {
+    const f = cutover();
+    f.route.pending = true;
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'pending' } });
+    const receipt = f.current().finalCopy;
+    const applies = f.apply.mock.calls.length;
+    new SpecStore().merge(f.project, { environments: {
+      source: { storage: { uploads: { provider: 's3', type: 'bucket', region: 'us-east-1', injectInto: [] } } },
+      target: { storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } } },
+    } });
+    const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
+    f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: { uploads: {
+      provider: 's3', externalId: 'app-uploads', instanceScope: { accountId: 'fixture', region: 'us-east-1' },
+    } } });
+    const destination = f.ctx.repos.environments.findById(f.target.id)!;
+    const binding = destination.platformBindings.engine as engine.EngineBinding;
+    f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...binding, storage: ['uploads'] } });
+    f.route.pending = false;
+    const incompleteCopy = { ok: false, error: { message: expect.stringMatching(/copy|evidence/i) } };
+    expect(await f.run({ confirmCutover: true })).toMatchObject(incompleteCopy);
+    const preview = await f.run();
+    expect(preview).toMatchObject(incompleteCopy);
+    expect(f.route.forwarded).toBe(false);
+    expect(f.apply).toHaveBeenCalledTimes(applies);
+    expect(f.current().finalCopy).toEqual(receipt);
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires a fresh plan if the source spec changes while planning the route', async () => {
     const f = cutover();
     f.route.pending = true;
     expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'pending' } });
@@ -223,20 +272,20 @@ describe('backup consent at cutover', () => {
       f.enableDaily();
       return { ok: true, data: { planId: 'new-source-plan', actions: [{ id: 'maintenance:source:traffic', type: 'update' }] } };
     });
-    expect(await f.run()).toMatchObject({ ok: false, error: { message: expect.stringMatching(/configuration changed.*traffic/i) } });
-    review(await f.run());
+    expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/configuration changed.*traffic/i) } });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_cutover_approval' } });
     expect(f.apply).toHaveBeenCalledTimes(attempts);
     expect(f.route.forwarded).toBe(false);
   });
 
-  it('reports changed protection after traffic is live without changing the route, data or receipt', async () => {
+  it('observes a live route after a backup setting changes without copying or applying again', async () => {
     const f = cutover();
     expect(await f.run({ confirmCutover: true })).toMatchObject({ ok: true, data: { status: 'cut_over' } });
     const attempts = f.apply.mock.calls.length;
     const launches = vi.mocked(launch.launchEnvironment).mock.calls.length;
     const copy = f.current().finalCopy;
     f.enableDaily();
-    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'cut_over', message: expect.stringMatching(/already forwards.*independent.*restore tests/i) } });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'cut_over', message: expect.stringMatching(/already forwards/i) } });
     expect(f.apply).toHaveBeenCalledTimes(attempts);
     expect(launch.launchEnvironment).toHaveBeenCalledTimes(launches);
     expect(transfer.runTransferJob).toHaveBeenCalledTimes(1);

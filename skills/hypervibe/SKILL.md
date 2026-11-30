@@ -193,15 +193,14 @@ New AWS, Azure and Google Cloud projects use `projectCare` to request native dat
 
 For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
 `database.automatedBackups: true` and review the environment's infrastructure
-plan. If only the database needs protection, a Railway-to-Google cutover can
-accept this setting after checking the actual Cloud SQL database. Explain that
-the destination gets native backups without an independent database copy or
-Hypervibe restore tests. For uploaded files, set `automatedBackups: true` on
-each application storage entry and review `hv_plan scope="backups"`. A
-completed daily copy protects that bucket. Keep the old archive for its
-earlier dates. Volumes and retained databases still need coverage. Preserve required staging
-promotion. When `needs_cutover_approval` returns a `backupReviewId`, pass it
-with `confirmCutover: true` after the user approves those steps.
+plan. For uploaded files, set `automatedBackups: true` on each application
+storage entry and review `hv_plan scope="backups"`. The destination settings
+govern ongoing backups. Keep the source archive for earlier recovery points.
+
+At `needs_cutover_approval`, show the steps and maintenance window. After the
+user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
+the pause and the final copy before forwarding traffic. Scheduled database and
+file backups run independently of cutover. Preserve required staging promotion.
 
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
