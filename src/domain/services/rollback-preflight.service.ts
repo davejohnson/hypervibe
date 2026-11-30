@@ -23,7 +23,7 @@ export async function previewManagedCiRollback(params: {
       || (selected.deploy.trigger ?? 'ci') !== 'ci' || resolveDevOpsSelection(stored.spec)?.ci?.provider !== 'github-actions') {
     throw new Error('Read-only rollback preview requires a reviewed managed GitHub deployment target.');
   }
-  const contract = resolveManagedWorkflowContract({ project, environmentName: environment.name, environmentSpec: selected, environment });
+  const contract = resolveManagedWorkflowContract({ project, environmentName: environment.name, environmentSpec: selected, environment }, 'rollback');
   if (!contract.ok) throw new Error(contract.error);
   const resolved = getGitHubAdapter(repository);
   if ('error' in resolved) throw new Error('A verified repository-scoped GitHub connection is required for rollback preview.');
