@@ -13,7 +13,14 @@ import { providerRegistry } from '../../../domain/registry/provider.registry.js'
  * on the project's resource group only. OpenTofu deploys as this identity.
  */
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+const projectStateAccess = z.object({
+  resourceGroup: z.string().regex(/^hv-state-[a-f0-9]{20}$/), clientId: uuid, principalId: uuid,
+  clientSecret: z.string().min(16), clientSecretExpiresAt: z.string().datetime({ offset: true }),
+}).strict();
+export type AzureProjectStateAccess = z.infer<typeof projectStateAccess>;
+
 export const AzureEngineCredentialsSchema = z.object({
+  projectStateAccess: projectStateAccess.optional(),
   tenantId: uuid,
   subscriptionId: uuid,
   clientId: uuid,
@@ -32,6 +39,8 @@ export type AzureDeployAccess = Pick<AzureEngineCredentials, 'tenantId' | 'subsc
 
 type Fetch = typeof fetch;
 
+class InvalidAzureClientSecret extends Error {}
+
 /** A Resource Manager token for the deploy app (client credentials). */
 export async function azureDeployToken(access: Pick<AzureDeployAccess, 'tenantId' | 'clientId' | 'clientSecret'>, fetchImpl: Fetch = fetch,
   signal = AbortSignal.timeout(20_000)): Promise<string> {
@@ -40,9 +49,31 @@ export async function azureDeployToken(access: Pick<AzureDeployAccess, 'tenantId
     body: new URLSearchParams({ client_id: access.clientId, client_secret: access.clientSecret, grant_type: 'client_credentials', scope: 'https://management.azure.com/.default' }).toString(),
     signal,
   });
-  const body = (await response.json().catch(() => ({}))) as { access_token?: string; error?: string };
-  if (!response.ok || !body.access_token) throw new Error(`Microsoft did not issue a deploy token (HTTP ${response.status}${body.error ? `, ${body.error}` : ''}).`);
-  return body.access_token;
+  const body = (await response.json().catch(() => ({}))) as { access_token?: unknown; error?: string; error_codes?: unknown };
+  if (response.ok && typeof body.access_token === 'string' && body.access_token) return body.access_token;
+  const message = `Microsoft did not issue a deploy token (HTTP ${response.status}${body.error ? `, ${body.error}` : ''}).`;
+  if ([400, 401].includes(response.status) && body.error === 'invalid_client' && Array.isArray(body.error_codes) &&
+    body.error_codes.some(code => code === 7000215 || code === 7000222)) throw new InvalidAzureClientSecret(message);
+  throw new Error(message);
+}
+
+/** A role failure, an unreadable group, and an Entra outage do not establish that a password is invalid. */
+export async function inspectAzureCredential(access: AzureDeployAccess, fetchImpl: Fetch = fetch,
+  checkGroup?: (group: Record<string, unknown>) => void): Promise<'verified' | 'invalid' | 'unknown'> {
+  const scope = '/subscriptions/' + access.subscriptionId + '/resourceGroups/' + access.resourceGroup;
+  try {
+    const token = await azureDeployToken(access, fetchImpl);
+    const read = await fetchImpl('https://management.azure.com' + scope + '?api-version=2021-04-01', {
+      method: 'GET', headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(20_000),
+    });
+    if (read.status !== 200) return 'unknown';
+    const group = await read.json() as Record<string, unknown>;
+    if (typeof group?.id !== 'string' || group.id.toLowerCase() !== scope.toLowerCase()) return 'unknown';
+    checkGroup?.(group);
+    return 'verified';
+  } catch (error) {
+    return error instanceof InvalidAzureClientSecret ? 'invalid' : 'unknown';
+  }
 }
 
 /**
@@ -119,7 +150,7 @@ providerRegistry.register({
     category: 'deployment',
     orchestration: { logs: { runtime: true } },
     credentialsSchema: AzureEngineCredentialsSchema,
-    credentials: { agentManagedKeys: ['monitoringResourceProviders'] },
+    credentials: { agentManagedKeys: ['monitoringResourceProviders', 'projectStateAccess'] },
     setupHelpUrl: 'https://portal.azure.com/',
     maturity: {
       lifecycle: {

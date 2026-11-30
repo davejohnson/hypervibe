@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   AttachRolePolicyCommand, CreateAccessKeyCommand, DeleteRoleCommand, DeleteRolePolicyCommand, DetachRolePolicyCommand, ListAttachedRolePoliciesCommand, ListRolePoliciesCommand, ListRolesCommand, CreateOpenIDConnectProviderCommand, CreatePolicyCommand, CreatePolicyVersionCommand,
   CreateRoleCommand, CreateUserCommand, DeletePolicyVersionCommand, GetPolicyCommand, GetPolicyVersionCommand, GetRoleCommand, GetUserCommand, IAMClient,
@@ -180,11 +181,15 @@ async function exists(read: () => Promise<unknown>): Promise<boolean> {
   }
 }
 
+function iamDocumentMatches(encoded: string, expected: Record<string, unknown>): boolean {
+  return isDeepStrictEqual(JSON.parse(decodeURIComponent(encoded)), expected);
+}
+
 async function policyMatches(iam: IAMClient, arn: string, document: Record<string, unknown>): Promise<boolean | undefined> {
   try {
     const policy = await iam.send(new GetPolicyCommand({ PolicyArn: arn }));
     const version = await iam.send(new GetPolicyVersionCommand({ PolicyArn: arn, VersionId: policy.Policy!.DefaultVersionId! }));
-    return JSON.stringify(JSON.parse(decodeURIComponent(version.PolicyVersion!.Document!))) === JSON.stringify(document);
+    return iamDocumentMatches(version.PolicyVersion!.Document!, document);
   } catch (error) {
     if (error instanceof NoSuchEntityException) return undefined;
     throw error;
@@ -196,7 +201,7 @@ async function webInfrastructureRoleReady(iam: IAMClient): Promise<boolean | und
   let trust: string | undefined;
   if (!(await exists(async () => { trust = (await iam.send(new GetRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE }))).Role?.AssumeRolePolicyDocument; }))) return undefined;
   const attached = (await iam.send(new ListAttachedRolePoliciesCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE }))).AttachedPolicies ?? [];
-  return JSON.stringify(JSON.parse(decodeURIComponent(trust ?? '{}'))) === JSON.stringify(WEB_INFRASTRUCTURE_TRUST) && attached.some((policy) => policy.PolicyArn === WEB_INFRASTRUCTURE_POLICY);
+  return iamDocumentMatches(trust ?? '{}', WEB_INFRASTRUCTURE_TRUST) && attached.some((policy) => policy.PolicyArn === WEB_INFRASTRUCTURE_POLICY);
 }
 
 /**
@@ -247,7 +252,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const trusted = trustedGitHubOwners(currentTrust);
   const owner = params.repository?.split('/')[0];
   const githubOwners = [...new Set([...trusted, ...(owner ? [owner] : [])])].sort();
-  const roleCurrent = hasRole && JSON.stringify(JSON.parse(decodeURIComponent(currentTrust ?? '{}'))) === JSON.stringify(deployTrustDocument(account, githubOwners));
+  const roleCurrent = hasRole && iamDocumentMatches(currentTrust ?? '{}', deployTrustDocument(account, githubOwners));
   changes.push({ id: 'deploy-role', state: !hasRole ? 'create' : roleCurrent ? 'ok' : 'update',
     change: `Role ${role}: what Hypervibe deploys every project in this account with, from this computer${githubOwners.length ? ` and from GitHub Actions in ${githubOwners.map((name) => `${name}/*`).join(', ')}` : ''}` });
   const retiringRoles: string[] = [];

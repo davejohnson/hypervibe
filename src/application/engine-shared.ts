@@ -1,3 +1,5 @@
+import { projectOwnsSharedPartition } from './project-state-partitions.js';
+import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -133,7 +135,8 @@ export const ENGINE_PLAN_SCOPE = 'infrastructure-engine';
 export async function openTofuEngine(options: { timeoutMs?: number } = {}): Promise<OpenTofuEngine | { blocked: string }> {
   const binary = await ensureEngineBinary();
   if (!binary.ok) return { blocked: binary.error };
-  return new OpenTofuEngine({ appliedDeclarations: (state, scope, addresses) => new RunRepository().appliedEngineDeclarations(state, scope, addresses),
+  return new OpenTofuEngine({ projectOwnsSharedPartition: state => projectOwnsSharedPartition(state, new EnvironmentRepository().findByProjectId(state.projectId)),
+    appliedDeclarations: (state, scope, addresses) => new RunRepository().appliedEngineDeclarations(state, scope, addresses),
     binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) });
 }
 
@@ -185,7 +188,7 @@ export function recordEnginePlan(params: {
   actions: PlanAction[]; warnings: string[];
   /** Engine-specific plan identity: plan id, state, and the cloud's own target. */
   engine: Record<string, unknown>;
-  scope?: 'bucket-backups';
+  scope?: 'bucket-backups' | 'project-engine-state';
   confirm?: 'consequential' | 'all';
 }): InfrastructurePlanResult {
   const { environmentName, specRevision, actions, warnings } = params;

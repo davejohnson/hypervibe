@@ -1,3 +1,4 @@
+import { canonicalJsonSha256 } from '../../../../lib/canonical-json.js';
 import { describe, expect, it } from 'vitest';
 import { chooseAzureLocation } from '../../../../application/azure-connect.js';
 import {
@@ -29,18 +30,18 @@ function fakeAzure(routes: Route[]) {
   return { calls, fetchImpl: fetchImpl as typeof fetch };
 }
 
-const target = { subscription: { subscriptionId: SUB, displayName: 'Pay-As-You-Go', tenantId: TENANT }, project: 'billforge', location: 'eastus2', repository: 'acme/billforge', environments: ['test'] };
+const target = { subscription: { subscriptionId: SUB, displayName: 'Pay-As-You-Go', tenantId: TENANT }, project: 'sample-app', location: 'eastus2', repository: 'acme/sample-app', environments: ['test'] };
 
 describe('Azure setup access', () => {
   it('accepts only the exact fixed CI roles and conditional assignment authority', async () => {
-    const connection = { tenantId: TENANT, subscriptionId: SUB, clientId: TENANT, deployPrincipalId: TENANT, clientSecret: 'local-secret-only', resourceGroup: 'hv-billforge', location: 'eastus2', clientSecretExpiresAt: '2027-01-01T00:00:00Z' };
-    const roles = Object.values(azureCiRoleDefinitions(SUB, 'hv-billforge')); let widened = false; let incomplete = false;
+    const connection = { tenantId: TENANT, subscriptionId: SUB, clientId: TENANT, deployPrincipalId: TENANT, clientSecret: 'local-secret-only', resourceGroup: 'hv-sample-app', location: 'eastus2', clientSecretExpiresAt: '2027-01-01T00:00:00Z' };
+    const roles = Object.values(azureCiRoleDefinitions(SUB, 'hv-sample-app')); let widened = false; let incomplete = false;
     const azure = fakeAzure([
       ['GET', /\/roleDefinitions\//, (_body, url) => {
         const role = roles.find((r) => url.includes(r.guid))!;
         return json(200, { properties: widened ? { ...role.properties, permissions: [{ actions: ['*'] }] } : role.properties });
       }],
-      ['GET', /\/roleAssignments\?/, () => json(200, { value: [{ properties: { principalId: TENANT, scope: `/subscriptions/${SUB}/resourceGroups/hv-billforge`,
+      ['GET', /\/roleAssignments\?/, () => json(200, { value: [{ properties: { principalId: TENANT, scope: `/subscriptions/${SUB}/resourceGroups/hv-sample-app`,
         roleDefinitionId: `/subscriptions/${SUB}/providers/Microsoft.Authorization/roleDefinitions/${AZURE_ROLES.roleBasedAccessControlAdministrator}`,
         condition: appRoleAssignmentCondition(roles.map((r) => r.guid)), conditionVersion: '2.0' } }], ...(incomplete ? { nextLink: 'unread-page' } : {}) })],
     ]);
@@ -50,7 +51,7 @@ describe('Azure setup access', () => {
     expect(azure.calls.filter((c) => !c.url.startsWith('https://login.')).every((c) => c.method === 'GET')).toBe(true);
   });
   it('checks both native monitoring registrations with the group-scoped deploy identity', async () => {
-    const connection = { tenantId: TENANT, subscriptionId: SUB, clientId: TENANT, deployPrincipalId: TENANT, clientSecret: 'local-secret-only', resourceGroup: 'hv-billforge', location: 'eastus2', clientSecretExpiresAt: '2027-01-01T00:00:00Z' };
+    const connection = { tenantId: TENANT, subscriptionId: SUB, clientId: TENANT, deployPrincipalId: TENANT, clientSecret: 'local-secret-only', resourceGroup: 'hv-sample-app', location: 'eastus2', clientSecretExpiresAt: '2027-01-01T00:00:00Z' };
     let code = 200, registrationState = 'Registered';
     const azure = fakeAzure([['GET', /\/providers\/Microsoft\.(Portal|Insights)\?/, () => json(code, { registrationState })]]);
     expect(await azureMonitoringSetupReady(connection, azure.fetchImpl)).toBe(true);
@@ -95,8 +96,8 @@ describe('Azure setup plan', () => {
   it('lists every change for a fresh subscription without writing anything', async () => {
     const azure = fakeAzure([
       ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'NotRegistered' })],
-      ['GET', /\/resourceGroups\/hv-billforge\?/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
-      ['GET', /applications\(uniqueName='hypervibe-deploy-billforge'\)/, () => json(404)],
+      ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
+      ['GET', /applications\(uniqueName='hypervibe-deploy-sample-app'\)/, () => json(404)],
     ]);
     const plan = await planAzureSetup(session(), target, azure.fetchImpl);
     expect(plan.changes.map((change) => [change.id, change.state])).toEqual([
@@ -110,8 +111,8 @@ describe('Azure setup plan', () => {
     for (const mode of ['disabled', 'resources', 'workloads']) {
       const azure = fakeAzure([
         ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'NotRegistered' })],
-        ['GET', /\/resourceGroups\/hv-billforge\?/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
-        ['GET', /applications\(uniqueName='hypervibe-deploy-billforge'\)/, () => json(404)],
+        ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
+        ['GET', /applications\(uniqueName='hypervibe-deploy-sample-app'\)/, () => json(404)],
       ]);
       const result = await planAzureSetup(session(), { ...target, ...(mode === 'resources' ? { monitoringResourceProviders: true as const } : {}), ...(mode === 'workloads' ? { runtimeObservation: true as const } : {}) }, azure.fetchImpl);
       expect(Boolean(result.monitoringResourceProviders)).toBe(mode !== 'disabled');
@@ -124,9 +125,9 @@ describe('Azure setup plan', () => {
 
   it('never treats an unreadable answer as absent, and refuses a resource group Hypervibe did not create', async () => {
     const providers: Route = ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'Registered' })];
-    await expect(planAzureSetup(session(), target, fakeAzure([providers, ['GET', /\/resourceGroups\/hv-billforge\?/, () => json(500)]]).fetchImpl))
-      .rejects.toThrow(/Reading resource group hv-billforge failed \(HTTP 500\)/);
-    await expect(planAzureSetup(session(), target, fakeAzure([providers, ['GET', /\/resourceGroups\/hv-billforge\?/, () => json(200, { tags: {} })]]).fetchImpl))
+    await expect(planAzureSetup(session(), target, fakeAzure([providers, ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(500)]]).fetchImpl))
+      .rejects.toThrow(/Reading resource group hv-sample-app failed \(HTTP 500\)/);
+    await expect(planAzureSetup(session(), target, fakeAzure([providers, ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(200, { tags: {} })]]).fetchImpl))
       .rejects.toThrow(/already exists and was not created by Hypervibe/);
   });
 });
@@ -134,7 +135,7 @@ describe('Azure setup plan', () => {
 describe('Azure setup apply', () => {
   const plan: AzureSetupPlan = {
     tenantId: TENANT, subscriptionId: SUB, subscriptionName: 'Pay-As-You-Go', location: 'eastus2', signedInAs: 'owner@example.com',
-    resourceGroup: 'hv-billforge', appName: 'hypervibe-deploy-billforge', vaultName: 'hv-billforge-abc123', repository: 'acme/billforge', environments: ['test'], changes: [], ready: false,
+    resourceGroup: 'hv-sample-app', appName: 'hypervibe-deploy-sample-app', vaultName: 'hv-sample-app-abc123', repository: 'acme/sample-app', environments: ['test'], changes: [], ready: false,
   };
 
   it.each([false, true])('applies exactly the reviewed provider registrations, scopes roles to the group and returns the secret once (monitoring %s)', async (enabled) => {
@@ -143,53 +144,53 @@ describe('Azure setup apply', () => {
     const azure = fakeAzure([
       ['GET', /\/providers\/Microsoft\.(Portal|Insights)\?/, () => { const initial = registering; registering = false; return json(200, { registrationState: initial ? 'Registering' : 'Registered' }); }],
       ['POST', /\/providers\/Microsoft\.[A-Za-z]+\/register\?/, () => json(200)],
-      ['PUT', /\/resourceGroups\/hv-billforge\?/, () => json(201)],
-      ['PUT', /\/vaults\/hv-billforge-abc123\?/, () => json(201)],
-      ['PATCH', /applications\(uniqueName='hypervibe-deploy-billforge'\)$/, () => json(201)],
-      ['GET', /applications\(uniqueName='hypervibe-deploy-billforge'\)\?/, () => json(200, { id: 'app-object', appId: 'client-id' })],
+      ['PUT', /\/resourceGroups\/hv-sample-app\?/, () => json(201)],
+      ['PUT', /\/vaults\/hv-sample-app-abc123\?/, () => json(201)],
+      ['PATCH', /applications\(uniqueName='hypervibe-deploy-sample-app'\)$/, () => json(201)],
+      ['GET', /applications\(uniqueName='hypervibe-deploy-sample-app'\)\?/, () => json(200, { id: 'app-object', appId: 'client-id' })],
       ['GET', /servicePrincipals\(appId='client-id'\)/, () => json(404)],
       ['POST', /\/servicePrincipals$/, () => json(201, { id: 'sp-object' })],
       ['GET', /applications\/app-object\/federatedIdentityCredentials$/, () => json(200, { value: [] })],
       ['POST', /applications\/app-object\/federatedIdentityCredentials$/, () => json(201)],
       ['PUT', /\/roleAssignments\//, () => principalNotFound-- > 0 ? json(400, { error: { code: 'PrincipalNotFound' } }) : json(201)],
-      ['GET', /\/roleAssignments\//, (_body, url) => json(200, { ...azure.calls.filter((call) => call.method === 'PUT' && call.url === url).at(-1)?.body as object, properties: { ...(azure.calls.filter((call) => call.method === 'PUT' && call.url === url).at(-1)?.body as { properties: object }).properties, scope: `/subscriptions/${SUB}/resourceGroups/hv-billforge` }, id: url.replace('https://management.azure.com', '').split('?')[0] })],
+      ['GET', /\/roleAssignments\//, (_body, url) => json(200, { ...azure.calls.filter((call) => call.method === 'PUT' && call.url === url).at(-1)?.body as object, properties: { ...(azure.calls.filter((call) => call.method === 'PUT' && call.url === url).at(-1)?.body as { properties: object }).properties, scope: `/subscriptions/${SUB}/resourceGroups/hv-sample-app` }, id: url.replace('https://management.azure.com', '').split('?')[0] })],
       ['GET', /\/roleDefinitions\//, (_body, url) => { const put = azure.calls.find((call) => call.method === 'PUT' && call.url.split('/roleDefinitions/')[1] === url.split('/roleDefinitions/')[1]); return put ? json(200, put.body) : json(404); }],
       ['PUT', /\/roleDefinitions\//, () => json(201)],
       ['POST', /applications\/app-object\/addPassword$/, () => json(200, { secretText: 'the-secret', endDateTime: '2027-11-12T00:00:00Z' })],
     ]);
     const applied = await applyAzureSetup(session(), { ...plan, ...(enabled ? { monitoringResourceProviders: true, runtimeObservation: true } : {}) }, { createSecret: true, fetchImpl: azure.fetchImpl, retryDelayMs: 1 });
-    expect(applied).toEqual({ clientId: 'client-id', servicePrincipalId: 'sp-object', resourceGroup: 'hv-billforge', secret: { value: 'the-secret', expiresAt: '2027-11-12T00:00:00Z' } });
+    expect(applied).toEqual({ clientId: 'client-id', servicePrincipalId: 'sp-object', resourceGroup: 'hv-sample-app', secret: { value: 'the-secret', expiresAt: '2027-11-12T00:00:00Z' } });
     const registrations = azure.calls.filter(call => call.url.includes('/register?')).map(call => call.url.split('/providers/')[1]?.split('/')[0]);
     expect(registrations).toEqual([...AZURE_RESOURCE_PROVIDERS, ...(enabled ? ['Microsoft.Portal', 'Microsoft.Insights'] : [])]);
     // The deploy identity cannot create custom roles: reviewed owner setup must install them first.
     const definitions = azure.calls.filter((call) => call.method === 'PUT' && call.url.includes('/roleDefinitions/'));
     expect(definitions).toHaveLength(2);
     for (const definition of definitions) {
-      expect(definition.body).toMatchObject({ properties: { type: 'CustomRole', assignableScopes: [`/subscriptions/${SUB}/resourceGroups/hv-billforge`] } });
+      expect(definition.body).toMatchObject({ properties: { type: 'CustomRole', assignableScopes: [`/subscriptions/${SUB}/resourceGroups/hv-sample-app`] } });
       expect(JSON.stringify(definition.body)).not.toContain('Microsoft.Authorization/roleDefinitions/write');
     }
     const assignments = azure.calls.filter((call) => call.method === 'PUT' && call.url.includes('/roleAssignments/'));
     expect(assignments).toHaveLength(deployRoleGrants().length + 1);
     for (const call of assignments) {
-      expect(call.url).toMatch(new RegExp(`^https://management\\.azure\\.com/subscriptions/${SUB}/resourceGroups/hv-billforge/providers/Microsoft\\.Authorization/roleAssignments/`));
+      expect(call.url).toMatch(new RegExp(`^https://management\\.azure\\.com/subscriptions/${SUB}/resourceGroups/hv-sample-app/providers/Microsoft\\.Authorization/roleAssignments/`));
       expect(call.body).toMatchObject({ properties: { principalId: 'sp-object', principalType: 'ServicePrincipal' } });
     }
     expect(azure.calls.find((call) => call.url.endsWith('/federatedIdentityCredentials') && call.method === 'POST')?.body).toMatchObject({
-      issuer: 'https://token.actions.githubusercontent.com', subject: 'repo:acme/billforge:environment:test', audiences: ['api://AzureADTokenExchange'],
+      issuer: 'https://token.actions.githubusercontent.com', subject: 'repo:acme/sample-app:environment:test', audiences: ['api://AzureADTokenExchange'],
     });
   });
 
   it.each(['matching', 'condition', 'principalId', 'scope', 'body'])('reports the field that conflicts with the reviewed role assignment (%s)', async (field) => {
     const azure = fakeAzure([
-      ['POST', /\/register\?/, () => json(200)], ['PUT', /\/resourceGroups\/hv-billforge\?/, () => json(200)], ['PUT', /\/vaults\//, () => json(200)],
+      ['POST', /\/register\?/, () => json(200)], ['PUT', /\/resourceGroups\/hv-sample-app\?/, () => json(200)], ['PUT', /\/vaults\//, () => json(200)],
       ['PATCH', /applications\(uniqueName=/, () => json(204)], ['GET', /applications\(uniqueName=/, () => json(200, { id: 'app-object', appId: 'client-id' })],
-      ['GET', /servicePrincipals\(appId=/, () => json(200, { id: 'sp-object' })], ['GET', /federatedIdentityCredentials$/, () => json(200, { value: [{ subject: 'repo:acme/billforge:environment:test' }] })],
+      ['GET', /servicePrincipals\(appId=/, () => json(200, { id: 'sp-object' })], ['GET', /federatedIdentityCredentials$/, () => json(200, { value: [{ subject: 'repo:acme/sample-app:environment:test' }] })],
       ['GET', /\/roleDefinitions\//, (_body, url) => { const put = azure.calls.find((call) => call.method === 'PUT' && call.url.split('/roleDefinitions/')[1] === url.split('/roleDefinitions/')[1]); return put ? json(200, put.body) : json(404); }], ['PUT', /\/roleDefinitions\//, () => json(201)],
       ['PUT', /\/roleAssignments\//, () => json(409, { error: { code: 'RoleAssignmentExists' } })],
       ['GET', /\/roleAssignments\//, (_body, url) => {
         const requested = azure.calls.filter((call) => call.method === 'PUT' && call.url === url).at(-1)?.body as { properties: Record<string, unknown> };
         if (field === 'body') return json(200, null);
-        return json(200, { id: url.replace('https://management.azure.com', '').split('?')[0], properties: { ...requested.properties, scope: `/subscriptions/${SUB}/resourceGroups/hv-billforge`,
+        return json(200, { id: url.replace('https://management.azure.com', '').split('?')[0], properties: { ...requested.properties, scope: `/subscriptions/${SUB}/resourceGroups/hv-sample-app`,
           ...(field === 'condition' && requested.properties.condition ? { condition: appRoleAssignmentCondition() } : {}),
           ...(field === 'principalId' ? { principalId: 42 } : {}), ...(field === 'scope' ? { scope: undefined } : {}) } });
       }],
@@ -205,4 +206,155 @@ describe('Azure setup apply', () => {
     else expect((await applying).secret).toBeUndefined();
     expect(azure.calls.some((call) => call.url.endsWith('/addPassword') || (call.method === 'POST' && call.url.endsWith('/federatedIdentityCredentials')))).toBe(false);
   });
+});
+
+describe('Azure project state operator connection', () => {
+  const group = 'hv-state-' + canonicalJsonSha256([target.repository, target.project, SUB, TENANT, 'hv-sample-app']).slice(0, 20);
+  const app = 'hypervibe-state-' + group.slice('hv-state-'.length);
+  const objectId = '489b9bec-a56a-4aca-bba4-5c494b7ae1ba';
+  const clientId = '489b9bec-a56a-4aca-bba4-5c494b7ae1bc';
+  const principal = '489b9bec-a56a-4aca-bba4-5c494b7ae1bd';
+  const ordinary: Route[] = [
+    ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'Registered' })],
+    ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
+    ['GET', /applications\(uniqueName='hypervibe-deploy-sample-app'\)/, () => json(404)],
+  ];
+  it('reviews separate state group, operator, exact group roles and private local credential with the existing app setup', async () => {
+    const azure = fakeAzure([...ordinary,
+      ['GET', /\/resourceGroups\/hv-state-/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
+      ['GET', /applications\(uniqueName='hypervibe-state-/, () => json(404, { error: { code: 'Request_ResourceNotFound' } })],
+    ]);
+    const plan = await planAzureSetup(session(), { ...target, projectState: true } as typeof target, azure.fetchImpl);
+    expect(plan.changes.filter(c => c.id.startsWith('state-')).map(c => c.id)).toEqual(['state-resource-group', 'state-operator', 'state-roles', 'state-local-secret']);
+    expect(JSON.stringify(plan.changes)).toContain(group);
+    expect(JSON.stringify(plan.changes)).toContain(app);
+    expect(azure.calls.some(c => c.url.includes(group) && c.url.includes('vaults'))).toBe(false);
+  });
+
+  it('refuses a federated operator or an unreadable federation list before making changes', async () => {
+    for (const evidence of [{ value: [{ issuer: 'https://token.actions.githubusercontent.com' }] }, { value: [], '@odata.nextLink': 'https://graph.microsoft.com/more' }, {}]) {
+      const azure = fakeAzure([...ordinary,
+        ['GET', /\/resourceGroups\/hv-state-/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
+        ['GET', /applications\(uniqueName='hypervibe-state-/, () => json(200, { id: objectId, appId: clientId, uniqueName: app, displayName: app, signInAudience: 'AzureADMyOrg',
+          tags: ['hypervibe', 'project-engine-state', group], requiredResourceAccess: [] })],
+        ['GET', /federatedIdentityCredentials/, () => json(200, evidence)],
+        ['GET', /servicePrincipals\(/, () => json(200, { id: principal, appId: clientId, appOwnerOrganizationId: TENANT, servicePrincipalType: 'Application' })],
+      ]);
+      await expect(planAzureSetup(session(), { ...target, projectState: true } as typeof target, azure.fetchImpl)).rejects.toThrow(/federated/i);
+      expect(azure.calls.every(c => c.method === 'GET' || c.url.includes('login.microsoftonline.com/'))).toBe(true);
+    }
+  });
+  it('applies the reviewed scopes and gives separate computers separately revocable operator passwords', async () => {
+    const ordinaryClient = '3c24fb01-f68d-4059-9108-5482f92d8a25', ordinaryObject = '62812f6b-9d63-4a6b-94d9-709a950e38af', ordinaryPrincipal = '2f9b75d5-528a-4536-ba8c-ea27ac09d8f7';
+    let prepared = false;
+    const stateScope = '/subscriptions/' + SUB + '/resourceGroups/' + group;
+    let groupBody: Record<string, unknown> | undefined;
+    let application: Record<string, unknown> | undefined;
+    let servicePrincipal: Record<string, unknown> | undefined;
+    const grants = new Map<string, { id: string; properties: Record<string, unknown> }>();
+    const secrets: string[] = [];
+    let losePasswordResponse = false;
+    const receipts: Record<string, unknown>[] = [];
+    const revoked: string[] = [];
+    const releasePasswords: string[] = [];
+    const graphMissing = () => json(404, { error: { code: 'Request_ResourceNotFound' } });
+    const ordinaryScope = '/subscriptions/' + SUB + '/resourceGroups/hv-sample-app';
+    const routes: Route[] = [
+      ['GET', /resourceGroups\/hv-state-[a-f0-9]+\?/, () => groupBody ? json(200, groupBody) : json(404, { error: { code: 'ResourceGroupNotFound' } })],
+      ['PUT', /resourceGroups\/hv-state-[a-f0-9]+\?/, body => {
+        groupBody = { ...body as object, id: stateScope, name: group }; return json(201, groupBody);
+      }],
+      ['GET', /applications\(uniqueName='hypervibe-state-/, () => application ? json(200, application) : graphMissing()],
+      ['PATCH', /applications\(uniqueName='hypervibe-state-/, body => {
+        application = { ...body as object, id: objectId, appId: clientId, uniqueName: app, requiredResourceAccess: [] };
+        return json(201, application);
+      }],
+      ['GET', new RegExp(objectId + '/federatedIdentityCredentials'), () => json(200, { value: [] })],
+      ['GET', new RegExp(clientId), () => servicePrincipal ? json(200, servicePrincipal) : graphMissing()],
+      ['POST', /\/servicePrincipals$/, body => {
+        expect(body).toMatchObject({ appId: clientId });
+        servicePrincipal = { id: principal, appId: clientId, appOwnerOrganizationId: TENANT, servicePrincipalType: 'Application' };
+        return json(201, servicePrincipal);
+      }],
+      ['GET', /\/roleAssignments\?/, (_body, url) => {
+        const targetScope = new URL(url).pathname.split('/providers/')[0];
+        return json(200, { value: [...grants.values()].filter(g => (!targetScope!.includes('resourceGroups') || g.properties.scope === targetScope) &&
+          decodeURIComponent(url).includes(String(g.properties.principalId))) });
+      }],
+      ['PUT', /\/roleAssignments\//, (body, url) => {
+        const id = new URL(url).pathname, scope = id.split('/providers/')[0];
+        const assignment = { id, properties: { ...(body as { properties: object }).properties, scope } };
+        grants.set(id, assignment); return json(201, assignment);
+      }],
+      ['GET', /\/roleAssignments\//, (_body, url) => json(200, grants.get(new URL(url).pathname))],
+      ['POST', new RegExp(objectId + '/addPassword'), body => {
+        const secret = 'generated-only-for-this-installation-' + secrets.length;
+        const keyId = '12345678-1234-4234-8234-12345678900' + secrets.length;
+        const receipt = { ...(body as { passwordCredential: object }).passwordCredential, keyId };
+        receipts.push(receipt); secrets.push(secret);
+        return losePasswordResponse ? json(503, { error: { message: secret } }) : json(200, { ...receipt, secretText: secret });
+      }],
+      ['POST', new RegExp(ordinaryObject + '/addPassword'), body => {
+        const secret = 'separate-release-credential-' + releasePasswords.length;
+        releasePasswords.push(secret); return json(200, { ...(body as { passwordCredential: object }).passwordCredential, keyId: SUB, secretText: secret });
+      }],
+      ['POST', new RegExp(ordinaryObject + '/removePassword'), () => json(204)],
+      ['GET', new RegExp(objectId + '\\?'), () => json(200, { id: objectId, passwordCredentials: receipts })],
+      ['POST', new RegExp(objectId + '/removePassword'), body => { revoked.push((body as { keyId: string }).keyId); return json(204); }],
+      ['POST', /\/providers\/Microsoft\.[A-Za-z]+\/register\?/, () => json(200)],
+      ['PUT', /\/resourceGroups\/hv-sample-app\?/, () => json(201)],
+      ['PUT', /\/vaults\/hv-sample-app-/, () => json(201)],
+      ['PATCH', /applications\(uniqueName='hypervibe-deploy-/, () => json(204)],
+      ['GET', /resourceGroups\/hv-sample-app\?/, () => prepared ? json(200, { id: ordinaryScope, name: 'hv-sample-app', location: 'eastus2', tags: { 'managed-by': 'hypervibe' } }) : json(404, { error: { code: 'ResourceGroupNotFound' } })],
+      ['GET', /\/vaults\/hv-sample-app-/, (_body, url) => json(200, { id: new URL(url).pathname, tags: { 'managed-by': 'hypervibe' } })],
+      ['GET', /applications\(uniqueName='hypervibe-deploy-/, () => json(200, { id: ordinaryObject, appId: ordinaryClient, uniqueName: 'hypervibe-deploy-sample-app',
+        displayName: 'hypervibe-deploy-sample-app', signInAudience: 'AzureADMyOrg', tags: ['hypervibe'] })],
+      ['GET', new RegExp(ordinaryClient), () => json(200, { id: ordinaryPrincipal, appId: ordinaryClient, appOwnerOrganizationId: TENANT, servicePrincipalType: 'Application' })],
+      ['GET', new RegExp(ordinaryObject + '/federatedIdentityCredentials'), () => json(200, { value: [{ subject: 'repo:acme/sample-app:environment:test', issuer: 'https://token.actions.githubusercontent.com', audiences: ['api://AzureADTokenExchange'] }] })],
+      ['GET', /\/roleDefinitions\//, (_body, url) => {
+        const role = Object.values(azureCiRoleDefinitions(SUB, 'hv-sample-app')).find(r => url.includes(r.guid))!;
+        return json(200, role);
+      }],
+      ...ordinary,
+    ];
+    const cloud = fakeAzure(routes);
+    const run = async (storedOperator?: NonNullable<Awaited<ReturnType<typeof applyAzureSetup>>['projectStateAccess']>) => {
+      const fetchImpl: typeof fetch = async (url, init) => {
+        if (prepared && String(url).includes('management.azure.com')) {
+          if (init?.method !== 'GET' || !new URL(String(url)).pathname.includes('/resourceGroups/')) throw new Error('Teammate has Reader only on the two groups.');
+        }
+        return cloud.fetchImpl(url, init);
+      };
+      const plan = await planAzureSetup(session(), { ...target, projectState: true }, fetchImpl);
+      if (!prepared) expect(plan.workloadIdentity).toEqual({ clientId: ordinaryClient, principalId: ordinaryPrincipal });
+      return applyAzureSetup(session(), plan, { createSecret: !storedOperator, storedOperator, fetchImpl, retryDelayMs: 0 });
+    };
+    const first = await run();
+    prepared = true;
+    const start = cloud.calls.length;
+    const second = await run();
+    const additions = cloud.calls.slice(start).filter(call => call.method !== 'GET' && !call.url.includes('login.microsoftonline.com/'));
+    expect(additions.map(c => c.url)).toEqual([objectId, ordinaryObject].map(id => 'https://graph.microsoft.com/v1.0/applications/' + id + '/addPassword'));
+    expect(releasePasswords).toHaveLength(2);
+    expect(first.secret!.value).not.toBe(second.secret!.value);
+    expect(cloud.calls.slice(start).some(c => /subscriptions\/[^/]+\/providers\/Microsoft/.test(c.url))).toBe(false);
+    expect(first.projectStateAccess).toMatchObject({ resourceGroup: group, clientId, principalId: principal, clientSecret: secrets[0] });
+    expect(second.projectStateAccess?.clientSecret).toBe(secrets[1]);
+    expect(secrets[0]).not.toEqual(secrets[1]);
+    expect((await run(first.projectStateAccess)).projectStateAccess).toEqual(first.projectStateAccess);
+    expect(secrets).toHaveLength(2);
+    expect([...grants.values()].filter(g => g.properties.scope === stateScope).map(g => [g.properties.principalId, String(g.properties.roleDefinitionId).split('/').at(-1)]))
+      .toEqual([[principal, AZURE_ROLES.contributor], [principal, AZURE_ROLES.storageBlobDataContributor]]);
+    expect([...grants.values()].filter(g => g.properties.scope === ordinaryScope).every(g => g.properties.principalId === ordinaryPrincipal)).toBe(true);
+    expect(cloud.calls.some(c => c.method === 'POST' && c.url.endsWith('/federatedIdentityCredentials'))).toBe(false);
+    expect(cloud.calls.some(c => c.url.includes(group + '/providers/Microsoft.KeyVault'))).toBe(false);
+    await second.cleanup!();
+    expect(revoked).toEqual(['12345678-1234-4234-8234-123456789001']);
+    await expect(run({ ...first.projectStateAccess!, principalId: SUB })).rejects.toThrow(/different Azure operator/);
+    losePasswordResponse = true;
+    await expect(run()).rejects.toThrow('Microsoft did not return a complete receipt for the reviewed credential.');
+    expect(revoked).toEqual(['12345678-1234-4234-8234-123456789001','12345678-1234-4234-8234-123456789002']);
+    expect(releasePasswords).toHaveLength(2);
+  });
+
 });

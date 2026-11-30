@@ -17,6 +17,7 @@ const heavyTests = [
   'src/adapters/engine/opentofu/__tests__/database-backup-preservation.test.ts',
   'src/adapters/engine/opentofu/__tests__/engine-ci-config.test.ts',
   'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.test.ts',
+  'src/adapters/engine/opentofu/__tests__/project-store-providers.test.ts',
   'src/interfaces/cli/__tests__/install.test.ts',
 ];
 const group = process.env.HYPERVIBE_TEST_GROUP;

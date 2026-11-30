@@ -122,6 +122,12 @@ Keep desired intent, execution state, credentials and evidence distinct:
   versions. The exact configuration used for a plan is frozen with that plan.
 - OpenTofu state records the engine's cloud resource identities and dependencies.
   It may contain secrets; never commit it or expose raw state through MCP/CLI.
+- New GitHub-linked managed-cloud projects keep environment state in their own cloud. Ordinary
+  planning reviews the private, versioned store and project encryption key before
+  creation. GCS, S3 and Azure Blob apply their native locks. Git records the
+  repository, cloud scope, resource location and established state lineages.
+  Existing local-state projects can transfer selected partitions through a
+  reviewed plan. Each operator connects with their own cloud access.
 - Non-secret bindings connect logical app resources to exact engine/provider
   identities and scope. They are references, not a competing lifecycle state store.
 - Hypervibe local storage retains encrypted credentials and sensitive operation
