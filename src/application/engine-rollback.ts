@@ -131,7 +131,9 @@ export async function rollbackEngineRelease(ctx: CommandContext, project: Projec
   let candidate = localCandidate(ctx, project, environment, env, engine.id, commit);
   if (!candidate && env.deploy?.strategy === 'branch' && (environment.platformBindings.engineCi || (environment.platformBindings.engine as { ci?: unknown } | undefined)?.ci)) {
     const { ciRollbackCandidate } = await import('./engine-ci-rollback.js');
-    const source = await ciRollbackCandidate(settings.spec, name, commit);
+    const { ReleaseWorkflowRepository } = await import('../adapters/db/repositories/release-workflow.repository.js');
+    const written = new ReleaseWorkflowRepository();
+    const source = await ciRollbackCandidate(settings.spec, name, commit, workflow => written.wrote(project.id, name, workflow));
     if ('blocked' in source) return commandError('VALIDATION', source.blocked);
     candidate = source;
   }

@@ -462,6 +462,20 @@ migrations.push({
     );`,
 });
 
+// Release workflow files this installation wrote, so a file from an earlier template is still recognized.
+migrations.push({
+  version: 18,
+  name: 'record_written_release_workflows',
+  up: `CREATE TABLE release_workflow_records (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    environment_name TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    writer_version TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, environment_name, content_hash)
+  );`,
+});
+
 export class SqliteAdapter {
   private db: Database.Database;
   private dbPath: string;

@@ -20,6 +20,7 @@ beforeEach(() => {
   adapter = initializeDatabase(path.join(directory, 'state.db'));
   const db = adapter.getDb();
   db.exec(`
+    DROP TABLE release_workflow_records;
     DROP TRIGGER invalidate_binding_source;
     DROP TABLE environment_binding_sources;
     DROP TABLE project_owner_journals;
@@ -88,6 +89,7 @@ describe('historical migration reconciliation', () => {
     const companionRows = companion ? db.prepare('SELECT * FROM companion_meta').all() : null;
 
     const upgraded = adapter.migrate().map(({ version, name }) => ({ version, name }));
+    expect(upgraded.pop()).toEqual({ version: 18, name: 'record_written_release_workflows' });
     expect(upgraded.pop()).toEqual({ version: 17, name: 'retire_portable_workspace_runs' });
     expect(upgraded).toEqual([
       { version: 13, name: 'reconcile_historical_apply_serialization' },

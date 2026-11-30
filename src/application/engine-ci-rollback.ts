@@ -24,7 +24,7 @@ const gcpBindings = z.object({ projectId: z.string(), environmentId: z.string(),
 }), services: z.record(z.string(), z.object({ resourceUid: z.string().min(1).optional(), serviceId: z.string().optional(), jobName: z.string().optional(), workerPoolName: z.string().optional() })) });
 
 /** Derive the producing workflow and exact workload/registry identities from its own commit. */
-function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string }) {
+function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string; wrote: boolean }) {
   const { repository, branch, name } = input;
   const spec = projectSpecSchema.parse(input.rawSpec);
   const env = spec.environments[name];
@@ -36,7 +36,7 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const bound = gcpBindings.parse(envelope.environments[name]?.platformBindings);
     if (envelope.project !== spec.project || bound.engine.ci.repository.toLowerCase() !== repository.toLowerCase()) throw new Error('Different source repository.');
     const config = gcpBoundRelease(spec, name, bound, { gcpProjectId: bound.projectId, region: bound.environmentId }, bound.engine.ci);
-    if ('blocked' in config || !(input.workflow === renderReleaseWorkflow(config)
+    if ('blocked' in config || !(input.wrote || input.workflow === renderReleaseWorkflow(config)
       || config.production === undefined && input.workflow === renderReleaseWorkflow({ ...config, production: false }))) {
       throw new Error('The producing Google Cloud workflow is not recognized.');
     }
@@ -45,7 +45,7 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const admitted = admitEngineCiRelease({ ...input, environmentName: name, ref: 'refs/heads/' + branch });
     if (admitted.status !== 'ready') throw new Error('The original CI environment is not applied.');
     const { binding } = admitted;
-    if (!isEngineCiReceiptProducer(binding, input.workflow)) throw new Error('The producing workflow is not recognized.');
+    if (!input.wrote && !isEngineCiReceiptProducer(binding, input.workflow)) throw new Error('The producing workflow is not recognized.');
     const registry = binding.aws?.repositoryUrl ?? binding.azure!.registryLoginServer + '/' + AZURE_IMAGE_REPOSITORY;
     const bound = z.object({ services: z.record(z.string(), z.object({ serviceId: z.string(), resourceCreatedAt: z.string().min(1).optional() })).optional() })
       .parse(repoBindingsFileSchema.parse(input.bindings).environments[name]?.platformBindings);
@@ -57,7 +57,13 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
   return { spec, env, expected };
 }
 
-export async function ciRollbackCandidate(current: ProjectSpec, name: string, sha: string): Promise<EngineRollbackCandidate | { blocked: string }> {
+/**
+ * `wrote` answers whether this installation recorded writing exactly this workflow file. Without it, a
+ * past file is recognized only when today's template still renders it, so every template change would
+ * strand the releases made before it.
+ */
+export async function ciRollbackCandidate(current: ProjectSpec, name: string, sha: string,
+  wrote: (workflow: string) => boolean = () => false): Promise<EngineRollbackCandidate | { blocked: string }> {
   const intent = engineCiIntent(current, name);
   if (!intent) return { blocked: 'This environment has no branch release workflow.' };
   const { repository, branch } = intent;
@@ -89,7 +95,7 @@ export async function ciRollbackCandidate(current: ProjectSpec, name: string, sh
     const released = receipt.parse(raw);
     if (released.repository !== repository || released.environment !== name || released.revision !== sha || released.runId !== String(run.id)
       || released.runAttempt !== String(run.run_attempt) || !source || !bindings || !program) throw new Error('Incomplete source receipt.');
-    const contract = releaseContract({ rawSpec: JSON.parse(source), bindings: JSON.parse(bindings), workflow: program, branch, repository, sha, name });
+    const contract = releaseContract({ rawSpec: JSON.parse(source), bindings: JSON.parse(bindings), workflow: program, branch, repository, sha, name, wrote: wrote(program) });
     if (contract.spec.project !== current.project || contract.env.hosting.provider !== currentEnv.hosting.provider
       || contract.expected.size !== Object.keys(currentEnv.services).length || released.results.length !== contract.expected.size
       || new Set(released.results.map(r => r.service)).size !== released.results.length) throw new Error('Different release scope.');

@@ -160,6 +160,23 @@ it('resolves the receipt from the archived production runner workflow at its pro
   source.workflow = workflow + '\n# unrecognized producer';
   expect(await candidate()).toHaveProperty('blocked');
 });
+it('accepts a workflow from an older template when this installation recorded writing it, and nothing else', async () => {
+  const f = fixture(); transport(f.github); const result = await executeEngineCiRelease(f);
+  // Stands in for a file written before the template changed: today's renderer no longer produces it.
+  const older = renderEngineCiWorkflow(f.binding).replace('timeout-minutes: 45', 'timeout-minutes: 30');
+  const source = { sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings, workflow: older, receipt: result };
+  serveReleaseArtifact(source);
+  const written = new Set([older]);
+  const candidate = (recorded?: (workflow: string) => boolean) => ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha, recorded);
+  expect(await candidate()).toHaveProperty('blocked');
+  expect(await candidate(workflow => written.has(workflow))).toMatchObject({ commit: f.github.sha, workloads: [{ resource: webArn, image: result.results![0]!.imageUri }] });
+  source.workflow = older + '\n# edited after Hypervibe wrote it';
+  expect(await candidate(workflow => written.has(workflow))).toHaveProperty('blocked');
+  // A recorded file never excuses the other checks: the spec at that commit must still point at this repository.
+  source.workflow = older;
+  source.spec = { ...f.rawSpec, gitRemoteUrl: 'https://github.com/example/other' };
+  expect(await candidate(workflow => written.has(workflow))).toHaveProperty('blocked');
+});
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });
   expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'blocked' }); expect(calls.some((r) => r.target.endsWith('StartBuild') || r.host.includes('.s3.'))).toBe(false);
