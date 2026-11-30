@@ -202,7 +202,7 @@ describe('production settings on Google Cloud', () => {
     }
   });
 
-  it('gives production and staging a dedicated, protected database and everything else the cheapest one', () => {
+  it('preserves the original size and protection of older database declarations without explicit settings', () => {
     const database = { provider: 'cloudsql', engine: 'postgres' } as const;
     expect(gcpDatabaseShape('production', database)).toMatchObject({ tier: 'db-custom-1-3840', deletionProtection: true, retainedBackups: 14, transactionLogDays: 7 });
     expect(gcpDatabaseShape('staging', database).tier).toBe('db-custom-1-3840');
@@ -216,16 +216,21 @@ describe('production settings on Google Cloud', () => {
       'Database: 1 vCPU, 3.75 GB, about US$50 a month plus storage. New databases start with 14 daily backups and 7 days of point-in-time recovery; existing backup and recovery settings are preserved. Deletion protection is on.');
   });
 
-  it('protects the instance in the engine and on Google, and keeps the declared backups', () => {
-    const shape = gcpDatabaseShape('production', { provider: 'cloudsql', engine: 'postgres' });
+  it.each([
+    ['production', {}, 'db-custom-1-3840', true, 14],
+    ['production', { size: 'micro', deletionProtection: true }, 'db-f1-micro', true, 14],
+    ['sandbox', { size: 'micro', deletionProtection: true }, 'db-f1-micro', true, 7],
+    ['sandbox', { size: 'medium', deletionProtection: false }, 'db-custom-2-7680', false, 7],
+  ] as const)('passes %s database settings through to OpenTofu and Google', (environment, settings, tier, protection, backups) => {
+    const shape = gcpDatabaseShape(environment, { provider: 'cloudsql', engine: 'postgres', ...settings });
     const sql = (buildCloudRunConfiguration({ projectId: 'demo-project', region: 'us-west1', services: [], database: {
       instanceName: 'hv-production-db-a1', databaseName: 'app', wireServices: false, tier: shape.tier,
       deletionProtection: shape.deletionProtection, retainedBackups: shape.retainedBackups, transactionLogDays: shape.transactionLogDays,
     } }).files['cloudsql.tf.json'] as any).resource.google_sql_database_instance.db;
-    expect(sql.deletion_protection).toBe(true);
-    expect(sql.settings[0]).toMatchObject({ tier: 'db-custom-1-3840', deletion_protection_enabled: true });
+    expect(sql.deletion_protection).toBe(protection);
+    expect(sql.settings[0]).toMatchObject({ tier, deletion_protection_enabled: protection });
     expect(sql.settings[0].backup_configuration).toEqual([{ enabled: true, point_in_time_recovery_enabled: true,
-      transaction_log_retention_days: 7, backup_retention_settings: [{ retained_backups: 14, retention_unit: 'COUNT' }] }]);
+      transaction_log_retention_days: 7, backup_retention_settings: [{ retained_backups: backups, retention_unit: 'COUNT' }] }]);
   });
 
   it('plans the deletion of a database only when Google confirms it is unprotected or gone', async () => {

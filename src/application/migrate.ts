@@ -1,3 +1,4 @@
+import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -130,7 +131,7 @@ export function scopedToEnvironment(key: string, environmentName: string): boole
 }
 
 /** A target environment equivalent to the source on OpenTofu-managed Google Cloud. */
-export function proposeTargetEnvironment(source: EnvironmentSpec, options: { region?: string; domain?: string; gcpProjectId?: string }): EnvironmentSpec {
+export function proposeTargetEnvironment(source: EnvironmentSpec, options: { region?: string; domain?: string; gcpProjectId?: string; existingDatabase?: boolean }): EnvironmentSpec {
   // Declared settings follow the same rule as settings read from the running source: nothing the
   // provider manages, and nothing that points back at the source's own data, is carried over.
   const envVars = Object.fromEntries(Object.entries(source.envVars).filter(([key, value]) => !MANAGED_KEY.test(key) && !pointsAtSourceData(value)));
@@ -153,7 +154,7 @@ export function proposeTargetEnvironment(source: EnvironmentSpec, options: { reg
       ...(service.public !== undefined ? { public: service.public } : {}),
     }])),
     envVars,
-    ...(source.database ? { database: { provider: 'cloudsql',
+    ...(source.database ? { database: { provider: 'cloudsql', ...(!options.existingDatabase && newCloudSqlSettings),
       ...(source.backups?.mode === 'daily' || source.database.automatedBackups ? { automatedBackups: true } : {}) } } : {}),
     ...(source.cache ? { cache: { provider: 'memorystore', region: options.region ?? 'us-central1' } } : {}),
     ...(source.queues ? { queues: source.queues } : {}),
@@ -376,7 +377,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // Copy, verification and cutover all identify a database by its server; two databases on one server look the same to them.
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.
   const targetEnvironment = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
-  const activeCopy = (targetEnvironment?.platformBindings.engine as EngineBinding | undefined)?.migration;
+  const targetBinding = targetEnvironment?.platformBindings.engine as EngineBinding | undefined;
+  const activeCopy = targetBinding?.migration;
   if (!params.verifyOnly && activeCopy?.finalCopy && specResult.spec.environments[activeCopy.from]?.maintenance?.enabled
     && (activeCopy.from !== params.from || (!params.cutover && !finalPause))) {
     return { status: 'blocked', message: `This copy belongs to the cutover from ${activeCopy.from} to ${params.to}. Resume that hv_migrate with cutover=true to continue its release and traffic move.` };
@@ -397,10 +399,9 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     return { status: 'blocked', message: 'Data comparisons are available only for copies made to Google Cloud.' };
   }
   if (!params.verifyOnly && declaredTarget?.hosting.provider === 'cloudrun' && targetEnvironment) {
-    const binding = (targetEnvironment.platformBindings as { engine?: EngineBinding }).engine;
     const sourceAliases = databaseEnvAliasKeys(sourceSpec);
     const targetAliases = databaseEnvAliasKeys(declaredTarget);
-    const savedImports = [...(binding?.importedSecrets ?? []), ...(binding?.pendingImportedSecrets ?? [])];
+    const savedImports = [...(targetBinding?.importedSecrets ?? []), ...(targetBinding?.pendingImportedSecrets ?? [])];
     const staleAliases = [...new Set(savedImports.filter(key => sourceAliases.has(key) && !targetAliases.has(key)))].sort();
     if (staleAliases.length) {
       return { status: 'blocked', message: `An earlier migration saved ${staleAliases.join(', ')} as source settings. Add these names to databaseEnvAliases on the services that read them in ${params.to}, then resume the migration. Hypervibe will use the target database connection.` };
@@ -425,7 +426,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
 
   // 1. Target: proposed from the source when it does not exist yet.
   if (!specResult.spec.environments[params.to]) {
-    const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId });
+    const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId,
+      existingDatabase: Boolean(targetBinding?.database) });
     specResult = store.merge(params.project, { environments: { [params.to]: proposed } });
   }
   const pendingTransfer = lease.pending();

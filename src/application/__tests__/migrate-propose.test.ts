@@ -40,7 +40,7 @@ describe('proposed migration target', () => {
     } as unknown as EnvironmentSpec;
     const target = proposeTargetEnvironment(source, { domain: 'gcp.example.com' }) as unknown as Record<string, any>;
     expect(target.hosting).toEqual({ provider: 'cloudrun', region: 'us-central1' });
-    expect(target.database).toEqual({ provider: 'cloudsql' });
+    expect(target.database).toEqual({ provider: 'cloudsql', size: 'micro', deletionProtection: true });
     expect(target.storage.documents).toEqual({ provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: ['staging-web', 'staging-worker'], access: 's3' });
     expect(target.envVars.APP_URL).toBe('https://gcp.example.com');
     expect(target.migrations).toEqual({ mode: 'releaseCommand', command: 'npm run migrate' });
@@ -50,13 +50,21 @@ describe('proposed migration target', () => {
     expect(Object.keys(target.services)).toEqual(['staging-web', 'staging-worker']);
   });
 
+  it('gives a newly proposed standalone Google database the same explicit defaults as a new declaration', () => {
+    const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, database: {} });
+    expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true });
+    const retained = proposeTargetEnvironment(source, { existingDatabase: true }).database;
+    expect(retained).not.toHaveProperty('size');
+    expect(retained).not.toHaveProperty('deletionProtection');
+  });
+
   it('requests backups for the database and application buckets in a daily backup policy', () => {
     const bucket = { provider: 'railway', type: 'bucket' as const, region: 'sjc', injectInto: [] };
     const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: {}, envVars: {},
       storage: { documents: { ...bucket }, archive: { ...bucket, purpose: 'backup' } },
       database: { provider: 'railway', engine: 'postgres' }, backups: { mode: 'daily' } });
     const proposal = proposeTargetEnvironment(source, {});
-    expect(proposal.database).toEqual({ provider: 'cloudsql', automatedBackups: true });
+    expect(proposal.database).toEqual({ provider: 'cloudsql', size: 'micro', deletionProtection: true, automatedBackups: true });
     expect(proposal.storage?.documents?.automatedBackups).toBe(true);
     expect(proposal.storage?.archive).toBeUndefined();
     expect(proposal.backups).toBeUndefined();
