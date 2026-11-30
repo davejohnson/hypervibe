@@ -1,8 +1,8 @@
 import { commandEnvironment } from './command-environment.js';
 import path from 'node:path';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
-import { repositoryIdentity, verifyProductionCheckout } from './production-git.js';
-import { detectGitRemoteUrl } from '../lib/git-remote.js';
+import { verifyProductionCheckout } from './production-git.js';
+import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
 import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
@@ -86,10 +86,11 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     if (!root) continue;
     const remote = detectGitRemoteUrl(root);
     const repository = repositoryIdentity(remote);
-    const matched = project ?? (!projectName && remote ? ctx.repos.projects.findByGitRemoteUrl(remote) : null);
+    const file = readRepoSpecFile(root);
+    const matched = project ?? (!projectName && file ? ctx.repos.projects.findByName(file.spec.project) : null)
+      ?? (!projectName && remote ? ctx.repos.projects.findByGitRemoteUrl(remote) : null);
     const identity = expectedRepository ?? repositoryIdentity(matched?.gitRemoteUrl);
     const matchesOrigin = !!repository && identity === repository;
-    const file = readRepoSpecFile(root);
     if (projectName && file?.spec.project !== projectName && !matchesOrigin) continue;
     if (!file && !matchesOrigin) continue;
     const name = matched?.name ?? file?.spec.project;

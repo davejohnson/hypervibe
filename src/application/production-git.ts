@@ -1,7 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import path from 'node:path';
-import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
 import type { ProductionSource } from '../lib/production-source.js';
 import { HvError } from './results.js';
@@ -13,12 +11,6 @@ function git(root: string, args: string[], timeout = 5_000): Promise<{ ok: boole
     (error, stdout) => resolve({ ok: !error, out: String(stdout ?? '').trim() }));
     child.stdin?.end();
   });
-}
-
-export function repositoryIdentity(remote?: string | null): string | null {
-  if (!remote) return null;
-  // Local Git servers (including offline mirrors) have no host/path identity.
-  return normalizeGitRemoteIdentity(remote) ?? (path.isAbsolute(remote) ? createHash('sha256').update(remote).digest('hex') : null);
 }
 
 export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource): Promise<ProductionSource> {

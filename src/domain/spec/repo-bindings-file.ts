@@ -568,6 +568,7 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
     }
     return null;
   }
+  if (raw !== null && isDeepStrictEqual(JSON.parse(raw), current)) return file;
   const dir = path.dirname(file);
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
