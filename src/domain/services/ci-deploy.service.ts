@@ -330,6 +330,7 @@ type ManagedWorkflowContract = {
   renderedContentHash: string;
   environment: Environment | null;
   binding: ManagedWorkflowBinding | undefined;
+  useRecordedContent?: true;
 };
 
 export async function observeManagedWorkflowFiles(params: {
@@ -344,6 +345,7 @@ export async function observeManagedWorkflowFiles(params: {
   retiredPaths: string[];
   retiredFilePresent: boolean;
   acceptance: 'rendered' | 'pinned' | 'drift';
+  promotionChange?: string;
 }> {
   const repository = await params.adapter.getRepository(params.owner, params.repo);
   if (repository.default_branch !== params.contract.workflow.branch) {
@@ -386,12 +388,16 @@ export async function observeManagedWorkflowFiles(params: {
   const retiredFilePresent = observed.some((file) => file.retired && file.content !== null);
   const acceptance = !liveContentHash || retiredFilePresent
     ? 'drift'
-    : liveContentHash === params.contract.renderedContentHash
+    : !params.contract.useRecordedContent && liveContentHash === params.contract.renderedContentHash
       ? 'rendered'
       : params.contract.binding?.contentHash === liveContentHash
           && params.contract.binding.inputHash === params.contract.inputHash
         ? 'pinned'
         : 'drift';
+  const primary = desiredObserved.find(file => file.path === params.contract.workflow.path)?.content;
+  const removesStagingGate = !params.contract.workflow.promoteFromEnvironment
+    && primary?.includes('      - name: Verify promotion release evidence\n')
+    && primary.includes('          HYPERVIBE_PROMOTE_FROM_ENVIRONMENT: "staging"\n');
   return {
     desiredFiles,
     observedHashes: Object.fromEntries(observed.map(file => [file.path, file.content === null ? null : sha256(file.content)])),
@@ -399,18 +405,36 @@ export async function observeManagedWorkflowFiles(params: {
     retiredPaths,
     retiredFilePresent,
     acceptance,
+    ...(removesStagingGate ? { promotionChange: `Merging this change removes the successful staging release requirement for ${params.contract.workflow.environment}.` } : {}),
   };
 }
 
-export function resolveManagedWorkflowContract(params: {
+type WorkflowSelection = {
   project: Project;
   environmentName: string;
   environmentSpec: EnvironmentSpec;
   environment?: Environment | null;
-}):
-  | { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string }
-  | ({ ok: true } & ManagedWorkflowContract) {
-  const { targets, migration } = resolveBranchDeployTargets(params.project);
+};
+type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string } | ({ ok: true } & ManagedWorkflowContract);
+
+export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' = 'use-installed'): WorkflowResolution {
+  const desired = compileManagedWorkflowContract(params);
+  if (intent === 'publish' || !desired.ok || !desired.binding?.inputHash || !desired.binding.contentHash || desired.inputHash === desired.binding.inputHash
+    || desired.target.kind !== 'production' || desired.target.autoDeployOnPush || desired.target.promoteFromEnvironment) return desired;
+  // An unchanged installation can keep operating its reviewed staging workflow until its replacement PR is accepted.
+  try {
+    const previous = compileManagedWorkflowContract(params, params.environmentName);
+    if (previous.ok && previous.target.promoteFromEnvironment === 'staging' && previous.inputHash === desired.binding.inputHash) {
+      return { ...previous, useRecordedContent: true };
+    }
+  } catch {
+    // Some valid current specs cannot use staging as a source, for example if staging promotes from production.
+  }
+  return desired;
+}
+
+function compileManagedWorkflowContract(params: WorkflowSelection, previousStagingPromotionFor?: string): WorkflowResolution {
+  const { targets, migration } = resolveBranchDeployTargets(params.project, previousStagingPromotionFor);
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
     return {
@@ -753,7 +777,7 @@ export async function planGitHubActionsDeploy(params: {
     return { warnings };
   }
 
-  const contract = resolveManagedWorkflowContract(params);
+  const contract = resolveManagedWorkflowContract(params, 'publish');
   if (!contract.ok) {
     if (contract.reason === 'target-missing') {
       warnings.push(contract.error);
@@ -834,7 +858,7 @@ export async function planGitHubActionsDeploy(params: {
         workflow,
         inputHash,
         iosBuildCredentialsSource,
-        reason,
+        reason: observation.promotionChange ? `${reason}. ${observation.promotionChange}` : reason,
         verified: true,
         workflowPublicationRequired: true,
         retiredPaths: observation.retiredPaths, observedHashes: observation.observedHashes,
@@ -973,7 +997,7 @@ export async function applyGitHubActionsDeploy(params: {
     project,
     environmentName,
     environmentSpec,
-  });
+  }, 'publish');
   if (!contract.ok) {
     return { success: false, status: 'blocked', message: 'No valid GitHub Actions deploy target', error: contract.error };
   }
@@ -1055,7 +1079,10 @@ export async function applyGitHubActionsDeploy(params: {
         content: file.content,
         hash: sha256(file.content),
         review: isPrimaryDeployWorkflow
-          ? workflow.review
+          ? {
+              ...workflow.review,
+              details: observation.promotionChange ? [observation.promotionChange, ...workflow.review.details] : workflow.review.details,
+            }
           : {
               title: `${environmentName} iOS release`,
               summary: `Updates the GitHub workflow that releases the iOS app after the ${environmentName} server deployment succeeds.`,
