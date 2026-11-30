@@ -70,6 +70,8 @@ export interface EngineResourceChange {
   /** True when the engine marked any planned attribute as sensitive. */
   hasSensitiveValues: boolean;
   access?: import('../plan/plan.types.js').PlanFieldDiff[];
+  /** True when this change may widen who can reach or read something. It then needs its own approval. */
+  accessNeedsApproval?: boolean;
 }
 
 /** Hypervibe meaning of one engine resource address. */
