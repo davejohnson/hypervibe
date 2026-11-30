@@ -53,6 +53,11 @@ export function isEnvironmentBackupPartition(identity: EngineStateIdentity, bind
     identity.partition === 'environment' && identity.environmentId.startsWith(prefix) && /^[a-f0-9]{20}$/.test(identity.environmentId.slice(prefix.length));
 }
 
+export function isAzureDomainPartition(identity: EngineStateIdentity, binding: ProjectStateBinding) {
+  return identity.provider === 'azure' && binding.store.provider === 'azure' && identity.projectId === binding.project
+    && identity.partition === 'environment' && identity.environmentId === binding.environment + '-domain';
+}
+
 /** Enroll a dedicated Aurora server added after the environment already adopted project state. */
 export function isDedicatedAwsDatabasePartition(identity: EngineStateIdentity, binding: ProjectStateBinding) {
   return identity.provider === 'aws' && binding.store.provider === 'aws' && identity.projectId === binding.project &&
@@ -84,7 +89,7 @@ export function withProjectState(auth: EngineAuthentication,
     if (identity.provider !== scope.provider || identity.projectId !== binding.project) throw new Error('The project state belongs to another cloud target.');
     const partition = binding.partitions.find(p => p.partition === identity.partition && p.environmentId === identity.environmentId);
     // Identity bootstrap and other separately owned programs retain their original private state.
-    if (!partition && !isEnvironmentBackupPartition(identity, binding) && !isDedicatedAwsDatabasePartition(identity, binding)) {
+    if (!partition && !isEnvironmentBackupPartition(identity, binding) && !isAzureDomainPartition(identity, binding) && !isDedicatedAwsDatabasePartition(identity, binding)) {
       if (identity.environmentId === binding.environment || identity.environmentId === binding.environment + '-build' ||
         identity.partition === 'project-shared' && /^(?:shared-|image-repository-|image_repository_)/.test(identity.environmentId)) {
         throw new Error('The committed binding is missing the state partition for this cloud operation.');

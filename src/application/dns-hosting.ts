@@ -321,12 +321,18 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
     const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
-  } else if (source) {
+  } else if (source && source.kind !== 'cloud-domain') {
     const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
     const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
-  } else return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
-  const checkHandoff = async () => {
+  } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
+  const checkSource = async () => {
+    if (source.kind === 'cloud-domain') {
+      const { cloudEngineFor } = await import('./cloud-engines.js');
+      const { verifyCloudDomainDns } = await import('./cloud-domain.js');
+      const issue = await verifyCloudDomainDns(ctx, { ...params, environmentName }, descriptor, source, cloudEngineFor(params.spec, environmentName)?.observeDomain);
+      if (issue) throw new Error(issue);
+    }
     if (source.kind === 'domain-handoff') {
       const { verifyHandoffDnsSource } = await import('./domain-handoff.js');
       try {
@@ -338,12 +344,12 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
   const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision,
     confirmActions: params.confirmActions,
     handler: async action => {
-      await checkHandoff();
+      await checkSource();
       return action.metadata?.operation === 'dnsOwnershipReconcile' ? executeDnsOwnershipReconciliation({ ctx, project: params.project, environment, descriptor })
         : { success: false, status: 'blocked', message: 'DNS stages only execute their saved engine segment or exact ownership reconciliation.' };
     },
     segmentHandler: async (segment, members) => {
-      await checkHandoff();
+      await checkSource();
       return executeDnsEngineSegment({ ctx, project: params.project, environment, descriptor, segment, members });
     },
   });

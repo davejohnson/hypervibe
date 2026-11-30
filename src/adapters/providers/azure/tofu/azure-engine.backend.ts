@@ -68,9 +68,9 @@ export function azureStateAccess(connection: AzureEngineCredentials, group: unkn
 function workloadProviderCredentials(configuration: EngineConfiguration): EngineConfiguration {
   const files = { ...configuration.files };
   for (const [name, raw] of Object.entries(files)) {
-    const document = raw as { provider?: { azurerm?: object[] } };
+    const document = raw as { provider?: { azurerm?: object[]; azapi?: object[] } };
     if (!document?.provider?.azurerm) continue;
-    files[name] = { ...document, provider: { ...document.provider, azurerm: document.provider.azurerm.map(provider => ({
+    files[name] = { ...document, provider: { ...document.provider, ...(document.provider.azapi && { azapi: document.provider.azapi.map(provider => ({ ...provider, client_id: '${var.hv_workload_client}', client_secret: '${var.hv_workload_secret}' })) }), azurerm: document.provider.azurerm.map(provider => ({
       ...provider, client_id: '${var.hv_workload_client}', client_secret: '${var.hv_workload_secret}',
     })) } };
     files['workload-credentials.tf.json'] = { variable: {

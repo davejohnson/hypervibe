@@ -1,6 +1,6 @@
 import { GetPolicyCommand, GetPolicyVersionCommand, GetRoleCommand, GetUserCommand, IAMClient, ListAttachedRolePoliciesCommand, ListRolesCommand, NoSuchEntityException } from '@aws-sdk/client-iam';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { awsConnectionScope, chooseAwsRegion } from '../../../../application/aws-connect.js';
+import { awsConnectionScope, chooseAwsRegion, connectAws } from '../../../../application/aws-connect.js';
 import { ACCOUNT_DEPLOY_ROLE, appBoundaryDocument, awsAccessCurrent, BOUNDARY, deployPolicyDocument, planAwsSetup, trustedGitHubOwners, WEB_INFRASTRUCTURE_POLICY } from '../aws-setup.client.js';
 
 type Statement = { Sid: string; Effect: string; Action: string | string[]; Resource: string | string[]; Condition?: Record<string, Record<string, unknown>> };
@@ -22,6 +22,46 @@ describe('AWS setup', () => {
     expect(statements.find((statement) => statement.Sid === 'PassWebInfrastructureRole')).toEqual({ Sid: 'PassWebInfrastructureRole', Effect: 'Allow', Action: 'iam:PassRole',
       Resource: 'arn:aws:iam::123456789012:role/hypervibe/hypervibe-web-infrastructure', Condition: { StringEquals: { 'iam:PassedToService': 'ecs.amazonaws.com' } } });
     expect(JSON.stringify(appBoundaryDocument())).not.toMatch(/"iam:(Create|Put|Attach)/);
+  });
+
+  it('limits custom HTTPS tagging and destructive grants for CloudFront and ACM, including every overlapping allow', () => {
+    const account = '123456789012';
+    const statements = deployPolicyDocument(account, true, true).Statement as Statement[];
+    const grants = (action: string) => statements.filter(statement => statement.Effect === 'Allow'
+      && [statement.Action].flat().some(pattern => new RegExp('^' + pattern.replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i').test(action)));
+    const resources = [`arn:aws:cloudfront::${account}:distribution/*`, `arn:aws:acm:us-east-1:${account}:certificate/*`];
+    const tagKeys = ['managed-by', 'hv-environment', 'hv-domain', 'hv-service'];
+    for (const action of ['cloudfront:TagResource', 'acm:AddTagsToCertificate']) {
+      const allowed = grants(action);
+      expect(allowed).toHaveLength(1);
+      expect(allowed[0]?.Resource).toEqual(resources);
+      const condition = allowed[0]!.Condition;
+      expect(condition?.StringEquals?.['aws:RequestTag/managed-by']).toBe('hypervibe');
+      expect(condition?.['ForAllValues:StringEquals']?.['aws:TagKeys']).toEqual(tagKeys);
+      for (const key of tagKeys.slice(1)) expect(condition?.StringLike?.['aws:RequestTag/' + key]).toBe('?*');
+      for (const key of tagKeys) {
+        // An existing finance-owned tag must never be replaceable by the requested Hypervibe tag.
+        expect(condition?.StringEqualsIfExists?.['aws:ResourceTag/' + key]).toBe('${aws:RequestTag/' + key + '}');
+      }
+    }
+    expect(statements).toContainEqual({
+      Effect: 'Deny', Action: 'acm:AddTagsToCertificate', Resource: `arn:aws:acm:us-east-1:${account}:certificate/*`,
+      Condition: { StringNotEquals: { 'acm:CertificateKeyPairOrigin': 'AWS_MANAGED' } },
+    });
+    for (const action of ['cloudfront:UpdateDistribution', 'cloudfront:DeleteDistribution', 'acm:DeleteCertificate']) {
+      expect(grants(action)).toHaveLength(1);
+      expect(grants(action)[0]?.Resource).toEqual(resources);
+      const condition = grants(action)[0]?.Condition;
+      expect(condition?.StringEquals?.['aws:ResourceTag/managed-by']).toBe('hypervibe');
+      for (const key of tagKeys.slice(1)) expect(condition?.StringLike?.['aws:ResourceTag/' + key]).toBe('?*');
+    }
+    for (const action of ['cloudfront:UntagResource', 'acm:RemoveTagsFromCertificate', 'acm:ExportCertificate', 'acm:ImportCertificate']) {
+      expect(grants(action)).toHaveLength(0);
+    }
+    expect(grants('acm:RequestCertificate')[0]?.Condition).toMatchObject({ StringEquals: {
+      'aws:RequestedRegion': 'us-east-1', 'acm:ValidationMethod': 'DNS',
+    }, Null: { 'acm:CertificateAuthority': 'true' }, StringEqualsIfExists: { 'acm:Export': 'DISABLED' } });
+    expect(JSON.stringify(deployPolicyDocument(account, true, true)).length).toBeLessThanOrEqual(6144);
   });
 
   it('picks the AWS region nearest the app\'s other environments', () => {
@@ -92,6 +132,44 @@ describe('saved AWS access', () => {
       expect(changed.find(change => change.id === id)?.state).toBe('update');
     }
     expect(changed.find(change => change.id === 'deploy-policy')?.state).toBe('ok');
+  });
+
+  it.each([true, false])('shows existing resource authority in both connection approvals even when the policy is already current (custom HTTPS %s)', async customDomains => {
+    const login = await import('../../../../application/aws-sign-in.js');
+    const store = await import('../../../secrets/secret-store.js');
+    const { ConnectionRepository } = await import('../../../db/repositories/connection.repository.js');
+    vi.spyOn(store, 'getSecretStore').mockReturnValue({} as never);
+    vi.spyOn(ConnectionRepository.prototype, 'findAllByProvider').mockReturnValue([]);
+    vi.spyOn(IAMClient.prototype, 'send').mockImplementation(async command => {
+      if (command instanceof GetPolicyCommand) return { Policy: { DefaultVersionId: 'v1' } };
+      if (command instanceof GetPolicyVersionCommand) {
+        const policy = command.input.PolicyArn?.endsWith('/' + BOUNDARY) ? appBoundaryDocument() : deployPolicyDocument(account, false, customDomains);
+        return { PolicyVersion: { Document: encodeURIComponent(JSON.stringify(policy)) } };
+      }
+      if (command instanceof ListRolesCommand) return { Roles: [] };
+      throw new NoSuchEntityException({ $metadata: {}, message: 'Missing' });
+    });
+    let page = '';
+    vi.spyOn(login, 'signInToAws').mockImplementation(async params => {
+      const review = await params.review!(session);
+      page = [review?.leadHtml, ...(review?.items ?? [])].join(' ');
+      return { status: 'signed_in', session };
+    });
+    const result = await connectAws({ project: { name: 'demo' } as never });
+    expect(result.status).toBe('needs_approval');
+    if (result.status !== 'needs_approval') throw new Error('Missing connection review');
+    for (const approval of [page, result.message]) {
+      if (customDomains) {
+        expect(approval).toMatch(/custom origin header values.{0,45}(every|all|other) CloudFront distribution/i);
+        expect(approval).toMatch(/existing CloudFront distribution/i);
+        expect(approval).toMatch(/redirect.{0,18}traffic.{0,15}delete/i);
+        expect(approval).toMatch(/existing AWS-issued ACM certificate.{0,35}us-east-1/i);
+        expect(approval).toMatch(/delete (it|them|that certificate)/i);
+      } else {
+        expect(approval).toMatch(/export.{0,25}private keys.{0,20}exportable certificates/i);
+        expect(approval).toMatch(/full access to AWS Certificate Manager \(ACM\) in every region/i);
+      }
+    }
   });
 
   it('distinguishes unreadable policies from confirmed missing policies', async () => {

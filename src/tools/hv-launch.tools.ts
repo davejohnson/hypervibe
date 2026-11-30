@@ -64,8 +64,20 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             next: ['hv_launch'],
           });
         case 'ready':
-          return commandSuccess(result, { hint: 'The requested infrastructure phase is complete.' });
+          return commandSuccess(result, result.customDomain?.status === 'pending'
+            ? { hint: `The infrastructure phase is complete. HTTPS for ${result.customDomain.name} is still pending.`, next: ['hv_launch', 'hv_plan'] }
+            : { hint: 'The requested infrastructure phase is complete.' });
+        case 'needs_dns':
+          return commandSuccess(result, result.dns ? {
+            hint: result.message, next: ['hv_spec', 'hv_launch'],
+            agentInstruction: { action: 'continue', message: 'Set environment.dns to the returned selection with hv_spec, then resume hv_launch and show any traffic change for separate approval.' },
+          } : { hint: result.message, next: ['hv_connections', 'hv_launch'],
+            agentInstruction: { action: 'ask_user', message: result.message } });
         case 'needs_connection':
+          if (result.dnsZone && !result.url) return commandSuccess(result, {
+            hint: result.message, next: ['hv_connections', 'hv_launch'],
+            agentInstruction: { action: 'continue', message: `Use hv_connections for ${result.provider} to resolve access to ${result.dnsZone}. Ask the user only for the access Hypervibe needs.` },
+          });
           return commandSuccess(result, {
             hint: 'A connect page is open in the user\'s browser. Share the link in case it did not open, then call hv_launch again once they finish.',
             agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
@@ -81,16 +93,18 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             agentInstruction: { action: 'ask_user', message: 'Ask the user to add each listed key on the local page (each has a link to where it is created). Never ask for key values in chat.' },
             next: ['hv_launch'],
           });
-        case 'needs_access':
+        case 'needs_access': {
+          const awsReview = 'Use data.access to explain what the AWS role can read, change or delete, including sensitive data it can access. Show the account, region, each proposed change and the setup cost before asking for approval.';
           return commandSuccess({ ...result, ...(typeof result.grants.htmlPath === 'string' ? { htmlPath: result.grants.htmlPath } : {}) }, {
             hint: result.confirmationHint ?? (result.accessId === 'aws-setup'
-              ? `Show the account, region and each change in one short list. After the user approves, call hv_launch again with approveAccess including "aws-setup" and awsAccountId ${JSON.stringify(result.grants.accountId)}.`
+              ? `${awsReview} After the user approves, call hv_launch again with approveAccess including "aws-setup" and awsAccountId ${JSON.stringify(result.grants.accountId)}.`
               : result.accessId === 'azure-setup'
               ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with approveAccess including "azure-setup" and azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)}.`
               : `Explain the access in plain language. After the user approves, call hv_launch again with approveAccess including "${result.accessId}" (keep any earlier approvals).`),
-            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? 'Ask the user to approve this access. Do not approve it for them.' },
+            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? (result.accessId === 'aws-setup' ? awsReview : 'Ask the user to approve this access. Do not approve it for them.') },
             next: ['hv_launch'],
           });
+        }
         case 'needs_confirmation':
           return commandSuccess(result, {
             hint: `Show these changes and the estimated monthly cost in plain language. After the user approves, call hv_launch again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`,
@@ -113,9 +127,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           return commandSuccess(result, {
             ...(result.ciWorkflow?.changed ? { warnings: [`Hypervibe wrote ${result.ciWorkflow.path}. Commit and push it to ${result.ciWorkflow.branch} to turn on automatic releases.`] } : {}),
             hint: result.domain?.status === 'certificate_pending'
-              ? `The app is live. Google is still issuing the certificate for ${result.domain.name}; call hv_launch again later to confirm https://${result.domain.name}.`
+              ? `The app is live at its provider address. HTTPS is still pending for ${result.domain.name}; check hv_plan for the next domain step and confirm https://${result.domain.name}.`
               : result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.',
-            next: ['hv_health', 'hv_logs'],
+            next: result.domain?.status === 'certificate_pending' ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });
       }
     })

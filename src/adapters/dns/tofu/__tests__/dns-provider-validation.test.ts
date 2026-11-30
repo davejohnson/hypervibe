@@ -35,6 +35,8 @@ describe('DNS real pinned-provider configuration (no cloud writes)', () => {
     const nativeId = dnsRecordNativeId(zone, 'www.example.com', 'A', provider === 'cloudflare' ? 'c'.repeat(32) : undefined);
     const configuration = buildDnsConfiguration({ zone, records: [
       record({ authority: { kind: 'adopt', nativeId, existingValues: ['192.0.2.1'], preserveValues: [] } }),
+      ...(provider === 'aws' ? [record({ key: 'cloudfront', name: 'example.com', ttl: 60, values: ['d123456example.cloudfront.net'],
+        route53Alias: { hostedZoneId: 'Z2FDTNDATAQYW2', evaluateTargetHealth: false } })] : []),
       record({ key: 'ipv6', type: 'AAAA', values: ['2001:db8::1'] }),
       record({ key: 'alias', name: 'alias.example.com', type: 'CNAME', values: ['target.example.net'] }),
       record({ key: 'verification', name: '_verify.example.com', type: 'TXT', values: ['literal ${not.an.expression} %{not_a_directive} "quoted" ' + 'x'.repeat(300)] }),

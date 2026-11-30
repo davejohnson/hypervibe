@@ -12,6 +12,7 @@ import type { ActionResult, ConvergeResult } from '../domain/plan/converge.execu
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import type { EngineSecretStore } from './engine-secrets.js';
@@ -26,7 +27,7 @@ export interface EngineReleaseParams {
   /** Immutable application commit verified at the production command boundary. */
   reviewedCommit?: string;
 }
-export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] };
+export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[]; suggestedDns?: DnsSpec };
 export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string };
 export type EngineReleaseOutcome =
   | { results: EngineReleaseResult[]; applyRunId: string; source?: { kind: string; revision: string; commitSha?: string; uncommittedChangesExcluded?: boolean } }
@@ -93,6 +94,7 @@ export interface CloudEngine {
   readSpend?(context: SpendContext): Promise<BillingReport>;
   projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
+  observeDomain?(ctx: CommandContext, params: EnginePlanParams): Promise<import('./cloud-domain.js').CloudDomainObservation>;
   planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
   openBucketArchive?(ctx: CommandContext, project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<DailyBucketArchive | undefined>;
@@ -189,7 +191,9 @@ const aws: CloudEngine = {
     if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
     return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
   },
-  planTeardown: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
+  observeDomain: async (ctx, params) => (await import('./aws-engine-domain.js')).observeAwsEngineDomain(ctx, params),
+  planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
+    ?? (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
   removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./aws-setup-removal.js')).runAwsSetupRemoval({ project, awsAccountId: cloudProjectId, previewId, confirm }) }),
   projectRemoval: {
     idInput: 'awsAccountId', failure: 'Hypervibe\'s setup was not removed from the AWS account.',
@@ -216,7 +220,9 @@ const azure: CloudEngine = {
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/azure/azure-ci-release.js')).createAzureCiReleaseTarget(binding, context, spec),
   projectManagement: async (...args) => (await import('./azure-project-management.js')).prepareAzureProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureInfrastructureEngine(ctx, params),
-  planTeardown: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
+  observeDomain: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).observeAzureEngineDomain(ctx, params),
+  planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
+    ?? (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
   apply: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).applyAzureInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine-azure-release.js')).releaseAzureEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine-azure.js')).azureSecretStore(ctx, project, spec, environmentName),

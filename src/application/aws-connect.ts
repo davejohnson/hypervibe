@@ -8,7 +8,7 @@ import { saveConnection, verifyConnection } from '../domain/services/connection-
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAws, type AwsSignInSession } from './aws-sign-in.js';
 import { escapeHtml } from './local-paste-page.js';
-import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
+import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
 
 /** Closest AWS region to the app's other environments; us-east-1 otherwise (newest services launch there first). */
@@ -47,10 +47,11 @@ export async function connectAws(params: {
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
-  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings);
+  const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.domain);
+  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
   if (reused) return reused;
   const planFor = (session: AwsSignInSession) => planAwsSetup(session, {
-    project: params.project.name, region, ...(spendWarnings ? { spendWarnings } : {}),
+    project: params.project.name, region, ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}),
     ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}),
   });
   let finished: AwsConnectResult | undefined;
@@ -64,7 +65,7 @@ export async function connectAws(params: {
       return {
         // The person knows their app, not AWS region codes: the app leads, the region is a small aside.
         titleHtml: `Set up Hypervibe for ${escapeHtml(params.project.name)}`,
-        leadHtml: `Hypervibe creates its own limited access in AWS account ${escapeHtml(plan.accountId)} and stops using this sign-in. These cost nothing. `
+        leadHtml: `Hypervibe creates its own limited access in AWS account ${escapeHtml(plan.accountId)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(awsCertificateAccessReview(plan.customDomains))} `
           + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(region)}</span>`,
         items: (pending.length ? pending : plan.changes).map((change) => escapeHtml(change.change)),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
@@ -82,7 +83,7 @@ export async function connectAws(params: {
   return {
     status: 'needs_approval', accountId: plan.accountId, region, signedInAs: plan.signedInAs,
     changes: plan.changes.map(({ id, change, state }) => ({ id, change, state })),
-    message: `Signed in to AWS account ${plan.accountId}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing).`,
+    message: `Signed in to AWS account ${plan.accountId}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${awsCertificateAccessReview(plan.customDomains)}`,
   };
 }
 
@@ -96,7 +97,7 @@ export function awsConnectionScope(project: Pick<Project, 'name'>, repo?: string
  * change. Only when exactly one AWS account is connected (otherwise the person
  * picks by signing in to it) and its access is current for this Hypervibe.
  */
-async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false): Promise<AwsConnectResult | undefined> {
+async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false, customDomains = false): Promise<AwsConnectResult | undefined> {
   const secretStore = getSecretStore();
   const repository = new ConnectionRepository();
   const saved = repository.findAllByProvider('aws').filter((entry) => entry.status === 'verified').flatMap((connection) => {
@@ -110,7 +111,7 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
   const credentials: AwsEngineCredentials = { ...base, roleArn: `arn:aws:iam::${accountId}:role/hypervibe/${ACCOUNT_DEPLOY_ROLE}` };
   let auth;
   try { auth = await awsEngineAuthentication(credentials); } catch { return undefined; }
-  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings);
+  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings, customDomains);
   if (access !== 'current') return undefined;
   const scope = awsConnectionScope(project, repo);
   // Save this project's access, and move any project still on a per-project role.
@@ -161,7 +162,7 @@ export async function connectAwsStep(params: { project: Project; spec?: ProjectS
   const result = await connectAws({ project: params.project, ...(params.spec ? { spec: params.spec } : {}), ...(accountId ? { approveAccountId: accountId } : {}) });
   if (result.status === 'needs_approval') {
     return { status: 'needs_approval', result,
-      hint: 'Show the user the account, region and each change in one short list, then ask them to approve. On approval call again with awsAccountId set to this accountId.',
+      hint: 'Show the account, region, what the role can do to existing resources, and each change before asking for approval. On approval call again with awsAccountId set to this accountId.',
       ask: `Ask the user to approve setting up Hypervibe in AWS account ${result.accountId}.` };
   }
   if (result.status === 'waiting') {

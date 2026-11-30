@@ -22,6 +22,17 @@ export interface DnsZoneIdentity {
   };
 }
 
+/** A Route 53 alias stores its DNS name in values and inherits its target's TTL. */
+export interface Route53Alias {
+  hostedZoneId: string;
+  evaluateTargetHealth: boolean;
+}
+export const cloudFrontAliasZoneId = 'Z2FDTNDATAQYW2';
+export function isCloudFrontAlias(type: DnsRecordType, hostname: string, alias: Route53Alias): boolean {
+  return (type === 'A' || type === 'AAAA') && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudfront\.net\.?$/i.test(hostname)
+    && alias.hostedZoneId === cloudFrontAliasZoneId && alias.evaluateTargetHealth === false;
+}
+
 export interface DnsObservedRecord {
   /** Canonical, provider-importable identity including the zone scope. */
   nativeId: string;
@@ -30,6 +41,7 @@ export interface DnsObservedRecord {
   /** TXT is unquoted content; CAA is `flags tag "value"`; MX is `preference exchange.`. */
   values: string[];
   ttl: number;
+  route53Alias?: Route53Alias;
   proxied?: boolean;
 }
 
@@ -67,7 +79,10 @@ export interface DnsRecordIntent {
   /** TXT is unquoted content; CAA is `flags tag "value"`; MX is `preference exchange.`. */
   values: string[];
   ttl: number;
+  route53Alias?: Route53Alias;
   proxied?: boolean;
+  /** Certificate validation and exclusive public traffic have distinct DNS requirements. */
+  purpose?: 'traffic' | 'verification';
   authority: DnsRecordAuthority;
 }
 
@@ -93,6 +108,7 @@ export interface DnsRecord {
   type: string;
   content: string;
   ttl: number;
+  route53Alias?: Route53Alias;
   proxied?: boolean;
   priority?: number;
 }

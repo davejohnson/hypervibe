@@ -7,6 +7,7 @@ import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-d
 import { awsImageBuildspec } from '../aws-buildspec.js';
 import { awsDatabaseQuerySecretName } from '../aws-database-query-secret.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
+import { addAwsCustomDomain, type AwsDomainInput } from './aws-custom-domain.config.js';
 import { addTasks } from './aws-engine.tasks.js';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
 import { addAwsObserverConfiguration } from './aws-observer.config.js';
@@ -20,6 +21,7 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  * RDS itself, so no secret ever enters engine state.
  */
 export interface AwsEngineInput {
+  customDomain?: AwsDomainInput;
   recoveryCopy?: DatabaseRecoverySource & { environmentTag?: string };
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
@@ -352,6 +354,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     runtime_role_arn: { value: '${aws_iam_role.runtime.arn}' },
   } };
   const configuration = { files, resources };
+  if (input.customDomain) addAwsCustomDomain(configuration, input.customDomain);
   addAwsRecoveryCopy(configuration, input.recoveryCopy);
   return configuration;
 }

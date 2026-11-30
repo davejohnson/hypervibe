@@ -309,14 +309,31 @@ Plan DNS through `hv_plan`, apply its saved stage, and plan again to continue th
 consumer workflow. Hypervibe manages OpenTofu privately; no separate installation
 or direct record-writing workaround is needed.
 
-On Cloud Run, set `environment.domain` and `environment.dns` for the main
-custom hostname. AWS and Azure currently issue a native HTTPS address. If a
-custom hostname is required on either, explain the hosting limitation before
-creating resources. On Cloud Run, put additional hostnames on the same public service with
+Use `environment.domain` and `environment.dns` for the primary hostname.
+For an AWS or Azure launch, start with the hostname the user supplied. If DNS
+is unspecified, `hv_launch` looks for its publicly delegated zone using the
+project’s connected accounts. On `needs_dns` with a matching zone, save the
+returned `dns` selection with `hv_spec` and continue. Ask the user for DNS
+access or a choice of accounts only when needed.
+
+AWS uses CloudFront in front of the existing public web service. The estimate
+includes requests and data transfer. A zone apex on AWS requires Route 53 or
+Cloudflare DNS. Azure publishes the route before it can issue its free managed
+certificate. Explain the possible HTTPS interruption if that hostname already
+serves a site. Show the current and proposed destinations for a traffic change.
+For a running app with HTTPS still pending, use `hv_plan` to check progress and
+apply any remaining reviewed changes. Share the custom URL once it is serving.
+
+On Cloud Run, put additional hostnames on the same public service with
 `environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
 zone and connection scope. Each mapping and certificate has its own readiness
-check. SendGrid records wait for an observed domain authorization. Existing
-records require explicit exact-ID adoption and preservation of unrelated values.
+check. SendGrid records wait for an observed domain authorization. For an existing, unambiguous traffic record,
+the agent can save the proposed native ID and its current public targets, then
+show the exact traffic change for approval. Conflicting record types or several
+competing routes require separate review. Verification values stay private.
+DNS ownership state currently requires the installation that managed the
+records. Project-owned DNS state for teammates is tracked in
+[the DNS ownership issue](https://github.com/davejohnson/hypervibe/issues/953).
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.
