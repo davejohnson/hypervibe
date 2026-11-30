@@ -115,11 +115,12 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
     }
     if (raw.mode === 'data' || action === 'read') continue;
     const paths = action === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
-    const access = reviewedAccess(raw.type, raw.change ?? {});
+    const { facts: access, approve } = reviewedAccess(raw.type, raw.change ?? {}, action, paths);
     const oldCopy = (action === 'delete' || action === 'replace') && previousRecoveryCopy(raw);
     changes.push({
       ...(oldCopy && { previousRecoveryCopy: oldCopy }),
       ...(access.length ? { access } : {}),
+      ...(approve ? { accessNeedsApproval: true } : {}),
       address: raw.address,
       type: raw.type,
       action,
@@ -218,8 +219,8 @@ export function translateEnginePlan(params: {
       : undefined;
     const access = changes.flatMap(change => (change.access ?? []).map(fact => ({ ...fact, field: change.address + '.' + fact.field })));
     const accessChanges = access.filter(fact => fact.from !== fact.to);
-    const confirmAccess = changes.some(change => change.type === 'google_cloud_run_v2_service_iam_member' && change.action === 'create')
-      || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent');
+    const confirmAccess = changes.some(change => change.accessNeedsApproval
+      || (change.type === 'google_cloud_run_v2_service_iam_member' && change.action === 'create'));
     diff.push(...accessChanges);
     actions.push({
       id: actionId,
