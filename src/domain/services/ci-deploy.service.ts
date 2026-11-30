@@ -417,13 +417,13 @@ type WorkflowSelection = {
 };
 type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string } | ({ ok: true } & ManagedWorkflowContract);
 
-export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' = 'use-installed'): WorkflowResolution {
+export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' | 'rollback' = 'use-installed'): WorkflowResolution {
   const desired = compileManagedWorkflowContract(params);
   if (intent === 'publish' || !desired.ok || !desired.binding?.inputHash || !desired.binding.contentHash || desired.inputHash === desired.binding.inputHash
     || desired.target.kind !== 'production' || desired.target.autoDeployOnPush || desired.target.promoteFromEnvironment) return desired;
   // An unchanged installation can keep operating its reviewed staging workflow until its replacement PR is accepted.
   try {
-    const previous = compileManagedWorkflowContract(params, params.environmentName);
+    const previous = compileManagedWorkflowContract(params, intent);
     if (previous.ok && previous.target.promoteFromEnvironment === 'staging' && previous.inputHash === desired.binding.inputHash) {
       return { ...previous, useRecordedContent: true };
     }
@@ -433,8 +433,8 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
   return desired;
 }
 
-function compileManagedWorkflowContract(params: WorkflowSelection, previousStagingPromotionFor?: string): WorkflowResolution {
-  const { targets, migration } = resolveBranchDeployTargets(params.project, previousStagingPromotionFor);
+function compileManagedWorkflowContract(params: WorkflowSelection, installedPromotion?: 'use-installed' | 'rollback'): WorkflowResolution {
+  const { targets, migration } = resolveBranchDeployTargets(params.project, installedPromotion ? params.environmentName : undefined);
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
     return {
@@ -457,23 +457,27 @@ function compileManagedWorkflowContract(params: WorkflowSelection, previousStagi
     migration,
     params.environmentSpec.ios
   );
-  const inputHash = githubActionsWorkflowInputHash({
+  const inputs = {
     provider: params.environmentSpec.hosting.provider,
     target,
     migration,
     ios: params.environmentSpec.ios,
-  });
+  };
   const environment = params.environment === undefined
     ? new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName)
     : params.environment;
+  const binding = ciBindings(environment)[workflow.path];
+  // The production branch-head check applies to forward releases. A rollback may
+  // still use an exact accepted staging workflow that predates that check.
+  const historicalHash = installedPromotion === 'rollback' ? githubActionsWorkflowInputHash(inputs, 0) : undefined;
   return {
     ok: true,
     target,
     workflow,
-    inputHash,
+    inputHash: historicalHash && historicalHash === binding?.inputHash ? historicalHash : githubActionsWorkflowInputHash(inputs),
     renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)),
     environment,
-    binding: ciBindings(environment)[workflow.path],
+    binding,
   };
 }
 

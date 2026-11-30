@@ -823,12 +823,15 @@ describe('ci-deploy.service', () => {
         binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
       const params = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
       expect(workflow.content).not.toContain('Verify promotion release evidence');
-      const installed = resolveManagedWorkflowContract(params);
+      const installed = resolveManagedWorkflowContract(params, 'rollback');
       if (!installed.ok) throw new Error(installed.error);
       expect(installed.inputHash).toBe(oldHash);
       expect(installed.workflow.promoteFromEnvironment).toBe('staging');
       const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
       expect(observed.acceptance).toBe('pinned');
+      // This installation predates the branch-head check required for a new production release.
+      const release = await planGitHubActionsRelease(params);
+      expect(release.action?.metadata?.blockedReason).toBe('github_release_workflow_drift');
 
       const plan = await planGitHubActionsDeploy(params);
       expect(plan.action).toMatchObject({ type: 'update', verified: true, reason: expect.stringContaining('staging release'),
@@ -842,6 +845,17 @@ describe('ci-deploy.service', () => {
       expect(write.mock.calls[0][4]).toEqual([{path: workflow.path, content: workflow.content}]);
       expect(createPull.mock.calls[0][2]).toMatchObject({ base: 'main', body: expect.stringContaining('staging release') });
       expect(dispatch).not.toHaveBeenCalled();
+
+      vi.mocked(GitHubAdapter.prototype.getFileContent).mockResolvedValue(acceptedContent + '\n# edit');
+      const edited = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
+      expect(edited.acceptance).toBe('drift');
+
+      acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
+        binding: { contentHash: sha256(acceptedContent), inputHash: 'a'.repeat(64), managedPaths: [workflow.path] } });
+      const wrongBinding = resolveManagedWorkflowContract({ ...params, environment: envRepo.findById(environmentId) }, 'rollback');
+      if (!wrongBinding.ok) throw new Error(wrongBinding.error);
+      const unrecognized = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: wrongBinding });
+      expect(unrecognized.acceptance).toBe('drift');
     });
 
     it('keeps a matching installed staging workflow available for verified rollback while a removal is being reviewed', async () => {
