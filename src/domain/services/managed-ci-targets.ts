@@ -219,7 +219,7 @@ export function managedCiEnvironmentBindings(
   };
 }
 
-export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec): {
+export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec, previousStagingPromotionFor?: string): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -244,7 +244,8 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
     );
     const defaultPromotionSource = spec.environments.staging;
     const promoteFromEnvironment = environment.deploy.promoteFrom ?? (
-      kind === 'production'
+      environmentName === previousStagingPromotionFor
+      && kind === 'production'
       && !autoDeployOnPush
       && defaultPromotionSource?.deploy?.strategy === 'branch'
       && defaultPromotionSource.deploy.trigger !== 'native'
