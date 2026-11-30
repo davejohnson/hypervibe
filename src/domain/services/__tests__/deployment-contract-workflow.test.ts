@@ -107,6 +107,44 @@ function workflow(
   );
 }
 
+describe('production deployment source', () => {
+  const build = workflow('railway', 'production').content;
+  const steps = parse(build).jobs.deploy.steps;
+  const selected = DEPLOY_SHA;
+  const other = 'b'.repeat(40);
+
+  async function run(ref: string, runSha: string, selectedSha: string, response: unknown) {
+    const getRef = vi.fn(async () => ({data: response}));
+    const step = steps.find((s: {name?: string}) => s.name === 'Verify production branch head');
+    expect(step.env.HYPERVIBE_SOURCE_SHA).toBe('${{ steps.deploy.outputs.sha }}');
+    expect(step.if).toBe("steps.deploy.outputs.operation != 'rollback'");
+    await new AsyncFunction('process', 'github', 'context', step.with.script)(
+      {env: {...step.env, HYPERVIBE_SOURCE_SHA: selectedSha}},
+      {rest: {git: {getRef}}}, {repo: {owner: 'dave', repo: 'contract-app'}, ref, sha: runSha},
+    );
+    expect(getRef).toHaveBeenCalledWith({owner: 'dave', repo: 'contract-app', ref: 'heads/main'});
+  }
+  const head = (sha: string) => ({ref: 'refs/heads/main', object: {type: 'commit', sha}});
+  it.each([
+    ['queued push', 'refs/heads/main', other, other, head(selected)],
+    ['manual historical source', 'refs/heads/main', selected, other, head(selected)],
+    ['old workflow requesting the new commit', 'refs/heads/main', other, selected, head(selected)],
+    ['tag of the same name', 'refs/tags/main', selected, selected, head(selected)],
+    ['unverified branch', 'refs/heads/main', selected, selected, null],
+    ['wrong returned branch', 'refs/heads/main', selected, selected, {...head(selected), ref: 'refs/heads/main-old'}],
+  ] as const)('blocks %s in the generated deploy job', async (_label, ref, runSha, sourceSha, remote) => {
+    await expect(run(ref, runSha, sourceSha, remote)).rejects.toThrow(/branch/i);
+  });
+  it('accepts the exact current commit and keeps the checked rollback path', async () => {
+    await run('refs/heads/main', selected, selected, head(selected));
+    const order = workflowStepIdentifiers(build);
+    expect(order.indexOf('Verify production branch head')).toBeGreaterThan(order.indexOf('Resolve deploy SHA'));
+    expect(order.indexOf('Verify production branch head')).toBeLessThan(order.indexOf('actions/checkout@v7'));
+    expect(order).toContain('Verify rollback release evidence');
+    expect(workflow('railway', 'staging').content).not.toContain('Verify production branch head');
+  });
+});
+
 type GateResult = {
   core: {
     error: ReturnType<typeof vi.fn>;
