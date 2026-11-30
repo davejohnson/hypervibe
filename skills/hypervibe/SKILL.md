@@ -251,6 +251,13 @@ For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
 requires explicit intent to adopt and the exact reviewed mapping.
 
+To recover PostgreSQL data in a managed cloud environment, set
+`database.restoreCopy.at` to the requested time and review the normal plan.
+For a standard Google Cloud backup, `database.restoreCopy.backupRunId` selects
+the run instead. Explain that the separate server contains every database on
+the source and incurs charges until removed. Keep app traffic on its existing
+database unless the user separately asks to switch it.
+
 ## Moving to another computer
 
 Clone the project repository and connect GitHub and the project’s cloud account

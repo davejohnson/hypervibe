@@ -1,3 +1,4 @@
+import { addAzureRecoveryCopy, type AzureRecoverySource } from './azure-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAzureMonitoring, addAzureSharedDatabaseMonitoring } from './azure-monitoring.config.js';
 import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
@@ -25,6 +26,7 @@ import type { EngineConfiguration, EngineResourceMapping } from '../../../../dom
  * server's administrator password is ephemeral and write-only. See
  * docs/opentofu-engine-azure.md.
  */
+
 interface AzurePlacement {
   tenantId: string;
   subscriptionId: string;
@@ -54,6 +56,7 @@ export const azureAppsEnvironmentName = (sharedPrefix: string): string => `${sha
 export const AZURE_NETWORK = { space: '10.61.0.0/16', apps: '10.61.0.0/23', endpoints: '10.61.2.0/27' } as const;
 
 export interface AzureEngineInput extends AzurePlacement {
+  recoveryCopy?: AzureRecoverySource;
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
@@ -551,7 +554,9 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   files['outputs.tf.json'] = { output: {
     runtime_identity_client_id: { value: '${azurerm_user_assigned_identity.runtime.client_id}' },
   } };
-  return { files, resources };
+  const configuration = { files, resources };
+  addAzureRecoveryCopy(configuration, input, input.recoveryCopy);
+  return configuration;
 }
 
 /** The environment's private-package build identity, applied before its first image. */

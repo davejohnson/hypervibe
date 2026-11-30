@@ -112,6 +112,17 @@ export function gcpDatabasePlanBlocker(environmentGcpProjectId: string, binding:
   return undefined;
 }
 
+/** Select a settled source and the owner the engine must confirm on the native Cloud SQL instance. */
+export function gcpDatabaseRecoverySource(scope: { projectId: string; cloudProject: string; region: string; environmentId: string }, binding: GcpDatabaseBinding) {
+  const location = gcpDatabaseLocation(scope.cloudProject, binding);
+  if (!location || location.gcpProjectId !== scope.cloudProject || !/^[a-z][a-z0-9-]*$/.test(location.instanceName)
+    || (location.region && location.region !== scope.region) || binding.database?.allocation === 'started' || binding.database?.move || binding.database?.moveTo) return;
+  const owner = gcpDatabaseOnSharedServer(binding)
+    ? { tag: GCP_SHARED_DATABASE_LABEL, value: scope.projectId.toLowerCase() } as const
+    : { tag: 'hv-environment', value: scope.environmentId.toLowerCase() } as const;
+  return { ...location, owner };
+}
+
 /**
  * What to save when the environment's own instance is created or changed. An
  * environment whose database is still on a shared server keeps that record and

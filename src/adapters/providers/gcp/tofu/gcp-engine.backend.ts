@@ -1,3 +1,4 @@
+import { addGoogleRecoveryCopy, type GoogleRecoverySource } from './gcp-recovery-copy.js';
 import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
 import { CLOUD_RUN_RESERVED_ENV, type GcpStorageEnv, type GcpS3StorageEnv } from '../../../../domain/services/gcp-runtime-env.js';
@@ -107,6 +108,7 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
+  recoveryCopy?: GoogleRecoverySource;
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
   budgetDisplayName?: string;
@@ -817,7 +819,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     if (!bucket) throw new Error(`Only desired storage can be adopted (${name}).`);
     imports[`google_storage_bucket.${storageEngineKey(name)}`] = bucket.bucketName;
   }
-  return {
+  const configuration: EngineConfiguration = {
     ...(Object.keys(imports).length ? { imports } : {}),
     files: {
       ...(Object.keys(imports).length ? { 'imports.tf.json': { import: Object.entries(imports).map(([to, id]) => ({ to, id })) } } : {}),
@@ -870,6 +872,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     },
     resources,
   };
+  addGoogleRecoveryCopy(configuration, input.recoveryCopy);
+  return configuration;
 }
 
 /** Builds engine process credentials from a saved GCP connection. */

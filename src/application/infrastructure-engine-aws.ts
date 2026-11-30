@@ -1,3 +1,4 @@
+import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
@@ -301,6 +302,12 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     for (const key of Object.keys(storage)) if (key in environmentSpec.envVars) throw new Error(`Environment variable ${key} conflicts with storage ${buckets[0]}.`);
     return { ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage };
   };
+  const point = environmentSpec.database?.restoreCopy;
+  const saved = point && awsBinding(context.environment).database;
+  if (point && (!saved || saved.clusterArn !== context.shared.clusterArn || saved.name !== context.database.name
+    || saved.accountId !== context.connection.accountId || saved.region !== context.connection.region)) {
+    throw new HvError('VALIDATION', 'Restoring a database requires its existing Aurora cluster and database binding in this AWS account and region.');
+  }
   const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'aws');
   return {
     accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix,
@@ -311,6 +318,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     environmentId: context.environment.id, parameterPath: context.parameterPath,
+    ...(point && saved ? { recoveryCopy: { point, database: saved.name, source: saved.clusterArn } } : {}),
     ...(environmentSpec.database ? { database: { clusterArn: context.shared.clusterArn, name: context.database.name } } : {}),
     storage: Object.entries(environmentSpec.storage ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, storage]) => ({
       name, bucket: bucketName(name), ...(storage.versioning ? { versioning: true } : {}), ...(storage.browserUploads ? { browserUploads: true } : {}),

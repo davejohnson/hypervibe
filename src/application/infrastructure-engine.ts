@@ -46,7 +46,8 @@ import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { iamDatabaseUser, reviewDedicatedBackupPlan } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
-import { gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
+import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
+import { gcpDatabaseRecoverySource, gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
 import { googleSharedDatabaseCloud, sharedDatabase, type SharedDatabaseEngine } from './shared-database/index.js';
 import { imageRepositoryConfiguration, imageRepositoryState, observeImageRepository } from '../adapters/providers/gcp/gcp-image-repository.js';
 import { execFile } from 'child_process';
@@ -1163,6 +1164,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Reuse a recorded identity before inventing one: an interrupted create may have succeeded on Google.
   const databaseBlocker = gcpDatabasePlanBlocker(context.gcpProjectId, engineBinding, context.environment.id);
   if (databaseBlocker) return { blocked: [databaseBlocker] };
+  const restorePoint = databaseSpec?.restoreCopy;
+  const recoverySource = restorePoint && gcpDatabaseRecoverySource({ projectId: project.id, cloudProject: context.gcpProjectId,
+    region: context.region, environmentId: context.environment.id }, engineBinding);
+  if (restorePoint && !recoverySource) {
+    return { blocked: ['Restore a copy from an existing Cloud SQL database bound to this environment. Finish any database move first.'] };
+  }
   const databaseSecretId = engineSecretId(environmentName, ENGINE_DATABASE_URL_KEY);
   // A database on the app's shared server belongs to its own module. This planner places what the module returns
   // (actions, the connection for workloads, the secret version) and plans no instance, login or removal of its own.
@@ -1398,6 +1405,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(project.id, environmentName, 'cloudrun');
   const configure = (adopt?: { databaseInstance?: string; buckets?: string[] }) => buildCloudRunConfiguration({ retireSpendWarning,
     adopt: { ...adopt, secrets: adoptSecrets },
+    ...(restorePoint && recoverySource ? { recoveryCopy: { source: `${context.gcpProjectId}:${context.region}:${recoverySource.instanceName}`,
+      database: recoverySource.databaseName, point: restorePoint,
+      owner: recoverySource.owner } } : {}),
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,
     ...input,
@@ -1480,6 +1490,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   }
   if (planned.blockers.length) return { blocked: planned.blockers };
+  if (restorePoint && 'backupRunId' in restorePoint && recoverySource &&
+      planned.actions.some(action => action.id === 'database:restore-copy' && ['create', 'replace'].includes(action.type))) {
+    const read = (suffix: string) => sqlAdmin(token, context.gcpProjectId, 'instances/' + recoverySource.instanceName + suffix,
+      { signal: AbortSignal.timeout(15_000), redirect: 'error' });
+    if (!await retainedCloudSqlBackup(read, context.gcpProjectId, recoverySource.instanceName, restorePoint.backupRunId).catch(() => false)) {
+      return { blocked: ['Choose a retained, successful automatic backup of this Cloud SQL instance.'] };
+    }
+  }
   // What each workload runs as and references under this plan. A workload the refreshed plan leaves
   // unchanged is already in that state; the rest are recorded when their change is applied.
   const scopeWorkloads = secretScope.active ? plannedScopeWorkloads(input) : undefined;

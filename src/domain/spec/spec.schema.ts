@@ -269,11 +269,19 @@ const databaseResilienceSchema = z.object({
   }
 });
 
+const databaseRestoreCopySchema = z.union([
+  z.object({ at: z.iso.datetime({ offset: true }).refine(at => Date.parse(at) <= Date.now(), 'Choose a recovery time in the past.') }).strict(),
+  z.object({ backupRunId: z.string().regex(/^[1-9]\d{0,18}$/).refine(id => id.length < 19 || (id.length === 19 && id <= '9223372036854775807'), 'Choose a valid Cloud SQL backup run ID.') }).strict(),
+]);
+export type DatabaseRestoreCopy = z.infer<typeof databaseRestoreCopySchema>;
+
 export const databaseSpecSchema = z.object({
   provider: providerIdSchema,
   engine: z.literal('postgres').default('postgres'),
   /** Request the cloud's own automated PostgreSQL backups. Omit to preserve the provider's policy. */
   automatedBackups: z.literal(true).optional(),
+  /** A separately billed PostgreSQL copy. The app keeps its current connection. */
+  restoreCopy: databaseRestoreCopySchema.optional(),
   /**
    * Optional one-shot bootstrap/seed command. hv_plan emits a visible database
    * seed action. hv_apply runs it inside the deployed service environment and
@@ -1770,6 +1778,13 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
     ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
+  }
+  const restore = environment.database?.restoreCopy;
+  if (restore && (environment.hosting.provider === 'railway' ||
+    environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
+    ('backupRunId' in restore && environment.hosting.provider !== 'cloudrun'))) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'restoreCopy'],
+      message: 'A recovery copy requires the hosting cloud’s PostgreSQL database. Only Cloud SQL accepts a backup run ID.' });
   }
   if (environment.database?.automatedBackups && (environment.hosting.provider === 'railway'
     || environment.database.provider !== nativeDatabaseProvider(environment.hosting.provider))) {

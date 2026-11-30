@@ -24,6 +24,29 @@ interface RawResourceChange {
   };
 }
 
+// These provider attributes identify the same database copy and contain only its generated name.
+const copyNames: Record<string, { provider: string; field: string }> = {
+  google_sql_database_instance: { provider: 'gcp', field: 'name' },
+  aws_rds_cluster: { provider: 'aws', field: 'cluster_identifier' },
+  aws_rds_cluster_instance: { provider: 'aws', field: 'identifier' },
+  azurerm_postgresql_flexible_server: { provider: 'azure', field: 'name' },
+  azurerm_private_endpoint: { provider: 'azure', field: 'name' },
+  azurerm_postgresql_flexible_server_active_directory_administrator: { provider: 'azure', field: 'server_name' },
+};
+
+function previousRecoveryCopy(raw: RawResourceChange): string | undefined {
+  const field = typeof raw.type === 'string' && copyNames[raw.type]?.field;
+  if (!field || raw.address !== raw.type + '.restore_copy') return;
+  const before = raw.change?.before;
+  const sensitive = raw.change?.before_sensitive;
+  if (!before || typeof before !== 'object' || sensitive === true
+    || (sensitive && typeof sensitive === 'object' && containsSensitive((sensitive as Record<string, unknown>)[field]))) return;
+  const value = (before as Record<string, unknown>)[field];
+  if (typeof value !== 'string') return;
+  const pattern = raw.type === 'aws_rds_cluster_instance' ? /^(hv-recovery-[a-f0-9]{16})-writer$/ : /^(hv-recovery-[a-f0-9]{16})$/;
+  return pattern.exec(value)?.[1];
+}
+
 function classify(actions: unknown): EngineChangeAction | 'unsupported' {
   if (!Array.isArray(actions)) return 'unsupported';
   const key = actions.join(',');
@@ -93,7 +116,9 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
     if (raw.mode === 'data' || action === 'read') continue;
     const paths = action === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
     const access = reviewedAccess(raw.type, raw.change ?? {});
+    const oldCopy = (action === 'delete' || action === 'replace') && previousRecoveryCopy(raw);
     changes.push({
+      ...(oldCopy && { previousRecoveryCopy: oldCopy }),
       ...(access.length ? { access } : {}),
       address: raw.address,
       type: raw.type,
@@ -125,6 +150,7 @@ export interface EnginePlanTranslation {
 export function translateEnginePlan(params: {
   provider: string;
   parsed: ParsedEnginePlan;
+  environmentState?: boolean;
   configuration: EngineConfiguration;
   segment: Omit<EngineActionSegment, 'addresses'>;
 }): EnginePlanTranslation {
@@ -132,8 +158,16 @@ export function translateEnginePlan(params: {
     `OpenTofu proposed an unsupported action for ${address}; Hypervibe will not apply it.`);
   const grouped = new Map<string, { changes: EngineResourceChange[] }>();
   const unmanagedDeletes: string[] = [];
+  const mappings = { ...params.configuration.resources };
   for (const change of params.parsed.changes) {
-    const mapping = params.configuration.resources[change.address];
+    // Removing restoreCopy drops it from the generated configuration. Its managed state contains the
+    // original provider address and refreshed native name. An unrelated unmapped delete stays blocked.
+    if (!mappings[change.address] && params.environmentState && change.action === 'delete' && change.previousRecoveryCopy
+      && copyNames[change.type]?.provider === params.provider) {
+      mappings[change.address] = { actionId: 'database:restore-copy', kind: 'database', name: change.previousRecoveryCopy,
+        dataBearing: true, billable: true, requiresConfirm: true };
+    }
+    const mapping = mappings[change.address];
     if (!mapping) {
       if (change.action === 'delete') unmanagedDeletes.push(change.address);
       if (change.action !== 'noop') {
@@ -148,18 +182,27 @@ export function translateEnginePlan(params: {
 
   const actions: PlanAction[] = [];
   for (const [actionId, { changes }] of grouped) {
-    const mapping = params.configuration.resources[changes[0]!.address]!;
+    const mapping = mappings[changes[0]!.address]!;
     const dominant = changes.reduce((best, change) =>
       ACTION_RANK[change.action] > ACTION_RANK[best.action] ? change : best);
     // Deleting one resource while creating its successor (a service becoming a worker pool) is a replacement.
     const succession = changes.some((change) => change.action === 'delete') && changes.some((change) => change.action === 'create');
     const type = succession ? ENGINE_ACTION_TYPE.replace : ENGINE_ACTION_TYPE[dominant.action as Exclude<EngineChangeAction, 'read'>];
     const destructive = changes.some((change) => change.action === 'delete' || change.action === 'replace');
+    let removal = '';
+    if (actionId === 'database:restore-copy' && destructive) {
+      const oldCopies = new Set(changes.filter(c => c.action === 'delete' || c.action === 'replace').map(c => c.previousRecoveryCopy));
+      if (oldCopies.size !== 1 || oldCopies.has(undefined)) {
+        blockers.push('The database copy selected for removal could not be identified.');
+        continue;
+      }
+      removal = ' This removes the existing database copy ' + [...oldCopies][0] + '.';
+    }
     const adopting = changes.some((change) => change.action === 'import');
     // A database major-version change is irreversible and needs its own explicit approval.
     // Resizing in place changes the bill without creating anything.
     const costChange = changes.some((change) => change.action === 'update'
-      && params.configuration.resources[change.address]?.costAttributes?.some(attribute =>
+      && mappings[change.address]?.costAttributes?.some(attribute =>
         change.changedAttributePaths.some(path => overlapsCostPath(path, attribute))));
     const majorUpgrade = changes.some((change) => change.action === 'update' && change.changedAttributes.includes('database_version'));
     // Field lists help review changes to existing resources; for creates and deletes they are noise.
@@ -184,10 +227,10 @@ export function translateEnginePlan(params: {
       reason: type === 'noop'
         ? 'OpenTofu reports no changes.'
         : `OpenTofu will ${changes.filter((c) => c.action !== 'noop').map((c) => c.action === 'import'
-          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.`,
+          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
       ...(diff.length ? { diff } : {}),
       ...(changes.some(change => (change.action === 'delete' || change.action === 'replace')
-        && params.configuration.resources[change.address]?.dataBearing) ? { dataBearing: true } : {}),
+        && mappings[change.address]?.dataBearing) ? { dataBearing: true } : {}),
       ...(costChange || (mapping.billable && (dominant.action === 'create' || dominant.action === 'replace')) ? { billable: true } : {}),
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
       ...(destructive || adopting || majorUpgrade || costChange || accessChanges.some(fact => fact.from !== 'resource absent' && fact.to !== 'resource absent') || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
