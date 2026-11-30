@@ -42,7 +42,7 @@ export async function readPublishedSetup(root: string) {
 }
 
 export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
-  published?: Awaited<ReturnType<typeof readPublishedSetup>>): Promise<ProductionSource> {
+  { published, localReleaseExport }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean } = {}): Promise<ProductionSource> {
   const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
   const repository = repositoryIdentity(detectGitRemoteUrl(root));
   if (!repository || spec?.project !== project || !spec.environments[environment]) {
@@ -64,7 +64,7 @@ export async function verifyProductionCheckout(root: string, project: string, en
     throw new HvError('VALIDATION', 'Production changed since this plan was reviewed. Preview it again before applying.');
   }
   const changes = await git(root, ['status', '--porcelain', '--untracked-files=all', '--', '.hypervibe/spec.json', '.hypervibe/bindings.json', '.github/workflows']);
-  if (!changes.ok || changes.out) {
+  if (!changes.ok || changes.out && !(changes.out === 'M .hypervibe/bindings.json' && localReleaseExport?.(commit))) {
     throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.`);
   }
   return { repository, environment, branch, commit };

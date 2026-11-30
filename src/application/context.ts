@@ -19,7 +19,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
 import { detectGitRemoteUrl, parseGitHubRepoFromRemote, repositoryIdentity } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, sameReleaseTargets, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
@@ -158,20 +158,22 @@ export function createCommandContext(): CommandContext {
       const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
       const unchanged = isDeepStrictEqual(existing.platformBindings, merged);
       const previous = repos.environments.bindingSource(existing.id);
-      if (unchanged && (previous || readOnly)) continue;
+      const imported = previous?.startsWith('export:') ? null : previous;
+      if (unchanged && (imported || readOnly)) continue;
       // The public export may include data derived from component records.
       const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
         ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
       const recorded = publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id));
       const differs = !isDeepStrictEqual(recorded, platformBindings);
+      const sameTargets = differs && sameReleaseTargets(recorded, platformBindings);
       if (readOnly) {
-        if (differs) throw readOnlyConflict();
+        if (differs && !sameTargets) throw readOnlyConflict();
         continue;
       }
       let source: string | null;
       if (Object.keys(recorded).length && differs) {
         if (unchanged) continue; // This device already retains the newer recovery receipt.
-        source = previous && publishedCommit(envName);
+        source = publishedCommit(envName);
         if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
           throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
             hint: 'Pull the published bindings for this environment. If this device holds newer verified resource IDs, publish those bindings first.',
@@ -180,7 +182,7 @@ export function createCommandContext(): CommandContext {
       } else {
         // A provider write clears the previous commit. Before re-establishing its
         // baseline, verify that the published export agrees with the recorded IDs.
-        source = Object.keys(recorded).length ? previous ?? publishedCommit(envName) : localCommit();
+        source = Object.keys(recorded).length ? imported ?? publishedCommit(envName) : localCommit();
       }
       if (unchanged && !source) continue;
       verify.push(() => repos.environments.bindingSource(existing.id) === previous

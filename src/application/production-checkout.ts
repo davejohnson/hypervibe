@@ -1,16 +1,16 @@
 import { commandEnvironment } from './command-environment.js';
 import path from 'node:path';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
-import { verifyProductionCheckout } from './production-git.js';
+import { readPublishedSetup, verifyProductionCheckout } from './production-git.js';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
 import { isProductionEnvironment } from '../domain/spec/production-environment.js';
-import { readPublishedSetup } from './production-git.js';
 import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
+import { matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 
 type Input = Record<string, unknown>;
@@ -124,7 +124,12 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     if (!names.length) continue;
     if (saved && !reviewed) throw new HvError('VALIDATION', 'Preview production again to record the current published commit before applying.');
     for (const environment of names) {
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, published);
+      const checkRelease = command === 'hv_rollback' && matched ? (commit: string) => {
+        const env = ctx.repos.environments.findByProjectAndName(matched.id, environment);
+        return !!env && matchesLocalReleaseExport(root, name, env, commit,
+          publicPlatformBindings(env, spec?.environments[environment]?.backups, () => ctx.repos.components.findByEnvironmentId(env.id)));
+      } : undefined;
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }
