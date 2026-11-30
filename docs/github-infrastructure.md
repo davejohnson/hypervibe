@@ -348,6 +348,8 @@ desktop error inbox can be added later as a separate desired-state capability.
 
 New GitHub Actions projects include `github.backlogReview`. Run `hv_plan scope="repository"` and review the proposed daily workflow and standalone, licensed Hyperteam reviewer. Apply the saved plan to open the repository infrastructure PR. Merging the generated files enables the schedule. Set the field to false to retire the managed files. Existing projects can opt in with `hv_spec`.
 
+The first workflow run and every rerun show proposed changes in the Actions summary. On later runs, a review proposing more than three closures also previews the entire batch for individual review.
+
 The workflow checks current repository evidence, closes completed or obsolete work and applies priority labels to relevant issues and ready pull requests as they age. Each changed item has a reason, an evidence link and an undo instruction. The Actions run records completed changes for the daily email. Optionally configuring the repository Actions secret `HYPERTEAM_ANTHROPIC_API_KEY` allows bounded assessment of repository excerpts through that Anthropic account.
 
-The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/bbb73eeff1299435cdfa507ec2c26fa46d6fbb83). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.
+The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/fd4e799e59fe534e536f807fc975ba5ba135764a). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.

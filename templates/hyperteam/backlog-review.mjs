@@ -6766,6 +6766,13 @@ async function backlogReview(github, id, now, publisher, modelKey) {
 	const { judgments, coverage } = await judgeBacklog(github, repository, items, now, modelKey);
 	const proposed = proposedBacklogActions(items, reviewBacklog(items, now, judgments), now);
 	const notes = [matches, coverage].filter(Boolean).join(" ");
+	const runNumber = Number(process.env.GITHUB_RUN_NUMBER);
+	const closes = proposed.filter(change => change.operation !== "prioritize").length;
+	if (publisher && (!Number.isSafeInteger(runNumber) || runNumber < 2 || publisher.runAttempt !== "1" || closes > 3)) {
+		const reason = closes > 3 ? "More than three closures were proposed. Review these items individually."
+			: "The first workflow run and all reruns preview changes.";
+		return { actions: [], markdown: renderBacklog(repository.full_name, proposed, items.length, true, notes + " " + reason) };
+	}
 	let actions = [];
 	if (publisher) {
 		const journal = proposed.length ? await ensureBacklogJournal(github, id) : await findBacklogJournal(github, id);
