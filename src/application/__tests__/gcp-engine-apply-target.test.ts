@@ -65,6 +65,7 @@ function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Recor
         planDigest: 'p', configurationDigest: 'c', engineVersion: '1.13.9', providerVersions: {}, addresses: ['google_cloud_run_v2_service.web'] } } }],
   } });
   return {
+    owner: environment.id.toLowerCase(),
     state: engineStatePaths({ provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' }),
     context: (selected?: string) => resolveEngineContext(ctx, project, specFor(selected), environment.name),
     launch: () => launchEnvironment(ctx, { project, spec: specFor(production), environmentName: environment.name, specRevision: 1 }),
@@ -141,7 +142,7 @@ it('stops if an older run leaves state during apply preflight', async () => {
   expect(f.read()).toEqual(prior);
 });
 
-it.each(['ordinary update', 'companion removal', 'failed state read', 'approved replacement', 'approved creation', 'approved removal', 'legacy update', 'missing legacy evidence', 'unverified replacement'] as const)(
+it.each(['ordinary update', 'enable billing labels', 'companion removal', 'failed state read', 'approved replacement', 'approved creation', 'approved removal', 'legacy update', 'missing legacy evidence', 'unverified replacement'] as const)(
   'preserves the original identities across a GCP apply (%s)', async mode => {
     const releaseResource = resourceName('release-command', { maxLength: 49, scope: [production, 'production'] });
     const workloads = [
@@ -152,10 +153,10 @@ it.each(['ordinary update', 'companion removal', 'failed state read', 'approved 
     ];
     const original = { resourceUid: 'previous-uid', environmentLabel: 'original-owner' };
     const legacy = mode === 'legacy update' || mode === 'missing legacy evidence' || mode === 'unverified replacement';
-    const previous = legacy ? {} : original;
+    const previous = legacy ? {} : mode === 'enable billing labels' ? { resourceUid: original.resourceUid } : original;
     const services = Object.fromEntries(workloads.slice(0, 3).map(w => [w.name, { [w.field]: w.resource, ...previous }]));
     const actions: PlanAction[] = workloads.map(w => ({
-      id: w.name === 'release' ? 'release-job:migrations' : 'service:' + w.name, type: mode === 'approved creation' ? 'create' : mode === 'companion removal' || mode === 'approved removal' ? 'destroy' : 'replace', requiresConfirm: true,
+      id: w.name === 'release' ? 'release-job:migrations' : 'service:' + w.name, type: mode === 'enable billing labels' ? 'update' : mode === 'approved creation' ? 'create' : mode === 'companion removal' || mode === 'approved removal' ? 'destroy' : 'replace', requiresConfirm: true,
       resource: { kind: 'service', provider: 'gcp', name: w.name }, reason: 'Reviewed workload and companion', verified: true,
       metadata: { engineSegment: { id: 'opentofu:tofu-plan', engine: 'opentofu', planDigest: 'p', configurationDigest: 'c', engineVersion: '1.13.9',
         providerVersions: {}, addresses: [w.address, 'google_project_iam_member.' + w.name] } },
@@ -166,9 +167,10 @@ it.each(['ordinary update', 'companion removal', 'failed state read', 'approved 
     let applied = false;
     vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async request => {
       if ((!applied && mode === 'missing legacy evidence') || applied && ['failed state read', 'unverified replacement'].includes(mode)) return { ok: true, present: false };
-      const uid = applied ? 'next-uid' : original.resourceUid, label = applied ? 'next-owner' : original.environmentLabel;
+      const uid = applied && mode !== 'enable billing labels' ? 'next-uid' : original.resourceUid;
+      const label = mode === 'enable billing labels' ? (applied ? f.owner : undefined) : applied ? 'next-owner' : original.environmentLabel;
       return { ok: true, present: true, value: request.project({ values: { root_module: { resources: workloads.map(w => ({
-        mode: 'managed', type: w.address.split('.')[0], address: w.address, values: { id: `projects/${production}/locations/${region}/${w.kind}/${w.resource}`, uid, labels: { 'hv-environment': label } },
+        mode: 'managed', type: w.address.split('.')[0], address: w.address, values: { id: `projects/${production}/locations/${region}/${w.kind}/${w.resource}`, uid, labels: label ? { 'hv-environment': label } : {} },
       })) } } }) };
     });
     vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async request => {
@@ -190,6 +192,7 @@ it.each(['ordinary update', 'companion removal', 'failed state read', 'approved 
       return;
     }
     const expected = mode === 'approved replacement' || mode === 'approved creation' ? { resourceUid: 'next-uid', environmentLabel: 'next-owner' }
+      : mode === 'enable billing labels' ? { resourceUid: original.resourceUid, environmentLabel: f.owner }
       : mode === 'missing legacy evidence' ? { releaseIdentityUnknown: true } : original;
     for (const w of workloads) expect(w.name === 'release' ? recorded.engine.releaseJobIdentity : recorded.services[w.name]).toMatchObject(expected);
   });

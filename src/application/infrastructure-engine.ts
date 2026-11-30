@@ -2170,8 +2170,9 @@ async function recordServiceBindings(
   const retained = [...changes.values()].includes('created') ? await retainedReleaseIdentities(tofu, context).catch(() => undefined) : undefined;
   const identityFor = (member: PlanAction, address: string, kind: WorkloadKind, resource: string, previous?: Partial<GcpReleaseIdentity>) => {
     const saved = (member.type === 'create' || member.type === 'replace') && changes.get(address) === 'created' && outcomes[address] === 'succeeded' ? retained?.get(address) : undefined;
-    if (saved?.id === `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}`) return saved.identity;
-    return previous?.resourceUid ? { resourceUid: previous.resourceUid, ...(previous.environmentLabel !== undefined ? { environmentLabel: previous.environmentLabel } : {}) } : unknownReleaseIdentity;
+    const identity = saved?.id === `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}` ? saved.identity : previous;
+    // Retain the environment that owns this UID even while its optional billing label is absent.
+    return identity?.resourceUid ? { resourceUid: identity.resourceUid, environmentLabel: identity.environmentLabel ?? context.environment.id.toLowerCase() } : unknownReleaseIdentity;
   };
   for (const member of members) {
     const addresses = engineSegmentOf(member)?.addresses ?? [];
@@ -2337,22 +2338,31 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
     if (!/^[a-z][a-z0-9-]{0,62}$/.test(resource)) return { blocked: 'The bound Cloud Run workload name is invalid.' };
     const expected = `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}`;
     const saved = retained?.get(releaseAddress(kind, name, target.releaseJob));
-    if (target.identity?.releaseIdentityUnknown) return { blocked: `Hypervibe lost the original Cloud Run identity for ${resource}. Restore its verified bindings from a backup before releasing.` };
+    if (target.identity?.releaseIdentityUnknown) return { blocked: `The binding for ${resource} no longer identifies its original Cloud Run UID. Release requires a previously verified binding for that UID.` };
     const needsRecovery = target.repair || target.identity?.resourceUid === undefined;
-    const recovered = needsRecovery && saved?.id === expected && (target.identity?.environmentLabel === undefined || target.identity.environmentLabel === saved.identity.environmentLabel) ? saved.identity : undefined;
-    if (target.repair && (!recovered || target.identity?.resourceUid && (target.identity.resourceUid !== recovered.resourceUid
-      || target.identity.environmentLabel !== recovered.environmentLabel))) return { blocked: `The retained worker pool identity does not match the binding for ${resource}. Check its original infrastructure state.` };
+    const knownOwner = target.identity?.environmentLabel;
+    const originalUid = target.identity?.resourceUid;
+    const sameOwner = saved?.identity.environmentLabel === knownOwner || knownOwner === undefined
+      || (saved?.identity.environmentLabel === undefined && originalUid && originalUid === saved?.identity.resourceUid);
+    let recovered = needsRecovery && saved?.id === expected && sameOwner ? saved.identity : undefined;
+    if (recovered && knownOwner && !recovered.environmentLabel) recovered = { ...recovered, environmentLabel: knownOwner };
+    if (target.repair && (!recovered || (originalUid && originalUid !== recovered.resourceUid))) {
+      return { blocked: `The retained worker pool identity does not match the binding for ${resource}. Check its original infrastructure state.` };
+    }
     const identity = recovered ?? target.identity;
     if (!identity?.resourceUid) return { blocked: `The binding for ${resource} lacks its original Cloud Run resource ID. Run this release with access to the original infrastructure state, then commit its refreshed bindings.` };
     const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);
     if (observed.state !== 'present') return { blocked: observed.state === 'unknown' ? observed.reason : `Cloud Run could not find the bound workload ${resource}.` };
     const value = observed.value;
-    if (!value || value.name !== `projects/${context.gcpProjectId}/locations/${context.region}/${kind}/${resource}` ||
+    const billingOwner = value?.labels?.['hv-environment'];
+    const expectedOwner = knownOwner ?? (originalUid ? undefined : recovered?.environmentLabel) ?? context.environment.id.toLowerCase();
+    if (!value || value.name !== expected ||
       typeof value.uid !== 'string' || !value.uid || typeof value.etag !== 'string' || !value.etag ||
-      (value.uid !== identity.resourceUid || value.labels?.['hv-environment'] !== identity.environmentLabel) || value.labels?.['managed-by'] !== 'hypervibe' ||
+      value.uid !== identity.resourceUid || (billingOwner !== undefined && billingOwner !== expectedOwner) || value.labels?.['managed-by'] !== 'hypervibe' ||
       value.labels?.['hv-service'] !== gcpWorkloadLabel(name)) {
       return { blocked: `Cloud Run could not verify the identity and ownership of the bound workload ${resource}.` };
     }
+    if (billingOwner !== undefined && identity.environmentLabel === undefined) recovered = { resourceUid: identity.resourceUid, environmentLabel: expectedOwner };
     if (recovered) {
       if (target.releaseJob) recoveredJob = recovered;
       else repaired[name] = target.repair ? { workerPoolName: resource, ...recovered } : { ...bindings[name], ...recovered };
