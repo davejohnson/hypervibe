@@ -1,6 +1,8 @@
 import { projectStateBindingSchema } from './project-engine-state.js';
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
+import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { serviceInstanceIntentsSchema } from '../ports/service-instance.port.js';
 import { serviceInstanceHistory, serviceInstanceIntentFingerprint } from '../services/service-instance-recovery.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
@@ -9,6 +11,7 @@ import { bucketArchiveBindings, mergeBucketArchiveBindings } from './bucket-arch
 import { runtimeObservationIntent, runtimeObserverSchema } from './runtime-observation.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
 import type { Environment } from '../entities/environment.entity.js';
+import type { EnvironmentSpec } from './spec.schema.js';
 import type { Project } from '../entities/project.entity.js';
 import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity, repoSpecEnabled } from './repo-spec-file.js';
 import { withStorageInstanceScopes } from '../services/storage-instance-identity.js';
@@ -464,6 +467,54 @@ export function readRepoBindingsFile(projectName?: string, startDir = primaryWor
   return { path: file, document };
 }
 
+// Read committed objects by ID. A missing object, offline origin or dirty export
+// cannot establish that a file replaces previously recorded provider identities.
+function bindingGit(root: string, args: string[]): string {
+  return execFileSync('git', ['--no-replace-objects', ...args], {
+    cwd: root, encoding: 'utf8', timeout: 5_000, maxBuffer: 4 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1',
+      GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', SSH_ASKPASS: 'true', GCM_INTERACTIVE: 'never' },
+  }).trim();
+}
+
+type BindingExport = { path: string; document: RepoBindingsFile };
+
+function bindingsAt(file: BindingExport, commit: string): RepoBindingsFile {
+  const root = path.dirname(path.dirname(file.path));
+  const raw = bindingGit(root, ['show', commit + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
+  return parseDocument(parseBindingsJson(raw, file.path), file.path, file.document.project);
+}
+
+export function bindingSourceCommit(file: BindingExport, published = false): string | null {
+  const root = path.dirname(path.dirname(file.path));
+  try {
+    const commit = published
+      ? bindingGit(root, ['ls-remote', '--exit-code', '--', 'origin', 'HEAD']).split('\t')[0]!
+      : bindingGit(root, ['rev-parse', '--verify', 'HEAD']);
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return null;
+    return isDeepStrictEqual(bindingsAt(file, commit), file.document) ? commit : null;
+  } catch { return null; }
+}
+
+export function bindingSourceAdvances(
+  file: BindingExport, previous: string, published: string, environment: string, recorded: Record<string, unknown>,
+): boolean {
+  if (previous === published) return false;
+  try {
+    bindingGit(path.dirname(path.dirname(file.path)), ['merge-base', '--is-ancestor', previous, published]);
+    return isDeepStrictEqual(bindingsAt(file, previous).environments[environment]?.platformBindings, recorded);
+  } catch { return false; }
+}
+
+export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {
+  const projected = presentStorageInstanceScopes(sanitizePlatformBindings(environment.platformBindings));
+  if (Object.keys(projected).length && backups?.mode === 'daily' && backups.runnerImage) {
+    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
+    projected.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
+  }
+  return projected;
+}
+
 export function writeRepoBindingsForEnvironment(project: Project, environment: Environment, startDir = primaryWorkspaceDirectory(),
   loadComponents?: () => Component[]): string | null {
   if (!repoSpecEnabled()) {
@@ -501,14 +552,7 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
   } else if (spec && (previousObserver || binding === null) && (!observation || !hasWorkloads) && !binding) {
     reconcileRuntimeObservationWorkflow(root, environment.name);
   }
-  const platformBindings = presentStorageInstanceScopes(
-    sanitizePlatformBindings(environment.platformBindings)
-  );
-  const backupPolicy = spec?.environments[environment.name]?.backups;
-  if (Object.keys(platformBindings).length && backupPolicy?.mode === 'daily' && backupPolicy.runnerImage) {
-    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
-    platformBindings.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
-  }
+  const platformBindings = publicPlatformBindings(environment, spec?.environments[environment.name]?.backups, loadComponents);
   if (Object.keys(platformBindings).length === 0) {
     delete current.environments[environment.name];
   } else {

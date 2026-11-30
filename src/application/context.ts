@@ -1,6 +1,9 @@
+import { productionSource } from '../lib/production-source.js';
+import { repositoryIdentity } from './production-git.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
-import { statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import path from 'node:path';
+import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../adapters/db/repositories/service.repository.js';
 import { ComponentRepository } from '../adapters/db/repositories/component.repository.js';
@@ -17,7 +20,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
 import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { mergeRepoPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
@@ -108,15 +111,6 @@ export function createCommandContext(): CommandContext {
     return bindings;
   };
 
-  /** When the file was last written, or nothing when that cannot be read. Compared with two seconds' allowance for file systems that keep coarse times. */
-  const writtenAt = (file: string): number | undefined => {
-    try {
-      return statSync(file).mtimeMs;
-    } catch {
-      return undefined;
-    }
-  };
-
   const hydrateRepoBindings = (
     project: Project,
     bindings: NonNullable<ReturnType<typeof readRepoBindingsFile>> | null,
@@ -124,41 +118,76 @@ export function createCommandContext(): CommandContext {
   ): void => {
     if (!bindings) return;
 
-    // When the file was last written is read once, before anything is saved: saving rewrites the file, and a file made
-    // fresh by this very load must not vouch for itself.
-    const fileTime = writtenAt(bindings.path);
+    let local: string | null | undefined;
+    let published: string | null | undefined;
+    const localCommit = () => local === undefined ? (local = bindingSourceCommit(bindings)) : local;
+    const publishedCommit = (environment: string) => {
+      const root = path.dirname(path.dirname(bindings.path));
+      const repository = repositoryIdentity(detectGitRemoteUrl(root));
+      if (!repository || repository !== repositoryIdentity(project.gitRemoteUrl)) return null;
+      const admitted = productionSource.getStore();
+      if (admitted?.environment === environment && admitted.repository === repository) {
+        return localCommit() === admitted.commit ? admitted.commit : null;
+      }
+      if (published === undefined) published = localCommit() ? bindingSourceCommit(bindings, true) : null;
+      return published;
+    };
+    const verify: Array<() => boolean> = [];
     const take: Array<() => void> = [];
-    for (const [envName, entry] of Object.entries(bindings.document.environments)) {
+    const readOnlyConflict = () => new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
+      hint: 'Reconcile the reviewed bindings before read-only inspection. Preview uses recorded provider identities.',
+    });
+    for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
       const existing = repos.environments.findByProjectAndName(project.id, envName);
-      const platformBindings = entry.platformBindings;
-      if (readOnly) {
-        if (!existing || !isDeepStrictEqual(existing.platformBindings,
-          mergeRepoPlatformBindings(existing.platformBindings, platformBindings))) {
-          throw new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
-            hint: 'Reconcile the reviewed bindings before read-only inspection; preview does not adopt provider identities or create environments.',
-          });
-        }
-        continue;
-      }
       if (!existing) {
-        take.push(() => { repos.environments.create({ projectId: project.id, name: envName, platformBindings }); });
+        if (readOnly) throw readOnlyConflict();
+        const commit = localCommit();
+        verify.push(() => !repos.environments.findByProjectAndName(project.id, envName));
+        take.push(() => {
+          const env = repos.environments.create({ projectId: project.id, name: envName, platformBindings });
+          if (commit) repos.environments.rememberBindingSource(env.id, commit);
+        });
         continue;
       }
-      if (JSON.stringify(existing.platformBindings) !== JSON.stringify(platformBindings)) {
-        const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
-        // A file that would change what is saved is taken in only if it was written after the saved bindings last
-        // changed (a pull, an edit). One written before that is an older copy, as a checkout that was never updated
-        // holds: taking it in would put back provider identities Hypervibe has replaced since. The whole file is then
-        // refused, before any of it is taken in: nothing it lists is saved, and no environment is brought back from it.
-        if (!isDeepStrictEqual(existing.platformBindings, merged) && fileTime !== undefined && fileTime + 2000 < existing.updatedAt.getTime()) {
-          throw new HvError('VALIDATION', `${bindings.path} is older than the bindings Hypervibe has saved for ${envName}: the file was last written before they changed. Nothing was read from it and nothing was changed.`, {
-            hint: 'If this checkout is behind, run git pull, then run this again. If the checkout is up to date and the saved bindings are the ones to keep, delete that file and run this again; Hypervibe writes it afresh.',
+      const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
+      const unchanged = isDeepStrictEqual(existing.platformBindings, merged);
+      const previous = repos.environments.bindingSource(existing.id);
+      if (unchanged && (previous || readOnly)) continue;
+      // The public export may include data derived from component records.
+      const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
+        ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
+      const recorded = publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id));
+      const differs = !isDeepStrictEqual(recorded, platformBindings);
+      if (readOnly) {
+        if (differs) throw readOnlyConflict();
+        continue;
+      }
+      let source: string | null;
+      if (Object.keys(recorded).length && differs) {
+        if (unchanged) continue; // This device already retains the newer recovery receipt.
+        source = previous && publishedCommit(envName);
+        if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
+          throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
+            hint: 'Pull the published bindings for this environment. If this device holds newer verified resource IDs, publish those bindings first.',
           });
         }
-        take.push(() => { repos.environments.update(existing.id, { platformBindings: merged }); });
+      } else {
+        // A provider write clears the previous commit. Before re-establishing its
+        // baseline, verify that the published export agrees with the recorded IDs.
+        source = Object.keys(recorded).length ? previous ?? publishedCommit(envName) : localCommit();
       }
+      if (unchanged && !source) continue;
+      verify.push(() => repos.environments.bindingSource(existing.id) === previous
+        && isDeepStrictEqual(repos.environments.findById(existing.id)?.platformBindings, existing.platformBindings));
+      take.push(() => {
+        if (!unchanged) repos.environments.update(existing.id, { platformBindings: merged });
+        if (source) repos.environments.rememberBindingSource(existing.id, source);
+      });
     }
-    for (const save of take) save();
+    if (take.length) getDb().transaction(() => {
+      if (!verify.every(matches => matches())) throw new HvError('VALIDATION', 'The recorded provider bindings changed during import. Retry from the latest checkout.');
+      for (const save of take) save();
+    }).immediate();
   };
 
   const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly: ProjectResolutionOptions['readOnly'] = false): Project | null => {

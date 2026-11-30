@@ -427,6 +427,17 @@ const migrations: Migration[] = [
     CREATE TABLE project_owner_derivations (project_id TEXT PRIMARY KEY, project_name TEXT NOT NULL UNIQUE, encrypted TEXT NOT NULL);
     CREATE TABLE restored_owner_plans (project_id TEXT NOT NULL, plan_id TEXT NOT NULL, PRIMARY KEY(project_id,plan_id))`,
   },
+  {
+    version: 16,
+    name: 'record_binding_source_commits',
+    up: `CREATE TABLE environment_binding_sources (
+      environment_id TEXT PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
+      source_commit TEXT NOT NULL
+    );
+    CREATE TRIGGER invalidate_binding_source AFTER UPDATE OF platform_bindings ON environments
+      WHEN OLD.platform_bindings IS NOT NEW.platform_bindings
+      BEGIN DELETE FROM environment_binding_sources WHERE environment_id = NEW.id; END;`,
+  },
 ];
 
 // Previously imported plan reviews were valid only on their originating installation.

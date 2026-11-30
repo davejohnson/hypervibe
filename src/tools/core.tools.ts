@@ -1,3 +1,4 @@
+import { commandEnvironment } from '../application/command-environment.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -41,7 +42,7 @@ import { withReceiptValidatedManagedSecretBindings } from '../domain/services/ma
 import { runtimeRolloutRequirements } from '../domain/services/runtime-rollout.service.js';
 import { databaseConsumerReadiness, databaseConsumerRolloutRequirements, databaseConsumersUnknown } from '../domain/services/database-consumer-readiness.service.js';
 import { planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
-import { githubActionsCanonicalEnvironment, resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
+import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { retainedDatabaseStatus, explicitBackupEvidence } from '../application/retained-diagnostics.js';
 import { requiredConnectionChecklist } from '../application/spec-connections.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -331,14 +332,6 @@ function repositoryPlanHint(spec: ProjectSpec): string | undefined {
   return undefined;
 }
 
-function commandEnvironment(spec: ProjectSpec, requested: string | undefined): string {
-  const explicit = requested?.trim();
-  if (explicit) return explicit;
-  return Object.keys(spec.environments).length === 0
-    ? githubActionsCanonicalEnvironment(spec) ?? 'staging'
-    : 'staging';
-}
-
 function mergeLocalEnvWrites(
   ...writes: Array<RepoEnvFileWrite | undefined>
 ): RepoEnvFileWrite | undefined {
@@ -552,8 +545,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let coverageReport: EnvironmentVariableCoverageReport = { complete: true, issues: [] };
       try {
         const projectName = project?.name ?? newProject!.name;
-        // Replacing the setup outright is never refused for the checkout holding an older copy of it: this is the way out of that refusal.
-        const previousSpec = project ? specStore.preview(project, replace ? 'use-saved' : 'refuse') : null;
+        const previousSpec = project ? specStore.preview(project) : null;
         const baseSpec = previousSpec ?? { version: 1 as const, project: projectName, environments: {} };
         const mergedInput = replace
           ? {
@@ -765,8 +757,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
         return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
-      const defaultRepoEnv = repositoryOnly && routingSpec ? githubCanonicalEnvironment(routingSpec.spec) : undefined;
-      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env?.trim() || defaultRepoEnv) : env?.trim() || 'staging';
+      const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || 'staging';
       const cloudRunEnvironment = routingSpec?.spec.environments[routingEnvironment]?.hosting.provider === 'cloudrun';
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, routingEnvironment);
       const selected = routingSpec?.spec.environments[routingEnvironment];

@@ -22,7 +22,8 @@ import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as sharedEngine from '../engine-shared.js';
 import { createCommandContext } from '../context.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
-import { releaseGcpEngineServices } from '../infrastructure-engine.js';
+import { switchedProductionCheckout } from './production-archive.fixture.js';
+import { releaseEngineServices, releaseGcpEngineServices } from '../infrastructure-engine.js';
 import { formatCommandResult } from '../presentation.js';
 import { CommandRegistry, createCommandRegistry } from '../commands.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
@@ -235,6 +236,35 @@ describe('GCP release without a local checkout', () => {
     expect(f.fetch.mock.calls.slice(0, 2).every(([, init]) => new Headers(init?.headers).get('authorization') === `Bearer ${token}`)).toBe(true);
     expect(new Headers(f.fetch.mock.calls[2]![1]?.headers).has('authorization')).toBe(false);
     expect(JSON.stringify(result)).not.toContain('private-receipt');
+  });
+
+  it('builds the admitted production archive after the checkout changes', async () => {
+    const f = fixture('owner/app');
+    f.spec.environments.production = f.spec.environments.staging!;
+    const existing = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.create({projectId: f.project.id, name: 'production', platformBindings: existing.platformBindings});
+    const selected = await switchedProductionCheckout(directory, f.spec);
+    await selected.run(() => releaseEngineServices(f.ctx, {project: f.project, spec: f.spec, environmentName: 'production',
+      specRevision: 1, sourceDirectory: selected.checkout}));
+    const request = f.uploadBuild.mock.calls[0]![2];
+    expect(execFileSync('tar', ['xzOf', '-', 'version.txt'], {input: request.archive, encoding: 'utf8'})).toBe('published');
+    expect(request.commitSha).toBe(selected.source.commit);
+  });
+
+  it('requests the admitted commit when the checkout disappears and rejects a different GitHub response', async () => {
+    const f = fixture('owner/app');
+    f.spec.environments.production = f.spec.environments.staging!;
+    const existing = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.create({projectId: f.project.id, name: 'production', platformBindings: existing.platformBindings});
+    const selected = await switchedProductionCheckout(directory, f.spec);
+    const result = await selected.run(() => {
+      rmSync(selected.checkout, {recursive: true, force: true});
+      return releaseEngineServices(f.ctx, {project: f.project, spec: f.spec, environmentName: 'production',
+        specRevision: 1, sourceDirectory: selected.checkout});
+    });
+    expect(f.fetch.mock.calls[0]?.[0]).toBe('https://api.github.com/repos/owner/app/commits/' + selected.source.commit);
+    expect(result).toHaveProperty('blocked');
+    expect(f.uploadBuild).not.toHaveBeenCalled();
   });
 
   it.each([[undefined, true], ['other/repository', true], ['owner/app', false]] as const)(
@@ -537,7 +567,7 @@ describe('Google release command results and logs', () => {
       return normal(url, init);
     });
     const params = { project: f.project, spec: f.spec, environmentName: 'staging', specRevision: 1, revision: sha, cutoverReleaseId: 'final-copy-attempt' };
-    const release = () => releaseGcpEngineServices(f.ctx, params);
+    const release = (reviewedCommit = sha) => releaseGcpEngineServices(f.ctx, { ...params, reviewedCommit });
     expect(await release()).toMatchObject({ results: [{ status: 'unknown' }, { status: 'failed' }] });
     // Existing cutovers persist this fingerprint without the temporary worker-binding repair flag.
     expect(f.ctx.repos.environments.findById(f.environment.id)!.platformBindings).toMatchObject({
@@ -551,7 +581,7 @@ describe('Google release command results and logs', () => {
     delete web.startCommand;
     healthy = true;
     for (let i = 0; i < 2; i++) {
-      expect(await release()).toMatchObject({ results: [{ status: 'released' }, { status: 'released' }] });
+      expect(await release('b'.repeat(40))).toMatchObject({ source: { commitSha: sha }, results: [{ status: 'released' }, { status: 'released' }] });
     }
     expect(f.fetch.mock.calls.filter(([url]) => String(url).endsWith(':run'))).toHaveLength(1);
     expect(f.fetch.mock.calls.filter(([url, init]) => String(url).includes('/services/') && init?.method === 'PATCH')).toHaveLength(1);

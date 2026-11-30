@@ -1,3 +1,5 @@
+import { retainLocalEngineState, switchedProductionCheckout } from './production-archive.fixture.js';
+import { releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,11 +30,11 @@ afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(di
 
 const source: LocalCommitSource = { commitSha: 'a'.repeat(40), archive: Buffer.from('archive'), uncommittedChangesExcluded: true };
 
-function fixture(overrides: Partial<LocalCommitReleaseTarget> = {}) {
+function fixture(overrides: Partial<LocalCommitReleaseTarget> = {}, environmentName = 'testing') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'engine-release', defaultPlatform: 'aws' });
-  const environment = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
-  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: {
+  const environment = ctx.repos.environments.create({ projectId: project.id, name: environmentName });
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { [environmentName]: {
     hosting: { provider: 'aws', engine: 'opentofu' },
     services: { web: { startCommand: 'npm start' }, worker: { workloadKind: 'worker', startCommand: 'npm run worker' } },
   } } });
@@ -45,7 +47,7 @@ function fixture(overrides: Partial<LocalCommitReleaseTarget> = {}) {
     releaseWorkload: vi.fn(async ({ name, image }) => ({ service: name, status: 'released' as const, imageUri: image, message: `${name} released.` })),
     ...overrides,
   };
-  const run = () => runLocalCommitRelease({ project, spec, environmentName: 'testing', specRevision: 1 }, source, ['web', 'worker'], target);
+  const run = () => runLocalCommitRelease({ project, spec, environmentName, specRevision: 1 }, source, ['web', 'worker'], target);
   return { target, recorded, run, ctx, project, environment, spec };
 }
 
@@ -62,6 +64,25 @@ describe('shared engine release', () => {
     ]);
     expect(result.results.map(({ service, status }) => [service, status])).toEqual([['web', 'released'], ['worker', 'released']]);
     expect(result.source).toEqual({ kind: 'local-commit', revision: source.commitSha, commitSha: source.commitSha, uncommittedChangesExcluded: true });
+  });
+
+  it('builds the admitted production archive on AWS after the checkout changes', async () => {
+    const {ctx, project, spec, environment} = fixture({}, 'production');
+    const selected = await switchedProductionCheckout(directory, spec);
+    const state = {provider: 'aws', projectId: project.id, environmentId: environment.id, partition: 'environment'} as const;
+    const buildState = {...state, environmentId: environment.id + '-build'};
+    retainLocalEngineState(directory, buildState);
+    vi.spyOn(awsEngine, 'resolveAwsEngineContext').mockResolvedValue({environment, state, buildState,
+      connection: {region: 'us-west-2', accountId: '111122223333'}, prefix: 'hv-test', parameterPath: '/hypervibe/test/',
+      credentials: {accessKeyId: 'test', secretAccessKey: 'test', sessionToken: 'test'}} as awsEngine.AwsEngineContext);
+    const build = vi.spyOn(awsRelease, 'buildImage').mockResolvedValue({error: 'Stopped at the build boundary.'});
+    await selected.run(() => releaseEngineServices(ctx, {project, spec, environmentName: 'production', specRevision: 1, sourceDirectory: selected.checkout}));
+    expect(build).toHaveBeenCalledOnce();
+    const request = build.mock.calls[0]![1];
+    const file = path.join(directory, 'uploaded.zip');
+    writeFileSync(file, request.archive);
+    expect(execFileSync('unzip', ['-p', file, 'version.txt'], {encoding: 'utf8'})).toBe('published');
+    expect(request.commitSha).toBe(selected.source.commit);
   });
 
   it.each([{ selected: ['worker'] }, { selected: ['web'] }, { selected: ['web', 'worker'] }])('scopes a local AWS release to its selected workloads ($selected)', async ({ selected }) => {

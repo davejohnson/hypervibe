@@ -40,10 +40,9 @@ replace them with remembered permission tables or dashboard procedures.
 
 ## Work through the engine
 
-Before running Hypervibe in an app repository, make sure the checkout is
-current (`git pull`). If Hypervibe refuses because the checkout is behind, or
-because a setup or bindings file is an older copy, pull and retry; never work
-around it by editing or copying those files.
+Use any branch to inspect the app or edit its setup. Before changing production,
+use the commit currently published on its configured branch. If another change
+lands after preview, update the checkout and preview production again.
 
 1. Establish the requested application and exact repository/environment context.
    Inspect the relevant repository and existing desired state. For a fresh

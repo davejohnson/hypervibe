@@ -10,6 +10,17 @@ import { writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindi
 import { ComponentRepository } from './component.repository.js';
 
 export class EnvironmentRepository {
+  bindingSource(id: string): string | null {
+    const row = getDb().prepare('SELECT source_commit FROM environment_binding_sources WHERE environment_id = ?')
+      .get(id) as { source_commit: string } | undefined;
+    return row?.source_commit ?? null;
+  }
+
+  rememberBindingSource(id: string, commit: string): void {
+    getDb().prepare('INSERT OR REPLACE INTO environment_binding_sources(environment_id, source_commit) VALUES (?, ?)')
+      .run(id, commit);
+  }
+
   /** Database-only CAS. Call syncRepoBindingsForId only after the transaction commits. */
   replacePlatformBindingsIfUnchanged(expected: Environment, bindings: Record<string, unknown>): boolean {
     const row = getDb().prepare('SELECT platform_bindings FROM environments WHERE id = ?').get(expected.id) as {platform_bindings:string} | undefined;

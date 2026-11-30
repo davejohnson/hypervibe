@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createCommandContext } from '../../../application/context.js';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -72,6 +73,9 @@ describe('portable non-secret database recovery bindings', () => {
       const exported = readRepoBindingsFile('app', root)!.document.environments.production.platformBindings;
       const expected = [{ componentId: component.id, provider: 'railway', engine: 'postgres', externalId: 'native-db', resourceKind: 'service' }];
       expect(exported.recoveryDatabases).toEqual(expected);
+      const ctx = createCommandContext();
+      expect(ctx.resolveProjectOrThrow({ project: project.id, readOnly: true }).id).toBe(project.id);
+      expect(ctx.resolveProjectOrThrow({ project: project.id }).id).toBe(project.id);
       expect(mergeRepoPlatformBindings({}, exported).recoveryDatabases).toEqual(expected);
       expect(readFileSync(path.join(root, '.hypervibe/bindings.json'), 'utf8')).not.toContain('must-not-export');
     });
