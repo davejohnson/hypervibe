@@ -1,3 +1,4 @@
+import { newEnvironmentIsProduction } from '../domain/spec/production-environment.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
@@ -22,7 +23,7 @@ import { z } from 'zod';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { canonicalizeLegacyGitHubSpec, deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import {
-  currentProjectSpecSchema,
+  currentProjectSpecSchema, effectiveBranchCiAutoDeploy,
   type EnvironmentSpec,
   type ProjectSpec,
 } from '../domain/spec/spec.schema.js';
@@ -459,7 +460,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               nextCommand: 'hv_spec',
               requiredSpecFields: ['project', 'environments'],
               suggestedEnvironments: ['production', 'staging'],
-              guidance: 'For a new web app, derive production and isolated staging from the application name and repository evidence. Choose routine names without asking; preserve explicit user choices. Review consequential actions through hv_plan before applying.',
+              guidance: 'Use the request and repository to identify which environment serves real users. Set production=true there and false on previews. Choose names for the user and respect a request for a single environment. Review consequential actions through hv_plan before applying.',
               ...(repositoryRuntime.runtime
                 ? { suggestedRuntime: repositoryRuntime.runtime }
                 : {}),
@@ -571,6 +572,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const initialInput = newProject && !(initialRoot && readRepoSpecFile(initialRoot))
           ? initialGitHubSettings(canonicalInput, newProject.gitRemoteUrl, initialRoot)
           : canonicalInput;
+        const careCheckout = repositoryRootForProject(projectName);
+        const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
+          ? careCheckout : null;
+        const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
+        const existingEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
+        for (const [name, raw] of Object.entries(asRecord(asRecord(initialInput)?.environments) ?? {})) {
+          const env = asRecord(raw);
+          if (!env || env.production !== undefined) continue;
+          const prior = existingEnvironments[name];
+          const production = prior ? prior.production : newEnvironmentIsProduction(name);
+          if (production !== undefined) env.production = production;
+        }
         const candidateSpec = currentProjectSpecSchema.parse(initialInput);
         if (!replace && previousSpec) {
           const patches = asRecord(spec.environments);
@@ -583,15 +596,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             env.envVarExceptions = [...(env.envVarExceptions ?? []), gap.key];
           }
         }
-        const careCheckout = repositoryRootForProject(projectName);
-        const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
-          ? careCheckout : null;
-        const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
         if (parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)) {
-          const previousEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
-          const existing = Object.values(previousEnvironments);
+          const existing = Object.values(existingEnvironments);
           for (const [name, { hosting }] of Object.entries(candidateSpec.environments)) {
-            if (previousEnvironments[name] || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
+            if (existingEnvironments[name] || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
             const sameCloud = existing.filter(env => env.hosting.provider === hosting.provider);
             if (!existing.length || (sameCloud.length > 0 && sameCloud.every(env => env.hosting.managementState === 'project'))) {
               hosting.managementState ??= 'project';
@@ -1409,7 +1417,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const ciWorkflow = asRecord(ciMetadata?.workflow);
       const ciNeedsSync = Boolean(ciAction && ciAction.type !== 'noop');
       const ciAutoDeployOnPush = booleanField(ciWorkflow, 'autoDeployOnPush')
-        ?? (envSpec.deploy?.autoDeploy ?? !envName.toLowerCase().includes('prod'));
+        ?? effectiveBranchCiAutoDeploy(envName, envSpec.deploy?.autoDeploy, envSpec.production);
       const ciProvider = resolveDevOpsSelection(specResult.spec)?.ci?.provider;
       const ciDeploySource = deployStrategy === 'branch' && deployTrigger === 'ci'
         ? {

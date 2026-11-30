@@ -187,7 +187,10 @@ export async function recordEngineCiBindings(ctx: CommandContext, engine: Pick<O
   if (!params.succeeded) return { ready: false };
   try {
     const intent = engineCiIntent(spec, environmentName); if (!intent) return { ready: false };
+    const env = spec.environments[environmentName]!;
     const common = { version: 1, provider: params.provider, repository: intent.repository, branch: intent.branch, environmentName,
+      ...(env.production !== undefined && { production: env.production }),
+      ...(env.deploy?.autoDeploy !== undefined && { autoDeploy: env.deploy.autoDeploy }),
       environmentId: context.environment.id, appliedContractHash: environmentDeploymentContractHashForApply(spec, environmentName), prefix: context.prefix };
     let binding: EngineCiBinding;
     if (params.provider === 'aws') {

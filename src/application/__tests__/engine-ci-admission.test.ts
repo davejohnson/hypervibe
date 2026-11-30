@@ -59,6 +59,14 @@ describe('applied engine CI admission', () => {
 });
 
 describe('native engine CI workflow', () => {
+  it('deploys a live environment on request unless its spec explicitly enables push releases', () => {
+    for (const autoDeploy of [undefined, true]) {
+      const live = YAML.parse(renderEngineCiWorkflow({ ...binding, environmentName: 'storefront', production: true, autoDeploy }));
+      expect(live.on.push).toEqual(autoDeploy ? { branches: ['main'] } : undefined);
+      expect(live.jobs.release.steps.find((step: { name?: string }) => step.name === 'Release the applied environment').env)
+        .toEqual({ GITHUB_TOKEN: '${{ github.token }}' });
+    }
+  });
   it('upgrades a previous production workflow with the Actions read token for the pinned runner', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-production-workflow-'));
     const destination = path.join(dir, '.github/workflows/hypervibe-release-production.yml');

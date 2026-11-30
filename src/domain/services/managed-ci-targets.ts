@@ -1,3 +1,4 @@
+import { isProductionEnvironment } from '../spec/production-environment.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import type { Project } from '../entities/project.entity.js';
@@ -111,10 +112,10 @@ export function missingManagedCiReleaseBindings(
   return [];
 }
 
-export function classifyManagedCiEnvironment(name: string): BranchDeployEnvironmentKind | null {
+export function classifyManagedCiEnvironment(name: string, production?: boolean): BranchDeployEnvironmentKind | null {
   const normalized = name.trim().toLowerCase();
   if (!normalized || normalized === 'local') return null;
-  if (normalized === 'production' || normalized === 'prod' || normalized.includes('prod')) return 'production';
+  if (isProductionEnvironment(name, production)) return 'production';
   if (normalized === 'staging' || normalized === 'stage' || normalized.includes('stag')) return 'staging';
   if (normalized === 'development' || normalized === 'dev' || normalized.includes('develop')) return 'development';
   if (normalized === 'test' || normalized.includes('test')) return 'test';
@@ -232,7 +233,7 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
   const runtime = spec.runtime;
 
   for (const [environmentName, environment] of Object.entries(spec.environments)) {
-    const kind = classifyManagedCiEnvironment(environmentName);
+    const kind = classifyManagedCiEnvironment(environmentName, environment.production);
     if (!kind || environment.deploy?.strategy !== 'branch' || environment.deploy.trigger === 'native') {
       skippedEnvironments.push(environmentName);
       continue;
@@ -240,7 +241,7 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
     const branch = environment.deploy.branch ?? 'main';
     const autoDeployOnPush = effectiveBranchCiAutoDeploy(
       environmentName,
-      environment.deploy.autoDeploy
+      environment.deploy.autoDeploy, environment.production
     );
     const defaultPromotionSource = spec.environments.staging;
     const promoteFromEnvironment = environment.deploy.promoteFrom ?? (

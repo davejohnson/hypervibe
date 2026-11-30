@@ -46,6 +46,13 @@ Treat a project-level generated CI program as one shared multi-environment contr
 
 For push deploys, `deploy.trigger: "ci"` is the portable default. Provider-native deploys are explicit opt-in and may require provider-specific external app access.
 
+The project's environment setting `production` identifies where the real app runs.
+New environments default to live unless their name indicates a preview, test or
+development environment. The agent records the intended role during setup. An
+older spec keeps its installed release policy until the role is set. Git-backed
+release and infrastructure commands read this setting from the published default
+branch so a stale checkout cannot skip a live environment's release checks.
+
 Production defaults to manual release. Staging and production can deploy independently.
 Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
 An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.

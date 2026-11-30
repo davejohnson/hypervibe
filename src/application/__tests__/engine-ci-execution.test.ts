@@ -23,12 +23,12 @@ const webDigest = `sha256:${'b'.repeat(64)}`;
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(`${tmpdir()}/hv-ci-execution-`); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); rmSync(directory, { recursive: true, force: true }); process.exitCode = 0; });
-function fixture(options: { environmentName?: string; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
+function fixture(options: { environmentName?: string; production?: boolean; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
   const environmentName = options.environmentName ?? 'preview';
   const rawSpec = { version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`, runtime: { kind: 'node', version: '22', installCommand: 'npm ci', buildCommand: 'npm run build' },
-    environments: { [environmentName]: { hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    environments: { [environmentName]: { production: options.production, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
       services: { web: { workloadKind: 'web', public: options.public ?? true, healthCheckPath: options.path ?? '/health', ...(options.serviceCommand ? { releaseCommand: options.serviceCommand } : {}), ...(options.startCommand ? { startCommand: options.startCommand } : {}) } }, ...(options.migrations ? { migrations: options.migrations } : {}) } } };
-  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
+  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, production: options.production, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
     services: { web: { serviceId: webArn, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`, sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
   const bindings = { version: 1, project: 'app', environments: { [environmentName]: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
@@ -104,6 +104,12 @@ it.each(['queued', 'moved during build', 'current', 'old workflow without token'
   expect(calls.some(call => call.target.endsWith('UpdateExpressGatewayService'))).toBe(mode === 'current');
   expect(result.status).toBe(mode === 'current' ? 'released' : mode === 'moved during build' ? 'failed' : 'blocked');
   if (mode !== 'current') expect(result.message).toMatch(/branch/i);
+});
+it('keeps a push to a manually released storefront from starting a build', async () => {
+  const f = fixture({ environmentName: 'storefront', production: true });
+  const calls = transport(f.github);
+  expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'skipped' });
+  expect(calls).toEqual([]);
 });
 it('skips a missing applied marker with zero authentication and provider requests', async () => {
   const f = fixture({ marker: false }); const calls = transport(f.github);

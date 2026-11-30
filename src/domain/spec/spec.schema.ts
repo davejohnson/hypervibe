@@ -1,3 +1,4 @@
+import { isProductionEnvironment } from './production-environment.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
@@ -356,15 +357,10 @@ export const deploySpecSchema = z.object({
 
 export function effectiveBranchCiAutoDeploy(
   environmentName: string,
-  configured: boolean | undefined
+  configured: boolean | undefined,
+  production?: boolean
 ): boolean {
-  if (configured !== undefined) return configured;
-  const normalized = environmentName.trim().toLowerCase();
-  return !(
-    normalized === 'production'
-    || normalized === 'prod'
-    || normalized.includes('prod')
-  );
+  return configured ?? !isProductionEnvironment(environmentName, production);
 }
 
 export const collaborationLabelSpecSchema = z.object({
@@ -1673,6 +1669,8 @@ export const environmentWebhookSchema = z.object({
 }).strict();
 
 export const environmentSpecSchema = z.preprocess((environment) => withDefaultDatabaseProvider(withoutEngineFlag(environment)), z.object({
+  /** This environment serves the real app. Hypervibe sets the role during setup. */
+  production: z.boolean().optional(),
   hosting: z.object({
     /** Hosting provider name; validated against the adapter registry at spec_set time. */
     provider: z.string().min(1),
@@ -2467,7 +2465,7 @@ export const currentProjectSpecSchema = z.object({
         path: promotionIssuePath(targetName),
       });
     }
-    if (effectiveBranchCiAutoDeploy(targetName, target.deploy?.autoDeploy)) {
+    if (effectiveBranchCiAutoDeploy(targetName, target.deploy?.autoDeploy, target.production)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'an environment with deploy.promoteFrom must have effective autoDeploy=false',

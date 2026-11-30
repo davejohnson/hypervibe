@@ -31,7 +31,6 @@ import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.j
 export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { createCommandContext } from './context.js';
 import { productionSource } from '../lib/production-source.js';
-import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
 import { cloudEngineFor, cloudEngineForPlan, type EngineReleaseParams } from './cloud-engines.js';
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
@@ -2276,7 +2275,7 @@ async function recordServiceBindings(
  */
 export async function releaseEngineServices(ctx: CommandContext, input: Omit<EngineReleaseParams, 'reviewedCommit'>): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
   const reviewed = productionSource.getStore();
-  const params = reviewed && classifyManagedCiEnvironment(input.environmentName) === 'production'
+  const params = reviewed?.environment === input.environmentName
     ? { ...input, reviewedCommit: reviewed.commit } : input;
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) return { blocked: 'Environment is not managed by the OpenTofu engine.' };

@@ -96,6 +96,21 @@ describe('production source', () => {
     expect((await run('hv_status')).ok).toBe(true);
     expect((await run('hv_deploy', { env: 'staging' })).ok).toBe(true);
   });
+  it('protects the published live environment even when a teammate has its older spec', async () => {
+    const { current, stale, run, ran } = fixture();
+    const config = path.join(current, '.hypervibe/spec.json');
+    const spec = JSON.parse(readFileSync(config, 'utf8'));
+    spec.environments.storefront = { ...spec.environments.staging, production: true };
+    spec.environments.preprod = { ...spec.environments.staging, production: false };
+    writeFileSync(config, JSON.stringify(spec));
+    git(current, 'commit', '-qam', 'Mark the customer-facing environment'); git(current, 'push', '-q');
+    expect((await run('hv_deploy', { env: 'storefront' })).ok).toBe(false);
+    expect(ran).toEqual([]);
+    expect((await run('hv_deploy', { env: 'preprod' })).ok).toBe(true);
+    git(stale, 'pull', '-q');
+    expect((await run('hv_deploy', { env: 'storefront' })).ok).toBe(true);
+  });
+
   it('requires the same reviewed revision on apply even after pulling a newer commit', async () => {
     const { current, stale, run, ran, project } = fixture();
     const review = await run('hv_plan', { project: project.id, env: 'production' });

@@ -257,6 +257,21 @@ describe('hv_spec', () => {
     } finally { vi.restoreAllMocks(); await t.close(); }
   });
 
+  it('records where a new app is live and preserves that choice on a full spec replacement', async () => {
+    const t = await makeClient();
+    const project = 'environment-roles';
+    try {
+      const host = { hosting: { provider: 'railway' } };
+      const environments = { storefront: host, live: host, preprod: host, 'product-demo': host, rehearsal: { ...host, production: false } };
+      expect((await t.call('hv_spec', { project, spec: { environments } })).ok).toBe(true);
+      const roles = async () => Object.fromEntries(Object.entries((await t.call('hv_spec', { project })).data.spec.environments)
+        .map(([name, env]) => [name, (env as { production?: boolean }).production]));
+      expect(await roles()).toEqual({ storefront: true, live: true, preprod: false, 'product-demo': false, rehearsal: false });
+      expect((await t.call('hv_spec', { project, replace: true, spec: { project, environments: { rehearsal: host } } })).ok).toBe(true);
+      expect(await roles()).toEqual({ rehearsal: false });
+    } finally { await t.close(); }
+  });
+
   it.each(['railway', 'fixture-hosting'])(
     'warns about resource differences on spec write/read without copying them for %s', async (provider) => {
       const t = await makeClient();

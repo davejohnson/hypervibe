@@ -5,7 +5,8 @@ import { repositoryIdentity, verifyProductionCheckout } from './production-git.j
 import { detectGitRemoteUrl } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
-import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
+import { isProductionEnvironment } from '../domain/spec/production-environment.js';
+import { readPublishedSetup } from './production-git.js';
 import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -13,8 +14,9 @@ import type { CommandContext } from './context.js';
 import { HvError } from './results.js';
 
 type Input = Record<string, unknown>;
-const production = (name: unknown): name is string =>
-  typeof name === 'string' && classifyManagedCiEnvironment(name) === 'production';
+function production(name: unknown, spec?: ProjectSpec): name is string {
+  return typeof name === 'string' && isProductionEnvironment(name, spec?.environments[name]?.production);
+}
 
 function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): unknown[] {
   const envs = Object.entries(spec?.environments ?? {});
@@ -78,9 +80,10 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   }
   const knownTargets = [...savedTargets, input.env, input.from, input.to];
   const crossEnvironment = ['credentials', 'domain-handoff', 'shared-database'].includes(String(input.scope));
-  if (!reviewed && !knownTargets.some(production) && (command === 'hv_apply' || (input.env && !crossEnvironment))) return;
 
   const roots = new Set((currentWorkspaceDirectories() ?? [process.cwd()]).map(dir => findRepoRoot(dir)));
+  const stored = project ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(project.id)?.document) : undefined;
+  const recorded = stored?.success ? stored.data : undefined;
   let verified;
   for (const root of roots) {
     if (!root) continue;
@@ -102,16 +105,25 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
       if (!definition) throw new HvError('VALIDATION', 'Hypervibe could not identify this workflow. Select its path from CI status and retry.');
       selection = { ...input, definition };
     }
-    const names = [...new Set([...savedTargets, ...targetEnvironments(command, selection, spec)]
-      .filter(production).map(name => name.trim()))];
-    if (!names.length) continue;
+    const candidates = [...savedTargets, ...targetEnvironments(command, selection, spec)];
     const expected = identity ?? repositoryIdentity(spec?.gitRemoteUrl);
     if ((file && file.spec.project !== name) || (expected && repository !== expected)) {
       throw new HvError('VALIDATION', 'Open the repository recorded for this production project, then retry.');
     }
+    // A teammate's old checkout cannot tell whether an environment now serves real users.
+    const published = repository ? await readPublishedSetup(root) : undefined;
+    if (published?.spec && published.spec.project !== name) throw new HvError('VALIDATION', 'The published setup belongs to a different project.');
+    if (published?.spec) candidates.push(...targetEnvironments(command, selection, published.spec));
+    const names = [...new Set(candidates.filter((target): target is string => {
+      if (typeof target !== 'string') return false;
+      const publishedEnv = published?.spec?.environments[target];
+      return target === reviewed?.environment || spec?.environments[target]?.production === true
+        || isProductionEnvironment(target, (publishedEnv ?? spec?.environments[target])?.production);
+    }).map(name => name.trim()))];
+    if (!names.length) continue;
     if (saved && !reviewed) throw new HvError('VALIDATION', 'Preview production again to record the current published commit before applying.');
     for (const environment of names) {
-      const source = await verifyProductionCheckout(root, name, environment, reviewed);
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, published);
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }
@@ -119,9 +131,9 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     }
   }
   if (!verified) {
-    if (reviewed || (saved && plan?.productionSource === undefined && repoSpecEnabled() && expectedRepository && savedTargets.some(production))) throw new HvError('VALIDATION', 'Open the project checkout and preview production at its published commit.');
+    if (reviewed || (saved && plan?.productionSource === undefined && repoSpecEnabled() && expectedRepository && savedTargets.some(name => production(name, recorded)))) throw new HvError('VALIDATION', 'Open the project checkout and preview production at its published commit.');
     // Distinguish a new plan made from stored settings from a pre-upgrade plan of unknown origin.
-    return command === 'hv_plan' && (knownTargets.some(production) || crossEnvironment) ? null : undefined;
+    return command === 'hv_plan' && (knownTargets.some(name => production(name, recorded)) || crossEnvironment) ? null : undefined;
   }
   if (command === 'hv_ci_trigger') {
     const inputs = input.inputs as Record<string, string> | undefined;

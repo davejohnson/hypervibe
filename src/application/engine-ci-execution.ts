@@ -1,5 +1,5 @@
 import { GitHubAdapter } from '../adapters/providers/github/github.adapter.js';
-import { classifyManagedCiEnvironment } from '../domain/services/managed-ci-targets.js';
+import { isProductionEnvironment } from '../domain/spec/production-environment.js';
 import { productionReleaseSourceProblem } from '../domain/services/production-release-source.js';
 import { releaseSource } from '../domain/services/github-release-source.js';
 import { assertHealthCheckPath } from '../domain/spec/health-check-path.js';
@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import crypto from 'node:crypto';
-import { admitEngineCiRelease } from '../domain/spec/engine-ci-binding.js';
+import { admitEngineCiRelease, engineCiDeploysPush } from '../domain/spec/engine-ci-binding.js';
 import type { GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
 import type { EngineReleaseResult } from '../domain/ports/infrastructure-engine.port.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -54,6 +54,10 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
     if (admitted.status === 'skipped') return { version: 1, status: 'skipped', message: admitted.message };
     const { spec, binding } = admitted;
     if (!['push', 'workflow_dispatch'].includes(input.github.eventName) || !/^\d+$/.test(input.github.runId) || !/^\d+$/.test(input.github.runAttempt)) throw new Error('Invalid CI event identity.');
+    if (input.github.eventName === 'push' && !engineCiDeploysPush({ production: binding.production,
+      autoDeploy: spec.environments[input.environmentName]!.deploy?.autoDeploy })) {
+      return { version: 1, status: 'skipped', message: 'This environment releases on request. Start its deployment workflow to release this commit.' };
+    }
     const directory = input.sourceDirectory;
     const head = (await exec('git', ['-C', directory, 'rev-parse', 'HEAD'])).stdout.trim();
     const remote = (await exec('git', ['-C', directory, 'remote', 'get-url', 'origin'])).stdout.trim();
@@ -67,7 +71,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
     const workloads = selectReleaseWorkloads(environment, undefined);
     if ('blocked' in workloads || workloads.selected.length === 0 || workloads.selected.length > 20) throw new Error('CI release requires between one and twenty exact workload bindings.');
     const sourceProblem = async () => {
-      if (classifyManagedCiEnvironment(binding.environmentName) !== 'production') return;
+      if (!isProductionEnvironment(binding.environmentName, environment.production)) return;
       if (!input.githubToken) return 'The release runner needs read access to the production branch. Update the managed release workflow and start a new run.';
       const github = new GitHubAdapter();
       github.connect({ apiToken: input.githubToken });

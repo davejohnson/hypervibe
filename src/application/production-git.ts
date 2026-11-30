@@ -21,13 +21,12 @@ export function repositoryIdentity(remote?: string | null): string | null {
   return normalizeGitRemoteIdentity(remote) ?? (path.isAbsolute(remote) ? createHash('sha256').update(remote).digest('hex') : null);
 }
 
-export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource): Promise<ProductionSource> {
-  const repository = repositoryIdentity(detectGitRemoteUrl(root));
+export async function readPublishedSetup(root: string) {
   const refs = await git(root, ['ls-remote', '--symref', '--', 'origin', 'HEAD'], 10_000);
   const defaultCommit = /^([0-9a-f]{40})\tHEAD$/m.exec(refs.out)?.[1];
   const defaultBranch = /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(refs.out)?.[1];
-  if (!repository || !refs.ok || !defaultCommit || !defaultBranch) {
-    throw new HvError('VALIDATION', 'Hypervibe could not read the production branch from origin. Check repository access and retry.');
+  if (!refs.ok || !defaultCommit || !defaultBranch) {
+    throw new HvError('VALIDATION', 'Hypervibe could not read the project’s default branch from origin. Check repository access and retry.');
   }
   // Read the branch selection from the published default branch. A feature branch cannot select itself.
   const configObject = defaultCommit + ':.hypervibe/spec.json';
@@ -35,13 +34,25 @@ export async function verifyProductionCheckout(root: string, project: string, en
   if (!config.ok && (await git(root, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', 'origin', 'HEAD'], 10_000)).ok) {
     config = await git(root, ['show', configObject]);
   }
+  if (!config.ok) {
+    const tree = await git(root, ['ls-tree', defaultCommit, '--', '.hypervibe/spec.json']);
+    if (tree.ok && !tree.out) return { defaultCommit, defaultBranch };
+  }
   let document: unknown;
   try { document = JSON.parse(config.out); } catch { /* report a missing or unreadable published setup below */ }
   const parsed = projectSpecSchema.safeParse(document);
-  if (!config.ok || !parsed.success || parsed.data.project !== project || !parsed.data.environments[environment]) {
+  if (!parsed.success) throw new HvError('VALIDATION', 'Hypervibe could not read the published project setup. Check .hypervibe/spec.json on the default branch.');
+  return { defaultCommit, defaultBranch, spec: parsed.data };
+}
+
+export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
+  published?: Awaited<ReturnType<typeof readPublishedSetup>>): Promise<ProductionSource> {
+  const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
+  const repository = repositoryIdentity(detectGitRemoteUrl(root));
+  if (!repository || spec?.project !== project || !spec.environments[environment]) {
     throw new HvError('VALIDATION', 'Publish the production environment in the project setup on the repository’s default branch, then preview it again.');
   }
-  const branch = parsed.data.environments[environment].deploy?.branch ?? 'main';
+  const branch = spec.environments[environment].deploy?.branch ?? 'main';
   const ref = 'refs/heads/' + branch;
   let commit: string | undefined = defaultCommit;
   if (branch !== defaultBranch) {

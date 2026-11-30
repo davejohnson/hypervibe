@@ -40,6 +40,11 @@ replace them with remembered permission tables or dashboard procedures.
 
 ## Work through the engine
 
+When setting up an app, infer which environment will serve real users from the
+request and repository. Record `production: true` for it and `false` for a
+preview or test environment, regardless of its name. A request to put a single
+app online only needs its live environment.
+
 Use any branch to inspect the app or edit its setup. Before changing production,
 use the commit currently published on its configured branch. If another change
 lands after preview, update the checkout and preview production again.

@@ -11,6 +11,7 @@ import type { CommandContext } from './context.js';
 import { gcpDatabaseConnectionName, gcpDatabaseLocation, gcpDatabaseOnSharedServer, type GcpDatabaseLocation } from './gcp-database-location.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isProductionEnvironment } from '../domain/spec/production-environment.js';
 import { SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
@@ -423,7 +424,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // 1. Target: proposed from the source when it does not exist yet.
   if (!specResult.spec.environments[params.to]) {
     const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId });
-    specResult = store.merge(params.project, { environments: { [params.to]: proposed } });
+    specResult = store.merge(params.project, { environments: { [params.to]: { ...proposed, production: isProductionEnvironment(params.from, sourceSpec.production) } } });
   }
   const pendingTransfer = lease.pending();
   let sourcePlanApproval = false;
