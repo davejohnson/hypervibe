@@ -1,7 +1,8 @@
+import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { CommandContext } from './context.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
-import type { EngineAuthentication, EngineStateIdentity, InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
+import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 
 /** Project private retained state into non-secret diagnostic identities, even after a partial apply. */
@@ -10,15 +11,47 @@ export async function recordEngineWorkloadBindings(ctx: CommandContext, engine: 
   provider: string; projectId: string; environmentId: string;
   /** Present only after the full approved apply succeeds. A partial apply must keep recovery identities. */
   desiredServices?: string[];
+  appliedActions?: PlanAction[];
+  /** Native creation timestamps are available from the provider, outside the engine state projection. */
+  readCreation?: (name: string, binding: EngineWorkloadBinding) => Promise<{ address: string; createdAt: string } | undefined>;
   project: (state: unknown) => Record<string, EngineWorkloadBinding>;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const inspected = await engine.inspectState({ backend: params.backend, auth: params.auth, state: params.state,
     configuration: { files: {}, resources: {} }, project: params.project });
   if (!inspected.ok) return { ok: false, error: 'Engine workload identities could not be read from retained state. Preserve state and run hv_plan and hv_apply again to repair diagnostic bindings.' };
   if (!inspected.present) return { ok: true }; // Local state absence is not provider absence.
+  const creations = new Map<string, { address: string; createdAt: string }>();
+  if (params.desiredServices && params.readCreation) {
+    for (const [name, workload] of Object.entries(inspected.value)) {
+      try {
+        const identity = await params.readCreation(name, workload);
+        if (identity) creations.set(name, identity);
+      } catch {
+        return { ok: false, error: `Hypervibe could not read the applied creation identity for ${name}. Check provider access, then review hv_plan and run hv_apply from the checkout holding its engine state.` };
+      }
+    }
+  }
   const current = ctx.repos.environments.findById(params.environment.id) ?? params.environment;
   const bindings = current.platformBindings as Record<string, unknown>;
   const previous = { ...(bindings.services as Record<string, unknown> ?? {}) };
+  for (const [name, workload] of Object.entries(inspected.value)) {
+    const prior = previous[name] as Partial<EngineWorkloadBinding> | undefined;
+    const priorCreation = prior?.serviceId === workload.serviceId ? prior.resourceCreatedAt : undefined;
+    const identity = creations.get(name);
+    if (!identity) {
+      // A partial apply can update diagnostics but cannot authorize a new release identity.
+      if (priorCreation) workload.resourceCreatedAt = priorCreation;
+      continue;
+    }
+    if (priorCreation && priorCreation !== identity.createdAt) {
+      const action = params.appliedActions?.find(action => action.id === `service:${name}`);
+      const segment = action && engineSegmentOf(action);
+      const operation = segment?.operations?.[identity.address]
+        ?? (segment?.addresses.length === 1 && segment.addresses[0] === identity.address ? action?.type : undefined);
+      if (operation !== 'create' && operation !== 'replace') return { ok: false, error: `The creation identity of ${name} changed outside the reviewed workload creation or replacement. Check the original workload and its engine state before deploying.` };
+    }
+    workload.resourceCreatedAt = identity.createdAt;
+  }
   if (params.desiredServices && (bindings.engine as { kind?: string } | undefined)?.kind === 'opentofu'
     && bindings.provider === params.provider && bindings.projectId === params.projectId && bindings.environmentId === params.environmentId) {
     const desired = new Set(params.desiredServices);

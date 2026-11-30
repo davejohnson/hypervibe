@@ -63,8 +63,8 @@ function commandMatches(container: Record<string, unknown>, startCommand: string
 type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url' | 'resourceUid'> & { etag?: string };
 
 export function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string, reuseCurrent = false,
-  expectedCommand?: string): Promise<ImageRelease> {
-  return updateWorkloadImage(token, target, resource, imageUri, 'jobs', reuseCurrent, expectedCommand ? { startCommand: expectedCommand } : undefined);
+  expectedCommand?: string, reviewed?: Record<string, any>): Promise<ImageRelease> {
+  return updateWorkloadImage(token, target, resource, imageUri, 'jobs', reuseCurrent, expectedCommand ? { startCommand: expectedCommand } : undefined, reviewed);
 }
 
 export function releaseImage(
@@ -82,7 +82,7 @@ async function updateWorkloadImage(
   const expectedJobCommand = job ? start?.startCommand : undefined;
   const label = job ? 'Job' : 'Service';
   const get = () => cloudRunGet(token, target.gcpProjectId, target.region, resource, kind);
-  let observed = reviewed ? { state: 'present' as const, value: reviewed } : await get();
+  let observed = reviewed ? { state: 'present' as const, value: structuredClone(reviewed) } : await get();
   if (observed.state !== 'present') return { status: 'failed', message: observed.state === 'absent'
     ? `${label} ${resource} does not exist. Re-run hv_plan scope="infrastructure".` : observed.reason };
   const current = observed.value;
@@ -121,12 +121,15 @@ async function updateWorkloadImage(
     }
     if (operation.done !== true) return { status: 'unknown', message: `The release of ${resource} did not finish in time. Check hv_status before retrying.` };
     if (operation.error) return { status: 'failed', message: `Cloud Run could not update ${resource}: ${operation.error.message ?? 'unknown error'}` };
-    observed = await get();
   }
+  // A reused image skipped the etag-guarded patch. Verify that the reviewed workload still exists at the same version.
+  if (!reuse || reviewed) observed = await get();
 
   if (observed.state !== 'present') return { status: 'unknown', message: `The release finished but ${resource} could not be observed.` };
-  if (current.uid && (observed.value.uid !== current.uid || observed.value.name !== current.name)) {
-    return { status: 'unknown', message: `Cloud Run could not confirm the original workload for ${resource}.` };
+  const identityChanged = (reviewed || current.uid) && (observed.value.uid !== current.uid || observed.value.name !== current.name);
+  const versionUnverified = reviewed && ((job && !observed.value.etag) || (reuse && observed.value.etag !== reviewed.etag));
+  if (identityChanged || versionUnverified) {
+    return { status: 'unknown', message: `The released workload identity or version could not be verified for ${resource}.` };
   }
   const running = workloadContainers(kind, observed.value)[0];
   if (running?.image !== imageUri || !imageReady(kind, observed.value, reuseCurrent)
@@ -137,8 +140,8 @@ async function updateWorkloadImage(
   return {
     status: 'released',
     message: reuse ? `Cloud Run verified the cutover image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`,
+    ...(job && (reviewed || expectedJobCommand) && { etag: observed.value.etag }),
     ...(typeof current.uid === 'string' && { resourceUid: current.uid }),
-    ...(expectedJobCommand && { etag: observed.value.etag }),
     ...(!job && typeof observed.value.uri === 'string' && { url: observed.value.uri }),
   };
 }
@@ -180,7 +183,7 @@ export async function runCloudRunJobOnce(
   token: () => Promise<string>, target: CloudRunTarget, job: string, imageUri: string,
   pending: PendingJobRun | undefined, save: (next: PendingJobRun | undefined, success?: JobRunResult) => void,
   options: { pollMs?: number; deadlineMs?: number; now?: () => number; observeOnly?: boolean;
-    /** A cutover starts the exact verified Job version. Null permits only observation of an existing execution. */
+    /** A release starts the exact verified Job version. Null permits only observation of an existing execution. */
     verifiedJobEtag?: string | null } = {},
 ): Promise<JobRunResult> {
   const now = options.now ?? Date.now;
@@ -257,7 +260,7 @@ export async function runCloudRunJobOnce(
   }
 
   if (options.observeOnly) return { status: 'unknown', message: 'The preceding cutover command has no verified terminal execution yet.' };
-  if (options.verifiedJobEtag === null) return { status: 'unknown', message: 'Cloud Run did not report a version for the verified cutover job. Resume the cutover to check the job again.' };
+  if (options.verifiedJobEtag === null) return { status: 'unknown', message: 'Cloud Run did not report a version for the verified release job. Resume the release to check the job again.' };
   const record: PendingJobRun = { image: imageUri, startedAt: new Date(now()).toISOString() };
   save(record);
   let started: Response;
@@ -269,7 +272,7 @@ export async function runCloudRunJobOnce(
   if (!started.ok) {
     save(undefined);
     if (options.verifiedJobEtag && (started.status === 409 || started.status === 412)) {
-      return { status: 'failed', message: `Cloud Run rejected the cutover job version (HTTP ${started.status}). Review the changed job before continuing.` };
+      return { status: 'failed', message: `Cloud Run rejected the release job version (HTTP ${started.status}). Review the changed job before continuing.` };
     }
     return { status: 'failed', message: `The release command could not start (HTTP ${started.status}): ${await googleErrorMessage(started)}` };
   }

@@ -1,3 +1,5 @@
+import { observeAzureManualIdentity, verifyAzureReleaseRegistry, verifyAzureReleaseTask } from '../adapters/providers/azure/azure-release-observation.js';
+import { workloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
@@ -8,28 +10,28 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
-import { ARM, AZURE_SCOPES, azureError, azureRest } from '../adapters/providers/azure/azure-ops.client.js';
+import { ARM, AZURE_SCOPES, azureError, azureRest, type RestResult } from '../adapters/providers/azure/azure-ops.client.js';
 import type { CommandContext } from './context.js';
 import { azureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { presentBuildTokenKey } from './engine-secrets.js';
 import { azureBuildTaskName } from '../adapters/providers/azure/azure-build-task.js';
 import { azureEnvironmentSecretStore, azureBinding, azureBindingToSave, azureImageWorkloads, resolveAzureEngineContext, type AzureEngineBinding, type AzureEngineContext } from './infrastructure-engine-azure.js';
-import { packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads, type LocalCommitSource } from './engine-release.js';
+import { appliedReleaseOwner, checkoutRequiresReleaseBindings, packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads, type LocalCommitSource } from './engine-release.js';
 import { releaseCommandFor, type EngineReleaseResult } from './infrastructure-engine.js';
 
 type Source = LocalCommitSource;
 
-export function azureAppliedBuildRegistry(context: AzureEngineContext, spec: ProjectSpec): AzureBuildRegistry | { error: string } {
+export function azureAppliedBuildRegistry(context: AzureEngineContext, spec: ProjectSpec, environmentId = context.environment.id): AzureBuildRegistry | { error: string } {
   const applied = azureBinding(context.environment).buildRegistry;
   if (!applied && !engineCiIntent(spec, context.environmentName)) return { id: context.shared.registryId, loginServer: context.shared.registryLoginServer };
-  const expected = azureCiRegistry({ subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, environmentId: context.environment.id });
-  if (!applied || applied.id.toLowerCase() !== expected.id.toLowerCase() || applied.loginServer !== expected.loginServer) return { error: 'The environment image registry has not been verified in the applied engine state. Run hv_plan and hv_apply before deploying.' };
+  const expected = azureCiRegistry({ subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, environmentId });
+  if (!applied || applied.id.toLowerCase() !== expected.id.toLowerCase() || applied.loginServer !== expected.loginServer) return { error: 'The recorded image registry does not match this Azure environment. Check the committed bindings and Azure connection before deploying.' };
   return applied;
 }
 
-export async function azureBuildTaskFor(context: AzureEngineContext, spec: ProjectSpec): Promise<{ taskId?: string; registryId: string; loginServer: string } | { error: string }> {
-  const registry = azureAppliedBuildRegistry(context, spec);
+export async function azureBuildTaskFor(context: AzureEngineContext, spec: ProjectSpec, environmentId = context.environment.id): Promise<{ taskId?: string; registryId: string; loginServer: string } | { error: string }> {
+  const registry = azureAppliedBuildRegistry(context, spec, environmentId);
   if ('error' in registry) return registry;
   const store = azureEnvironmentSecretStore(context);
   const token = await presentBuildTokenKey(spec, context.environmentName, (key) => store.observe(key));
@@ -71,8 +73,6 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
   if (!params.sourceDirectory) return { blocked: 'Azure releases build from this project\'s local git repository; run Hypervibe from the repository.' };
   const context = await resolveAzureEngineContext(ctx, params.project, params.environmentName);
   if ('blocked' in context) return context;
-  const task = await azureBuildTaskFor(context, params.spec);
-  if ('error' in task) return { blocked: task.error };
   const workloads = selectReleaseWorkloads(environmentSpec, params.services);
   if ('blocked' in workloads) return workloads;
   const { selected, startCommand } = workloads;
@@ -98,7 +98,48 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
   if (selected.some(name => targets.known.get(idOf(name))?.kind !== targets.desired[name]!.kind)) {
     return { blocked: 'A selected Azure workload has changed kind. Apply its infrastructure plan before deploying.' };
   }
-  const first = await probe(idOf(selected[0]!));
+  const bindings = context.environment.platformBindings;
+  const engine = bindings.engine as { kind?: string } | undefined;
+  const needsBindings = checkoutRequiresReleaseBindings(params, context.state, context.buildState);
+  const boundRelease = needsBindings || (engine?.kind === 'opentofu' && Boolean(Object.keys(bindings.services ?? {}).length || binding.imageEvidence === 'release'));
+  let owner: string | undefined;
+  const readBound = async (name: string) => {
+    const bound = workloadBinding(context.environment, name);
+    if (bound.managedEnvironmentId?.toLowerCase() !== context.shared.appsEnvironmentId.toLowerCase()
+      || (environmentSpec.hosting.region && bound.region.toLowerCase() !== environmentSpec.hosting.region.toLowerCase())) throw new Error('Unexpected Azure workload placement.');
+    const { observed, owner: id, createdAt } = await observeAzureManualIdentity(context.tokens, bound);
+    if (createdAt !== bound.resourceCreatedAt) throw new Error('Azure workload creation time differs from the applied binding.');
+    const properties = observed.body.properties as { configuration?: { ingress?: { fqdn?: string } } };
+    const hostname = properties.configuration?.ingress?.fqdn;
+    const verifiedHostname = binding.verifiedWebReleases?.[name]?.hostname;
+    if ((verifiedHostname && verifiedHostname !== hostname) || (owner && owner !== id)
+      || (bound.url && bound.url !== 'https://' + hostname)) throw new Error('Unexpected Azure workload ownership.');
+    owner = id;
+    return observed;
+  };
+  let firstRead: Awaited<ReturnType<typeof probe>> | undefined;
+  if (boundRelease) {
+    if (bindings.provider !== 'azure' || engine?.kind !== 'opentofu' || bindings.projectId !== context.connection.subscriptionId || bindings.environmentId !== context.connection.resourceGroup)
+      return { blocked: 'The Azure connection does not match the subscription and resource group in the committed bindings.' };
+    const applied = appliedReleaseOwner(params.project, context.environment, context.prefix);
+    if ('blocked' in applied) return applied;
+    owner = applied.owner;
+    try {
+      for (const name of selected) {
+        const observed = await readBound(name);
+        firstRead ??= observed;
+      }
+    } catch { return { blocked: 'Azure could not confirm the applied workload identity and managed environment. Check Azure access. To refresh older bindings, run hv_plan and hv_apply in the checkout holding the engine state, then commit the updated bindings.' }; }
+  }
+  const task = await azureBuildTaskFor(context, params.spec, owner ?? context.environment.id);
+  if ('error' in task) return { blocked: task.error };
+  if (boundRelease) {
+    try {
+      await verifyAzureReleaseRegistry(context.tokens, { id: task.registryId, loginServer: task.loginServer }, binding.buildRegistry ? { environmentId: owner! } : { shared: context.shared.label });
+      if (task.taskId) await verifyAzureReleaseTask(context.tokens, task.taskId, owner);
+    } catch { return { blocked: 'Azure could not verify the applied registry or its enabled build task. Check the committed bindings and Azure access.' }; }
+  }
+  const first = firstRead ?? await probe(idOf(selected[0]!));
   if (first.status !== 200 && first.status !== 404) return { blocked: `Hypervibe could not read ${selected[0]} on Azure (${azureError(first)}); try again.` };
   const firstImage = first.status === 404;
   if (firstImage) {
@@ -107,7 +148,7 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: {
     if (binding.imageEvidence === 'unverified' && binding.imageCommit === source.commitSha) return { blocked: 'The saved image failed verification. Select a corrected commit before building a new first image.' };
     if (!await othersAbsent([selected[0]!])) return { blocked: 'Azure did not confirm that all workloads are absent. Run hv_deploy selecting the existing services before creating the missing workloads.' };
   }
-  const images = azureReleaseState(ctx, context);
+  const images = azureReleaseState(ctx, context, boundRelease ? readBound : undefined);
   if (!firstImage && binding.image && binding.imageEvidence !== 'release' && selected.some(name => (environmentSpec.services[name]!.workloadKind ?? 'web') === 'web'
     && binding.verifiedWebReleases?.[name]?.image !== binding.image)) {
     // Older installations saved a build before rollout. Fence that seed even when today's candidate is different.
@@ -170,7 +211,7 @@ export async function prepareAzureRollback(ctx: CommandContext, params: EngineRo
 }
 
 /** Record a serving revision only after Azure confirms its public route and image. */
-function azureReleaseState(ctx: CommandContext, context: AzureEngineContext) {
+function azureReleaseState(ctx: CommandContext, context: AzureEngineContext, readBound?: (name: string) => Promise<RestResult>) {
   const save = (patch: (previous: AzureEngineBinding) => Partial<AzureEngineBinding>) => {
     const current = ctx.repos.environments.findById(context.environment.id)!;
     const previous = azureBindingToSave(current);
@@ -179,9 +220,10 @@ function azureReleaseState(ctx: CommandContext, context: AzureEngineContext) {
   const release = async (workload: { name: string; resource: string; image: string; kind: string }, service: EnvironmentSpec['services'][string],
     commit: string, originalHostname?: string, expectedCreatedAt?: string) => {
     const { name, resource, kind, image } = workload;
-    if (kind === 'cron') return releaseAzureJob(context.tokens, { name, id: resource, image, expectedCreatedAt });
-    const result = await releaseAzureApp(context.tokens, { id: resource, name, image, web: kind === 'web', healthCheckPath: service.healthCheckPath,
-      strictHealth: strictHealthCheck(service), originalHostname, expectedCreatedAt });
+    const target = { id: resource, name, image, expectedCreatedAt, ...(readBound ? { readCurrent: () => readBound(name) } : {}) };
+    if (kind === 'cron') return releaseAzureJob(context.tokens, target);
+    const result = await releaseAzureApp(context.tokens, { ...target, web: kind === 'web', healthCheckPath: service.healthCheckPath,
+      strictHealth: strictHealthCheck(service), originalHostname });
     const revision = result.observedServing;
     if (result.status === 'released' && revision) save(previous => ({
       verifiedWebReleases: { ...previous.verifiedWebReleases, [name]: { ...revision, commit } },

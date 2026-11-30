@@ -9,6 +9,7 @@ import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js'
 import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
+import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
 import { commonEngineProblems, environmentProfile, type EnvironmentProfile } from '../domain/services/infrastructure-engine-selection.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
@@ -978,8 +979,14 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     const apps = sharedApps.ok && sharedApps.present && sharedApps.value.managedEnvironmentId?.toLowerCase() === context.shared.appsEnvironmentId.toLowerCase() ? sharedApps.value : {};
     const recorded = await recordEngineWorkloadBindings(ctx, engine, { environment: context.environment, backend: azureEngineBackend,
       auth: context.auth, state: context.state, provider: 'azure', projectId: context.connection.subscriptionId, environmentId: context.connection.resourceGroup,
-      desiredServices: result.success ? services : undefined,
-      project: (state) => projectAzureWorkloadBindings(state, params.spec.environments[environmentName]!.services, { subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, location: azureLocationFor(params.spec, environmentName, context.connection) }, apps) });
+      desiredServices: result.success ? services : undefined, appliedActions: document.actions,
+      readCreation: async (name, bound) => {
+        if (bound.ownerEnvironmentId !== context.environment.id) throw new Error('Unexpected applied Azure owner.');
+        const { createdAt } = await observeAzureManualIdentity(context.tokens, bound);
+        const type = bound.resourceType === 'container-job' ? 'azurerm_container_app_job' : 'azurerm_container_app';
+        return { address: `${type}.${azureKey(name)}`, createdAt };
+      },
+      project: (state) => projectAzureWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, location: azureLocationFor(params.spec, environmentName, context.connection) }, apps) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
   }
   if (result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown && observerServices) {

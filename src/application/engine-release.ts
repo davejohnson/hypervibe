@@ -1,7 +1,14 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
+import type { EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { promisify } from 'util';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
+import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
@@ -52,6 +59,29 @@ export function selectReleaseWorkloads(environmentSpec: EnvironmentSpec, service
   const web = selected.find((name) => (environmentSpec.services[name]!.workloadKind ?? 'web') === 'web');
   const startCommand = environmentSpec.services[web ?? selected[0]!]?.startCommand;
   return { selected, ...(web ? { web } : {}), ...(startCommand ? { startCommand } : {}) };
+}
+
+/** A checkout with no retained engine state can only release to existing, committed native targets. */
+export function checkoutRequiresReleaseBindings(source: { sourceDirectory?: string; reviewedCommit?: string }, state: EngineStateIdentity, buildState: EngineStateIdentity): boolean {
+  if (!source.sourceDirectory) return false;
+  const metadata = join(source.sourceDirectory, '.hypervibe');
+  // Production admission already verified the published spec, even if the user switched branches since then.
+  return (Boolean(source.reviewedCommit) || existsSync(join(metadata, 'spec.json')) || existsSync(join(metadata, 'bindings.json')))
+    && ![state, buildState].some(identity => existsSync(engineStatePaths(identity).statePath));
+}
+
+/** An older CI installation also recorded the original owner. Reuse it only for the same manual release target. */
+export function appliedReleaseOwner(project: Project, environment: Environment, prefix: string): { owner?: string } | { blocked: string } {
+  const platform = environment.platformBindings;
+  if (platform.engineCi == null) return {};
+  try {
+    const ci = parseEngineCiBinding(platform.engineCi);
+    if (ci.repository.toLowerCase() === parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase() && ci.environmentName === environment.name
+      && ci.prefix === prefix && ci.provider === platform.provider
+      && (ci.provider === 'aws' ? ci.aws?.accountId === platform.projectId && ci.region === platform.environmentId
+        : ci.azure?.subscriptionId === platform.projectId && ci.azure?.resourceGroup === platform.environmentId)) return { owner: ci.environmentId.toLowerCase() };
+  } catch { /* A partial CI export cannot establish deployment ownership. */ }
+  return { blocked: 'The installed CI binding conflicts with this repository or cloud target. Check the committed bindings before deploying.' };
 }
 
 /** What one cloud supplies to release an already-packaged commit. */

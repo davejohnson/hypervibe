@@ -79,7 +79,7 @@ const buildProjectArn = (target: AwsReleaseTarget) => target.buildProjectArn ?? 
 const buildBucket = (target: AwsReleaseTarget) => target.sourceBucket ?? `${target.prefix}-build-${target.accountId}`;
 const buildProjectError = 'AWS could not confirm the managed build project configuration for this release. Review hv_plan scope="infrastructure" and apply the build project update before retrying.';
 
-export async function inspectAwsBuildProject(target: AwsBuildTarget, codebuild: CodeBuildClient): Promise<{ webCommands: boolean } | { error: string }> {
+export async function inspectAwsBuildProject(target: AwsBuildTarget, codebuild = new CodeBuildClient({ region: target.region, credentials: target.credentials })): Promise<{ webCommands: boolean } | { error: string }> {
   try {
     const arn = buildProjectArn(target);
     const response = await codebuild.send(new BatchGetProjectsCommand({ names: [arn] }));
@@ -227,12 +227,14 @@ const INTERRUPTED_RELEASE = new Set(['ROLLBACK_SUCCESSFUL', 'ROLLBACK_FAILED', '
  * reported only when AWS confirms the rollout finished on the new image.
  */
 export async function releaseWebService(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, healthCheckPath: string, strictHealth = false, pollMs = 10_000, startCommand?: string | null,
-  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }, expectedCreatedAt?: string): Promise<EngineReleaseResult> {
+  recovery?: { record: true } | { serviceId: string; createdAt: string; expectedImage: string; pendingImage?: string; url: string; configuration: string }, expectedCreatedAt?: string,
+  readVerified?: () => Promise<ECSExpressGatewayService | undefined>): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const serviceArn = awsWebServiceArn(target, resource);
   let createdAt = expectedCreatedAt ?? (recovery && !('record' in recovery) ? recovery.createdAt : undefined);
+  const observe = readVerified ?? (async () => (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service);
   const read = async () => {
-    const service = (await ecs.send(new DescribeExpressGatewayServiceCommand({ serviceArn }))).service;
+    const service = await observe();
     if (service?.serviceArn !== serviceArn || createdAt && service.createdAt?.toISOString() !== createdAt) return undefined;
     createdAt ??= service.createdAt?.toISOString();
     return service;
@@ -338,7 +340,7 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
   } catch {
     Object.assign(result, { health: { status: 0, path: healthCheckPath }, status: 'unknown', message: `The new release is ready, but ${healthCheckPath} could not be reached to verify health.` });
   }
-  if (result.status === 'released' && (expectedCreatedAt || recovery) && !running(await read().catch(() => undefined))) {
+  if (result.status === 'released' && (readVerified || expectedCreatedAt || recovery) && !running(await read().catch(() => undefined))) {
     return { ...result, status: 'unknown', message: 'AWS could not confirm the same workload and image after its health check.' };
   }
   return result;

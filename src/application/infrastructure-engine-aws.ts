@@ -8,6 +8,7 @@ import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js'
 import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
+import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentProfile, type EnvironmentProfile } from '../domain/services/infrastructure-engine-selection.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
@@ -840,8 +841,14 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   if (result.applyRunId && !(document.engine as { teardown?: boolean }).teardown) {
     const recorded = await recordEngineWorkloadBindings(ctx, engine, { environment: context.environment, backend: awsEngineBackend,
       auth: context.auth, state: context.state, provider: 'aws', projectId: context.connection.accountId, environmentId: context.connection.region,
-      desiredServices: result.success ? Object.keys(environmentSpec.services) : undefined,
-      project: (state) => projectAwsWorkloadBindings(state, params.spec.environments[environmentName]!.services, { accountId: context.connection.accountId, region: context.connection.region }) });
+      desiredServices: result.success ? Object.keys(environmentSpec.services) : undefined, appliedActions: document.actions,
+      readCreation: async (name, bound) => {
+        if (bound.resourceType !== 'ecs-express') return undefined;
+        if (bound.ownerEnvironmentId !== context.environment.id) throw new Error('Unexpected applied Express owner.');
+        const { createdAt } = await observeAwsExpressIdentity({ region: context.connection.region, credentials: context.credentials }, bound);
+        return { address: `aws_ecs_express_gateway_service.${awsKey(name)}`, createdAt };
+      },
+      project: (state) => projectAwsWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, accountId: context.connection.accountId, region: context.connection.region }) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
   }
   if (result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown && monitorWorkloads) {
