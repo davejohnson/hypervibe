@@ -11,7 +11,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
-import { DomainHandoffBlocked, exactHandoffDnsChanges, type HandoffReview } from '../domain/plan/domain-handoff.js';
+import { DomainHandoffBlocked, exactHandoffDnsChanges, handoffDnsTarget, type HandoffDnsStage, type HandoffReview } from '../domain/plan/domain-handoff.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { resolveDnsPolicy } from '../domain/services/dns-policy.service.js';
 import { additionalGcpDomainDnsOwner } from '../domain/services/domain-scope.js';
@@ -42,23 +42,22 @@ interface DnsPayload {
 }
 
 /** Re-bind the frozen DNS intent to the reviewed public origin before executing its saved segment. */
-export function verifyHandoffDnsPayload(ctx: CommandContext, descriptor: DnsPlanDescriptor, review: HandoffReview, stage: unknown): boolean {
-  if (stage !== 'route' && stage !== 'cleanup') return false;
+export function verifyHandoffDnsPayload(ctx: CommandContext, descriptor: DnsPlanDescriptor, review: HandoffReview, dns: HandoffDnsStage): boolean {
   const payload = ctx.secretStore.decryptObject<DnsPayload>(descriptor.payloadEncrypted);
   const cNames = payload.records.filter(record => record.type === 'CNAME');
   const traffic = cNames[0];
-  const host = new URL(review.edge.origin).hostname;
+  const host = handoffDnsTarget(review, dns);
   if (cNames.length !== 1 || !traffic || traffic.name !== review.hostname || traffic.proxied !== true || traffic.ttl !== 1
     || traffic.values.length !== 1 || dnsValue('CNAME', traffic.values[0]!) !== host
     || traffic.authority.kind !== 'managed' || traffic.authority.nativeId !== review.recordId || traffic.authority.preserveValues.length
     || dnsRecordAddress(descriptor.zone, traffic) !== review.recordAddress) return false;
   const other = [...payload.records.filter(record => record !== traffic), ...payload.retired];
-  return (stage === 'cleanup' || !payload.retired.length) && other.every(record => record.type === 'TXT' && record.authority.kind === 'managed'
+  return (dns.stage === 'cleanup' || !payload.retired.length) && other.every(record => record.type === 'TXT' && record.authority.kind === 'managed'
     && review.verification.some(proof => proof.address === dnsRecordAddress(descriptor.zone, record)
       && proof.id === (record.authority as { nativeId: string }).nativeId && proof.name === record.name));
 }
 export interface DnsPlanInput {
-  handoff?: { review: HandoffReview; stage: 'route' | 'cleanup' };
+  handoff?: { review: HandoffReview } & HandoffDnsStage;
   ctx: CommandContext; project: Project; environment: Environment; environmentSpec: EnvironmentSpec;
   owner: string; domain: string; records: DesiredDnsRecord[]; remove?: boolean; retainExistingTypes?: DnsRecordType[];
   /** Import exact existing records without authorizing a provider mutation. */
@@ -469,8 +468,8 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const configuration = buildDnsConfiguration({ zone: identity, records, retiredRecords: retired });
     const engine = await deps.engine();
     const state = dnsEngineState(current, identity.provider, input.owner);
-    const publicTarget = input.handoff ? new URL(input.handoff.review.edge.origin).hostname : undefined;
-    // The Worker origin is public in the review. Keep it visible to the private exact-change predicate.
+    const publicTarget = input.handoff ? handoffDnsTarget(input.handoff.review, input.handoff) : undefined;
+    // The reviewed CNAME target is public. Keep it visible to the private exact-change predicate.
     // Credential redactions and private TXT values still apply even if one happens to equal that hostname.
     const sensitiveRecords = [...records, ...retired].flatMap(record => privateValues([record]).filter(value =>
       !publicTarget || record.type !== 'CNAME' || record.name !== input.domain || value !== publicTarget));
@@ -488,7 +487,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const planId = randomUUID();
     const planned = await engine.plan({ backend: dnsEngineBackend(identity), configuration, auth, state, planId,
       ...(input.adoptOnly ? { verifyPlannedChanges: (shown: unknown) => onlyExactDnsImports(shown, configuration) }
-        : input.handoff ? { verifyPlannedChanges: (shown: unknown) => exactHandoffDnsChanges(shown, input.handoff!.review, input.handoff!.stage) } : {}) });
+        : input.handoff ? { verifyPlannedChanges: (shown: unknown) => exactHandoffDnsChanges(shown, input.handoff!.review, input.handoff!) } : {}) });
     if (!planned.ok) return blocked(redactEngineOutput(planned.error, auth.redact));
     if (planned.blockers.length || planned.unmanagedDeletes.length) return { actions: [], ready: false, blocked: [...planned.blockers.map(value => redactEngineOutput(value, auth.redact)), ...(planned.unmanagedDeletes.length ? ['DNS state includes undeclared resources. Preserve it and reconcile exact ownership before deleting anything.'] : [])] };
     const allIntents = [...records, ...retired];

@@ -15,7 +15,11 @@ export function domainHandoffBlocker(spec: ProjectSpec, name: string, environmen
       return 'This environment owns a live Cloudflare hostname. Keep its exact target and DNS ownership while it serves traffic. Moving or removing that permanent edge is a separate operation.';
     }
   } else if (desired?.edgeDomain || bindings?.domainHandoffIncoming) {
-    return 'Finish the reviewed hostname transfer with hv_plan scope="domain-handoff" on this target before reconciling its other infrastructure.';
+    return 'Review the hostname transfer on this target with hv_plan scope="domain-handoff". To cancel before requesting source release, remove the target edgeDomain and review the cancellation there.';
+  }
+  if (teardown && desired?.hosting.provider === 'cloudrun'
+    && Object.values(spec.environments).some(source => source.domainTarget?.environment === name)) {
+    return 'A source environment still names this target for public traffic. Move traffic and verify the change before tearing down the target.';
   }
   if (bindings?.edgeDomainReleased) {
     if (desired?.domain === (bindings.edgeDomainReleased as { hostname?: string }).hostname || desired?.domainTarget || desired?.maintenance?.enabled) {

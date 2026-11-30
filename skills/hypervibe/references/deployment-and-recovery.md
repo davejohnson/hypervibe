@@ -239,6 +239,16 @@ Hypervibe updates the existing proxied CNAME, verifies the Worker through the
 public hostname, releases the Railway attachment, and records the target as
 owner. Verify that the target serves the hostname before retiring the source.
 
+If the target needs repair before you request the Railway release, remove
+only its `edgeDomain` with `hv_spec`. Keep the source paused and forwarding.
+If a handoff apply already started, run the same target handoff plan. Review
+and apply each step. Hypervibe verifies the original Railway attachment and
+Worker and, if needed, restores the same proxied CNAME to Railway before
+cancelling the transfer. The Worker continues forwarding to the Google target
+throughout. Plan the target repair normally after cancellation. Once Railway
+release has been requested, keep the original `edgeDomain` and continue the
+handoff after verifying the target.
+
 To show the maintenance page again, change `page` to `"active"` while keeping
 application maintenance enabled and the target declared, then plan and apply.
 This restores the 503 response on the same route without restarting the source
