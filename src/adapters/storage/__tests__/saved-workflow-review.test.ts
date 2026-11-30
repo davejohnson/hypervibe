@@ -90,7 +90,9 @@ describe('reviewing a workflow plan saved before dependency comments existed', (
   });
 
   it('keeps the original summary for other owners, repositories, paths, changed bytes and invalid desired hashes', () => {
-    savedPlan(owner('Other owner'), before);
+    const other = owner('Other owner');
+    savedPlan(other, before);
+    savedPlan({ projectId: scope.projectId, environmentId: other.environmentId }, before);
     savedPlan(scope, before, { repository: 'example/different-repo' });
     savedPlan(scope, before, { path: '.github/workflows/different.yml' });
     savedPlan(scope, after, { claimedHash: hash(before) });

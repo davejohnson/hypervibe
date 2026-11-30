@@ -48,7 +48,10 @@ export function savedWorkflowReviewActions(db: Database.Database, runId: string,
     const hashes = Object.fromEntries([...needed].map(([file, comparison]) => [file, comparison.beforeHash]));
     const rows = db.prepare<{runId: string; operation: string; repository: string; hashes: string}, {file: string; content: string}>(`
       WITH recent AS MATERIALIZED (
-        SELECT older.rowid AS rid FROM runs current JOIN runs older ON older.project_id=current.project_id
+        SELECT older.rowid AS rid FROM runs current
+        JOIN environments target ON target.id=current.environment_id AND target.project_id=current.project_id
+        JOIN runs older ON older.project_id=current.project_id
+        JOIN environments prior ON prior.id=older.environment_id AND prior.project_id=older.project_id
         WHERE current.id=@runId AND older.type='plan' AND older.rowid<current.rowid
         ORDER BY (older.environment_id=current.environment_id) DESC, older.rowid DESC LIMIT 32
       ), native AS (
