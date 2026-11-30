@@ -42,18 +42,22 @@ export async function awsSpend({ ctx, project, environment, spec, signal }: Spen
   const { resolveAwsEngineTarget, resolveAwsEngineContext } = await import('./infrastructure-engine-aws.js');
   const { savedAwsReport } = await import('./aws-spend.js');
   const saved = savedAwsReport.safeParse(environment.platformBindings.awsBillingReport).data;
-  if (saved && saved.review.accountId === environment.platformBindings.projectId && saved.review.environmentId === environment.id
-    && saved.review.endExclusive.slice(0, 7) === new Date().toISOString().slice(0, 7)) {
+  const today = new Date().toISOString().slice(0, 10);
+  const dated = saved?.report.state === 'reported' && saved.review.accountId === environment.platformBindings.projectId && saved.review.environmentId === environment.id
+    && saved.review.endExclusive <= today && saved.review.endExclusive.slice(0, 7) === today.slice(0, 7) ? saved : undefined;
+  if (dated?.review.endExclusive === today) {
     const target = resolveAwsEngineTarget(ctx, project, environment.name, spec);
-    if ('blocked' in target || target.environment.id !== environment.id || target.connection.accountId !== saved.review.accountId) {
+    if ('blocked' in target || target.environment.id !== environment.id || target.connection.accountId !== dated.review.accountId) {
       return unknownSpend('The AWS billing account could not be verified.');
     }
-    return saved.report;
+    return dated.report;
   }
   const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
-  if ('blocked' in context || context.environment.id !== environment.id) return unknownSpend('The AWS billing account could not be verified.');
+  if ('blocked' in context || context.environment.id !== environment.id || context.connection.accountId !== environment.platformBindings.projectId) return unknownSpend('The AWS billing account could not be verified.');
   const { readAwsBudget } = await import('../adapters/providers/aws/aws-environment-spend.js');
-  return readAwsBudget(context.connection.accountId, context.prefix, environment.id, context.credentials, signal);
+  const budget = await readAwsBudget(context.connection.accountId, context.prefix, environment.id, context.credentials, signal)
+    .catch(() => unknownSpend('AWS Budgets could not be read.'));
+  return budget.state === 'unknown' && dated ? dated.report : budget;
 }
 
 export async function azureSpend({ project, environment, signal }: SpendContext): Promise<BillingReport> {

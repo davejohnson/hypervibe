@@ -18,7 +18,7 @@ exclusion (`backups.mode: "disabled"`) skips enrollment of new resources.
 - After the source bucket exists, run `hv_plan scope="backups"` for its environment. Review and approve
   the separate archive, access and daily copy job. The archive keeps seven completed daily copies.
 - Use `hv_status` to check freshness. Each enrolled source is reported independently. A recovery point
-  from the past 24 hours is current. Unavailable evidence is unknown. Database points cover the provider's
+  up to 26 hours old is current, allowing two hours for variation in daily completion times. Unavailable evidence is unknown. Database points cover the provider's
   server or cluster. Shared Cloud SQL instances currently report unknown. File copy freshness uses
   the completion time. Status also shows the start time when available and names the archive.
   For dedicated Cloud SQL, Hypervibe checks the point-in-time recovery window and completed automatic

@@ -121,8 +121,8 @@ For AWS, `hv_plan scope="spend"` reviews daily unblended charges from the
 primary billing view, filtered by account and environment cost allocation tag.
 An approved apply makes at most four requests with SDK retries disabled. At
 USD 0.01 per request this costs up to USD 0.04. An incomplete or uncertain
-response requires a new approval for further reads. Status can reuse the
-dated report without querying Cost Explorer. [AWS Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/)
+response requires a new approval for further reads. Status reuses a successful report requested today. On later days, or after an incomplete report,
+it reads AWS Budgets and uses a dated same-month report if the budget has no figure. [AWS Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/)
 
 The ordinary tests cover provider contracts, scoped reads and generated
 configuration against pinned OpenTofu providers. Live budget creation, email
