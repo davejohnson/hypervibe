@@ -96,6 +96,91 @@ Read-only auth probe through the saved `cloudrun` connection for
 At this initial probe, real GCP resource mutations were not yet proven. The later
 live journey below records create, update and delete results from the same date.
 
+## Infrastructure management from a clone
+
+On the first settings write for new GCP, AWS and Azure projects linked to GitHub, Hypervibe
+sets `hosting.managementState` to `project`. A deliberate `local` choice keeps
+installation-owned state. Reading or updating an existing spec preserves its
+previous selection. A new environment on a cloud already using project-owned state
+for all its environments inherits that choice. The ordinary plan first reviews a regional versioned store,
+a project-owned encryption key and their permissions. GCP may first review
+enabling Cloud KMS. AWS uses S3 and KMS, Azure uses Blob Storage and Key Vault,
+and Google uses Cloud Storage and Cloud KMS. Storage, retained object versions
+and key operations or retention can incur cloud charges. On GCP the setup also
+reviews a project tag and deny policy to protect the tagged resources.
+
+AWS setup creates an IAM role for each project state store and attaches the
+existing account-wide Hypervibe app deployment policy. An operator uses a
+personal IAM user or IAM Identity Center sign-in with `sts:AssumeRole`
+permission for the role ARN shown in the setup plan. Each plan and apply
+requests a fresh role session. The state bucket and key deny the legacy GitHub
+deployment role and application roles both data access and policy changes.
+Administrators can revoke a person's ability to start another role session.
+AWS role credentials already issued can remain valid until expiry or explicit
+session revocation. [AWS role sessions](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_revoke-sessions.html)
+
+On Azure, the normal connection setup reviews a separate resource group for
+infrastructure records. GitHub keeps its existing deployment identity and roles
+on the app's group. The first setup needs authority to create both groups,
+identities and role assignments. On an established project, a teammate needs
+Reader access to both groups and permission to add passwords to both Entra app
+registrations. An Entra member with default user permissions can manage the
+applications they own. The sign-in client needs the Microsoft Graph delegated
+permission `Application.ReadWrite.All`. Hypervibe verifies the existing groups
+and roles before issuing that computer's credentials. To revoke an operator,
+remove their app ownership or equivalent credential-management permission and
+delete their computer's passwords on both registrations. Already issued access
+tokens may remain valid until expiry. The infrastructure plan separately
+reviews storage and key creation.
+[Microsoft Graph application credential permissions](https://learn.microsoft.com/en-us/graph/api/application-addpassword?view=graph-rest-1.0)
+and [Azure Reader permissions](https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/general#reader).
+
+A Google teammate signs in with their own Google identity. It needs Service
+Account Token Creator on the recorded deployment service account. Hypervibe
+requests a one-hour token for that account’s verified native ID. Google GitHub
+releases use the separate `hypervibe-release` account. Removing the operator’s
+impersonation grant stops new sessions. A previously issued token can continue
+until expiry. For an older installation connected with its own service-account
+key, disable that specific key in Google IAM to revoke the credential.
+[Google short-lived credentials](https://docs.cloud.google.com/iam/docs/create-short-lived-credentials-direct)
+and [service account key management](https://docs.cloud.google.com/iam/docs/keys-disable-enable).
+
+For an existing environment, select `project` on the original installation,
+apply the setup plan, then review and apply the transfer of its environment,
+image/build, applicable shared resources and supported bucket backup partitions.
+The exact source files and destination are bound to the approved plan.
+Hypervibe verifies the state contents and lineage after transfer. Application
+database rows and files remain in their existing services.
+
+Commit `.hypervibe/spec.json` and `.hypervibe/bindings.json` after this step
+and after first applying a new partition. A teammate clones the repository,
+connects their own cloud credentials, then uses the normal plan and apply. Each
+operator reviews their own newly generated plan. The cloud backend checks its
+lock and rejects a stale saved plan when another operator has applied first.
+
+When environments share infrastructure, the first transfer moves its shared
+partition. A later environment verifies and reuses that cloud history and
+transfers its own local partitions. Pull the committed bindings before working
+from another checkout. A local-state environment must join the project store
+before changing a shared partition that another environment has claimed.
+A transfer stops if it cannot read the destination or finds different state.
+An exact match allows an interrupted transfer to finish without uploading again.
+
+The shared state covers the environment graph, its build or image resources,
+AWS/Azure shared dependencies and declared archive-worker partitions. Sensitive
+Google project setup and archive-admin records, account setup and auxiliary DNS
+state retain their existing ownership. A fresh clone may need a Google project
+administrator for separately managed access changes. A project must retain its
+state store, cloud key and access to them. A missing or different recorded
+lineage blocks changes. Setup and transfer have offline provider and
+two-installation engine coverage. Live cloud setup, access and transfer remain
+unverified. For older AWS and Azure workloads, the transfer checks the original
+successful apply receipts, exact configuration and native resource identities.
+It uses an OpenTofu refresh-only plan on a private copy to record the verified
+declarations alongside the environment state. The original stays intact.
+Missing historical proof keeps the affected removal blocked until ownership
+is established through the supported workflow.
+
 ## Decisions made while building
 
 - **Encryption config via `TF_ENCRYPTION`** (HCL), never a file, so the passphrase

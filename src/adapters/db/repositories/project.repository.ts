@@ -9,9 +9,9 @@ import {
 } from '../../../domain/entities/project.entity.js';
 
 export class ProjectRepository {
-  create(input: CreateProjectInput): Project {
+  create(input: CreateProjectInput, repositoryId?: string): Project {
     const db = getDb();
-    const id = randomUUID();
+    const id = repositoryId ?? randomUUID();
     const now = new Date().toISOString();
 
     db.prepare(`

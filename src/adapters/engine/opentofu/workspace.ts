@@ -1,3 +1,4 @@
+import { projectDeclarationOutput } from './project-declarations.js';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -6,6 +7,7 @@ import {
   type EngineConfiguration,
   type EngineProviderRequirement,
   type EngineStateIdentity,
+  type ProjectEngineState,
 } from '../../../domain/ports/infrastructure-engine.port.js';
 import { ensurePrivateDirectory, getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from '../../storage/paths.js';
 
@@ -31,6 +33,10 @@ export interface EngineStatePaths {
   statePath: string;
   plans: string;
   passphraseFile: string;
+}
+
+export function hasPrivateEngineProject(provider: string, projectId: string): boolean {
+  return Boolean(fs.statSync(path.join(getDataDir(), 'engine', provider, projectId), { throwIfNoEntry: false }));
 }
 
 export function engineStatePaths(identity: EngineStateIdentity, dataDir = getDataDir()): EngineStatePaths {
@@ -72,13 +78,13 @@ export function loadOrCreateStatePassphrase(paths: EngineStatePaths, cipher: Eng
  * passphrase never lands in a configuration file. Both state and saved plans
  * are enforced: OpenTofu refuses to write either unencrypted.
  */
-export function encryptionEnvironment(passphrase: string): Record<string, string> {
+export function encryptionEnvironment(passphrase: string, name = 'hypervibe'): Record<string, string> {
   if (!/^[A-Za-z0-9_-]{32,}$/.test(passphrase)) throw new Error('Engine state passphrase has an unexpected format.');
   const config = [
-    `key_provider "pbkdf2" "hypervibe" { passphrase = "${passphrase}" }`,
-    'method "aes_gcm" "hypervibe" { keys = key_provider.pbkdf2.hypervibe }',
-    'state {', '  method = method.aes_gcm.hypervibe', '  enforced = true', '}',
-    'plan {', '  method = method.aes_gcm.hypervibe', '  enforced = true', '}',
+    `key_provider "pbkdf2" "${name}" { passphrase = "${passphrase}" }`,
+    `method "aes_gcm" "${name}" { keys = key_provider.pbkdf2.${name} }`,
+    'state {', `  method = method.aes_gcm.${name}`, '  enforced = true', '}',
+    'plan {', `  method = method.aes_gcm.${name}`, '  enforced = true', '}',
   ].join('\n');
   return { TF_ENCRYPTION: config };
 }
@@ -129,6 +135,7 @@ export function materializeWorkingDirectory(params: {
   configuration: EngineConfiguration;
   requirements: Record<string, EngineProviderRequirement>;
   statePath?: string;
+  projectBackend?: ProjectEngineState['backend'];
 }): string {
   ensurePrivateDirectory(params.parent);
   const directory = fs.mkdtempSync(path.join(params.parent, 'run-'));
@@ -136,16 +143,18 @@ export function materializeWorkingDirectory(params: {
   const requiredProviders = Object.fromEntries(Object.entries(params.requirements)
     .map(([name, requirement]) => [name, { source: requirement.source, version: requirement.version }]));
   const terraform: Record<string, unknown> = { required_providers: requiredProviders };
-  if (params.statePath) terraform.backend = { local: { path: params.statePath } };
+  if (params.projectBackend) terraform.backend = params.projectBackend;
+  else if (params.statePath) terraform.backend = { local: { path: params.statePath } };
   const write = (name: string, content: string) =>
     fs.writeFileSync(path.join(directory, name), content, { mode: PRIVATE_FILE_MODE });
   write('hypervibe.engine.tf.json', JSON.stringify({ terraform }, null, 2));
   for (const [name, document] of Object.entries(params.configuration.files)) {
-    if (!/^[a-z0-9-]+\.tf\.json$/.test(name) || name === 'hypervibe.engine.tf.json') {
+    if (!/^[a-z0-9-]+\.tf\.json$/.test(name) || ['hypervibe.engine.tf.json', 'hypervibe.project.tf.json'].includes(name)) {
       throw new Error(`Refusing to write unexpected engine configuration file ${name}.`);
     }
     write(name, JSON.stringify(document, null, 2));
   }
+  if (params.projectBackend) write('hypervibe.project.tf.json', JSON.stringify(projectDeclarationOutput(params.configuration)));
   write('.terraform.lock.hcl', renderLockFile(params.requirements));
   return directory;
 }

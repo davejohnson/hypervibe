@@ -381,14 +381,8 @@ interface CloudLoggingEntry {
 }
 
 interface ServiceAccountCredentials {
-  type: string;
-  project_id: string;
-  private_key_id: string;
-  private_key: string;
   client_email: string;
-  client_id: string;
-  auth_uri: string;
-  token_uri: string;
+  private_key?: string;
 }
 
 export class CloudRunAdapter implements
@@ -443,8 +437,20 @@ export class CloudRunAdapter implements
   private serviceAccountCreds: ServiceAccountCredentials | null = null;
   private accessToken: string | null = null;
   private tokenExpiry: Date | null = null;
+  private operatorToken?: (scope: string) => Promise<{token: string; expiresAt: number}>;
+
+  async connectProjectOperator(projectId: string, region: string, deployment: string, runtime: string,
+    token: (scope: string) => Promise<{token: string; expiresAt: number}>): Promise<void> {
+    const credentials = JSON.stringify({ type: 'service_account', project_id: projectId, client_email: deployment });
+    await this.connect({ projectId, region, credentials, runtimeServiceAccountEmail: runtime });
+    this.operatorToken = token;
+    await this.getAccessToken();
+  }
 
   async connect(credentials: unknown): Promise<void> {
+    this.operatorToken = undefined;
+    this.accessToken = null;
+    this.tokenExpiry = null;
     const parsed = CloudRunCredentialsSchema.parse(credentials);
     const legacyRegion = credentials && typeof credentials === 'object' && typeof (credentials as Record<string, unknown>).region === 'string'
       ? (credentials as Record<string, string>).region
@@ -461,10 +467,10 @@ export class CloudRunAdapter implements
    * OpenTofu engine integration only: the connection's deployment credential
    * for the engine process environment. Callers must redact it from every output.
    */
-  engineConnection(): { projectId: string; credentials: string; runtimeServiceAccountEmail?: string } {
+  engineConnection(): { projectId: string; credentials: string; operatorToken?: string; runtimeServiceAccountEmail?: string } {
     if (!this.credentials) throw new Error('Not connected. Call connect() first.');
     const { projectId, credentials, runtimeServiceAccountEmail } = this.credentials;
-    return { projectId, credentials, ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}) };
+    return { projectId, credentials, ...(this.operatorToken && this.accessToken && { operatorToken: this.accessToken }), ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}) };
   }
 
   /** OpenTofu engine integration only: short-lived token for retained operational calls. */
@@ -477,7 +483,8 @@ export class CloudRunAdapter implements
    * Site Verification, used to prove domain ownership as the deployment identity.
    */
   async siteVerificationAccessToken(): Promise<string> {
-    if (!this.serviceAccountCreds) throw new Error('No service account credentials');
+    if (this.operatorToken) return (await this.operatorToken('https://www.googleapis.com/auth/siteverification')).token;
+    if (!this.serviceAccountCreds?.private_key) throw new Error('No service account credentials');
     const now = Math.floor(Date.now() / 1000);
     const jwt = await this.createJwt({ alg: 'RS256', typ: 'JWT' }, {
       iss: this.serviceAccountCreds.client_email,
@@ -662,6 +669,7 @@ export class CloudRunAdapter implements
   async disconnect(): Promise<void> {
     this.credentials = null;
     this.serviceAccountCreds = null;
+    this.operatorToken = undefined;
     this.accessToken = null;
     this.tokenExpiry = null;
   }
@@ -2737,7 +2745,13 @@ export class CloudRunAdapter implements
       return this.accessToken;
     }
 
-    if (!this.serviceAccountCreds) {
+    if (this.operatorToken) {
+      const issued = await this.operatorToken('https://www.googleapis.com/auth/cloud-platform');
+      this.accessToken = issued.token;
+      this.tokenExpiry = new Date(issued.expiresAt - 60_000);
+      return issued.token;
+    }
+    if (!this.serviceAccountCreds?.private_key) {
       throw new Error('No service account credentials');
     }
 
