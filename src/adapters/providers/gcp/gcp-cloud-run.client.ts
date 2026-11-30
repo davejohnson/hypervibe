@@ -60,7 +60,7 @@ function commandMatches(container: Record<string, unknown>, startCommand: string
     && JSON.stringify(container.args ?? []) === JSON.stringify(desired.args ?? []);
 }
 
-type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url'> & { etag?: string };
+type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url' | 'resourceUid'> & { etag?: string };
 
 export function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string, reuseCurrent = false,
   expectedCommand?: string): Promise<ImageRelease> {
@@ -69,20 +69,20 @@ export function releaseJobImage(token: string, target: CloudRunTarget, resource:
 
 export function releaseImage(
   token: string, target: CloudRunTarget, resource: string, imageUri: string, kind: WorkloadKind = 'services',
-  start?: { startCommand: string | undefined }, reuseCurrent = false,
+  start?: { startCommand: string | undefined }, reuseCurrent = false, reviewed?: Record<string, any>,
 ): Promise<ImageRelease> {
-  return updateWorkloadImage(token, target, resource, imageUri, kind, reuseCurrent, kind === 'jobs' ? undefined : start);
+  return updateWorkloadImage(token, target, resource, imageUri, kind, reuseCurrent, kind === 'jobs' ? undefined : start, reviewed);
 }
 
 async function updateWorkloadImage(
   token: string, target: CloudRunTarget, resource: string, imageUri: string, kind: WorkloadKind, reuseCurrent: boolean,
-  start?: { startCommand: string | undefined },
+  start?: { startCommand: string | undefined }, reviewed?: Record<string, any>,
 ): Promise<ImageRelease> {
   const job = kind === 'jobs';
   const expectedJobCommand = job ? start?.startCommand : undefined;
   const label = job ? 'Job' : 'Service';
   const get = () => cloudRunGet(token, target.gcpProjectId, target.region, resource, kind);
-  let observed = await get();
+  let observed = reviewed ? { state: 'present' as const, value: reviewed } : await get();
   if (observed.state !== 'present') return { status: 'failed', message: observed.state === 'absent'
     ? `${label} ${resource} does not exist. Re-run hv_plan scope="infrastructure".` : observed.reason };
   const current = observed.value;
@@ -125,6 +125,9 @@ async function updateWorkloadImage(
   }
 
   if (observed.state !== 'present') return { status: 'unknown', message: `The release finished but ${resource} could not be observed.` };
+  if (current.uid && (observed.value.uid !== current.uid || observed.value.name !== current.name)) {
+    return { status: 'unknown', message: `Cloud Run could not confirm the original workload for ${resource}.` };
+  }
   const running = workloadContainers(kind, observed.value)[0];
   if (running?.image !== imageUri || !imageReady(kind, observed.value, reuseCurrent)
     || (expectedJobCommand && !commandMatches(running, expectedJobCommand))) {
@@ -134,6 +137,7 @@ async function updateWorkloadImage(
   return {
     status: 'released',
     message: reuse ? `Cloud Run verified the cutover image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`,
+    ...(typeof current.uid === 'string' && { resourceUid: current.uid }),
     ...(expectedJobCommand && { etag: observed.value.etag }),
     ...(!job && typeof observed.value.uri === 'string' && { url: observed.value.uri }),
   };

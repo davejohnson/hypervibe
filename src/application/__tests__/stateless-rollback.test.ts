@@ -102,20 +102,36 @@ it.each([undefined, 'node start.js'])('rehearses a previous immutable release th
     const release = async (digest: string, commit: string, enrolled = true) => {
       vi.spyOn(sources, 'packageLocalCommit').mockResolvedValue({ commitSha: commit.repeat(40), archive: Buffer.alloc(0), uncommittedChangesExcluded: false, hasDockerfile: true });
       vi.spyOn(awsClient, 'buildImage').mockResolvedValue({ imageUri: baseImage(digest), webImageUri: startCommand ? digest : undefined });
-      return releaseAwsEngineServices(ctx, { project, spec: enrolled ? spec : legacySpec, environmentName: 'testing', specRevision: enrolled ? 2 : 1, sourceDirectory: dir });
+      return releaseAwsEngineServices(ctx, { project, spec: enrolled ? spec : legacySpec, environmentName: 'testing', specRevision: enrolled ? 3 : 1, sourceDirectory: dir });
     };
     const legacy = await release(original, '0', false);
     if ('blocked' in legacy) throw new Error(legacy.blocked);
     expect(legacy.results[0]).not.toHaveProperty('releaseIdentity');
-    new ProjectSpecRepository().insert(project.id, 2, spec);
+    const commands = new CommandRegistry();
+    registerHvDeployTools(commands, ctx);
+    // Ordinary data-backed apps select an hv_deploy release by SHA, without the stateless contract.
+    const dataSpec = { ...legacySpec, environments: { testing: { ...legacySpec.environments.testing!, database: { provider: 'rds', engine: 'postgres' as const } } } };
+    new ProjectSpecRepository().insert(project.id, 2, dataSpec);
+    serving = newer;
+    createdAt = new Date('2026-07-01T00:00:00Z');
+    expect((await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) })).ok).toBe(false);
+    expect(writes).toEqual([]);
+    createdAt = incarnation;
+    http.mockImplementationOnce(async () => { createdAt = new Date('2026-07-01T00:00:00Z'); return new Response(null, { status: 200 }); });
+    expect((await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) })).ok).toBe(false);
+    expect(writes.splice(0)).toEqual([original]);
+    createdAt = incarnation; serving = newer;
+    const digestRestore = await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) });
+    expect(digestRestore, JSON.stringify(digestRestore.error)).toMatchObject({ ok: true,
+      data: { results: [{ service: 'web', status: 'released', imageUri: original }] } });
+    expect(writes.splice(0)).toEqual([original]);
+    new ProjectSpecRepository().insert(project.id, 3, spec);
     const first = await release(original, '1');
     if ('blocked' in first) throw new Error(first.blocked);
     const second = await release(newer, '2');
     expect(second).toMatchObject({ results: [{ status: 'released' }] });
     expect(serving).toBe(newer);
     expect(plannedWeb()).not.toEqual(baselineInfrastructure);
-    const commands = new CommandRegistry();
-    registerHvDeployTools(commands, ctx);
     const args = { project: project.name, env: 'testing', toRunId: first.applyRunId, confirm: true };
     expect(await commands.execute('hv_rollback', { ...args, action: 'preview' })).toMatchObject({ ok: true,
       data: { restoreVerified: false, imageUri: original, mutationCounts: { providerWrites: 0 } } });
@@ -161,13 +177,18 @@ it.each([undefined, 'node start.js'])('rehearses a previous immutable release th
     expect(await commands.execute('hv_rollback', { ...args, toRunId: failed.applyRunId })).toMatchObject({ ok: false });
     await withRollbackSchemaFixture(new URL(url).hostname, () => serving === original ? 'A' : 'B', async ({ record, read, migrate }) => {
       expect(await read()).toEqual({ status: 200, release: 'A', record });
+      new ProjectSpecRepository().insert(project.id, 4, dataSpec);
+      expect(await release(newer, '5', false)).toMatchObject({ results: [{ status: 'released' }] });
+      expect(await read()).toEqual({ status: 200, release: 'B', record });
+      expect(await commands.execute('hv_rollback', { project: project.name, env: 'testing', toSha: '0'.repeat(40) })).toMatchObject({ ok: true });
+      expect(await read()).toEqual({ status: 200, release: 'A', record });
       await migrate();
       expect(await read()).toEqual({ status: 503, release: 'A', record: null });
       expect(await release(newer, '4')).toMatchObject({ results: [{ status: 'released' }] });
       const before = await read();
       expect(before).toEqual({ status: 200, release: 'B', record });
       const writesBeforeRollback = [...writes];
-      new ProjectSpecRepository().insert(project.id, 3, { ...raw, environments: { testing: { ...raw.environments.testing, database: { provider: 'rds' } } } });
+      new ProjectSpecRepository().insert(project.id, 5, { ...raw, environments: { testing: { ...raw.environments.testing, database: { provider: 'rds' } } } });
       expect(await commands.execute('hv_rollback', args)).toMatchObject({ ok: false, error: { message: expect.stringContaining('schema compatibility') } });
       expect(writes).toEqual(writesBeforeRollback);
       expect(await read()).toEqual(before);

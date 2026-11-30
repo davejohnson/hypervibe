@@ -69,6 +69,8 @@ export interface LocalCommitReleaseTarget {
   createdNoun: string;
   /** Native identity of a service, recorded on its release action. */
   resourceOf(name: string): string;
+  /** The canonical cloud resource ID when the deploy API uses a short native name. */
+  rollbackResourceOf?(name: string): string | undefined;
   build(source: LocalCommitSource): Promise<{ image: string; imagesByService?: Record<string, string>; logsUrl?: string } | { error: string; logsUrl?: string; unknown?: boolean }>;
   /** Records the built image before any workload switches, so new workloads are created from it. */
   recordImage(image: string, source: LocalCommitSource): void;
@@ -93,7 +95,7 @@ export async function runLocalCommitRelease(params: {
     ...(target.firstImage ? [] : selected.map((name): PlanAction => ({
       id: `release:${name}`, type: 'update', verified: true, dependsOn: ['build:image'], resource: { kind: 'service', name, provider: target.provider },
       reason: `Release commit ${commit} to ${name}; only the running image changes.`,
-      metadata: { operation: RELEASE_OPERATION, resource: target.resourceOf(name), workloadKind: environmentSpec.services[name]!.workloadKind ?? 'web' },
+      metadata: { operation: RELEASE_OPERATION, resource: target.resourceOf(name), rollbackResource: target.rollbackResourceOf?.(name), workloadKind: environmentSpec.services[name]!.workloadKind ?? 'web' },
     }))),
   ];
   const runRepo = new RunRepository();
@@ -124,7 +126,7 @@ export async function runLocalCommitRelease(params: {
             results.push({ service: 'image', status: 'released', imageUri: image, ...(built.logsUrl ? { buildLogsUrl: built.logsUrl } : {}),
               message: `Built the first image. Run hv_plan scope="infrastructure" and hv_apply to create the ${target.createdNoun} from it.` });
           }
-          return { success: true, message: `Built ${image}.`, data: { imageUri: image } };
+          return { success: true, message: `Built ${image}.`, data: { imageUri: image, ...(typeof source.hasDockerfile === 'boolean' ? { hasDockerfile: source.hasDockerfile } : {}) } };
         }
         const result = await target.releaseWorkload({
           name: action.resource.name, kind: String(action.metadata?.workloadKind), resource: String(action.metadata?.resource), image: imagesByService?.[action.resource.name] ?? image!,
@@ -136,7 +138,7 @@ export async function runLocalCommitRelease(params: {
             image: result.imageUri, baseImage: image, hasDockerfile: source.hasDockerfile,
             commit: source.commitSha, specRevision: params.specRevision,
           } : undefined;
-        const data = { ...(rollback ? { rollback } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
+        const data = { ...(result.resourceCreatedAt ? { resourceCreatedAt: result.resourceCreatedAt } : {}), ...(rollback ? { rollback } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
         if (result.status === 'released') return { success: true, message: result.message, data };
         return { success: false, ...(result.status === 'unknown' ? { status: 'pending' as const } : {}), message: result.message, error: result.message, data };
       } catch (error) {

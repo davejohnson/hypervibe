@@ -33,7 +33,7 @@ describe('keyless release workflow', () => {
     expect(workflow.jobs.release.if).toContain('refs/heads/release');
   });
 
-  it('replaces a previous production release workflow while preserving its build and release steps', () => {
+  it('upgrades the published production workflow with a rollback receipt for the same build and release target', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-production-workflow-'));
     const destination = path.join(dir, '.github/workflows/hypervibe-release-production.yml');
     try {
@@ -46,8 +46,21 @@ describe('keyless release workflow', () => {
         services: [{name: 'web', resource: 'web', image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/web'}]});
       expect(writeReleaseWorkflow(dir, 'production', current).changed).toBe(true);
       const updated = YAML.parse(fs.readFileSync(destination, 'utf8'));
-      expect(updated.jobs.release.steps.filter((step: {uses?: string}) => !step.uses?.startsWith('actions/github-script@')))
-        .toEqual(previous.jobs.release.steps);
+      const steps = updated.jobs.release.steps.filter((step: {uses?: string}) => !step.uses?.startsWith('actions/github-script@'));
+      const priorSteps = previous.jobs.release.steps;
+      expect(steps.slice(0, -3)).toEqual(priorSteps.slice(0, -1));
+      const [release, receipt, upload] = steps.slice(-3);
+      const priorRelease = priorSteps.at(-1);
+      // The embedded release script now records the workload UID. Its target, digest and runtime arguments stay the same.
+      const invocation = priorRelease.run.trimEnd().split('\n').at(-1);
+      expect(invocation).toMatch(/^node release\.mjs web /);
+      expect(release).toMatchObject({ name: priorRelease.name, env: priorRelease.env, id: 'release_web' });
+      expect(release.run.trimEnd().split('\n').at(-1)).toBe(invocation);
+      expect(receipt.name).toBe('Record released images');
+      expect(JSON.parse(receipt.env.RELEASE_RESULTS)).toEqual([{ service: 'web', serviceId: 'projects/demo-project/locations/us-central1/services/web',
+        status: 'released', resourceUid: '${{ steps.release_web.outputs.uid }}',
+        imageUri: 'us-central1-docker.pkg.dev/demo-project/hypervibe/web@${{ steps.build_web.outputs.digest }}' }]);
+      expect(upload).toMatchObject({ uses: 'actions/upload-artifact@v7', with: { name: 'hypervibe-release-production' } });
       expect(writeReleaseWorkflow(dir, 'production', current).changed).toBe(false);
     } finally { fs.rmSync(dir, {recursive: true, force: true}); }
   });
@@ -117,7 +130,7 @@ describe('keyless release workflow', () => {
       ],
     }));
     const names = withMigrations.jobs.release.steps.map((step: { name?: string }) => step.name).filter(Boolean);
-    expect(names).toEqual(['Build web', 'Build worker', 'Run release command', 'Release web', 'Release worker']);
+    expect(names).toEqual(['Build web', 'Build worker', 'Run release command', 'Release web', 'Release worker', 'Record released images']);
     const migrate = withMigrations.jobs.release.steps.find((step: { name?: string }) => step.name === 'Run release command');
     expect(migrate.env.HYPERVIBE_RUN_JOB).toBe('1');
     expect(migrate.run).toContain('node release.mjs release-command-abc us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@${{ steps.build_web.outputs.digest }} "" jobs');

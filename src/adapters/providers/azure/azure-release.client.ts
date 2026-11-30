@@ -138,9 +138,18 @@ interface AzureWorkloadRelease {
   id: string; name: string; image: string; waitMs?: number; retryMs?: number;
   /** CI also checks the bound region and managed environment on each workload read. */
   readCurrent?: () => Promise<RestResult>;
+  expectedCreatedAt?: string;
 }
-function readCurrent(tokens: AzureTokenProvider, params: AzureWorkloadRelease): Promise<RestResult> {
-  return params.readCurrent?.() ?? azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`);
+export function azureWorkloadCreatedAt(body: Record<string, unknown>) {
+  const value = (body.systemData as { createdAt?: unknown } | undefined)?.createdAt;
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : undefined;
+}
+async function readCurrent(tokens: AzureTokenProvider, params: AzureWorkloadRelease): Promise<RestResult> {
+  const result = await (params.readCurrent?.() ?? azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${params.id}?${APPS_API}`));
+  if (params.expectedCreatedAt && (result.status !== 200 || !exactId(result.body, params.id) || azureWorkloadCreatedAt(result.body) !== params.expectedCreatedAt)) {
+    throw new Error('Azure did not confirm the original workload creation time.');
+  }
+  return result;
 }
 interface AzureAppRelease extends AzureWorkloadRelease {
   healthCheckPath?: string; strictHealth?: boolean; web: boolean; fetchTimeoutMs?: number; originalHostname?: string;
@@ -154,6 +163,8 @@ export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureA
   const current = await readCurrent(tokens, params);
   if (current.status === 404) return { service: name, status: 'failed', message: `${name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
   if (current.status !== 200 || !exactId(current.body, id)) return unknown('Azure could not confirm the exact current workload.');
+  const resourceCreatedAt = azureWorkloadCreatedAt(current.body);
+  params = { ...params, expectedCreatedAt: resourceCreatedAt };
   const before = current.body.properties as AppProperties | undefined;
   if (!before?.template || !Array.isArray(before.template.containers) || !before.template.containers.some(c => c?.name === 'app')) return unknown('Azure did not return the existing app container.');
   const hostname = params.originalHostname ?? before.configuration?.ingress?.fqdn;
@@ -181,7 +192,7 @@ export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureA
     if (!params.web) {
       if (updateProblem) return updateProblem;
       const status = await workerReleaseStatus(tokens, id, app, image).catch(() => 'unknown');
-      if (status === 'released') return { service: name, imageUri: image, status, message: `Azure verified the active worker revision for ${name}.` };
+      if (status === 'released') return { service: name, imageUri: image, resourceCreatedAt, status, message: `Azure verified the active worker revision for ${name}.` };
       if (status === 'failed') return { service: name, imageUri: image, status, message: `Azure reported a failed or unhealthy worker revision for ${name}.` };
       if (Date.now() >= deadline) return unknown('Azure did not confirm a healthy active worker revision on the requested image.');
     } else if (updateProblem || app.provisioningState === 'Failed' || Date.now() >= deadline
@@ -189,7 +200,8 @@ export async function releaseAzureApp(tokens: AzureTokenProvider, params: AzureA
     refresh = true;
     await new Promise(done => setTimeout(done, params.retryMs ?? 5000));
   }
-  return checkWebRoute(tokens, params, app, hostname!, updateProblem);
+  const result = await checkWebRoute(tokens, params, app, hostname!, updateProblem);
+  return { ...result, ...(result.status === 'released' && resourceCreatedAt ? { resourceCreatedAt } : {}) };
 }
 
 /** Planning reads an existing web release without issuing an update. */
@@ -258,6 +270,8 @@ export async function releaseAzureJob(tokens: AzureTokenProvider, params: AzureW
   if (current.status === 404) return { service: params.name, status: 'failed', message: `${params.name} does not exist yet. Run hv_plan scope="infrastructure" and hv_apply.` };
   if (current.status !== 200) return { service: params.name, status: 'unknown', message: `${params.name} could not be read (${azureError(current)}).` };
   if (!exactId(current.body, params.id)) return { service: params.name, status: 'unknown', message: 'Azure did not confirm the exact current job identity.' };
+  const resourceCreatedAt = azureWorkloadCreatedAt(current.body);
+  params = { ...params, expectedCreatedAt: resourceCreatedAt };
   const before = current.body.properties as AppProperties | undefined;
   if (!before?.template) return { service: params.name, status: 'unknown', message: 'Azure did not return the existing job template.' };
   let observed = current;
@@ -267,7 +281,7 @@ export async function releaseAzureJob(tokens: AzureTokenProvider, params: AzureW
     if (![200, 201, 202].includes(patched.status)) return { service: params.name, imageUri: params.image, status: patched.status >= 500 ? 'unknown' : 'failed', message: `Azure did not confirm the job update (${azureError(patched)}).` };
     observed = await readCurrent(tokens, params);
   }
-  const result = { service: params.name, imageUri: params.image };
+  const result = { service: params.name, imageUri: params.image, resourceCreatedAt };
   const deadline = Date.now() + (params.waitMs ?? 5 * 60_000);
   for (;;) {
     const job = observed.body.properties as AppProperties | undefined;

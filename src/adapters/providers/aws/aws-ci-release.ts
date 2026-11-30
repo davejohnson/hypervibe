@@ -1,11 +1,11 @@
 import { strictHealthCheck } from '../../../domain/services/release-health.js';
 import { CodeBuildClient } from '@aws-sdk/client-codebuild';
-import { DescribeExpressGatewayServiceCommand, DescribeServicesCommand, DescribeTaskDefinitionCommand, ECSClient } from '@aws-sdk/client-ecs';
+import { DescribeExpressGatewayServiceCommand, DescribeTaskDefinitionCommand, ECSClient } from '@aws-sdk/client-ecs';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../../../domain/ports/engine-ci.port.js';
 import type { EngineCiBinding } from '../../../domain/spec/engine-ci-binding.js';
 import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
 import { awsCiAccess } from './aws-ci-auth.js';
-import { AWS_DOCKERFILE, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, awsRequiredDockerfile, awsWorkloadImages, inspectAwsBuildProject, usesAwsWebCommand, type AwsBuildTarget } from './aws-release.client.js';
+import { activeServiceTask, AWS_DOCKERFILE, awsReleaseDockerfile, buildImage, releaseTask, releaseWebService, awsRequiredDockerfile, awsWorkloadImages, inspectAwsBuildProject, usesAwsWebCommand, type AwsBuildTarget } from './aws-release.client.js';
 import { matchesTaskDefinitionFamily, taskDefinitionIdentity } from './aws-task-identity.js';
 import { awsWorkloadRoleArn } from './aws-secret-scope.js';
 
@@ -31,11 +31,9 @@ export async function createAwsCiReleaseTarget(binding: EngineCiBinding, context
     if (!recorded) throw new Error('The recorded ECS task definition is not an exact native identity.');
     let definition = recorded.family;
     if (w.resourceType === 'ecs-service') {
-      const found = await ecs.send(new DescribeServicesCommand({ cluster: w.clusterArn!, services: [w.serviceId] }));
-      const service = found.services?.[0];
-      if (found.failures?.length || found.services?.length !== 1 || service?.serviceArn !== w.serviceId || service.clusterArn !== w.clusterArn
-        || service.status !== 'ACTIVE' || !matchesTaskDefinitionFamily(service.taskDefinition, w.taskDefinitionArn!)) throw new Error('AWS did not confirm the exact ECS service and current task family.');
-      definition = service.taskDefinition!;
+      const current = await activeServiceTask(ecs, w.clusterArn!, w.serviceId);
+      if (!current || !matchesTaskDefinitionFamily(current, w.taskDefinitionArn!)) throw new Error('AWS did not confirm the exact ECS service and current task family.');
+      definition = current;
     }
     const found = await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: definition }));
     const current = found.taskDefinition;
