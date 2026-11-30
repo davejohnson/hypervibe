@@ -231,11 +231,26 @@ describe('owner spending across the public command boundary', () => {
       await f.commands.execute('hv_apply', { project: f.project.name, planId, confirmActions });
       if (outcome === 'complete' || outcome === 'capped') {
         auth.mockClear();
-        const status = await f.commands.execute('hv_status', inputs);
-        const spend = outcome === 'complete' ? { state: 'reported', monthToDate: 30, through: '2026-04-10', projectedTotal: 90,
-          biggestChange: { service: 'Storage', amount: 15 } } : { state: 'unknown', reason: expect.stringContaining('partial') };
-        expect(status).toMatchObject({ data: { spend } });
-        expect(auth).not.toHaveBeenCalled();
+        const budget = vi.spyOn(BudgetsClient.prototype, 'send').mockImplementation(async command => {
+          const name = (command.input as { BudgetName: string }).BudgetName;
+          return { Budget: { BudgetName: name, BudgetType: 'COST', TimeUnit: 'MONTHLY',
+            TimePeriod: { Start: new Date('2026-04-01') }, CostFilters: { LinkedAccount: [accountId], TagKeyValue: ['user:hv-environment$' + environment.id] },
+            CalculatedSpend: { ActualSpend: { Amount: '48', Unit: 'USD' } } } };
+        });
+        if (outcome === 'complete') {
+          expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: {
+            state: 'reported', monthToDate: 30, through: '2026-04-10', projectedTotal: 90,
+            biggestChange: { service: 'Storage', amount: 15 },
+          } } });
+          expect(auth).not.toHaveBeenCalled();
+          vi.setSystemTime(new Date('2026-04-30T12:00:00Z'));
+        }
+        expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'reported', monthToDate: 48 } } });
+        expect(budget).toHaveBeenCalledOnce();
+        if (outcome === 'complete') {
+          budget.mockImplementationOnce(async () => ({ Budget: undefined }));
+          expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'unknown' } } });
+        }
         f.ctx.repos.connections.updateStatus(connection.id, 'failed');
         expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'unknown', reason: expect.stringContaining('account') } } });
       }

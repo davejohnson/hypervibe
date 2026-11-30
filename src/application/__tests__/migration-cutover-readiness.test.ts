@@ -141,7 +141,7 @@ it.each([false, true])('offers cutover with verified file copies and no schedule
   const binding = f.target.platformBindings.engine as engine.EngineBinding;
   f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...binding, storage: ['documents'],
     migration: { ...binding.migration, storage: [{ name: 'documents', files: 1, bytes: 10, match: true, downloadVerifiedFor: buckets![0]!.identity }] } } });
-  const read = vi.spyOn(bucketEvidence, 'observeCloudBucketBackup').mockResolvedValue(undefined);
+  const read = vi.spyOn(bucketEvidence, 'readCloudBucketBackup').mockResolvedValue(undefined);
   f.actions(domainProof);
   expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });
   expect(read).not.toHaveBeenCalled();

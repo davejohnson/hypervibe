@@ -7,7 +7,7 @@ import { createCommandContext } from '../../application/context.js';
 import { createCommandRegistry } from '../../application/commands.js';
 import { gcpEngine } from '../../application/cloud-engines.js';
 import { recordEnginePlan } from '../../application/engine-shared.js';
-import { observeCloudBucketBackup } from '../../application/cloud-bucket-backups.js';
+import { readCloudBucketBackup } from '../../application/cloud-bucket-backups.js';
 import { ConvergeExecutor, planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
@@ -75,15 +75,18 @@ it('routes only explicit bucket backup intent to its own reviewed plan, through 
   }
 });
 
-it('requires a completed backup of the selected source and archive in the past 24 hours', async () => {
+it('reports a daily backup that finished slightly later as current', async () => {
   const { project, store, environment, commands } = fixture();
   store.merge(project, { environments: { production: { storage: { documents: { automatedBackups: true } } } } });
   const spec = store.get(project)!.spec.environments.production!;
   const read = vi.spyOn(gcpEngine, 'observeBucketBackup');
-  const observe = () => observeCloudBucketBackup(project, environment, spec, 'documents');
+  const observe = () => readCloudBucketBackup(project, environment, spec, 'documents');
   const point = { source: 'source-id', archive: 'archive-id', latestAt: new Date().toISOString() };
   read.mockResolvedValue(point);
-  expect(await observe()).toEqual(point);
+  expect(await observe()).toEqual({ ...point, status: 'current' });
+  read.mockResolvedValue({ ...point, latestAt: new Date(Date.now() - 24.25 * 3600000).toISOString() });
+  const recent = await commands.execute('hv_status', { project: project.name, env: environment.name });
+  expect(recent).toMatchObject({ data: { nativeBackups: { buckets: [{status: 'current'}] } } });
   const lastBackup = new Date(Date.now() - 3 * 86400000).toISOString(), day = lastBackup.slice(0, 10);
   const files = [{ date: day, manifestKey: 'history/day/manifest.json' }];
   read.mockResolvedValue({ ...point, latestAt: lastBackup, archiveLocation: 'gs://archive', recoveryPoints: files });
@@ -97,7 +100,7 @@ it('requires a completed backup of the selected source and archive in the past 2
   expect(review).toMatchObject({ ok: true, data: { confirmActions: [], bucketBackups: [{
     storageName: 'documents', archive: 'gs://archive', status: 'overdue', lastBackup, recoveryPoints: files,
   }] } });
-  for (const bad of [{ latestAt: new Date(Date.now() - 25 * 3600000).toISOString() }, { latestAt: 'unknown' },
+  for (const bad of [{ latestAt: 'unknown' },
     { latestAt: new Date(Date.now() + 3600000).toISOString() }, { archive: point.source }]) {
     read.mockResolvedValue({ ...point, ...bad });
     expect(await observe()).toBeUndefined();
