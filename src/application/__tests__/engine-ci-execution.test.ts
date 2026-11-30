@@ -19,20 +19,21 @@ const webDigest = `sha256:${'b'.repeat(64)}`;
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(`${tmpdir()}/hv-ci-execution-`); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); rmSync(directory, { recursive: true, force: true }); process.exitCode = 0; });
-function fixture(options: { marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
+function fixture(options: { environmentName?: string; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
+  const environmentName = options.environmentName ?? 'preview';
   const rawSpec = { version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`, runtime: { kind: 'node', version: '22', installCommand: 'npm ci', buildCommand: 'npm run build' },
-    environments: { preview: { hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    environments: { [environmentName]: { hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
       services: { web: { workloadKind: 'web', public: options.public ?? true, healthCheckPath: options.path ?? '/health', ...(options.serviceCommand ? { releaseCommand: options.serviceCommand } : {}), ...(options.startCommand ? { startCommand: options.startCommand } : {}) } }, ...(options.migrations ? { migrations: options.migrations } : {}) } } };
-  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName: 'preview', environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, 'preview'), region, prefix,
+  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
     services: { web: { serviceId: webArn, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`, sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
-  const bindings = { version: 1, project: 'app', environments: { preview: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
+  const bindings = { version: 1, project: 'app', environments: { [environmentName]: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
   mkdirSync(`${directory}/.hypervibe`); writeFileSync(`${directory}/.hypervibe/spec.json`, JSON.stringify(rawSpec)); writeFileSync(`${directory}/.hypervibe/bindings.json`, JSON.stringify(bindings));
   if (options.dockerfile !== false) writeFileSync(`${directory}/Dockerfile`, 'FROM node:22\nENTRYPOINT ["node", "a.js"]\nCMD ["serve"]\n'); writeFileSync(`${directory}/app.js`, 'console.log("fixture")');
   const git = (...args: string[]) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init'); git('config', 'user.email', 'test@example.invalid'); git('config', 'user.name', 'Synthetic Test'); git('remote', 'add', 'origin', `https://github.com/${repository}`); git('add', '.'); git('commit', '-m', 'fixture');
   const github: GitHubOidcContext = { repository, ref: 'refs/heads/main', sha: git('rev-parse', 'HEAD'), eventName: 'push', runId: '123', runAttempt: '1', requestUrl: 'https://pipelines.actions.githubusercontent.com/oidctoken?api-version=2.0', requestToken: 'github-private-request-token' };
-  return { rawSpec, bindings, binding, github, environmentName: 'preview', sourceDirectory: directory };
+  return { rawSpec, bindings, binding, github, environmentName, sourceDirectory: directory };
 }
 function assertion(github: GitHubOidcContext, audience: string, patch: Record<string, unknown> = {}) {
   return `header.${Buffer.from(JSON.stringify({ iss: 'https://token.actions.githubusercontent.com', aud: audience, sub: `repo:${repository}:ref:refs/heads/main`, repository, ref: github.ref, sha: github.sha, event_name: github.eventName, run_id: github.runId, run_attempt: github.runAttempt, exp: Math.floor(Date.now() / 1000) + 300, ...patch })).toString('base64url')}.signature`;
@@ -77,6 +78,29 @@ function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean
   });
   return calls;
 }
+it.each(['queued', 'moved during build', 'current', 'old workflow without token'] as const)('checks the live branch before production build and rollout: %s', async mode => {
+  const f = fixture({ environmentName: 'production' });
+  const calls = transport(f.github);
+  const cloudFetch = fetch;
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      expect(decodeURIComponent(String(url))).toBe('https://api.github.com/repos/' + repository + '/git/ref/heads/main');
+      const built = calls.some(call => call.target.endsWith('StartBuild'));
+      const sha = mode === 'queued' || mode === 'moved during build' && built ? 'b'.repeat(40) : f.github.sha;
+      return Response.json({ref: 'refs/heads/main', object: {type: 'commit', sha}});
+    }
+    return cloudFetch(url, init);
+  }));
+  const result = await runEngineCiReleaseFromProcess({GITHUB_ACTIONS: 'true', GITHUB_WORKSPACE: directory,
+    GITHUB_SHA: f.github.sha, GITHUB_REPOSITORY: repository, GITHUB_REF: f.github.ref,
+    GITHUB_EVENT_NAME: 'push', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1',
+    ACTIONS_ID_TOKEN_REQUEST_URL: f.github.requestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: f.github.requestToken,
+    GITHUB_TOKEN: mode === 'old workflow without token' ? undefined : 'test-actions-token', HYPERVIBE_CI_ENVIRONMENT: f.environmentName});
+  expect(calls.some(call => call.target.endsWith('StartBuild'))).toBe(mode === 'current' || mode === 'moved during build');
+  expect(calls.some(call => call.target.endsWith('UpdateExpressGatewayService'))).toBe(mode === 'current');
+  expect(result.status).toBe(mode === 'current' ? 'released' : mode === 'moved during build' ? 'failed' : 'blocked');
+  if (mode !== 'current') expect(result.message).toMatch(/branch/i);
+});
 it('skips a missing applied marker with zero authentication and provider requests', async () => {
   const f = fixture({ marker: false }); const calls = transport(f.github);
   expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'skipped' }); expect(calls).toEqual([]); expect(fetch).not.toHaveBeenCalled();

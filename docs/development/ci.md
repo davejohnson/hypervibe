@@ -151,6 +151,15 @@ stage; unknown source state cannot authorize other infrastructure changes.
 Default production promotion is explicit and uses the exact verified artifact.
 A required candidate test gate runs before migrations and provider effects.
 
+For a normal production deployment, the run revision and the selected application
+revision must both equal GitHub’s current commit on the configured production
+branch. Check inside the release job after queueing or environment approval, and
+again before migrations and workload updates after a build. A missing branch or
+an inconclusive read stops the release. Reviewed immutable rollback keeps its
+separate evidence requirements below. Existing Actions runs keep the workflow
+and runner they started with. Install the updated managed workflow on the release
+branch and start a fresh run to use these checks.
+
 Rollback freezes the selected artifact, successful producing run, immutable
 source, target identities and current execution state, then re-observes them
 before dispatch. Pin the latest and source workflow attempts when dispatching.

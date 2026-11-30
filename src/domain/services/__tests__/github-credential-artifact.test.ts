@@ -82,10 +82,16 @@ it.each(['staging', 'production'] as const)('checks %s version support before de
     if (!responses[op]) throw new Error('Unexpected Railway operation ' + op);
     return { ok: true, text: async () => JSON.stringify({ data: responses[op] }) };
   };
+  let advancesDuringRollout = false;
+  const getRef = async () => ({data: {ref: 'refs/heads/main', object: {type: 'commit',
+    sha: advancesDuringRollout && calls.includes('DeployServiceImage') ? 'b'.repeat(40) : sha}}});
   const execute = async (operations: Record<string, unknown>) => {
     inputs.credential_operations = JSON.stringify(operations);
     await new AsyncFunction('context', 'process', 'core', extractGitHubScript(content, 'Resolve deploy SHA'))({ payload: { inputs } }, { env }, core);
-    await new AsyncFunction('fetch', 'process', 'core', extractGitHubScript(content, 'Deploy image to Railway'))(fetchRailway, { env }, core);
+    await new AsyncFunction('fetch', 'process', 'core', 'github', 'context', extractGitHubScript(content, 'Deploy image to Railway'))(
+      fetchRailway, {env: {...env, HYPERVIBE_RELEASE_BRANCH_BASE64: Buffer.from(target.branch).toString('base64'), HYPERVIBE_SOURCE_SHA: sha, HYPERVIBE_DEPLOY_OPERATION: 'deploy'}},
+      core, {rest: {git: {getRef}}}, {repo: {owner: 'owner', repo: 'repo'}, ref: 'refs/heads/main', sha});
+
     env.HYPERVIBE_CREDENTIAL_OPERATIONS = inputs.credential_operations;
     env.HYPERVIBE_CREDENTIAL_DEPLOYMENTS = outputs.credential_deployments;
     let evidence = '';
@@ -97,4 +103,12 @@ it.each(['staging', 'production'] as const)('checks %s version support before de
   await expect(execute({ ...operations, worker: { ...operations.worker, configurationVersion: 42 } })).rejects.toThrow(/configuration version/i);
   expect(calls).toEqual([]);
   expect(await execute(operations)).toEqual(resources.map(r => ({ service: r.logicalName, ...operations[r.logicalName], deploymentIds: ['deployment-' + r.providerResourceId] })));
+  if (kind === 'production') {
+    calls.length = 0;
+    advancesDuringRollout = true;
+    await expect(execute(operations)).rejects.toThrow(/production branch/);
+    expect(calls.filter(name => name === 'UpdateServiceImage')).toHaveLength(1);
+    expect(calls.filter(name => name === 'DeployServiceImage')).toHaveLength(1);
+  }
+
 });
