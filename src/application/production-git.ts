@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { detectGitRemoteUrl, repositoryIdentity as canonicalRepositoryIdentity } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
 import type { ProductionSource } from '../lib/production-source.js';
 import { HvError } from './results.js';
@@ -13,9 +13,7 @@ function git(root: string, args: string[], timeout = 5_000): Promise<{ ok: boole
   });
 }
 
-export function repositoryIdentity(remote?: string | null): string | null {
-  return canonicalRepositoryIdentity(remote);
-}
+export { repositoryIdentity };
 
 export async function readPublishedSetup(root: string) {
   const refs = await git(root, ['ls-remote', '--symref', '--', 'origin', 'HEAD'], 10_000);
