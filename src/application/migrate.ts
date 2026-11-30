@@ -370,8 +370,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if ('blocked' in source) return { status: 'blocked', message: source.blocked };
   let { specResult } = source;
   const { sourceEnvironment } = source;
-  const source = specResult.spec.environments[params.from]!;
-  const sourceSpec = { ...source, production: isProductionEnvironment(params.from, source.production) };
+  const declaredSource = specResult.spec.environments[params.from]!;
+  const sourceSpec = { ...declaredSource, production: isProductionEnvironment(params.from, declaredSource.production) };
   const declaredTarget = specResult.spec.environments[params.to];
   // Copy, verification and cutover all identify a database by its server; two databases on one server look the same to them.
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.
