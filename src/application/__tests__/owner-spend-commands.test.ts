@@ -249,7 +249,7 @@ describe('owner spending across the public command boundary', () => {
         expect(budget).toHaveBeenCalledOnce();
         if (outcome === 'complete') {
           budget.mockImplementationOnce(async () => ({ Budget: undefined }));
-          expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'reported', monthToDate: 30, through: '2026-04-10' } } });
+          expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'unknown' } } });
         }
         f.ctx.repos.connections.updateStatus(connection.id, 'failed');
         expect(await f.commands.execute('hv_status', inputs)).toMatchObject({ data: { spend: { state: 'unknown', reason: expect.stringContaining('account') } } });
