@@ -18,7 +18,8 @@ import { applyScheduleActivation } from '../domain/services/schedule-activation.
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
 import { applyDatabaseScopeBinding } from './apply-database-scope-binding.js';
-import { PlanService } from '../domain/plan/plan.service.js';
+import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/plan/plan.service.js';
+import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { isScopedSecretAction, scopedSecretObservation } from '../domain/plan/scoped-secrets.js';
 import { deploymentPrerequisitePhase, isManagedCiCredentialAction } from '../domain/plan/plan-stage.js';
 import { compileManagedBackupFiles } from '../domain/services/managed-backup-workflows.service.js';
@@ -882,7 +883,15 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const projectForPreflight = spec.gitRemoteUrl
     ? { ...project, gitRemoteUrl: spec.gitRemoteUrl }
     : project;
-  const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const recordedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const reviewedNamespace = loaded.document.actions.find(action =>
+    action.metadata?.operation === HOSTING_ENVIRONMENT_ENSURE_OPERATION && action.metadata.reviewedProjectBinding !== undefined);
+  const environment = reviewedNamespace
+    ? reviewedHostingEnvironment(project, recordedEnvironment, reviewedNamespace, planService) : recordedEnvironment;
+  if (reviewedNamespace && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: reviewedNamespace.resource.provider,
+      reason: 'The shared project binding changed after the environment was reviewed. Run hv_plan again.' }] };
+  }
   try {
     const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
     if (pendingVariables && (planScope !== 'full' || envName !== pendingVariables
@@ -1539,7 +1548,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       };
     }
     if (capability === 'hosting.environment.ensure') {
-      return ensureHostingEnvironment(ctx, applyProject, envName, action);
+      return ensureHostingEnvironment(ctx, applyProject, envName, action, planService);
     }
     if (capability === 'domain.registration.mutate') {
       const expectedDomain = envSpec.domain?.trim().replace(/\.$/, '').toLowerCase();
@@ -2636,18 +2645,38 @@ async function ensureHostingProject(
   };
 }
 
+/** Reconstruct the exact shared project used to preview this environment without writing it before provider verification. */
+function reviewedHostingEnvironment(
+  project: Project, environment: Environment | null, action: PlanAction, planService: PlanService
+): Environment | null {
+  if (action.metadata?.reviewedProjectBinding === undefined) return environment;
+  const review = asRecord(action.metadata.reviewedProjectBinding);
+  const projectId = stringField(review, 'projectId');
+  if (!environment || !projectId || environment.name !== action.resource.name) return null;
+  const previous = environment.platformBindings.projectId ?? null;
+  if (previous !== review?.previousId && previous !== projectId) return null;
+  const current = planService.sharedProjectBindingForEnvironment(project, environment.name, environment, action.resource.provider);
+  if ('error' in current) return null;
+  const bindings = current.bindings ?? environment.platformBindings;
+  return bindings.provider === action.resource.provider && bindings.projectId === projectId
+    ? { ...environment, platformBindings: bindings } : null;
+}
+
 async function ensureHostingEnvironment(
   ctx: CommandContext,
   project: Project,
   envName: string,
-  action: PlanAction
+  action: PlanAction,
+  planService: PlanService
 ): Promise<ActionResult> {
-  const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const reviewedEnvironment = () => reviewedHostingEnvironment(project,
+    ctx.repos.environments.findByProjectAndName(project.id, envName), action, planService);
+  const environment = reviewedEnvironment();
   if (!environment) {
     return {
       success: false,
       message: 'Environment not found locally',
-      error: `No local environment "${envName}"`,
+      error: `The reviewed hosting target for ${envName} is missing or changed. Run hv_plan again.`,
     };
   }
   if (
@@ -2693,7 +2722,11 @@ async function ensureHostingEnvironment(
     };
   }
 
-  const receipt = await adapterResult.adapter.ensureEnvironment(environment);
+  const target = action.metadata?.reviewedProjectBinding === undefined ? environment : reviewedEnvironment();
+  if (!target || target.id !== environment.id || target.platformBindings.environmentId !== environment.platformBindings.environmentId) {
+    return { success: false, status: 'blocked', message: 'The reviewed environment binding changed. Run hv_plan again.' };
+  }
+  const receipt = await adapterResult.adapter.ensureEnvironment(target);
   if (!receipt.success) {
     return {
       success: false,
@@ -2732,11 +2765,18 @@ async function ensureHostingEnvironment(
     };
   }
 
-  ctx.repos.environments.updatePlatformBindings(environment.id, {
-    provider: action.resource.provider,
-    projectId,
-    environmentId,
+  const saveBinding = () => ctx.repos.environments.updatePlatformBindings(environment.id, {
+    provider: action.resource.provider, projectId, environmentId,
   });
+  if (action.metadata?.reviewedProjectBinding !== undefined) {
+    const saved = getDb().transaction(() => {
+      const latest = reviewedEnvironment();
+      return latest?.id === environment.id && latest.platformBindings.environmentId === environment.platformBindings.environmentId
+        && saveBinding() !== null;
+    }).immediate();
+    if (!saved) return { success: false, status: 'blocked', message: 'The shared project binding changed while verifying the environment. Run hv_plan again.',
+      data: { projectId, environmentId } };
+  } else saveBinding();
   const created = receiptData?.created === true;
   const data = {
     provider: action.resource.provider,

@@ -1150,6 +1150,7 @@ describe('PlanService.plan', () => {
       },
     });
     const observedBindings: Record<string, unknown>[] = [];
+    let observedProjectId = 'rail-project-canonical';
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: ({
@@ -1177,7 +1178,7 @@ describe('PlanService.plan', () => {
             provider: 'railway',
             observedAt: new Date().toISOString(),
             projectExists: true,
-            projectId: 'rail-project-canonical',
+            projectId: observedProjectId,
             services: [],
             databases: [],
             completeness: {
@@ -1211,10 +1212,11 @@ describe('PlanService.plan', () => {
     expect(plan.warnings).toContain(
       'Reusing Railway project binding rail-project-canonical from environment "production" for environment "staging".'
     );
-    expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toMatchObject({
-      provider: 'railway',
-      projectId: 'rail-project-canonical',
-    });
+    expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+    observedProjectId = 'not-the-reviewed-project';
+    const changed = await new PlanService().plan(project, 'staging');
+    expect(changed).toMatchObject({ error: expect.stringContaining('could not be verified') });
+    expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
   });
 
   it('uses a derived datastore observer when same-provider hosting service observation is incomplete', async () => {
@@ -1534,7 +1536,8 @@ describe('PlanService.plan', () => {
     expect(plan.actions.map(action => action.id)).toEqual(['environment:staging']);
   });
 
-  it.each(['omitted', 'daily', 'disabled'] as const)('creates and binds the Railway environment before storage with backup intent %s', async backupIntent => {
+  it.each(['omitted', 'daily', 'disabled', 'binding changes during apply'] as const)('reviews the Railway environment before storage (%s)', async scenario => {
+    const backupIntent = scenario === 'binding changes during apply' ? 'disabled' : scenario;
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -1617,6 +1620,28 @@ describe('PlanService.plan', () => {
     expect(new RunRepository().findById(plan.planRunId)?.plan).not.toHaveProperty('overrides');
     const currentSpec = new SpecStore().get(project)!;
 
+    const environments = new EnvironmentRepository();
+    expect(environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+    if (backupIntent === 'disabled') {
+      const sibling = environments.findByProjectAndName(project.id, 'production')!;
+      environments.updatePlatformBindings(sibling.id, { projectId: 'changed-project' });
+      const stale = await executePlanApply(createToolContext(), {
+        project, spec: currentSpec.spec, specRevision: currentSpec.revision, planId: plan.planRunId, confirmActions: [],
+      });
+      expect(stale).toMatchObject({ kind: 'blocked' });
+      expect(ensureEnvironment).not.toHaveBeenCalled();
+      expect(environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+      environments.updatePlatformBindings(sibling.id, { projectId: 'rail-project-canonical' });
+    }
+
+    if (scenario === 'binding changes during apply') {
+      ensureEnvironment.mockImplementationOnce(async () => {
+        const production = environments.findByProjectAndName(project.id, 'production')!;
+        environments.updatePlatformBindings(production.id, { projectId: 'new-sibling-project' });
+        return { success: true, message: 'Environment created in the reviewed project',
+          data: { projectId: 'rail-project-canonical', environmentId: 'rail-env-staging', created: true } };
+      });
+    }
     const outcome = await executePlanApply(createToolContext(), {
       project,
       spec: currentSpec.spec,
@@ -1626,6 +1651,14 @@ describe('PlanService.plan', () => {
       alwaysRunBootstrap: true,
     });
 
+    if (scenario === 'binding changes during apply') {
+      expect(outcome).toMatchObject({ kind: 'executed', result: { success: false,
+        receipts: [expect.objectContaining({ actionId: 'environment:staging', status: 'blocked' })] } });
+      expect(environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+      expect(ensureEnvironment).toHaveBeenCalledOnce();
+      expect(storageAdapter).not.toHaveBeenCalled();
+      return;
+    }
     expect(outcome).toMatchObject({
       kind: 'executed',
       result: {
@@ -1965,7 +1998,7 @@ describe('PlanService.plan', () => {
     });
   });
 
-  it('repairs an empty stale Railway project binding from the shared project binding', async () => {
+  it('previews a stale Railway project binding repair without writing it', async () => {
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -2001,12 +2034,9 @@ describe('PlanService.plan', () => {
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.actions.find((a) => a.id === 'project:railway')).toBeUndefined();
     expect(plan.warnings).toContain(
-      'Replaced stale Railway project binding rail-project-stale with shared project binding rail-project-canonical from environment "production" for environment "staging".'
+      'Plan to bind "staging" to shared Railway project rail-project-canonical from "production". Its current project binding is rail-project-stale.'
     );
-    expect(envRepo.findById(staging.id)?.platformBindings).toMatchObject({
-      provider: 'railway',
-      projectId: 'rail-project-canonical',
-    });
+    expect(envRepo.findById(staging.id)?.platformBindings).toEqual({ projectId: 'rail-project-stale' });
   });
 
   it('refuses to repair a stale shared project binding when service ids are still attached', async () => {

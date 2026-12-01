@@ -846,7 +846,7 @@ export class PlanService {
         }
         return {
           bindings: { ...(currentBindings ?? {}), provider, projectId },
-          warnings: [`Replaced stale ${metadata.displayName} project binding ${currentProjectId} with shared project binding ${projectId} from environment "${envs[0]}" for environment "${environmentName}".`],
+          warnings: [`Plan to bind "${environmentName}" to shared ${metadata.displayName} project ${projectId} from "${envs[0]}". Its current project binding is ${currentProjectId}.`],
         };
       }
       if (candidates.size > 1 && !candidates.has(currentProjectId)) {
@@ -860,7 +860,7 @@ export class PlanService {
       if (currentProvider === provider) return { warnings: [] };
       return {
         bindings: { ...(currentBindings ?? {}), provider, projectId: currentProjectId },
-        warnings: [`Recorded ${metadata.displayName} as the provider for existing project binding ${currentProjectId} in environment "${environmentName}".`],
+        warnings: [`Use ${metadata.displayName} as the provider for existing project binding ${currentProjectId} in environment "${environmentName}".`],
       };
     }
 
@@ -2127,7 +2127,7 @@ export class PlanService {
     let environmentForObserve = environment;
     if (sharedProjectBinding.bindings) {
       if (environment) {
-        environmentForObserve = this.envRepo.updatePlatformBindings(environment.id, sharedProjectBinding.bindings) ?? {
+        environmentForObserve = {
           ...environment,
           platformBindings: effectiveBindingRecord,
         };
@@ -2143,6 +2143,10 @@ export class PlanService {
       }
     }
     const { observed, warnings: observeWarnings } = await this.observeEnvironment(projectForPlan, environmentForObserve, environmentSpec);
+    if (sharedProjectBinding.bindings && observed?.completeness?.project === 'complete'
+      && (!observed.projectExists || observed.projectId !== sharedProjectBinding.bindings.projectId)) {
+      return { error: `The shared project ${sharedProjectBinding.bindings.projectId} could not be verified for ${environmentName}. Reconcile its project binding before planning changes.` };
+    }
     const databaseConsumers = databaseConsumerReadiness({ spec: environmentSpec, environment: environmentForObserve, observed });
     for (const consumer of databaseConsumers) if (consumer.reason) observeWarnings.push(`Database consumer ${consumer.service}: ${consumer.reason} SQL authentication and application operation remain unchecked.`);
     const hostingMetadata = providerRegistry.getMetadata(environmentSpec.hosting.provider);
@@ -2485,6 +2489,7 @@ export class PlanService {
         observedEnvironmentId
         && (
           !environment
+          || !!sharedProjectBinding.bindings
           || boundEnvironmentId !== observedEnvironmentId
         )
       );
@@ -2515,6 +2520,10 @@ export class PlanService {
           ...(projectAction ? { dependsOn: [projectAction.id] } : {}),
           metadata: {
             operation: HOSTING_ENVIRONMENT_ENSURE_OPERATION,
+            ...(sharedProjectBinding.bindings && { reviewedProjectBinding: {
+              previousId: recordValue(environment?.platformBindings, 'projectId') ?? null,
+              projectId: sharedProjectBinding.bindings.projectId,
+            } }),
             ...(observedEnvironmentId ? { expectedEnvironmentId: observedEnvironmentId } : {}),
             ...(environmentObservationBlocked
               ? { blockedReason: 'environment_observation_unknown' }
@@ -3305,7 +3314,7 @@ export class PlanService {
     // Plans for untracked environments can't reference an environment row;
     // create the local record now so runs can attach to it.
     const environmentRecord = environment
-      ?? this.envRepo.create({ projectId: project.id, name: environmentName, platformBindings: effectiveBindingRecord });
+      ?? this.envRepo.create({ projectId: project.id, name: environmentName });
 
     const run = this.runRepo.create({
       projectId: project.id,
