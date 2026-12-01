@@ -299,7 +299,10 @@ export class SpecStore {
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       if (!sameSpec(spec, repoSpec.spec)) {
-        throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec with hv_spec before read-only inspection.');
+        throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.', {
+          hint: `Review ${repoSpec.path}. To record the checkout setup on this device, run hv_spec project=${JSON.stringify(project.name)} spec={} and repeat the preview.`,
+          next: ['hv_spec'],
+        });
       }
       return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
     }

@@ -435,9 +435,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   }
 
 
-  const reviewSetup = (targetPatch: unknown, description: string): MigrateResult => {
-    const confirmSetup = canonicalJsonSha256({ project: params.project.id, from: params.from, to: params.to,
+  const reviewSetup = (change: string, targetPatch: unknown, description: string): MigrateResult => {
+    const digest = canonicalJsonSha256({ project: params.project.id, from: params.from, to: params.to,
       revision: specResult.revision, targetPatch });
+    const confirmSetup = change + ':' + digest;
     if (!params.confirmSetup) return { status: 'needs_setup_approval', confirmSetup, message: description };
     return getDb().transaction((): MigrateResult => {
       if (params.confirmSetup !== confirmSetup || store.getForInspection(params.project)?.revision !== specResult.revision) {
@@ -450,10 +451,20 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if (!declaredTarget) {
     const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId,
       existingDatabase: Boolean(targetBinding?.database) });
-    return reviewSetup(proposed, `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
+    return reviewSetup('target', proposed, `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
       + (params.gcpProjectId ? ` in project ${params.gcpProjectId}` : ' using the repository connection')
       + (params.domain ? ` with hostname ${params.domain}` : '')
       + `, using the workloads and settings derived from ${params.from}. This updates the saved setup and prepares its local dotenv files.`);
+  }
+  const reviewDatabaseVersion = (version: number) => reviewSetup(`postgres-${version}`, { database: { version } },
+    `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (currently configured for ${declaredTarget.database?.version ?? 16}).`);
+  if (params.confirmSetup) {
+    // Saving a reviewed local declaration never prepares cloud infrastructure or starts a source inspection.
+    // The migration will inspect the source again before using this database version.
+    const version = Number(/^postgres-(\d+):/.exec(params.confirmSetup)?.[1]);
+    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql' && version <= 18
+      && version > (declaredTarget.database.version ?? 16)) return reviewDatabaseVersion(version);
+    return { status: 'blocked', message: 'This setup change is no longer needed. Preview the current migration.' };
   }
   const pendingTransfer = lease.pending();
   let sourcePlanApproval = false;
@@ -667,12 +678,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     const targetMajor = spec.environments[params.to]!.database!.version ?? 16;
     if (sourceMajor.major > targetMajor) {
       if (sourceMajor.major > 18) return { status: 'blocked', message: `The source runs PostgreSQL ${sourceMajor.major}, which Cloud SQL does not offer yet.` };
-      return reviewSetup({ database: { version: sourceMajor.major } },
-        `Save PostgreSQL ${sourceMajor.major} in the setup for ${params.to} so it can receive the source database (currently configured for ${targetMajor}).`);
+      return reviewDatabaseVersion(sourceMajor.major);
     }
   }
 
-  if (params.confirmSetup) return { status: 'blocked', message: 'This setup change is no longer needed. Preview the current migration.' };
 
   // 4. Infrastructure for the target, without releasing code yet.
   const built = await prepare(() => launchEnvironment(ctx, { ...launchParams, stopAfter: 'infrastructure' }));

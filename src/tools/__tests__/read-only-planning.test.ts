@@ -92,18 +92,19 @@ it('keeps a new migration target out of the saved setup and checkout pending app
   expect(JSON.parse(readFileSync(f.specPath, 'utf8')).environments.candidate.hosting.provider).toBe('cloudrun');
   expect(readdirSync(root)).toContain('.env.candidate');
   const saved = f.state();
-  await f.run('hv_migrate', { ...input, confirmSetup });
+  expect(await f.run('hv_migrate', { ...input, confirmSetup })).toMatchObject({ ok: false });
+  expect(launch.launchEnvironment).not.toHaveBeenCalled();
   expect(f.state()).toEqual(saved);
 });
 
-it('plans a recorded setup without preparing or syncing any dotenv files', async () => {
+it('plans a recorded setup without preparing checkout files', async () => {
   const f = fixture();
   writeFileSync(path.join(root, '.env'), 'PORTABLE_VALUE=sample\n');
   chmodSync(path.join(root, '.env'), 0o600);
   const before = f.state();
-  const planned = await f.run('hv_plan', { env: 'staging', includeEnvFile: true });
+  const planned = await f.run('hv_plan', { env: 'staging', includeEnvFile: false });
   expect(f.state()).toEqual(before);
-  expect(planned.ok).toBe(true);
+  expect(planned.ok, planned.error?.message).toBe(true);
 });
 
 it('preflights a spec write without editing .gitignore', () => {
@@ -111,4 +112,43 @@ it('preflights a spec write without editing .gitignore', () => {
   const before = f.state();
   expect(preflightRepoSpecWrite(f.spec, root)).not.toBeNull();
   expect(f.state()).toEqual(before);
+});
+
+it('records a reviewed teammate checkout and continues with its setup and provider identities', async () => {
+  const spec = { version: 1, project: 'checkout', environments: { staging: {
+    production: false, hosting: { provider: 'railway' }, services: { web: { public: true } },
+  } } };
+  const bindings = { provider: 'railway', projectId: 'shared-project', environmentId: 'shared-stage' };
+  writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
+  writeFileSync(path.join(root, '.hypervibe/bindings.json'), JSON.stringify({ version: 1, project: spec.project,
+    environments: { staging: { platformBindings: bindings } } }));
+  writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n');
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Reviewed setup'], { cwd: root });
+  const checkout = path.join(temp, 'teammate');
+  execFileSync('git', ['clone', '-q', root, checkout]);
+  const ctx = createCommandContext();
+  const commands = createCommandRegistry(ctx);
+  const run = (command: string, args: Record<string, unknown>) => runWithWorkspaceDirectories([checkout],
+    () => commands.execute(command, { project: 'checkout', ...args }));
+  const first = await run('hv_plan', { env: 'staging' });
+  expect(first).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' }, next: ['hv_spec'] });
+  expect(ctx.repos.projects.findByName('checkout')).toBeNull();
+  expect(execFileSync('git', ['status', '--porcelain'], { cwd: checkout, encoding: 'utf8' })).toBe('');
+  const saved = await run('hv_spec', { spec: {} });
+  expect(saved.ok, saved.error?.message).toBe(true);
+  const project = ctx.repos.projects.findByName('checkout')!;
+  expect(ctx.repos.environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toMatchObject(bindings);
+  const journal = new ProjectSpecRepository();
+  const before = journal.findLatest(project.id)!;
+  const plan = await run('hv_plan', { env: 'staging', includeEnvFile: false });
+  expect(plan.ok, plan.error?.message).toBe(true);
+  expect(plan.data).toMatchObject({ environment: 'staging', specRevision: before.revision });
+  const preview = await run('hv_migrate', { from: 'staging', to: 'candidate' });
+  expect(preview).toMatchObject({ ok: true, data: { status: 'needs_setup_approval' } });
+  expect(journal.findLatest(project.id)).toEqual(before);
+  const { confirmSetup } = preview.data as { confirmSetup: string };
+  expect(await run('hv_migrate', { from: 'staging', to: 'candidate', confirmSetup }))
+    .toMatchObject({ ok: true, data: { status: 'setup_saved' } });
+  expect(ctx.repos.environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toMatchObject(bindings);
 });

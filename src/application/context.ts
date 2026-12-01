@@ -221,7 +221,10 @@ export function createCommandContext(): CommandContext {
     const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
     if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
-        hint: 'Initialize the intended project through the reviewed spec workflow before read-only inspection. Preview will not create it or select another project.',
+        details: { setupFile: repoSpec.path, ...(repoBindings && { bindingsFile: repoBindings.path }),
+          environments: Object.keys(repoSpec.spec.environments) },
+        hint: `Review the checkout setup and provider identities. To record them on this device and prepare its dotenv files, run hv_spec project=${JSON.stringify(repoSpec.spec.project)} spec={}. Then repeat the preview.`,
+        next: ['hv_spec'],
       });
     }
 

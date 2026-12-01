@@ -530,7 +530,9 @@ describe('copy evidence preservation', () => {
     expect(store.get(f.project)).toEqual(before);
     expect(review.status).toBe('needs_setup_approval');
     if (review.status !== 'needs_setup_approval') throw new Error('Expected a setup review');
-    await f.migrate({ refreshData: true, confirmSetup: review.confirmSetup });
+    vi.mocked(launch.launchEnvironment).mockClear();
+    expect(await f.migrate({ refreshData: true, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
     expect(store.get(f.project)!.spec.environments.target!.database).toMatchObject({ ...settings, version: 18 });
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
