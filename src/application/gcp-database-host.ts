@@ -1,3 +1,5 @@
+import { getDb } from '../adapters/db/sqlite.adapter.js';
+import { readGcpProjectLifecycle } from '../adapters/providers/gcp/gcp-project-removal.client.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { openTofuEngine } from './engine-shared.js';
 import { gcpDedicatedDatabaseOwner } from './gcp-database-location.js';
@@ -25,6 +27,36 @@ export interface HostReceipt {
   clientAccounts: string[];
   onDemand: boolean;
 }
+/** A confirmed removal holds both projects out of new attachments. After deletion only a verified restoration can use the project. */
+export async function claimDatabaseHostReceipt(ctx: CommandContext, environmentId: string, receipt: HostReceipt, tokens: { consumerToken: string; hostToken: string }): Promise<boolean> {
+  const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const targets = new Map([[receipt.consumerProjectId, tokens.consumerToken], [receipt.identity.gcpProjectId, tokens.hostToken]]);
+  const removalRecords = () => ctx.repos.projects.findAll().flatMap(project => [...targets.keys()].flatMap(target => {
+    const removals = asRecord(project.policies.gcpProjectRemovals);
+    return Object.hasOwn(removals, target) ? [{ target, source: project.id, record: asRecord(removals[target]) }] : [];
+  }));
+  const checked = removalRecords();
+  for (const item of checked) {
+    const saved = item.record;
+    if (saved.stage !== 'removed') return false;
+    const live = await readGcpProjectLifecycle(fetch, targets.get(item.target)!, item.target);
+    if (live.state !== 'active' || live.projectNumber !== saved.projectNumber) return false;
+  }
+  // The remover takes this same SQLite write lock to verify dependencies and reserve its Google request.
+  const claimed = getDb().transaction(() => {
+    if (!isDeepStrictEqual(checked, removalRecords())) return false;
+    const environment = ctx.repos.environments.findById(environmentId);
+    if (!environment || environment.platformBindings.projectId !== receipt.consumerProjectId) return false;
+    const engine = environment.platformBindings.engine as EngineBinding | undefined;
+    if (engine?.databaseHost) return isDeepStrictEqual(engine.databaseHost, receipt);
+    return ctx.repos.environments.replacePlatformBindingsIfUnchanged(environment, {
+      ...environment.platformBindings, engine: { ...engine, kind: 'opentofu', databaseHost: receipt },
+    });
+  }).immediate();
+  if (claimed) ctx.repos.environments.syncRepoBindingsForId(environmentId);
+  return claimed;
+}
+
 const changed = 'The recorded database host or consumer identity changed. Restore the reviewed binding before changing either database.';
 
 export function hostDependants(ctx: CommandContext, project: Project, spec: ProjectSpec, owner: { name: string; id: string }): string[] {

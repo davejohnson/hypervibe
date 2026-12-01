@@ -1,9 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
-import { getDb } from '../adapters/db/sqlite.adapter.js';
-import type { HostReceipt } from './gcp-database-host.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
@@ -76,35 +73,6 @@ function recordedEnvironments(gcpProjectId: string, onlyOutstandingHostAccess: b
       return database?.gcpProjectId === gcpProjectId || bindings.projectId === gcpProjectId
         && (holds(bindings.services) || ['database', 'cache', 'storage', 'queues', 'secrets', 'releaseJob'].some((key) => typeof engine[key] === 'string' ? Boolean(engine[key]) : holds(engine[key])));
     }).map((environment) => `${project.name}/${environment.name}`));
-}
-
-/** A confirmed removal holds both projects out of new attachments. After deletion only a verified restoration can use the project. */
-export async function claimDatabaseHostReceipt(environmentId: string, receipt: HostReceipt, tokens: { consumerToken: string; hostToken: string }): Promise<boolean> {
-  const targets = new Map([[receipt.consumerProjectId, tokens.consumerToken], [receipt.identity.gcpProjectId, tokens.hostToken]]);
-  const removalRecords = () => projectRepo.findAll().flatMap(project => [...targets.keys()].flatMap(target => {
-    const removals = asRecord(project.policies.gcpProjectRemovals);
-    return Object.hasOwn(removals, target) ? [{ target, source: project.id, record: asRecord(removals[target]) }] : [];
-  }));
-  const checked = removalRecords();
-  for (const item of checked) {
-    const saved = item.record;
-    if (saved.stage !== 'removed') return false;
-    const live = await readGcpProjectLifecycle(fetch, targets.get(item.target)!, item.target);
-    if (live.state !== 'active' || live.projectNumber !== saved.projectNumber) return false;
-  }
-  // The remover takes this same SQLite write lock to verify dependencies and reserve its Google request.
-  const claimed = getDb().transaction(() => {
-    if (!isDeepStrictEqual(checked, removalRecords())) return false;
-    const environment = environmentRepo.findById(environmentId);
-    if (!environment || environment.platformBindings.projectId !== receipt.consumerProjectId) return false;
-    const engine = asRecord(environment.platformBindings.engine);
-    if (engine.databaseHost) return isDeepStrictEqual(engine.databaseHost, receipt);
-    return environmentRepo.replacePlatformBindingsIfUnchanged(environment, {
-      ...environment.platformBindings, engine: { ...engine, kind: 'opentofu', databaseHost: receipt },
-    });
-  }).immediate();
-  if (claimed) environmentRepo.syncRepoBindingsForId(environmentId);
-  return claimed;
 }
 
 /** After Google accepts the deletion: the keys, the setup record and the saved state for the project are of no further use. */

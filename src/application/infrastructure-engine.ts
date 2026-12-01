@@ -1,6 +1,5 @@
-import { claimDatabaseHostReceipt } from './gcp-project-removal.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
-import { freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
+import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
@@ -2173,7 +2172,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
             || prerequisite.metadata?.fingerprint !== action.metadata?.fingerprint) {
             return { success: false, status: 'blocked', message: 'The next database host operation changed since review. Run hv_plan again.' };
           }
-          if (!binding?.databaseHost && !await claimDatabaseHostReceipt(current.id, host.receipt, hostTokens)) {
+          if (!binding?.databaseHost && !await claimDatabaseHostReceipt(ctx, current.id, host.receipt, hostTokens)) {
             return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
           }
           if (operation === 'gcpDatabaseHostAccess') return applyDatabaseHostAccess(host.accessTarget, hostTokens, action, params.confirmActions, removingHost);
@@ -2310,7 +2309,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         // Read each time: the step records secret details on the same binding as it goes.
         const bindingNow = () => (ctx.repos.environments.findById(context.environment.id) ?? context.environment).platformBindings as { engine?: EngineBinding };
         const target = sharedDatabaseTarget(context, params.project, token);
-        if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(context.environment.id, host.receipt, hostTokens)) {
+        if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
           return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
         }
         return sharedDatabase.apply({

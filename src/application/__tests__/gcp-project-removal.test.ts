@@ -30,6 +30,12 @@ const json = (status: number, body: unknown = {}) => new Response(JSON.stringify
 // Google's own answer for an API that was never switched on in the project.
 const disabled = () => json(403, { error: { status: 'PERMISSION_DENIED', details: [{ reason: 'SERVICE_DISABLED' }] } });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 let dataDir: string;
 let now: number;
 beforeEach(() => {
@@ -291,8 +297,8 @@ describe('removing a Google project Hypervibe created', () => {
   it.each([403, 200])('serializes overlapping confirmations when the first DELETE returns HTTP %s', async firstStatus => {
     const cloud = google();
     const original = await run(cloud);
-    const reachedDelete = Promise.withResolvers<void>();
-    const originalAnswer = Promise.withResolvers<Response>();
+    const reachedDelete = deferred<void>();
+    const originalAnswer = deferred<Response>();
     cloud.deleteAnswer = () => { reachedDelete.resolve(); return originalAnswer.promise; };
     const inFlight = run(cloud, { previewId: original.previewId, confirm: true });
     await reachedDelete.promise;
@@ -322,8 +328,8 @@ describe('removing a Google project Hypervibe created', () => {
   it('requires a fresh deletion preview after the request a pending-status preview observed has been refused', async () => {
     const cloud = google();
     const original = await run(cloud);
-    const started = Promise.withResolvers<void>();
-    const answer = Promise.withResolvers<Response>();
+    const started = deferred<void>();
+    const answer = deferred<Response>();
     cloud.deleteAnswer = () => { started.resolve(); return answer.promise; };
     const inFlight = run(cloud, { previewId: original.previewId, confirm: true });
     await started.promise;
