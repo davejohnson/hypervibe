@@ -12,6 +12,8 @@ public enum HypervibeClientError: LocalizedError, Equatable, Sendable {
     case invalidExecutable
     case launchFailed
     case processExited(Int32)
+    /// The app's bundled Hypervibe is older than the data already on this Mac.
+    case appOlderThanData
     case processTerminated(Int32)
     case incompatibleTools([String])
     case missingStructuredContent(String)
@@ -30,6 +32,8 @@ public enum HypervibeClientError: LocalizedError, Equatable, Sendable {
             return "Hypervibe could not be launched."
         case .processExited(let status):
             return "Hypervibe exited before the refresh completed (status \(status))."
+        case .appOlderThanData:
+            return "This copy of Hypervibe is older than the Hypervibe data on this Mac, so it can't read your projects. Update Hypervibe, then try Refresh again."
         case .processTerminated(let signal):
             return "Hypervibe crashed before the refresh completed (signal \(signal)). Update or reinstall Hypervibe, then try Refresh again."
         case .incompatibleTools(let missing):
@@ -573,7 +577,19 @@ public actor HypervibeMCPClient {
         let serverOutput = Pipe()
         process.standardInput = serverInput
         process.standardOutput = serverOutput
-        process.standardError = FileHandle.nullDevice
+        // Diagnostics are read only to recognise known startup failures. The
+        // text is never shown, logged or stored.
+        let serverErrors = Pipe()
+        let startupFailure = StartupFailureObservation()
+        serverErrors.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                startupFailure.read(data)
+            }
+        }
+        process.standardError = serverErrors
         process.terminationHandler = { terminatedProcess in
             terminationObservation.record(
                 status: terminatedProcess.terminationStatus,
@@ -635,6 +651,9 @@ public actor HypervibeMCPClient {
                 shouldReportProcessTermination {
                 if earlyTermination.wasSignaled {
                     throw HypervibeClientError.processTerminated(earlyTermination.status)
+                }
+                if startupFailure.dataIsNewerThanRuntime {
+                    throw HypervibeClientError.appOlderThanData
                 }
                 throw HypervibeClientError.processExited(earlyTermination.status)
             }
@@ -722,6 +741,29 @@ public actor HypervibeMCPClient {
 private struct ChildTermination: Sendable {
     let status: Int32
     let wasSignaled: Bool
+}
+
+/// Watches the server's diagnostics for the one startup failure the owner can
+/// act on. Keeps a yes/no answer, not the text.
+private final class StartupFailureObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tail = ""
+    private var found = false
+
+    var dataIsNewerThanRuntime: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return found
+    }
+
+    func read(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !found else { return }
+        // Keep enough of the previous chunk to match a line split across reads.
+        tail = String((tail + String(decoding: data, as: UTF8.self)).suffix(512))
+        found = tail.contains("Local state uses schema")
+    }
 }
 
 private final class ProcessTerminationObservation: @unchecked Sendable {

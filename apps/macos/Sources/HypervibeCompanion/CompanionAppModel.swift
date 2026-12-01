@@ -74,9 +74,9 @@ final class CompanionAppModel: ObservableObject {
         selectedProject.flatMap { snapshots[$0.id] }
     }
 
-    var selectedConnections: [ConnectionNeed] {
-        guard let projectID = selectedProject?.id else { return [] }
-        return connections[projectID] ?? []
+    /// nil until Hypervibe has answered for this project.
+    var selectedConnections: [ConnectionNeed]? {
+        selectedProject.flatMap { connections[$0.id] }
     }
 
     /// Any environment in any project is drifted, blocked, or failed to refresh.
