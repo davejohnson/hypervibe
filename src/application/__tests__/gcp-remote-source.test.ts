@@ -16,6 +16,7 @@ import { RunRepository } from '../../adapters/db/repositories/run.repository.js'
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../adapters/providers/github/github.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
+import { releaseWorkflowRecord } from '../../domain/spec/release-workflow-record.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
@@ -29,6 +30,7 @@ import { formatCommandResult } from '../presentation.js';
 import { CommandRegistry, createCommandRegistry } from '../commands.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { registerHvObservabilityTools } from '../../tools/hv-observability.tools.js';
+import { registerHvCiTools } from '../../tools/hv-ci.tools.js';
 import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
 
 // #680: GitHub's archive API authenticates the exact repository/ref, responds
@@ -468,6 +470,63 @@ describe('Google release command results and logs', () => {
       results: [{ service: 'web', imageUri: expected, status: 'released' }] } });
     expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(1);
     expect(f.uploadBuild).not.toHaveBeenCalled();
+  });
+
+  it.each(['web', 'worker'])('checks the recorded Cloud Run workflow’s %s command before restoring an image', async changed => {
+    const f = setup();
+    const env = f.spec.environments.staging!;
+    env.deploy = { strategy: 'branch', branch: 'main', trigger: 'ci', autoDeploy: false };
+    env.services.web!.startCommand = 'node web.js';
+    env.services.worker = { workloadKind: 'worker', startCommand: 'node worker.js' };
+    new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+
+    const ci = { repository: 'owner/app', provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g', releaseIdentity: 'release@demo-project.iam.gserviceaccount.com' };
+    const targets = { ...f.bindings, engine: { ...f.bindings.engine, kind: 'opentofu' as const, ci },
+      services: { ...f.bindings.services, worker: { workerPoolName: 'worker-staging' } } };
+    const config = gcpBoundRelease(f.spec, 'staging', targets, { gcpProjectId: projectId, region }, ci);
+    if ('blocked' in config) throw new Error(config.blocked);
+    // Both files came from the generator. Only one used the commands declared at the release commit.
+    const previousTemplate = (workflow: string) => workflow.replace('runs-on: ubuntu-latest', 'runs-on: ubuntu-24.04');
+    const compatible = previousTemplate(renderReleaseWorkflow(config));
+    const stale = previousTemplate(renderReleaseWorkflow({ ...config, services: config.services.map(target =>
+      target.name === changed ? { ...target, startCommand: 'node previous.js' } : target) }));
+    const first = { ...targets, ...releaseWorkflowRecord(targets, compatible) };
+    const bindings = { ...first, ...releaseWorkflowRecord(first, stale) };
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, bindings);
+    const commitWithCompatibleRelease = 'c'.repeat(40);
+    const definition = 'hypervibe-release-staging.yml';
+    const rollback = async (workflow: string, revision: string, action: 'preview' | 'execute') => {
+      const steps = YAML.parse(workflow).jobs.release.steps;
+      const record = steps.find((s: { name?: string }) => s.name === 'Record released images');
+      execFileSync('bash', ['-e', '-c', record.run], { env: { ...process.env,
+        ...record.env, RUNNER_TEMP: directory, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: revision,
+        GITHUB_REPOSITORY: ci.repository, RELEASE_RESULTS: record.env.RELEASE_RESULTS
+          .replace(/\$\{\{ steps\.build_\w+\.outputs\.digest \}\}/g, 'sha256:' + 'b'.repeat(64))
+          .replace('${{ steps.release_web.outputs.uid }}', webUid)
+          .replace('${{ steps.release_worker.outputs.uid }}', 'bfbb4159-444e-4037-b904-f7e3ac10c29a') } });
+      const receipt = JSON.parse(readFileSync(path.join(directory, 'hypervibe-release.json'), 'utf8'));
+      const { run, adapter } = serveReleaseArtifact({ sha: revision, repository: ci.repository, environment: 'staging', spec: f.spec, workflow, receipt,
+        bindings: { version: 1, project: f.project.name, environments: { staging: { platformBindings: bindings } } } });
+      run.event = 'workflow_dispatch';
+      if (revision === commitWithCompatibleRelease) {
+        // A new commit carrying the intended code can also be released by dispatch on this manual branch.
+        expect(YAML.parse(workflow).on).toEqual({ workflow_dispatch: {} });
+        registerHvCiTools(f.commands, f.ctx);
+        const dispatch = vi.spyOn(adapter, 'triggerWorkflow').mockResolvedValue();
+        const result = await f.commands.execute('hv_ci_trigger', { project: f.project.name, definition, ref: 'main' });
+        expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true });
+        expect(dispatch).toHaveBeenCalledWith('owner', 'app', definition, 'main', undefined);
+      }
+      return f.commands.execute('hv_rollback', { project: f.project.name, env: 'staging', toSha: revision, action, confirm: true });
+    };
+    for (const action of ['preview', 'execute'] as const) {
+      const refused = await rollback(stale, sha, action);
+      expect(refused).toMatchObject({ ok: false, error: { message: expect.stringMatching(/Select another successful release.*new commit on main.*hv_ci_trigger/) } });
+    }
+    expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toEqual([]);
+    // Follow the refusal using a different retained release, also from before the template change.
+    expect(await rollback(compatible, commitWithCompatibleRelease, 'preview')).toMatchObject({ ok: true, data: {
+      sourceRunId: '123', workloads: [{ name: 'web' }, { name: 'worker' }] } });
   });
 
   it('rolls a data-backed app back by SHA without rebuilding or running its release command', async () => {
