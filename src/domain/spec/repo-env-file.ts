@@ -274,10 +274,10 @@ function assertEnvExampleValueFree(root: string): void {
   );
 }
 
-export function ensureRepoEnvFilesIgnored(
+function repoEnvIgnoreChanges(
   root: string,
   protectedFileNames: string[] = ['.env']
-): { path: string; updated: boolean } {
+) {
   const gitignorePath = path.join(root, '.gitignore');
   regularFileExists(gitignorePath);
   const protectedNames = protectedRepoEnvFileNames(protectedFileNames);
@@ -288,13 +288,24 @@ export function ensureRepoEnvFilesIgnored(
 
   const missingIgnoreRules = protectedNames.filter((file) => !repoPathIsIgnored(root, file));
   const envExampleIgnored = repoPathIsIgnored(root, '.env.example');
-  if (missingIgnoreRules.length === 0 && !envExampleIgnored) {
-    return { path: gitignorePath, updated: false };
-  }
   if (envExampleIgnored) {
     assertEnvExampleValueFree(root);
   }
 
+  return { gitignorePath, protectedNames, missingIgnoreRules, envExampleIgnored };
+}
+
+/** Validate the files and Git tracking state without preparing local files. */
+export function preflightRepoEnvFiles(root: string, protectedFileNames: string[]): void {
+  repoEnvIgnoreChanges(root, protectedFileNames);
+}
+
+export function ensureRepoEnvFilesIgnored(
+  root: string,
+  protectedFileNames: string[] = ['.env']
+): { path: string; updated: boolean } {
+  const { gitignorePath, protectedNames, missingIgnoreRules, envExampleIgnored } = repoEnvIgnoreChanges(root, protectedFileNames);
+  if (missingIgnoreRules.length === 0 && !envExampleIgnored) return { path: gitignorePath, updated: false };
   const existing = regularFileExists(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : '';
   let next = existing;
   if (next && !next.endsWith('\n')) next += '\n';

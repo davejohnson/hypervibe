@@ -1,3 +1,4 @@
+import { checkoutPreview } from '../../lib/workspace-context.js';
 import { legacyEnvironmentName, resolveLegacyDeployBranch, retainInstalledRepositoryOwner } from '../services/spec.service.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
 import { HvError } from '../../application/results.js';
@@ -298,7 +299,7 @@ export class SpecStore {
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       if (!sameSpec(spec, repoSpec.spec)) {
-        throw new Error('Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.');
+        throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec with hv_spec before read-only inspection.');
       }
       return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
     }
@@ -310,6 +311,7 @@ export class SpecStore {
    * blob into revision 1 the first time a project is read.
    */
   get(project: Project): SpecResult | null {
+    if (checkoutPreview.getStore()) return this.getForInspection(project);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);

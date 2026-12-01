@@ -736,7 +736,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
     },
     wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, deleteFinalSnapshot }) => {
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: scope === 'backups' });
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
         return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }

@@ -71,7 +71,12 @@ function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
 describe('hv_migrate empty selections', () => {
   it('releases a target with no transferable settings or data, without a secret token or transfer job', async () => {
     const f = fixture();
-    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'migrated', secretsImported: 0, storage: [] } });
+    const review = await f.run();
+    expect(review).toMatchObject({ ok: true, data: { status: 'needs_release_approval' } });
+    expect(f.binding().migration).toBeUndefined();
+    const { confirmRelease } = review.data as { confirmRelease: string };
+    f.launched.mockClear();
+    expect(await f.run({ confirmRelease })).toMatchObject({ ok: true, data: { status: 'migrated', secretsImported: 0, storage: [] } });
     expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare', 'infrastructure', undefined]);
     expect(f.binding().migration?.copyAttempt?.status).toBe('complete');
     expect(f.token).not.toHaveBeenCalled();
@@ -105,7 +110,7 @@ describe('hv_migrate empty selections', () => {
       variables: { SOURCE_TOKEN: 'scoped-value', SERVICE_KEY: service.name + '-private-value' },
     }));
     const result = await f.run();
-    if (provider === 'cloudrun') expect(result).toMatchObject({ ok: true, data: { status: 'migrated' } });
+    if (provider === 'cloudrun') expect(result).toMatchObject({ ok: true, data: { status: 'needs_release_approval' } });
     else {
       expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('hv_deploy') } });
       expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();

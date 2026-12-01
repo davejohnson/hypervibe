@@ -525,7 +525,12 @@ describe('copy evidence preservation', () => {
       query: async () => ({ success: true, rows: [{ version: '180001', tables: '1', rows: '1' }] }),
       release: async () => ({ status: 'no_op' }),
     } } as never);
-    expect(await f.migrate({ refreshData: true })).toMatchObject({ status: 'needs_copy_approval' });
+    const before = store.get(f.project)!;
+    const review = await f.migrate({ refreshData: true });
+    expect(store.get(f.project)).toEqual(before);
+    expect(review.status).toBe('needs_setup_approval');
+    if (review.status !== 'needs_setup_approval') throw new Error('Expected a setup review');
+    await f.migrate({ refreshData: true, confirmSetup: review.confirmSetup });
     expect(store.get(f.project)!.spec.environments.target!.database).toMatchObject({ ...settings, version: 18 });
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
@@ -838,6 +843,7 @@ describe('private source values of a Railway copy', () => {
 
     function inspection() {
       const f = railwayFixture();
+      f.store.merge(f.project, { environments: { target: { database: { version: 17 } } } });
       f.versionInspection.hasTrustedAccess.mockResolvedValue(true);
       const registry = commands.createCommandRegistry(f.ctx);
       const catalog = new LocalReviewCatalog(directory);
@@ -1032,6 +1038,10 @@ describe('private source values of a Railway copy', () => {
     const applied = await f.migrate({ planId: result.planId, confirmActions: result.confirmActions });
     expect(applied).toMatchObject({ status: 'source_inspected', inventory: { versionNumber: 170002, tables: 4, estimatedRows: '20' } });
     expect(f.versionInspection.inspect).toHaveBeenCalledTimes(1);
+    const update = await f.migrate();
+    if (update.status !== 'needs_setup_approval') throw new Error('Expected review of the target version');
+    expect(f.store.get(f.project)?.spec.environments.target.database?.version).toBe(16);
+    expect(await f.migrate({ confirmSetup: update.confirmSetup })).toMatchObject({ status: 'setup_saved' });
     expect(await f.migrate()).toMatchObject({ status: 'needs_copy_approval', message: expect.stringContaining(transfer.TRANSFER_SECRET_NOTICE) });
     expect(f.store.get(f.project)?.spec.environments.target.database?.version).toBe(17);
     expect(f.versionInspection.inspect).toHaveBeenCalledTimes(1);

@@ -150,6 +150,8 @@ async function runLaunch(ctx: CommandContext, params: {
   planId?: string;
   /** Access ids from needs_access results the user approved (for example "storage", "ci-release"). */
   approveAccess?: string[];
+  /** A migration preview presents every infrastructure change before applying. */
+  reviewBeforeApply?: boolean;
   /** Stop after connecting and granting access, or after infrastructure, instead of releasing code. */
   stopAfter?: 'prepare' | 'infrastructure';
   revision?: string;
@@ -273,7 +275,7 @@ async function runLaunch(ctx: CommandContext, params: {
     }
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
     const approvedExactly = usingReviewedPlan && JSON.stringify([...(params.confirmActions ?? [])].sort()) === JSON.stringify([...tokens].sort());
-    if (tokens.length && !approvedExactly) {
+    if ((tokens.length || params.reviewBeforeApply) && !approvedExactly) {
       const costReview = engine.costReview(environmentSpec, params.environmentName, params.spec);
       return {
         status: 'needs_confirmation',

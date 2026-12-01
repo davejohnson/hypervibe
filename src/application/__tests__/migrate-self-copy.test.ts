@@ -119,8 +119,12 @@ describe.each(providers)('$label self-migration boundary', (provider) => {
 
   it('allows a distinct new target to reach normal target preparation', async () => {
     const f = fixture(provider);
-    await expect(f.migrate({ to: 'replacement', copyData: true })).resolves.toEqual(preparationStop);
-    expect(f.effects.mergeSpec).toHaveBeenCalledOnce();
+    const review = await f.migrate({ to: 'replacement' });
+    if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
+    f.expectNoEffects();
+    expect(await f.migrate({ to: 'replacement', confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
+    expect(f.effects.replaceSpec).toHaveBeenCalledOnce();
+    await expect(f.migrate({ to: 'replacement' })).resolves.toEqual(preparationStop);
     expect(f.store.get(f.project)!.spec.environments.replacement).toMatchObject({ hosting: { provider: 'cloudrun' } });
     expect(launch.launchEnvironment).toHaveBeenCalledExactlyOnceWith(f.ctx, expect.objectContaining({ environmentName: 'replacement', stopAfter: 'prepare' }));
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
@@ -134,7 +138,10 @@ describe('the migration source’s recorded placement', () => {
       hosting: { provider }, database: { placement: 'app' },
     } } });
     f.ctx.repos.environments.create({ projectId: f.project.id, name: 'preview' });
-    expect(await f.migrate({ from: 'preview', to: 'replacement' })).toEqual(preparationStop);
+    const request = { from: 'preview', to: 'replacement' };
+    const review = await f.migrate(request);
+    if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
+    expect(await f.migrate({ ...request, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
     expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16 });
   });
 
