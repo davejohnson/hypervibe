@@ -855,6 +855,20 @@ function lastAttemptedDatabaseInstance(environmentId: string): string | undefine
  * and carry Hypervibe's ownership evidence (recorded identity plus labels).
  * Anything with the same name but without that evidence blocks the plan.
  */
+/**
+ * Why a database instance that already exists cannot be taken over yet. An instance Google is still creating
+ * accepts no databases or logins, so adopting it fails halfway (observed live on 2026-12-01 after an apply lost
+ * its connection during the create).
+ */
+export function leftoverInstanceBlocker(instanceName: string, instance: { state?: string; createTime?: string; settings?: { userLabels?: Record<string, string> } }): string | undefined {
+  if (instance.settings?.userLabels?.['managed-by'] !== 'hypervibe') return `A Cloud SQL instance named ${instanceName} exists but is not managed by Hypervibe.`;
+  if (instance.state === 'PENDING_CREATE') {
+    return `Google Cloud is still creating the database ${instanceName}${instance.createTime ? ` (started ${instance.createTime})` : ''}. This usually takes 10 to 20 minutes. `
+      + 'Nothing needs to be redone: run this again when it is ready and the plan continues from there.';
+  }
+  return undefined;
+}
+
 async function findOwnLeftovers(
   token: string,
   context: EngineContext,
@@ -868,10 +882,9 @@ async function findOwnLeftovers(
   if (instanceName && creating.has('database:postgres')) {
     const response = await sqlAdmin(token, context.gcpProjectId, `instances/${instanceName}`);
     if (response.ok) {
-      const instance = await response.json() as { settings?: { userLabels?: Record<string, string> } };
-      if (instance.settings?.userLabels?.['managed-by'] !== 'hypervibe') {
-        return { blocked: `A Cloud SQL instance named ${instanceName} exists but is not managed by Hypervibe.` };
-      }
+      const instance = await response.json() as { state?: string; createTime?: string; settings?: { userLabels?: Record<string, string> } };
+      const blocked = leftoverInstanceBlocker(instanceName, instance);
+      if (blocked) return { blocked };
       result.databaseInstance = instanceName;
     } else if (response.status !== 404) {
       return { blocked: `Cloud SQL returned HTTP ${response.status} while checking ${instanceName}; Hypervibe will not create a possible duplicate.` };
