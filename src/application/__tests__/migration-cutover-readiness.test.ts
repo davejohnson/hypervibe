@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -211,8 +212,22 @@ it('keeps production serving if the target address for its public app URL cannot
 
 it('allows a temporary target rehearsal while production protections are pending', async () => {
   const f = fixture(protectedSource);
-  expect(await f.migrate()).toMatchObject({ status: 'migrated', target: 'gcp' });
+  const git = (...args: string[]) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Rehearsal', '--allow-empty');
+  const revision = git('rev-parse', 'HEAD');
+  const input = { sourceDirectory: directory };
+  const review = await f.migrate(input);
+  expect(review).toMatchObject({ status: 'needs_release_approval', message: expect.stringContaining(revision) });
+  if (review.status !== 'needs_release_approval') throw new Error('Expected a rehearsal release review');
+  const releases = () => vi.mocked(launch.launchEnvironment).mock.calls.filter(([, params]) => !params.stopAfter);
+  expect(releases()).toHaveLength(0);
+  expect(await f.migrate({ ...input, confirmRelease: review.confirmRelease })).toMatchObject({ status: 'migrated', target: 'gcp' });
+  expect(releases().map(([, params]) => params.releaseCommit)).toEqual([revision]);
   expect(PlanService.prototype.plan).not.toHaveBeenCalled();
+  expect(await f.migrate({ ...input, cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/promotion|staging/i) });
+  expect(f.apply).not.toHaveBeenCalled();
+  expect(f.spec().environments.production!.maintenance?.enabled).not.toBe(true);
 });
 
 it('rejects an unsupported staging guarantee even if the target copies the policy declarations', async () => {

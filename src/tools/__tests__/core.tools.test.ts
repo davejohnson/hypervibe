@@ -685,11 +685,8 @@ describe('hv_spec', () => {
       expect(plan.data.actions.some((action: { resource: { kind: string } }) =>
         action.resource.kind === 'ci'
       )).toBe(false);
-      expect(plan.data.localEnv).toMatchObject({
-        path: path.join(repoDir, '.env.staging'),
-        addedKeys: [],
-      });
-      expect(readFileSync(path.join(repoDir, '.env'), 'utf8')).toContain('HYPERVIBE_RAILWAY_TOKEN=');
+      expect(existsSync(path.join(repoDir, '.env'))).toBe(false);
+      expect(plan.data.localEnv).toBeUndefined();
       expect(readFileSync(path.join(repoDir, '.env.staging'), 'utf8'))
         .not.toContain('HYPERVIBE_RAILWAY_TOKEN');
     } finally {
@@ -751,7 +748,7 @@ describe('hv_spec', () => {
   // This exercises local Git, filesystem permission checks, and multiple MCP
   // requests. Under the full serial suite it can exceed the global 10-second
   // unit-test budget without a product failure; retain a finite local deadline.
-  it('keeps delegated base values out of the environment scaffold while syncing explicit deploy inputs', async () => {
+  it('plans with portable base values while leaving private files unchanged', async () => {
     vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({});
     const oldCwd = process.cwd();
     const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
@@ -840,6 +837,7 @@ describe('hv_spec', () => {
         } as never,
       });
       const stagingPath = path.join(repoDir, '.env.staging');
+      const beforePlan = readFileSync(stagingPath, 'utf8');
 
       const plan = await t.call('hv_plan', {
         project: projectName,
@@ -859,18 +857,9 @@ describe('hv_spec', () => {
         requirements: plan.data.inputRequired,
       });
       expect(plan.next).toContain('hv_cloud_requests');
-      expect(plan.data.localEnv).toMatchObject({
-        path: stagingPath,
-        // Spec writes now scaffold every declared environment before planning.
-        addedKeys: [],
-      });
+      expect(plan.data.localEnv).toBeUndefined();
       expect(plan.hint).toContain(`dotenv:${stagingPath}#OWNER_MANAGED_SECRET`);
-      expect(plan.hint).toContain(`dotenv:${stagingPath}#PUBLIC_WIDGET_KEY`);
-      expect(plan.hint).toContain(`dotenv:${stagingPath}#WEBHOOK_SIGNING_SECRET`);
-      expect(plan.agentInstruction).toMatchObject({
-        action: 'ask_user',
-        message: expect.stringContaining(`Hypervibe prepared ${stagingPath}`),
-      });
+      expect(plan.agentInstruction.action).toBe('ask_user');
       expect(existsSync(stagingPath)).toBe(true);
       const stagingContent = readFileSync(stagingPath, 'utf8');
       for (const key of ['OWNER_MANAGED_SECRET', 'PUBLIC_WIDGET_KEY', 'WEBHOOK_SIGNING_SECRET']) {
@@ -893,20 +882,24 @@ describe('hv_spec', () => {
         { cwd: repoDir }
       )).toEqual(Buffer.alloc(0));
 
-      const syncPlan = await t.call('hv_plan', {
-        project: projectName,
-        env: 'staging',
-        includeEnvFile: true,
-      });
+      const ignoreFile = path.join(repoDir, '.gitignore');
+      const protectedRules = readFileSync(ignoreFile, 'utf8');
+      const exposedRules = protectedRules + '\n!/.env.staging\n';
+      writeFileSync(ignoreFile, exposedRules);
+      const input = { project: projectName, env: 'staging', includeEnvFile: true };
+      const refused = await t.call('hv_plan', input);
+      expect(refused.ok).toBe(false);
+      expect(refused.error?.message).toMatch(/\.env\.staging.*\.gitignore/);
+      expect(readFileSync(ignoreFile, 'utf8')).toBe(exposedRules);
+      expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
+      writeFileSync(ignoreFile, protectedRules);
+      const syncPlan = await t.call('hv_plan', input);
       expect(syncPlan.ok).toBe(true);
+      expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
+      expect(readFileSync(path.join(repoDir, '.env'), 'utf8')).toBe(baseValues);
       expect(syncPlan.warnings).toContainEqual(expect.stringContaining(
-        `Updated environment-specific deploy env file ${stagingPath} with 1 key(s) copied from base`
+        `Loaded 1 deploy env var(s) from ${stagingPath} and ${path.join(repoDir, '.env')} (inherited PORTABLE_RUNTIME_VALUE)`
       ));
-      expect(syncPlan.warnings).toContainEqual(expect.stringContaining(
-        `Loaded 1 deploy env var(s) from ${stagingPath}`
-      ));
-      expect(readFileSync(stagingPath, 'utf8'))
-        .toContain('PORTABLE_RUNTIME_VALUE=shared-runtime-value');
       const storedSyncPlan = new RunRepository().findById(syncPlan.data.planId)!.plan as Record<string, unknown>;
       const overrides = storedSyncPlan.overrides as Record<string, unknown>;
       expect(overrides.envFileKeys).toEqual(['PORTABLE_RUNTIME_VALUE']);
@@ -937,7 +930,7 @@ describe('hv_spec', () => {
       });
       expect(reviewPlan.ok).toBe(true);
       expect(reviewPlan.data).not.toHaveProperty('credentialRequest');
-      expect(reviewPlan.data.localEnv).toMatchObject({ path: reviewPath });
+      expect(reviewPlan.data.localEnv).toBeUndefined();
       expect(existsSync(reviewPath)).toBe(true);
       expect(readFileSync(reviewPath, 'utf8')).toBe('');
       expect(statSync(reviewPath).mode & 0o777).toBe(0o600);

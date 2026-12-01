@@ -165,6 +165,9 @@ describe('canonical command repository-state boundary', () => {
     const ctx = createCommandContext();
     const registry = createCommandRegistry(ctx);
 
+    // A planning preview uses a recorded revision. Exercise the provider compatibility check on that revision.
+    const project = ctx.resolveProjectOrThrow({ project: 'unsafe-app' });
+    new SpecStore().get(project);
     const plan = await registry.execute('hv_plan', { project: 'unsafe-app', env: 'staging' });
     const status = await registry.execute('hv_status', { project: 'unsafe-app', env: 'staging' });
     const deploy = await registry.execute('hv_deploy', { project: 'unsafe-app', env: 'staging' });
@@ -182,7 +185,6 @@ describe('canonical command repository-state boundary', () => {
         },
       });
     }
-    const project = ctx.resolveProjectOrThrow({ project: 'unsafe-app' });
     const directPlan = await new PlanService().plan(project, 'staging');
     expect(directPlan).toEqual({
       error: expect.stringContaining('fixture-database database cannot serve workloads hosted by "railway"'),

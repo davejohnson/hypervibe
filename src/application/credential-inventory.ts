@@ -156,7 +156,7 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
         const info = lstatSync(file);
         if (!info.isFile() || info.size > 1024 * 1024) { gaps.add('A local dotenv candidate is not a bounded regular file; it was not read.'); continue; }
         const values = parseEnvFile(file); exactValues.push(...Object.values(values));
-        const selected = loadDeployEnvFile({ envFile: file, syncEnvSpecific: false,
+        const selected = loadDeployEnvFile({ envFile: file,
           mode: desired ? desired.envFile?.mode : 'off', includeKeys: desired?.envFile?.include, excludeKeys: desired?.envFile?.exclude });
         local.push({ path: file, values, selected: new Set(Object.keys(selected?.vars ?? {})) });
       } catch (error) {

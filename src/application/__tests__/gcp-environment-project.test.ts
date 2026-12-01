@@ -123,7 +123,12 @@ it('saves the chosen project when migration proposes a target and refuses a diff
     target: { projectId: production }, openBillingAccounts: [{ name: 'billingAccounts/EXAMPLE' }] });
   const input = { project: project.name, from: 'source', to: 'production', gcpProjectId: production };
   const first = await commands.execute('hv_migrate', input);
-  expect(first).toMatchObject({ ok: true, data: { status: 'needs_billing_choice', gcpProjectId: production } });
+  expect(first).toMatchObject({ ok: true, data: { status: 'needs_setup_approval' } });
+  const { confirmSetup } = first.data as { confirmSetup: string };
+  expect(await commands.execute('hv_migrate', { ...input, gcpProjectId: staging, confirmSetup })).toMatchObject({ ok: false });
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
+  expect(await commands.execute('hv_migrate', { ...input, confirmSetup })).toMatchObject({ ok: true, data: { status: 'setup_saved' } });
+  expect(await commands.execute('hv_migrate', input)).toMatchObject({ ok: true, data: { status: 'needs_billing_choice', gcpProjectId: production } });
   expect(preview).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: production }));
   preview.mockClear();
   const retry = await commands.execute('hv_migrate', { ...input, gcpProjectId: staging });
@@ -138,6 +143,7 @@ it('directs both guided journeys to the scoped connection repair before any depl
   ctx.repos.environments.create({ projectId: project.id, name: 'source' });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
     source: { hosting: { provider: 'railway' }, services: { web: {} } },
+    production: { hosting: { provider: 'cloudrun', region: 'us-central1', gcpProjectId: production }, services: { web: {} } },
   } });
   new ProjectSpecRepository().insert(project.id, 1, spec);
   const commands = new CommandRegistry();

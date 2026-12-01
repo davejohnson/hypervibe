@@ -190,7 +190,7 @@ The result includes the server version, user-table count and estimated live
 rows. The destination can be on any cloud or can be undeclared.
 
 `hv_migrate` proposes an OpenTofu-managed Google Cloud environment for a new
-destination. It can import runtime settings into an existing AWS environment.
+destination. At `needs_setup_approval`, show the destination or database version change. After approval, use the returned `confirmSetup` with the displayed inputs to save it. Continue after `setup_saved`. An empty migration that reaches its first release asks for `confirmRelease`. It can import runtime settings into an existing AWS environment.
 Guided migration to Azure is unavailable. Copying a Railway database and Railway
 buckets into Google Cloud was run live once (2026-11-26: a small production
 database and a bucket of about 200 files, copy and check only); the final
@@ -223,7 +223,7 @@ Preserve required staging promotion.
 
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
-After a verified copy, a re-run releases without copying again; pass
+After a verified copy, retrying a pending release uses its reviewed commit. A completed release returns its recorded URLs. When an older copy has no recorded release commit, review the proposed commit and retry with the displayed `confirmRelease`. Pass
 `refreshData=true` only after the user approves copying again, and
 `verifyOnly=true` to compare the source and the copy (row counts, per-table
 content checksums and downloaded file contents). Copy and verification read the

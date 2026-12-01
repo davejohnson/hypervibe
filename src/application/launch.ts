@@ -150,6 +150,9 @@ async function runLaunch(ctx: CommandContext, params: {
   planId?: string;
   /** Access ids from needs_access results the user approved (for example "storage", "ci-release"). */
   approveAccess?: string[];
+  /** A migration preview presents every infrastructure change before applying. */
+  reviewBeforeApply?: boolean;
+  releaseCommit?: string;
   /** Stop after connecting and granting access, or after infrastructure, instead of releasing code. */
   stopAfter?: 'prepare' | 'infrastructure';
   revision?: string;
@@ -273,7 +276,7 @@ async function runLaunch(ctx: CommandContext, params: {
     }
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
     const approvedExactly = usingReviewedPlan && JSON.stringify([...(params.confirmActions ?? [])].sort()) === JSON.stringify([...tokens].sort());
-    if (tokens.length && !approvedExactly) {
+    if ((tokens.length || params.reviewBeforeApply) && !approvedExactly) {
       const costReview = engine.costReview(environmentSpec, params.environmentName, params.spec);
       return {
         status: 'needs_confirmation',
@@ -325,7 +328,7 @@ async function runLaunch(ctx: CommandContext, params: {
     ...(params.cutoverReleaseId && { cutoverReleaseId: params.cutoverReleaseId }),
     environmentName: params.environmentName, ...(params.revision ? { revision: params.revision } : {}),
     ...(params.sourceDirectory ? { sourceDirectory: params.sourceDirectory } : {}),
-  });
+  }, params.releaseCommit);
   if ('blocked' in released) return { status: 'blocked', message: released.blocked };
   const failedRelease = released.results.find((result) => result.status !== 'released');
   if (params.cutoverReleaseId && failedRelease?.status === 'unknown') {

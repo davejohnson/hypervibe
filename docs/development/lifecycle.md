@@ -180,7 +180,7 @@ Record the repository, branch and commit in a checkout-backed production plan. R
 
 A committed Git revert can restore an earlier desired setup. A new clone can import committed provider bindings offline. When an existing device would replace recorded provider identities, check that the published bindings descend from the version that device imported. A local provider change invalidates that baseline. Matching the recorded values with the published bindings establishes it again. When another teammate has since published a replacement, the device can also verify that its last exported values for that environment appeared as a change in the intervening Git history. Status can inspect recorded workloads when their published resource identities agree. File modification times play no part in choosing which resource to manage.
 
-Not yet enforced: a preview must not write. `hv_migrate` without an approval still saves a proposed target environment and writes `.gitignore`, `.env.example` and `.env.<environment>`; see issue 879.
+Planning and source inspection use the recorded setup and provider identities. Review and record changed checkout inputs with `hv_spec` before planning from them. Migration reviews a new destination or a required target database version before saving that change and preparing local dotenv files. Planning may journal a plan in Hypervibe’s local store.
 
 ## Runtime configuration ownership
 

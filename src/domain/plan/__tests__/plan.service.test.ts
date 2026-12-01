@@ -2,7 +2,7 @@ import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { createHash } from 'crypto';
@@ -1150,6 +1150,7 @@ describe('PlanService.plan', () => {
       },
     });
     const observedBindings: Record<string, unknown>[] = [];
+    let observedProjectId = 'rail-project-canonical';
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
       success: true,
       adapter: ({
@@ -1177,7 +1178,7 @@ describe('PlanService.plan', () => {
             provider: 'railway',
             observedAt: new Date().toISOString(),
             projectExists: true,
-            projectId: 'rail-project-canonical',
+            projectId: observedProjectId,
             services: [],
             databases: [],
             completeness: {
@@ -1211,10 +1212,11 @@ describe('PlanService.plan', () => {
     expect(plan.warnings).toContain(
       'Reusing Railway project binding rail-project-canonical from environment "production" for environment "staging".'
     );
-    expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toMatchObject({
-      provider: 'railway',
-      projectId: 'rail-project-canonical',
-    });
+    expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+    observedProjectId = 'not-the-reviewed-project';
+    const changed = await new PlanService().plan(project, 'staging');
+    expect(changed).toMatchObject({ error: expect.stringContaining('could not be verified') });
+    expect(new EnvironmentRepository().findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
   });
 
   it('uses a derived datastore observer when same-provider hosting service observation is incomplete', async () => {
@@ -1534,7 +1536,8 @@ describe('PlanService.plan', () => {
     expect(plan.actions.map(action => action.id)).toEqual(['environment:staging']);
   });
 
-  it.each(['omitted', 'daily', 'disabled'] as const)('creates and binds the Railway environment before storage with backup intent %s', async backupIntent => {
+  it.each(['omitted', 'daily', 'disabled', 'binding changes during apply'] as const)('reviews the Railway environment before storage (%s)', async scenario => {
+    const backupIntent = scenario === 'binding changes during apply' ? 'disabled' : scenario;
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -1617,6 +1620,28 @@ describe('PlanService.plan', () => {
     expect(new RunRepository().findById(plan.planRunId)?.plan).not.toHaveProperty('overrides');
     const currentSpec = new SpecStore().get(project)!;
 
+    const environments = new EnvironmentRepository();
+    expect(environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+    if (backupIntent === 'disabled') {
+      const sibling = environments.findByProjectAndName(project.id, 'production')!;
+      environments.updatePlatformBindings(sibling.id, { projectId: 'changed-project' });
+      const stale = await executePlanApply(createToolContext(), {
+        project, spec: currentSpec.spec, specRevision: currentSpec.revision, planId: plan.planRunId, confirmActions: [],
+      });
+      expect(stale).toMatchObject({ kind: 'blocked' });
+      expect(ensureEnvironment).not.toHaveBeenCalled();
+      expect(environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+      environments.updatePlatformBindings(sibling.id, { projectId: 'rail-project-canonical' });
+    }
+
+    if (scenario === 'binding changes during apply') {
+      ensureEnvironment.mockImplementationOnce(async () => {
+        const production = environments.findByProjectAndName(project.id, 'production')!;
+        environments.updatePlatformBindings(production.id, { projectId: 'new-sibling-project' });
+        return { success: true, message: 'Environment created in the reviewed project',
+          data: { projectId: 'rail-project-canonical', environmentId: 'rail-env-staging', created: true } };
+      });
+    }
     const outcome = await executePlanApply(createToolContext(), {
       project,
       spec: currentSpec.spec,
@@ -1626,6 +1651,14 @@ describe('PlanService.plan', () => {
       alwaysRunBootstrap: true,
     });
 
+    if (scenario === 'binding changes during apply') {
+      expect(outcome).toMatchObject({ kind: 'executed', result: { success: false,
+        receipts: [expect.objectContaining({ actionId: 'environment:staging', status: 'blocked' })] } });
+      expect(environments.findByProjectAndName(project.id, 'staging')?.platformBindings).toEqual({});
+      expect(ensureEnvironment).toHaveBeenCalledOnce();
+      expect(storageAdapter).not.toHaveBeenCalled();
+      return;
+    }
     expect(outcome).toMatchObject({
       kind: 'executed',
       result: {
@@ -1965,7 +1998,7 @@ describe('PlanService.plan', () => {
     });
   });
 
-  it('repairs an empty stale Railway project binding from the shared project binding', async () => {
+  it('previews a stale Railway project binding repair without writing it', async () => {
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -2001,12 +2034,9 @@ describe('PlanService.plan', () => {
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.actions.find((a) => a.id === 'project:railway')).toBeUndefined();
     expect(plan.warnings).toContain(
-      'Replaced stale Railway project binding rail-project-stale with shared project binding rail-project-canonical from environment "production" for environment "staging".'
+      'Plan to bind "staging" to shared Railway project rail-project-canonical from "production". Its current project binding is rail-project-stale.'
     );
-    expect(envRepo.findById(staging.id)?.platformBindings).toMatchObject({
-      provider: 'railway',
-      projectId: 'rail-project-canonical',
-    });
+    expect(envRepo.findById(staging.id)?.platformBindings).toEqual({ projectId: 'rail-project-stale' });
   });
 
   it('refuses to repair a stale shared project binding when service ids are still attached', async () => {
@@ -3383,7 +3413,7 @@ describe('PlanService.plan', () => {
       expect(plan.warnings).toContainEqual(expect.stringContaining('Ignored 2 .env key(s) that do not match envFile policy: LOCAL_DEBUG_FLAG, NODE_ENV'));
       expect(plan.warnings).toContainEqual(expect.stringContaining('Skipped 1 .env key(s) with local-only values in runtime mode: WEBHOOK_URL'));
       expect(plan.warnings).toContainEqual(expect.stringContaining('Skipped 2 provider-only .env key(s): NPM_TOKEN, RAILWAY_API_TOKEN'));
-      expect(plan.warnings).toContainEqual(expect.stringContaining('Missing values for 1 selected .env key(s): SESSION_SECRET'));
+      expect(plan.warnings).toContainEqual(expect.stringMatching(/Missing values for 1 selected .env key\(s\): SESSION_SECRET.*hv_plan.*review the new plan/i));
 
       const doc = new RunRepository().findById(plan.planRunId)!.plan as Record<string, unknown>;
       const overrides = doc.overrides as Record<string, unknown>;
@@ -3398,7 +3428,7 @@ describe('PlanService.plan', () => {
       });
     });
 
-    it('creates the environment-specific env file from base .env before loading deploy vars', async () => {
+    it('plans with the base .env without creating an environment file', async () => {
       const oldCwd = process.cwd();
       const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-env-fallback-plan-'));
       mkdirSync(path.join(root, 'app'));
@@ -3417,7 +3447,7 @@ describe('PlanService.plan', () => {
         'DATABASE_URL=postgres://production-only',
         'SENDGRID_API_KEY=SG.base',
         '',
-      ].join('\n'));
+      ].join('\n'), { mode: 0o600 });
       new SpecStore().replace(project, {
         version: 1,
         project: project.name,
@@ -3446,16 +3476,23 @@ describe('PlanService.plan', () => {
 
       try {
         process.chdir(path.join(root, 'app'));
-        const result = await new PlanService().plan(project, 'staging', { includeEnvFile: true });
+        const service = new PlanService();
+        const before = new RunRepository().findByProjectId(project.id).map(run => run.id);
+        const refused = await service.plan(project, 'staging', { includeEnvFile: true });
+        expect(refused).toEqual({ error: expect.stringMatching(/\.env.*\.gitignore/) });
+        expect(JSON.stringify(refused)).not.toContain('SG.base');
+        expect(new RunRepository().findByProjectId(project.id).map(run => run.id)).toEqual(before);
+        expect(existsSync(path.join(realRoot, '.gitignore'))).toBe(false);
+        writeFileSync(path.join(realRoot, '.gitignore'), '/.env\n');
+        const result = await service.plan(project, 'staging', { includeEnvFile: true });
         const plan = result as Exclude<typeof result, { error: string }>;
 
-        expect(plan.warnings).toContainEqual(expect.stringContaining(`Created environment-specific deploy env file at ${stagingEnvFile}`));
-        expect(plan.warnings).toContainEqual(expect.stringContaining(`from base ${baseEnvFile}`));
-        expect(existsSync(stagingEnvFile)).toBe(true);
-        expect(readFileSync(stagingEnvFile, 'utf8')).toBe('SENDGRID_API_KEY=SG.base\n');
+        expect(existsSync(stagingEnvFile)).toBe(false);
+        expect(plan.warnings).toContainEqual(expect.stringMatching(/environment-specific deploy env file.*hv_plan.*review the new plan/i));
+        expect(plan.warnings).toContainEqual(expect.stringContaining(`using base ${baseEnvFile}`));
         const doc = new RunRepository().findById(plan.planRunId)!.plan as Record<string, unknown>;
         const overrides = doc.overrides as Record<string, unknown>;
-        expect(overrides.envFilePath).toBe(stagingEnvFile);
+        expect(overrides.envFilePath).toBe(baseEnvFile);
         expect(overrides.envFileKeys).toEqual(['SENDGRID_API_KEY']);
       } finally {
         process.chdir(oldCwd);

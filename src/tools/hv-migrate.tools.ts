@@ -29,6 +29,8 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       approveAccess: z.array(z.enum(['gcp-setup', 'gcp-region', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release'])).optional(),
       planId: z.string().min(1).optional().describe('Exact saved planId returned by needs_confirmation or pending. Required when supplying infrastructure confirmActions.'),
       confirmActions: z.array(z.string().min(1)).optional(),
+      confirmRelease: z.string().min(1).optional().describe('Exact release returned by needs_release_approval for a target with no new data to copy.'),
+      confirmSetup: z.string().min(1).optional().describe('Exact change returned by needs_setup_approval. Saves only the reviewed target setup.'),
       inspectSource: z.boolean().optional().describe('Review one query of the running PostgreSQL version, user-table count and estimated live rows through the source provider’s private connection. Works with any named destination, including one that has not been created.'),
       importSecrets: z.boolean().optional().describe('true only after the user approved copying the listed runtime settings.'),
       copyData: z.boolean().optional().describe('true only after the user approved copying the data, replacing anything in the target.'),
@@ -53,9 +55,9 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
         return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
       }
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: verifyOnly });
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const store = new SpecStore();
-      const specResult = verifyOnly ? store.getForInspection(project) : store.get(project);
+      const specResult = store.getForInspection(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
       const { warnings = [], ...result } = await migrateEnvironment(ctx, {
         ...migration, project, from, to, sourceDirectory: localRepositoryFor(project, specResult.source),
@@ -69,6 +71,15 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         ? ' Keep cutover=true, confirmCutover=true' + (refreshData ? ', refreshData=true' : '') + ' when continuing the approved cutover.' : '';
       const ask = (message: string) => ({ warnings, agentInstruction: { action: 'ask_user' as const, message: message + continueCutover }, next: ['hv_migrate'] });
       switch (result.status) {
+        case 'needs_setup_approval':
+          return commandSuccess(result, ask(`${result.message} After approval, call hv_migrate with ${JSON.stringify({
+            project: project.name, from, to, region: migration.region, domain: migration.domain, gcpProjectId: migration.gcpProjectId,
+            refreshData, confirmSetup: result.confirmSetup,
+          })}.`));
+        case 'needs_release_approval':
+          return commandSuccess(result, ask(`${result.message} After approval, retry with confirmRelease="${result.confirmRelease}".`));
+        case 'setup_saved':
+          return commandSuccess(result, { hint: result.message, warnings, next: ['hv_migrate'] });
         case 'migrated':
           return commandSuccess(result, { hint: result.next, warnings, next: ['hv_health', 'hv_logs'] });
         case 'needs_cutover_approval':
@@ -79,7 +90,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         case 'differs':
           return commandSuccess({ ...result, ...(resultRunId && { resultRunId }) }, { hint: result.message, warnings, next: ['hv_migrate'] });
         case 'needs_secret_import':
-          return commandSuccess(result, ask('List the setting names (not values) and ask the user to approve copying them, then call again with importSecrets=true.'));
+          return commandSuccess(result, ask('Show the described changes and setting names. After the user approves those changes, call again with importSecrets=true.'));
         case 'needs_copy_approval':
           return commandSuccess(result, ask('Explain what will be copied and that existing target data is replaced, then call again with copyData=true after approval.'));
         case 'needs_billing_choice':

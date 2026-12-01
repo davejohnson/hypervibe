@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { recordNewDatabaseSettings } from '../application/new-database-settings.js';
@@ -85,7 +87,7 @@ import {
   repositoryProjectIdentity,
 } from '../domain/spec/repo-spec-file.js';
 import {
-  ensureRepoEnvironmentLocalEnv,
+  preflightRepoEnvFiles,
   ensureRepoLocalEnv,
   specLocalEnvRequirements,
   type LocalEnvRequirement,
@@ -361,16 +363,13 @@ function mergeLocalEnvWrites(
   };
 }
 
-function ensureProjectLocalEnv(params: {
+interface ProjectEnvLocation {
   source?: { kind: 'repo'; path: string } | { kind: 'local' };
   projectName?: string;
   projectGitRemoteUrl?: string;
-  spec?: ProjectSpec;
-  connectionBlocks?: ConnectionBlock[];
-  environmentName?: string;
-  /** Validate the repository secret-file boundary even before any slots are known. */
-  verifyRepoSafety?: boolean;
-}): RepoEnvFileWrite | undefined {
+}
+
+function projectEnvRoot(params: ProjectEnvLocation) {
   const candidateRoot = params.source?.kind === 'repo'
     ? findRepoRoot(params.source.path)
     : findRepoRoot();
@@ -397,25 +396,24 @@ function ensureProjectLocalEnv(params: {
       return undefined;
     }
   }
-  const specRequirements = params.spec ? specLocalEnvRequirements(params.spec) : [];
+  return root;
+}
+
+function ensureProjectLocalEnv(params: ProjectEnvLocation & {
+  spec: ProjectSpec;
+  connectionBlocks: ConnectionBlock[];
+}): RepoEnvFileWrite | undefined {
+  const root = projectEnvRoot(params);
+  if (!root) return;
+  const specRequirements = specLocalEnvRequirements(params.spec);
   const connectionRequirements = [
-    ...connectionLocalEnvInputs(params.connectionBlocks ?? []).map((input): LocalEnvRequirement => ({
+    ...connectionLocalEnvInputs(params.connectionBlocks).map((input): LocalEnvRequirement => ({
       key: input.envKey,
       comment: `${input.comment}; add the value locally, then reference this key with hv_connections.`,
     })),
   ];
   const requirements = [...specRequirements, ...connectionRequirements];
-  if (requirements.length === 0 && !params.verifyRepoSafety) return undefined;
-  const environmentRequirements = params.spec && params.environmentName
-    ? specLocalEnvRequirements(params.spec, params.environmentName)
-    : [];
-  const environmentLocalEnv = params.spec
-    && params.environmentName
-    && Object.prototype.hasOwnProperty.call(params.spec.environments, params.environmentName)
-    ? ensureRepoEnvironmentLocalEnv(root, params.environmentName, environmentRequirements)
-    : undefined;
-  const baseLocalEnv = ensureRepoLocalEnv(root, requirements);
-  return mergeLocalEnvWrites(environmentLocalEnv, baseLocalEnv);
+  return requirements.length ? ensureRepoLocalEnv(root, requirements) : undefined;
 }
 
 export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContext): void {
@@ -730,13 +728,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       scope: z.enum(['full', 'repository', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Default full. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
-      envFile: z.string().optional().describe('Local .env file to consider as deploy input. The default .env.<env> target is prepared for every declared environment; when loading is enabled, policy-selected portable values are synced from repo .env without overwriting target values. Loaded values are encrypted in the stored plan and never returned.'),
+      envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Planning leaves both files unchanged. Loaded values are encrypted in the stored plan and never returned.'),
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input and base-value syncing; the private .env.<env> scaffold is still prepared. Ignored for repository-only plans, which never load deploy env files.'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database\'s final snapshot (or, for an environment already torn down, plan deleting just that snapshot). Default keeps it so the data can be restored.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
     },
     wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, deleteFinalSnapshot }) => {
-      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: scope === 'backups' });
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
         return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }
@@ -951,20 +949,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const currentSpec = currentSpecResult?.spec;
       const plannedEnvironment = routingEnvironment;
       if (currentSpec && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery) validateInstalledProviders(currentSpec, plannedEnvironment);
-      // Local dotenv preparation is part of the hv_plan contract. Establish
-      // its git-safety and filesystem boundary before PlanService persists an
-      // executable plan, so an unsafe tracked .env cannot leave an undisclosed
-      // authorization record behind.
-      const preparedLocalEnv = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups'
-        ? ensureProjectLocalEnv({
-          source: currentSpecResult?.source,
-          projectName: project.name,
-          projectGitRemoteUrl: project.gitRemoteUrl,
-          ...(scope === 'retained-cleanup' ? {} : { spec: currentSpec }),
-          ...(scope === 'retained-cleanup' ? {} : { environmentName: plannedEnvironment }),
-          verifyRepoSafety: true,
-        })
+      const envRoot = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups'
+        ? projectEnvRoot({ source: currentSpecResult?.source, projectName: project.name, projectGitRemoteUrl: project.gitRemoteUrl })
         : undefined;
+      if (envRoot) preflightRepoEnvFiles(envRoot, scope === 'retained-cleanup' ? ['.env'] : ['.env', `.env.${plannedEnvironment}`]);
       const result = await planService.plan(project, plannedEnvironment, {
         ...(scope ? { scope } : {}),
         ...(credential ? { credential } : {}),
@@ -1028,39 +1016,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           connectionAfter: 'Do not run hv_apply until these connections verify; then re-run hv_plan and hv_apply.',
           connectionNext: ['hv_connections', 'hv_plan'] })
         : undefined;
-      let localEnv: RepoEnvFileWrite | undefined;
-      try {
-        localEnv = repositoryOnly || scope === 'secrets' || scope === 'credentials' ? undefined : mergeLocalEnvWrites(
-          preparedLocalEnv,
-          ensureProjectLocalEnv({
-            source: currentSpecResult?.source,
-            projectName: project.name,
-            projectGitRemoteUrl: project.gitRemoteUrl,
-            spec: currentSpec,
-            environmentName: result.environmentName,
-            connectionBlocks: [...hardBlocked, ...actionScopedBlocked],
-          })
-        );
-      } catch (error) {
-        // The safety preflight above makes this a narrow race (for example,
-        // the checkout changed while provider observation was running). Keep
-        // the already-persisted authorization visible and explicitly unusable
-        // instead of returning an error that hides the plan id.
-        return commandError(
-          'INTERNAL',
-          `Plan "${result.planRunId}" was saved, but Hypervibe could not finish preparing the local .env file: ${error instanceof Error ? error.message : String(error)}`,
-          {
-            details: {
-              planId: result.planRunId,
-              environment: result.environmentName,
-              scope: result.scope,
-              persisted: true,
-            },
-            hint: 'Do not apply this plan. Fix the local .env tracking or filesystem problem, then rerun hv_plan to create a fresh disclosed plan.',
-            next: ['hv_plan'],
-          }
-        );
-      }
       const actionScopedWarnings = [
         ...connectBeforeApply.map((entry) =>
           `${entry.reason} Connect this provider before applying the plan.`
@@ -1069,12 +1024,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           `${entry.reason} This blocks only the related action; independent service and CI actions can still be applied from this plan.`
         ),
       ];
-      const delegatedSecretRefs = localEnv && result.inputRequired.length > 0
-        ? Object.fromEntries(result.inputRequired.map((entry) => [
-          entry.key,
-          `dotenv:${localEnv.path}#${entry.key}`,
-        ]))
-        : undefined;
       const credentialRequirements = currentSpec
         ? eligibleCredentialRequirements(currentSpec, result.environmentName, result.inputRequired, Object.keys(secretRefs ?? {}))
         : [];
@@ -1098,9 +1047,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           after: 'Then re-run hv_plan and hv_apply. GitHub Actions push-to-deploy cannot converge until these credentials are available.',
         });
       } else if (result.inputRequired.length > 0) {
-        hint = delegatedSecretRefs
-          ? `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. Hypervibe prepared ${localEnv!.path}; if values are available there, re-run hv_plan with secretRefs=${JSON.stringify(delegatedSecretRefs)}. Do not paste raw values into chat.`
-          : `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. If values are already available here, re-run hv_plan with secretRefs mapping each key to env:, dotenv:, file:, or a secret-manager reference. Otherwise confirm who supplies these inputs. Do not paste raw values into chat.`;
+        hint = `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. If values are already available here, re-run hv_plan with secretRefs mapping each key to env:, dotenv:, file:, or a secret-manager reference. Otherwise confirm who supplies these inputs. Do not paste raw values into chat.`;
+        if (envRoot) {
+          const existing = path.join(envRoot, `.env.${plannedEnvironment}`);
+          if (existsSync(existing)) {
+            const refs = Object.fromEntries(result.inputRequired.map(({ key }) => [key, `dotenv:${existing}#${key}`]));
+            hint += ` For values already in ${existing}, use secretRefs=${JSON.stringify(refs)}.`;
+          }
+        }
         hint += hostedCredentialHint;
       } else if (pending.length === 0) {
         hint = repositoryOnly
@@ -1158,7 +1112,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : {}),
           specRevision: result.specRevision,
           specSource: result.specSource ?? { kind: 'local' },
-          ...(localEnv ? { localEnv } : {}),
           verified: result.verified,
           summary: summarizeActions(result.actions),
           totalActionCount: result.actions.length,
@@ -1187,9 +1140,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ? {
               agentInstruction: {
                 action: 'ask_user' as const,
-                message: (delegatedSecretRefs
-                  ? `Stop before apply. Hypervibe prepared ${localEnv!.path}; use the disclosed dotenv secretRefs only for values already available there. Otherwise confirm who should supply the inputs; never ask for values in chat.`
-                  : 'Stop before apply. Use a safe local secretRef when the value is available here; otherwise confirm who should supply the inputs without asking for values in chat.') + hostedCredentialHint,
+                message: 'Stop before apply. Use a safe local secretRef when the value is available here; otherwise confirm who should supply the inputs without asking for values in chat.' + hostedCredentialHint,
               },
             }
             : {}),

@@ -15,7 +15,7 @@ import type { EnvironmentSpec } from './spec.schema.js';
 import type { Project } from '../entities/project.entity.js';
 import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity, repoSpecEnabled } from './repo-spec-file.js';
 import { withStorageInstanceScopes } from '../services/storage-instance-identity.js';
-import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
+import { checkoutPreview, primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import { parseServiceVolumeBindings } from '../services/service-volume.service.js';
 import type { ServiceVolumeComponentBinding } from '../ports/service-volume.port.js';
 import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
@@ -644,7 +644,7 @@ export function publicPlatformBindings(environment: Environment, backups: Enviro
 
 export function writeRepoBindingsForEnvironment(project: Project, environment: Environment, startDir = primaryWorkspaceDirectory(),
   loadComponents?: () => Component[]): string | null {
-  if (!repoSpecEnabled()) {
+  if (checkoutPreview.getStore() || !repoSpecEnabled()) {
     return null;
   }
   const root = findRepoRoot(startDir);

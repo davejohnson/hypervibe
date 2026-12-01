@@ -1,3 +1,4 @@
+import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
 import { z } from 'zod';
@@ -148,9 +149,11 @@ export class CommandRegistry implements CommandRegistrar {
     // arguments disappear before a handler could report them. Keep the
     // canonical application boundary strict so every adapter rejects typos.
     const inputSchema = z.object(inputShape).strict();
-    const execute = async (input: Record<string, unknown>) => addConfirmationMetadata(
+    const runHandler = async (input: Record<string, unknown>) => addConfirmationMetadata(
       name, inputShape, redactCommandEnvelope(await handler(input as z.infer<z.ZodObject<Args>>))
     );
+    const execute = (input: Record<string, unknown>) => name === 'hv_plan'
+      ? checkoutPreview.run(true, () => runHandler(input)) : runHandler(input);
     const context = this.context;
     this.definitions.set(name, {
       id: name,

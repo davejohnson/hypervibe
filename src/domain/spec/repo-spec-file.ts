@@ -12,6 +12,7 @@ import {
   ensureCommentedEnvFile,
   ensureRepoEnvTemplate,
   ensureRepoEnvFilesIgnored,
+  preflightRepoEnvFiles,
   ensureRepoEnvironmentLocalEnv,
   specLocalEnvRequirements,
   type RepoEnvFileWrite,
@@ -36,7 +37,7 @@ export interface RepoSpecWrite {
 export interface RepoSpecWritePreflight {
   root: string;
   project: string;
-  gitignore: { path: string; updated: boolean };
+  protectedEnvFiles: string[];
 }
 
 const HYPERVIBE_DIR = '.hypervibe';
@@ -149,11 +150,9 @@ export function preflightRepoSpecWrite(
     return null;
   }
 
-  return {
-    root,
-    project: spec.project,
-    gitignore: ensureRepoEnvFilesIgnored(root, ['.env', ...Object.keys(spec.environments).map((name) => `.env.${name}`)]),
-  };
+  const protectedEnvFiles = ['.env', ...Object.keys(spec.environments).map(name => `.env.${name}`)];
+  preflightRepoEnvFiles(root, protectedEnvFiles);
+  return { root, project: spec.project, protectedEnvFiles };
 }
 
 export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSpecFile | null {
@@ -206,6 +205,7 @@ export function writePreflightedRepoSpecFile(
   // of truth. A failed local/template write may leave only safe, value-free
   // placeholder additions behind; it must not publish a spec that the revision
   // journal never records.
+  const gitignore = ensureRepoEnvFilesIgnored(preflight.root, preflight.protectedEnvFiles);
   const requirements = specLocalEnvRequirements(spec);
   const localEnv = ensureCommentedEnvFile(path.join(preflight.root, '.env'), requirements, {
     activateEmptyCommentedAssignments: true,
@@ -238,8 +238,8 @@ export function writePreflightedRepoSpecFile(
     environmentEnvFiles,
     localEnv: {
       ...localEnv,
-      gitignorePath: preflight.gitignore.path,
-      gitignoreUpdated: preflight.gitignore.updated,
+      gitignorePath: gitignore.path,
+      gitignoreUpdated: gitignore.updated,
     },
   };
 }
