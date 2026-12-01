@@ -52,6 +52,7 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
     if (database.placement === 'dedicated') {
       database.size ??= newCloudSqlSettings.size;
       database.deletionProtection ??= newCloudSqlSettings.deletionProtection;
+      database.appAccess ??= newCloudSqlSettings.appAccess;
     }
   }
 

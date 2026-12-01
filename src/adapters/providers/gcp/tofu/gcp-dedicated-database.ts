@@ -24,6 +24,8 @@ export interface GcpCloudSqlInput {
   transactionLogDays?: number;
   /** Keep native automated backups enabled on this instance, including after creation. */
   automatedBackups?: true;
+  /** The engine owns a separate setup login for this scoped installation. */
+  setupLogin?: boolean;
   /** PostgreSQL major version (default 16). */
   majorVersion?: number;
   /**
@@ -33,6 +35,9 @@ export interface GcpCloudSqlInput {
    */
   wireServices: boolean;
 }
+
+export const GCP_DATABASE_SETUP_ADDRESS = 'google_sql_user.app_setup';
+export const GCP_DATABASE_SETUP_LOGIN = 'hv_app_setup';
 
 export const DATABASE_ENGINE_ADDRESSES = ['google_sql_database_instance.db', 'google_sql_database.app', 'google_sql_user.worker_waker'] as const;
 
@@ -130,9 +135,17 @@ export function dedicatedDatabase(params: {
       // Deleting the instance removes its databases; dropping one first fails while connections exist.
       deletion_policy: 'ABANDON',
     } };
+    if (params.database.setupLogin) {
+      sql.google_sql_user = { app_setup: {
+        name: GCP_DATABASE_SETUP_LOGIN, project: params.projectId, instance: params.database.instanceName,
+        type: 'BUILT_IN', depends_on: ['google_sql_database_instance.db'],
+        // This user administers the non-login owner. Removing the instance removes both together.
+        deletion_policy: 'ABANDON',
+      } };
+    }
     if (onDemand) {
       if (!params.workerLoginEmail) throw new Error('On-demand workers require the runtime identity.');
-      sql.google_sql_user = { worker_waker: {
+      sql.google_sql_user = { ...sql.google_sql_user, worker_waker: {
         name: iamDatabaseUser(params.workerLoginEmail),
         project: params.projectId,
         instance: '${google_sql_database_instance.db.name}',
@@ -147,6 +160,7 @@ export function dedicatedDatabase(params: {
   if (params.database || params.retired) {
     for (const address of DATABASE_ENGINE_ADDRESSES) mappings[address] = databaseMapping;
   }
+  if (params.database?.setupLogin || params.retired) mappings[GCP_DATABASE_SETUP_ADDRESS] = databaseMapping;
   return { resource: sql, mappings };
 }
 
@@ -195,4 +209,53 @@ export function reviewDedicatedBackupPlan(shown: unknown, instanceName: string, 
     return { blocked: `The provider's plan did not confirm that automated backups would be enabled on Cloud SQL instance ${instanceName}. Check the instance's backup policy and run hv_plan again.` };
   }
   return { instance: change.before === null ? 'create' : 'existing' };
+}
+
+interface SetupScope { projectId: string; instanceName: string }
+
+function matchesSetupScope(value: unknown, scope: SetupScope): boolean {
+  const user = value as Record<string, unknown> | null;
+  return user?.name === GCP_DATABASE_SETUP_LOGIN && user.project === scope.projectId && user.instance === scope.instanceName
+    && user.type === 'BUILT_IN' && (user.host === undefined || user.host === '' || user.host === null);
+}
+
+/** The pinned Google provider refreshes PostgreSQL user IDs as name//instance (PostgreSQL users have no host). */
+export function matchesDedicatedSetupLogin(value: unknown, scope: SetupScope): boolean {
+  return matchesSetupScope(value, scope)
+    && (value as Record<string, unknown>).id === GCP_DATABASE_SETUP_LOGIN + '//' + scope.instanceName;
+}
+
+/** The exact native login may be newly created or retained. Importing, replacing or updating it is outside this authorization. */
+export function reviewDedicatedSetupLogin(shown: unknown, scope: SetupScope): 'create' | 'present' | undefined {
+  type Row = { address?: string; mode?: string; type?: string; tainted?: boolean; deposed?: unknown; change?: { before?: unknown; after?: unknown; actions?: string[]; importing?: unknown } };
+  const rows = (shown as { resource_changes?: Row[] } | null)?.resource_changes;
+  if (!Array.isArray(rows)) return undefined;
+  const found = rows.filter(row => row.address === GCP_DATABASE_SETUP_ADDRESS);
+  if (found.length !== 1 || found[0]?.deposed || found[0]?.tainted || found[0]?.mode !== 'managed' || found[0]?.type !== 'google_sql_user') return undefined;
+  const change = found[0]?.change;
+  if (!change || change.importing || change.actions?.length !== 1 || !matchesSetupScope(change.after, scope)) return undefined;
+  if (change.actions[0] === 'create' && change.before === null) return 'create';
+  if (change.actions[0] === 'no-op' && matchesDedicatedSetupLogin(change.before, scope) && matchesDedicatedSetupLogin(change.after, scope)) return 'present';
+  return undefined;
+}
+
+/** The Cloud SQL instance which will host a privileged setup login must also belong to the reviewed environment. */
+export function reviewDedicatedSetupInstance(shown: unknown, scope: SetupScope & { region: string; environmentId: string }): 'create' | 'present' | undefined {
+  type Row = { address?: string; mode?: string; type?: string; deposed?: unknown; tainted?: boolean; change?: {
+    actions?: string[]; before?: PlannedInstance | null; after?: PlannedInstance | null; importing?: { id?: string };
+  } };
+  const rows = (shown as { resource_changes?: Row[] } | null)?.resource_changes;
+  if (!Array.isArray(rows)) return undefined;
+  const found = rows.filter(row => row.address === 'google_sql_database_instance.db');
+  if (found.length !== 1 || found[0]?.mode !== 'managed' || found[0]?.type !== 'google_sql_database_instance' || found[0]?.deposed || found[0]?.tainted) return undefined;
+  const change = found[0].change;
+  const scoped = (value?: PlannedInstance | null) => value?.name === scope.instanceName && value.project === scope.projectId && value.region === scope.region
+    && /^POSTGRES_\d+$/.test(value.database_version ?? '') && gcpDedicatedDatabaseOwner(value.settings?.[0]?.user_labels, scope.environmentId);
+  if (!change || change.actions?.length !== 1 || !scoped(change.after)) return undefined;
+  if (change.actions[0] === 'create') return change.before === null && !change.importing ? 'create' : undefined;
+  const native = (value?: PlannedInstance | null) => scoped(value) && value?.id === scope.instanceName && value.instance_type === 'CLOUD_SQL_INSTANCE'
+    && value.connection_name === [scope.projectId, scope.region, scope.instanceName].join(':');
+  if (!native(change.before) || !native(change.after)) return undefined;
+  if (change.importing && (change.actions[0] !== 'no-op' || change.importing.id !== 'projects/' + scope.projectId + '/instances/' + scope.instanceName)) return undefined;
+  return change.actions[0] === 'no-op' || change.actions[0] === 'update' ? 'present' : undefined;
 }

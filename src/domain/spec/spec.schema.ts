@@ -309,6 +309,8 @@ export const databaseSpecSchema = z.object({
   freshInitialization: databaseFreshInitializationIntentSchema.optional(),
   /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
   passwordGeneration: z.number().int().positive().optional(),
+  /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
+  appAccess: z.literal('database-only').optional(),
   /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
   version: z.number().int().min(13).max(18).optional(),
   /**
@@ -1797,6 +1799,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
   }
   const restore = environment.database?.restoreCopy;
+  if (environment.database?.appAccess && (environment.hosting.provider !== 'cloudrun'
+    || environment.database.provider !== 'cloudsql' || environment.database.placement === 'app')) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'appAccess'],
+      message: 'database.appAccess applies only to a dedicated Cloud SQL database. Remove this field when using a shared server or another provider.' });
+  }
   if (restore && (environment.hosting.provider === 'railway' ||
     environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
     ('backupRunId' in restore && environment.hosting.provider !== 'cloudrun'))) {

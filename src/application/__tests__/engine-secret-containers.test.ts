@@ -21,6 +21,8 @@ import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { buildCloudRunConfiguration, secretEngineKey } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { GCP_DATABASE_SETUP_ADDRESS, GCP_DATABASE_SETUP_LOGIN } from '../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
+import { WORKER_WAKE_PREPARE_ADDON } from '../../domain/services/cloud-prepare.js';
 
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(path.join(tmpdir(), 'hv-engine-secrets-')); SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate(); });
@@ -53,6 +55,80 @@ function engineFixture(perSecret = false) {
 }
 
 describe('engine-owned Secret Manager containers', () => {
+  it('reviews the fresh setup login, requires its exact engine-owned state before use, and skips it on an existing permission upgrade', async () => {
+    const { ctx, project, environment, labels } = engineFixture();
+    const instance = 'hv-staging-db-example';
+    const id = 'hv-staging-database-url';
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { staging: {
+      hosting: { provider: 'cloudrun' }, database: { appAccess: 'database-only' },
+      services: { worker: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } },
+    } } });
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { kind: 'opentofu', database: { instanceName: instance } } });
+    ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: { ...WORKER_WAKE_PREPARE_ADDON, preparedAt: '2026-05-01', version: 'gcp-cloudrun-v2' } } }));
+    let version = false;
+    let recordedSetup = false;
+    let retainedInState = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') throw new Error('A database or credential change reached Google');
+      if (url.includes('artifactregistry.googleapis.com')) return Response.json({ name: 'projects/demo-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' });
+      if (url.includes('/secrets?')) return Response.json({ secrets: [] });
+      if (url.endsWith('/secrets/' + id)) return Response.json({ labels: { ...labels,
+        ...(version ? { 'hv-db-instance': instance, 'hv-db-login': 'app_b', 'hv-db-generation': '2' } : {}),
+        ...(recordedSetup ? { 'hv-db-access': 'database-only', 'hv-db-setup': 'managed' } : {}) } });
+      if (version && url.endsWith('/secrets/' + id + '/versions/latest')) return Response.json({ state: 'ENABLED', name: 'projects/demo-project/secrets/' + id + '/versions/3' });
+      return new Response(null, { status: 404 });
+    }));
+    const values = { id: GCP_DATABASE_SETUP_LOGIN + '//' + instance, project: 'demo-project', instance, name: GCP_DATABASE_SETUP_LOGIN, type: 'BUILT_IN' };
+    const row = { address: GCP_DATABASE_SETUP_ADDRESS, mode: 'managed', type: 'google_sql_user',
+      change: { before: values, after: values, actions: ['no-op'] } };
+    const source = { name: instance, id: instance, project: 'demo-project', region: 'us-central1', instance_type: 'CLOUD_SQL_INSTANCE',
+      connection_name: 'demo-project:us-central1:' + instance, database_version: 'POSTGRES_16', settings: [{ user_labels: labels }] };
+    const dbRow = { address: 'google_sql_database_instance.db', mode: 'managed', type: 'google_sql_database_instance',
+      change: { before: source, after: source, actions: ['no-op'] } };
+    const rendered: boolean[] = [];
+    const segment = { id: 'engine-segment', engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { google: '8.9.0' } };
+    vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(async request => {
+      const managed = Boolean(request.configuration.resources[GCP_DATABASE_SETUP_ADDRESS]);
+      rendered.push(managed);
+      expect(request.configuration.files['cloudsql.tf.json']).toMatchObject({ resource: { google_sql_user: {
+        worker_waker: { name: 'runtime@demo-project.iam', type: 'CLOUD_IAM_SERVICE_ACCOUNT' },
+      } } });
+      const removing = { ...row, change: { before: values, after: null, actions: ['delete'] } };
+      const changes = managed ? [row, dbRow] : retainedInState ? [removing, dbRow] : [dbRow];
+      if (!request.verifyPlannedChanges?.({ resource_changes: changes })) return { ok: false, stage: 'plan review', error: 'private plan rejected' };
+      return { ok: true, segmentId: segment.id, segment, planFile: '/not-executed', blockers: [], unmanagedDeletes: [], actions: [] };
+    });
+    const params = { project, spec, specRevision: 1, environmentName: 'staging' };
+    const fresh = await planInfrastructureEngine(ctx, params);
+    if ('blocked' in fresh) throw new Error(fresh.blocked.join(' '));
+    expect(fresh.actions).toContainEqual(expect.objectContaining({ metadata: expect.objectContaining({ mode: 'initialize', setupLogin: true, workerIamUser: 'runtime@demo-project.iam' }) }));
+    expect(fresh.actions).toContainEqual(expect.objectContaining({ id: 'worker-wake-grant:postgres', dependsOn: ['database-credential:postgres'],
+      metadata: expect.objectContaining({ appAccess: 'database-only', region: 'us-central1', labels, iamUser: 'runtime@demo-project.iam' }) }));
+    const staleUser = { ...row, values: { ...values, project: 'another-project' } };
+    vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async request =>
+      ({ ok: true, present: true, value: request.project({ values: { root_module: { resources: [staleUser] } } }) }));
+    const applied = await infrastructure.applyInfrastructureEngine(ctx, { ...params, planId: fresh.planRunId, confirmActions: fresh.confirmActions });
+    expect(applied).toMatchObject({ kind: 'executed', result: { success: false,
+      receipts: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('setup login') })]) } });
+    version = true;
+    const existing = await planInfrastructureEngine(ctx, params);
+    if ('blocked' in existing) throw new Error(existing.blocked.join(' '));
+    expect(existing.actions).toContainEqual(expect.objectContaining({ id: 'database-access:postgres', requiresConfirm: true }));
+    expect(existing.actions).toContainEqual(expect.objectContaining({ id: 'worker-wake-grant:postgres', dependsOn: ['database-access:postgres'] }));
+    delete spec.environments.staging!.database!.appAccess;
+    recordedSetup = true;
+    const unchanged = await planInfrastructureEngine(ctx, params);
+    if ('blocked' in unchanged) throw new Error(unchanged.blocked.join(' '));
+    expect(unchanged.actions.some(action => action.metadata?.operation === 'gcpDatabaseCredentialEnsure')).toBe(false);
+    // During a move, the connection secret may already describe its destination. Engine ownership survives this.
+    recordedSetup = false;
+    retainedInState = true;
+    const preserved = await planInfrastructureEngine(ctx, params);
+    if ('blocked' in preserved) throw new Error(preserved.blocked.join(' '));
+    expect(preserved.actions.some(action => action.metadata?.operation === 'gcpDatabaseCredentialEnsure')).toBe(false);
+    expect(rendered).toEqual([true, false, true, false, true]);
+  });
+
   it('never creates a missing container while writing a value', async () => {
     const { labels } = owned();
     const writes: string[] = [];

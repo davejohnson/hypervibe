@@ -2,7 +2,7 @@ import type { EnvironmentSpec, ProjectSpec } from './spec.schema.js';
 import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js';
 
 /** Applied on a new declaration, independently of the environment's name. */
-export const newCloudSqlSettings = { placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true } as const;
+export const newCloudSqlSettings = { placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only' } as const;
 export const sharedCloudSqlMajor = 16;
 export const sharedPostgresMajor = 17;
 export const sharedDatabaseServerDefaults = {

@@ -67,6 +67,14 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
   // A database made on the app's existing shared server is a create the person must see, yet it starts no new charge:
   // the server is the billable thing, and its own create is marked so. Only that exact step is exempt.
   const sharedStep = action.metadata?.operation === 'gcpSharedDatabase' ? String(action.metadata.step) : undefined;
+  const restrictDatabase = action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'restrict';
+  if (restrictDatabase || action.id === 'database-access:postgres') {
+    if (!restrictDatabase || action.id !== 'database-access:postgres' || action.type !== 'update' || action.requiresConfirm !== true
+      || !action.verified || action.resource.kind !== 'database' || action.resource.name !== 'postgres' || action.resource.provider !== 'gcp'
+      || action.metadata?.appAccess !== 'database-only' || action.metadata.engineSegment !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'Changing existing app database permissions requires its exact confirmed database access action.' });
+    }
+  }
   const onExistingSharedServer = action.resource.kind === 'database' && sharedStep === 'allocate' && action.metadata?.engineSegment === undefined;
   if (sharedStep !== undefined) {
     // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
