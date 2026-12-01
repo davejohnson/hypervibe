@@ -55,6 +55,51 @@ function engineFixture(perSecret = false) {
 }
 
 describe('engine-owned Secret Manager containers', () => {
+  it('maps a retiring setup login only for the database that owns its refreshed state', async () => {
+    const { ctx, project, environment, labels } = engineFixture();
+    const instance = 'hv-staging-db-example';
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { staging: { hosting: { provider: 'cloudrun' } } } });
+    const params = { project, spec, specRevision: 1, environmentName: 'staging' };
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { kind: 'opentofu', database: { instanceName: instance } } });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') throw new Error('The plan attempted to write to Google');
+      if (url.includes('artifactregistry.googleapis.com')) return Response.json({ name: 'projects/demo-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' });
+      if (url.includes('/secrets?')) return Response.json({ secrets: [] });
+      if (url.endsWith('/instances/' + instance)) return Response.json({ settings: { deletionProtectionEnabled: false, userLabels: labels } });
+      return new Response(null, { status: 404 });
+    }));
+    const setup = { name: GCP_DATABASE_SETUP_LOGIN, type: 'BUILT_IN', project: 'demo-project', instance, id: GCP_DATABASE_SETUP_LOGIN + '//' + instance };
+    const rows = () => ({ resource_changes: [
+      { address: GCP_DATABASE_SETUP_ADDRESS, type: 'google_sql_user', mode: 'managed', change: { actions: ['delete'], before: setup, after: null } },
+      { address: 'google_sql_database_instance.db', type: 'google_sql_database_instance', mode: 'managed', change: { actions: ['delete'], before: { name: instance }, after: null } },
+    ] });
+    const mapped: boolean[] = [];
+    vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(async ({ configuration, planId, verifyPlannedChanges }) => {
+      const shown = rows();
+      mapped.push(Boolean(configuration.resources[GCP_DATABASE_SETUP_ADDRESS]));
+      if (!verifyPlannedChanges?.(shown)) return { ok: false, stage: 'plan review', error: 'private plan rejected' };
+      const segment = { id: 'opentofu:' + planId, engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { google: '8.9.0' } };
+      return { ok: true, segment, segmentId: segment.id, planFile: 'synthetic', ...translateEnginePlan({
+        provider: 'gcp', parsed: parseEnginePlan(JSON.stringify(shown)), configuration, segment,
+      }) };
+    });
+    const planned = await planInfrastructureEngine(ctx, params);
+    if ('blocked' in planned) throw new Error(planned.blocked.join(' '));
+    expect(mapped).toEqual([false, true]);
+    expect(planned.actions).toContainEqual(expect.objectContaining({ id: 'database:postgres', type: 'destroy', requiresConfirm: true }));
+    setup.project = 'other-project';
+    const foreign = await planInfrastructureEngine(ctx, params);
+    expect(foreign).toMatchObject({ blocked: [expect.stringContaining('could not verify')] });
+    expect(mapped).toEqual([false, true, false]);
+    const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async request => {
+      expect(request.verifySavedPlan?.(rows())).toBe(false);
+      return { outcomes: Object.fromEntries(request.approvedAddresses.map(address => [address, 'not_started' as const])), diagnostics: ['private plan rejected'] };
+    });
+    const applied = await infrastructure.applyInfrastructureEngine(ctx, { ...params, planId: planned.planRunId, confirmActions: planned.confirmActions });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(applied).toMatchObject({ kind: 'executed', result: { success: false } });
+  });
+
   it('reviews the fresh setup login, requires its exact engine-owned state before use, and skips it on an existing permission upgrade', async () => {
     const { ctx, project, environment, labels } = engineFixture();
     const instance = 'hv-staging-db-example';

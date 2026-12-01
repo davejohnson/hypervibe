@@ -32,7 +32,7 @@ const metadata = { mode: 'restrict', appAccess: 'database-only', gcpProjectId: p
 const run = (overrides = {}) => executeDatabaseCredential('token', {}, { metadata: { ...metadata, ...overrides } } as unknown as PlanAction);
 const secret = { state: 'present' as const, value: { labels, latestVersion: '3', hasEnabledVersion: true } };
 const instance = { name: database, project, region: 'us-central1', instanceType: 'CLOUD_SQL_INSTANCE', databaseVersion: 'POSTGRES_16', state: 'RUNNABLE',
-  connectionName: project + ':us-central1: ' + database, settings: {userLabels: metadata.labels} };
+  connectionName: `${project}:us-central1:${database}`, settings: {userLabels: metadata.labels} };
 const reply = (data: unknown) => new Response(JSON.stringify(data));
 
 describe('apply the reviewed Cloud SQL permission change', () => {

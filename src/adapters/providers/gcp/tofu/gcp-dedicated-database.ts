@@ -69,7 +69,7 @@ export function dedicatedDatabase(params: {
   database?: GcpCloudSqlInput;
   adoptInstance?: string;
   /** A database this environment previously created that is no longer desired. */
-  retired?: boolean;
+  retired?: boolean | 'with-setup-login';
   /** Set when an on-demand worker counts pending work: the runtime identity that gets a read-only login ('' when unknown). */
   workerLoginEmail?: string;
 }): { resource: Record<string, Record<string, unknown>>; mappings: Record<string, EngineResourceMapping> } {
@@ -163,7 +163,7 @@ export function dedicatedDatabase(params: {
   if (params.database || params.retired) {
     for (const address of DATABASE_ENGINE_ADDRESSES) mappings[address] = databaseMapping;
   }
-  if (params.database?.setupLogin || params.retired) mappings[GCP_DATABASE_SETUP_ADDRESS] = databaseMapping;
+  if (params.database?.setupLogin || params.retired === 'with-setup-login') mappings[GCP_DATABASE_SETUP_ADDRESS] = databaseMapping;
   return { resource: sql, mappings };
 }
 

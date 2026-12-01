@@ -1268,8 +1268,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (move?.workloads) secretVersions[ENGINE_DATABASE_URL_KEY] = move.workloads.secretVersion;
   const databaseCredentialReady = placed ? placed.credential.ready : move?.workloads ? true : databaseCredential.ready;
   const ownDatabaseDesired = Boolean(databaseSpec && !placed && move?.ownServer !== 'remove');
+  const retiringDatabase = Boolean((!databaseSpec && boundDatabase) || move?.ownServer === 'remove');
   const needsInitialSetup = !move && !databaseCredential.ready && !databaseCredential.login && !databaseCredential.latestVersion && databaseSpec?.appAccess === 'database-only';
   let setupLogin = ownDatabaseDesired && Boolean(databaseCredential.setupLogin || needsInitialSetup);
+  let retireSetupLogin = false;
   const setupScope = { projectId: context.gcpProjectId, region: context.region, environmentId: context.environment.id, instanceName };
   // Cache: OpenTofu owns the Redis instance; Hypervibe publishes REDIS_URL from Google's generated AUTH string.
   const cacheSpec = environmentSpec!.cache;
@@ -1485,7 +1487,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       retainedBackups: databaseShape.retainedBackups, transactionLogDays: databaseShape.transactionLogDays,
       ...(dedicatedAutomatedBackups ? { automatedBackups: true } : {}),
       ...(databaseSpec.version ? { majorVersion: databaseSpec.version } : {}) } } : {}),
-    ...((!databaseSpec && engineBinding.database && !placed) || move?.ownServer === 'remove' ? { retiredDatabase: true } : {}),
+    ...(retiringDatabase ? { retiredDatabase: retireSetupLogin ? 'with-setup-login' : true } as const : {}),
     ...(cacheSpec ? { cache: {
       instanceName: cacheInstanceName, tier: (cacheSpec.tier === 'STANDARD_HA' ? 'STANDARD_HA' : 'BASIC') as 'BASIC' | 'STANDARD_HA',
       memorySizeGb: Math.max(1, parseInt(cacheSpec.size ?? '1', 10) || 1),
@@ -1534,11 +1536,16 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
             }
             checkCreatingInstance = instance === 'create';
           }
-        } else if (ownDatabaseDesired && (shown as { resource_changes?: { address?: string }[] }).resource_changes?.some(row => row.address === GCP_DATABASE_SETUP_ADDRESS)) {
-          // Preserve the owned setup login through a database move or an interrupted first credential publication.
-          restoreSetupLogin = retainedDatabaseSetupLogin(shown, setupScope);
-          databaseBlocker = 'The engine could not verify the previously managed database setup login. Check its saved state before changing database permissions.';
-          return false;
+        } else if ((shown as { resource_changes?: { address?: string }[] }).resource_changes?.some(row => row.address === GCP_DATABASE_SETUP_ADDRESS) || retireSetupLogin) {
+          if (!(ownDatabaseDesired || retiringDatabase) || !retainedDatabaseSetupLogin(shown, setupScope)) {
+            databaseBlocker = 'The engine could not verify the previously managed database setup login. Check its saved state before changing database permissions.';
+            return false;
+          }
+          if (!retireSetupLogin) {
+            // Replan with the exact state-owned login retained, or mapped for removal with its instance.
+            restoreSetupLogin = true;
+            return false;
+          }
         }
         if (dedicatedAutomatedBackups) {
           const review = reviewDedicatedBackupPlan(shown, instanceName, { projectId: context.gcpProjectId, region: context.region, environmentId: context.environment.id });
@@ -1552,7 +1559,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   });
   let planned = await planEnvironment();
   if (!planned.ok && restoreSetupLogin) {
-    setupLogin = true;
+    setupLogin = ownDatabaseDesired;
+    retireSetupLogin = retiringDatabase;
     planId = crypto.randomUUID();
     planned = await planEnvironment();
   }
@@ -1791,6 +1799,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
       ...(scopeWorkloads ? { scopeWorkloads } : {}),
       ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
+      ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
       observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
       ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
       ...(imageRepository ? { imageRepository } : {}),
@@ -1960,7 +1969,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; setupLogin?: 'create' | 'present'; databaseAliasImports?: string[];
+    teardown?: boolean; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2252,12 +2261,15 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const initializesLogin = document.actions.some(entry => entry.metadata?.operation === ENGINE_DATABASE_CREDENTIAL_OPERATION
         && entry.metadata.mode === 'initialize' && entry.metadata.setupLogin === true);
       const reviewSetup = reviewed.setupLogin && (addresses.includes(GCP_DATABASE_SETUP_ADDRESS) || initializesLogin);
+      const retireSetup = addresses.includes(GCP_DATABASE_SETUP_ADDRESS) && !reviewSetup;
       const outcome = await engine.apply({
         backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses,
-        ...(reviewSetup || recordWorkloads ? {
+        ...(reviewSetup || retireSetup || recordWorkloads ? {
           verifySavedPlan: (shown: unknown) => {
             if (recordWorkloads) changes = releaseWorkloadChanges(shown);
+            if (retireSetup) return Boolean(reviewed.retiredSetupLoginInstance && members.some(member => member.id === 'database:postgres' && member.type === 'destroy')
+              && retainedDatabaseSetupLogin(shown, { projectId: context.gcpProjectId, instanceName: reviewed.retiredSetupLoginInstance }));
             if (!reviewSetup) return true;
             if (!reviewedDatabase) return false;
             const scope = { projectId: context.gcpProjectId, instanceName: reviewedDatabase.instanceName, region: context.region, environmentId: context.environment.id };
