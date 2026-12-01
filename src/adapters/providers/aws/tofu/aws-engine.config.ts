@@ -22,6 +22,7 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  */
 export interface AwsEngineInput {
   customDomain?: AwsDomainInput;
+  customDomains?: AwsDomainInput[];
   recoveryCopy?: DatabaseRecoverySource & { environmentTag?: string };
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
@@ -355,6 +356,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   } };
   const configuration = { files, resources };
   if (input.customDomain) addAwsCustomDomain(configuration, input.customDomain);
+  for (const route of input.customDomains ?? []) addAwsCustomDomain(configuration, route);
   addAwsRecoveryCopy(configuration, input.recoveryCopy);
   return configuration;
 }

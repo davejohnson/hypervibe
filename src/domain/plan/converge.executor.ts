@@ -1,3 +1,4 @@
+import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
@@ -431,7 +432,7 @@ export const planRunDocumentSchema = z.object({
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
   const engineOperations = ['gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
-    'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop',
+    'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
   const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
   if (document.scope === 'project-engine-state') {
@@ -970,15 +971,25 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
   const domains = new Set<string>();
   for (const action of document.actions) {
     if (action.type === 'noop') continue;
-    if (action.resource.provider === 'aws' && (action.id === 'domain:certificate' || action.id === 'domain:distribution')) {
-      const { domainReview } = z.object({ domainReview: z.object({ intent: z.object({ domain: dnsHostnameSchema }), dns: dnsSpecSchema }) }).parse(document.engine);
-      const certificate = action.id === 'domain:certificate';
-      const address = certificate ? 'aws_acm_certificate.site' : 'aws_cloudfront_distribution.site';
-      const name = domainReview.intent.domain + (certificate ? ' HTTPS certificate' : ' CloudFront HTTPS route');
-      const segment = engineSegmentOf(action);
-      if (action.resource.kind !== 'domain' || action.resource.name !== name || segment?.addresses.length !== 1 || segment.addresses[0] !== address
-        || !dnsHostnameBelongsToZone(domainReview.intent.domain, domainReview.dns.zone.name)) throw new Error('Invalid AWS custom-domain claim.');
-      locks.add(dnsZoneLockKey(dnsZoneIdentity(domainReview.dns)));
+    const segment = engineSegmentOf(action);
+    const awsNativeDomain = segment?.addresses.some(address => /^(aws_acm_certificate|aws_cloudfront_distribution)\./.test(address));
+    if (awsNativeDomain || action.resource.provider === 'aws' && (action.resource.kind === 'domain' || action.id.startsWith('domain:'))) {
+      const claim = z.object({ intent: z.object({ domain: dnsHostnameSchema, additional: z.literal(true).optional() }), dns: dnsSpecSchema,
+        retire: z.boolean() });
+      const saved = z.object({ domainReview: claim.optional(), domainReviews: z.array(claim).optional(), planId: z.string() }).parse(document.engine);
+      const claims = saved.domainReviews ?? (saved.domainReview ? [saved.domainReview] : []);
+      if (saved.domainReviews && saved.domainReview || new Set(claims.map(review => review.intent.domain)).size !== claims.length ||
+        claims.filter(review => !review.intent.additional).length > 1) throw new Error('Conflicting AWS hostname claims.');
+      const forget = action.metadata?.operation === 'awsDomainForget';
+      const kind = action.id.startsWith('domain:certificate') ? 'certificate' : 'distribution';
+      const review = claims.find(({ intent }) => action.id === (forget ? 'aws-domain-forget:' + intent.domain : awsDomainResource(intent.domain, intent.additional, kind).actionId));
+      if (!review || action.resource.provider !== 'aws' || action.resource.kind !== 'domain' || !action.requiresConfirm ||
+        !dnsHostnameBelongsToZone(review.intent.domain, review.dns.zone.name)) throw new Error('Invalid AWS custom-domain claim.');
+      const expected = awsDomainResource(review.intent.domain, review.intent.additional, kind);
+      if (forget ? !review.retire || segment || action.type !== 'update' || action.resource.name !== review.intent.domain
+        : action.resource.name !== expected.name || segment?.id !== 'opentofu:' + saved.planId || segment.addresses.length !== 1 || segment.addresses[0] !== expected.address)
+        throw new Error('Invalid AWS custom-domain action.');
+      locks.add(dnsZoneLockKey(dnsZoneIdentity(review.dns)));
       continue;
     }
     const forget = action.metadata?.operation === 'gcpDomainForget';

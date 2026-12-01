@@ -81,7 +81,7 @@ it('reviews an existing exact traffic target and invalidates its alias approval 
 it('can continue an interrupted first apply from an owned ECS state row, and withholds the route until ACM issues the certificate', async () => {
   const { vi } = await import('vitest');
   const shared = await import('../engine-shared.js');
-  const { observeAwsDomainContext } = await import('../aws-engine-domain.js');
+  const { observeAwsDomainRoutes } = await import('../aws-engine-domain.js');
   const { ACMClient, ListTagsForCertificateCommand } = await import('@aws-sdk/client-acm');
   const { CloudFrontClient } = await import('@aws-sdk/client-cloudfront');
   const { ECSClient } = await import('@aws-sdk/client-ecs');
@@ -96,10 +96,13 @@ it('can continue an interrupted first apply from an owned ECS state row, and wit
       values:{service_arn:arn,tags_all:tags, ingress_paths:[{access_type:'PUBLIC',endpoint}]} },
   ] } } };
   let status = 'PENDING_VALIDATION';
-  const ctx = { auth:{}, environment:{id,platformBindings:{}},connection:{region:'eu-west-1', accountId:input.accountId},state:{},
+  const ctx = { auth:{}, prefix:'hv-example', environment:{id,platformBindings:{}},connection:{region:'eu-west-1', accountId:input.accountId},state:{},
     credentials:{accessKeyId:'test',secretAccessKey:'test',sessionToken:'test'} };
   const spec = projectSpecSchema.parse({ version:1, project:'example', environments:{ staging:environment } });
-  const check = () => observeAwsDomainContext(ctx as never,spec.environments.staging!);
+  const check = async () => {
+    const read = await observeAwsDomainRoutes(ctx as never, [{ intent: input.customDomain, dns: spec.environments.staging!.dns!, retire: false }]);
+    return 'blocked' in read ? read : read.domains.get(input.customDomain.domain)!;
+  };
   const opened = vi.spyOn(shared,'openTofuEngine').mockResolvedValue({ inspectState: async ({project}: {project:(doc:unknown)=>unknown}) =>
     ({ok:true,present:true,value:project(native)}) } as never);
   const acm = vi.spyOn(ACMClient.prototype,'send').mockImplementation(async command => command instanceof ListTagsForCertificateCommand
@@ -107,16 +110,50 @@ it('can continue an interrupted first apply from an owned ECS state row, and wit
     : {Certificate:{ CertificateArn:cert, Status:status, Type:'AMAZON_ISSUED', DomainName:'example.com', SubjectAlternativeNames:['example.com'],
       DomainValidationOptions:[{DomainName:'example.com',ValidationMethod:'DNS',ResourceRecord:{Name:'_a.example.com.',Type:'CNAME',Value:'_b.acm-validations.aws.'}}] }});
   const edge = vi.spyOn(CloudFrontClient.prototype,'send').mockResolvedValue({ DistributionList:{Quantity:0,IsTruncated:false} } as never);
-  const ecs = vi.spyOn(ECSClient.prototype,'send').mockResolvedValue({ service:{serviceArn:arn,status:{statusCode:'ACTIVE'},
+  let liveArn = arn;
+  const ecs = vi.spyOn(ECSClient.prototype,'send').mockImplementation(async () => ({ service:{serviceArn:liveArn,status:{statusCode:'ACTIVE'},
     createdAt:new Date('2026-01-01'),tags:Object.entries(tags).map(([key,value])=>({key,value})),
-    activeConfigurations:[{ingressPaths:[{endpoint,accessType:'PUBLIC'}]}]} } as never);
+    activeConfigurations:[{ingressPaths:[{endpoint,accessType:'PUBLIC'}]}]} } as never));
   try {
     expect(await check()).toMatchObject({ input:{domain:'example.com',serviceName:'web'}, observation:{serving:false,
       records:[{name:'_a.example.com',values:['_b.acm-validations.aws'],purpose:'verification',proxied:false}]} });
     expect((await check() as { input: { origin?: string } }).input.origin).toBeUndefined();
     status = 'ISSUED';
     expect(await check()).toMatchObject({ input:{origin:endpoint}, hasDistribution:false, observation:{serving:false} });
+    liveArn = native.values.root_module.resources[1]!.values.service_arn = arn.replace('hv-example-web', 'hv-example-api');
+    expect(await check()).toHaveProperty('blocked');
+    liveArn = native.values.root_module.resources[1]!.values.service_arn = arn;
     ctx.environment.platformBindings = { services:{web:{serviceId:arn,resourceCreatedAt:'2025-01-01T00:00:00.000Z'}} };
     expect(await check()).toHaveProperty('blocked');
   } finally { opened.mockRestore(); acm.mockRestore(); edge.mockRestore(); ecs.mockRestore(); }
+});
+
+it('routes the apex and www to web and API to its own public service with independent certificates and approvals', () => {
+  const primary = { ...input.customDomain, origin: 'web.ecs.eu-west-1.on.aws' };
+  const www = { domain: 'www.example.com', serviceName: 'web', origin: primary.origin, additional: true as const };
+  const api = { domain: 'api.example.com', serviceName: 'api', origin: 'api.ecs.eu-west-1.on.aws', additional: true as const };
+  const generate = (routes: typeof www[]) => buildAwsConfiguration({ ...input, customDomain: primary, customDomains: routes });
+  const all = generate([www, api]);
+  const native = (configuration: typeof all, domain: string) => {
+    const distribution = Object.entries(configuration.resources).find(([, resource]) =>
+      resource.name === domain + ' CloudFront HTTPS route');
+    if (!distribution) throw new Error('Missing CloudFront route for ' + domain);
+    const key = distribution[0].split('.')[1]!;
+    const files = Object.values(configuration.files) as Array<{ resource?: { aws_cloudfront_distribution?: Record<string, unknown> } }>;
+    const edge = files.map(file => file.resource?.aws_cloudfront_distribution?.[key]).find(Boolean);
+    return { address: distribution[0], action: distribution[1], certificate: configuration.resources['aws_acm_certificate.' + key],
+      edge };
+  };
+  const isolated = generate([api]);
+  expect(all.files['custom-domain.tf.json']).toEqual(buildAwsConfiguration({ ...input, customDomain: primary }).files['custom-domain.tf.json']);
+  for (const route of [primary, www, api]) {
+    const { edge, address, action, certificate } = native(all, route.domain);
+    expect(edge).toMatchObject({ aliases: [route.domain], depends_on: ['aws_ecs_express_gateway_service.' + route.serviceName],
+      origin: [{ domain_name: route.origin }], viewer_certificate: [{ acm_certificate_arn: '${aws_acm_certificate.' + address.split('.')[1] + '.arn}' }] });
+    expect(action.requiresConfirm).toBe(true);
+    expect(certificate?.requiresConfirm).toBe(true);
+  }
+  expect(new Set([primary, www, api].map(route => native(all, route.domain).action.actionId)).size).toBe(3);
+  expect(native(isolated, api.domain)).toEqual(native(all, api.domain));
+  expect(native(isolated, primary.domain)).toEqual(native(all, primary.domain));
 });

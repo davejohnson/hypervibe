@@ -13,7 +13,7 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
   const workloads = Object.values(environment.services);
   const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
   if (web) lines.push({ item: `${web} web service(s) on Fargate, always running`, estimate: 'about $15 a month each for the task and its public address', fixedMonthlyUsd: web * 15 });
-  if (environment.domain) lines.push({ item: `Custom HTTPS for ${environment.domain}`,
+  for (const { domain } of environmentDomains(environment)) lines.push({ item: `Custom HTTPS for ${domain}`,
     estimate: 'CloudFront charges depend on viewer requests and data delivered. Your DNS provider’s existing zone and query pricing also applies.' });
   const publicWeb = workloads.some(service => (service.workloadKind ?? 'web') === 'web' && service.public !== false);
   if (publicWeb) lines.push({ item: 'Shared public load balancer', estimate: 'about $25 a month for the shared load balancer. The environment’s share is unknown.', sharedMonthlyUsd: 25 });
@@ -58,7 +58,7 @@ export function azureCostReview(environment: EnvironmentSpec, _name?: string, sp
   const lines: CostLine[] = [];
   const workloads = Object.values(environment.services);
   const web = workloads.filter((service) => (service.workloadKind ?? 'web') === 'web').length;
-  if (environment.domain) lines.push({ item: `Custom domain ${environment.domain}`, estimate: 'Azure provides the Container Apps managed certificate at no additional charge. Your DNS provider’s usual rates apply.' });
+  for (const { domain } of environmentDomains(environment)) lines.push({ item: `Custom domain ${domain}`, estimate: 'Azure provides the Container Apps managed certificate at no additional charge. Your DNS provider’s usual rates apply.' });
   const warm = workloads.filter(service => (service.workloadKind ?? 'web') === 'web' && service.alwaysOn).length;
   if (warm) lines.push({ item: `${warm} always-on Container App(s)`, estimate: 'At least one replica is billed including idle periods.' });
   if (web > warm) lines.push({ item: `${web - warm} Container App(s) that scale to zero`, estimate: '$0 for compute at zero replicas' });

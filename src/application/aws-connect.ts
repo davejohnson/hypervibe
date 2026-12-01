@@ -1,3 +1,4 @@
+import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import type { EngineConnectStep } from './cloud-engines.js';
 import { AwsEngineCredentialsSchema, type AwsEngineCredentials } from '../adapters/providers/aws/aws-engine.adapter.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
@@ -47,7 +48,7 @@ export async function connectAws(params: {
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
-  const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.domain);
+  const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && environmentDomains(env).length > 0);
   const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
   if (reused) return reused;
   const planFor = (session: AwsSignInSession) => planAwsSetup(session, {

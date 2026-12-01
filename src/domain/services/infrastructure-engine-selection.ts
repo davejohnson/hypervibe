@@ -1,3 +1,4 @@
+import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
 import { sharedCloudSqlMajor } from '../spec/database-defaults.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import { secretServiceScopeProblems } from './secret-service-scope.js';
@@ -132,7 +133,7 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   if (environment.migrations?.mode === 'releaseCommand' && !environment.migrations.command?.trim()) problems.push('migrations.mode="releaseCommand" needs a command.');
   if (environment.domain || environment.domains?.length) {
     if (environment.domainProxy) problems.push('domainProxy must be off: Google issues the certificate and needs DNS-only records.');
-    if (domainServiceFor(environment) === undefined) problems.push('A custom domain needs exactly one public web service to point at.');
+    if (environmentDomains(environment).some(route => !route.service)) problems.push('Choose the public web service for each hostname when the environment has multiple public services.');
   }
   for (const [name, storage] of Object.entries(environment.storage ?? {})) {
     if (storage.provider !== 'gcs') problems.push(`Storage ${name}: the OpenTofu engine manages buckets only with provider "gcs".`);
@@ -164,15 +165,22 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   return problems;
 }
 
-export function domainServiceFor(environment: EnvironmentSpec): string | undefined {
-  const candidates = Object.entries(environment.services)
-    .filter(([, service]) => service.workloadKind !== 'worker' && service.workloadKind !== 'cron' && service.public !== false)
-    .map(([name]) => name);
-  return candidates.length === 1 ? candidates[0] : undefined;
-}
+export { domainServiceFor };
 
-/** Preserve the primary hostname used by existing specs and DNS integrations. */
+/** The primary hostname stays first for consumers that publish the canonical URL. */
 export function environmentDomains(environment: EnvironmentSpec) {
   const primary = environment.domain?.trim().toLowerCase().replace(/\.$/, '');
-  return [...(primary ? [{ domain: primary, dns: environment.dns }] : []), ...(environment.domains ?? [])];
+  const defaultService = domainServiceFor(environment);
+  return [
+    ...(primary ? [{ domain: primary, dns: environment.dns, service: defaultService }] : []),
+    ...(environment.domains ?? []).map(({ domain, dns, service }) => ({ domain, dns,
+      service: service === undefined ? defaultService : domainServiceFor(environment, service) })),
+  ];
+}
+
+/** Project one declared hostname for native APIs and DNS planners that operate on a single route. */
+export function routeEnvironment(environment: EnvironmentSpec, hostname: string): EnvironmentSpec {
+  const route = environmentDomains(environment).find(item => item.domain === hostname);
+  if (!route) throw new Error(`No declared route for ${hostname}.`);
+  return { ...environment, domain: route.domain, domainService: route.service, dns: route.dns, domains: undefined };
 }

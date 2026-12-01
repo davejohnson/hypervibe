@@ -1,5 +1,5 @@
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
-import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval } from './cloud-domain.js';
+import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval, withDomainReadiness } from './cloud-domain.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
@@ -21,7 +21,7 @@ import { projectStateBindingSchema } from '../domain/spec/project-engine-state.j
 import { readGoogleProjectManagementAccess } from '../adapters/providers/gcp/gcp-project-management-access.js';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
-import { domainServiceFor, environmentDomains, engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
+import { environmentDomains, routeEnvironment, engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { secretTargetsService } from '../domain/services/secret-service-scope.js';
 import { buildDatabaseAliasEnvVars, databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { gcpReleaseServiceName } from '../domain/services/gcp-runtime-env.js';
@@ -901,8 +901,13 @@ function sharedDatabaseTarget(context: EngineContext, project: Project, token: s
 
 // ---------------------------------------------------------------- Plan
 
+export interface DomainReadiness { name: string; status: 'pending' | 'serving' }
+
 export interface InfrastructurePlanResult {
-  customDomain?: { name: string; status: 'pending' | 'serving' };
+  customDomain?: DomainReadiness;
+  customDomains?: DomainReadiness[];
+  /** Only carried from native planning to the shared DNS step in the current invocation. */
+  domainObservations?: Record<string, import('./cloud-domain.js').CloudDomainObservation>;
   planRunId: string;
   environmentName: string;
   specRevision: number;
@@ -1321,9 +1326,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   // DNS and hosting use separate saved engine stages: proof, claim, traffic, readiness.
   const desiredDomains = environmentDomains(environmentSpec!);
-  const domainService = desiredDomains.length ? domainServiceFor(environmentSpec!) : undefined;
-  const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
-    ...(domainService ? { serviceName: serviceResourceName(context, environmentName, domainService) } : {}) };
+  const customDomains: DomainReadiness[] = [];
+  const primary = environmentSpec!.domain && desiredDomains[0]?.domain;
+  const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region };
+  const nativeDomains: NonNullable<GcpCloudRunEngineInput['domains']> = [];
   const domainPlans = new Map<string, DomainPlanActions>();
   const domainClaims = { ...engineBinding.domainClaims };
   const ownerFor = (domain: string) => gcpDomainDnsOwner(context.environment, domain, environmentSpec!.domain,
@@ -1335,16 +1341,19 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     addressNames.add(address);
   }
   const proofOwners = new Map<string, string>();
-  for (const { domain, dns } of desiredDomains) {
-    if (!dns || !domainService) return { blocked: [`Select the DNS provider and exact zone for ${domain} and one public web service.`] };
+  for (const { domain, dns, service } of desiredDomains) {
+    if (!dns || !service) return { blocked: [`Select the DNS provider, exact zone and public web service for ${domain}.`] };
+    nativeDomains.push({ domain, service });
+    const serviceName = serviceResourceName(context, environmentName, service);
     const owner = ownerFor(domain);
     domainClaims[domain] = { zone: dnsZoneIdentity(dns), connectionScope: dns.connectionScope, owner };
-    const actions = await planDomain(domainContext, domain, environmentSpec!.services[domainService]!.healthCheckPath ?? '/', dns.zone.name);
+    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name);
     if (actions.blocked) return { blocked: [actions.blocked] };
     domainPlans.set(domain, actions);
-    if (actions.mappingPresent) {
-      const observed = await observeDomainMapping(domainContext, domain);
-      const ownership = await verifyGcpDomainEngineOwnership(context, domain, observed, owner !== 'gcp-domain');
+    const readiness: DomainReadiness = { name: domain, status: 'pending' };
+    customDomains.push(readiness);
+    if (actions.mapping) {
+      const ownership = await verifyGcpDomainEngineOwnership(context, domain, actions.mapping, owner !== 'gcp-domain');
       if (!ownership.ready) return { blocked: [ownership.reason ?? 'The live domain mapping is not owned by the saved engine state.'] };
     }
     if (!actions.ownershipPresent && actions.verificationDomain) {
@@ -1357,13 +1366,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       proofOwners.set(actions.verificationDomain, domain);
     }
     if (!actions.ownershipPresent || actions.mappingPresent) {
-      const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: { ...environmentSpec!, domain, dns },
+      const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: routeEnvironment(environmentSpec!, domain),
         owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'] });
       if (prepared.blocked) return { blocked: prepared.blocked };
-      if (!prepared.ready) return persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
+      if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
         specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
-          gcpProjectId: context.gcpProjectId, region: context.region, serviceName: domainContext.serviceName,
-          sourceFingerprint: actions.sourceFingerprint, remove: false } });
+          gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
+          sourceFingerprint: actions.sourceFingerprint, remove: false } }), customDomains, primary);
+      if (actions.serving) readiness.status = 'serving';
     }
   }
   const unfinished = unfinishedDomainRemovals(context.environment.id);
@@ -1372,6 +1382,16 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const cancelledDomainProofs: Record<string, { zoneFingerprint: string; connectionId: string }> = {};
   for (const domain of retiredDomains) {
     const owner = ownerFor(domain);
+    const proofName = dnsZoneScopeForDomain(domain);
+    const keepProof = desiredDomains.some(item => dnsZoneScopeForDomain(item.domain) === proofName);
+    const proofOnly = keepProof && onlyGoogleProofRemains(ctx, context.environment, owner, proofName);
+    if (proofOnly && !engineBinding.domains?.includes(domain) && !engineBinding.domainClaims?.[domain] && !unfinished.includes(domain)) continue;
+    const mapping = await observeDomainMapping(domainContext, domain);
+    if (mapping.state === 'unknown') return { blocked: [mapping.reason] };
+    if (mapping.state === 'present') {
+      const ownership = await verifyGcpDomainEngineOwnership(context, domain, mapping, owner !== 'gcp-domain');
+      if (!ownership.ready) return { blocked: [ownership.reason ?? 'The retired Cloud Run mapping is not owned by this environment.'] };
+    }
     if (!getDnsBindingIdentity(context.environment, owner)) {
       const selected = engineBinding.domainClaims?.[domain];
       if (!selected) return { blocked: ['The retired domain has no verified engine DNS ownership or saved initial DNS selection. Explicitly adopt its exact DNS records before removing the hosting claim.'] };
@@ -1380,10 +1400,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       cancelledDomainProofs[domain] = absence;
       continue;
     }
-    const proofName = dnsZoneScopeForDomain(domain);
-    const keepProof = desiredDomains.some(item => dnsZoneScopeForDomain(item.domain) === proofName);
-    const proofOnly = keepProof && onlyGoogleProofRemains(ctx, context.environment, owner, proofName);
-    if (proofOnly && !engineBinding.domains?.includes(domain) && !engineBinding.domainClaims?.[domain] && !unfinished.includes(domain)) continue;
     if (!hasOwnedDnsRecords(context.environment, owner) || proofOnly) {
       const selected = getDnsBindingSelection(context.environment, owner)!;
       domainClaims[domain] = { ...selected, owner };
@@ -1392,15 +1408,13 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       cancelledDomainProofs[domain] = absence;
       continue;
     }
-    const mapping = await observeDomainMapping(domainContext, domain);
-    if (mapping.state === 'unknown') return { blocked: [mapping.reason] };
     const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: environmentSpec!,
       owner, domain, records: [], remove: true, ...(keepProof ? { retainExistingTypes: ['TXT'] as const } : {}) });
     if (prepared.blocked) return { blocked: prepared.blocked };
-    if (!prepared.ready) return persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
+    if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
       specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
         gcpProjectId: context.gcpProjectId, region: context.region,
-        sourceFingerprint: mapping.state === 'present' ? mapping.sourceFingerprint : 'absent', remove: true } });
+        sourceFingerprint: mapping.state === 'present' ? mapping.sourceFingerprint : 'absent', remove: true } }), customDomains, primary);
   }
 
   const engine = await openTofuEngine();
@@ -1451,7 +1465,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ...(queue.ackDeadlineSeconds ? { ackDeadlineSeconds: queue.ackDeadlineSeconds } : {}),
     })),
     retiredQueues: (engineBinding.queues ?? []).filter((name) => !environmentSpec!.queues?.[name]),
-    ...(domainService ? { domains: desiredDomains.map(({ domain }) => ({ domain, service: domainService })) } : {}),
+    ...(nativeDomains.length ? { domains: nativeDomains } : {}),
     ...(retiredDomains.length ? { retiredDomains } : {}),
     extraDomains: [...desiredDomains.map(item => item.domain), ...retiredDomains].filter(domain => ownerFor(domain) !== 'gcp-domain'),
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
@@ -1700,7 +1714,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const observedGenerations = await serviceGenerations(token, context, environmentName);
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };
-  return recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
+  return withDomainReadiness(recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
     engine: {
       planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
       ...(options.teardown ? { teardown: true } : {}),
@@ -1712,7 +1726,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ...(imageRepository ? { imageRepository } : {}),
       ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
       domainClaims, cancelledDomainProofs,
-    } });
+    } }), customDomains, primary);
 }
 
 /** Plan action that changes a workload's identity or secret references. */
@@ -1763,14 +1777,15 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
   const fail = (reason: string) => ({ ready: false, reason });
   if (typeof source.environmentName !== 'string' || typeof source.domain !== 'string') return fail('The saved Google DNS source is incomplete.');
   const environmentSpec = spec.environments[source.environmentName];
-  if (!environmentSpec || source.remove !== !environmentDomains(environmentSpec).some(item => item.domain === source.domain)) return fail('The custom-domain intent changed after review.');
+  if (!environmentSpec) return fail('The custom-domain environment changed after review.');
+  const route = environmentDomains(environmentSpec).find(item => item.domain === source.domain);
+  if (source.remove !== !route) return fail('The custom-domain intent changed after review.');
   const context = await resolveEngineContext(ctx, project, spec, source.environmentName);
   if ('blocked' in context) return fail(context.blocked);
   if (source.gcpProjectId !== context.gcpProjectId || source.region !== context.region) return fail('The Google project or region changed after review.');
-  const service = domainServiceFor(environmentSpec);
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
-    ...(!source.remove && service ? { serviceName: serviceResourceName(context, source.environmentName, service) } : {}) };
-  if (!source.remove && source.serviceName !== domainContext.serviceName) return fail('The custom-domain service changed after review.');
+    ...(route?.service && { serviceName: serviceResourceName(context, source.environmentName, route.service) }) };
+  if (!source.remove && (!route?.service || source.serviceName !== domainContext.serviceName)) return fail('The custom-domain service changed after review.');
   const observed = await observeDomainMapping(domainContext, source.domain);
   if (observed.state === 'unknown') return fail(observed.reason);
   const fingerprint = observed.state === 'present' ? observed.sourceFingerprint : 'absent';
@@ -1980,7 +1995,12 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       if (operation === ENGINE_SECRET_OPERATION) return applyToTarget(() => ensureSecret(token, action));
       if (operation === 'gcpSecretManagerDelete') return { success: false, status: 'blocked', message: 'Secret containers are managed by OpenTofu. Run hv_plan again.' };
       if (typeof operation === 'string' && DOMAIN_OPERATIONS.has(operation)) {
-        const execute = () => executeDomainAction({ adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region }, action);
+        const route = environmentDomains(params.spec.environments[environmentName]!).find(item => item.domain === action.metadata?.domain);
+        if ((operation === DOMAIN_VERIFY_OPERATION || operation === DOMAIN_READY_OPERATION) && !route?.service) {
+          return { success: false, status: 'blocked', message: 'The reviewed hostname or its public service changed. Run hv_plan again.' };
+        }
+        const execute = () => executeDomainAction({ adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
+          ...(route?.service && { serviceName: serviceResourceName(context, environmentName, route.service) }) }, action);
         const result = await (operation === DOMAIN_VERIFY_OPERATION ? applyToTarget(execute) : execute());
         if (operation === DOMAIN_DNS_REMOVE_OPERATION && result.success) {
           const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;

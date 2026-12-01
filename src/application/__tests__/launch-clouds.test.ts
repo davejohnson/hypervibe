@@ -3,6 +3,8 @@ import * as dnsAccess from '../../adapters/dns-observation/connections.js';
 import * as discover from '../../adapters/dns-observation/discover-zone.js';
 import * as awsSetup from '../../adapters/providers/aws/aws-setup.client.js';
 import * as infrastructure from '../infrastructure-engine.js';
+import * as handoff from '../domain-handoff.js';
+import * as handoffGuard from '../../domain/services/domain-handoff-guard.js';
 
 const gcpBootstrap = vi.fn();
 const connectAzure = vi.fn();
@@ -19,10 +21,10 @@ const { launchEnvironment, estimateAwsMonthlyCost, estimateAzureMonthlyCost } = 
 
 const project = { id: 'p1', name: 'demo' } as never;
 const ctx = { repos: { projects: { findById: () => undefined }, environments: { findByProjectAndName: () => undefined } } } as never;
-const environment = (provider: 'aws' | 'azure', extra: Record<string, unknown> = {}) => ({
+const environment = (provider: 'aws' | 'azure' | 'cloudrun', extra: Record<string, unknown> = {}) => ({
   hosting: { provider, engine: 'opentofu' }, envVars: {}, services: { web: { workloadKind: 'web' } }, ...extra,
 });
-const launch = (provider: 'aws' | 'azure', name = 'dev', extra: Record<string, unknown> = {}, params: Record<string, unknown> = {}) =>
+const launch = (provider: 'aws' | 'azure' | 'cloudrun', name = 'dev', extra: Record<string, unknown> = {}, params: Record<string, unknown> = {}) =>
   launchEnvironment(ctx, { project, spec: { environments: { [name]: environment(provider, extra) } } as never, specRevision: 1, environmentName: name, ...params });
 
 describe('hv_launch on AWS and Azure', () => {
@@ -49,6 +51,30 @@ describe('hv_launch on AWS and Azure', () => {
       expect(result).toMatchObject({ status: 'blocked', message: 'Reached native infrastructure planning.' });
       expect(access).not.toHaveBeenCalled();
     } finally { access.mockRestore(); planner.mockRestore(); }
+  });
+
+  it('keeps service URLs when a service is named custom or edge', async () => {
+    resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
+    const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue('current');
+    const dnsAccessCheck = vi.spyOn(dnsAccess, 'resolveDnsConnection').mockResolvedValue({} as never);
+    const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({
+      actions: [], customDomains: [{ name: domain, status: 'serving' }],
+    } as never);
+    const services = { web: { workloadKind: 'web' }, custom: { workloadKind: 'web' }, edge: { workloadKind: 'web' } };
+    const urls = Object.fromEntries(Object.keys(services).map(name => [name, `https://${name}.provider.example`]));
+    const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({
+      results: Object.entries(urls).map(([service, url]) => ({ service, url, status: 'released', message: 'verified' })), applyRunId: 'release',
+    });
+    const edge = vi.spyOn(handoff, 'publicEdgeStatus').mockResolvedValue({
+      state: 'serving', publicUrl: 'https://edge.example.org', service: 'web', nativeOrigin: urls.web!,
+    });
+    const completedTransfer = vi.spyOn(handoffGuard, 'domainHandoffBlocker').mockReturnValue(undefined);
+    try {
+      const site = { services, domain, domainService: 'web', dns };
+      expect(await launch('aws', 'site', site)).toMatchObject({ status: 'live', primaryUrl: `https://${domain}`, urls });
+      expect(await launch('aws', 'site', { ...site, edgeDomain: { hostname: 'edge.example.org', service: 'web', fromEnvironment: 'old' } }))
+        .toMatchObject({ status: 'live', primaryUrl: 'https://edge.example.org', urls });
+    } finally { completedTransfer.mockRestore(); edge.mockRestore(); release.mockRestore(); planner.mockRestore(); dnsAccessCheck.mockRestore(); access.mockRestore(); }
   });
 
   it('connects AWS through its own sign-in, never Google Cloud setup', async () => {
@@ -145,11 +171,26 @@ describe('hv_launch on AWS and Azure', () => {
   const domain = 'shop.example.org';
   const dns = { provider: 'aws' as const, zone: { id: 'Z42', accountId: '123456789012', name: 'example.org' } };
 
-  it('lets the agent resolve the domain from the hostname before requesting any hosting access', async () => {
+  it.each(['aws', 'azure', 'cloudrun'] as const)('discovers DNS for the selected hostname before %s hosting access', async provider => {
     const discovery = vi.spyOn(discover, 'discoverDnsZone').mockResolvedValue({ dns });
     try {
-      await expect(launch('aws', 'shop', { domain })).resolves.toMatchObject({ status: 'needs_dns', dns, hostname: domain });
+      await expect(launch(provider, 'shop', { domain })).resolves.toMatchObject({ status: 'needs_dns', dns, hostname: domain });
+      await expect(launch(provider, 'shop', { domain, dns, domains: [{ domain: 'api.example.org' }] }))
+        .resolves.toMatchObject({ status: 'needs_dns', dns, hostname: 'api.example.org' });
+      expect(discovery.mock.lastCall?.[1]).toBe('api.example.org');
+      expect(gcpBootstrap).not.toHaveBeenCalled();
       expect(connectAws).not.toHaveBeenCalled();
+    } finally { discovery.mockRestore(); }
+  });
+
+  it('discovers an additional hostname’s DNS when the primary domain uses registration', async () => {
+    const discovery = vi.spyOn(discover, 'discoverDnsZone').mockResolvedValue({ dns });
+    try {
+      const primary = { domain: 'example.org', domainRegistration: { register: true, provider: 'cloudflare' },
+        dns: { provider: 'cloudflare', zone: { id: 'primary-zone', accountId: 'account', name: 'example.org' } } };
+      await expect(launch('cloudrun', 'shop', { ...primary, domains: [{ domain: 'shop.example.net' }] }))
+        .resolves.toMatchObject({ status: 'needs_dns', hostname: 'shop.example.net' });
+      expect(discovery.mock.lastCall?.[1]).toBe('shop.example.net');
     } finally { discovery.mockRestore(); }
   });
 
@@ -168,6 +209,15 @@ describe('hv_launch on AWS and Azure', () => {
       planner.mockResolvedValueOnce({blocked:['Save the exact DNS record before reviewing traffic.'],suggestedDns});
       expect(await launch(provider, 'shop', {domain,dns})).toMatchObject({status:'needs_dns',hostname:domain,dns:suggestedDns});
       expect(release).not.toHaveBeenCalled();
+      const names = ['example.org', 'www.example.org', 'api.example.org'];
+      const site = { domain: names[0], domainService: 'web', dns, domains: [
+        { domain: names[1], dns }, { domain: names[2], dns, service: 'backend' },
+      ], services: { web: { workloadKind: 'web' }, backend: { workloadKind: 'web' } } };
+      planner.mockResolvedValueOnce({ ...saved, customDomains: names.map(name => ({ name, status: name === names[0] ? 'pending' : 'serving' })) });
+      expect(await launch(provider, 'shop', site)).toMatchObject({
+        status: 'live', primaryUrl: 'https://provider.example.net',
+        domains: names.map(name => ({ name, status: name === names[0] ? 'certificate_pending' : 'serving' })),
+      });
       for (const status of [undefined, 'pending', 'serving'] as const) {
         planner.mockResolvedValueOnce({ ...saved, ...(status && { customDomain: { name: domain, status } }) });
         const result = await launch(provider, 'shop', { domain, dns });

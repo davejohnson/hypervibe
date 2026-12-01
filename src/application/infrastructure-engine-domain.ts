@@ -103,7 +103,8 @@ export async function observeDomainMapping(context: DomainContext, domain: strin
 
 export interface DomainPlanActions {
   before: PlanAction[]; after: PlanAction[]; blocked?: string; dnsRecords?: DesiredDnsRecord[];
-  ownershipPresent?: boolean; mappingPresent?: boolean; verificationDomain?: string; sourceFingerprint?: string;
+  ownershipPresent?: boolean; mappingPresent?: boolean; mapping?: Extract<DomainMappingObservation, { state: 'present' }>;
+  serving?: boolean; verificationDomain?: string; sourceFingerprint?: string;
 }
 
 function healthUrl(domain: string, path: string): URL | undefined {
@@ -136,10 +137,12 @@ export async function planDomain(context: DomainContext, requestedDomain: string
   const url = healthUrl(domain, healthPath);
   if (!url) return block('The health check must stay on the reviewed HTTPS hostname.');
   const verificationDomain = dnsZoneScopeForDomain(domain);
-  if (zoneName && !dnsHostnameBelongsToZone(verificationDomain, zoneName)) return block(`Google requires ownership proof at ${verificationDomain}; the selected DNS zone cannot contain that base-domain record.`);
   const ownership = await observeOwnership(context, verificationDomain);
   if (typeof ownership === 'object') return block(ownership.unknown);
   if (ownership === 'api-disabled') return block('The Google Site Verification API is disabled. Review project access preparation before continuing.');
+  if (ownership === 'absent' && zoneName && !dnsHostnameBelongsToZone(verificationDomain, zoneName)) {
+    return block(`Google needs ownership proof in the DNS zone for ${verificationDomain} before it can serve ${domain}.`);
+  }
   const mapping = await observeDomainMapping(context, domain);
   if (mapping.state === 'unknown') return block(mapping.reason);
   const dnsRecords: DesiredDnsRecord[] = [];
@@ -168,8 +171,10 @@ export async function planDomain(context: DomainContext, requestedDomain: string
       metadata: { ...metadata, operation: DOMAIN_VERIFY_OPERATION } }],
     after: [{ id: `domain-ready:${domain}`, type: ready ? 'noop' : 'update', resource: { kind: 'domain', name: `${domain} certificate`, provider: 'gcp' },
       verified: true, reason: 'Verify the exact mapping, issued certificate and successful HTTPS response.',
-      metadata: { ...metadata, operation: DOMAIN_READY_OPERATION, healthPath } }],
+      metadata: { ...metadata, operation: DOMAIN_READY_OPERATION, healthPath,
+        ...(mapping.state === 'present' && { sourceFingerprint: mapping.sourceFingerprint }) } }],
     dnsRecords, ownershipPresent: ownership === 'present', mappingPresent: mapping.state === 'present', verificationDomain,
+    ...(mapping.state === 'present' && { mapping }), serving: ownership === 'present' && ready,
     sourceFingerprint: mapping.state === 'present' ? mapping.sourceFingerprint : 'absent',
   };
 }
@@ -213,6 +218,9 @@ export async function executeDomainAction(context: DomainContext, action: PlanAc
       ...(typeof metadata.serviceName === 'string' ? { serviceName: metadata.serviceName } : {}) }, domain);
     if (mapping.state === 'unknown') return { success: false, status: 'blocked', message: mapping.reason };
     if (mapping.state === 'absent') return { success: false, status: 'blocked', message: 'The exact Cloud Run mapping is absent.' };
+    if (metadata.sourceFingerprint !== undefined && metadata.sourceFingerprint !== mapping.sourceFingerprint) {
+      return { success: false, status: 'blocked', message: 'The reviewed Cloud Run mapping or its DNS requirements changed. Run hv_plan again.' };
+    }
     if (!mapping.ready) return { success: false, status: 'pending', message: 'Cloud Run has not finished reconciling the mapping and certificate. Run hv_plan again later.' };
     const healthPath = typeof metadata.healthPath === 'string' ? metadata.healthPath : '/';
     const url = healthUrl(domain, healthPath);

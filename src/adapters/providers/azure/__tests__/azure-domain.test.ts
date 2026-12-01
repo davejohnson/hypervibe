@@ -42,6 +42,45 @@ describe('Azure Container Apps managed domains', () => {
     expect(await azureDomainDnsReady(read.records, dns)).toBe(false);
   });
 
+  it('keeps a second reviewed hostname and its certificate in the full Azure ingress PATCH', async () => {
+    const sibling = { ...scope, domain: 'example.com', validation: 'HTTP' as const };
+    const attachment = { name: sibling.domain.toUpperCase(), bindingType: 'SniEnabled', certificateId: azureCertificateId(sibling) };
+    const observe = (binding: object) => readAzureDomain(fixture(scope, bodies => {
+      bodies[0].properties.configuration.ingress.customDomains = [binding, { name: scope.domain, bindingType: 'Disabled' }];
+    }), scope, 'testing', [sibling]);
+    const read = await observe(attachment);
+    expect(read).toMatchObject({ attached: true, serving: false, siblings: [attachment] });
+    if ('blocked' in read) throw Error(read.blocked);
+    const config = azureDomainConfiguration(scope, { tenantId: 'tenant', subscriptionId: 'sub' },
+      { hostname: true, certificate: true, bind: true }, read.siblings);
+    expect(config.files['domain.tf.json']).toMatchObject({ resource: { azapi_resource_action: { bind: {
+      body: { properties: { configuration: { ingress: { customDomains: [attachment,
+        { name: scope.domain, bindingType: 'SniEnabled', certificateId: '${azurerm_container_app_environment_managed_certificate.tls.id}' }] } } } },
+      lifecycle: [{ ignore_changes: ['body'] }],
+    } } } });
+    const changed = await observe({ name: sibling.domain, bindingType: 'Disabled' });
+    expect(changed).not.toHaveProperty('fingerprint', read.fingerprint);
+    expect(await observe({ ...attachment, certificateId: scope.environmentId + '/certificates/foreign' })).toHaveProperty('blocked');
+  });
+
+  it('shares app and environment reads within one plan and reads them again for a fresh review', async () => {
+    const second = { ...scope, domain: 'www.example.com' };
+    const appOnly = fixture(scope, bodies => { bodies.pop(); });
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes('/managedCertificates/')) return new Response(null, { status: 404 });
+      return appOnly.fetchImpl(url, init);
+    });
+    const tokens = { ...appOnly, fetchImpl };
+    const cache = new Map();
+    const first = await readAzureDomain(tokens, scope, 'testing', [], cache);
+    const other = await readAzureDomain(tokens, second, 'testing', [], cache);
+    expect(first).toMatchObject({ attached: false, records: [{ name: 'asuid.' + scope.domain }, { name: scope.domain }] });
+    expect(other).toMatchObject({ attached: false, records: [{ name: 'asuid.' + second.domain }, { name: second.domain }] });
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    await readAzureDomain(tokens, second, 'testing');
+    expect(fetchImpl).toHaveBeenCalledTimes(7);
+  });
+
   it('requires a matching issued certificate and an enabled binding to serve', async () => {
     const request = (bindingType: string, status: string) => readAzureDomain(fixture(scope, bodies => {
       bodies[0].properties.configuration.ingress.customDomains = [{ name: scope.domain, bindingType, ...(bindingType === 'SniEnabled' && { certificateId: azureCertificateId(scope) }) }];

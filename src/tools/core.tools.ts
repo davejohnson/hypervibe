@@ -884,10 +884,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           : await planInfrastructureEngine(ctx, plannerParams);
         if ('blocked' in planned) {
           if ('suggestedDns' in planned && planned.suggestedDns) return commandSuccess({
-            status: 'needs_dns', environment: environmentName, suggestedDns: planned.suggestedDns,
+            status: 'needs_dns', environment: environmentName, hostname: 'suggestedDnsHostname' in planned ? planned.suggestedDnsHostname : specResult.spec.environments[environmentName]?.domain, suggestedDns: planned.suggestedDns,
           }, {
             hint: planned.blocked.join(' '), next: ['hv_spec', 'hv_plan'],
-            agentInstruction: { action: 'continue', message: 'Set this environment’s dns to suggestedDns with hv_spec. Run hv_plan again and show the exact traffic change for separate approval.' },
+            agentInstruction: { action: 'continue', message: 'Use hv_spec to save suggestedDns for the returned hostname, preserving all other routes. Run hv_plan again and show the exact traffic change for separate approval.' },
           });
           return commandError('VALIDATION', 'The infrastructure plan is blocked.', {
             details: { blocked: planned.blocked },
@@ -898,6 +898,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
+        const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
         return commandSuccess({
           planId: planned.planRunId,
           ...ctx.repos.runs.planReport(planned.planRunId),
@@ -911,18 +912,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           actions: pending.map(({ metadata: _metadata, ...action }) => action),
           unchanged: planned.actions.length - pending.length,
           ...(planned.customDomain && { customDomain: planned.customDomain }),
+          ...(planned.customDomains && { customDomains: planned.customDomains }),
           confirmActions: planned.confirmActions,
         }, {
           warnings: scope !== 'teardown' && selected && dailyBucketNames(selected).length
             ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
             : planned.warnings,
-          hint: planned.customDomain?.status === 'pending'
-            ? `Hosting or HTTPS for ${planned.customDomain.name} is still pending. Use hv_launch to release the app, or hv_plan to check an existing release.`
+          hint: waiting.length && !pending.length
+            ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
             : pending.length === 0 ? 'No infrastructure changes are needed.'
             : planned.confirmActions.length
               ? `Review the changes with the user, then hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}.`
               : 'Review the changes, then hv_apply with planId.',
-          next: planned.customDomain?.status === 'pending' ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply'],
+          next: waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply'],
         });
       }
       if (scope === 'retained-cleanup' || scope === 'backups') {

@@ -2,18 +2,19 @@ import { createHash } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { z } from 'zod';
 import { PublicDnsClient, normalizeDnsName } from '../../dns/public-dns.client.js';
-import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from './azure-ops.client.js';
-import { azureCertificateId, type AzureDomainScope } from './tofu/azure-domain.config.js';
+import { ARM, AZURE_SCOPES, azureRest, type RestResult, type AzureTokenProvider } from './azure-ops.client.js';
+import { azureCertificateId, type AzureDomainScope, type AzureHostnameBinding } from './tofu/azure-domain.config.js';
 import { dnsHostnameSchema } from '../../../domain/spec/dns.schema.js';
 import type { DesiredDnsRecord } from '../../../application/dns-engine.js';
 
 const nativeId = z.string().min(1);
 const resource = z.object({ id: nativeId, tags: z.record(z.string(), z.string()), systemData: z.object({ createdAt: z.string().datetime({ offset: true }) }) });
+const nativeHostname = z.string().refine(name => name.trim() === name && dnsHostnameSchema.safeParse(name).success);
 const appSchema = resource.extend({ properties: z.object({
   provisioningState: z.literal('Succeeded'), managedEnvironmentId: nativeId.optional(), environmentId: nativeId.optional(),
   customDomainVerificationId: z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/),
   configuration: z.object({ ingress: z.object({ external: z.literal(true), fqdn: dnsHostnameSchema,
-    customDomains: z.array(z.object({ name: dnsHostnameSchema, bindingType: z.enum(['Disabled', 'SniEnabled']), certificateId: nativeId.nullish() })).nullish(),
+    customDomains: z.array(z.object({ name: nativeHostname, bindingType: z.enum(['Disabled', 'SniEnabled']), certificateId: nativeId.nullish() }).strict()).nullish(),
   }) }),
 }) });
 const envSchema = resource.extend({ properties: z.object({ provisioningState: z.literal('Succeeded'), staticIp: z.string().optional(),
@@ -22,14 +23,19 @@ const certSchema = resource.extend({ properties: z.object({ subjectName: dnsHost
 const sameId = (a: string | null | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
 export interface AzureDomainObservation {
   identity: string; records: DesiredDnsRecord[]; serving: boolean; ingressHostname: string; environmentIp: string;
-  attached: boolean; certificateCreatedAt?: string; certificate: 'absent' | 'issued' | 'pending' | 'failed'; fingerprint: string;
+  siblings: AzureHostnameBinding[]; attached: boolean; certificateCreatedAt?: string; certificate: 'absent' | 'issued' | 'pending' | 'failed'; fingerprint: string;
 }
 
 /** ARM resource paths can be reused. Correlate the exact workload creation, owner, shared environment and certificate. */
-export async function readAzureDomain(tokens: AzureTokenProvider, scope: AzureDomainScope, sharedLabel: string): Promise<AzureDomainObservation | { blocked: string }> {
+export async function readAzureDomain(tokens: AzureTokenProvider, scope: AzureDomainScope, sharedLabel: string,
+  saved: readonly AzureDomainScope[] = [], reads = new Map<string, Promise<RestResult>>()): Promise<AzureDomainObservation | { blocked: string }> {
   try {
     const certificateId = azureCertificateId(scope);
-    const get = (id: string) => azureRest(tokens, AZURE_SCOPES.arm, 'GET', ARM + id + '?api-version=2025-01-01');
+    const get = (id: string) => {
+      const key = id.toLowerCase();
+      if (!reads.has(key)) reads.set(key, azureRest(tokens, AZURE_SCOPES.arm, 'GET', ARM + id + '?api-version=2025-01-01'));
+      return reads.get(key)!;
+    };
     const [rawApp, rawEnv, rawCert] = await Promise.all([get(scope.appId), get(scope.environmentId), get(certificateId)]);
     const app = appSchema.safeParse(rawApp.body), env = envSchema.safeParse(rawEnv.body);
     if (rawApp.status !== 200 || !app.success || !sameId(app.data.id, scope.appId) || app.data.systemData.createdAt !== scope.appCreatedAt
@@ -42,12 +48,18 @@ export async function readAzureDomain(tokens: AzureTokenProvider, scope: AzureDo
     const ingress = app.data.properties.configuration.ingress;
     if (ingress.fqdn !== scope.appId.split('/').at(-1)?.toLowerCase() + '.' + env.data.properties.defaultDomain)
       return { blocked: 'The app ingress hostname does not belong to the reviewed Container Apps environment.' };
-    const domains = ingress.customDomains ?? [];
-    if (domains.length > 1 || domains.some(d => d.name !== scope.domain))
-      return { blocked: 'The app has another hostname binding. Preserve its complete ingress configuration before managing this primary hostname.' };
-    const binding = domains[0];
-    if (binding && (binding.bindingType === 'SniEnabled' ? !sameId(binding.certificateId, certificateId) : binding.certificateId))
-      return { blocked: 'This hostname is bound to another certificate. Preserve the existing attachment.' };
+    const entries = ingress.customDomains ?? [];
+    const domains = new Map(entries.map(entry => [normalizeDnsName(entry.name), entry]));
+    if (domains.size !== entries.length) return { blocked: 'Azure returned duplicate hostname bindings on this app.' };
+    for (const [name, entry] of domains) {
+      const owner = name === scope.domain ? scope : saved.find(s => s.domain === name && sameId(s.appId, scope.appId)
+        && s.owner === scope.owner && s.appCreatedAt === scope.appCreatedAt && sameId(s.environmentId, scope.environmentId));
+      if (!owner) return { blocked: 'The app has a hostname outside the saved Hypervibe bindings. Preserve its existing ingress configuration.' };
+      if (entry.bindingType === 'SniEnabled' ? !sameId(entry.certificateId, azureCertificateId(owner)) : entry.certificateId)
+        return { blocked: 'A hostname is bound to another certificate. Preserve the existing attachment.' };
+    }
+    const binding = domains.get(scope.domain);
+    const siblings = entries.filter(d => d !== binding).sort((a, b) => a.name.localeCompare(b.name));
     let certificate: AzureDomainObservation['certificate'] = 'absent';
     let certCreation: string | undefined;
     if (rawCert.status !== 404) {
@@ -71,7 +83,7 @@ export async function readAzureDomain(tokens: AzureTokenProvider, scope: AzureDo
     const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
     const identity = digest([scope, env.data.systemData.createdAt, ingress.fqdn, environmentIp, records]);
     const serving = binding?.bindingType === 'SniEnabled' && certificate === 'issued';
-    return { identity, records, serving, ingressHostname: ingress.fqdn, environmentIp, attached: Boolean(binding), certificate, certificateCreatedAt: certCreation, fingerprint: digest([identity, binding, certificate, certCreation]) };
+    return { identity, records, serving, siblings, ingressHostname: ingress.fqdn, environmentIp, attached: Boolean(binding), certificate, certificateCreatedAt: certCreation, fingerprint: digest([identity, binding, certificate, certCreation, ...siblings]) };
   } catch { return { blocked: 'Azure domain identities could not be read completely. Review the connection and plan again.' }; }
 }
 

@@ -41,7 +41,9 @@ bound native identities. Changing a label in Git does not move infrastructure.
 2. **Record the decision in Git.** `primaryEnvironment` identifies the normal
    target for operating the site. The environment's `production` flag describes
    its release policy. Its domain and DNS declarations identify the hostname
-   that should serve the app. A preview can have its own hostname. A change
+   that should serve the app. A hostname selects a public service within that
+   environment. Additional names inherit the primary service or select another
+   one, such as an API. A preview can have its own hostname. A change
    to the primary selection alone never transfers a hostname or copies data.
 3. **Choose resources once.** Honor stated cost, latency and isolation needs.
    Give a new live database its own server by default. A test environment on AWS

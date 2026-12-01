@@ -63,14 +63,16 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             agentInstruction: { action: 'ask_user', message: 'List the subscriptions by name and ask the user to pick one. Never choose a subscription for them.' },
             next: ['hv_launch'],
           });
-        case 'ready':
-          return commandSuccess(result, result.customDomain?.status === 'pending'
-            ? { hint: `The infrastructure phase is complete. HTTPS for ${result.customDomain.name} is still pending.`, next: ['hv_launch', 'hv_plan'] }
+        case 'ready': {
+          const waiting = result.customDomains?.filter(item => item.status === 'pending').map(item => item.name) ?? [];
+          return commandSuccess(result, waiting.length
+            ? { hint: `The infrastructure phase is complete. HTTPS is still pending for ${waiting.join(', ')}.`, next: ['hv_launch', 'hv_plan'] }
             : { hint: 'The requested infrastructure phase is complete.' });
+        }
         case 'needs_dns':
           return commandSuccess(result, result.dns ? {
             hint: result.message, next: ['hv_spec', 'hv_launch'],
-            agentInstruction: { action: 'continue', message: 'Set environment.dns to the returned selection with hv_spec, then resume hv_launch and show any traffic change for separate approval.' },
+            agentInstruction: { action: 'continue', message: 'Use hv_spec to save the returned DNS selection for this hostname. Use environment.dns for the primary hostname or update its matching domains entry, preserving the other routes. Resume hv_launch and show any traffic change for approval.' },
           } : { hint: result.message, next: ['hv_connections', 'hv_launch'],
             agentInstruction: { action: 'ask_user', message: result.message } });
         case 'needs_connection':
@@ -123,14 +125,15 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             agentInstruction: { action: 'stop_and_report', message: 'Explain the blocker in plain language and the one next step. Do not work around it with provider CLIs or APIs.' },
             next: result.next ?? ['hv_spec', 'hv_launch'],
           });
-        case 'live':
+        case 'live': {
+          const waiting = (result.domains ?? (result.domain ? [result.domain] : [])).filter(item => item.status === 'certificate_pending');
+          const live = result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.';
           return commandSuccess(result, {
             ...(result.ciWorkflow?.changed ? { warnings: [`Hypervibe wrote ${result.ciWorkflow.path}. Commit and push it to ${result.ciWorkflow.branch} to turn on automatic releases.`] } : {}),
-            hint: result.domain?.status === 'certificate_pending'
-              ? `The app is live at its provider address. HTTPS is still pending for ${result.domain.name}; check hv_plan for the next domain step and confirm https://${result.domain.name}.`
-              : result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.',
-            next: result.domain?.status === 'certificate_pending' ? ['hv_plan'] : ['hv_health', 'hv_logs'],
+            hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : live,
+            next: waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });
+        }
       }
     })
   );
