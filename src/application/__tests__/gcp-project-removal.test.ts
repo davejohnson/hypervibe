@@ -45,7 +45,7 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
-interface Cloud { state: string; number: string; lists: Record<string, Response | (() => Response)>; deleteAnswer?: () => Response | never; calls: string[]; waits?: number; onWait?: () => void }
+interface Cloud { displayName?: string; labels?: Record<string, string>; identities?: Record<string, string | number>; state: string; number: string; lists: Record<string, Response | (() => Response)>; deleteAnswer?: () => Response | never; calls: string[]; waits?: number; onWait?: () => void }
 function google(overrides: Partial<Cloud> = {}): Cloud {
   const cloud: Cloud = { state: 'ACTIVE', number: '4242', lists: {}, calls: [], ...overrides };
   return cloud;
@@ -55,7 +55,11 @@ function run(cloud: Cloud, input: { previewId?: string; confirm?: boolean } = {}
     const method = init?.method ?? 'GET'; cloud.calls.push(`${method} ${new URL(url).host}`);
     if (url.includes('cloudresourcemanager')) {
       if (method === 'DELETE') { const answer = (cloud.deleteAnswer ?? (() => { cloud.state = 'DELETE_REQUESTED'; return json(200, {}); }))(); return answer; }
-      return json(200, { name: `projects/${cloud.number}`, projectId: GCP, state: cloud.state });
+      return json(200, { name: `projects/${cloud.number}`, projectId: GCP, state: cloud.state, ...(cloud.displayName ? { displayName: cloud.displayName } : {}), ...(cloud.labels ? { labels: cloud.labels } : {}) });
+    }
+    if (url.includes('iam.googleapis.com')) {
+      const email = decodeURIComponent(url.split('/serviceAccounts/')[1]!), found = cloud.identities?.[email.split('@')[0]!];
+      return typeof found === 'string' ? json(200, { email, displayName: found }) : json(found ?? 404);
     }
     const match = Object.entries(cloud.lists).find(([part]) => url.includes(part));
     if (match) return typeof match[1] === 'function' ? match[1]() : match[1].clone();
@@ -84,10 +88,39 @@ describe('removing a Google project Hypervibe created', () => {
     expect(audits.map((entry) => entry.action)).toContain('gcp.project.removed');
   });
 
-  it('refuses a project Hypervibe did not create, without reading or deleting anything in it', async () => {
-    const cloud = google();
+  it('refuses a project Hypervibe did not create, without deleting anything in it', async () => {
+    const cloud = google({ displayName: 'My own project' });
     expect(await run(cloud, {}, { ok: true, created: false })).toMatchObject({ success: false, status: 'blocked', error: expect.stringContaining('did not create') });
-    expect(cloud.calls).toEqual([]);
+    untouched(cloud);
+    // A project Hypervibe was only connected to has its identities but not the name its own setup gives.
+    const connected = google({ displayName: 'Shop', identities: { 'hypervibe-deploy': 'Hypervibe deploy', 'hypervibe-runtime': 'Hypervibe runtime' } });
+    expect(await run(connected, {}, { ok: true, created: false })).toMatchObject({ status: 'blocked', error: expect.stringContaining('did not create') });
+    // The name alone proves nothing.
+    const named = google({ displayName: 'Hypervibe', identities: { 'hypervibe-deploy': 'Hypervibe deploy' } });
+    expect(await run(named, {}, { ok: true, created: false })).toMatchObject({ status: 'blocked', error: expect.stringContaining('did not create') });
+    untouched(named);
+  });
+
+  // Observed live on 2026-12-01: the setup record lived on the computer that created the project, so no other
+  // computer could ever remove it.
+  it('removes a project from a computer with no record of creating it, when Google shows Hypervibe created it', async () => {
+    for (const cloud of [google({ labels: { 'managed-by': 'hypervibe', 'hv-created-by': 'bootstrap' } }),
+      google({ displayName: 'Hypervibe', identities: { 'hypervibe-deploy': 'Hypervibe deploy', 'hypervibe-runtime': 'Hypervibe runtime' } })]) {
+      const preview = await run(cloud, {}, { ok: true, created: false });
+      expect(preview, JSON.stringify(preview)).toMatchObject({ success: true, mode: 'preview', projectNumber: '4242', warnings: expect.arrayContaining([expect.stringContaining('no record of creating this project')]) });
+      untouched(cloud);
+      expect(await run(cloud, { previewId: preview.previewId, confirm: true }, { ok: true, created: false })).toMatchObject({ success: true, mode: 'confirm' });
+      expect(cloud.calls.filter((call) => call.startsWith('DELETE'))).toEqual(['DELETE cloudresourcemanager.googleapis.com']);
+      connections.push({ id: 'c1', provider: 'cloudrun', scope: 'o/r', credentialsEncrypted: JSON.stringify({ projectId: GCP }) }, { id: 'c2', provider: 'cloudsql', scope: 'o/r', credentialsEncrypted: JSON.stringify({ projectId: GCP }) },
+        { id: 'c4', provider: 'cloudrun', scope: 'o/second-app', credentialsEncrypted: JSON.stringify({ projectId: GCP }) });
+      now += 1;
+    }
+  });
+
+  it('deletes nothing when Google cannot say who created the project', async () => {
+    const cloud = google({ displayName: 'Hypervibe', identities: { 'hypervibe-deploy': 500 } });
+    expect(await run(cloud, {}, { ok: true, created: false })).toMatchObject({ status: 'blocked', error: expect.stringContaining('Whether Hypervibe created the project is unknown') });
+    untouched(cloud);
   });
 
   it('refuses when the project with that id is not the one it created', async () => {
