@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
@@ -335,6 +337,10 @@ async function runLaunch(ctx: CommandContext, params: {
   if (environmentSpec.deploy?.strategy === 'branch') {
     const ci = await ensureCiRelease(ctx, params);
     if ('status' in ci) return ci;
+    // Record the file as written, so rollback still recognizes it after the template changes.
+    const launched = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+    const record = launched && releaseWorkflowRecord(launched.platformBindings, fs.readFileSync(ci.path, 'utf8'));
+    if (record) ctx.repos.environments.updatePlatformBindings(launched.id, record);
     ciWorkflow = ci;
   }
   const domains = environmentDomains(environmentSpec).map(({ domain }) => ({ name: domain,
