@@ -374,6 +374,11 @@ describe('launch exact saved-plan approval', () => {
     const sourceApply = vi.fn(async () => { routed = true; return { ok: true, data: { applied: true } }; });
     const sourcePlan = vi.fn().mockResolvedValue({ ok: true, data: { planId: 'subsequent-noop', actions: [] } });
     vi.spyOn(commandsModule, 'createCommandRegistry').mockReturnValue({ get: (name: string) => ({ execute: name === 'hv_apply' ? sourceApply : sourcePlan }) } as unknown as ReturnType<typeof commandsModule.createCommandRegistry>);
+    sourceApply.mockImplementationOnce(async () => ({ ok: true, data: { applied: false, receipts: [
+      { actionId: action.id, status: 'blocked', error: 'The public route has not reached the reviewed destination.' },
+    ] } }));
+    const blocked = await migrateEnvironment(f.ctx, { project: f.project, from: 'staging', to: 'gcp', cutover: true, planId: saved.id, confirmActions: [action.id] });
+    expect(blocked).toMatchObject({ status: 'blocked', message: expect.stringContaining('The public route has not reached the reviewed destination.') });
     const result = await migrateEnvironment(f.ctx, { project: f.project, from: 'staging', to: 'gcp', cutover: true, planId: saved.id, confirmActions: [action.id] });
     expect(result).toMatchObject({ status: 'cut_over' });
     expect(sourceApply).toHaveBeenCalledWith({ project: f.project.id, planId: saved.id, confirmActions: [action.id] });

@@ -6,6 +6,7 @@ describe('RailwayAdapter maintenance', () => {
   it('removes the exact deployment and restores replicas, sleep, cron, and deployment state', async () => {
     let deploymentStatus = 'SUCCESS';
     let deploymentId = 'deployment-before-maintenance';
+    let active = true;
     let cronSchedule: string | null = '0 * * * *';
     const updates: Array<Record<string, unknown>> = [];
     const request = vi.fn(async (document: unknown, variables?: Record<string, unknown>) => {
@@ -16,7 +17,7 @@ describe('RailwayAdapter maintenance', () => {
             numReplicas: 3,
             sleepApplication: true,
             cronSchedule,
-            activeDeployments: deploymentStatus === 'SUCCESS' ? [{ id: deploymentId }] : [],
+            activeDeployments: active ? [{ id: deploymentId }] : [],
             latestDeployment: deploymentId
               ? { id: deploymentId, status: deploymentStatus }
               : null,
@@ -31,12 +32,17 @@ describe('RailwayAdapter maintenance', () => {
       }
       if (operation.includes('mutation DeploymentRemove')) {
         expect(variables).toEqual({ id: 'deployment-before-maintenance' });
-        deploymentStatus = 'REMOVED';
+        // Removed deployments move into history. The instance now lists a
+        // previous, failed attempt and has no active deployment.
+        deploymentId = 'earlier-deployment';
+        deploymentStatus = 'FAILED';
+        active = false;
         return { deploymentRemove: true };
       }
       if (operation.includes('mutation ServiceInstanceRedeploy')) {
         deploymentId = 'deployment-after-maintenance';
         deploymentStatus = 'SUCCESS';
+        active = true;
         return { serviceInstanceRedeploy: true };
       }
       throw new Error(`Unexpected Railway operation: ${operation}`);
@@ -72,6 +78,17 @@ describe('RailwayAdapter maintenance', () => {
       success: true,
       data: { applied: 1, skipped: 0 },
     });
+    for (const [status, hasActive, schedule] of [
+      ['FAILED', true, null], ['QUEUED', false, null], ['FAILED', false, '0 * * * *'],
+    ] as const) {
+      deploymentStatus = status;
+      active = hasActive;
+      cronSchedule = schedule;
+      await expect(adapter.observeMaintenanceWorkload(environment, 'railway-service', 'cron'))
+        .resolves.toMatchObject({ state: 'unknown' });
+    }
+    active = false;
+    cronSchedule = null;
     await expect(adapter.resumeMaintenanceWorkload(environment, snapshot)).resolves.toMatchObject({
       success: true,
       data: { applied: 1, skipped: 0 },

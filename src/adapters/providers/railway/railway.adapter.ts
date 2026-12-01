@@ -7964,7 +7964,7 @@ export class RailwayAdapter implements
       const deploymentStatus = details.latestDeployment?.status;
       const active = details.activeDeployments;
       const suspended = active?.length === 0 && !details.cronSchedule
-        && (details.latestDeployment === null || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? ''));
+        && (details.latestDeployment === null || ['REMOVED', 'CANCELLED', 'FAILED'].includes(deploymentStatus ?? ''));
       // Only one exact, ready deployment can be snapshotted for a later pause or resume.
       const running = active?.length === 1 && active[0]?.id === details.latestDeployment?.id
         && ['SUCCESS', 'SLEEPING'].includes(deploymentStatus ?? '');

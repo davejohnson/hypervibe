@@ -9,7 +9,7 @@ import { browserApprovedRunActions } from './browser-approved-run.js';
 import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import { engineSecretStore } from './engine-secrets.js';
-import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor, type ActionReceipt } from '../domain/plan/converge.executor.js';
 import { createCommandRegistry } from './commands.js';
 import { MAINTENANCE_OPERATIONS } from '../domain/services/maintenance-plan.service.js';
 import pg from 'pg';
@@ -1030,8 +1030,12 @@ async function applySourceStage(ctx: CommandContext, project: Project, environme
       return { status: 'needs_confirmation', planId: plan.planId, confirmActions: required, changes: changes.map((action) => ({ id: action.id, change: action.reason ?? action.type })), estimatedMonthlyCost: [] };
     }
     const applied = await registry.get('hv_apply')!.execute({ project: project.id, planId: plan.planId, ...(required.length ? { confirmActions: required } : {}) });
-    const result = applied.data as { applied?: boolean; error?: string } | undefined;
-    if (!applied.ok || !result?.applied) return { status: 'blocked', message: `The ${stage} of ${environmentName} did not complete: ${applied.error?.message ?? result?.error ?? 'unknown result'}. Run hv_migrate with cutover=true again after checking hv_status.` };
+    const result = applied.data as { applied?: boolean; error?: string; receipts?: ActionReceipt[] } | undefined;
+    if (!applied.ok || !result?.applied) {
+      const failed = result?.receipts?.find(receipt => receipt.status === 'blocked' || receipt.status === 'failed');
+      const reason = applied.error?.message ?? result?.error ?? failed?.error ?? failed?.message ?? 'Inspect the apply run for details.';
+      return { status: 'blocked', message: `The ${stage} of ${environmentName} did not complete. ${reason} Check hv_status before continuing the cutover.` };
+    }
   }
   return { status: 'pending', message: `The ${stage} of ${environmentName} is still settling. Run hv_migrate with cutover=true again.`, receipts: [] };
 }
