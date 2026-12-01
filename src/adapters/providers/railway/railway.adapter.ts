@@ -1,4 +1,3 @@
-import { parseEnvironmentMaintenanceBinding } from '../../../domain/services/environment-maintenance.service.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
 import { createRailwayRegistryCredentialLifecycle } from './railway-registry-credential.js';
@@ -7966,6 +7965,7 @@ export class RailwayAdapter implements
         && (details.latestDeployment === null || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? ''));
       if (active?.length === 0 && details.cronSchedule === null && deploymentStatus === 'FAILED') {
         // Removal can expose an older failed attempt as latest. Confirm what happened to the reviewed deployment.
+        const { parseEnvironmentMaintenanceBinding } = await import('../../../domain/services/environment-maintenance.service.js');
         const saved = parseEnvironmentMaintenanceBinding(environment)?.workloads?.[serviceName];
         if (saved?.wasRunning === true && saved.serviceId === serviceId && saved.workloadKind === workloadKind) {
           suspended = (await this.getScopedMaintenanceDeployment(environment, saved))?.status === 'REMOVED';
