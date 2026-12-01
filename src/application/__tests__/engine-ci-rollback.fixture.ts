@@ -3,13 +3,13 @@ import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js
 import * as githubOps from '../../domain/services/github-ops.service.js';
 
 /** Shapes from GitHub's workflow-run and workflow-run-artifact endpoints. The receipt comes from the actual producer. */
-export function serveReleaseArtifact(params: { repository: string; sha: string; environment: string; spec: unknown; bindings: unknown; workflow: string; receipt: unknown; head?: { sha: string; bindings: unknown } }) {
+export function serveReleaseArtifact(params: { runId?: number; repository: string; sha: string; environment: string; spec: unknown; bindings: unknown; workflow: string; receipt: unknown; head?: { sha: string; bindings: unknown } }) {
   const { repository, sha, environment } = params;
   const path = `.github/workflows/hypervibe-release-${environment}.yml`;
   const adapter = new GitHubAdapter();
-  const run = { id: 123, name: 'release', status: 'completed', conclusion: 'success', event: 'push', head_branch: 'main', head_sha: sha, path,
+  const run = { id: params.runId ?? 123, name: 'release', status: 'completed', conclusion: 'success', event: 'push', head_branch: 'main', head_sha: sha, path,
     repository: { full_name: repository, id: 40 }, head_repository: { full_name: repository, id: 40 }, run_attempt: 1, run_started_at: '2026-07-10T10:00:00Z',
-    created_at: '2026-07-10T10:00:00Z', updated_at: '2026-07-10T10:10:00Z', html_url: 'https://github.com/' + repository + '/actions/runs/123' };
+    created_at: '2026-07-10T10:00:00Z', updated_at: '2026-07-10T10:10:00Z', html_url: 'https://github.com/' + repository + '/actions/runs/' + (params.runId ?? 123) };
   const artifact = { id: 42, name: 'hypervibe-release-' + environment, expired: false, created_at: run.updated_at, updated_at: run.updated_at,
     workflow_run: { id: run.id, repository_id: 40, head_repository_id: 40, head_sha: sha, head_branch: 'main' } };
   vi.spyOn(adapter, 'listWorkflowRuns').mockResolvedValue({ total_count: 1, workflow_runs: [run] });

@@ -494,39 +494,40 @@ describe('Google release command results and logs', () => {
     const bindings = { ...first, ...releaseWorkflowRecord(first, stale) };
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, bindings);
     const commitWithCompatibleRelease = 'c'.repeat(40);
-    const definition = 'hypervibe-release-staging.yml';
-    const rollback = async (workflow: string, revision: string, action: 'preview' | 'execute') => {
+    const serveRun = (workflow: string, revision: string, runId: number) => {
       const steps = YAML.parse(workflow).jobs.release.steps;
       const record = steps.find((s: { name?: string }) => s.name === 'Record released images');
       execFileSync('bash', ['-e', '-c', record.run], { env: { ...process.env,
-        ...record.env, RUNNER_TEMP: directory, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: revision,
+        ...record.env, RUNNER_TEMP: directory, GITHUB_RUN_ID: String(runId), GITHUB_RUN_ATTEMPT: '1', GITHUB_SHA: revision,
         GITHUB_REPOSITORY: ci.repository, RELEASE_RESULTS: record.env.RELEASE_RESULTS
           .replace(/\$\{\{ steps\.build_\w+\.outputs\.digest \}\}/g, 'sha256:' + 'b'.repeat(64))
           .replace('${{ steps.release_web.outputs.uid }}', webUid)
           .replace('${{ steps.release_worker.outputs.uid }}', 'bfbb4159-444e-4037-b904-f7e3ac10c29a') } });
       const receipt = JSON.parse(readFileSync(path.join(directory, 'hypervibe-release.json'), 'utf8'));
-      const { run, adapter } = serveReleaseArtifact({ sha: revision, repository: ci.repository, environment: 'staging', spec: f.spec, workflow, receipt,
+      const { run, adapter } = serveReleaseArtifact({ runId, sha: revision, repository: ci.repository, environment: 'staging', spec: f.spec, workflow, receipt,
         bindings: { version: 1, project: f.project.name, environments: { staging: { platformBindings: bindings } } } });
       run.event = 'workflow_dispatch';
-      if (revision === commitWithCompatibleRelease) {
-        // A new commit carrying the intended code can also be released by dispatch on this manual branch.
-        expect(YAML.parse(workflow).on).toEqual({ workflow_dispatch: {} });
-        registerHvCiTools(f.commands, f.ctx);
-        const dispatch = vi.spyOn(adapter, 'triggerWorkflow').mockResolvedValue();
-        const result = await f.commands.execute('hv_ci_trigger', { project: f.project.name, definition, ref: 'main' });
-        expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true });
-        expect(dispatch).toHaveBeenCalledWith('owner', 'app', definition, 'main', undefined);
-      }
-      return f.commands.execute('hv_rollback', { project: f.project.name, env: 'staging', toSha: revision, action, confirm: true });
+      return adapter;
     };
+    const rollback = (revision: string, action: 'preview' | 'execute') =>
+      f.commands.execute('hv_rollback', { project: f.project.name, env: 'staging', toSha: revision, action, confirm: true });
+    const adapter = serveRun(stale, sha, 123);
     for (const action of ['preview', 'execute'] as const) {
-      const refused = await rollback(stale, sha, action);
+      const refused = await rollback(sha, action);
       expect(refused).toMatchObject({ ok: false, error: { message: expect.stringMatching(/Select another successful release.*new commit on main.*hv_ci_trigger/) } });
     }
     expect(f.fetch.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toEqual([]);
-    // Follow the refusal using a different retained release, also from before the template change.
-    expect(await rollback(compatible, commitWithCompatibleRelease, 'preview')).toMatchObject({ ok: true, data: {
-      sourceRunId: '123', workloads: [{ name: 'web' }, { name: 'worker' }] } });
+    // Dispatch the restored app code on the release branch, then preview the newly produced receipt.
+    const definition = 'hypervibe-release-staging.yml';
+    expect(YAML.parse(compatible).on).toEqual({ workflow_dispatch: {} });
+    registerHvCiTools(f.commands, f.ctx);
+    const dispatch = vi.spyOn(adapter, 'triggerWorkflow').mockResolvedValue();
+    const result = await f.commands.execute('hv_ci_trigger', { project: f.project.name, definition, ref: 'main' });
+    expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true });
+    expect(dispatch).toHaveBeenCalledWith('owner', 'app', definition, 'main', {});
+    serveRun(compatible, commitWithCompatibleRelease, 124);
+    expect(await rollback(commitWithCompatibleRelease, 'preview')).toMatchObject({ ok: true, data: {
+      sourceRunId: '124', workloads: [{ name: 'web' }, { name: 'worker' }] } });
   });
 
   it('rolls a data-backed app back by SHA without rebuilding or running its release command', async () => {

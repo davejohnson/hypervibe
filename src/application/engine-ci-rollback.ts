@@ -143,7 +143,7 @@ export async function ciRollbackCandidate(current: ProjectSpec, name: string, sh
   } catch (error) {
     if (error instanceof UnrecognizedWorkflow) return { blocked: `The workflow that produced this release (${workflow} at ${sha.slice(0, 7)}) could not be verified against the release settings at that commit. `
       + 'Select another successful release with a retained image receipt and preview its Git SHA with hv_rollback. '
-      + `To release the intended code again, restore it in a new commit on ${branch} and publish that commit. If releases are manual, run the environment’s release workflow with hv_ci_trigger.` };
+      + `To release the intended code again, publish a new commit on ${branch} with that code and its matching managed workflow. If releases are manual, run the environment’s release workflow with hv_ci_trigger.` };
     return { blocked: 'Hypervibe could not verify the original release workflow, commit, image receipt and workload identities for this SHA.' };
   }
 }
