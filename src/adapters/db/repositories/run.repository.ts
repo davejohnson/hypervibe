@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import { productionSource } from '../../../lib/production-source.js';
 import { randomUUID } from 'crypto';
 import { lstatSync } from 'node:fs';
@@ -56,6 +57,19 @@ function retainedAfterApply(action: PlanAction, address: string): boolean {
   });
   return operations.every(Boolean) && (action.type !== 'destroy' || operations.includes('delete'))
     && operations[segment.addresses.indexOf(address)] !== 'delete';
+}
+
+export const INTERRUPTED_APPLY = 'The process that started this apply stopped before it finished, so its outcome is unknown. Check the environment with hv_status, then plan again.';
+
+/**
+ * True only when the apply was started on this computer by a process that no longer exists. An apply with no
+ * recorded owner, or one started elsewhere, is left alone: it may still be running.
+ */
+export function applyOwnerIsGone(owner: unknown): boolean {
+  const { pid, host } = (owner ?? {}) as { pid?: unknown; host?: unknown };
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || host !== hostname() || pid === process.pid) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
 
 export class RunRepository {
@@ -189,6 +203,12 @@ export class RunRepository {
           candidate.plan,
           `runs.plan (${candidate.id})`
         ) as Record<string, unknown>;
+        // An apply whose process died can never finish. Close it here, or it would hold its environment for good.
+        if (applyOwnerIsGone(activeDocument.owner)) {
+          db.prepare(`UPDATE runs SET status = 'failed', error = ?, completed_at = ? WHERE id = ? AND status = 'running'`)
+            .run(INTERRUPTED_APPLY, new Date().toISOString(), candidate.id);
+          return false;
+        }
         const locked = Array.isArray(activeDocument.lockEnvironmentIds)
           ? activeDocument.lockEnvironmentIds.filter((value): value is string => typeof value === 'string')
           : [];
@@ -234,6 +254,7 @@ export class RunRepository {
           environmentName: input.environmentName,
           specRevision: input.specRevision,
           lockEnvironmentIds: [...requestedEnvironmentIds],
+          owner: { pid: process.pid, host: hostname() },
           ...(requestedResourceKeys.size ? { lockResourceKeys: [...requestedResourceKeys].sort() } : {}),
         }),
         JSON.stringify([]),

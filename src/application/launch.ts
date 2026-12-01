@@ -1,3 +1,4 @@
+import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
@@ -97,12 +98,7 @@ export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
  * deleting or adopting needs a token naming that kind of change, so approval to
  * create a database never authorizes replacing or deleting it later.
  */
-export function approvalToken(action: PlanAction): string {
-  if (action.type === 'replace' || action.type === 'destroy') return `${action.type}:${action.id}`;
-  if (action.metadata?.engineAdopt === true) return `adopt:${action.id}`;
-  if (action.metadata?.engineMajorUpgrade === true) return `upgrade:${action.id}`;
-  return action.id;
-}
+export { approvalToken };
 
 function summarize(action: PlanAction): { id: string; change: string } {
   return { id: action.id, change: action.id === 'billing:monthly-warning' ? action.resource.name + '. ' + action.reason : action.reason };
