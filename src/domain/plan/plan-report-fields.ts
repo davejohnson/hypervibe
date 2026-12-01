@@ -1,4 +1,4 @@
-import { accessClasses, storedAccess } from '../../adapters/engine/opentofu/access-review.js';
+import { accessClasses, storedAccess } from './access-review.js';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 type Field = Record<string, unknown>;

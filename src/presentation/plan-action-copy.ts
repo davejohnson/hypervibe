@@ -27,6 +27,8 @@ export const isQueueDisconnect = (action: PlanReportAction) => action.kind === '
 
 function actionLabel(action: PlanReportAction): string {
   const { id, kind, name, type } = action;
+  // Transfer setup records the exact account, empty container or read grant as its label.
+  if (type === 'create' && action.provider === 'gcp' && /^transfer-slot:(?:account|secret|read):/.test(id)) return name;
   if (isSecretReadPermission(action)) {
     if (type === 'create') return 'Allow the app to read ' + name;
     if (type === 'destroy') return 'Remove the app’s read permission for ' + name;
