@@ -7,20 +7,22 @@ import { cloudFacts } from './plan-report-links.js';
 import { groupPlanNotices } from './plan-report-notices.js';
 import { planReportStyle } from './plan-report-style.js';
 import { timeTag } from './local-time.js';
+import { describePlanAction, routinePlanActions, isQueueDisconnect } from './plan-action-copy.js';
 
-type ReviewActionType = PlanActionType | 'grant' | 'revoke';
+type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
 /** The verb on each action. */
 const types: Record<ReviewActionType, string> = {
   create: 'Add', update: 'Change', replace: 'Replace', destroy: 'Delete', noop: 'No change',
-  grant: 'Grant access', revoke: 'Remove access',
+  grant: 'Grant access', revoke: 'Remove access', disconnect: 'Disconnect',
 };
 /** The same types as a count: "3 new", "1 deleted". */
 const tallies: Record<ReviewActionType, string> = {
-  create: 'New', update: 'Changed', replace: 'Replaced', destroy: 'Deleted', noop: 'Unchanged',
-  grant: 'Access granted', revoke: 'Access removed',
+  create: 'to add', update: 'to update', replace: 'to replace', destroy: 'to remove', noop: 'unchanged',
+  grant: 'permission to grant', revoke: 'permission to remove', disconnect: 'to disconnect',
 };
 
 function reviewType(action: PlanReportAction): ReviewActionType {
+  if (isQueueDisconnect(action)) return 'disconnect';
   if (isSecretReadPermission(action)) {
     if (action.type === 'create') return 'grant';
     if (action.type === 'destroy') return 'revoke';
@@ -97,21 +99,68 @@ export function onlyPullRequestFiles(actions: PlanReportAction[]) {
   return pending.length === 1 ? pending[0]!.repositoryFiles : undefined;
 }
 
-/** One sentence in everyday words, so the reader knows the size of the plan before any detail. Deletion is always stated. */
-function headline(actions: PlanReportAction[]): string {
-  const alone = actions.filter(leftAlone).length;
-  const untouched = alone ? ` ${alone === 1 ? '1 other thing already matches and is' : `${alone} other things already match and are`} left alone.` : '';
-  const files = onlyPullRequestFiles(actions);
+export const proposedActionCount = (report: PlanReport) => report.actions.filter(action => !leftAlone(action)).length;
+
+function headline(report: PlanReport, pending: PlanReportAction[], lightTone: boolean): string {
+  const alone = report.actions.filter(leftAlone).length;
+  const untouched = alone ? ` ${quantity(alone, 'other step')} ${alone === 1 ? 'needs' : 'need'} no action.` : '';
+  const files = onlyPullRequestFiles(report.actions);
   if (files?.length) {
     const noun = files.every(file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file.path)) ? 'workflow file' : 'repository file';
     return `One pull request covers ${quantity(files.length, noun)}.${untouched}`;
   }
-  const count = (type: ReviewActionType) => actions.filter(action => reviewType(action) === type).length;
-  const verbs: Array<[ReviewActionType, string]> = [['create', 'adds'], ['update', 'changes'], ['replace', 'replaces'], ['destroy', 'deletes'], ['grant', 'grants access for'], ['revoke', 'removes access for']];
-  const parts = verbs.filter(([type]) => count(type)).map(([type, verb]) => `${verb} ${quantity(count(type), 'thing')}`);
-  if (!parts.length) return actions.length ? 'Nothing needs to change. Everything already matches.' : 'This plan has nothing in it.';
-  const removal = count('destroy') ? '' : count('replace') ? ' Replacing removes the old one; nothing else is deleted.' : ' Nothing is deleted.';
-  return `This plan ${listed(parts)}.${removal}${untouched}`;
+  if (!report.actions.length) return 'This plan lists no actions.';
+  if (!pending.length) {
+    if (report.actions.some(action => !action.verified)) return 'No changes proposed. Some current settings are unconfirmed.';
+    return lightTone ? 'No changes proposed. The to-do list can take a nap.' : 'No changes proposed.';
+  }
+  const removals = (['destroy', 'replace', 'revoke'] as const).flatMap(type => {
+    const count = pending.filter(action => reviewType(action) === type).length;
+    return count ? [quantity(count, {destroy: 'removal', replace: 'replacement', revoke: 'permission removal'}[type])] : [];
+  });
+  return quantity(pending.length, 'proposed action') + (removals.length ? ', including ' + listed(removals) : '') + '.' + untouched;
+}
+
+function attentionBadges(actions: PlanReportAction[]): string {
+  const steps = (count: number) => count === 1 ? '1 step' : `${count} steps`;
+  return ([
+    [actions.filter(action => action.requiresConfirm).length, 'confirm', () => 'flagged for confirmation', (n: number) => `${steps(n)} ${n === 1 ? 'requires' : 'require'} explicit confirmation.`],
+    [actions.filter(action => action.billable).length, 'cost', () => 'may incur charges', (n: number) => `${steps(n)} may incur provider charges.`],
+    [actions.filter(action => action.dataBearing).length, 'data', (n: number) => n === 1 ? 'holds data' : 'hold data', (n: number) => `${steps(n)} ${n === 1 ? 'touches' : 'touch'} something that stores your data.`],
+  ] as Array<[number, string, (n: number) => string, (n: number) => string]>).filter(([count]) => count)
+    .map(([count, kind, label, tip]) => `<span class="badge" data-badge="${kind}" title="${escape(tip(count))}" aria-label="${escape(tip(count))}">${count} ${label(count)}</span>`).join('');
+}
+
+function lightToneFor(report: PlanReport): boolean {
+  return !report.blocked.length && !report.warnings.length && !report.setupPurpose && !report.approval
+    && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
+    && routinePlanActions(report.actions);
+}
+
+function reviewPriority(action: PlanReportAction): number {
+  if (action.type === 'destroy' || action.type === 'replace') return 0;
+  if (isSecretReadPermission(action) || action.fieldChanges?.some(change => /^Change (?:service )?access from /.test(change))) return 1;
+  if (action.dataBearing || action.billable || action.requiresConfirm || !action.verified) return 1;
+  return 2;
+}
+
+/** The decision and the export share the same preview. The complete list stays in plan order. */
+export function renderPlanOverview(report: PlanReport): string {
+  const badges = attentionBadges(report.actions);
+  const flags = badges ? `<span class="badges">${badges}</span>` : '';
+  if (report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope) {
+    return flags ? `<p class="headline">${flags}</p>` : '';
+  }
+  const pending = report.actions.filter(action => !leftAlone(action));
+  const lightTone = lightToneFor(report);
+  const others = pending.filter(action => !action.repositoryFiles?.length);
+  const preview = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b)).slice(0, 3);
+  const items = preview.map(action => {
+    const { title, effect } = describePlanAction(action, lightTone);
+    return `<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(providerName(action.provider))}</span>${effect ? `<p>${escape(effect)}</p>` : ''}</li>`;
+  }).join('');
+  const more = others.length > preview.length ? `<a href="#review">Review all ${pending.length} proposed actions ↓</a>` : '';
+  return `<div class="plan-overview"><p class="headline"><span>${escape(headline(report, pending, lightTone))}</span>${flags}</p>${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
 }
 
 function repositoryFileLabel(path: string): string {
@@ -149,12 +198,12 @@ ${paths ? `<details><summary>Show workflow file paths</summary><ul>${paths}</ul>
   }).join('');
 }
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean) {
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean) {
   const type = reviewType(action);
-  const title = actionTitle(action);
-  const name = title !== action.name ? fact('Resource name', escape(action.name)) : '';
+  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone);
+  const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
   const flags = [
-    action.billable && 'Costs money', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
+    action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
   ].filter(Boolean);
   // A prerequisite is named the way its own row is. One the plan does not list has no name to show.
   const dependencies = action.dependsOn.flatMap(id => {
@@ -163,16 +212,17 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
-    <details><summary><span class="status">${types[type]}</span>
-    <span class="action-main"><span class="action-name">${escape(title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span></span></summary>
+    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
+    ${copy.effect ? `<span class="action-effect">${escape(copy.effect)}</span>` : ''}</span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
-    ${action.reason && !action.repositoryFiles?.length ? `<p>${escape(action.reason)}</p>` : ''}<dl>
+    ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${escape(action.reason)}</p>` : ''}<dl>
+    ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
     ${name}
     ${accessCheck ? '' : fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
     ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}</dl></div></details></li>`;
 }
 
-export function renderPlanReportContent(report: PlanReport, options: { localReview?: boolean; repositoryReviewInHeading?: boolean } = {}): string {
+export function renderPlanReportContent(report: PlanReport, options: { localReview?: boolean; overviewInHeading?: boolean } = {}): string {
   const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
   // Things that already match are not listed: nothing happens to them, so they are only counted in the sentence.
   // One that still needs the reader's OK stays. An access check is a list of checks, not changes, so it shows every one.
@@ -182,8 +232,9 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
   actions.forEach((action, i) => indexes.set(action.id, indexes.has(action.id) ? null : i));
   const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
   const titles = actions.map(actionTitle);
+  const lightTone = !accessCheck && lightToneFor(report);
   const rows = actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck)).join('');
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone)).join('');
   const { warnings, costs, next, detail } = groupPlanNotices(report);
   const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
@@ -208,17 +259,8 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
     ] : []),
     fact('Approval', !options.localReview && report.approval === 'whole-plan' ? 'Approve the whole plan in the chat or terminal where you requested it.' : undefined),
   ].join('');
-  // Small badges beside the sentence; the explanation is in each badge's tooltip and accessible name.
-  const steps = (count: number) => count === 1 ? '1 step' : `${count} steps`;
-  const badges = ([
-    [report.actions.filter(action => action.requiresConfirm).length, 'confirm', (n: number) => n === 1 ? 'needs your OK' : 'need your OK', (n: number) => `${steps(n)} will not run until you approve.`],
-    [report.actions.filter(action => action.billable).length, 'cost', (n: number) => n === 1 ? 'costs money' : 'cost money', (n: number) => `${steps(n)} ${n === 1 ? 'creates or changes' : 'create or change'} something you pay for.`],
-    [report.actions.filter(action => action.dataBearing).length, 'data', (n: number) => n === 1 ? 'holds data' : 'hold data', (n: number) => `${steps(n)} ${n === 1 ? 'touches' : 'touch'} something that stores your data.`],
-  ] as Array<[number, string, (n: number) => string, (n: number) => string]>).filter(([count]) => count)
-    .map(([count, kind, label, tip]) => `<span class="badge" data-badge="${kind}" title="${escape(tip(count))}" aria-label="${escape(tip(count))}">${count} ${label(count)}</span>`).join('');
-  const lead = [accessCheck ? '' : `<span>${escape(headline(report.actions))}</span>`, badges ? `<span class="badges">${badges}</span>` : ''].join('');
-  return `${lead ? `<p class="headline">${lead}</p>` : ''}${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}
-${options.repositoryReviewInHeading ? '' : repositoryPullRequestReview(report)}
+  return `${options.overviewInHeading ? '' : renderPlanOverview(report)}${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}
+${options.overviewInHeading ? '' : repositoryPullRequestReview(report)}
 ${notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : ''}
 ${mapSection(map, accessCheck)}
 <section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2><span class="muted">${quantity(actions.length, 'action')}</span></div>

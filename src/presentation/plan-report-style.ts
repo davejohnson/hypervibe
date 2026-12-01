@@ -66,6 +66,10 @@ section { margin-top: 30px; }
 .repository-review li span { display: block; }
 .repository-review details { margin-top: 12px; }
 .repository-review summary { cursor: pointer; }
+.plan-overview { margin: 16px 0; overflow-wrap: anywhere; }
+.plan-overview ul { margin: 10px 0; padding-left: 1.25rem; }
+.plan-overview li + li { margin-top: .65rem; }
+.plan-overview li p { margin: .15rem 0 0; }
 .notice ul { padding-left: 20px; }
 .resource-map {
   position: relative; padding: clamp(13px, 2vw, 24px); border-radius: 12px; border: 1px solid var(--frame);
@@ -104,6 +108,7 @@ input, select { width: 100%; font-size: .92rem; }
 .action-main { flex: 1; gap: 4px 14px; }
 .action-name { flex: 1 1 17rem; min-width: 0; font-weight: 600; }
 .action-kind { font-size: .8rem; color: var(--muted); }
+.action-effect { flex-basis: 100%; font-size: .94rem; overflow-wrap: anywhere; }
 .status { flex: 0 0 5.4em; font-weight: 650; }
 .detail { padding: 3px 22px 17px; }
 .detail dl { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 10px 24px; }

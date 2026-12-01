@@ -52,8 +52,12 @@ describe('reviewing a workflow pull request', () => {
       expect(visible).not.toMatch(/GitHub infrastructure needs a reviewable repository change|private-workflow-command/);
     }
     const beforeApproval = text(local.slice(0, local.indexOf('id="approval"')));
-    expect(beforeApproval).not.toMatch(/UNCHANGED_TOKEN|OTHER_KEY/);
-    expect(local).toContain('>Approve plan</button>');
+    expect(beforeApproval).toContain('OTHER_KEY');
+    expect(beforeApproval).not.toContain('UNCHANGED_TOKEN');
+    const pullRequest = text(local.split('aria-label="Proposed repository changes"')[1]!.split('</section>')[0]!);
+    expect(pullRequest).toContain('OPENAI_API_KEY');
+    expect(pullRequest).not.toMatch(/UNCHANGED_TOKEN|OTHER_KEY/);
+    expect(local).toContain('>Approve all 3 actions</button>');
     expect(local).not.toContain('Running the proposed automation can incur charges.');
   });
 
