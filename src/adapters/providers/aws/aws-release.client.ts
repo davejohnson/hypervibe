@@ -371,6 +371,30 @@ export async function awsReleaseCreationTime(target: AwsReleaseTarget, type: 'ec
   } finally { scheduler.destroy(); }
 }
 
+/**
+ * The image in the latest revision of each task family, which is what OpenTofu compares a plan against.
+ * A family that does not exist yet is left out. Any other failure is reported, never read as "does not exist".
+ */
+export async function awsLatestTaskImages(target: Pick<AwsReleaseTarget, 'region' | 'credentials'>, families: string[]): Promise<{ images: Record<string, string> } | { unknown: string }> {
+  const ecs = new ECSClient({ region: target.region, credentials: target.credentials });
+  try {
+    const images: Record<string, string> = {};
+    for (const family of families) {
+      try {
+        const task = (await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: family }))).taskDefinition;
+        const image = task?.family === family ? task.containerDefinitions?.find(container => container.name === 'app')?.image : undefined;
+        if (!image) return { unknown: `AWS returned no application image for the task ${family}.` };
+        images[family] = image;
+      } catch (error) {
+        const refused = error as { name?: string; message?: string };
+        if (refused.name === 'ClientException' && /Unable to describe task definition/i.test(refused.message ?? '')) continue;
+        return { unknown: `AWS could not read the current image of the task ${family}. Check the AWS connection and plan again.` };
+      }
+    }
+    return { images };
+  } finally { ecs.destroy(); }
+}
+
 export async function currentAwsReleaseTask(target: AwsReleaseTarget, cluster: string, family: string, serviceArn?: string): Promise<string | undefined> {
   const ecs = ecsClient(target);
   if (!serviceArn) return (await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: family }))).taskDefinition?.taskDefinitionArn;
