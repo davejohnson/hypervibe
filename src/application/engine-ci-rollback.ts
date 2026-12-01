@@ -74,6 +74,24 @@ async function releaseContract(input: { rawSpec: unknown; bindings: unknown; wor
   return { spec, env, expected };
 }
 
+/**
+ * A push release that is still running would finish after a rollback and put the newer image back. The rollback
+ * that reads its source from GitHub already checks this; one that uses this computer's own release record did not.
+ * A failed read does not stop the rollback: it is the emergency path, and only a release seen running blocks it.
+ */
+export async function ciReleaseInFlight(current: ProjectSpec, name: string): Promise<{ blocked: string } | undefined> {
+  const intent = engineCiIntent(current, name);
+  if (!intent) return;
+  const github = getGitHubAdapter(intent.repository);
+  if ('error' in github) return;
+  const [owner, repo] = intent.repository.split('/');
+  try {
+    const history = await rollbackHistory(github.adapter, owner!, repo!, `.github/workflows/hypervibe-release-${name}.yml`);
+    if (history.some(run => run.status !== 'completed')) return { blocked: 'A release is running or queued. Wait for it to finish before rolling back.' };
+  } catch { /* unreadable history is not a running release */ }
+  return;
+}
+
 /** Read workflow records only from commits verified on the environment's release branch. */
 export async function ciRollbackCandidate(current: ProjectSpec, name: string, sha: string): Promise<EngineRollbackCandidate | { blocked: string }> {
   const intent = engineCiIntent(current, name);
