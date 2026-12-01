@@ -51,6 +51,9 @@ export async function awsSpend({ ctx, project, environment, spec, signal }: Spen
     }
     return saved.report;
   }
+  // AWS spend is read from the budget behind the monthly warning. Without one there is nothing to read, which is
+  // different from a read that failed (observed live on 2026-12-01: the budget lookup answered "does not exist").
+  if (!spec.environments[environment.name]?.spendWarning) return unknownSpend('AWS reports this environment\'s spend through its monthly spend warning, and none is set. Add a monthly spend warning to see spend here.');
   const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
   if ('blocked' in context || context.environment.id !== environment.id || context.connection.accountId !== environment.platformBindings.projectId) return unknownSpend('The AWS billing account could not be verified.');
   const { readAwsBudget } = await import('../adapters/providers/aws/aws-environment-spend.js');

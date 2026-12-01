@@ -261,6 +261,20 @@ it('observes a CI-created worker revision in the exact bound task family', async
   definition = `${ecs}:task-definition/unrelated:2`;
   expect((await collectProjectDeploymentHealth(request)).state).toBe('unknown');
 });
+it('says what a job last did when the current release has not run yet, without counting that run as the current one', async () => {
+  // Seen live on 2026-12-01: every release registers a new revision, so the job read as never run until its next schedule.
+  const { project, environment } = fixture('aws'); const ecs = `arn:aws:ecs:eu-west-1:${account}`; const clusterArn = `${ecs}:cluster/exact`;
+  const recorded = `${ecs}:task-definition/nightly:1`; const current = `${ecs}:task-definition/nightly:2`; const taskOld = `${ecs}:task/exact/old`;
+  (environment.platformBindings as any).services.web = { serviceId: recorded, taskDefinitionArn: recorded, clusterArn, resourceType: 'ecs-task', workloadKind: 'cron', region: 'eu-west-1' };
+  awsTransport((r) => {
+    if (r.target.endsWith('DescribeTaskDefinition')) return { data: { taskDefinition: { taskDefinitionArn: r.body.taskDefinition === recorded ? recorded : current, family: 'nightly', status: 'ACTIVE' } } };
+    if (r.target.endsWith('ListTasks')) return { data: { taskArns: r.body.desiredStatus === 'STOPPED' ? [taskOld] : [] } };
+    if (r.target.endsWith('DescribeTasks')) return { data: { tasks: [{ taskArn: taskOld, taskDefinitionArn: recorded, clusterArn, createdAt: 1700000000, lastStatus: 'STOPPED', containers: [{ name: 'app', exitCode: 0 }] }] } };
+  });
+  const health = await collectProjectDeploymentHealth({ project, environments: [environment], desiredServiceNamesByEnvironment: { staging: ['web'] } });
+  expect(health.state).toBe('unknown');
+  expect(JSON.stringify(health)).toMatch(/The current release has not run yet\. The last retained run, made by an earlier release at 2023-11-14T22:13:20\.000Z, succeeded\./);
+});
 it('matches cron history to the latest ACTIVE revision after CI without accepting an older successful execution', async () => {
   const { project, environment } = fixture('aws'); const ecs = `arn:aws:ecs:eu-west-1:${account}`; const clusterArn = `${ecs}:cluster/exact`;
   const recorded = `${ecs}:task-definition/nightly:1`; const current = `${ecs}:task-definition/nightly:2`; const taskOld = `${ecs}:task/exact/old`; const taskNew = `${ecs}:task/exact/new`;
