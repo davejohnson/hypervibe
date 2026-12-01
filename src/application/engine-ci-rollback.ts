@@ -1,15 +1,17 @@
 import { z } from 'zod';
+import YAML from 'yaml';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { releaseSource, rollbackHistory } from '../domain/services/github-release-source.js';
 import { assertCurrentReleaseAttempt, assertSameReleaseAttempt } from '../domain/services/ios-release-attempt.js';
 import { admitEngineCiRelease } from '../domain/spec/engine-ci-binding.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
+import { wroteReleaseWorkflow } from '../domain/spec/release-workflow-record.js';
 import { repoBindingsFileSchema } from '../domain/spec/repo-bindings.schema.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { taskDefinitionIdentity } from '../adapters/providers/aws/aws-task-identity.js';
 import { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
 import { isEngineCiReceiptProducer } from './engine-ci-workflow.js';
-import { renderReleaseWorkflow } from './infrastructure-engine-ci.js';
+import { cloudRunReleaseInvocation, renderReleaseWorkflow, type ReleaseWorkflowInput } from './infrastructure-engine-ci.js';
 import { gcpBoundRelease } from './launch.js';
 import { immutableImage, type EngineRollbackCandidate, type RollbackWorkload } from './engine-rollback.js';
 
@@ -26,8 +28,18 @@ const gcpBindings = z.object({ projectId: z.string(), environmentId: z.string(),
 /** The one refusal a person can act on: every other failure here means the release evidence itself is inconsistent. */
 class UnrecognizedWorkflow extends Error {}
 
+/** A recorded Cloud Run workflow embeds the workload commands it ran, independently of its committed spec. */
+function matchesCloudRunWorkloads(config: ReleaseWorkflowInput, workflow: string): boolean {
+  const program = YAML.parse(workflow);
+  const steps = program?.jobs?.release?.steps;
+  if (program?.env?.GCP_PROJECT !== config.gcpProjectId || program?.env?.GCP_REGION !== config.region || !Array.isArray(steps)) return false;
+  const releases = steps.filter(step => step.id?.startsWith('release_') || step.name?.startsWith('Release '));
+  const commands = releases.map(step => step.run?.trimEnd().split('\n').at(-1));
+  return commands.length === config.services.length && config.services.every(service => commands.includes(cloudRunReleaseInvocation(service)));
+}
+
 /** Derive the producing workflow and exact workload/registry identities from its own commit. */
-function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string; wrote: boolean }) {
+async function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string; wasWritten: () => Promise<boolean> }) {
   const { repository, branch, name } = input;
   const spec = projectSpecSchema.parse(input.rawSpec);
   const env = spec.environments[name];
@@ -39,8 +51,10 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const bound = gcpBindings.parse(envelope.environments[name]?.platformBindings);
     if (envelope.project !== spec.project || bound.engine.ci.repository.toLowerCase() !== repository.toLowerCase()) throw new Error('Different source repository.');
     const config = gcpBoundRelease(spec, name, bound, { gcpProjectId: bound.projectId, region: bound.environmentId }, bound.engine.ci);
-    if ('blocked' in config || !(input.wrote || input.workflow === renderReleaseWorkflow(config)
-      || config.production === undefined && input.workflow === renderReleaseWorkflow({ ...config, production: false }))) {
+    if ('blocked' in config) throw new Error(config.blocked);
+    const matchesTemplate = input.workflow === renderReleaseWorkflow(config)
+      || config.production === undefined && input.workflow === renderReleaseWorkflow({ ...config, production: false });
+    if (!matchesTemplate && !(await input.wasWritten() && matchesCloudRunWorkloads(config, input.workflow))) {
       throw new UnrecognizedWorkflow();
     }
     for (const w of config.services) expected.set(w.name, { resource: `projects/${bound.projectId}/locations/${bound.environmentId}/${w.kind}/${w.resource}`, registry: w.image, resourceUid: bound.services[w.name]?.resourceUid });
@@ -48,7 +62,7 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const admitted = admitEngineCiRelease({ ...input, environmentName: name, ref: 'refs/heads/' + branch });
     if (admitted.status !== 'ready') throw new Error('The original CI environment is not applied.');
     const { binding } = admitted;
-    if (!input.wrote && !isEngineCiReceiptProducer(binding, input.workflow)) throw new UnrecognizedWorkflow();
+    if (!isEngineCiReceiptProducer(binding, input.workflow) && !await input.wasWritten()) throw new UnrecognizedWorkflow();
     const registry = binding.aws?.repositoryUrl ?? binding.azure!.registryLoginServer + '/' + AZURE_IMAGE_REPOSITORY;
     const bound = z.object({ services: z.record(z.string(), z.object({ serviceId: z.string(), resourceCreatedAt: z.string().min(1).optional() })).optional() })
       .parse(repoBindingsFileSchema.parse(input.bindings).environments[name]?.platformBindings);
@@ -60,13 +74,8 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
   return { spec, env, expected };
 }
 
-/**
- * `wrote` answers whether the environment's bindings record Hypervibe writing exactly this workflow file. Without it, a
- * past file is recognized only when today's template still renders it, so every template change would
- * strand the releases made before it.
- */
-export async function ciRollbackCandidate(current: ProjectSpec, name: string, sha: string,
-  wrote: (workflow: string) => boolean = () => false): Promise<EngineRollbackCandidate | { blocked: string }> {
+/** Read workflow records only from commits verified on the environment's release branch. */
+export async function ciRollbackCandidate(current: ProjectSpec, name: string, sha: string): Promise<EngineRollbackCandidate | { blocked: string }> {
   const intent = engineCiIntent(current, name);
   if (!intent) return { blocked: 'This environment has no branch release workflow.' };
   const { repository, branch } = intent;
@@ -98,7 +107,17 @@ export async function ciRollbackCandidate(current: ProjectSpec, name: string, sh
     const released = receipt.parse(raw);
     if (released.repository !== repository || released.environment !== name || released.revision !== sha || released.runId !== String(run.id)
       || released.runAttempt !== String(run.run_attempt) || !source || !bindings || !program) throw new Error('Incomplete source receipt.');
-    const contract = releaseContract({ rawSpec: JSON.parse(source), bindings: JSON.parse(bindings), workflow: program, branch, repository, sha, name, wrote: wrote(program) });
+    const envelope = repoBindingsFileSchema.parse(JSON.parse(bindings));
+    const matchesRecord = (document: typeof envelope) => document.project === current.project
+      && wroteReleaseWorkflow(document.environments[name]?.platformBindings ?? {}, program);
+    const wasWritten = async () => {
+      if (matchesRecord(envelope)) return true;
+      if (head === sha) return false;
+      // A later launch can record a workflow already installed on the release branch.
+      const latest = await adapter.getFileContent(owner!, repo!, '.hypervibe/bindings.json', head);
+      return !!latest && matchesRecord(repoBindingsFileSchema.parse(JSON.parse(latest)));
+    };
+    const contract = await releaseContract({ rawSpec: JSON.parse(source), bindings: envelope, workflow: program, branch, repository, sha, name, wasWritten });
     if (contract.spec.project !== current.project || contract.env.hosting.provider !== currentEnv.hosting.provider
       || contract.expected.size !== Object.keys(currentEnv.services).length || released.results.length !== contract.expected.size
       || new Set(released.results.map(r => r.service)).size !== released.results.length) throw new Error('Different release scope.');
@@ -122,10 +141,9 @@ export async function ciRollbackCandidate(current: ProjectSpec, name: string, sh
     if (released.baseImage && !workloads.every(w => w.image.split('@')[0] === released.baseImage!.split('@')[0])) throw new Error('Different base image registry.');
     return { commit: sha, sourceRunId: String(run.id), ...(runStartedAt ? { runStartedAt } : {}), workloads, baseImage: released.baseImage, hasDockerfile: released.hasDockerfile };
   } catch (error) {
-    if (error instanceof UnrecognizedWorkflow) return { blocked: `The workflow file that made this release (${workflow} at ${sha.slice(0, 7)}) is not one Hypervibe recorded writing, `
-      + 'and the current Hypervibe would not write it. It was either edited by hand or written by an earlier Hypervibe before these records were kept, '
-      + 'so its release record cannot be trusted and nothing was changed. To undo the release, revert the commit and push so a new release runs. '
-      + 'Or install the Hypervibe version named in that workflow file and roll back with it.' };
+    if (error instanceof UnrecognizedWorkflow) return { blocked: `The workflow that produced this release (${workflow} at ${sha.slice(0, 7)}) could not be verified against the release settings at that commit. `
+      + 'Select another successful release with a retained image receipt and preview its Git SHA with hv_rollback. '
+      + `To release the intended code again, publish a new commit on ${branch} with that code and its matching managed workflow. If releases are manual, run the environment’s release workflow with hv_ci_trigger.` };
     return { blocked: 'Hypervibe could not verify the original release workflow, commit, image receipt and workload identities for this SHA.' };
   }
 }

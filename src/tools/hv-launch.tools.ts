@@ -129,7 +129,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           const waiting = (result.domains ?? (result.domain ? [result.domain] : [])).filter(item => item.status === 'certificate_pending');
           const live = result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.';
           return commandSuccess(result, {
-            ...(result.ciWorkflow?.changed ? { warnings: [`Hypervibe wrote ${result.ciWorkflow.path}. Commit and push it to ${result.ciWorkflow.branch} to turn on automatic releases.`] } : {}),
+            ...(result.ciWorkflow?.filesToCommit?.length ? { warnings: [
+              `Commit and push ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch} so teammates can use this release workflow for rollback.`,
+            ] } : {}),
             hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : live,
             next: waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });

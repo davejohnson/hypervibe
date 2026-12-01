@@ -70,14 +70,13 @@ domains, promotion or deployment-history listing to AWS/Azure. For an app rollba
 restores its per-workload image digests through the configured cloud connection.
 The local rollback skips builds, release commands and data recovery.
 
-Rollback accepts a past release only when its workflow file is one Hypervibe wrote.
-Each `hv_launch` records a fingerprint of the exact file it writes under
-`releaseWorkflows` in the environment's entry in `.hypervibe/bindings.json`. Commit
-that change with the workflow file. A recorded file stays accepted after a later
-Hypervibe changes the template, on any computer with the repository. A file with
-no record is accepted only while the current template still renders it. The
-record guards against accidental edits; anyone who can push to the release
-branch can already release.
+When `hv_launch` adds a workflow fingerprint to `.hypervibe/bindings.json`,
+it names the files to commit and the release branch to push them to. An existing
+project can gain its first fingerprint while the workflow file stays the same.
+Publishing the record lets a teammate recognize the earlier workflow after a
+template update. Workflows that match a supported template still work without a
+record. For Cloud Run, rollback also checks that the recorded workflow used the
+start command declared for each service or worker in the release commit.
 Provider-specific refusals remain in force. A receipt establishes what the
 runner observed; it does not prove a later scheduled job succeeded or qualify
 backup/recovery readiness. Live qualification remains tracked separately from

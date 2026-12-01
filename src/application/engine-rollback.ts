@@ -10,7 +10,6 @@ import type { CommandContext } from './context.js';
 import type { EngineReleaseResult } from '../domain/ports/infrastructure-engine.port.js';
 import { rollbackStatelessRelease, statelessReleaseSchema } from './stateless-rollback.js';
 import { commandError, commandSuccess } from './results.js';
-import { wroteReleaseWorkflow } from '../domain/spec/release-workflow-record.js';
 
 export interface RollbackWorkload { name: string; kind: 'web' | 'worker' | 'cron'; resource: string; image: string; resourceUid?: string; resourceCreatedAt?: string }
 export interface EngineRollbackCandidate {
@@ -132,7 +131,7 @@ export async function rollbackEngineRelease(ctx: CommandContext, project: Projec
   let candidate = localCandidate(ctx, project, environment, env, engine.id, commit);
   if (!candidate && env.deploy?.strategy === 'branch' && (environment.platformBindings.engineCi || (environment.platformBindings.engine as { ci?: unknown } | undefined)?.ci)) {
     const { ciRollbackCandidate } = await import('./engine-ci-rollback.js');
-    const source = await ciRollbackCandidate(settings.spec, name, commit, workflow => wroteReleaseWorkflow(environment.platformBindings, workflow));
+    const source = await ciRollbackCandidate(settings.spec, name, commit);
     if ('blocked' in source) return commandError('VALIDATION', source.blocked);
     candidate = source;
   }

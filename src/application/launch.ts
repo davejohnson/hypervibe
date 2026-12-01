@@ -63,6 +63,8 @@ import {
   type DomainReadiness,
 } from './infrastructure-engine.js';
 
+type LaunchWorkflow = { path: string; changed: boolean; branch: string; filesToCommit?: string[] };
+
 /**
  * One guided path from a desired spec to a working app on an OpenTofu-managed
  * environment. It stops only where a person must decide: choosing a billing
@@ -84,7 +86,7 @@ export type LaunchResult =
   | { status: 'ready'; phase: 'prepare' | 'infrastructure'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[] }
   | { status: 'pending'; message: string; receipts: ActionReceipt[]; planId?: string; htmlPath?: string; confirmActions?: string[] }
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
-      ciWorkflow?: { path: string; changed: boolean; branch: string } };
+      ciWorkflow?: LaunchWorkflow };
 
 export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
@@ -333,7 +335,7 @@ async function runLaunch(ctx: CommandContext, params: {
   const urls: Record<string, string> = Object.fromEntries(released.results.filter((r) => r.url).map((r) => [r.service, r.url!]));
 
   // 4. Keyless CI releases on push, when the spec asks for branch deploys.
-  let ciWorkflow: { path: string; changed: boolean; branch: string } | undefined;
+  let ciWorkflow: LaunchWorkflow | undefined;
   if (environmentSpec.deploy?.strategy === 'branch') {
     const ci = await ensureCiRelease(ctx, params);
     if ('status' in ci) return ci;
@@ -341,7 +343,9 @@ async function runLaunch(ctx: CommandContext, params: {
     const launched = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
     const record = launched && releaseWorkflowRecord(launched.platformBindings, fs.readFileSync(ci.path, 'utf8'));
     if (record) ctx.repos.environments.updatePlatformBindings(launched.id, record);
-    ciWorkflow = ci;
+    const filesToCommit = ci.changed ? [ci.path] : [];
+    if (record) filesToCommit.push('.hypervibe/bindings.json');
+    ciWorkflow = { ...ci, ...(filesToCommit.length && { filesToCommit }) };
   }
   const domains = readiness.map(({ name, status }) => ({ name, status: status === 'serving' ? 'serving' as const : 'certificate_pending' as const }));
   const primary = environmentSpec.domain ? domains[0] : undefined;
@@ -608,7 +612,7 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
   });
 }
 
-async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<{ path: string; changed: boolean; branch: string } | LaunchResult> {
+async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<LaunchWorkflow | LaunchResult> {
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
   if (!repository) return { status: 'blocked', message: 'CI releases need this project on GitHub (set gitRemoteUrl with hv_spec).' };
   if (!params.sourceDirectory) return { status: 'blocked', message: 'CI releases need the local repository so Hypervibe can add the workflow file.' };
