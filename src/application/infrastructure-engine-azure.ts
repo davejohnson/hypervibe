@@ -9,6 +9,7 @@ import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
+import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
 import { azureDatabaseCost } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
@@ -812,6 +813,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(planned.actions.some((action) => action.id === 'environment:base' && action.type !== 'noop') ? [`${environmentName}'s apps move into the project's shared private app environment: they are recreated, are briefly unavailable, and get new addresses.`] : []),
     ...(networkingUnchecked ? ['Hypervibe could not check that networking (Microsoft.Network) is turned on for this subscription. If the apply reports that the subscription is not registered for it, run hv_connections provider="azure" action="connect" and apply again.'] : []),
     ...(Object.keys(input.secretServices ?? {}).length ? [`Limited secrets (${Object.entries(input.secretServices!).map(([key, services]) => `${key}: ${services.join(', ') || 'no service'}`).join('; ')}): each named service runs as its own identity, and the shared runtime identity is given no role on them. Hypervibe checked the shared identity's built-in role assignments in Azure and found none that reaches them; custom roles and roles held through a group are not checked. A value that other services held before this apply stays known to them; rotate it afterwards.`] : []),
+    ...newWorkloadImageNote(actions, Object.keys(environmentSpec.services), { released: Boolean(binding.image),
+      fromThisCommit: binding.imageCommit !== undefined && binding.imageCommit === (await localCommit(project))?.commitSha }),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   const recorded = recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });

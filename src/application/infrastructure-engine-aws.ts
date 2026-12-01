@@ -9,6 +9,7 @@ import { observeObserverRepository } from './observer-repository.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
+import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
 import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
@@ -712,12 +713,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const defaults = Object.entries(environmentSpec.services).filter(([, service]) => (service.workloadKind ?? 'web') === 'web' && !service.startCommand).map(([name]) => name);
   const commit = (!previous.imageUri || upgrade) && workloads ? localCommit(project) : undefined;
   if (upgrade && !commit) return { blocked: ['Run the plan in the local repository to build an image that supports per-service web commands.'] };
-  if (commit && defaults.length) {
-    try {
-      const entry = execFileSync('git', ['-C', commit.directory, 'ls-tree', '-l', commit.commitSha, '--', 'Dockerfile'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      if (!/^100[0-7]{3} blob [a-f0-9]+\s+[1-9]\d*\tDockerfile$/.test(entry.trim())) throw new Error('Missing committed Dockerfile');
-    } catch { return { blocked: [awsRequiredDockerfile(Object.values(environmentSpec.services))!] }; }
-  }
+  if (commit && defaults.length && !committedDockerfile(commit)) return { blocked: [awsRequiredDockerfile(Object.values(environmentSpec.services))!] };
   const registry = awsRegistryUrl({ ...context.connection, prefix: context.prefix });
   const firstImage = commit ? `${registry}:${awsImageTag(commit.commitSha)}` : undefined;
   const webImage = commit && needsWebImage ? `${registry}:${awsImageTag(commit.commitSha, true)}` : undefined;
@@ -761,17 +757,44 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   const buildChanging = buildPlanned.actions.filter((action) => action.type !== 'noop').map((action) => action.id);
   // 2. The first image.
-  const imageActions: PlanAction[] = commit ? [{
-    id: 'build:image', type: 'create', verified: true, resource: { kind: 'service', name: 'image', provider: 'aws' },
-    reason: `Hypervibe will build commit ${commit.commitSha.slice(0, 12)} in CodeBuild (a few cents)${webImage ? ', including an image for web services with start commands' : ''}.`,
-    ...(buildChanging.length ? { dependsOn: buildChanging } : {}),
-    metadata: { operation: AWS_IMAGE_BUILD_OPERATION, accountId: context.connection.accountId, commitSha: commit.commitSha, directory: commit.directory, image: firstImage, ...(webImage ? { webImage } : {}) },
-  }] : [];
   // 3. Everything else.
-  const planId = crypto.randomUUID();
-  const planned = await engine.plan({ backend: awsEngineBackend, configuration, auth: context.auth, state: context.state, planId,
+  let planId = crypto.randomUUID();
+  const planWorkloads = (files: typeof configuration) => engine.plan({ backend: awsEngineBackend, configuration: files, auth: context.auth, state: context.state, planId,
     retirementScope: { provider: 'aws', accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } });
+  let planned = await planWorkloads(configuration);
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  // A service that has never started has no release of its own. Created from the last release's image it cannot
+  // start when its code is newer than that release, and no release is accepted while it is missing. So it is built
+  // from the commit being planned. Every service that already runs keeps its image, and the release record is not changed.
+  const bound = (context.environment.platformBindings.services ?? {}) as Record<string, EngineWorkloadBinding>;
+  const neverStarted = (name: string) => !bound[name] || (bound[name]!.resourceType === 'ecs-express' && !bound[name]!.url);
+  const starting = previous.imageUri && !commit ? planned.actions.filter(action => action.resource.kind === 'service' && action.id === 'service:' + action.resource.name
+    && environmentSpec.services[action.resource.name] && (action.type === 'create' || (action.type === 'replace' && neverStarted(action.resource.name)))).map(action => action.resource.name).sort() : [];
+  const checkout = previous.imageUri && !commit ? localCommit(project) : undefined;
+  const releasedHere = checkout !== undefined && [awsImageTag(checkout.commitSha), awsImageTag(checkout.commitSha, true)].some(tag => previous.imageUri!.endsWith(':' + tag));
+  const fresh = starting.length && checkout && !releasedHere ? checkout : undefined;
+  const freshImage = fresh ? `${registry}:${awsImageTag(fresh.commitSha)}` : undefined;
+  const freshWebImage = fresh && needsWebImage ? `${registry}:${awsImageTag(fresh.commitSha, true)}` : undefined;
+  if (fresh) {
+    if (starting.some(name => defaults.includes(name)) && !committedDockerfile(fresh)) return { blocked: [awsRequiredDockerfile(Object.values(environmentSpec.services))!] };
+    const images = Object.fromEntries(starting.map(name => [name, previous.webImageUri && usesAwsWebCommand(environmentSpec.services[name]!) ? freshWebImage! : freshImage!]));
+    const rebuilt = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], { ctx, project }, undefined, undefined, { ...runningImages, ...images });
+    if ('blocked' in rebuilt) return { blocked: rebuilt.blocked! };
+    planId = crypto.randomUUID();
+    planned = await planWorkloads(rebuilt.configuration);
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  }
+  // 2. The image: the first one, or the one a service that has never started is created from.
+  const building = commit ?? fresh;
+  const imageActions: PlanAction[] = building ? [{
+    id: 'build:image', type: 'create', verified: true, resource: { kind: 'service', name: 'image', provider: 'aws' },
+    reason: fresh
+      ? `Hypervibe will build commit ${fresh.commitSha.slice(0, 12)} in CodeBuild (a few cents) for ${starting.join(', ')}, which ${starting.length > 1 ? 'have' : 'has'} not started yet. Services that are already running keep their current release.`
+      : `Hypervibe will build commit ${building.commitSha.slice(0, 12)} in CodeBuild (a few cents)${webImage ? ', including an image for web services with start commands' : ''}.`,
+    ...(buildChanging.length ? { dependsOn: buildChanging } : {}),
+    metadata: { operation: AWS_IMAGE_BUILD_OPERATION, accountId: context.connection.accountId, commitSha: building.commitSha, directory: building.directory,
+      image: fresh ? freshImage : firstImage, ...((fresh ? freshWebImage : webImage) ? { webImage: fresh ? freshWebImage : webImage } : {}), ...(fresh ? { newWorkloads: starting } : {}) },
+  }] : [];
   if (planned.blockers.length) {
     const bucketDeletion = planned.unmanagedDeletes.some(address => address.startsWith('aws_s3_bucket.'));
     return { blocked: [...planned.blockers, ...(bucketDeletion ? [
@@ -837,6 +860,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     ...(environmentSpec.database ? [`${environmentName} gets its own database and logins on ${context.shared.placement === 'app' ? "the app's shared" : 'its dedicated'} Aurora cluster (${context.shared.clusterIdentifier}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),
+    ...newWorkloadImageNote(actions, Object.keys(environmentSpec.services), { released: Boolean(previous.imageUri) && !commit, fromThisCommit: releasedHere || Boolean(fresh) }),
     ...(!binding.imageUri && !commit && workloads ? ['Hypervibe could not find this project\'s local repository, so the services are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   const result = recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
@@ -935,7 +959,10 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
           if ('error' in built) return { success: false, ...(built.unknown ? { status: 'pending' as const } : {}), message: built.error, error: built.error };
           // Record the reference the reviewed plan creates the services from (the registry's tags are immutable), not the digest, or the next plan replaces them.
           const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-          ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...awsBinding(current), kind: 'opentofu', imageUri: image, imageHasDockerfile: built.hasDockerfile, ...(webImage ? { webImageUri: webImage } : {}) } });
+          // An image built only for services that have not started is not the environment's release: the others still run the earlier one.
+          if (!(action.metadata as { newWorkloads?: string[] }).newWorkloads) {
+            ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...awsBinding(current), kind: 'opentofu', imageUri: image, imageHasDockerfile: built.hasDockerfile, ...(webImage ? { webImageUri: webImage } : {}) } });
+          }
           return { success: true, message: `Built ${built.imageUri}.`, data: { imageUri: built.imageUri } };
         }
         if (metadata.operation === AWS_SNAPSHOT_DELETE_OPERATION) {
@@ -1101,6 +1128,14 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
 }
 
 /** The local commit an infrastructure plan builds when the environment has no image yet. */
+/** True when the commit holds a non-empty Dockerfile at the repository root. */
+function committedDockerfile(commit: { directory: string; commitSha: string }): boolean {
+  try {
+    const entry = execFileSync('git', ['-C', commit.directory, 'ls-tree', '-l', commit.commitSha, '--', 'Dockerfile'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return /^100[0-7]{3} blob [a-f0-9]+\s+[1-9]\d*\tDockerfile$/.test(entry.trim());
+  } catch { return false; }
+}
+
 function localCommit(project: Project): { directory: string; commitSha: string } | undefined {
   const directory = localRepositoryFor(project, new SpecStore().get(project)?.source as { kind?: string; path?: string } | undefined);
   if (!directory) return undefined;
