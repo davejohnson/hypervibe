@@ -8,7 +8,7 @@ import { ProjectRepository } from '../adapters/db/repositories/project.repositor
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { getDataDir } from '../adapters/storage/paths.js';
-import { GCP_PROJECT_REMOVAL_CHECKED, readGcpProjectContents, readGcpProjectLifecycle, requestGcpProjectDeletion } from '../adapters/providers/gcp/gcp-project-removal.client.js';
+import { GCP_PROJECT_REMOVAL_CHECKED, readGcpCreationProof, readGcpProjectContents, readGcpProjectLifecycle, requestGcpProjectDeletion } from '../adapters/providers/gcp/gcp-project-removal.client.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { gcpDatabaseLocation, type GcpDatabaseBinding } from './gcp-database-location.js';
@@ -134,13 +134,18 @@ export async function runGcpProjectRemoval(
     created = await deps.readCreatedProject({ projectId: params.project.id, gcpProjectId, auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: gcpProjectId }, redact: [token] }, dataDir });
   } catch { return blocked('Hypervibe could not read its saved setup for this Google project.'); }
   if (!created.ok) return blocked(`Hypervibe could not read its saved setup for this Google project (${redactExactValues(created.error, [token])}).`);
+  // The record of the creation is kept on the computer that ran the setup. Every other computer asks Google instead.
+  let provedByGoogle = false;
   if (!created.created) {
-    return blocked(`Hypervibe project ${params.project.name} did not create Google project ${gcpProjectId}, so it will not delete it. Hypervibe only removes Google projects it created itself.`);
+    const proof = await readGcpCreationProof(deps.fetch, token, gcpProjectId);
+    if ('unknown' in proof) return blocked(`${proof.unknown} Whether Hypervibe created the project is unknown, so nothing was deleted.`);
+    if (!proof.created) return blocked(`Hypervibe project ${params.project.name} did not create Google project ${gcpProjectId}, so it will not delete it. Hypervibe only removes Google projects it created itself.`);
+    provedByGoogle = true;
   }
 
   const observed = await readGcpProjectLifecycle(deps.fetch, token, gcpProjectId);
   if (observed.state === 'unknown') return blocked(observed.reason);
-  if (observed.projectNumber !== created.projectNumber) return blocked(`Google project ${gcpProjectId} is not the one Hypervibe created (its project number differs).`);
+  if (created.created && observed.projectNumber !== created.projectNumber) return blocked(`Google project ${gcpProjectId} is not the one Hypervibe created (its project number differs).`);
   const projectNumber = observed.projectNumber;
   const finish = (): GcpProjectRemovalResult => {
     const removedConnections = forgetProject(params.project, gcpProjectId, dataDir, deps.now());
@@ -184,6 +189,7 @@ export async function runGcpProjectRemoval(
     return { success: true, mode, gcpProjectId, projectNumber, checked: GCP_PROJECT_REMOVAL_CHECKED.filter((label) => !contents.notChecked.includes(label)), notChecked: contents.notChecked, ...savePreview(),
       message: `Google project ${gcpProjectId} (${projectNumber}) holds none of the resources Hypervibe could check for. Confirming deletes the whole project and everything in it.`,
       warnings: [
+        ...(provedByGoogle ? ['This computer has no record of creating this project. Google shows that Hypervibe\'s setup created it, which is what this removal relies on.'] : []),
         ...(contents.notChecked.length ? [`Not checked, because their Google API is switched off in this project: ${contents.notChecked.join(', ')}. If any were ever created here they may still exist and will be deleted.`] : []),
         'Everything in the project is deleted, including things Hypervibe did not check for, such as Google sign-in clients and container images.',
         'Google keeps a deleted project for 30 days, during which it can be restored in the Google Cloud console. After that it is gone for good and its id cannot be reused.',

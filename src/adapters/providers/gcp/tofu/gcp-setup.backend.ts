@@ -1,3 +1,4 @@
+import { GCP_CREATED_PROJECT_LABELS } from '../gcp-project-removal.client.js';
 import { createHash } from 'node:crypto';
 import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { gcpEngineBackend } from './gcp-engine.backend.js';
@@ -162,7 +163,9 @@ export function buildGcpBootstrapConfiguration(input: {
   const configuration = buildGcpPreparationConfiguration(prep, true);
   configuration.files['bootstrap.tf.json'] = { resource: {
     google_project: { hypervibe: { project_id: input.projectId, name: 'Hypervibe', billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
-      auto_create_network: true, deletion_policy: 'PREVENT', lifecycle: { prevent_destroy: true } } },
+      auto_create_network: true, deletion_policy: 'PREVENT',
+      // Any computer can tell from these that Hypervibe created the project. A project created before they existed is left as it is.
+      labels: GCP_CREATED_PROJECT_LABELS, lifecycle: { prevent_destroy: true, ignore_changes: ['labels'] } } },
     google_service_account: Object.fromEntries([['deploy', input.deployServiceAccountEmail, 'Hypervibe deploy'], ['runtime', input.runtimeServiceAccountEmail, 'Hypervibe runtime']].map(([name, email, displayName]) => [name!, {
       project: input.projectId, account_id: email!.split('@')[0], display_name: displayName,
       lifecycle: { prevent_destroy: true }, depends_on: ['google_project_service.iam_googleapis_com'],
