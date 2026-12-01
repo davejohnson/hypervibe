@@ -24,6 +24,11 @@ import { CommandRegistry } from '../commands.js';
 import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import * as infrastructure from '../infrastructure-engine.js';
+import { buildCiReleaseConfiguration, ciWorkloadIdentityProvider, ciReleaseIdentity } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import * as setup from '../../domain/services/gcp-project-setup.service.js';
+import * as ciAccess from '../infrastructure-engine-ci.js';
+import * as repository from '../local-repository.js';
+import * as github from '../../domain/services/github-ops.service.js';
 import * as dnsHosting from '../dns-hosting.js';
 import * as engineSecrets from '../engine-secrets.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
@@ -70,6 +75,94 @@ function fixture(secrets: Record<string, unknown> = {}) {
 }
 
 describe('launch exact saved-plan approval', () => {
+  const currentProject = 'example-customer-preview';
+  const otherProject = 'example-customer-live';
+  const repo = 'example/shop';
+  function ciFixture(hosts: Record<string, string | null>) {
+    const f = fixture();
+    const app = { services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } };
+    const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, gitRemoteUrl: 'https://github.com/example/shop.git',
+      environments: Object.fromEntries(Object.entries(hosts).map(([name, id]) => [name, { ...app, hosting: { provider: 'cloudrun', ...(id && { gcpProjectId: id }) } }])),
+    });
+    new ProjectSpecRepository().insert(f.project.id, 2, spec);
+    f.plan.mockResolvedValue({ actions: [] } as never);
+    vi.spyOn(repository, 'localRepositoryFor').mockReturnValue(directory);
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released' }] } as never);
+    vi.spyOn(infrastructure, 'resolveEngineContext').mockResolvedValue({ environment: f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging'), gcpProjectId: currentProject,
+      runtimeServiceAccountEmail: 'runtime@' + currentProject + '.iam.gserviceaccount.com', region: 'us-central1' } as never);
+    vi.spyOn(github, 'getGitHubAdapter').mockReturnValue({ adapter: { getRepository: async () => ({ full_name: repo, id: 123 }) } } as never);
+    vi.spyOn(preparation, 'getDefaultAdminAccessToken').mockResolvedValue('fixture-token');
+    const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
+    return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
+  }
+  it.each([true, false])('uses an exact repository connection for undeclared Google project IDs (verified default: %s)', async verified => {
+    const f = ciFixture({ staging: currentProject, partner: currentProject, standard: null, storefront: otherProject });
+    if (verified) {
+      const connection = f.ctx.repos.connections.create({ provider: 'cloudrun', scope: repo, credentialsEncrypted: f.ctx.secretStore.encryptObject({ projectId: currentProject, credentials: JSON.stringify({ project_id: currentProject }) }) });
+      f.ctx.repos.connections.updateStatus(connection.id, 'verified');
+    }
+    const result = await f.launch();
+    expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'needs_access' });
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(verified ? ['partner', 'staging', 'standard'] : ['partner', 'staging']);
+  });
+  it('uses each implicit environment’s portable Google project instead of inheriting the selected project', async () => {
+    const f = ciFixture({ staging: null, partner: null, storefront: null, undecided: null });
+    for (const [name, project] of Object.entries({ partner: currentProject, storefront: otherProject })) {
+      const env = f.ctx.repos.environments.create({ projectId: f.project.id, name });
+      const region = 'us-central1';
+      f.ctx.repos.environments.updatePlatformBindings(env.id, { projectState: {
+        version: 1, stage: 'active', project: f.project.id, environment: env.id, repository: repo,
+        store: { provider: 'gcp', project, region, bucket: 'hv-state-' + canonicalJsonSha256([repo, f.project.name, project, region]).slice(0, 24) },
+        partitions: [{ partition: 'environment', environmentId: env.id }],
+        googleOperator: { deployment: { email: 'deploy@' + project + '.iam.gserviceaccount.com', id: '123456789' },
+          runtime: { email: 'runtime@' + project + '.iam.gserviceaccount.com', id: '987654321' } },
+      } });
+    }
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(['partner', 'staging']);
+  });
+  it('refuses a sibling declaration that contradicts its existing native Google project', async () => {
+    const f = ciFixture({ staging: currentProject, storefront: currentProject });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'storefront',
+      platformBindings: { provider: 'cloudrun', projectId: otherProject, environmentId: 'us-central1' } });
+    expect((await f.launch()).error).toMatchObject({ code: 'VALIDATION', message: expect.stringContaining('storefront') });
+    expect(f.grant).not.toHaveBeenCalled();
+    f.spec.environments.storefront!.hosting.gcpProjectId = otherProject;
+    new ProjectSpecRepository().insert(f.project.id, 3, f.spec);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(['staging']);
+  });
+  it('keeps a sibling with older engine state and no Google project binding out of a new trust grant', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    const f = ciFixture({ staging: currentProject, inherited: currentProject });
+    const sibling = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'inherited' });
+    const paths = engineStatePaths({ provider: 'gcp', partition: 'environment', projectId: f.project.id, environmentId: sibling.id });
+    mkdirSync(path.dirname(paths.statePath), { recursive: true });
+    writeFileSync(paths.statePath, '{}');
+    expect((await f.launch()).error?.message).toContain('inherited has existing OpenTofu state with no recorded Google Cloud project');
+    expect(f.grant).not.toHaveBeenCalled();
+  });
+  it.each(['added sibling', 'missing shared record', 'same membership'])('checks the project’s applied trust before reusing an older environment receipt (%s)', async scenario => {
+    const f = ciFixture({ staging: currentProject });
+    const scope = (environmentName: string) => ({ environmentName, branch: 'main', autoDeploy: false });
+    const release = scope('staging');
+    const projectNumber = '987654321';
+    const oldReceipt = { repository: repo, trust: createHash('sha256').update(JSON.stringify(['123', repo, [release]])).digest('hex'),
+      provider: ciWorkloadIdentityProvider(projectNumber), releaseIdentity: ciReleaseIdentity(currentProject) };
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { engine: { kind: 'opentofu', ci: oldReceipt } });
+    const applied = buildCiReleaseConfiguration({ projectId: currentProject, projectNumber, repository: repo, repositoryId: '123',
+      releases: scenario === 'added sibling' ? [scope('moved'), release] : [release], runtimeServiceAccountEmail: 'runtime@' + currentProject + '.iam.gserviceaccount.com' });
+    vi.spyOn(setup, 'getGcpProjectSetupContribution').mockReturnValue(scenario === 'missing shared record' ? undefined : applied);
+    const result = await f.launch();
+    if (scenario === 'same membership') {
+      expect(result.data).toMatchObject({ status: 'live' });
+      expect(f.grant).not.toHaveBeenCalled();
+    } else {
+      expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'needs_access' });
+      expect(f.grant.mock.calls[0]![0].releases).toEqual([release]);
+    }
+  });
   it('returns a native result link for completed, differing and incomplete migration comparisons', async () => {
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
     SqliteAdapter.resetInstance();

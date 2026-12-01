@@ -154,6 +154,16 @@ and `roles/artifactregistry.writer` in the Google Cloud project. It grants
 `roles/iam.workloadIdentityUser` on the release account to the named GitHub
 repository's numeric identity. Review the complete list of environment,
 workflow, branch and triggering-event combinations in the access preview.
+Each Google project trusts the branch workflows assigned to it. Hypervibe checks
+the environment’s declared project against its recorded native and portable
+bindings. An unbound environment with no project selected can join the verified
+repository connection’s project. A launch checks the project’s applied CI setup
+record before reusing an environment’s previous approval.
+
+For an upgraded multi-project installation, run `hv_launch` for a branch
+environment in each Google project with existing grants and review the revised
+workflow list. Grant changes take effect on approval. If a project no longer
+has any branch environment, `hv_launch` cannot revoke its last grant.
 Production defaults to manual dispatch. GitHub environment protection rules
 apply to the release job. No credential is retired during this setup.
 

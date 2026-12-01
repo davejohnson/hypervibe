@@ -13,7 +13,6 @@ export function unknownEngineOutcome(receipt: { status: string; data?: unknown }
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
-import { effectiveBranchCiAutoDeploy } from '../domain/spec/spec.schema.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { createHash } from 'node:crypto';
 import { strictHealthCheck } from '../domain/services/release-health.js';
@@ -36,7 +35,8 @@ import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { applyDnsPlan } from './dns-hosting.js';
-import { grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
+import { gcpCiReleaseScopes } from './gcp-ci-release-scope.js';
+import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { ensureGcpRuntimeObserver } from './gcp-runtime-observer.js';
 import { connectAzure } from './azure-connect.js';
@@ -653,18 +653,16 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     return { status: 'blocked', message: 'GitHub could not verify the exact repository identity for CI access.' };
   }
   const repositoryId = String(observed.id);
-  const releases = Object.entries(params.spec.environments).filter(([, env]) => env.hosting.provider === 'cloudrun' && env.deploy?.strategy === 'branch')
-    .sort(([a], [b]) => a.localeCompare(b)).map(([environmentName, env]) => ({
-      environmentName, branch: env.deploy!.branch ?? 'main', autoDeploy: effectiveBranchCiAutoDeploy(env.deploy!.autoDeploy, env.production),
-    }));
-  const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
-  if (!ci || ci.trust !== trust) {
-    try {
+  try {
+    const releases = gcpCiReleaseScopes(ctx, params.project, params.spec, repository, params.environmentName, context.gcpProjectId);
+    const access = { projectId: params.project.id, gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
+      runtimeServiceAccountEmail: context.runtimeServiceAccountEmail };
+    const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
+    if (!ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const browser = browserAccessPlan(params, 'ci-release');
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
       const granted = await grantCiReleaseAccess({
-        projectId: params.project.id, projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
-        runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, confirm, ...browser,
+        ...access, projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
       });
       if (!confirm) return {
         status: 'needs_access', accessId: 'ci-release',
@@ -673,10 +671,10 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
           gcpProjectId: context.gcpProjectId, planId: granted.planId, htmlPath: granted.htmlPath, actions: granted.actions },
       };
       ci = { repository, trust, provider: granted.provider, releaseIdentity: granted.releaseIdentity };
-    } catch (error) {
-      return { status: 'blocked', message: error instanceof Error ? error.message : String(error) };
+      ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
     }
-    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
+  } catch (error) {
+    return { status: 'blocked', message: error instanceof Error ? error.message : String(error) };
   }
   const release = gcpBoundRelease(params.spec, params.environmentName, binding, { region: context.region, gcpProjectId: context.gcpProjectId }, ci);
   if ('blocked' in release) return { status: 'blocked', message: release.blocked };
