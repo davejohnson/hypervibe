@@ -366,7 +366,8 @@ export async function awsReleaseCreationTime(target: AwsReleaseTarget, type: 'ec
     const schedule = await scheduler.send(new GetScheduleCommand({ GroupName: 'default', Name: resource }));
     const arn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${resource}`;
     const family = `arn:aws:ecs:${target.region}:${target.accountId}:task-definition/${resource}`;
-    return schedule.Arn === arn && schedule.State === 'ENABLED' && schedule.Target?.Arn === cluster && schedule.Target.EcsParameters?.TaskDefinitionArn === family
+    // Identity only. Whether the schedule is switched on does not change which schedule it is.
+    return schedule.Arn === arn && schedule.Target?.Arn === cluster && schedule.Target.EcsParameters?.TaskDefinitionArn === family
       ? schedule.CreationDate?.toISOString() : undefined;
   } finally { scheduler.destroy(); }
 }

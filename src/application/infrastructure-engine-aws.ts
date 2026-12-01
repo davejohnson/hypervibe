@@ -504,9 +504,10 @@ async function awsEngineConfigurationFor(context: AwsEngineContext, spec: Projec
   }
   if (input.spendWarning) {
     const { awsBudgetAccountScope } = await import('../adapters/providers/aws/aws-environment-spend.js');
-    const scope = await awsBudgetAccountScope(context.connection.accountId, context.credentials);
-    if (scope === 'unknown') return { blocked: ['The AWS connection could not verify the budget account scope. Review AWS monthly warning access including Organizations read access.'] };
-    input.payerBudget = scope === 'payer';
+    const budgetScope = await awsBudgetAccountScope(context.connection.accountId, context.credentials);
+    // Removing an environment deletes its warning whatever the account's place in the organization, so a failed read must not hold the removal.
+    if (budgetScope === 'unknown' && !scope.teardown) return { blocked: ['The AWS connection could not verify the budget account scope. Review AWS monthly warning access including Organizations read access.'] };
+    input.payerBudget = budgetScope === 'payer';
   }
   input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'aws');
   const configuration = awsEngineBackend.buildConfiguration(input);
