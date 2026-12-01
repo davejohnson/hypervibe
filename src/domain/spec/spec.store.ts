@@ -1,3 +1,5 @@
+import { getDb } from '../../adapters/db/sqlite.adapter.js';
+import { isDeepStrictEqual } from 'node:util';
 import { checkoutPreview } from '../../lib/workspace-context.js';
 import { legacyEnvironmentName, resolveLegacyDeployBranch, retainInstalledRepositoryOwner } from '../services/spec.service.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
@@ -354,6 +356,22 @@ export class SpecStore {
     const row = this.repo.findByRevision(projectId, revision);
     if (!row) return null;
     return parseStoredSpec(row, projectId);
+  }
+
+  latestRevision(projectId: string): number {
+    return this.repo.findLatest(projectId)?.revision ?? 0;
+  }
+
+  /** A delayed edit can commit only while its checkout and journal inputs are still current. */
+  replacePreview(project: Project, spec: ProjectSpec, expected: { revision: number; spec: ProjectSpec | null }, patch: unknown): SpecResult {
+    return getDb().transaction(() => {
+      if (this.latestRevision(project.id) !== expected.revision || !isDeepStrictEqual(this.preview(project, patch), expected.spec)) {
+        throw new HvError('VALIDATION', 'Project settings changed while this edit was being prepared.', {
+          hint: 'Read the current settings with hv_spec, then retry the changes that still apply.',
+        });
+      }
+      return this.replace(project, spec);
+    }).immediate();
   }
 
   /** Replace the spec wholesale. Returns the new revision. */

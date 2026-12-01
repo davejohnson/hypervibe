@@ -59,7 +59,15 @@ spec editing still work offline. When making an existing preview live, finish it
 in-flight releases, apply the new role and publish the updated workflow. Jobs
 already running use the workflow and settings from their original commit.
 
-Hypervibe records whether a new branch deployment runs automatically. A live site defaults to manual release and a preview can deploy on push. The user can request either policy for any environment.
+For a new Google Cloud, AWS or Azure preview with app services and supported
+GitHub Actions releases, `hv_spec` records branch CI with deploy-on-push when
+release settings are omitted. The branch comes from the matching clone’s origin
+HEAD or the verified GitHub repository. If neither has branch evidence, the
+preview stays manual. The agent can configure branch CI with an explicit spec
+edit once it verifies the branch. The default follows the environment’s recorded
+role. Live sites default to manual release. Existing environments keep their
+release policy, and the owner can set either policy explicitly. The workflow takes effect after its
+access is approved and its files are published.
 Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
 An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.
 If that workflow predates the production branch-head check, Hypervibe can still

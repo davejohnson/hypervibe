@@ -2344,7 +2344,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
 }));
 
-export const currentProjectSpecSchema = z.object({
+export const projectSpecFieldsSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
@@ -2368,7 +2368,10 @@ export const currentProjectSpecSchema = z.object({
     projectSecretSpecSchema
   ).default({}),
   environments: z.record(z.string().min(1), environmentSpecSchema),
-}).strict().superRefine((spec, ctx) => {
+}).strict();
+
+// A spec edit fills defaults before validating relationships between environments.
+export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spec, ctx) => {
   if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }
