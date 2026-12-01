@@ -1,10 +1,11 @@
 import type { PlanAction } from './plan.types.js';
+import { monitorsEnvironment } from '../spec/runtime-observation.js';
 import type { ProjectSpec } from '../spec/spec.schema.js';
 
 /** Make gaps in the enrolled environment visible beside the changes a user approves. */
 export function runtimeMonitoringCoverage(spec: ProjectSpec, environmentName: string, actions: PlanAction[]): string[] {
   const env = spec.environments[environmentName];
-  if (!env?.runtimeObservation) return [];
+  if (!monitorsEnvironment(env)) return [];
   const gaps: string[] = [];
   if (env.hosting.provider === 'cloudrun' && env.database?.placement === 'app') gaps.push('CPU usage attributable to a single tenant on the shared Cloud SQL instance');
   if (env.cache && env.hosting.provider !== 'cloudrun') gaps.push('the cache');

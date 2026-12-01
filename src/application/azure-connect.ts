@@ -8,6 +8,7 @@ import { saveConnection, verifyConnection } from '../domain/services/connection-
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAzure, type AzureSignInSession } from './azure-sign-in.js';
 import { escapeHtml } from './local-paste-page.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyAzureSetup, listAzureSubscriptions, planAzureSetup, type AzureSetupChange, type AzureSetupPlan, type AzureSubscription } from '../adapters/providers/azure/azure-setup.client.js';
 
 /**
@@ -58,7 +59,7 @@ export async function connectAzure(params: {
   const location = chooseAzureLocation(params.spec);
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
   const environments = azureEnvironments(params.spec);
-  const monitored = Object.values(params.spec?.environments ?? {}).filter(env => env.hosting.provider === 'azure' && env.runtimeObservation);
+  const monitored = Object.values(params.spec?.environments ?? {}).filter(env => env.hosting.provider === 'azure' && monitorsEnvironment(env));
   const choose = async (session: AzureSignInSession): Promise<AzureSubscription | AzureConnectResult> => {
     const { subscriptions, unreachable } = await listAzureSubscriptions(session);
     if (params.subscriptionId) {
@@ -76,7 +77,7 @@ export async function connectAzure(params: {
     planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}),
       ...(repository && Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' && env.hosting.managementState === 'project') ? { projectState: true } : {}),
       ...(monitored.length ? { monitoringResourceProviders: true } : {}),
-      ...(monitored.some(env => Object.keys(env.services).length) ? { runtimeObservation: true } : {}),
+      ...(monitored.some(env => env.runtimeObservation && Object.keys(env.services).length) ? { runtimeObservation: true } : {}),
       ...(Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' &&
         Object.values(env.storage ?? {}).some(storage => storage.automatedBackups)) ? { bucketBackupReader: true } : {}) });
 

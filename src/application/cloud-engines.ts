@@ -92,6 +92,8 @@ export interface CloudEngine {
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
   readSpend?(context: SpendContext): Promise<BillingReport>;
+  /** Current state of the environment's cloud alarms, read on demand. */
+  readAlarms?(context: SpendContext): Promise<import('../domain/services/alarm-report.js').AlarmReport>;
   projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   observeDomain?(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<import('./cloud-domain.js').CloudDomainObservation>;
@@ -186,6 +188,7 @@ const aws: CloudEngine = {
   projectManagement: async (...args) => (await import('./aws-project-management.js')).prepareAwsProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
   readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
+  readAlarms: async context => (await import('./environment-spend.js')).awsAlarms(context),
   planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
@@ -212,6 +215,7 @@ const azure: CloudEngine = {
   costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
+  readAlarms: async context => (await import('./environment-spend.js')).azureAlarms(context),
   openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAzureBucketArchive(...params),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),

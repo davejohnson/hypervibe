@@ -118,3 +118,21 @@ it('matches retired ECS services to their own cluster, even when a different clu
     expect(recover(base.prefix, false)).toEqual({});
   } finally { fs.rmSync(plans, { recursive: true, force: true }); }
 });
+
+it('creates alarms for services with the alarms setting alone: no observer and no GitHub repository', () => {
+  const spec = projectSpecSchema.parse({ version: 1, project: 'app', environments: { staging: {
+    hosting: { provider: 'aws', region: base.region }, alarms: true,
+    services: { web: { workloadKind: 'web', startCommand: 'node web.js' }, nightly: { workloadKind: 'cron', startCommand: 'node job.js', cronSchedule: '0 3 * * *', public: false } },
+  } } });
+  const ctx = { connection: { region: base.region, accountId: base.accountId }, prefix: base.prefix, parameterPath: base.parameterPath,
+    environment: { id: 'env1', platformBindings: {} }, shared: {}, database: {} } as Parameters<typeof buildAwsEngineInput>[2];
+  const input = buildAwsEngineInput(spec, 'staging', ctx, { secretKeys: [], image: 'registry/app:test' });
+  expect(input.nativeMonitoring).toBe(true);
+  expect(input.observation).toBeUndefined();
+  const { r, config } = monitor(input);
+  expect(Object.keys(r?.aws_cloudwatch_metric_alarm ?? {}).sort()).toEqual(['runtime_errors', 'runtime_failed_jobs']);
+  expect(config.files['observer.tf.json']).toBeUndefined();
+  // Without the setting there is nothing.
+  const off = projectSpecSchema.parse({ ...spec, environments: { staging: { ...spec.environments.staging, alarms: false } } });
+  expect(buildAwsEngineInput(off, 'staging', ctx, { secretKeys: [], image: 'registry/app:test' }).nativeMonitoring).toBeUndefined();
+});

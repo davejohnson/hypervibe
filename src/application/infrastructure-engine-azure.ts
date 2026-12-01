@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
-import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
+import { monitorsEnvironment, runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
 import { azureDatabaseCost } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
@@ -346,14 +346,14 @@ export function azureSharedLocation(spec: ProjectSpec, environments: string[], c
 
 function azureEnvironmentPlanBlockers(blockers: string[]): string[] {
   if (!blockers.some(line => /azurerm_storage_(container|account)\./.test(line))) return blockers;
-  return [...blockers, 'Removing or renaming Azure Blob storage can permanently delete files. Keep its existing name in the spec. To remove only its alerts, disable runtimeObservation and keep the storage declaration. Full environment teardown separately previews and confirms data removal.'];
+  return [...blockers, 'Removing or renaming Azure Blob storage can permanently delete files. Keep its existing name in the spec. To remove only its alerts, turn off alarms and runtimeObservation and keep the storage declaration. Full environment teardown separately previews and confirms data removal.'];
 }
 
 /** The shared server and registry for this environment's group, sized for the environments that remain in the spec. */
 export function buildAzureSharedInput(spec: ProjectSpec, context: Pick<AzureEngineContext, 'connection' | 'shared'> & { project: Pick<Project, 'name'> }, environments: string[], bindings: AzureBindings = {}): AzureSharedInput {
   const tenants = azureSharedTenants(spec, environments, bindings);
   const database = tenants.map((name) => spec.environments[name]?.database).find(Boolean);
-  const monitorStorage = tenants.some(name => spec.environments[name]?.database && spec.environments[name]?.runtimeObservation);
+  const monitorStorage = tenants.some(name => spec.environments[name]?.database && monitorsEnvironment(spec.environments[name]));
   const location = azureSharedLocation(spec, environments, context.connection);
   if (typeof location === 'object') throw new Error(location.blocked);
   return {
@@ -427,7 +427,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
-    ...(environmentSpec.runtimeObservation ? { monitoring: { project: observation?.repository ?? spec.project, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}) } } : {}),
+    ...(monitorsEnvironment(environmentSpec) ? { monitoring: { project: observation?.repository ?? spec.project, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}) } } : {}),
     ...(observation && Object.keys(environmentSpec.services).length && context.observerRepository ? { observation: { ...observation, ...context.observerRepository, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs` } } : {}),
     ...(previousObserverServices ? { previousObserverServices } : {}),
     location: azureLocationFor(spec, environmentName, context.connection), prefix: context.prefix, environmentId: context.environment.id, environmentName,
@@ -687,7 +687,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  if (environmentSpec.runtimeObservation && !(await azureMonitoringSetupReady(context.connection).catch(() => false))) {
+  if (monitorsEnvironment(environmentSpec) && !(await azureMonitoringSetupReady(context.connection).catch(() => false))) {
     return { blocked: ['Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.'] };
   }
   if (engineCiIntent(spec, environmentName) || needsCollector) {

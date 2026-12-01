@@ -123,7 +123,9 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
       dashboard_properties: JSON.stringify({ lenses: { '0': { order: 0, parts } }, metadata: {} }) } },
   };
   files['runtime-monitoring.tf.json'] = { resource };
-  if (!input.observation || !workloads.length) return;
+  // The error alert reads the environment's own log workspace. It does not need the scheduled observer.
+  const workspace = input.observation?.workspaceResourceId ?? input.monitoring?.workspaceResourceId;
+  if (!workspace || !workloads.length) return;
   // The workspace is shared. Both environment and exact workload are required.
   const names = (kind: string) => workloads.filter(w => w.type === kind).map(w => "'" + w.resourceName + "'").join(', ');
   const apps = names('azurerm_container_app');
@@ -141,7 +143,7 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
   resource.azurerm_monitor_scheduled_query_rules_alert_v2 = { runtime_errors: { name: input.prefix + '-application-errors',
       resource_group_name: input.resourceGroup, location: input.location, tags, enabled: true, severity: 2,
       description: 'Inspect the console logs for this environment around the alert time and check the corresponding workload or job execution.',
-      scopes: [input.observation.workspaceResourceId], evaluation_frequency: 'PT5M', window_duration: 'PT5M',
+      scopes: [workspace], evaluation_frequency: 'PT5M', window_duration: 'PT5M',
       // A new workspace may have no console table until the first workload emits a line.
       skip_query_validation: true,
       criteria: [{ query, time_aggregation_method: 'Count', operator: 'GreaterThan', threshold: 0,

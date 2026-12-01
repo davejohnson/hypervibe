@@ -10,7 +10,7 @@ import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
-import { runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
+import { monitorsEnvironment, runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
 import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
@@ -387,7 +387,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
   return {
     accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix,
     ...(previousObserverServices ? { previousObserverServices } : {}),
-    ...(environmentSpec.runtimeObservation ? { nativeMonitoring: true } : {}),
+    ...(monitorsEnvironment(environmentSpec) ? { nativeMonitoring: true } : {}),
     ...(environmentSpec.runtimeObservation && services.length && context.observerRepository
       ? { observation: { ...runtimeObservationIntent(spec, environmentName)!, ...context.observerRepository } } : {}),
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),

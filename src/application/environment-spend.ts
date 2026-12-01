@@ -5,6 +5,8 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { unknownSpend, type BillingReport } from '../domain/services/billing-report.js';
 import type { CloudEngine } from './cloud-engines.js';
+import { alarmReport, alarmsOff, unknownAlarms, type AlarmReport } from '../domain/services/alarm-report.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 
 export interface SpendContext { ctx: CommandContext; project: Project; environment: Environment; spec: ProjectSpec; signal: AbortSignal }
 
@@ -26,12 +28,25 @@ async function environmentSpend(engine: CloudEngine, ctx: CommandContext, projec
   finally { clearTimeout(timer); }
 }
 
+/** Alarm state is read from the cloud each time it is asked for. Nothing is cached, and a failed read is never reported as quiet. */
+async function environmentAlarms(engine: CloudEngine, ctx: CommandContext, project: Project, spec: ProjectSpec, name: string, environment: Environment | null): Promise<AlarmReport> {
+  if (!monitorsEnvironment(spec.environments[name])) return alarmsOff();
+  if (!environment || environment.platformBindings.provider !== engine.hostingProvider) return unknownAlarms('This environment has not been created yet. Run hv_plan and hv_apply.');
+  if (!engine.readAlarms) return unknownAlarms('Hypervibe cannot read alarm state on this cloud yet.');
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<AlarmReport>(resolve => { timer = setTimeout(() => { resolve(unknownAlarms('The cloud alarm read timed out.')); controller.abort(); }, 8_000); });
+  try { return await Promise.race([deadline, engine.readAlarms({ ctx, project, environment, spec, signal: controller.signal })]); }
+  catch { return unknownAlarms('The cloud alarms could not be read. Check the cloud connection and try again.'); }
+  finally { clearTimeout(timer); }
+}
+
 /** Cost and workload readers are independent. Preserve billing evidence even if a workload read is blocked. */
 export async function statusWithSpend(engine: CloudEngine, ctx: CommandContext, project: Project, spec: ProjectSpec, name: string, environment: Environment | null,
   observe: () => Promise<CommandEnvelope>): Promise<CommandEnvelope> {
-  const [result, spend] = await Promise.all([observe(), environmentSpend(engine, ctx, project, spec, environment)]);
+  const [result, spend, alarms] = await Promise.all([observe(), environmentSpend(engine, ctx, project, spec, environment), environmentAlarms(engine, ctx, project, spec, name, environment)]);
   const desired = spec.environments[name]!;
-  const costs = { spend, costCoverage: 'Provider-attributed environment charges only. Shared and untagged charges are excluded.',
+  const costs = { alarms, spend, costCoverage: 'Provider-attributed environment charges only. Shared and untagged charges are excluded.',
     ...(desired.spendWarning ? { requestedSpendWarning: engine.costReview(desired, name, spec).warning } : {}) };
   return redactCommandEnvelope(result.error
     ? { ...result, error: { ...result.error, details: { ...costs, ...result.error.details as object } } }
@@ -72,4 +87,30 @@ export async function azureSpend({ project, environment, signal }: SpendContext)
     || access.connection.resourceGroup !== environment.platformBindings.environmentId) return unknownSpend('The Azure connection does not match the saved billing scope.');
   const { azureEnvironmentSpend } = await import('../adapters/providers/azure/azure-environment-spend.js');
   return azureEnvironmentSpend(access.connection, environment.id, new Date(), fetch, signal);
+}
+
+export async function awsAlarms({ ctx, project, environment, spec, signal }: SpendContext): Promise<AlarmReport> {
+  const { resolveAwsEngineContext } = await import('./infrastructure-engine-aws.js');
+  const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
+  if ('blocked' in context || context.environment.id !== environment.id) return unknownAlarms('The AWS connection for this environment could not be verified.');
+  const { awsAlarmNames, readAwsAlarms } = await import('../adapters/providers/aws/aws-alarms.js');
+  const names = awsAlarmNames(context.prefix, spec.environments[environment.name]!, { dedicated: context.shared.placement === 'dedicated' });
+  if (!names.length) return alarmReport([], []);
+  return alarmReport(names, await readAwsAlarms({ region: context.connection.region, credentials: context.credentials }, names, signal));
+}
+
+export async function azureAlarms({ project, environment, spec }: SpendContext): Promise<AlarmReport> {
+  const { resolveAzureConnection } = await import('./infrastructure-engine-azure.js');
+  const access = resolveAzureConnection(project);
+  if ('blocked' in access || access.connection.subscriptionId !== environment.platformBindings.projectId
+    || access.connection.resourceGroup !== environment.platformBindings.environmentId) return unknownAlarms('The Azure connection for this environment could not be verified.');
+  const { readAzureAlarms } = await import('../adapters/providers/azure/azure-alarms.js');
+  const { AzureTokens } = await import('../adapters/providers/azure/azure-ops.client.js');
+  const read = await readAzureAlarms(new AzureTokens(access.connection), { subscriptionId: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup, environmentId: environment.id });
+  // One alarm per service, one for storage and one for errors in the logs. Fewer than that means some are not created yet.
+  const desired = spec.environments[environment.name]!;
+  const services = Object.keys(desired.services).length;
+  const expected = services + (services ? 1 : 0) + (Object.keys(desired.storage ?? {}).length ? 1 : 0);
+  if (read.length < expected) return unknownAlarms(`Azure has ${read.length} of this environment's ${expected} alarms. Run hv_plan and hv_apply to create the rest.`);
+  return alarmReport(read.map(alarm => alarm.name), read);
 }

@@ -2,6 +2,11 @@
   "gcp": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
       "spend": {
         "state": "unknown",
         "reason": "No verified cloud billing scope is bound to this environment."
@@ -66,6 +71,11 @@
   "gcpNoWorkers": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
       "spend": {
         "state": "unknown",
         "reason": "No verified cloud billing scope is bound to this environment."
@@ -99,6 +109,11 @@
   "aws": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
       "spend": {
         "state": "unknown",
         "reason": "No verified cloud billing scope is bound to this environment."
@@ -133,6 +148,11 @@
   "azure": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
       "spend": {
         "state": "unknown",
         "reason": "No verified cloud billing scope is bound to this environment."

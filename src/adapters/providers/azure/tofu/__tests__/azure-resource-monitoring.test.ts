@@ -126,3 +126,17 @@ it('recovers only the applied storage dashboard and alert at the verified Azure 
     expect(Object.keys(recover())).toEqual([changes[1]!.address]);
   } finally { fs.rmSync(plans, { recursive: true, force: true }); }
 });
+
+it('creates every alarm, including errors in the logs, with the alarms setting alone: no observer and no GitHub repository', () => {
+  const source = spec(env({ alarms: true, storage: { uploads: bucket },
+    services: { web: { workloadKind: 'web', startCommand: 'node web.js' }, nightly: { workloadKind: 'cron', startCommand: 'node job.js', cronSchedule: '0 3 * * *', public: false } } }));
+  delete source.gitRemoteUrl;
+  const configured = buildAzureEnvironmentConfiguration(buildAzureEngineInput(projectSpecSchema.parse(source), 'test', context, { secretKeys: [], image: 'registry.azurecr.io/app:test' }));
+  const r = native(configured)!;
+  expect(configured.files['observer.tf.json']).toBeUndefined();
+  expect(Object.keys(r.azurerm_monitor_metric_alert).sort()).toEqual(['runtime_nightly', 'runtime_web', 'storage_availability']);
+  expect(r.azurerm_monitor_scheduled_query_rules_alert_v2.runtime_errors.scopes).toEqual([
+    `/subscriptions/${conn.subscriptionId}/resourceGroups/${conn.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`]);
+  // Without the setting there is nothing.
+  expect(native(config(spec(env({ storage: { uploads: bucket } }))))).toBeUndefined();
+});

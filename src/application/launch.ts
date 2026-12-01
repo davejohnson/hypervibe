@@ -1,6 +1,7 @@
 import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
@@ -551,10 +552,10 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
   const access = resolveAzureConnection(params.project);
   if (!('blocked' in access)) {
     const env = params.spec.environments[params.environmentName];
-    if (env?.deploy?.strategy !== 'branch' && !env?.runtimeObservation) return undefined;
+    if (env?.deploy?.strategy !== 'branch' && !monitorsEnvironment(env)) return undefined;
     try {
       const needsCollector = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
-      const setupReady = !env?.runtimeObservation || await azureMonitoringSetupReady(access.connection);
+      const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection);
       if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector))) return undefined;
     }
     catch { return { status: 'blocked', message: 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.' }; }
