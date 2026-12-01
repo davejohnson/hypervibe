@@ -320,6 +320,7 @@ export function mergeRepoPlatformBindings(
   if (!parseServiceVolumeBindings({ platformBindings: merged })) {
     throw new Error('Malformed or duplicate merged service-volume identity; refusing to overwrite recovery state.');
   }
+  keepLocalAwsReleaseFacts(existing, merged);
   return merged;
 }
 
@@ -355,6 +356,33 @@ function presentStorageInstanceScopes(platformBindings: Record<string, unknown>)
     ...platformBindings,
     storage: withStorageInstanceScopes(storage, providerContexts),
   };
+}
+
+/**
+ * What a release changes on AWS. These stay on the computer that released and are never written to the repository,
+ * so a release does not change the committed file. A computer without them reads them from AWS.
+ */
+const AWS_RELEASE_FACTS = ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile'];
+
+function withoutAwsReleaseFacts(bindings: Record<string, unknown>): Record<string, unknown> {
+  const aws = asRecord(bindings.aws);
+  if (aws?.kind !== 'opentofu' || !AWS_RELEASE_FACTS.some(field => Object.hasOwn(aws, field))) return bindings;
+  return { ...bindings, aws: Object.fromEntries(Object.entries(aws).filter(([field]) => !AWS_RELEASE_FACTS.includes(field))) };
+}
+
+/**
+ * This computer's own release facts win. A file written by an earlier version may still carry them: they are kept
+ * only when this computer has none, as a starting point that AWS is asked to confirm before it is used.
+ */
+function keepLocalAwsReleaseFacts(existing: Record<string, unknown>, merged: Record<string, unknown>): void {
+  const local = asRecord(existing.aws), next = asRecord(merged.aws);
+  if (!local || !next || next.kind !== 'opentofu' || next.tornDownAt !== undefined) return;
+  const kept = { ...next };
+  for (const field of AWS_RELEASE_FACTS) {
+    if (local[field] !== undefined) kept[field] = local[field];
+    else if (AWS_RELEASE_FACTS.some(other => local[other] !== undefined)) delete kept[field];
+  }
+  merged.aws = kept;
 }
 
 function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, unknown> {
@@ -606,7 +634,7 @@ export function bindingSourceAdvances(
 }
 
 export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {
-  const projected = presentStorageInstanceScopes(sanitizePlatformBindings(environment.platformBindings));
+  const projected = presentStorageInstanceScopes(withoutAwsReleaseFacts(sanitizePlatformBindings(environment.platformBindings)));
   if (Object.keys(projected).length && backups?.mode === 'daily' && backups.runnerImage) {
     if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
     projected.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);

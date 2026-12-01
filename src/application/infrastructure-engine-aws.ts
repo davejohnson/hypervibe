@@ -38,6 +38,8 @@ import {
   awsKey, awsRegistryUrl, awsSharedClusterArn, buildAwsBuildConfiguration, buildAwsSharedConfiguration, type AwsEngineInput, type AwsSharedInput,
 } from '../adapters/providers/aws/tofu/aws-engine.config.js';
 import { awsSecretScopes } from '../adapters/providers/aws/aws-secret-scope.js';
+import { lacksAwsImageRecord, readAwsImageRecord } from './aws-image-record.js';
+import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import { awsImageTag, awsLatestTaskImages, awsRequiredDockerfile, usesAwsWebCommand } from '../adapters/providers/aws/aws-release.client.js';
 import { localRepositoryFor } from './local-repository.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
@@ -112,6 +114,8 @@ export interface AwsEngineBinding extends AwsDomainBindings {
 }
 
 export interface AwsEngineContext {
+  /** Set when the workloads exist, this computer has no record of their image and AWS could not supply one. */
+  imageRecordUnknown?: string;
   observerRepository?: ObserverRepository;
   connection: Pick<AwsEngineCredentials, 'accountId' | 'region'>;
   auth: EngineAuthentication;
@@ -282,8 +286,18 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
   }
   const databaseName = awsTenantName(ctx, environment, placement);
   if (typeof databaseName !== 'string') return databaseName;
+  const credentials = { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! };
+  // A release keeps its image record on the computer that made it. Any other computer rebuilds the record from AWS here.
+  let recorded = environment;
+  let imageRecordUnknown: string | undefined;
+  if (desired && lacksAwsImageRecord(environment)) {
+    const read = await readAwsImageRecord({ ...connection, prefix, credentials }, desired, (environment.platformBindings.services ?? {}) as Record<string, EngineWorkloadBinding>);
+    if (read && 'unknown' in read) imageRecordUnknown = read.unknown;
+    else if (read) recorded = ctx.repos.environments.updatePlatformBindings(environment.id, { aws: { ...awsBinding(environment), ...read } }) ?? environment;
+  }
   return {
-    connection, auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'aws', account: connection.accountId, region: connection.region }, project.name, recordProjectStateLineage(ctx, environment.id)), environment, prefix, legacyNames,
+    ...(imageRecordUnknown ? { imageRecordUnknown } : {}),
+    connection, auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'aws', account: connection.accountId, region: connection.region }, project.name, recordProjectStateLineage(ctx, environment.id)), environment: recorded, prefix, legacyNames,
     shared: {
       placement, prefix: sharedPrefix, clusterIdentifier: `${sharedPrefix}-postgres`,
       clusterArn,
@@ -293,7 +307,7 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
     parameterPath: `/hypervibe/${environment.id.toLowerCase()}/`,
     state: { provider: 'aws', projectId: project.id, environmentId: environment.id, partition: 'environment' },
     buildState: { provider: 'aws', projectId: project.id, environmentId: `${environment.id}-build`, partition: 'environment' },
-    credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! },
+    credentials,
   };
 }
 
@@ -687,6 +701,8 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if ('blocked' in secrets) return secrets;
   const secretActions = secrets.actions;
 
+  // Without the image the workloads run, a plan would leave them out or rebuild them from this checkout. Unknown is not absent.
+  if (context.imageRecordUnknown) return { blocked: [context.imageRecordUnknown] };
   // The first image is built in this apply from the local commit, so the workloads are created in the same reviewed plan.
   const workloads = Object.keys(environmentSpec.services).length;
   const previous = awsBinding(context.environment);

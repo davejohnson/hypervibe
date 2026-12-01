@@ -41,6 +41,8 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: Engi
   if (!params.sourceDirectory) return { blocked: 'AWS releases build from this project\'s local git repository; run Hypervibe from the repository.' };
   const context = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
   if ('blocked' in context) return context;
+  // Without a known image this would be taken for a first release, which builds and switches nothing.
+  if (context.imageRecordUnknown) return { blocked: context.imageRecordUnknown };
   const workloads = selectReleaseWorkloads(environmentSpec, params.services);
   if ('blocked' in workloads) return workloads;
   const { selected, web } = workloads;
