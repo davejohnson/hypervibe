@@ -438,7 +438,8 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });
     const child = ctx.repos.environments.create({ projectId: project.id, name: 'consumer' });
     const hostSpec = { hosting: { provider: 'cloudrun', region: REGION }, services: {}, database: { provider: 'cloudsql', appAccess: 'database-only' } };
-    const childSpec = { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, database: { provider: 'cloudsql', hostEnvironment: 'host' } };
+    const childSpec = { hosting: { provider: 'cloudrun', region: REGION },
+      services: { web: { databaseEnvAliases: { JOB_DB_URL: 'DATABASE_URL' } } }, database: { provider: 'cloudsql', hostEnvironment: 'host' } };
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { host: hostSpec, consumer: childSpec } });
     ctx.repos.environments.updatePlatformBindings(owner.id, { provider: 'cloudrun', projectId: 'owner-project', environmentId: REGION, engine: { kind: 'opentofu', database: { instanceName: 'original-instance' } } });
     const original = ctx.repos.environments.findById(owner.id)!.platformBindings;

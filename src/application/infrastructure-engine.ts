@@ -1232,6 +1232,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Database: OpenTofu owns the instance; Hypervibe owns the login and the URL secret.
   const databaseSpec = environmentSpec!.database;
   const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
+  const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
+  const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   // Reuse a recorded identity before inventing one: an interrupted create may have succeeded on Google.
   const dependants = hostDependants(ctx, project, spec, context.environment);
   const protectedHost = dependants.length > 0;
@@ -1260,7 +1262,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
         lockEnvironmentIds: [host.receipt.identity.id], actions: [action], warnings: ['Run hv_plan again after this step to continue the database attachment or removal.'],
         engine: {
           planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-          ...(options.teardown && { teardown: true }), databaseHost: host.receipt
+          ...(options.teardown && { teardown: true }), databaseHost: host.receipt,
+          ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
         }
       });
     }
@@ -1350,8 +1353,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Outside values arrive only after the engine creates their reviewed containers.
   // Migration imports keep their private transfer stage instead of opening a collection page.
   // A teardown keeps nothing, imported values included.
-  const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
-  const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   const pendingImportedSecrets = options.teardown ? [] : importBinding.pendingImportedSecrets ?? [];
   const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets)
     .filter((key) => !pendingImportedSecrets.includes(key));

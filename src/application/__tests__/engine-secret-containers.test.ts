@@ -58,6 +58,7 @@ describe('engine-owned Secret Manager containers', () => {
   it('maps a retiring setup login only for the database that owns its refreshed state', async () => {
     const { ctx, project, environment, labels } = engineFixture();
     const instance = 'hv-staging-db-example';
+    const nativeDatabases = ['app'];
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { staging: { hosting: { provider: 'cloudrun' } } } });
     const params = { project, spec, specRevision: 1, environmentName: 'staging' };
     ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { kind: 'opentofu', database: { instanceName: instance } } });
@@ -65,6 +66,8 @@ describe('engine-owned Secret Manager containers', () => {
       if (init?.method && init.method !== 'GET') throw new Error('The plan attempted to write to Google');
       if (url.includes('artifactregistry.googleapis.com')) return Response.json({ name: 'projects/demo-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' });
       if (url.includes('/secrets?')) return Response.json({ secrets: [] });
+      if (url.endsWith('/instances/' + instance + '/databases')) return Response.json({ items: nativeDatabases.map(name => ({ project: 'demo-project', instance, name })) });
+      if (url.endsWith('/instances/' + instance + '/users')) return Response.json({ items: [{ project: 'demo-project', instance, name: GCP_DATABASE_SETUP_LOGIN }] });
       if (url.endsWith('/instances/' + instance)) return Response.json({ settings: { deletionProtectionEnabled: false, userLabels: labels } });
       return new Response(null, { status: 404 });
     }));
@@ -98,6 +101,10 @@ describe('engine-owned Secret Manager containers', () => {
     const applied = await infrastructure.applyInfrastructureEngine(ctx, { ...params, planId: planned.planRunId, confirmActions: planned.confirmActions });
     expect(apply).toHaveBeenCalledOnce();
     expect(applied).toMatchObject({ kind: 'executed', result: { success: false } });
+    setup.project = 'demo-project';
+    nativeDatabases.push('app_preview_001122334455');
+    expect(await planInfrastructureEngine(ctx, params)).toMatchObject({ blocked: [expect.stringContaining('still lists a tenant database')] });
+
   });
 
   it('reviews the fresh setup login, requires its exact engine-owned state before use, and skips it on an existing permission upgrade', async () => {

@@ -138,6 +138,28 @@ describe('removing a Google project Hypervibe created', () => {
     untouched(cloud);
   });
 
+  it.each(['consumer', 'owner'])('keeps the %s project until the final database host connection is forgotten', async side => {
+    const cloud = google();
+    const preview = await run(cloud);
+    expect(preview.success).toBe(true);
+    const consumer = side === 'consumer' ? GCP : 'another-project';
+    const host = side === 'owner' ? GCP : 'owner-project';
+    const engine: Record<string, unknown> = {
+      kind: 'opentofu', databaseHost: { consumerProjectId: consumer, identity: { id: 'owner-id', name: 'production', gcpProjectId: host } },
+    };
+    environments.push({ name: 'staging', platformBindings: { projectId: consumer, engine } });
+    const blocked = { success: false, status: 'blocked', found: ['environment demo/staging'] };
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject(blocked);
+    expect(await run(cloud)).toMatchObject(blocked);
+    // Outside deletion still needs the retained account and state for recovery.
+    cloud.state = 'DELETE_REQUESTED';
+    expect(await run(cloud)).toMatchObject(blocked);
+    untouched(cloud);
+    cloud.state = 'ACTIVE';
+    delete engine.databaseHost;
+    expect(await run(cloud)).toMatchObject({ success: true, mode: 'preview' });
+  });
+
   it('preserves a retained backup when the Storage API is off after the app was torn down', async () => {
     environments.push({ name: 'old', platformBindings: { projectId: GCP, engine: {}, gcpBucketBackups: { files: { archive: 'original-archive' } } } });
     const cloud = google({ lists: { 'storage.googleapis.com': disabled } });

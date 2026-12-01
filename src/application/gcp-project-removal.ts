@@ -55,13 +55,19 @@ const auditRepo = new AuditRepository();
 const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /** Environments Hypervibe still records as running in the Google project, in any Hypervibe project. */
-function recordedEnvironments(gcpProjectId: string): string[] {
+function recordedEnvironments(gcpProjectId: string, onlyOutstandingHostAccess: boolean): string[] {
   return projectRepo.findAll().flatMap((project) => environmentRepo.findByProjectId(project.id)
     .filter((environment) => {
       const bindings = asRecord(environment.platformBindings);
       const engine = asRecord(bindings.engine);
       // Empty lists and settings left behind by an environment that was emptied do not count; Google's own answer below is the proof.
       const holds = (value: unknown) => Array.isArray(value) ? value.length > 0 : Boolean(value && typeof value === 'object' && Object.keys(value).length);
+      // Both projects are still needed to revoke the hosted database's logins and grants,
+      // including after the database is released and before its final detach.
+      const receipt = asRecord(engine.databaseHost);
+      if (holds(receipt) && (receipt.consumerProjectId === gcpProjectId || asRecord(receipt.identity).gcpProjectId === gcpProjectId
+        || bindings.projectId === gcpProjectId)) return true;
+      if (onlyOutstandingHostAccess) return false;
       // A database may be recorded on an instance in another project than its environment's.
       const database = typeof bindings.projectId === 'string' ? gcpDatabaseLocation(bindings.projectId, engine as GcpDatabaseBinding) : undefined;
       return database?.gcpProjectId === gcpProjectId || bindings.projectId === gcpProjectId
@@ -161,6 +167,9 @@ export async function runGcpProjectRemoval(
     fs.rmSync(previewFile, { force: true });
     return matches;
   };
+  const environments = recordedEnvironments(gcpProjectId, observed.state === 'deleting');
+  if (environments.length) return blocked(`These environments still depend on ${gcpProjectId}: ${environments.join(', ')}. Finish their teardown first (hv_plan scope="teardown").`,
+    { found: environments.map((name) => `environment ${name}`) });
   // A deletion that Google already accepted (an earlier confirm whose answer was lost, or one made in the console) only needs the local records cleared.
   if (observed.state === 'deleting') {
     if (mode === 'confirm') return reviewed() ? finish() : blocked(stale);
@@ -169,8 +178,6 @@ export async function runGcpProjectRemoval(
       warnings: ['Hypervibe will remove its saved Cloud Run and Cloud SQL connections for this project. If you restore the project in the Google Cloud console later, Hypervibe will no longer be able to manage it.'] };
   }
 
-  const environments = recordedEnvironments(gcpProjectId);
-  if (environments.length) return blocked(`These environments still run in ${gcpProjectId}: ${environments.join(', ')}. Tear each one down first (hv_plan scope="teardown").`, { found: environments.map((name) => `environment ${name}`) });
   const contents = await readGcpProjectContents(deps.fetch, token, gcpProjectId, buildSourceBucketName(gcpProjectId));
   if (contents.state === 'unknown') return blocked(`${contents.reason} Whether the project is empty is unknown, so nothing was deleted.`);
   if (contents.notChecked.includes('storage buckets') && projectRepo.findAll().some(project => environmentRepo.findByProjectId(project.id)

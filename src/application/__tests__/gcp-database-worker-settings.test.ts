@@ -33,6 +33,9 @@ describe('approval for on-demand queries on an existing Cloud SQL host', () => {
     const major = ownerPlan();
     major.resource_changes[0]!.change.after.database_version = 'POSTGRES_17';
     expect(reviewHostWorkerSettings(major, scope, desired)).toBe(false);
+    const concurrentFlag = ownerPlan();
+    concurrentFlag.resource_changes[0]!.change.before.settings[0]!.database_flags = [retained, { name: 'log_disconnections', value: 'on' }];
+    expect(reviewHostWorkerSettings(concurrentFlag, scope, desired)).toBe(false);
     const unknown = ownerPlan();
     unknown.resource_changes[0]!.change.after_unknown = { settings: [{ tier: true }] };
     expect(reviewHostWorkerSettings(unknown, scope, desired)).toBe(false);

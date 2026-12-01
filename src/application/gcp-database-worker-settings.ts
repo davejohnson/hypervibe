@@ -48,9 +48,12 @@ export function reviewHostWorkerSettings(shown: unknown, scope: { projectId: str
   const change = rows.find(row => row.address === 'google_sql_database_instance.db')?.change;
   if (!change?.before || !change.after || change.importing || containsUnknown(change.after_unknown)) return false;
   if (change.before.settings?.length !== 1 || change.after.settings?.length !== 1) return false;
-  const { database_flags: _oldFlags, data_api_access: _oldAccess, ...before } = change.before.settings[0]!;
+  const { database_flags: oldFlags, data_api_access: _oldAccess, ...before } = change.before.settings[0]!;
   const { database_flags: flags, data_api_access: access, ...after } = change.after.settings[0]!;
-  const ordered = flags?.map(({ name, value }) => ({ name, value })).sort((a, b) => a.name.localeCompare(b.name));
-  return access === 'ALLOW_DATA_API' && isDeepStrictEqual(ordered, desired)
+  const ordered = (values: Flag[]) => values.map(({ name, value }) => ({ name, value })).sort((a, b) => a.name.localeCompare(b.name));
+  const otherFlags = (values: Flag[]) => ordered(values.filter(flag => flag.name !== workerIamFlag));
+  if (!Array.isArray(flags) || oldFlags != null && !Array.isArray(oldFlags)) return false;
+  return access === 'ALLOW_DATA_API' && isDeepStrictEqual(ordered(flags), desired)
+    && isDeepStrictEqual(otherFlags(oldFlags ?? []), otherFlags(desired))
     && isDeepStrictEqual({ ...change.before, settings: before }, { ...change.after, settings: after });
 }
