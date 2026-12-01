@@ -351,7 +351,8 @@ export const deploySpecSchema = z.object({
   statelessRollback: z.literal(true).optional(),
   /** Git branch used as the source ref. Defaults to main. */
   branch: z.string().min(1).optional(),
-  /** New branch deploys default to automatic on previews and manual for a live site. */
+  /** Managed CI defaults to automatic for previews and manual for live sites.
+   * An explicit value also controls the switch on a supported native branch connection. */
   autoDeploy: z.boolean().optional(),
   /** Environment whose verified exact-SHA release is required before this manual deployment. */
   promoteFrom: z.string().min(1).optional(),

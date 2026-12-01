@@ -15,6 +15,13 @@ function git(root: string, args: string[], timeout = 5_000): Promise<{ ok: boole
 
 export { repositoryIdentity };
 
+export async function readOriginBranch(root: string, branch: string) {
+  const ref = 'refs/heads/' + branch;
+  const result = await git(root, ['ls-remote', '--refs', '--', 'origin', ref], 10_000);
+  const [sha, name] = result.out.split('\t');
+  return { sha: result.ok && name === ref && /^[0-9a-f]{40}$/.test(sha) ? sha : undefined, absent: result.ok && !result.out };
+}
+
 export async function readPublishedSetup(root: string) {
   const refs = await git(root, ['ls-remote', '--symref', '--', 'origin', 'HEAD'], 10_000);
   const defaultCommit = /^([0-9a-f]{40})\tHEAD$/m.exec(refs.out)?.[1];
@@ -51,14 +58,12 @@ export async function verifyProductionCheckout(root: string, project: string, en
     throw new HvError('VALIDATION', 'Publish the production environment in the project setup on the repository’s default branch, then preview it again.');
   }
   const branch = spec.environments[environment].deploy?.branch ?? 'main';
-  const ref = 'refs/heads/' + branch;
   let commit: string | undefined = defaultCommit;
   if (branch !== defaultBranch) {
-    const branchRef = await git(root, ['ls-remote', '--refs', '--', 'origin', ref], 10_000);
-    const [sha, name] = branchRef.out.split('\t');
-    commit = branchRef.ok && name === ref && /^[0-9a-f]{40}$/.test(sha) ? sha : undefined;
+    const branchRef = await readOriginBranch(root, branch);
+    commit = branchRef.sha;
     // Updating the checkout cannot help when the branch production deploys from was never published.
-    if (branchRef.ok && !branchRef.out) {
+    if (branchRef.absent) {
       throw new HvError('VALIDATION', `Production deploys from the branch ${branch}, which origin does not have. The repository’s default branch is ${defaultBranch}. `
         + (spec.environments[environment].deploy?.branch ? `Publish ${branch}, or change` : `Hypervibe uses main when no branch is chosen. Set`)
         + ` deploy.branch for ${environment} to the branch production should deploy from, publish that setup on ${defaultBranch}, then preview again.`);

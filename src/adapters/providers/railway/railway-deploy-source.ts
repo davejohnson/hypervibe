@@ -20,13 +20,17 @@ const nonempty = (value: unknown): value is string => typeof value === 'string' 
 export function railwayDeploySource(params: {
   projectId: string; serviceId: string; environmentId: string;
   triggers: unknown; instanceSourceObserved: boolean; instanceRepo?: unknown;
+  configuredSource?: unknown;
   cachedSource?: { repo?: string; branch?: string };
 }): RailwayDeploySourceObservation {
   const unknown: RailwayDeploySourceObservation = { state: 'unknown' };
-  const { triggers, instanceRepo } = params;
+  const { triggers, instanceRepo, configuredSource } = params;
   if (!record(triggers) || !Array.isArray(triggers.edges)
     || !record(triggers.pageInfo) || triggers.pageInfo.hasNextPage !== false
-    || (instanceRepo != null && !nonempty(instanceRepo))) return unknown;
+    || (instanceRepo != null && !nonempty(instanceRepo))
+    || (configuredSource != null && !record(configuredSource))) return unknown;
+  const configured = record(configuredSource) ? configuredSource : {};
+  if ([configured.repo, configured.branch, configured.image].some(value => value != null && !nonempty(value))) return unknown;
   const ids = new Set<string>();
   const target: Array<{ repo: string; branch: string }> = [];
   for (const edge of triggers.edges) {
@@ -40,11 +44,15 @@ export function railwayDeploySource(params: {
   }
   if (target.length > 1) return unknown;
   const trigger = target[0];
-  if (typeof instanceRepo === 'string' && trigger
-    && normalizeRailwayGitRepo(instanceRepo) !== normalizeRailwayGitRepo(trigger.repo)) return unknown;
-  const repo = typeof instanceRepo === 'string' ? instanceRepo : trigger?.repo;
+  const repositories = [instanceRepo, configured.repo, trigger?.repo].filter(nonempty);
+  if (new Set(repositories.map(normalizeRailwayGitRepo)).size > 1
+    || (configured.image && repositories.length > 0)
+    || (configured.branch && trigger && configured.branch !== trigger.branch)) return unknown;
+  const repo = repositories[0];
   if (!repo) return { state: params.instanceSourceObserved ? 'disconnected' : 'unknown' };
-  const branch = trigger?.branch ?? (
+  // EnvironmentConfig.services[id].source.branch is defined by the pinned
+  // Railway CLI even though the GraphQL ServiceSource type exposes only repo/image.
+  const branch = trigger?.branch ?? (nonempty(configured.branch) ? configured.branch : undefined) ?? (
     normalizeRailwayGitRepo(params.cachedSource?.repo) === normalizeRailwayGitRepo(repo)
       ? params.cachedSource?.branch : undefined
   );

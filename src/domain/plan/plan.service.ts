@@ -134,6 +134,7 @@ import { inspectWebhookReadiness, type WebhookReadiness } from '../services/webh
 import { reservedRuntimeEnvError } from '../services/runtime-env-policy.js';
 import { inspectEmailSenderReadiness, type EmailSenderReadiness } from '../services/email-sender-readiness.service.js';
 import {
+  desiredNativeAutoDeploy,
   isProviderNativeDeploySourceAction,
   planProviderNativeDeploySources,
 } from '../services/provider-native-deploy-source.service.js';
@@ -149,7 +150,7 @@ export interface PlanOptions {
   /** Restrict the plan to one lifecycle stage. Omission preserves full-plan behavior. */
   credential?: string;
   intent?: 'adopt' | 'rotate';
-  scope?: 'full' | 'repository' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups';
+  scope?: 'full' | 'repository' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups' | 'pause-autodeploy';
   /** Restrict the plan to these spec services (partial deploy); must be a subset of the spec. */
   serviceFilter?: string[];
   /** One-off env var overrides merged over spec.envVars, frozen (encrypted) into the plan. */
@@ -172,7 +173,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy';
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   backupReadiness?: BackupReadiness;
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
@@ -316,7 +317,7 @@ export class PlanService {
     project: Project,
     environment: Environment | null,
     environmentSpec: EnvironmentSpec,
-    options: { hostingOnly?: boolean } = {}
+    options: { hostingOnly?: boolean; observedHosting?: ObservedState } = {}
   ): Promise<{ observed: ObservedState | null; warnings: string[] }> {
     const warnings: string[] = [];
     if (!environment) {
@@ -382,7 +383,7 @@ export class PlanService {
 
     try {
       const runtimeConfigurationKeys = runtimeRolloutConfigurationKeys(environment, provider);
-      const observed = await adapter.observe(environment, {
+      const observed = options.observedHosting ?? await adapter.observe(environment, {
         desiredServiceNames: Object.keys(environmentSpec.services),
         databaseEnvAliases: Object.fromEntries(Object.entries(environmentSpec.services).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])),
         ...(Object.keys(runtimeConfigurationKeys).length ? { runtimeConfigurationKeys } : {}),
@@ -1017,6 +1018,36 @@ export class PlanService {
     return resolved.source ?? undefined;
   }
 
+  nativeDeploySourcePlan(project: Project, environmentName: string, environment: Environment | null,
+    environmentSpec: EnvironmentSpec, observed: ObservedState | null, pauseAutoDeploy = false) {
+    const hosting = providerRegistry.getMetadata(environmentSpec.hosting.provider);
+    const policy = hosting?.orchestration?.nativeBranchDeploy;
+    return planProviderNativeDeploySources({ environmentSpec, observed, providerDisplayName: hosting?.displayName ?? environmentSpec.hosting.provider,
+      nonNativeSourcePolicy: policy?.nonNativeSourcePolicy, supportsEnvironmentAutoDeploy: policy?.environmentAutoDeploy,
+      bindings: parseHostingBindings(environment), expectedSource: this.expectedDeploySource(project, environmentName, environmentSpec), pauseAutoDeploy });
+  }
+
+  private async planNativeAutoDeployStage(project: Project, environmentName: string, spec: EnvironmentSpec,
+    specResult: SpecResult, scope: 'full' | 'pause-autodeploy'): Promise<EnvironmentPlan | { error: string } | { observedHosting: ObservedState }> {
+    const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
+    if (!environment) return { error: `Import the existing ${spec.hosting.provider} project, environment and service bindings for "${environmentName}" before changing automatic deployment.` };
+    const { observed, warnings } = await this.observeEnvironment(project, environment, spec, { hostingOnly: true });
+    const pause = scope === 'pause-autodeploy';
+    const { actions } = this.nativeDeploySourcePlan(project, environmentName, environment, spec, observed, pause);
+    if (!pause && !actions.length && observed) return { observedHosting: observed };
+    const blocked = this.providerPreflight([spec.hosting.provider]);
+    for (const action of actions.filter(candidate => candidate.metadata?.blockedReason)) {
+      blocked.push({ provider: spec.hosting.provider, policy: 'hard', reason: action.reason });
+    }
+    const document: PlanRunDocument = { kind: 'hv_plan', scope, environmentName, specRevision: specResult.revision,
+      observedFingerprint: null, actions, warnings };
+    const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
+      plan: document as unknown as Record<string, unknown> });
+    this.runRepo.updateStatus(run.id, 'succeeded');
+    return { planRunId: run.id, scope, specRevision: specResult.revision, specSource: specResult.source ?? { kind: 'local' },
+      environmentName, verified: !blocked.length, observed, actions, unmanaged: [], warnings, inputRequired: [], blocked };
+  }
+
   /**
    * For native repo-linked branch deploys, let providers verify any external
    * GitHub app visibility they need before apply records a source as connected.
@@ -1057,7 +1088,9 @@ export class PlanService {
       const installUrl = branchDeployMetadata.githubAppInstallUrl
         ?? 'the provider GitHub App installation page';
       return [
-        `${providerName}'s GitHub App cannot access ${repo}. Hypervibe can connect the repo via ${providerName}'s API for native deploys, but pushes to GitHub will NOT auto-deploy until ${providerName} can see the repo.`,
+        desiredNativeAutoDeploy(environmentSpec) === false
+          ? `${providerName}'s GitHub App cannot access ${repo}. Restore repository access before requesting an explicit release of this branch.`
+          : `${providerName}'s GitHub App cannot access ${repo}. Hypervibe can connect the repo via ${providerName}'s API for native deploys, but pushes to GitHub will NOT auto-deploy until ${providerName} can see the repo.`,
         `User action required: install/open the ${providerName} GitHub App at ${installUrl} and grant it access to ${repo}. If the app uses "Only select repositories", add ${repo} to that list.`,
         `User action required: make sure at least one ${providerName} project member has connected GitHub and has contributor access to the repository.`,
         `User action required: accept any pending ${providerName} GitHub App permission updates in GitHub. After changes, wait a few minutes for provider caches to refresh, then rerun hv_status or hv_plan.`,
@@ -1702,6 +1735,26 @@ export class PlanService {
     }
     const scope = options?.scope ?? 'full';
     const selectedEnvironment = specResult.spec.environments[environmentName];
+    const pause = scope === 'pause-autodeploy';
+    let observedHosting: ObservedState | undefined;
+    if (pause) {
+      if (options?.serviceFilter !== undefined || options?.envVarOverrides !== undefined || options?.envFile !== undefined
+        || options?.includeEnvFile !== undefined || options?.secretRefs !== undefined || options?.credential !== undefined || options?.intent !== undefined) {
+        return { error: 'scope="pause-autodeploy" takes only the project and environment. Remove deployment inputs and service filters.' };
+      }
+      if (!selectedEnvironment || desiredNativeAutoDeploy(selectedEnvironment, true) === undefined
+        || !Object.keys(selectedEnvironment.services).length
+        || !providerRegistry.getMetadata(selectedEnvironment.hosting.provider)?.orchestration?.nativeBranchDeploy?.environmentAutoDeploy) {
+        return { error: 'Pausing automatic deployment requires declared services using a supported provider-native branch source.' };
+      }
+    }
+    if (selectedEnvironment && (pause || scope === 'full' && !isEngineManaged(selectedEnvironment)
+      && desiredNativeAutoDeploy(selectedEnvironment) !== undefined && Object.keys(selectedEnvironment.services).length > 0)) {
+      const stage = await this.planNativeAutoDeployStage(projectWithSpecGitRemoteUrl(project, specResult.spec),
+        environmentName, selectedEnvironment, specResult, pause ? 'pause-autodeploy' : 'full');
+      if (!('observedHosting' in stage)) return stage;
+      observedHosting = stage.observedHosting;
+    }
     const retainedEnvironment = scope === 'full' ? this.envRepo.findByProjectAndName(project.id, environmentName) : undefined;
     const handoff = domainHandoffBlocker(specResult.spec, environmentName, retainedEnvironment ?? this.envRepo.findByProjectAndName(project.id, environmentName));
     if (handoff) return { error: handoff };
@@ -2142,7 +2195,12 @@ export class PlanService {
         };
       }
     }
-    const { observed, warnings: observeWarnings } = await this.observeEnvironment(projectForPlan, environmentForObserve, environmentSpec);
+    // A full plan whose trigger already matched can extend its hosting observation
+    // with datastore and storage evidence without requesting the same services again.
+    const reuseHosting = observedHosting && observedHosting.projectId === effectiveBindingRecord.projectId
+      && observedHosting.environmentId === effectiveBindingRecord.environmentId && observedHosting.provider === boundHostingProvider;
+    const { observed, warnings: observeWarnings } = await this.observeEnvironment(projectForPlan, environmentForObserve, environmentSpec,
+      reuseHosting ? { observedHosting } : {});
     if (sharedProjectBinding.bindings && observed?.completeness?.project === 'complete'
       && (!observed.projectExists || observed.projectId !== sharedProjectBinding.bindings.projectId)) {
       return { error: `The shared project ${sharedProjectBinding.bindings.projectId} could not be verified for ${environmentName}. Reconcile its project binding before planning changes.` };
@@ -2382,12 +2440,10 @@ export class PlanService {
     if (checkpointStageActive && serviceFilter) {
       return { error: 'A service-filtered plan cannot skip a pending database checkpoint. Run hv_plan without services to complete the isolated backup stage first.' };
     }
-    const nativeDeploySources = planProviderNativeDeploySources({
-      environmentSpec,
-      observed,
-      providerDisplayName: hostingMetadata?.displayName ?? environmentSpec.hosting.provider,
-      nonNativeSourcePolicy: hostingMetadata?.orchestration?.nativeBranchDeploy?.nonNativeSourcePolicy,
-    });
+    const nativeDeploySources = this.nativeDeploySourcePlan(projectForPlan, environmentName, environment, environmentSpec, observed);
+    if (desiredNativeAutoDeploy(environmentSpec) !== undefined && nativeDeploySources.actions.length) {
+      return { error: 'The provider-native deployment setting or target changed during planning. Run hv_plan again to review the trigger before other changes.' };
+    }
     const providerSafetyStageActive = checkpointStageActive || maintenanceStageActive
       || dataMigration.pending
       || nativeDeploySources.actions.length > 0;

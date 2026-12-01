@@ -16,7 +16,7 @@ import {
   type DesiredState,
   workloadKindForServiceName,
 } from './spec.service.js';
-import { buildDeploySourceEnvVars, resolveGitDeploySource } from './deploy-source.js';
+import { buildDeploySourceEnvVars, isManualNativeDeploy, resolveGitDeploySource } from './deploy-source.js';
 import { reservedRuntimeEnvError } from './runtime-env-policy.js';
 
 const envRepo = new EnvironmentRepository();
@@ -317,7 +317,11 @@ export async function executeBootstrap(params: {
   if (params.provisionOnly && hostingAdapter.capabilities.supportsDeferredDeploy !== true) {
     return { success: false, summary: { error: 'Hosting adapter cannot provision identities without deploying code.' } };
   }
-  const deferProviderDeployment = params.provisionOnly === true || (params.deploy?.strategy === 'branch'
+  const manualNative = isManualNativeDeploy(params.deploy);
+  if (manualNative && hostingAdapter.capabilities.supportsDeferredDeploy !== true) {
+    return { success: false, summary: { blocked: true, error: 'This hosting connection cannot apply the settings without deploying the service.' } };
+  }
+  const deferProviderDeployment = manualNative || params.provisionOnly === true || (params.deploy?.strategy === 'branch'
     && deployTrigger === 'ci'
     && hostingAdapter.capabilities.supportsDeferredDeploy === true);
   const sourceEnvVars = buildDeploySourceEnvVars(
@@ -411,6 +415,10 @@ export async function executeBootstrap(params: {
     };
   }
 
+  if (manualNative) {
+    return { success: true, summary: { ...summary, deploymentMode: 'provision', appDeploymentPending: true,
+      appDeployment: { status: 'pending_manual', reason: 'The settings are saved. Run hv_deploy to release the current commit from the configured branch.' } } };
+  }
   if (params.deploy?.strategy === 'branch' && deployTrigger === 'native') {
     if (!deploySource.source) {
       const cleanup = await tx.rollback();

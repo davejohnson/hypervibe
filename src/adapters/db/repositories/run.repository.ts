@@ -284,6 +284,18 @@ export class RunRepository {
     return rows.map((row) => this.mapRow(row));
   }
 
+  /** An unresolved submission survives unrelated plans, terminated processes and later observation attempts. */
+  latestNativeReleaseReceipt(environmentId: string, step: string): RunReceipt | undefined {
+    const row = getDb().prepare(`
+      SELECT a.id FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId'), json_each(a.receipts) r
+      WHERE a.type = 'apply' AND a.environment_id = ? AND p.environment_id = a.environment_id AND p.project_id = a.project_id
+        AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'native-commit-release'
+        AND json_extract(r.value, '$.step') = ? AND json_type(r.value, '$.result.commitSha') = 'text'
+      ORDER BY a.rowid DESC LIMIT 1
+    `).get(environmentId, step) as { id: string } | undefined;
+    return row && this.findById(row.id)?.receipts.slice().reverse().find(receipt => receipt.step === step && typeof receipt.result?.commitSha === 'string');
+  }
+
   infrastructureAccessHistory(projectId: string, environmentId: string, environmentName: string) {
     const db = getDb();
     const scope = `p.type = 'plan' AND p.project_id = ? AND p.environment_id = ?

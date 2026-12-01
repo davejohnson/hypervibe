@@ -3433,6 +3433,76 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.close();
   });
 
+  async function nativeRailwayFixture(switches: Record<string, boolean | null>, desired?: boolean) {
+    const t = await makeClient();
+    const name = 'native-push-status';
+    const repo = 'davejohnson/' + name;
+    const names = Object.keys(switches);
+    const setup = await t.call('hv_spec', {
+      confirmNativeDeploy: true,
+      spec: {
+        project: name, gitRemoteUrl: 'https://github.com/' + repo,
+        environments: { production: {
+          hosting: { provider: 'railway' }, services: Object.fromEntries(names.map(key => [key, { startCommand: 'npm start' }])),
+          envVars: {}, deploy: { strategy: 'branch', trigger: 'native', branch: 'main', autoDeploy: desired },
+        } },
+      },
+    });
+    expect(setup.ok).toBe(true);
+    verifyRailwayConnection();
+    const project = new ProjectRepository().findByName(name)!;
+    new EnvironmentRepository().create({
+      projectId: project.id, name: 'production', platformBindings: {
+        provider: 'railway', projectId: 'rp-1', environmentId: 'rail-env-1',
+        services: Object.fromEntries(names.map(key => [key, { serviceId: 'svc-' + key }])),
+      },
+    });
+    mockObserved({
+      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      projectId: 'rp-1', environmentId: 'rail-env-1', partial: false, warnings: [], databases: [],
+      services: Object.entries(switches).map(([key, enabled]) => ({
+        name: key, externalId: 'svc-' + key, workloadKind: 'web', customDomains: [],
+        config: { startCommand: 'npm start' }, source: { repo, branch: 'main' }, sourceState: 'connected',
+        ...(enabled !== null ? { autoDeployEnabled: enabled } : {}),
+        envVarKeys: [], envVarHashes: {}, status: 'running',
+      })),
+    });
+
+    return { t, name, repo };
+  }
+
+  it.each<{ switches: Record<string, boolean | null>; reported: boolean | null }>([
+    { switches: { web: true }, reported: true },
+    { switches: { web: false }, reported: false },
+    { switches: { web: null }, reported: null },
+    { switches: { web: false, worker: true }, reported: true },
+    { switches: { web: false, worker: null }, reported: null },
+  ])('reports Railway push-to-deploy from the live switches $switches', async ({ switches, reported }) => {
+    const { t, name, repo } = await nativeRailwayFixture(switches, false);
+    const status = await t.call('hv_status', { project: name, env: 'production' });
+    expect(status.ok).toBe(true);
+    expect(status.data.deploySource.observed.web).toBe(repo + '@main');
+    expect(status.data.deploySource.pushToDeploy).toBe(reported);
+    expect(status.data.deploySource.autoDeployByService).toEqual(switches);
+    await t.close();
+  });
+
+  it('previews only a pause on the published native configuration before a manual policy can merge', async () => {
+    const { t, name } = await nativeRailwayFixture({ web: true });
+    const input = { project: name, env: 'production', scope: 'pause-autodeploy' };
+    const plan = await t.call('hv_plan', input);
+    expect(plan.ok).toBe(true);
+    expect(plan.data.scope).toBe('pause-autodeploy');
+    expect(plan.data.actions).toHaveLength(1);
+    const action = storedPlanAction(plan.data.planId, plan.data.actions[0].id);
+    expect(action).toMatchObject({ type: 'update', verified: true, resource: { kind: 'service', name: 'web' },
+      metadata: { operation: 'providerNativeAutoDeploySet', enabled: false } });
+    const withRuntimeInput = await t.call('hv_plan', { ...input, envVars: { SHOULD_STAY_UNTOUCHED: 'yes' } });
+    expect(withRuntimeInput.ok).toBe(false);
+    expect(withRuntimeInput.error.message).toMatch(/only project|does not accept|takes only/i);
+    await t.close();
+  });
+
   it('reports a connected native source as drift for manual deployment ownership', async () => {
     const t = await makeClient();
     await t.call('hv_spec', {

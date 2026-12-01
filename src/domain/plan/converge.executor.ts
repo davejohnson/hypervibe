@@ -3,6 +3,7 @@ import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
 import { productionSourceSchema } from '../../lib/production-source.js';
+import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
@@ -258,6 +259,7 @@ export const planRunDocumentSchema = z.object({
     'credentials',
     'api-policy',
     'retained-cleanup',
+    'pause-autodeploy',
     'managed-ci-bindings',
     'hosting-bindings',
     'service-volumes',
@@ -275,6 +277,7 @@ export const planRunDocumentSchema = z.object({
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
+    'native-commit-release',
     'infrastructure-engine',
     'project-engine-state',
     'domain-handoff',
@@ -311,6 +314,22 @@ export const planRunDocumentSchema = z.object({
     delegatedSecretVarsEncrypted: z.string().optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'warnings', 'reviewBlockers', 'productionSource'];
+    const actionIds = new Set(document.actions.map(action => action.id));
+    const invalidAction = document.actions.some(action => {
+      if (!isNativeAutoDeployAction(action) || action.id !== `service:${action.resource.name}:auto-deploy`
+        || action.type !== 'update' || action.billable || action.dataBearing || action.background || action.dependsOn?.length || engineSegmentOf(action)) return true;
+      if (!action.verified && action.metadata?.blockedReason === 'provider_native_auto_deploy_unverified') return false;
+      const target = reviewedNativeAutoDeploy(action);
+      return !target || document.scope === 'pause-autodeploy' && target.enabled !== false;
+    });
+    if (document.scope !== 'full' && document.scope !== 'pause-autodeploy' || document.observedFingerprint !== null || invalidAction
+      || actionIds.size !== document.actions.length || Object.keys(document).some(key => !fields.includes(key))) {
+      ctx.addIssue({ code: 'custom', message: 'Automatic deployment changes require an isolated plan for the exact linked services. A pause can only disable deployment on push.' });
+    }
+    return;
+  }
   if (document.scope === 'repository') {
     const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewBlockers'];
     const invalidAction = document.actions.some(action => action.resource.kind !== 'repo' || action.resource.provider !== 'github'

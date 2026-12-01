@@ -41,6 +41,7 @@ import {
   specToBootstrapParams,
 } from '../domain/spec/spec-bootstrap.js';
 import { executeBootstrap } from '../domain/services/bootstrap.service.js';
+import { isManualNativeDeploy } from '../domain/services/deploy-source.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { applyInfrastructureEngine } from './infrastructure-engine.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -151,7 +152,11 @@ import {
   resolveEmailIntegrationState,
 } from '../domain/services/email-plan.service.js';
 import {
+  applyNativeAutoDeploy,
   applyProviderNativeDeploySourceAction,
+  currentNativeAutoDeployTarget,
+  desiredNativeAutoDeploy,
+  isNativeAutoDeployAction,
 } from '../domain/services/provider-native-deploy-source.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
@@ -817,6 +822,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
+  if (planScope === 'native-commit-release') {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+      reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
+  }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
     && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
   if (repositoryChanges) {
@@ -884,6 +893,41 @@ export async function executePlanApply(ctx: CommandContext, params: {
     ? { ...project, gitRemoteUrl: spec.gitRemoteUrl }
     : project;
   const recordedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const pauseAutoDeploy = planScope === 'pause-autodeploy';
+  if (pauseAutoDeploy || loaded.document.actions.some(isNativeAutoDeployAction)) {
+    const desired = spec.environments[envName];
+    const block = (reason: string): PlanApplyOutcome => ({ kind: 'blocked',
+      applyBlocked: [{ category: 'prerequisite', provider: desired?.hosting.provider ?? 'hypervibe', reason }] });
+    if (!recordedEnvironment || !desired || !Object.keys(desired.services).length || params.alwaysRunBootstrap
+      || loaded.run.projectId !== project.id || loaded.run.environmentId !== recordedEnvironment.id
+      || desiredNativeAutoDeploy(desired, pauseAutoDeploy) === undefined
+      || !providerRegistry.getMetadata(desired.hosting.provider)?.orchestration?.nativeBranchDeploy?.environmentAutoDeploy) {
+      return block('Automatic deployment changes require the reviewed project, environment and provider-native branch source.');
+    }
+    const expectedSource = planService.expectedDeploySource(projectForPreflight, envName, desired);
+    if (!expectedSource || (Array.isArray(loaded.document.reviewBlockers) && loaded.document.reviewBlockers.length)
+      || loaded.document.actions.some(action => resolvePlanActionAuthority(action)?.capability !== 'hosting.auto-deploy.set'
+        || !currentNativeAutoDeployTarget(action, recordedEnvironment, desired, expectedSource, pauseAutoDeploy))) {
+      return block('The saved plan has an unresolved trigger or its target changed. Run hv_plan again before changing automatic deployment.');
+    }
+    const connections = planService.providerPreflight([desired.hosting.provider]);
+    if (connections.length) return { kind: 'blocked', applyBlocked: connections };
+    const { observed } = await planService.observeEnvironment(projectForPreflight, recordedEnvironment, desired, { hostingOnly: true });
+    const fresh = planService.nativeDeploySourcePlan(projectForPreflight, envName, recordedEnvironment, desired, observed, pauseAutoDeploy);
+    const reviewed = new Set(loaded.document.actions.map(action => action.id));
+    for (const action of fresh.actions) {
+      if (!action.verified || action.metadata?.blockedReason) return block(action.reason);
+      if (!reviewed.has(action.id)) return block('Another service now needs a trigger change. Run hv_plan to review the current targets.');
+    }
+    const result = await executor.execute({ planRunId: planId, confirmActions: params.confirmActions, currentSpecRevision: params.specRevision,
+      handler: async action => {
+        const current = ctx.repos.environments.findByProjectAndName(project.id, envName);
+        if (!current || current.id !== loaded.run.environmentId) return { success: false, status: 'blocked', message: 'The reviewed environment binding changed.' };
+        return applyNativeAutoDeploy({ project: projectForPreflight, environment: current, environmentSpec: desired,
+          expectedSource: planService.expectedDeploySource(projectForPreflight, envName, desired), action, pause: pauseAutoDeploy });
+      } });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   const reviewedNamespace = loaded.document.actions.find(action =>
     action.metadata?.operation === HOSTING_ENVIRONMENT_ENSURE_OPERATION && action.metadata.reviewedProjectBinding !== undefined);
   const environment = reviewedNamespace
@@ -1298,6 +1342,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
       { hostingOnly: retainedCleanupOnly || secretsOnly }
     ));
     freshFingerprint = observed ? fingerprintObservedState(observed) : null;
+  }
+  if (planScope === 'full' && desiredNativeAutoDeploy(envSpec) !== undefined) {
+    const triggers = planService.nativeDeploySourcePlan(projectForApply, envName, environment, envSpec, observed);
+    if (triggers.actions.length) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: envSpec.hosting.provider,
+      reason: 'Automatic deployment or its source changed after planning. Run hv_plan to review the native trigger before applying other changes.' }] };
   }
   if (secretsOnly) {
     try {
@@ -1968,7 +2017,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
           environment: latestEnvironment,
           service,
           vars: { [action.resource.name]: value },
-          deferDeployment: secretsOnly || envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native',
+          deferDeployment: secretsOnly || isManualNativeDeploy(envSpec.deploy) || envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native',
           ...(secretsOnly ? { requireDeferredSecretUpdate: true } : {}),
         });
         if (!receipt.success) {

@@ -138,11 +138,13 @@ export async function inspectRailwayProject(
     const instancesByEnv: ImportServiceSummary['instancesByEnv'] = {};
     for (const instanceEdge of serviceEdge.node.serviceInstances?.edges ?? []) {
       const instance = instanceEdge.node;
+      const environment = details.environments.edges.find(edge => edge.node.id === instance.environmentId)?.node;
       const source = railwayDeploySource({
         projectId: details.id, serviceId: serviceEdge.node.id, environmentId: instance.environmentId,
         triggers: serviceEdge.node.repoTriggers,
         instanceSourceObserved: instance.source !== undefined,
         instanceRepo: instance.source?.repo,
+        configuredSource: environment?.config?.services?.[serviceEdge.node.id]?.source,
       });
       instancesByEnv[instance.environmentId] = {
         sourceState: source.state,

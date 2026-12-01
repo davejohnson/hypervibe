@@ -343,6 +343,8 @@ export interface ProviderOrchestrationMetadata {
   nativeBranchDeploy?: {
     needsGitHubAppAccess?: boolean;
     githubAppInstallUrl?: string;
+    /** Can observe and change push deployment for one linked service in one environment. */
+    environmentAutoDeploy?: boolean;
     /**
      * Reconciliation policy when desired deployment ownership is not native
      * (manual promotion or Hypervibe-managed CI) but a live provider-native

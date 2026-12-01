@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import '../../adapters/providers/railway/railway.adapter.js';
 import type { PlanAction, PlanActionType, PlanResourceKind } from '../../domain/plan/plan.types.js';
 import { HOSTING_ENVIRONMENT_ENSURE_OPERATION } from '../../domain/plan/plan.service.js';
+import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { APPLIED_SPEC_HASH_OPERATION } from '../../domain/services/deployment-contract.service.js';
 import {
   GITHUB_INFRASTRUCTURE_ACTION_ID,
@@ -449,6 +451,14 @@ const authorized: AuthorizedCase[] = [
     capability: 'hosting.deploy-source.disconnect',
     action: action({ operation: PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION, metadata: { serviceId: 'svc-1' } }),
   },
+  {
+    label: 'environment-specific automatic deployment',
+    capability: 'hosting.auto-deploy.set',
+    action: { ...action({ id: 'service:web:auto-deploy', operation: 'providerNativeAutoDeploySet',
+      metadata: { serviceId: 'svc-1', environmentId: 'env-1', projectId: 'prj-1',
+        sourceRepo: 'example/planner', sourceBranch: 'main', enabled: false } }),
+      diff: [{ field: 'autoDeploy', from: 'true', to: 'false' }] },
+  },
   ...Object.values(CACHE_OPERATIONS)
     .filter((operation) => operation !== CACHE_OPERATIONS.retainedDestroy)
     .map((operation): AuthorizedCase => ({
@@ -827,6 +837,30 @@ const authorized: AuthorizedCase[] = [
 ];
 
 describe('plan action mutation-authority contract', () => {
+  it('refuses incomplete, blocked or broadened native trigger authority', () => {
+    const candidate = authorized.find(item => item.capability === 'hosting.auto-deploy.set')!.action;
+    for (const key of ['serviceId', 'environmentId', 'projectId', 'sourceRepo', 'sourceBranch', 'enabled']) {
+      expect(resolvePlanActionAuthority({ ...candidate, metadata: { ...candidate.metadata, [key]: undefined } })).toBeNull();
+    }
+    for (const invalid of [{ ...candidate, verified: false }, { ...candidate, id: 'service:web' }, { ...candidate, diff: undefined },
+      { ...candidate, resource: { ...candidate.resource, provider: 'other' } },
+      { ...candidate, metadata: { ...candidate.metadata, blockedReason: 'unknown' } }]) {
+      expect(resolvePlanActionAuthority(invalid)).toBeNull();
+    }
+  });
+  it('rejects other provider writes, deployment inputs and re-enabling in a saved pause plan', () => {
+    const candidate = authorized.find(item => item.capability === 'hosting.auto-deploy.set')!.action;
+    const document = { kind: 'hv_plan', scope: 'pause-autodeploy', environmentName: 'production', specRevision: 7,
+      observedFingerprint: null, actions: [candidate] };
+    expect(planRunDocumentSchema.safeParse(document).success).toBe(true);
+    const enable = { ...candidate, metadata: { ...candidate.metadata, enabled: true }, diff: [{ field: 'autoDeploy', from: 'false', to: 'true' }] };
+    expect(resolvePlanActionAuthority(enable)?.capability).toBe('hosting.auto-deploy.set');
+    for (const patch of [{ actions: [candidate, action()] }, { actions: [candidate, candidate] },
+      { actions: [enable] }, { actions: [{ ...candidate, metadata: { ...candidate.metadata, enabled: true } }] },
+      { overrides: { services: ['web'] } }, { sourceCommitSha: 'a'.repeat(40) }, { lockEnvironmentIds: ['staging'] }]) {
+      expect(planRunDocumentSchema.safeParse({ ...document, ...patch }).success).toBe(false);
+    }
+  });
   it.each(authorized)('authorizes exactly one capability for $label', ({ action: candidate, capability }) => {
     expect(resolvePlanActionAuthority(candidate)).toEqual({
       actionId: candidate.id,

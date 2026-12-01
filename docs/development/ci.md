@@ -173,6 +173,13 @@ stage; unknown source state cannot authorize other infrastructure changes.
 Default production promotion is explicit and uses the exact verified artifact.
 A required candidate test gate runs before migrations and provider effects.
 
+An existing Railway service may keep its native repository connection for
+manual releases. Observe the automatic deployment switch on the exact service
+instance. A repository link alone cannot establish whether a push will release
+code. Pause the switch from the published configuration before merging a change
+to the production release policy. A manual native release requires the current
+published branch commit and a deployment receipt for that commit and instance.
+
 For a normal production deployment, the run revision and the selected application
 revision must both equal GitHub’s current commit on the configured production
 branch. Check inside the release job after queueing or environment approval, and

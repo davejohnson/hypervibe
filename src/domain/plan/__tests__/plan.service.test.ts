@@ -24,6 +24,7 @@ import { SpecStore } from '../../spec/spec.store.js';
 import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { adapterFactory } from '../../services/adapter.factory.js';
 import { PlanService } from '../plan.service.js';
+import { createCommandContext } from '../../../application/context.js';
 import { PublicDnsClient } from '../../../adapters/dns/public-dns.client.js';
 import { ConvergeExecutor, orderActions } from '../converge.executor.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
@@ -2242,6 +2243,11 @@ describe('PlanService.plan', () => {
     expect(plan.warnings.some((w) => w.includes('github.com/apps/railway-app'))).toBe(true);
     expect(plan.warnings.some((w) => w.includes('project member has connected GitHub'))).toBe(true);
     expect(plan.warnings.some((w) => w.includes('pending Railway GitHub App permission updates'))).toBe(true);
+    const staging = new SpecStore().get(project)!.spec.environments.staging;
+    const pausedWarnings = await new PlanService().checkBranchDeploySource(project, {
+      ...staging, deploy: { ...staging.deploy!, autoDeploy: false } });
+    expect(pausedWarnings[0]).toContain('explicit release');
+    expect(pausedWarnings[0]).not.toContain('pushes to GitHub');
   });
 
   it('resolves an explicit native deploy branch for an arbitrary environment name', () => {
@@ -2354,6 +2360,99 @@ describe('PlanService.plan', () => {
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.warnings.some((w) => w.includes('GitHub App'))).toBe(false);
     expect(plan.warnings.some((w) => w.includes('no GitHub remote'))).toBe(false);
+  });
+
+  it.each([
+    { scope: 'full' as const, enabled: false },
+    { scope: 'full' as const, enabled: true },
+    { scope: 'pause-autodeploy' as const, enabled: false },
+  ])('sets native auto-deploy to $enabled only for the reviewed production instance in $scope scope', async ({ scope, enabled }) => {
+    const ctx = createCommandContext();
+    project = ctx.repos.projects.update(project.id, { gitRemoteUrl: 'https://github.com/example/planner.git' })!;
+    const source = { repo: 'example/planner', branch: 'main' };
+    const spec = new SpecStore().replace(project, {
+      version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+      environments: { production: {
+        hosting: { provider: 'railway' }, services: { web: { startCommand: 'npm start' } },
+        envVars: { PLANNED_LATER: 'production' },
+        deploy: { strategy: 'branch', trigger: 'native', branch: source.branch, ...(scope === 'full' ? { autoDeploy: enabled } : {}) },
+      } },
+    });
+    const bindings = { provider: 'railway', projectId: 'rp-1',
+      services: { web: { serviceId: 'svc-web', source } } };
+    for (const name of ['production', 'staging']) {
+      ctx.repos.environments.create({ projectId: project.id, name,
+        platformBindings: { ...bindings, environmentId: `rail-${name}` } });
+    }
+    ctx.repos.services.create({ projectId: project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
+    seedVerifiedConnection('railway', { apiToken: 'fixture' });
+    const live: ObservedState = { provider: 'railway', projectId: 'rp-1', projectExists: true,
+      observedAt: new Date().toISOString(), environmentId: 'rail-production', databases: [],
+      completeness: { project: 'complete', environment: 'complete', services: 'complete' },
+      partial: false, warnings: [], services: [{ name: 'web', externalId: 'svc-web', workloadKind: 'web',
+        config: { startCommand: 'npm start' }, customDomains: [], source, sourceState: 'connected',
+        autoDeployEnabled: !enabled, envVarKeys: [], envVarHashes: {}, status: 'running' }],
+    };
+    mockObservingAdapter(live);
+    const setServiceAutoDeploy = vi.fn(async () => ({ success: true, message: 'trigger verified' }));
+    const disconnectDeploySource = vi.fn();
+    const deploy = vi.fn();
+    vi.spyOn(adapterFactory, 'getHostingAdapterByName').mockResolvedValue({ success: true,
+      adapter: { name: 'railway', setServiceAutoDeploy, disconnectDeploySource, deploy } as never });
+    const result = await new PlanService().plan(project, 'production', { scope });
+    if ('error' in result) throw new Error(result.error);
+    const apply = (planId: string, alwaysRunBootstrap = false) => executePlanApply(ctx, { project, spec: spec.spec,
+      specRevision: spec.revision, planId, confirmActions: [], alwaysRunBootstrap });
+    expect(result.actions).toEqual([expect.objectContaining({
+      id: 'service:web:auto-deploy', type: 'update', verified: true,
+      diff: [{ field: 'autoDeploy', from: String(!enabled), to: String(enabled) }],
+      metadata: expect.objectContaining({ operation: 'providerNativeAutoDeploySet', projectId: 'rp-1',
+        environmentId: 'rail-production', serviceId: 'svc-web', sourceRepo: source.repo,
+        sourceBranch: source.branch, enabled }),
+    })]);
+    if (scope === 'pause-autodeploy') {
+      const environment = ctx.repos.environments.findByProjectAndName(project.id, 'production')!;
+      ctx.repos.environments.updatePlatformBindings(environment.id, { environmentId: 'rail-staging' });
+      expect(await apply(result.planRunId)).toMatchObject({ kind: 'blocked' });
+      ctx.repos.environments.updatePlatformBindings(environment.id, { environmentId: 'rail-production' });
+      mockObservingAdapter({ ...live, services: [{ ...live.services[0], source: { ...source, branch: 'staging' } }] });
+      expect(await apply(result.planRunId)).toMatchObject({ kind: 'blocked' });
+      mockObservingAdapter(live);
+      expect(await apply(result.planRunId, true)).toMatchObject({ kind: 'blocked' });
+      expect(setServiceAutoDeploy).not.toHaveBeenCalled();
+    }
+    expect(await apply(result.planRunId)).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(setServiceAutoDeploy).toHaveBeenCalledExactlyOnceWith({ projectId: 'rp-1', environmentId: 'rail-production',
+      serviceId: 'svc-web', repo: source.repo, branch: source.branch, enabled });
+    if (scope === 'pause-autodeploy') {
+      live.services[0].autoDeployEnabled = false;
+      mockObservingAdapter(live);
+      const settled = await new PlanService().plan(project, 'production', { scope });
+      if ('error' in settled) throw new Error(settled.error);
+      expect(settled.actions).toEqual([]);
+      live.services[0].autoDeployEnabled = true;
+      mockObservingAdapter(live);
+      expect(await apply(settled.planRunId)).toMatchObject({ kind: 'blocked' });
+      live.services[0].autoDeployEnabled = false;
+      mockObservingAdapter(live);
+      expect(await apply(settled.planRunId)).toMatchObject({ kind: 'executed', result: { success: true } });
+      expect(setServiceAutoDeploy).toHaveBeenCalledTimes(1);
+    } else if (!enabled) {
+      live.services[0].autoDeployEnabled = false;
+      mockObservingAdapter(live);
+      const later = await new PlanService().plan(project, 'production', { scope });
+      if ('error' in later) throw new Error(later.error);
+      expect(later.actions.some(action => action.id === 'service:web' && action.type === 'update')).toBe(true);
+      live.services[0].autoDeployEnabled = true;
+      mockObservingAdapter(live);
+      expect(await apply(later.planRunId)).toMatchObject({ kind: 'blocked', applyBlocked: [{ reason: expect.stringContaining('native trigger') }] });
+    }
+    expect(disconnectDeploySource).not.toHaveBeenCalled();
+    expect(deploy).not.toHaveBeenCalled();
+    for (const name of ['production', 'staging']) {
+      expect(ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings)
+        .toEqual({ ...bindings, environmentId: `rail-${name}` });
+    }
   });
 
   it('stages a live Railway native-source disconnect before CI workflow convergence', async () => {
