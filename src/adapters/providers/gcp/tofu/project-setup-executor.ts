@@ -28,6 +28,16 @@ import { transferSlot, verifyTransferSlotPlan, matchesTransferState, type Transf
 import { backupAccessAddress, backupAccessContribution, backupAccessScopes, composeBackupArchiveAccess, isBackupAccessContribution,
   googleBackupPlanMismatch, matchesBackupAccessState, preservesBackupAccess, projectStorageDefinition, storageDefinitionCondition, verifyBackupAccessPlan, type BackupAccessReview } from './backup-archive-access.js';
 
+/**
+ * Google keeps refusing calls to a service for up to a minute after it is turned on, and reports that as a missing
+ * permission (observed live on 2026-12-01 creating the image store in a new project). The setup resumes from where
+ * it stopped, so the message says what happened and what to do instead of leaving a permission error to chase.
+ */
+export function serviceStillTurningOn(diagnostics: string, appliedAddresses: string[]): string {
+  if (!/IAM_PERMISSION_DENIED|Permission '[^']+' denied/.test(diagnostics) || !appliedAddresses.some(address => address.startsWith('google_project_service.'))) return '';
+  return ' This setup also turned on Google services, and Google can refuse calls to a service for about a minute after that, reporting it as a missing permission. Your access is not the problem. Wait a minute, preview the setup again and confirm it: it continues from where it stopped.';
+}
+
 export interface GcpProjectSetupContribution { id: string; configuration: EngineConfiguration }
 export interface GcpProjectSetupParams {
   projectId: string;
@@ -620,7 +630,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
         ...(archiveGuards.length && { verifySavedPlan: (raw: unknown) => (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses)) && preservesBackupAccess(raw, configuration, archiveGuards) }) });
       if (addresses.some((address) => applied.outcomes[address] !== 'succeeded')) {
-        return fail(applied.diagnostics.join(' ') || 'Project setup has not converged. Preview again to inspect the remaining work.');
+        return fail((applied.diagnostics.join(' ') || 'Project setup has not converged. Preview again to inspect the remaining work.') + serviceStillTurningOn(applied.diagnostics.join(' '), addresses));
       }
     } else writeJson(manifestFile, saved.manifest);
     if (backupAccess && (!await params.observeBackupAccessAfterApply!() || !await inspectBackupAccess('after'))) {

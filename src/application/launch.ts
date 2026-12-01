@@ -4,6 +4,12 @@ import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
+/** True for a step whose engine apply ended without a known result for at least one of its resources. */
+export function unknownEngineOutcome(receipt: { status: string; data?: unknown }): boolean {
+  const outcomes = (receipt.data as { outcomes?: Record<string, string> } | undefined)?.outcomes;
+  return receipt.status === 'pending' && !!outcomes && Object.values(outcomes).includes('unknown');
+}
+
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
@@ -308,6 +314,13 @@ async function runLaunch(ctx: CommandContext, params: {
     if (!applied.result.success && !stillPending.length) return { status: 'blocked', message: 'The saved infrastructure plan did not complete. Inspect its results before continuing.', details: receipts };
     // A slow certificate must not hold back the app itself; anything else stops here.
     if (stillPending.some((receipt) => !receipt.actionId.startsWith('domain-ready:'))) {
+      // A step the engine lost track of cannot be continued from this plan: once anything in the plan has been
+      // applied, the plan no longer describes the environment (observed live on 2026-12-01). A fresh preview does.
+      const lost = stillPending.filter(unknownEngineOutcome).map((receipt) => receipt.actionId);
+      if (lost.length) {
+        return { status: 'pending', receipts, message: `The connection dropped before ${lost.join(', ')} finished, so the outcome is not known yet. Nothing was duplicated. `
+          + 'Call hv_launch again in a few minutes without a planId: it checks what now exists and previews only what remains.' };
+      }
       return { status: 'pending', planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId), confirmActions: tokens, message: 'Some changes are still settling. Continue with this same planId and its approved confirmActions.', receipts };
     }
     certificateAttemptPending = stillPending.length > 0;
