@@ -285,10 +285,13 @@ it('records a final-copy receipt through the normal stateless cutover and preser
       metadata: { operation: 'maintenanceWorkloadSuspend', serviceId: 'web-id', workloadKind: 'web' } },
   ];
   let forwarded = false;
+  let canReadWorkload = true;
   f.plan.mockImplementation(async () => {
     const sourceSpec = f.spec().environments.production!;
     return { actions: !sourceSpec.maintenance ? [domainProof] :
-      [...pausedActions, ...(sourceSpec.domainTarget ? [{ ...routeProof, type: forwarded ? 'noop' : 'update' }] : [])], blocked: [] } as never;
+      [...pausedActions.map(action => canReadWorkload || action.metadata.operation !== 'maintenanceWorkloadSuspend' ? action
+        : { ...action, type: 'update', verified: false, blockedReason: 'maintenance_workload_observation_failed' }),
+        ...(sourceSpec.domainTarget ? [{ ...routeProof, type: forwarded ? 'noop' : 'update' }] : [])], blocked: [] } as never;
   });
   const observedSource = vi.fn(async () => {
     if (f.spec().environments.production!.domainTarget) forwarded = true;
@@ -304,8 +307,17 @@ it('records a final-copy receipt through the normal stateless cutover and preser
   forwarded = false;
   expect(await f.migrate({ cutover: true, confirmCutover: true })).toMatchObject({ status: 'cut_over' });
   forwarded = false;
+  canReadWorkload = false;
+  observedSource.mockClear();
+  const blocked = await f.migrate({ cutover: true, confirmCutover: true });
+  expect(blocked).toMatchObject({ status: 'blocked', message: expect.stringMatching(/could not verify.*production.*paused/i) });
+  expect(blocked).toMatchObject({ message: expect.stringContaining('hv_migrate') });
+  expect(observedSource).not.toHaveBeenCalled();
   f.ctx.repos.environments.updatePlatformBindings(source.id, { maintenance: { ...binding, updatedAt: '2026-11-02T00:00:00.000Z' } });
-  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/current source pause/) });
+  for (const readable of [false, true]) {
+    canReadWorkload = readable;
+    expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/verified final copy made during the current source pause/) });
+  }
 });
 
 it.each(['missing', 'incomplete'] as const)('protects a live target when historical copy evidence is %s', async history => {

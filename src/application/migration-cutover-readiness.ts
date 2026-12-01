@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createCommandContext } from './context.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
-import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
+import { parseEnvironmentMaintenanceBinding, type EnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -60,10 +60,16 @@ export function verifiedFinalCopy(...args: Parameters<typeof currentCutoverCopy>
   return copy?.continuation?.next === 'release' ? undefined : copy;
 }
 
-function observedPause(source: Environment, spec: EnvironmentSpec, domain: string, actions: PlanAction[]): string | undefined {
-  const binding = parseEnvironmentMaintenanceBinding(source);
+function recordedPauseFingerprint(source: Environment, domain: string, binding: EnvironmentMaintenanceBinding | undefined) {
   if (binding?.mode !== 'application' || binding.state !== 'active' || !binding.updatedAt
     || !binding.edge || binding.edge.hostname !== domain || binding.edge.origin || binding.pendingEdge) return undefined;
+  return canonicalJsonSha256({ source: source.id, updatedAt: binding.updatedAt, edge: binding.edge, workloads: binding.workloads ?? {} });
+}
+
+function observedPause(source: Environment, spec: EnvironmentSpec, domain: string, actions: PlanAction[]): string | undefined {
+  const binding = parseEnvironmentMaintenanceBinding(source);
+  const fingerprint = recordedPauseFingerprint(source, domain, binding);
+  if (!binding || !fingerprint) return undefined;
   const paused = actions.filter(action => action.verified && action.type === 'noop' && action.resource.kind === 'maintenance');
   if (!paused.some(action => action.id === `maintenance:${source.name}:edge`
     && action.metadata?.operation === MAINTENANCE_OPERATIONS.edgeEnable && action.metadata.hostname === domain)) return undefined;
@@ -73,7 +79,7 @@ function observedPause(source: Environment, spec: EnvironmentSpec, domain: strin
       action.id === `maintenance:${source.name}:workload:${name}` && action.metadata?.operation === MAINTENANCE_OPERATIONS.workloadSuspend
       && action.metadata.serviceId === snapshot.serviceId && action.metadata.workloadKind === service.workloadKind)) return undefined;
   }
-  return canonicalJsonSha256({ source: source.id, updatedAt: binding.updatedAt, edge: binding.edge, workloads: binding.workloads ?? {} });
+  return fingerprint;
 }
 
 export async function migrationCutoverReadiness(project: Project, environment: Environment, source: EnvironmentSpec,
@@ -211,6 +217,10 @@ export function protectForwardingTarget(project: Project, spec: ProjectSpec, sou
     if (forwarded) return forwarded;
     if (inspected.problems.length) return blocked(inspected.problems.join(' '));
     if (!inspected.domain || !verifiedFinalCopy(source, destination, inspected.domain, web, inspected.pauseFingerprint)) {
+      if (!inspected.pauseFingerprint && inspected.domain && migration?.finalCopy
+        && verifiedFinalCopy(source, destination, inspected.domain, web, recordedPauseFingerprint(source, inspected.domain, edge))) {
+        return blocked(`Hypervibe recorded the final copy. It could not verify that ${from} is still paused. Keep ${from} paused. When the source provider can report its current state, retry hv_migrate with cutover=true.`);
+      }
       return blocked(`Traffic to ${to} needs a verified final copy made during the current source pause. Keep the source paused and reconcile the current route.`);
     }
   });
