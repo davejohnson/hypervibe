@@ -1,0 +1,56 @@
+import { expect, it } from 'vitest';
+import { readAzureAlarms } from '../azure-alarms.js';
+
+// Response shapes observed on a real subscription on 2026-12-01.
+const subscriptionId = '11111111-2222-3333-4444-555555555555', resourceGroup = 'hv-app', environmentId = '8193f7f7-48b4-4e0f-81f1-84593b1aded3';
+const group = `/subscriptions/${subscriptionId}/resourceGroups/${resourceGroup}`;
+const tags = { 'managed-by': 'hypervibe', 'hv-environment': environmentId };
+const metric = (name: string, extra: Record<string, unknown> = {}) => ({ id: `${group}/providers/Microsoft.Insights/metricAlerts/${name}`, name, tags, properties: { enabled: true, description: 'About ' + name }, ...extra });
+const queryRule = { id: `${group}/providers/Microsoft.Insights/scheduledQueryRules/hv-app-live-application-errors`, name: 'hv-app-live-application-errors', tags, properties: { enabled: true } };
+
+function tokens(routes: Record<string, unknown>, calls: string[] = []) {
+  return { calls, get: async () => 'token', fetchImpl: (async (url: string) => {
+    const path = url.replace('https://management.azure.com', '').split('?')[0]!;
+    calls.push(path);
+    const body = routes[path];
+    return { status: body === undefined ? 500 : 200, ok: body !== undefined, json: async () => body ?? {}, text: async () => JSON.stringify(body ?? {}) };
+  }) as never };
+}
+const status = (...values: string[]) => ({ value: values.map(value => ({ properties: { dimensions: {}, status: value, timestamp: '2026-12-01T18:43:34.6942509Z' } })) });
+
+it('reads each of the environment\'s alarms and says which are firing', async () => {
+  const routes = {
+    [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [metric('hv-app-live-web-request-timeouts'), metric('hv-app-live-worker-restarts'), metric('hv-app-live-ticker-restarts'),
+      metric('hv-app-other-web-request-timeouts', { tags: { ...tags, 'hv-environment': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' } }), metric('by-hand', { tags: {} }),
+      metric('hv-app-live-off', { properties: { enabled: false } })] },
+    [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [queryRule] },
+    [`${group}/providers/Microsoft.Insights/metricAlerts/hv-app-live-web-request-timeouts/status`]: status('Healthy', 'Healthy'),
+    [`${group}/providers/Microsoft.Insights/metricAlerts/hv-app-live-worker-restarts/status`]: status('Healthy', 'Unhealthy'),
+    [`${group}/providers/Microsoft.Insights/metricAlerts/hv-app-live-ticker-restarts/status`]: status('Unknown'),
+    [`${group}/providers/Microsoft.AlertsManagement/alerts`]: { value: [
+      { properties: { essentials: { alertRule: queryRule.id.toUpperCase(), monitorCondition: 'Fired', startDateTime: '2026-12-01T19:00:00Z' } } },
+      { properties: { essentials: { alertRule: queryRule.id, monitorCondition: 'Fired', startDateTime: '2026-12-01T18:50:00Z' } } },
+      { properties: { essentials: { alertRule: `${group}/providers/Microsoft.Insights/scheduledQueryRules/another`, monitorCondition: 'Fired' } } }] },
+  };
+  const calls: string[] = [];
+  const read = await readAzureAlarms(tokens(routes, calls), { subscriptionId, resourceGroup, environmentId });
+  expect(read).toEqual([
+    { name: 'hv-app-live-web-request-timeouts', state: 'ok', about: 'About hv-app-live-web-request-timeouts' },
+    { name: 'hv-app-live-worker-restarts', state: 'firing', since: '2026-12-01T18:43:34.6942509Z', about: 'About hv-app-live-worker-restarts' },
+    { name: 'hv-app-live-ticker-restarts', state: 'no-data', about: 'About hv-app-live-ticker-restarts' },
+    { name: 'hv-app-live-application-errors', state: 'firing', since: '2026-12-01T18:50:00Z' },
+  ]);
+  // Another environment's alarm, one made by hand and a disabled one are never read.
+  expect(calls.filter(path => path.endsWith('/status'))).toHaveLength(3);
+});
+
+it('reports a log alarm as quiet only when Azure holds no unresolved alert for it', async () => {
+  const read = await readAzureAlarms(tokens({ [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [] }, [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [queryRule] },
+    [`${group}/providers/Microsoft.AlertsManagement/alerts`]: { value: [{ properties: { essentials: { alertRule: queryRule.id, monitorCondition: 'Resolved' } } }] } }), { subscriptionId, resourceGroup, environmentId });
+  expect(read).toEqual([{ name: 'hv-app-live-application-errors', state: 'ok' }]);
+});
+
+it('fails the read, and never reports quiet, when Azure does not answer', async () => {
+  await expect(readAzureAlarms(tokens({ [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [metric('hv-app-live-web-request-timeouts')] },
+    [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [] } }), { subscriptionId, resourceGroup, environmentId })).rejects.toThrow('Azure alarm read failed');
+});

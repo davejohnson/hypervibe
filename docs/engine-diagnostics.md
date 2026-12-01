@@ -69,6 +69,16 @@ Cloud infrastructure plans show `accessReview` alongside their actions. It lists
 
 `hv_status` shows the recorded cloud settings observed during the latest infrastructure plan and the controls reported by the latest apply. Each has a date. Run a fresh infrastructure plan to check for drift. Inherited account permissions, application login requirements and effective database grants can remain unknown.
 
+## Alarms without a GitHub repository
+
+Set `"alarms": true` on an AWS or Azure environment to create its cloud alarms and dashboard. Nothing else is needed: no GitHub repository, no scheduled job. The alarms notify nobody. Their state is read from the cloud each time `hv_status` runs and is returned as `alarms`:
+
+- `state: "reported"` lists each alarm as `firing`, `ok` or `no-data`, with `firing` giving the number that are firing.
+- `state: "off"` means the environment has not asked for alarms.
+- `state: "unknown"` means the alarms could not be read or are not all created yet. It never means quiet.
+
+`runtimeObservation` includes these alarms and adds a scheduled GitHub Actions job that reads the environment. Use it when you also want that job.
+
 ## Scheduled runtime observation
 
 New GitHub Actions projects request 15-minute runtime observation for each supported cloud environment through `projectCare.runtimeObservation`. The project setup resolves the repository’s default branch from its clone or connected GitHub account. When branch discovery is unavailable, connect GitHub and run `hv_spec` with an empty spec patch to retry. The infrastructure plan shows the exact cloud resources and access before apply. Set this project preference to false to skip automatic setup on future environments.

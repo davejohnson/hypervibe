@@ -68,7 +68,7 @@ export interface AzureEngineInput extends AzurePlacement {
   retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
   observation?: ObserverFederation & { workspaceResourceId: string };
-  monitoring?: { project: string; postgresServerId?: string };
+  monitoring?: { project: string; postgresServerId?: string; workspaceResourceId?: string };
   previousObserverServices?: string[];
   kind?: 'environment';
   /** Environment id stamped on owned resources so adoption can prove ownership. */

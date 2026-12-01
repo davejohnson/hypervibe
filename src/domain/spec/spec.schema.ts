@@ -1716,6 +1716,12 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     intervalMinutes: z.union([z.literal(5), z.literal(10), z.literal(15), z.literal(30)]).optional(),
     branch: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9._/-]*$/).refine(branch => !branch.includes('..') && !branch.endsWith('/')),
   }).strict().optional(),
+  /**
+   * Cloud alarms and a dashboard for this environment's services, database and storage. They notify nobody: their
+   * state is read on demand by hv_status. No GitHub repository is needed, unlike runtimeObservation, which adds a
+   * scheduled job that reads the environment and includes these alarms.
+   */
+  alarms: z.boolean().optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),

@@ -30,6 +30,11 @@ export const runtimeObserverSchema = z.discriminatedUnion('provider', [
 ]);
 export type RuntimeObserverBinding = z.infer<typeof runtimeObserverSchema>;
 
+/** Alarms and a dashboard exist for an environment that asks for them directly or runs the scheduled observer. */
+export function monitorsEnvironment(environment: { runtimeObservation?: unknown; alarms?: boolean } | undefined): boolean {
+  return Boolean(environment?.runtimeObservation || environment?.alarms);
+}
+
 export function runtimeObservationIntent(spec: ProjectSpec, environmentName: string) {
   const env = spec.environments[environmentName];
   if (!env?.runtimeObservation) return;
