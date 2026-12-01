@@ -45,7 +45,7 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
-interface Cloud { displayName?: string; labels?: Record<string, string>; identities?: Record<string, string | number>; state: string; number: string; lists: Record<string, Response | (() => Response)>; deleteAnswer?: () => Response | never; calls: string[]; waits?: number; onWait?: () => void }
+interface Cloud { displayName?: string; labels?: Record<string, string>; identities?: Record<string, string | number>; state: string; number: string; lists: Record<string, Response | (() => Response)>; deleteAnswer?: () => Response | Promise<Response>; calls: string[]; waits?: number; onWait?: () => void }
 function google(overrides: Partial<Cloud> = {}): Cloud {
   const cloud: Cloud = { state: 'ACTIVE', number: '4242', lists: {}, calls: [], ...overrides };
   return cloud;
@@ -286,6 +286,61 @@ describe('removing a Google project Hypervibe created', () => {
     const retry = await run(cloud);
     expect(await run(cloud, { previewId: retry.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
     expect(policies.value.gcpProjectRemovals).toEqual({ [GCP]: { stage: 'requested', requestId: preview.previewId, projectNumber: '4242' } });
+  });
+
+  it.each([403, 200])('serializes overlapping confirmations when the first DELETE returns HTTP %s', async firstStatus => {
+    const cloud = google();
+    const original = await run(cloud);
+    const reachedDelete = Promise.withResolvers<void>();
+    const originalAnswer = Promise.withResolvers<Response>();
+    cloud.deleteAnswer = () => { reachedDelete.resolve(); return originalAnswer.promise; };
+    const inFlight = run(cloud, { previewId: original.previewId, confirm: true });
+    await reachedDelete.promise;
+    const again = await run(cloud);
+    cloud.deleteAnswer = () => json(200, {});
+    const overlapping = await run(cloud, { previewId: again.previewId, confirm: true });
+    expect(overlapping.status).toBe('pending');
+    expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(1);
+    expect(policies.value.gcpProjectRemovals).toMatchObject({ [GCP]: { stage: 'requested', requestId: original.previewId } });
+    originalAnswer.resolve(json(firstStatus));
+    await inFlight;
+    if (firstStatus === 403) {
+      expect(policies.value.gcpProjectRemovals).toEqual({});
+      cloud.deleteAnswer = undefined;
+      const fresh = await run(cloud);
+      expect(await run(cloud, { previewId: fresh.previewId, confirm: true })).toMatchObject({ success: true });
+      expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(2);
+    } else {
+      expect(policies.value.gcpProjectRemovals).toMatchObject({ [GCP]: { stage: 'requested', requestId: original.previewId } });
+      cloud.state = 'DELETE_REQUESTED';
+      const settled = await run(cloud);
+      expect(await run(cloud, { previewId: settled.previewId, confirm: true })).toMatchObject({ success: true });
+      expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(1);
+    }
+  });
+
+  it('requires a fresh deletion preview after the request a pending-status preview observed has been refused', async () => {
+    const cloud = google();
+    const original = await run(cloud);
+    const started = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<Response>();
+    cloud.deleteAnswer = () => { started.resolve(); return answer.promise; };
+    const inFlight = run(cloud, { previewId: original.previewId, confirm: true });
+    await started.promise;
+    const observation = await run(cloud);
+    expect(observation.status).toBe('pending');
+    answer.resolve(json(403));
+    await inFlight;
+    cloud.deleteAnswer = undefined;
+    expect(await run(cloud, { previewId: observation.previewId, confirm: true })).toMatchObject({ success: false, status: 'blocked' });
+    expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(1);
+  });
+
+  it('keeps the removal claim after a server error and a still-active lifecycle read', async () => {
+    const cloud = google({ deleteAnswer: () => json(500) });
+    const preview = await run(cloud);
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
+    expect(policies.value.gcpProjectRemovals).toMatchObject({ [GCP]: { stage: 'requested', requestId: preview.previewId } });
   });
 
   it('reports a refused deletion as unchanged and keeps its access', async () => {
