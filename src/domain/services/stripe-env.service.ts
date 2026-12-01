@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type {
   StripeAdapter,
   StripePrice,
+  StripeMode,
   StripeProduct,
   StripeWebhookEndpoint,
 } from '../../adapters/providers/stripe/stripe.adapter.js';
@@ -68,6 +69,7 @@ export interface StripeWebhookBinding {
 
 export interface StripeBindings {
   environment?: string;
+  mode?: StripeMode;
   catalog: {
     products: Record<string, StripeCatalogProductBinding>;
   };
@@ -201,15 +203,23 @@ export function parseStripeBindings(
     };
   }
   return {
+    ...(stripe?.mode === 'sandbox' || stripe?.mode === 'live' ? { mode: stripe.mode } : {}),
     ...(typeof stripe?.environment === 'string' ? { environment: stripe.environment } : {}),
     catalog: { products },
     webhooks,
   };
 }
 
+/** Retained provider IDs belong to the original connection scope and payment mode. */
+export function retainedStripeSettings(bindings: StripeBindings): { boundScope?: string; boundMode?: StripeMode } {
+  if (!Object.keys(bindings.catalog.products).length && !Object.keys(bindings.webhooks).length) return {};
+  return { boundScope: bindings.environment, boundMode: bindings.mode };
+}
+
 function persistStripeBindings(
   environment: Environment,
   stripeEnvironment: string,
+  mode: StripeMode,
   bindings: Pick<StripeBindings, 'catalog' | 'webhooks'>
 ): void {
   const payments = asRecord(environment.platformBindings.payments) ?? {};
@@ -220,6 +230,7 @@ function persistStripeBindings(
       stripe: {
         ...stripe,
         environment: stripeEnvironment,
+        mode,
         catalog: bindings.catalog,
         webhooks: bindings.webhooks,
       },
@@ -230,10 +241,11 @@ function persistStripeBindings(
 function persistStripeWebhookBindings(
   environment: Environment,
   stripeEnvironment: string,
+  mode: StripeMode,
   webhooks: Record<string, StripeWebhookBinding>
 ): void {
   const current = parseStripeBindings(environment);
-  persistStripeBindings(environment, stripeEnvironment, {
+  persistStripeBindings(environment, stripeEnvironment, mode, {
     catalog: current.catalog,
     webhooks,
   });
@@ -242,10 +254,11 @@ function persistStripeWebhookBindings(
 function persistStripeCatalogBindings(
   environment: Environment,
   stripeEnvironment: string,
+  mode: StripeMode,
   catalog: StripeBindings['catalog']
 ): void {
   const current = parseStripeBindings(environment);
-  persistStripeBindings(environment, stripeEnvironment, {
+  persistStripeBindings(environment, stripeEnvironment, mode, {
     catalog,
     webhooks: current.webhooks,
   });
@@ -383,7 +396,11 @@ export async function resolveStripeEnvironmentValues(params: {
   verifiedConnection?: boolean;
 }): Promise<StripeEnvironmentResolution> {
   const target = stripeEnvironmentName(params.environmentName, params.spec);
-  const stripe = getStripeAdapter(target, { verifiedOnly: params.verifiedConnection === true });
+  const stripe = getStripeAdapter(target, {
+    verifiedOnly: params.verifiedConnection === true,
+    mode: params.spec.mode,
+    ...retainedStripeSettings(parseStripeBindings(params.environment ?? null)),
+  });
   if ('error' in stripe) {
     return { success: false, stripeEnvironment: target, error: stripe.error };
   }
@@ -445,6 +462,8 @@ export async function resolveStripeIntegrationState(params: {
     : bindings.environment?.trim() || params.environmentName;
   const stripe = getStripeAdapter(target, {
     verifiedOnly: params.verifiedConnection === true,
+    mode: params.spec?.mode,
+    ...retainedStripeSettings(bindings),
   });
   if ('error' in stripe) {
     return { success: false, stripeEnvironment: target, error: stripe.error };
@@ -1325,6 +1344,9 @@ export async function planStripeEnvironmentSync(params: {
     }));
   }
   actions.push(...catalogPlan.archiveActions);
+  if (resolved.success) {
+    for (const action of actions) action.metadata = { ...action.metadata, stripeMode: resolved.mode };
+  }
 
   return {
     actions,
@@ -1436,7 +1458,9 @@ export async function applyStripeCatalogAction(params: {
       error: String(metadata.blockedReason),
     };
   }
-  const stripe = getStripeAdapter(plannedEnvironment, { verifiedOnly: true });
+  const stripe = getStripeAdapter(plannedEnvironment, {
+    verifiedOnly: true, mode: stripeSpec?.mode, ...retainedStripeSettings(bindings),
+  });
   if ('error' in stripe) {
     return {
       success: false,
@@ -1444,6 +1468,9 @@ export async function applyStripeCatalogAction(params: {
       message: `Stripe environment "${plannedEnvironment}" is unavailable`,
       error: stripe.error,
     };
+  }
+  if (metadata.stripeMode !== undefined && metadata.stripeMode !== stripe.mode) {
+    return { success: false, status: 'blocked', message: 'The Stripe payment mode changed after planning. Preview this change again.' };
   }
   const ownership = catalogOwnershipMetadata({
     projectName,
@@ -1484,7 +1511,7 @@ export async function applyStripeCatalogAction(params: {
       }
       const nextProducts = { ...bindings.catalog.products };
       delete nextProducts[productKey];
-      persistStripeCatalogBindings(params.environment, plannedEnvironment, { products: nextProducts });
+      persistStripeCatalogBindings(params.environment, plannedEnvironment, stripe.mode, { products: nextProducts });
       return {
         success: true,
         message: `Archived Stripe catalog product "${productKey}"`,
@@ -1521,7 +1548,7 @@ export async function applyStripeCatalogAction(params: {
       if (!replacement && productBinding && priceBinding) {
         const nextPrices = { ...productBinding.prices };
         delete nextPrices[priceKey];
-        persistStripeCatalogBindings(params.environment, plannedEnvironment, {
+        persistStripeCatalogBindings(params.environment, plannedEnvironment, stripe.mode, {
           products: {
             ...bindings.catalog.products,
             [productKey]: { ...productBinding, prices: nextPrices, updatedAt: new Date().toISOString() },
@@ -1564,7 +1591,7 @@ export async function applyStripeCatalogAction(params: {
           active: true,
           metadata: { ...live.metadata, ...ownership },
         });
-      persistStripeCatalogBindings(params.environment, plannedEnvironment, {
+      persistStripeCatalogBindings(params.environment, plannedEnvironment, stripe.mode, {
         products: {
           ...bindings.catalog.products,
           [productKey]: {
@@ -1660,7 +1687,7 @@ export async function applyStripeCatalogAction(params: {
           error: `Expected create, update, or replace; received ${params.action.type}.`,
         };
       }
-      persistStripeCatalogBindings(params.environment, plannedEnvironment, {
+      persistStripeCatalogBindings(params.environment, plannedEnvironment, stripe.mode, {
         products: {
           ...bindings.catalog.products,
           [productKey]: {
@@ -1715,7 +1742,7 @@ export async function applyStripeCatalogAction(params: {
           metadata: { ...live.metadata, ...ownership },
         });
       }
-      persistStripeCatalogBindings(params.environment, plannedEnvironment, {
+      persistStripeCatalogBindings(params.environment, plannedEnvironment, stripe.mode, {
         products: {
           ...bindings.catalog.products,
           [productKey]: {
@@ -1817,7 +1844,7 @@ export async function applyStripeCatalogAction(params: {
           error: `Expected create, update, or replace; received ${params.action.type}.`,
         };
       }
-      persistStripeCatalogBindings(params.environment, plannedEnvironment, {
+      persistStripeCatalogBindings(params.environment, plannedEnvironment, stripe.mode, {
         products: {
           ...bindings.catalog.products,
           [productKey]: {
@@ -1926,6 +1953,9 @@ export async function applyStripeHostingEnvSync(params: {
       message: `Could not resolve Stripe environment "${resolved.stripeEnvironment}"`,
       error: resolved.error,
     };
+  }
+  if (stripeSpec && params.action.metadata?.stripeMode !== undefined && params.action.metadata.stripeMode !== resolved.mode) {
+    return { success: false, message: 'The Stripe payment mode changed after planning. Preview this change again.' };
   }
   const unresolvedKeys = plannedKeys.filter((key) => !resolved.values[key]);
   if (unresolvedKeys.length > 0) {
@@ -2121,7 +2151,9 @@ export async function applyStripeWebhookAction(params: {
     };
   }
 
-  const stripe = getStripeAdapter(plannedEnvironment, { verifiedOnly: true });
+  const stripe = getStripeAdapter(plannedEnvironment, {
+    verifiedOnly: true, mode: stripeSpec?.mode, ...retainedStripeSettings(currentBindings),
+  });
   if ('error' in stripe) {
     return {
       success: false,
@@ -2129,6 +2161,9 @@ export async function applyStripeWebhookAction(params: {
       message: `Stripe environment "${plannedEnvironment}" is unavailable`,
       error: stripe.error,
     };
+  }
+  if (metadata.stripeMode !== undefined && metadata.stripeMode !== stripe.mode) {
+    return { success: false, status: 'blocked', message: 'The Stripe payment mode changed after planning. Preview this change again.' };
   }
 
   if (operation === STRIPE_WEBHOOK_OPERATIONS.destroy) {
@@ -2192,7 +2227,7 @@ export async function applyStripeWebhookAction(params: {
 
     const nextBindings = { ...currentBindings.webhooks };
     delete nextBindings[name];
-    persistStripeWebhookBindings(params.environment, plannedEnvironment, nextBindings);
+    persistStripeWebhookBindings(params.environment, plannedEnvironment, stripe.mode, nextBindings);
     return {
       success: true,
       message: `Deleted Stripe webhook "${name}" and removed ${binding.envVar} from "${binding.service}"`,
@@ -2265,7 +2300,7 @@ export async function applyStripeWebhookAction(params: {
           disabled: false,
         });
       }
-      persistStripeWebhookBindings(params.environment, plannedEnvironment, {
+      persistStripeWebhookBindings(params.environment, plannedEnvironment, stripe.mode, {
         ...currentBindings.webhooks,
         [name]: {
           endpointId,
@@ -2329,7 +2364,7 @@ export async function applyStripeWebhookAction(params: {
           disabled: false,
         });
       }
-      persistStripeWebhookBindings(params.environment, plannedEnvironment, {
+      persistStripeWebhookBindings(params.environment, plannedEnvironment, stripe.mode, {
         ...currentBindings.webhooks,
         [name]: {
           ...binding,
@@ -2426,7 +2461,7 @@ export async function applyStripeWebhookAction(params: {
       endpointId: created.id,
     });
     if (!rollback.success) {
-      persistStripeWebhookBindings(params.environment, plannedEnvironment, {
+      persistStripeWebhookBindings(params.environment, plannedEnvironment, stripe.mode, {
         ...currentBindings.webhooks,
         [name]: {
           endpointId: created.id,
@@ -2468,7 +2503,7 @@ export async function applyStripeWebhookAction(params: {
       endpointId: created.id,
     });
     if (!rollback.success) {
-      persistStripeWebhookBindings(params.environment, plannedEnvironment, {
+      persistStripeWebhookBindings(params.environment, plannedEnvironment, stripe.mode, {
         ...currentBindings.webhooks,
         [name]: {
           endpointId: created.id,
@@ -2497,7 +2532,7 @@ export async function applyStripeWebhookAction(params: {
     };
   }
 
-  persistStripeWebhookBindings(params.environment, plannedEnvironment, {
+  persistStripeWebhookBindings(params.environment, plannedEnvironment, stripe.mode, {
     ...currentBindings.webhooks,
     [name]: {
       endpointId: created.id,

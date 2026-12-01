@@ -1447,6 +1447,8 @@ export const stripeWebhookSpecSchema = z.object({
 });
 
 export const stripeEnvironmentSyncSpecSchema = z.object({
+  /** Required for shared credentials when no accepted payment mode is recorded. */
+  mode: z.enum(['sandbox', 'live']).optional(),
   /**
    * Stripe connection scope. Defaults to this Hypervibe environment name,
    * allowing development/staging/production to use isolated Stripe sandboxes.

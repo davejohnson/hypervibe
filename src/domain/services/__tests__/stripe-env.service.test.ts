@@ -23,6 +23,7 @@ import {
   applyStripeHostingEnvSync,
   applyStripeWebhookAction,
   parseStripeBindings,
+  resolveStripeEnvironmentValues,
   planStripeEnvironmentSync,
 } from '../stripe-env.service.js';
 import { getStripeAdapter } from '../stripe-ops.service.js';
@@ -183,6 +184,61 @@ describe('Stripe hosting environment sync', () => {
       secretKey: 'rk_live_production',
       publishableKey: 'pk_test_staging',
     }).success).toBe(false);
+  });
+
+  it('selects payment mode from reviewed settings even when the environment label suggests the opposite', async () => {
+    const repo = new ConnectionRepository();
+    const global = repo.create({ provider: 'stripe', credentialsEncrypted: getSecretStore().encryptObject({
+      sandboxSecretKey: 'sk_test_legacy', liveSecretKey: 'sk_live_legacy',
+    }) });
+    repo.updateStatus(global.id, 'verified');
+    const base = { credentials: { secretKeyEnvVar: 'STRIPE_SECRET_KEY' }, webhooks: {} };
+    for (const [environmentName, mode] of [['production', 'sandbox'], ['blue', 'live']] as const) {
+      const result = await resolveStripeEnvironmentValues({ environmentName, spec: { ...base, mode } });
+      expect(result).toMatchObject({ success: true, mode });
+    }
+    const ambiguous = await resolveStripeEnvironmentValues({ environmentName: 'production', spec: base });
+    expect(ambiguous).toMatchObject({ success: false, error: expect.stringContaining('payments.stripe.mode') });
+    expect(JSON.stringify(ambiguous)).not.toContain('sk_live');
+  });
+
+  it('keeps a retained catalog in its recorded mode and blocks a conflicting scope or reviewed action before mutation', async () => {
+    const repo = new ConnectionRepository();
+    const connection = repo.create({ provider: 'stripe', credentialsEncrypted: getSecretStore().encryptObject({
+      sandboxSecretKey: 'sk_test_global', sandboxPublishableKey: 'pk_test_global', liveSecretKey: 'sk_live_global',
+    }) });
+    repo.updateStatus(connection.id, 'verified');
+    const project = new ProjectRepository().create({ name: 'bound-catalog' });
+    const saved = stripeCatalogBindings();
+    const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'blue', platformBindings: {
+      payments: { stripe: { ...saved.payments.stripe, environment: 'blue', mode: 'sandbox' } },
+    } });
+    const spec = environmentSpec();
+    spec.payments!.stripe!.environment = 'blue';
+    const base = { environmentName: 'blue', spec: spec.payments!.stripe!, environment };
+    expect(await resolveStripeEnvironmentValues(base)).toMatchObject({ success: true, mode: 'sandbox' });
+    const other = repo.create({ provider: 'stripe', scope: 'another-account', credentialsEncrypted: getSecretStore().encryptObject({
+      secretKey: 'sk_live_new', publishableKey: 'pk_live_new',
+    }) });
+    repo.updateStatus(other.id, 'verified');
+    const read = vi.spyOn(StripeAdapter.prototype, 'listProducts');
+    read.mockClear();
+    for (const mode of [undefined, 'live'] as const) {
+      const redirected = await planStripeEnvironmentSync({ environmentName: 'blue', environment, observed: null,
+        environmentSpec: { ...spec, payments: { stripe: { ...base.spec, mode, environment: 'another-account' } } } });
+      expect(redirected.blocked).toMatchObject([{ provider: 'stripe', policy: 'hard', reason: expect.stringContaining('bound to') }]);
+      expect(read).not.toHaveBeenCalled();
+    }
+    expect(await resolveStripeEnvironmentValues({ ...base, spec: { ...base.spec, mode: 'live' } }))
+      .toMatchObject({ success: false, error: expect.stringContaining('existing catalog') });
+    expect(getStripeAdapter('staging', { mode: 'live' })).toMatchObject({ error: expect.stringContaining('does not match') });
+    const plan = await planStripeEnvironmentSync({ environmentName: 'blue', environment, environmentSpec: spec, observed: null });
+    const action = plan.actions.find(entry => entry.metadata?.productKey === 'starter')!;
+    expect(action.metadata?.stripeMode).toBe('sandbox');
+    const update = vi.spyOn(StripeAdapter.prototype, 'updateProduct');
+    const stale = await applyStripeCatalogAction({ environment, environmentSpec: spec, action: { ...action, metadata: { ...action.metadata, stripeMode: 'live' } } });
+    expect(stale).toMatchObject({ success: false, status: 'blocked' });
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('refuses to treat a single unscoped key as both Stripe modes', async () => {
@@ -640,6 +696,7 @@ describe('Stripe hosting environment sync', () => {
       { idempotencyKey: priceAction.id }
     );
     const bindings = parseStripeBindings(new EnvironmentRepository().findById(environment.id));
+    expect(bindings.mode).toBe('sandbox');
     expect(bindings.catalog.products.starter).toMatchObject({
       productId: 'prod_starter',
       taxCode: 'txcd_10103001',

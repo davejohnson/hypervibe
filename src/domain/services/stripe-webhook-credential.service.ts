@@ -9,7 +9,7 @@ import type { ProjectSpec } from '../spec/spec.schema.js';
 import type { CredentialValidation } from '../registry/credential-validation.registry.js';
 import { hashEnvValue } from '../ports/observe.port.js';
 import { getStripeAdapter } from './stripe-ops.service.js';
-import { parseStripeBindings, stripeEnvironmentName } from './stripe-env.service.js';
+import { parseStripeBindings, retainedStripeSettings, stripeEnvironmentName } from './stripe-env.service.js';
 import { resolveSecretValueRef } from './secret-value-ref.js';
 
 export interface StripeWebhookCredentialEndpoint {
@@ -56,7 +56,9 @@ async function inspect(input: Omit<Input, 'value'>): Promise<StripeWebhookCreden
   }
   const stripeEnvironment = stripeEnvironmentName(selection.environment, stripeSpec);
   if (bindings.environment && bindings.environment !== stripeEnvironment) throw new Error('The Stripe environment binding changed; account identity must be reviewed.');
-  const connection = getStripeAdapter(stripeEnvironment, { verifiedOnly: true });
+  const endpointMode = identity.mode === 'live' ? 'live' : 'sandbox';
+  if (stripeSpec.mode && stripeSpec.mode !== endpointMode) throw new Error('The webhook identity and payment settings select different Stripe modes.');
+  const connection = getStripeAdapter(stripeEnvironment, { verifiedOnly: true, mode: endpointMode, ...retainedStripeSettings(bindings) });
   if ('error' in connection) throw new Error('A verified connection for the exact Stripe environment is required.');
   let observed: Awaited<ReturnType<typeof connection.adapter.inspectWebhookCredential>>;
   try { observed = await connection.adapter.inspectWebhookCredential(connection.mode, identity.endpointId); }

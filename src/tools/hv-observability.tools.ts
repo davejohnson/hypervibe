@@ -16,7 +16,7 @@ import {
 } from '../domain/services/provider-logs.service.js';
 import { fetchStripeWebhookStatuses } from '../domain/services/stripe-ops.service.js';
 import { fetchSendGridEmailLogs } from '../domain/services/sendgrid-ops.service.js';
-import { stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
+import { parseStripeBindings, retainedStripeSettings, stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
 import {
   resolveHealthService,
   normalizeBaseUrl,
@@ -161,10 +161,14 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         });
         const { project, environment } = resolveEnvOrThrow(ctx, projectRef, env);
         const environmentSpec = new SpecStore().inspect(project)?.environments[environment.name];
+        const bindings = parseStripeBindings(environment);
         const stripeEnvironment = environmentSpec?.payments?.stripe
           ? stripeEnvironmentName(environment.name, environmentSpec.payments.stripe)
-          : environment.name;
-        const result = await fetchStripeWebhookStatuses(stripeEnvironment, mode);
+          : bindings.environment ?? environment.name;
+        const result = await fetchStripeWebhookStatuses(stripeEnvironment, mode, {
+          mode: environmentSpec?.payments?.stripe?.mode,
+          ...retainedStripeSettings(bindings),
+        });
         if (!result.success) {
           throw new HvError(result.code, result.error, {
             ...(result.code === 'MISSING_CONNECTION'

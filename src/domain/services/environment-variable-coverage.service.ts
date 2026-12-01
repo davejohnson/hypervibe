@@ -19,7 +19,6 @@ export type EnvironmentVariableCoverageReport = {
 
 function releaseEnvironmentEntries(spec: ProjectSpec): Array<[string, EnvironmentSpec]> {
   return Object.entries(spec.environments)
-    .filter(([name]) => name.trim().toLowerCase() !== 'local')
     .sort(([left], [right]) => left.localeCompare(right));
 }
 
@@ -42,7 +41,7 @@ function activeDeclarations(spec: ProjectSpec): Map<string, Map<string, ActiveDe
   }
   for (const [key, secret] of Object.entries(spec.secrets)) {
     for (const environmentName of secret.environments) {
-      if (environmentName.trim().toLowerCase() !== 'local') record(key, environmentName, 'managed_secret');
+      if (Object.hasOwn(spec.environments, environmentName)) record(key, environmentName, 'managed_secret');
     }
   }
   return declarations;

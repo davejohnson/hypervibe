@@ -320,21 +320,21 @@ export class StripeAdapter {
     return pairs.filter(Boolean).join('&');
   }
 
-  async verify(modeOrScope?: StripeMode | string): Promise<{ success: boolean; error?: string; accountId?: string }> {
-    // The generic connection-verify path passes no mode; default to whichever
-    // key is configured (live wins when both are) instead of failing a
-    // sandbox-only connection by always reaching for the live key.
-    const resolvedMode: StripeMode = modeOrScope === 'live' || modeOrScope === 'sandbox'
-      ? modeOrScope
-      : (
-        (this.credentials?.secretKey && stripeApiKeyMode(this.credentials.secretKey) === 'live')
-        || this.credentials?.liveSecretKey
-          ? 'live'
-          : 'sandbox'
-      );
+  async verify(_scope?: string): Promise<{ success: boolean; error?: string; accountId?: string }> {
+    // A connection scope identifies the destination. The credentials identify the Stripe modes.
+    const modes: StripeMode[] = [];
+    if (this.credentials?.secretKey) {
+      const mode = stripeApiKeyMode(this.credentials.secretKey);
+      if (mode) modes.push(mode);
+    } else {
+      if (this.credentials?.sandboxSecretKey) modes.push('sandbox');
+      if (this.credentials?.liveSecretKey) modes.push('live');
+    }
+    if (!modes.length) return { success: false, error: 'No Stripe server API key is configured.' };
     try {
-      const result = await this.request<{ id: string }>(resolvedMode, 'GET', '/account');
-      return { success: true, accountId: result.id };
+      let accountId: string | undefined;
+      for (const mode of modes) accountId = (await this.request<{ id: string }>(mode, 'GET', '/account')).id;
+      return { success: true, accountId };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) };
     }

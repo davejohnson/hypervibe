@@ -7,18 +7,6 @@ import { formatConnectionGuidance } from './connection-guidance.js';
 
 const connectionRepo = new ConnectionRepository();
 
-export function stripeModeForEnvironment(
-  environment: string,
-  credentials: StripeCredentials
-): StripeMode {
-  if (credentials.secretKey) {
-    return stripeApiKeyMode(credentials.secretKey) ?? 'sandbox';
-  }
-  return ['live', 'production', 'prod'].includes(environment.trim().toLowerCase())
-    ? 'live'
-    : 'sandbox';
-}
-
 function stripeConnection(environment?: string, verifiedOnly = false): Connection | null {
   if (!environment) {
     const global = connectionRepo.findByProvider('stripe');
@@ -31,8 +19,11 @@ function stripeConnection(environment?: string, verifiedOnly = false): Connectio
 
 export function getStripeAdapter(
   environment?: string,
-  options: { verifiedOnly?: boolean } = {}
+  options: { verifiedOnly?: boolean; mode?: StripeMode; boundMode?: StripeMode; boundScope?: string } = {}
 ): { adapter: StripeAdapter; credentials: StripeCredentials; connection: Connection; mode: StripeMode } | { error: string } {
+  if (options.boundScope && options.boundScope !== environment) {
+    return { error: `Existing Stripe resources are bound to "${options.boundScope}". Restore that payment connection scope before planning changes to those resources.` };
+  }
   const connection = stripeConnection(environment, options.verifiedOnly === true);
   if (!connection) {
     return {
@@ -44,20 +35,17 @@ export function getStripeAdapter(
   const credentials = secretStore.decryptObject<StripeCredentials>(connection.credentialsEncrypted);
   const adapter = new StripeAdapter();
   adapter.connect(credentials);
-  const mode = stripeModeForEnvironment(environment ?? connection.scope ?? 'sandbox', credentials);
-  if (credentials.secretKey && !connection.scope) {
-    if (!environment) {
-      return {
-        error: `The global Stripe connection contains one environment-scoped secretKey, but this operation did not select an environment. Reconnect it with scope="development", scope="staging", or scope="production". ${formatConnectionGuidance('stripe')}`,
-      };
-    }
-    const canonicalProduction = ['live', 'production', 'prod'].includes(environment.trim().toLowerCase());
-    if ((canonicalProduction && mode !== 'live') || (!canonicalProduction && mode === 'live')) {
-      return {
-        error: `The unscoped Stripe ${mode} key cannot safely target environment "${environment}". Reconnect the key with scope="${environment}" so the mapping is explicit. ${formatConnectionGuidance('stripe', { scope: environment })}`,
-      };
-    }
+  if (!environment) return { error: 'This Stripe operation did not select an environment. Select the payment connection for this environment.' };
+  if (options.boundMode && options.mode && options.boundMode !== options.mode) {
+    return { error: 'The selected Stripe mode differs from the mode of the existing catalog or webhooks. Review those bindings before changing payment modes.' };
   }
+  const key = credentials.secretKey ?? (credentials.sandboxSecretKey && credentials.liveSecretKey
+    ? undefined : credentials.sandboxSecretKey ?? credentials.liveSecretKey);
+  const keyMode = key && stripeApiKeyMode(key);
+  const exactScope = connection.scope === environment && !connection.scope.endsWith('/*');
+  const mode = options.mode ?? options.boundMode ?? (exactScope && keyMode);
+  if (!mode) return { error: `Stripe's payment mode is unknown for "${environment}". Record payments.stripe.mode or connect a single Stripe key scoped to this environment.` };
+  if (key && keyMode !== mode) return { error: `The selected payment mode "${mode}" does not match the Stripe key available for "${environment}".` };
   try {
     adapter.getRuntimeCredentials(mode);
   } catch (error) {
@@ -90,9 +78,10 @@ export type StripeWebhookStatusRead =
 /** Read webhook status through the same environment-scoped Stripe connection as reconciliation. */
 export async function fetchStripeWebhookStatuses(
   environment: string,
-  requestedMode?: StripeMode
+  requestedMode?: StripeMode,
+  settings: { mode?: StripeMode; boundMode?: StripeMode; boundScope?: string } = {}
 ): Promise<StripeWebhookStatusRead> {
-  const stripe = getStripeAdapter(environment, { verifiedOnly: true });
+  const stripe = getStripeAdapter(environment, { ...settings, verifiedOnly: true });
   if ('error' in stripe) {
     return { success: false, code: 'MISSING_CONNECTION', error: stripe.error };
   }
