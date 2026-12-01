@@ -2325,7 +2325,8 @@ export async function releaseEngineServices(ctx: CommandContext, input: Omit<Eng
   if (admittedCommit && migrationCommit && admittedCommit !== migrationCommit) {
     return { blocked: 'The published source changed after the migration release was reviewed. Preview the migration again.' };
   }
-  const params = { ...input, reviewedCommit: admittedCommit ?? migrationCommit };
+  const reviewedCommit = admittedCommit ?? migrationCommit;
+  const params = reviewedCommit ? { ...input, reviewedCommit } : input;
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) return { blocked: 'Environment is not managed by the OpenTofu engine.' };
   const source = releaseRepository({ projectRemote: params.project.gitRemoteUrl, specRemote: params.spec.gitRemoteUrl });
