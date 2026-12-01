@@ -21,7 +21,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
 import { detectGitRemoteUrl, parseGitHubRepoFromRemote, repositoryIdentity } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { bindingSourceAdvances, bindingSourceCommit, mergeRepoPlatformBindings, sameReleaseTargets, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, bindingSourceCommit, keepTaskRevisions, mergeRepoPlatformBindings, sameReleaseTargets, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
 
@@ -165,7 +165,8 @@ export function createCommandContext(): CommandContext {
       // The public export may include data derived from component records.
       const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
         ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
-      const recorded = publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id));
+      // The file keeps the task revision it was written with; a release on this computer does not make the two differ.
+      const recorded = keepTaskRevisions(platformBindings, publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id)));
       const differs = !isDeepStrictEqual(recorded, platformBindings);
       const sameTargets = differs && sameReleaseTargets(recorded, platformBindings);
       if (readOnly) {
