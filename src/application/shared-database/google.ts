@@ -8,7 +8,7 @@ import { SERVER_BUSY } from './administrator.js';
 import type { SeenServer, SharedDatabaseCloud } from './ports.js';
 
 interface ListedInstance {
-  name?: string; project?: string; region?: string; state?: string; databaseVersion?: string; instanceType?: string;
+  name?: string; connectionName?: string; createTime?: string; project?: string; region?: string; state?: string; databaseVersion?: string; instanceType?: string;
   settings?: { userLabels?: Record<string, string>; deletionProtectionEnabled?: boolean; backupConfiguration?: { enabled?: boolean; backupTier?: string } };
 }
 
@@ -17,7 +17,7 @@ interface ListedInstance {
  * Manager and the Cloud SQL connector, all as the app's deployment identity.
  * `credentials` is read only when a SQL session is opened.
  */
-export function googleSharedDatabaseCloud(access: { token: string; credentials: () => Record<string, unknown>; jobs?: { region: string; runtimeServiceAccountEmail: string; environmentLabel: string } }): SharedDatabaseCloud {
+export function googleSharedDatabaseCloud(access: { token: string; operatorToken?: string; credentials: () => Record<string, unknown>; jobs?: { region: string; runtimeServiceAccountEmail: string; environmentLabel: string } }): SharedDatabaseCloud {
   const { token } = access;
   return {
     async listServers(gcpProjectId) {
@@ -40,8 +40,9 @@ export function googleSharedDatabaseCloud(access: { token: string; credentials: 
           const backups = item.settings?.backupConfiguration;
           const labels = item.settings?.userLabels ?? {};
           servers.push({ instanceName: item.name, region: item.region, runnable: item.state === 'RUNNABLE', deletionProtection: item.settings?.deletionProtectionEnabled !== false,
+            ...(postgres && item.project === gcpProjectId && item.instanceType === 'CLOUD_SQL_INSTANCE' ? { nativeConnectionName: item.connectionName, createdAt: item.createTime } : {}),
             ...(postgres ? { majorVersion: Number(item.databaseVersion!.slice(9)) } : {}), labels,
-            ...(postgres && item.project === gcpProjectId && item.instanceType === 'CLOUD_SQL_INSTANCE' && !Object.hasOwn(labels, 'hv-environment')
+            ...(postgres && item.project === gcpProjectId && item.instanceType === 'CLOUD_SQL_INSTANCE'
               && backups?.backupTier === 'STANDARD' && typeof backups.enabled === 'boolean'
               ? { automatedBackups: backups.enabled } : {}) });
         }
@@ -68,7 +69,7 @@ export function googleSharedDatabaseCloud(access: { token: string; credentials: 
     relabelConnectionSecret: recordSecretVersionMetadata,
 
     withSession: (target, work) => withCloudSqlSession(access.credentials(), target.connectionName, target.user, target.password, target.database,
-      (client) => work({ query: (text, values) => client.query(text, values) })),
+      (client) => work({ query: (text, values) => client.query(text, values) }), access.operatorToken),
 
     async runCopyJob(gcpProjectId, job) {
       if (!access.jobs) return undefined;

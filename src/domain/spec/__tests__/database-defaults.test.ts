@@ -41,6 +41,22 @@ describe('host-native database default', () => {
     }
   });
 
+  it('accepts a named dedicated database host only for an isolated Cloud SQL tenant', () => {
+    const test = (child: Record<string, unknown>, owner: Record<string, unknown> = { appAccess: 'database-only' }) =>
+      projectSpecSchema.safeParse({
+        version: 1, project: 'hosting', environments: {
+          production: { hosting: { provider: 'cloudrun' }, services: {}, database: owner },
+          staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { hostEnvironment: 'production', ...child } },
+        }
+      });
+    expect(test({}).success).toBe(true);
+    for (const child of [{ hostEnvironment: 'missing' }, { hostEnvironment: 'staging' }, { placement: 'dedicated' }, { size: 'micro' }]) {
+      expect(test(child).success).toBe(false);
+    }
+    expect(test({}, {}).success).toBe(false);
+    expect(test({}, { placement: 'app' }).success).toBe(false);
+  });
+
   it.each(['cloudrun', 'aws', 'azure'])('accepts opt-in automated backups for the native %s database', (hosting) => {
     const database = (settings: Record<string, unknown>) => projectSpecSchema.parse(spec(hosting, settings)).environments.production.database;
     expect(database({ automatedBackups: true })?.automatedBackups).toBe(true);

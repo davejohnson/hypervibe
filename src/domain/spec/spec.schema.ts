@@ -329,6 +329,10 @@ export const databaseSpecSchema = z.object({
    * database on a project server. New dedicated databases retain per-environment settings.
    */
   placement: z.enum(['app', 'dedicated']).optional(),
+  /** Use this app environment's existing dedicated Cloud SQL instance for a new isolated tenant. */
+  hostEnvironment: z.string().min(1).optional(),
+  /** Enable IAM-authenticated Data API queries on an existing dedicated Cloud SQL host. */
+  allowWorkerQueries: z.literal(true).optional(),
 }).strict();
 
 export const cacheSpecSchema = z.object({
@@ -2373,6 +2377,25 @@ export const currentProjectSpecSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }
   for (const [environmentName, env] of Object.entries(spec.environments)) {
+    if (env.database?.allowWorkerQueries && (env.hosting.provider !== 'cloudrun' || env.database.provider !== 'cloudsql'
+      || env.database.hostEnvironment || env.database.placement === 'app' || env.database.appAccess !== 'database-only')) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'allowWorkerQueries'], message: 'Enable worker queries on the dedicated, database-only owner instance.' });
+    }
+    if (env.database?.hostEnvironment) {
+      const database = env.database;
+      const name = database.hostEnvironment!;
+      const owner = Object.hasOwn(spec.environments, name) ? spec.environments[name] : undefined;
+      if (name === environmentName || env.hosting.provider !== 'cloudrun' || database.provider !== 'cloudsql'
+        || owner?.hosting.provider !== 'cloudrun' || owner.database?.provider !== 'cloudsql' || owner.database.hostEnvironment
+        || owner.database.placement === 'app' || owner.database.appAccess !== 'database-only'
+        || (owner.hosting.region ?? 'us-central1') !== (env.hosting.region ?? 'us-central1')
+        || database.placement === 'dedicated' || database.appAccess || database.size || database.server || database.deletionProtection !== undefined || database.restoreCopy) {
+        ctx.addIssue({
+          code: 'custom', path: ['environments', environmentName, 'database', 'hostEnvironment'],
+          message: 'Choose another environment of this app with a dedicated, database-only Cloud SQL database in the same region. Set instance size, protection and recovery on its owner.'
+        });
+      }
+    }
     if (env.database?.server && (env.database.placement === 'app'
       || !(env.hosting.provider === 'aws' && awsDatabaseServerSchema.safeParse(env.database.server).success
         || env.hosting.provider === 'azure' && azureDatabaseServerSchema.safeParse(env.database.server).success))) {

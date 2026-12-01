@@ -191,13 +191,14 @@ export function recordEnginePlan(params: {
   engine: Record<string, unknown>;
   scope?: 'bucket-backups' | 'project-engine-state';
   confirm?: 'consequential' | 'all';
+  lockEnvironmentIds?: string[];
 }): InfrastructurePlanResult {
   const { environmentName, specRevision, actions, warnings } = params;
   const confirmActions = (params.confirm === 'all' ? actions : actions.filter(requiresActionConfirmation)).map(action => action.id);
   const runRepo = new RunRepository();
   const run = runRepo.create({ projectId: params.projectId, environmentId: params.environmentId, type: 'plan', plan: {
     kind: 'hv_plan', scope: params.scope ?? ENGINE_PLAN_SCOPE, environmentName, specRevision,
-    observedFingerprint: null, actions, unmanaged: [], warnings, engine: params.engine, reviewConfirmActions: confirmActions,
+    observedFingerprint: null, actions, unmanaged: [], warnings, engine: params.engine, reviewConfirmActions: confirmActions, ...(params.lockEnvironmentIds && { lockEnvironmentIds: params.lockEnvironmentIds }),
   } as unknown as Record<string, unknown> });
   runRepo.updateStatus(run.id, 'succeeded');
   return {

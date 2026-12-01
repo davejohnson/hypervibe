@@ -1,0 +1,40 @@
+import { describe, expect, it } from 'vitest';
+import { reviewHostWorkerSettings } from '../gcp-database-worker-settings.js';
+
+const scope = { projectId: 'owner-project', region: 'us-central1', instanceName: 'owned-instance', environmentId: 'owner-id' };
+const retained = { name: 'log_connections', value: 'on' };
+const desired = [{ name: 'cloudsql.iam_authentication', value: 'on' }, retained];
+function ownerPlan() {
+  const settings = {
+    user_labels: { 'managed-by': 'hypervibe', 'hv-environment': scope.environmentId }, tier: 'db-custom-1-3840',
+    backup_configuration: [{ enabled: true }], database_flags: [retained], data_api_access: 'DISALLOW_DATA_API',
+  };
+  const before = {
+    project: scope.projectId, region: scope.region, name: scope.instanceName, database_version: 'POSTGRES_16',
+    id: scope.instanceName, instance_type: 'CLOUD_SQL_INSTANCE', connection_name: [scope.projectId, scope.region, scope.instanceName].join(':'),
+    settings: [settings],
+  };
+  const after = { ...before, settings: [{ ...structuredClone(settings), database_flags: desired, data_api_access: 'ALLOW_DATA_API' }] };
+  const change = { actions: ['update'], before, after, after_unknown: {} as Record<string, unknown> };
+  return { resource_changes: [{ address: 'google_sql_database_instance.db', type: 'google_sql_database_instance', mode: 'managed', change }] };
+}
+
+describe('approval for on-demand queries on an existing Cloud SQL host', () => {
+  it('accepts enabling the Data API and IAM authentication while retaining an unrelated log flag', () => {
+    expect(reviewHostWorkerSettings(ownerPlan(), scope, desired)).toBe(true);
+  });
+  it('refuses size, backups, PostgreSQL version and unknown settings hidden in the same in-place update', () => {
+    const size = ownerPlan();
+    size.resource_changes[0]!.change.after.settings[0]!.tier = 'db-custom-8-30720';
+    expect(reviewHostWorkerSettings(size, scope, desired)).toBe(false);
+    const backup = ownerPlan();
+    backup.resource_changes[0]!.change.after.settings[0]!.backup_configuration[0]!.enabled = false;
+    expect(reviewHostWorkerSettings(backup, scope, desired)).toBe(false);
+    const major = ownerPlan();
+    major.resource_changes[0]!.change.after.database_version = 'POSTGRES_17';
+    expect(reviewHostWorkerSettings(major, scope, desired)).toBe(false);
+    const unknown = ownerPlan();
+    unknown.resource_changes[0]!.change.after_unknown = { settings: [{ tier: true }] };
+    expect(reviewHostWorkerSettings(unknown, scope, desired)).toBe(false);
+  });
+});

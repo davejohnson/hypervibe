@@ -26,6 +26,8 @@ export interface GcpCloudSqlInput {
   automatedBackups?: true;
   /** The engine owns a separate setup login for this scoped installation. */
   setupLogin?: boolean;
+  /** Exact native flags with IAM authentication enabled for workers that query the host. */
+  workerQueryFlags?: Array<{ name: string; value: string }>;
   /** PostgreSQL major version (default 16). */
   majorVersion?: number;
   /**
@@ -116,9 +118,9 @@ export function dedicatedDatabase(params: {
         availability_type: 'ZONAL',
         ip_configuration: [{ ipv4_enabled: true }],
         // On-demand workers count pending work through the Data API as an IAM database user.
-        ...(onDemand ? {
+        ...(onDemand || params.database.workerQueryFlags ? {
           data_api_access: 'ALLOW_DATA_API',
-          database_flags: [{ name: 'cloudsql.iam_authentication', value: 'on' }],
+          database_flags: params.database.workerQueryFlags ?? [{ name: 'cloudsql.iam_authentication', value: 'on' }],
         } : {}),
         backup_configuration: [{
           enabled: true, point_in_time_recovery_enabled: true,

@@ -1,3 +1,4 @@
+import type { GcpDatabaseHost } from '../gcp-database-location.js';
 import crypto from 'node:crypto';
 import { sharedCloudSqlMajor as SHARED_SERVER_MAJOR_VERSION } from '../../domain/spec/database-defaults.js';
 import type { EngineConfiguration, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
@@ -16,6 +17,9 @@ export interface SharedServerScope {
   projectId: string;
   gcpProjectId: string;
   region: string;
+  host?: GcpDatabaseHost;
+  administrator?: string;
+  workerLogin?: string;
 }
 
 export { SHARED_SERVER_LABEL, SHARED_SERVER_MAJOR_VERSION };
@@ -51,6 +55,15 @@ export type FoundServer = { state: 'absent' } | { state: 'present'; server: Seen
  * app's label in this region. A name alone proves nothing.
  */
 export function findSharedServer(servers: SeenServer[], scope: SharedServerScope): FoundServer {
+  if (scope.host) {
+    const host = scope.host;
+    const matches = servers.filter(server => server.instanceName === host.instanceName && server.region === scope.region
+      && server.nativeConnectionName === [host.gcpProjectId, host.region, host.instanceName].join(':') && server.createdAt === host.createdAt
+      && server.labels['managed-by'] === 'hypervibe' && server.labels['hv-environment'] === host.id.toLowerCase()
+      && !Object.hasOwn(server.labels, SHARED_SERVER_LABEL) && Number(server.majorVersion) >= 15 && server.runnable);
+    return matches.length === 1 ? { state: 'present', server: matches[0]! }
+      : { state: 'unclear', reason: `Google could not confirm the recorded instance and its owner in ${host.name}. Check its Cloud SQL binding before planning changes.` };
+  }
   const wanted = sharedServerLabels(scope);
   const ours = servers.filter((server) => server.region === scope.region && server.labels['managed-by'] === 'hypervibe' && server.labels[SHARED_SERVER_LABEL] === wanted[SHARED_SERVER_LABEL]);
   if (ours.length > 1) return { state: 'unclear', reason: `More than one shared database server for this app exists in ${scope.region} (${ours.map((server) => server.instanceName).sort().join(', ')}). Hypervibe will not choose between them.` };

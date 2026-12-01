@@ -50,9 +50,10 @@ async function boundLockWait(session: SqlSession): Promise<void> {
  */
 export async function withAdministrator<T>(cloud: SharedDatabaseCloud, scope: SharedServerScope, server: ServerAddress, work: (tenants: TenantServer) => Promise<T>): Promise<T> {
   const password = newPassword();
-  const set = await cloud.setServerLogin(scope.gcpProjectId, server.instanceName, ADMINISTRATOR_LOGIN, password);
+  const login = scope.administrator ?? ADMINISTRATOR_LOGIN;
+  const set = await cloud.setServerLogin(scope.gcpProjectId, server.instanceName, login, password);
   if (set) throw new Stop(set);
-  const target = { connectionName: server.connectionName, user: ADMINISTRATOR_LOGIN, password };
+  const target = { connectionName: server.connectionName, user: login, password };
   const open = <R>(database: string, inner: (session: SqlSession) => Promise<R>) => cloud.withSession({ ...target, database }, inner).catch((error: unknown) => {
     // This password was replaced by a later one before the session opened.
     if (refusedLogin(error)) throw pending(SERVER_BUSY);

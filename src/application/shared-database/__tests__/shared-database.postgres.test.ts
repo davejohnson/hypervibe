@@ -653,4 +653,61 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(result).toEqual({ success: false, error: 'Error 53300', message: 'A step on the app\'s shared database server failed (Error 53300). The app keeps using its current login.' });
     google.servers = [];
   });
+  it('allocates and removes only the tenant on a dedicated owner in a different project, including read-only worker access', async () => {
+    const owner = { id: 'env-owner', name: 'owner', gcpProjectId: GCP, instanceName: 'existing-host', region: REGION, createdAt: '2026-01-01T00:00:00Z' };
+    const child = { id: 'env-fresh', name: 'preview' };
+    const consumer = 'consumer-project';
+    const worker = 'reader@consumer-project.iam';
+    const admin = 'hv_tenant_test';
+    const connectionName = [GCP, REGION, owner.instanceName].join(':');
+    google.servers = [{
+      instanceName: owner.instanceName, region: REGION, runnable: true, deletionProtection: true, majorVersion: major,
+      createdAt: owner.createdAt, nativeConnectionName: connectionName, labels: { 'managed-by': 'hypervibe', 'hv-environment': owner.id }
+    }];
+    google.connectionSecrets.set(secretIdOf(child), { labels: labelsOf(child), versions: [] });
+    const appPassword = 'local-owner-password';
+    await boot.query("CREATE ROLE owner_app LOGIN PASSWORD '" + appPassword + "'");
+    await boot.query('CREATE DATABASE app OWNER owner_app');
+    await boot.query('REVOKE ALL ON DATABASE app FROM PUBLIC');
+    await boot.query('CREATE ROLE "' + worker + '" LOGIN');
+    const childCloud: SharedDatabaseCloud = {
+      ...cloud,
+      observeConnectionSecret: (project, id) => { expect(project).toBe(consumer); return cloud.observeConnectionSecret(project, id); },
+      publishConnectionSecret: (project, id, labels, url) => { expect(project).toBe(consumer); return cloud.publishConnectionSecret(project, id, labels, url); },
+      setServerLogin: (project, instance, user, pass) => { expect([project, instance, user]).toEqual([GCP, owner.instanceName, admin]); return cloud.setServerLogin(project, instance, user, pass); },
+    };
+    const request = () => ({ ...target(child), gcpProjectId: consumer, cloud: childCloud, host: { identity: owner, administrator: admin, workerLogin: worker } });
+    const desired = { provider: 'cloudsql', engine: 'postgres', hostEnvironment: 'owner' } as const;
+    const plan = await planned(sharedDatabase.plan({ ...request(), desired }));
+    expect(plan.actions.map(a => [a.id, a.requiresConfirm])).toEqual([['shared-database:allocate', true]]);
+    const apply = (p: SharedDatabasePlan) => sharedDatabase.apply({
+      ...request(), action: p.actions[0]!, reviewed: p.reviewed,
+      record: db => { if (db) bindings.set(child.id, { database: db }); else bindings.delete(child.id); }
+    });
+    expect(await apply(plan)).toMatchObject({ success: true });
+    const db = record(child).databaseName!;
+    const url = latestUrl(child);
+    expect(await reach(url)).toBe(db);
+    expect(await reach(url, 'app')).toBe('42501');
+    const ownerUrl = 'postgresql://owner_app:' + appPassword + '@/app?host=/cloudsql/' + connectionName;
+    expect(await reach(ownerUrl, db)).toBe('42501');
+    const login = /^postgresql:\/\/([^:]+):([^@]+)@/.exec(url)!;
+    const app = new pg.Client({ host: socket, database: db, user: login[1], password: decodeURIComponent(login[2]!) });
+    await app.connect();
+    try {
+      await app.query('CREATE TABLE pending_tasks (id int)');
+      const rights = await app.query("SELECT has_table_privilege($1,'pending_tasks','SELECT') AS read, has_table_privilege($1,'pending_tasks','INSERT') AS write, has_database_privilege($1,'app','CONNECT') AS owner", [worker]);
+      expect(rights.rows[0]).toEqual({ read: true, write: false, owner: false });
+    } finally { await app.end(); }
+    expect((await planned(sharedDatabase.plan({ ...request(), desired }))).actions).toEqual([]);
+    expect(await refusal(sharedDatabase.plan({ ...request(), desired: { ...desired, hostEnvironment: 'another' } }))).toMatch(/current|recorded/);
+    expect(await refusal(sharedDatabase.plan({ ...request(), binding: { database: { instanceName: 'original' } }, desired }))).toMatch(/new database/);
+    const tear = await planned(sharedDatabase.plan({ ...request(), desired: undefined }));
+    expect(tear.actions.map(a => a.id)).toEqual(['shared-database:release']);
+    expect(await apply(tear)).toMatchObject({ success: true });
+    expect(await reach(ownerUrl)).toBe('app');
+    expect(google.servers).toHaveLength(1);
+    google.servers = [];
+  });
+
 });

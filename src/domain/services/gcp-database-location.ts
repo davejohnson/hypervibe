@@ -27,11 +27,23 @@ export interface GcpDatabaseLocation {
   region?: string;
 }
 
+/** A binding pins the owner environment and the generation of its native Cloud SQL instance. */
+export interface GcpDatabaseHost {
+  id: string;
+  name: string;
+  gcpProjectId: string;
+  instanceName: string;
+  region: string;
+  createdAt: string;
+}
 export interface GcpDatabaseBinding {
+  /** Retained from the first host resource until its reviewed removal finishes. */
+  databaseHost?: { identity: GcpDatabaseHost };
   database?: {
     instanceName: string; gcpProjectId?: string; databaseName?: string; region?: string;
     /** 'app' when the database is one of several on a server the app's environments use together. Absent: the environment's own instance. */
     placement?: 'app';
+    hostEnvironment?: GcpDatabaseHost;
     /** On such a server: the environment the database was made for, and the login its services use now. */
     tenantId?: string;
     activeLogin?: string;
@@ -82,7 +94,11 @@ export function gcpDatabaseOnSharedServer(binding: GcpDatabaseBinding | undefine
  */
 function sharedRecordProblem(environmentGcpProjectId: string, binding: GcpDatabaseBinding, environmentId: string | undefined): string | undefined {
   const record = binding.database as Record<string, unknown>;
-  const complete = record.placement === 'app' && filled(record.instanceName) && filled(record.region) && record.gcpProjectId === environmentGcpProjectId
+  const host = binding.database?.hostEnvironment;
+  const projectMatches = host === undefined ? record.gcpProjectId === environmentGcpProjectId
+    : Boolean(host && filled(host.id) && filled(host.name) && filled(host.createdAt) && filled(host.gcpProjectId)
+      && host.id !== environmentId && host.gcpProjectId === record.gcpProjectId && host.region === record.region && host.instanceName === record.instanceName);
+  const complete = record.placement === 'app' && filled(record.instanceName) && filled(record.region) && projectMatches
     && filled(record.databaseName) && filled(record.tenantId);
   if (!complete) return 'The saved record of this environment\'s database on the shared server is incomplete, so Hypervibe will not plan changes to it.';
   if (!environmentId || record.tenantId !== environmentId) return 'The saved record says this database on the shared server was made for a different environment, so Hypervibe will not plan changes to it.';
@@ -115,7 +131,7 @@ export function gcpDatabasePlanBlocker(environmentGcpProjectId: string, binding:
 /** Select a settled source and the owner the engine must confirm on the native Cloud SQL instance. */
 export function gcpDatabaseRecoverySource(scope: { projectId: string; cloudProject: string; region: string; environmentId: string }, binding: GcpDatabaseBinding) {
   const location = gcpDatabaseLocation(scope.cloudProject, binding);
-  if (!location || location.gcpProjectId !== scope.cloudProject || !/^[a-z][a-z0-9-]*$/.test(location.instanceName)
+  if (binding.database?.hostEnvironment || !location || location.gcpProjectId !== scope.cloudProject || !/^[a-z][a-z0-9-]*$/.test(location.instanceName)
     || (location.region && location.region !== scope.region) || binding.database?.allocation === 'started' || binding.database?.move || binding.database?.moveTo) return;
   const owner = gcpDatabaseOnSharedServer(binding)
     ? { tag: GCP_SHARED_DATABASE_LABEL, value: scope.projectId.toLowerCase() } as const
