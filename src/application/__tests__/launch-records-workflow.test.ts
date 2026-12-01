@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as infrastructure from '../infrastructure-engine.js';
@@ -10,10 +11,13 @@ import { mergeRepoPlatformBindings, publicPlatformBindings } from '../../domain/
 import { wroteReleaseWorkflow } from '../../domain/spec/release-workflow-record.js';
 import { environmentDeploymentContractHashForApply } from '../../domain/services/deployment-contract.service.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { writeEngineCiWorkflow } from '../engine-ci-workflow.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
+import { CommandRegistry } from '../commands.js';
+import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 
-const resolveAwsEngineContext = vi.fn();
+const resolveAwsEngineContext = vi.hoisted(() => vi.fn());
 vi.mock('../infrastructure-engine-aws.js', async (original) => ({ ...(await original<object>()), resolveAwsEngineContext }));
-const { launchEnvironment } = await import('../launch.js');
 
 const account = '111122223333', region = 'eu-west-1', prefix = 'hv-app-preview', repository = 'example/app';
 let directory: string;
@@ -22,9 +26,9 @@ beforeEach(() => {
   SqliteAdapter.resetInstance();
   initializeDatabase(path.join(directory, 'hypervibe.db'));
 });
-afterEach(() => { vi.restoreAllMocks(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
-it('records the release workflow it writes, so a later rollback can recognize that exact file', async () => {
+it.each([false, true])('tells the team which rollback files to commit (workflow previously installed: %s)', async installed => {
   const spec = projectSpecSchema.parse({ version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`,
     environments: { preview: { production: false, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
       services: { web: { workloadKind: 'web', public: true, healthCheckPath: '/health' } } } } });
@@ -36,14 +40,31 @@ it('records the release workflow it writes, so a later rollback can recognize th
       sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
   const environments = new EnvironmentRepository();
   const environment = environments.create({ projectId: project.id, name: 'preview', platformBindings: { engineCi } });
-  const ctx = { repos: { projects: { findById: () => project }, environments } } as never;
+  const ctx = { repos: { projects: { findById: () => project }, environments }, resolveProjectOrThrow: () => project } as never;
   resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: account } });
   vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);
   vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', message: 'verified', url: 'https://app.example.org' }] } as never);
 
-  const result = await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'preview', sourceDirectory: directory });
-  expect(result, JSON.stringify(result)).toMatchObject({ status: 'live', ciWorkflow: { changed: true } });
-  const file = readFileSync(path.join(directory, '.github/workflows/hypervibe-release-preview.yml'), 'utf8');
+  const root = path.join(directory, 'checkout');
+  mkdirSync(path.join(root, '.hypervibe'), { recursive: true });
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', spec.gitRemoteUrl!);
+  writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
+  if (installed) writeEngineCiWorkflow(root, engineCi);
+  git('add', '.'); git('commit', '-qm', 'Project before workflow recording');
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '');
+  const commands = new CommandRegistry();
+  registerHvLaunchTools(commands, ctx);
+  const launch = () => runWithWorkspaceDirectories([root], () => commands.execute('hv_launch', { project: 'app', env: 'preview' }));
+  const result = await launch();
+  expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'live', ciWorkflow: { changed: !installed } });
+  const warning = result.warnings?.join(' ') ?? '';
+  expect(warning).toContain('.hypervibe/bindings.json');
+  expect(warning.includes('hypervibe-release-preview.yml')).toBe(!installed);
+  expect(warning).toContain('main');
+  const file = readFileSync(path.join(root, '.github/workflows/hypervibe-release-preview.yml'), 'utf8');
   const recorded = () => environments.findById(environment.id)!.platformBindings;
   expect(wroteReleaseWorkflow(recorded(), file)).toBe(true);
   expect(wroteReleaseWorkflow(recorded(), file + '# edited')).toBe(false);
@@ -53,6 +74,12 @@ it('records the release workflow it writes, so a later rollback can recognize th
   // Pulling the file on another computer brings the record with it.
   expect(wroteReleaseWorkflow(mergeRepoPlatformBindings({}, committed), file)).toBe(true);
   // Launching again with the same file adds nothing.
-  await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'preview', sourceDirectory: directory });
+  expect(JSON.parse(readFileSync(path.join(root, '.hypervibe/bindings.json'), 'utf8')).environments.preview.platformBindings.releaseWorkflows)
+    .toEqual(recorded().releaseWorkflows);
+  git('add', '.'); git('commit', '-qm', 'Publish workflow files');
+  const second = await launch();
+  expect(second.data).toMatchObject({ status: 'live', ciWorkflow: { changed: false } });
+  expect(second.warnings ?? []).toEqual([]);
+  expect(git('status', '--porcelain')).toBe('');
   expect(recorded().releaseWorkflows).toHaveLength(1);
 });
