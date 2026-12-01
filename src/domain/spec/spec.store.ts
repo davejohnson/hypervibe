@@ -1,4 +1,3 @@
-import { getDb } from '../../adapters/db/sqlite.adapter.js';
 import { isDeepStrictEqual } from 'node:util';
 import { checkoutPreview } from '../../lib/workspace-context.js';
 import { legacyEnvironmentName, resolveLegacyDeployBranch, retainInstalledRepositoryOwner } from '../services/spec.service.js';
@@ -364,14 +363,14 @@ export class SpecStore {
 
   /** A delayed edit can commit only while its checkout and journal inputs are still current. */
   replacePreview(project: Project, spec: ProjectSpec, expected: { revision: number; spec: ProjectSpec | null }, patch: unknown): SpecResult {
-    return getDb().transaction(() => {
+    return this.repo.withWriteTransaction(() => {
       if (this.latestRevision(project.id) !== expected.revision || !isDeepStrictEqual(this.preview(project, patch), expected.spec)) {
         throw new HvError('VALIDATION', 'Project settings changed while this edit was being prepared.', {
           hint: 'Read the current settings with hv_spec, then retry the changes that still apply.',
         });
       }
       return this.replace(project, spec);
-    }).immediate();
+    });
   }
 
   /** Replace the spec wholesale. Returns the new revision. */
