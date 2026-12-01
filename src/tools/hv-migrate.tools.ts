@@ -90,7 +90,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         case 'differs':
           return commandSuccess({ ...result, ...(resultRunId && { resultRunId }) }, { hint: result.message, warnings, next: ['hv_migrate'] });
         case 'needs_secret_import':
-          return commandSuccess(result, ask('List the setting names (not values) and ask the user to approve copying them, then call again with importSecrets=true.'));
+          return commandSuccess(result, ask('Show the described changes and setting names. After the user approves those changes, call again with importSecrets=true.'));
         case 'needs_copy_approval':
           return commandSuccess(result, ask('Explain what will be copied and that existing target data is replaced, then call again with copyData=true after approval.'));
         case 'needs_billing_choice':

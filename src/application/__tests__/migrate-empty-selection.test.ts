@@ -1,3 +1,4 @@
+import * as repoSource from '../repository-source.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -62,10 +63,13 @@ function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
   vi.spyOn(engineSecrets, 'engineSecretStore').mockResolvedValue({
     name: 'AWS Parameter Store', observe: async () => 'absent', write: writeAws,
   });
+  const archive = vi.spyOn(repoSource, 'repositorySourceArchive').mockResolvedValue({
+    commitSha: 'a'.repeat(40), archive: Buffer.alloc(0), sourceDirectory: 'app',
+  });
   const commands = createCommandRegistry(ctx);
   const run = (options = {}) => commands.execute('hv_migrate', { project: project.id, from: 'source', to: 'target', ...options });
   const binding = () => ctx.repos.environments.findById(target.id)!.platformBindings.engine as engine.EngineBinding;
-  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx };
+  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx, archive };
 }
 
 describe('hv_migrate empty selections', () => {
@@ -75,13 +79,34 @@ describe('hv_migrate empty selections', () => {
     expect(review).toMatchObject({ ok: true, data: { status: 'needs_release_approval' } });
     expect(f.binding().migration).toBeUndefined();
     const { confirmRelease } = review.data as { confirmRelease: string };
+    const next = 'b'.repeat(40);
+    f.archive.mockResolvedValue({ commitSha: next, archive: Buffer.alloc(0), sourceDirectory: 'app' });
+    const changed = await f.run({ confirmRelease });
+    expect(changed).toMatchObject({ ok: true, data: { status: 'needs_release_approval', message: expect.stringContaining(next) } });
+    expect(f.binding().migration).toBeUndefined();
     f.launched.mockClear();
-    expect(await f.run({ confirmRelease })).toMatchObject({ ok: true, data: { status: 'migrated', secretsImported: 0, storage: [] } });
+    expect(await f.run({ confirmRelease: (changed.data as { confirmRelease: string }).confirmRelease })).toMatchObject({ ok: true, data: { status: 'migrated', secretsImported: 0, storage: [] } });
     expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare', 'infrastructure', undefined]);
-    expect(f.binding().migration?.copyAttempt?.status).toBe('complete');
+    expect(f.binding().migration?.release).toMatchObject({ status: 'complete', commit: next });
+    expect(f.launched.mock.calls.at(-1)![1]).toMatchObject({ releaseCommit: next });
+    f.archive.mockResolvedValue({ commitSha: 'c'.repeat(40), archive: Buffer.alloc(0), sourceDirectory: 'app' });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'migrated' } });
     expect(f.token).not.toHaveBeenCalled();
     expect(f.write).not.toHaveBeenCalled();
     expect(f.transferJob).not.toHaveBeenCalled();
+  });
+
+  it('reports the completed migration on a later preview without releasing a new commit', async () => {
+    const f = fixture();
+    const initial = await f.run();
+    const result = await f.run({ confirmRelease: (initial.data as { confirmRelease: string }).confirmRelease });
+    expect(result).toMatchObject({ ok: true, data: { status: 'migrated' } });
+    const saved = f.binding();
+    f.launched.mockClear();
+    f.archive.mockResolvedValue({ commitSha: 'c'.repeat(40), archive: Buffer.alloc(0), sourceDirectory: 'app' });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'migrated' } });
+    expect(f.launched.mock.calls.filter(([, params]) => !params.stopAfter)).toEqual([]);
+    expect(f.binding()).toEqual(saved);
   });
 
   it('requests approval for the selected files when there are no settings to import', async () => {
@@ -120,6 +145,19 @@ describe('hv_migrate empty selections', () => {
     for (const value of ['scoped-value', 'private-value']) expect(JSON.stringify(result)).not.toContain(value);
     expect(f.write).not.toHaveBeenCalled();
     expect(f.writeAws).not.toHaveBeenCalled();
+  });
+
+  it('reviews source-only imported setting names before changing the target or preparing infrastructure', async () => {
+    const f = fixture();
+    const project = f.ctx.repos.projects.findByName('empty-selection')!;
+    const target = f.ctx.repos.environments.findByProjectAndName(project.id, 'target')!;
+    f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...f.binding(), importedSecrets: ['SOURCE_TOKEN', 'PUBLIC_KEY'] } });
+    const before = f.binding();
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['SOURCE_TOKEN'] } });
+    expect(f.binding()).toEqual(before);
+    expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare']);
+    await f.run({ importSecrets: true });
+    expect(f.binding().importedSecrets).toEqual(['PUBLIC_KEY']);
   });
 
   it('does not infer an empty selection when a declared source service has no local record', async () => {

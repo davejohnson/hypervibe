@@ -223,7 +223,7 @@ Preserve required staging promotion.
 
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
-After a verified copy, a re-run releases without copying again; pass
+After a verified copy, retrying a pending release uses its reviewed commit. A completed release returns its recorded URLs. When an older copy has no recorded release commit, review the proposed commit and retry with the displayed `confirmRelease`. Pass
 `refreshData=true` only after the user approves copying again, and
 `verifyOnly=true` to compare the source and the copy (row counts, per-table
 content checksums and downloaded file contents). Copy and verification read the

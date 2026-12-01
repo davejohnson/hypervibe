@@ -1,3 +1,4 @@
+import * as repoSource from '../repository-source.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -61,6 +62,7 @@ afterEach(() => {
 });
 
 function fixture(kind: 'database' | 'files' | 'both') {
+  vi.spyOn(repoSource, 'repositorySourceArchive').mockResolvedValue({ commitSha: 'a'.repeat(40), archive: Buffer.alloc(0), sourceDirectory: 'app' });
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'copy-attempt', defaultPlatform: 'railway' });
   const hasDatabase = kind !== 'files';
@@ -72,7 +74,7 @@ function fixture(kind: 'database' | 'files' | 'both') {
   } });
   const target = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: { engine: {
     kind: 'opentofu', importedSecrets: [], database: { instanceName: 'target-db' }, storage: hasFiles ? ['files'] : [],
-    migration: { from: 'source', sourceMajor: 16, copiedAt: oldCopiedAt, ...(hasDatabase ? { database } : {}), storage },
+    migration: { from: 'source', sourceMajor: 16, copiedAt: oldCopiedAt, release: { status: 'pending', commit: 'a'.repeat(40), specRevision: 1 }, ...(hasDatabase ? { database } : {}), storage },
   } } });
   new SpecStore().replace(project, { version: 1, project: project.name, environments: {
     source: { hosting: { provider: 'railway' }, domain: 'source.example.com', services: {},
@@ -534,6 +536,19 @@ describe('copy evidence preservation', () => {
     expect(await f.migrate({ refreshData: true, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
     expect(launch.launchEnvironment).not.toHaveBeenCalled();
     expect(store.get(f.project)!.spec.environments.target!.database).toMatchObject({ ...settings, version: 18 });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+
+  it('reviews a release for an older copy with no recorded release commit', async () => {
+    const f = fixture('database');
+    const stored = f.ctx.repos.environments.findById(f.target.id)!;
+    const original = stored.platformBindings.engine as engine.EngineBinding;
+    f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { ...original, migration: { ...f.current(), release: undefined } } });
+    const review = await f.migrate();
+    if (review.status !== 'needs_release_approval') throw new Error('Expected an exact release review for an older receipt');
+    expect(f.releaseCalls()).toHaveLength(0);
+    expect(await f.migrate({ confirmRelease: review.confirmRelease })).toMatchObject({ status: 'migrated' });
+    expect(f.releaseCalls()[0]?.[1].releaseCommit).toBe('a'.repeat(40));
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
 
@@ -1181,9 +1196,11 @@ describe('private source values of a Railway copy', () => {
     expect(f.current()).toEqual({ from: 'source' });
   });
 
-  it('can release a completed database copy without a new private handoff', async () => {
+  it('can release a completed database copy at a new setup revision without a new private handoff', async () => {
     const f = railwayFixture();
-    await expect(f.migrate()).resolves.toMatchObject({ status: 'migrated', dataCopiedAt: oldCopiedAt });
+    const review = await f.migrate();
+    if (review.status !== 'needs_release_approval') throw new Error('Expected a release review for the changed setup');
+    await expect(f.migrate({ confirmRelease: review.confirmRelease })).resolves.toMatchObject({ status: 'migrated', dataCopiedAt: oldCopiedAt });
     expect(f.runPrivateTask).not.toHaveBeenCalled();
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });

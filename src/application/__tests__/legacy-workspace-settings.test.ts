@@ -179,7 +179,13 @@ it('uses the ordinary approval to provision a project store and loads its identi
     const newContext = createCommandContext();
     const signIn = vi.spyOn(awsLogin, 'signInToAws').mockResolvedValue({ status: 'waiting', url: 'http://127.0.0.1/sign-in', message: 'Sign in to AWS' });
     try {
-      const result = await runWithWorkspaceDirectories([second], () => createCommandRegistry(newContext).execute('hv_plan', { env: 'staging' }));
+      const teammateCall = (command: string, input: Record<string, unknown>) => runWithWorkspaceDirectories([second],
+        () => createCommandRegistry(newContext).execute(command, input));
+      expect(await teammateCall('hv_plan', { env: 'staging' })).toMatchObject({ ok: false, next: ['hv_spec'] });
+      expect(newContext.repos.projects.findByName('site')).toBeNull();
+      const recorded = await teammateCall('hv_spec', { project: 'site', spec: {} });
+      expect(recorded.ok, recorded.error?.message).toBe(true);
+      const result = await teammateCall('hv_plan', { env: 'staging' });
       expect(result).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringContaining('Finish your AWS sign-in')] } } });
       expect(signIn).toHaveBeenCalledOnce();
     } finally { signIn.mockRestore(); }

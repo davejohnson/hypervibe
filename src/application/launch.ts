@@ -152,6 +152,7 @@ async function runLaunch(ctx: CommandContext, params: {
   approveAccess?: string[];
   /** A migration preview presents every infrastructure change before applying. */
   reviewBeforeApply?: boolean;
+  releaseCommit?: string;
   /** Stop after connecting and granting access, or after infrastructure, instead of releasing code. */
   stopAfter?: 'prepare' | 'infrastructure';
   revision?: string;
@@ -327,7 +328,7 @@ async function runLaunch(ctx: CommandContext, params: {
     ...(params.cutoverReleaseId && { cutoverReleaseId: params.cutoverReleaseId }),
     environmentName: params.environmentName, ...(params.revision ? { revision: params.revision } : {}),
     ...(params.sourceDirectory ? { sourceDirectory: params.sourceDirectory } : {}),
-  });
+  }, params.releaseCommit);
   if ('blocked' in released) return { status: 'blocked', message: released.blocked };
   const failedRelease = released.results.find((result) => result.status !== 'released');
   if (params.cutoverReleaseId && failedRelease?.status === 'unknown') {

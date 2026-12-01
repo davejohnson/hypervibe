@@ -218,6 +218,7 @@ export interface EngineBinding {
     from: string;
     sourceMajor?: number;
     copyAttempt?: { id: string; startedAt: string; status: 'incomplete' | 'complete' };
+    release?: { commit: string; specRevision: number; status: 'pending' } | { commit: string; specRevision: number; status: 'complete'; urls: Record<string, string> };
     finalCopy?: import('./migration-cutover-readiness.js').FinalCopyReceipt;
     previousCopy?: MigrationCopyEvidence;
   };
@@ -2317,11 +2318,14 @@ async function recordServiceBindings(
  * concurrent infrastructure apply cannot be overwritten. Never creates
  * infrastructure: a missing service stops the release.
  */
-export async function releaseEngineServices(ctx: CommandContext, input: Omit<EngineReleaseParams, 'reviewedCommit'>): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
+export async function releaseEngineServices(ctx: CommandContext, input: Omit<EngineReleaseParams, 'reviewedCommit'>, migrationCommit?: string): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: ReleaseSource['summary'] } | { blocked: string }> {
   const reviewed = productionSource.getStore();
   const protectedTarget = requiresPublishedSource(input.spec.environments[input.environmentName]?.production);
-  const params = reviewed && (reviewed.environment === input.environmentName || protectedTarget)
-    ? { ...input, reviewedCommit: reviewed.commit } : input;
+  const admittedCommit = reviewed && (reviewed.environment === input.environmentName || protectedTarget) ? reviewed.commit : undefined;
+  if (admittedCommit && migrationCommit && admittedCommit !== migrationCommit) {
+    return { blocked: 'The published source changed after the migration release was reviewed. Preview the migration again.' };
+  }
+  const params = { ...input, reviewedCommit: admittedCommit ?? migrationCommit };
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) return { blocked: 'Environment is not managed by the OpenTofu engine.' };
   const source = releaseRepository({ projectRemote: params.project.gitRemoteUrl, specRemote: params.spec.gitRemoteUrl });

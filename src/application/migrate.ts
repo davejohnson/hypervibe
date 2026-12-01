@@ -1,3 +1,6 @@
+import { productionSource } from '../lib/production-source.js';
+import { resolveGitHeadCommitSha } from '../lib/git-remote.js';
+import { repositorySourceArchive } from './repository-source.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { declaresSharedCloudSql } from '../domain/services/infrastructure-engine-selection.js';
@@ -584,7 +587,11 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // Keep superseded imports in the saved plan until its reviewed action retires them.
   const pendingAliases = (binding: EngineBinding) => (binding.pendingImportedSecrets ?? []).filter(key => aliasKeys.has(key));
   const sourceScoped = (key: string) => !aliasKeys.has(key) && scopedToEnvironment(key, params.from);
-  if (!preview && recorded?.importedSecrets?.some(sourceScoped)) {
+  const retired = recorded?.importedSecrets?.filter(sourceScoped) ?? [];
+  const reviewRetiredSettings = (keys: string[]): MigrateResult => ({ status: 'needs_secret_import', keys,
+    message: `Remove these obsolete setting names from the saved import list for ${params.to}: ${keys.join(', ')}.` });
+  if (retired.length && recorded?.importedSecrets) {
+    if (!params.importSecrets) return reviewRetiredSettings(retired);
     ctx.repos.environments.updatePlatformBindings(context.environment.id, {
       engine: { ...recorded, importedSecrets: recorded.importedSecrets.filter(key => !sourceScoped(key)) },
     });
@@ -606,7 +613,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     if (keys.length) {
       pendingSecretValues = Object.fromEntries(keys.map((key) => [key, values[key]!]));
       ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...engine, kind: 'opentofu', pendingImportedSecrets: [...keys, ...pendingAliases(engine)] } });
-    } else if (!preview && engine.pendingImportedSecrets?.some(key => !aliasKeys.has(key))) {
+    } else if (engine.pendingImportedSecrets?.some(key => !aliasKeys.has(key))) {
+      if (!params.importSecrets) return reviewRetiredSettings(engine.pendingImportedSecrets.filter(key => !aliasKeys.has(key)));
       ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...engine, pendingImportedSecrets: pendingAliases(engine) } });
     }
   }
@@ -714,6 +722,15 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const storageNames = buckets.map(({ name }) => name);
   // Railway databases are private: export from inside Railway rather than opening a public port.
   const privateRailwaySource = sourceSpec.database?.provider === 'railway';
+  const migrated = (copy: NonNullable<EngineBinding['migration']>, urls: Record<string, string>): MigrateResult => {
+    return {
+      status: 'migrated', target: params.to, urls: urls,
+      secretsImported: ((environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets ?? []).length,
+      ...(copy.database ? { database: copy.database } : {}), storage: bucketSummaries(copy.storage ?? []), ...(reuseCopy && { dataCopiedAt: copy.copiedAt }),
+      next: `${params.from} is unchanged and still serving. Check the app at ${Object.values(urls)[0] ?? 'its URL'}.` + (needsSourceValue
+        ? ` The data was copied at ${copy.copiedAt}; run hv_migrate again with refreshData=true to copy it again before the final cutover.` : ''),
+    };
+  };
   const releaseCopy = async (copy: NonNullable<EngineBinding['migration']>): Promise<MigrateResult> => {
     const pauseChanged = await finalPause?.check();
     if (pauseChanged) return pauseChanged;
@@ -722,9 +739,16 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       const checkpoint = currentCutoverCopy(sourceEnvironment, environment(), finalPause.domain, finalPause.web, finalPause.fingerprint);
       if (checkpoint?.continuation?.next !== 'release' || checkpoint.continuation.resources !== resources(finalPause.web)) return supersededResult;
     }
-    const released = await launchEnvironment(ctx, { ...launchParams, ...(finalPause && { cutoverReleaseId: copy.copyAttempt!.id }) });
+    const released = await launchEnvironment(ctx, { ...launchParams, ...(finalPause ? { cutoverReleaseId: copy.copyAttempt!.id } : { releaseCommit: copy.release?.commit }) });
     if (!copyIsCurrent(copy)) return supersededResult;
     if (released.status !== 'live') return released;
+    if (copy.release && !finalPause) {
+      const current = environment();
+      const active = (current.platformBindings.engine as EngineBinding).migration!;
+      if (!sameAttempt(copy, active) || !persistCopy(current, { ...active, release: {
+        status: 'complete', commit: copy.release.commit, specRevision: specResult.revision, urls: released.urls,
+      } })) return supersededResult;
+    }
     if (finalPause) {
       const destination = environment();
       const active = (destination.platformBindings.engine as EngineBinding).migration!;
@@ -733,31 +757,44 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
         || receipt.continuation.resources !== resources(finalPause.web)
         || !persistCopy(destination, { ...active, finalCopy: { ...receipt, continuation: { ...receipt.continuation, next: 'route' } } })) return supersededResult;
     }
-    return {
-      status: 'migrated', target: params.to, urls: released.urls,
-      secretsImported: ((environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets ?? []).length,
-      ...(copy.database ? { database: copy.database } : {}), storage: bucketSummaries(copy.storage ?? []), ...(reuseCopy && { dataCopiedAt: copy.copiedAt }),
-      next: `${params.from} is unchanged and still serving. Check the app at ${Object.values(released.urls)[0] ?? 'its URL'}.` + (needsSourceValue
-        ? ` The data was copied at ${copy.copiedAt}; run hv_migrate again with refreshData=true to copy it again before the final cutover.` : ''),
-    };
+    return migrated(copy, released.urls);
   };
-  // A verified copy already carries approval for its release, including a retry after release failed.
-  // With no data and no approved import/infrastructure step, this would be a new release on a bare preview.
-  const needsReleaseApproval = !reuseCopy && !needsSourceValue && !params.copyData && !pendingSecretValues
-    && !suppliedPlan && !finalPause;
+  const previous = reuseCopy ? migration() : undefined;
+  if (previous?.release?.status === 'complete' && !finalPause) return migrated(previous, previous.release.urls);
+  const admitted = productionSource.getStore();
+  const savedRelease = previous?.release;
+  const pendingCommit = savedRelease?.status === 'pending' && savedRelease.specRevision === specResult.revision && (!admitted || admitted.commit === savedRelease.commit)
+    ? savedRelease.commit : undefined;
+  const needsReleaseApproval = !finalPause && (reuseCopy ? !pendingCommit : !needsSourceValue && !params.copyData && !pendingSecretValues && !suppliedPlan);
+  let releaseCommit = pendingCommit;
+  if (!releaseCommit && !finalPause && (needsReleaseApproval || params.copyData || !needsSourceValue)) {
+    releaseCommit = admitted?.commit ?? (params.sourceDirectory && resolveGitHeadCommitSha(params.sourceDirectory)) ?? undefined;
+    if (!releaseCommit) {
+      const source = await repositorySourceArchive({ projectRemote: params.project.gitRemoteUrl, specRemote: spec.gitRemoteUrl,
+        revision: targetSpec.deploy?.branch ?? 'main' });
+      if ('blocked' in source) return { status: 'blocked', message: source.blocked };
+      releaseCommit = source.commitSha;
+    }
+  }
   if (params.confirmRelease && !needsReleaseApproval) {
     return { status: 'blocked', message: 'The release selection changed. Preview this migration again.' };
   }
   if (needsReleaseApproval) {
-    const confirmRelease = canonicalJsonSha256({ project: params.project.id, from: params.from, to: params.to,
+    const confirmRelease = canonicalJsonSha256({ project: params.project.id, from: params.from, to: params.to, releaseCommit,
       revision: specResult.revision, environment: context.environment.id, projectId: context.gcpProjectId, region: context.region,
-      copy: migration()?.copiedAt ?? null, attempt: migration()?.copyAttempt?.id ?? null });
-    if (params.confirmRelease !== confirmRelease) {
-      return { status: 'needs_release_approval', confirmRelease,
-        message: `Release the app in ${params.to}. There is no database or file data to copy.` };
+      copy: previous?.copiedAt ?? null, attempt: previous?.copyAttempt?.id ?? null });
+    if (store.getForInspection(params.project)?.revision !== specResult.revision) {
+      return { status: 'blocked', message: 'The setup changed during the release review. Preview this migration again.' };
     }
+    if (params.confirmRelease !== confirmRelease) return { status: 'needs_release_approval', confirmRelease,
+      message: `Release commit ${releaseCommit} in ${params.to}.` + (previous ? ` Use the verified copy from ${previous.copiedAt}.` : ' There is no database or file data to copy.') };
   }
-  if (reuseCopy) return releaseCopy(migration()!);
+  if (previous) {
+    if (pendingCommit || finalPause) return releaseCopy(previous);
+    const updated = { ...previous, release: { status: 'pending' as const, commit: releaseCommit!, specRevision: specResult.revision } };
+    if (!copyIsCurrent(previous) || !persistCopy(environment(), updated)) return supersededResult;
+    return releaseCopy(updated);
+  }
   const sourceAccess = sourceSpec.database && !privateRailwaySource ? await acquireManagedDatabaseAccess(params.project, sourceEnvironment) : undefined;
   if (sourceAccess && !sourceAccess.ok) return { status: 'blocked', message: `Could not open the source database: ${sourceAccess.error}` };
   try {
@@ -790,6 +827,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       : prior?.previousCopy;
     const copyAttempt = { id: randomUUID(), startedAt: new Date().toISOString(), status: 'incomplete' as const };
     if (!persistCopy(expected, { ...prior, from: params.from, copyAttempt,
+      release: releaseCommit ? { status: 'pending', commit: releaseCommit, specRevision: specResult.revision } : undefined,
       ...(copySourceMajor && !privateRailwaySource && { sourceMajor: copySourceMajor }),
       copiedAt: undefined, finalCopy: undefined, database: undefined, storage: undefined, ...(previousCopy ? { previousCopy } : {}) })) {
       return { status: 'blocked', message: 'Migration state changed before copying started. Review the latest migration state before retrying.' };
