@@ -1,3 +1,4 @@
+import { parseEnvironmentMaintenanceBinding } from '../../../domain/services/environment-maintenance.service.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
 import { createRailwayRegistryCredentialLifecycle } from './railway-registry-credential.js';
@@ -7950,10 +7951,8 @@ export class RailwayAdapter implements
       environmentId?: string;
       services?: Record<string, { serviceId?: string }>;
     };
-    if (
-      !bindings.environmentId
-      || !Object.values(bindings.services ?? {}).some((binding) => binding.serviceId === serviceId)
-    ) {
+    const serviceName = Object.entries(bindings.services ?? {}).find(([, binding]) => binding.serviceId === serviceId)?.[0];
+    if (!bindings.environmentId || !serviceName) {
       return { serviceId, workloadKind, wasRunning: false, state: 'unknown', reason: 'maintenance_workload_unbound' };
     }
     try {
@@ -7963,8 +7962,15 @@ export class RailwayAdapter implements
       }
       const deploymentStatus = details.latestDeployment?.status;
       const active = details.activeDeployments;
-      const suspended = active?.length === 0 && !details.cronSchedule
-        && (details.latestDeployment === null || ['REMOVED', 'CANCELLED', 'FAILED'].includes(deploymentStatus ?? ''));
+      let suspended = active?.length === 0 && !details.cronSchedule
+        && (details.latestDeployment === null || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? ''));
+      if (active?.length === 0 && details.cronSchedule === null && deploymentStatus === 'FAILED') {
+        // Removal can expose an older failed attempt as latest. Confirm what happened to the reviewed deployment.
+        const saved = parseEnvironmentMaintenanceBinding(environment)?.workloads?.[serviceName];
+        if (saved?.wasRunning === true && saved.serviceId === serviceId && saved.workloadKind === workloadKind) {
+          suspended = (await this.getScopedMaintenanceDeployment(environment, saved))?.status === 'REMOVED';
+        }
+      }
       // Only one exact, ready deployment can be snapshotted for a later pause or resume.
       const running = active?.length === 1 && active[0]?.id === details.latestDeployment?.id
         && ['SUCCESS', 'SLEEPING'].includes(deploymentStatus ?? '');
@@ -8020,6 +8026,23 @@ export class RailwayAdapter implements
     }
   }
 
+  private async getScopedMaintenanceDeployment(environment: Environment, snapshot: MaintenanceWorkloadSnapshot) {
+    const bindings = parseHostingBindings(environment);
+    if (!this.client || bindings.provider !== 'railway' || !bindings.projectId || !bindings.environmentId
+      || snapshot.environmentId !== bindings.environmentId || !snapshot.deploymentId
+      || !Object.values(bindings.services ?? {}).some(service => service.serviceId === snapshot.serviceId)) return null;
+    const { deployment } = await this.client.request<{ deployment?: {
+      id: string; projectId: string; environmentId: string; serviceId: string; status: string; canRedeploy: boolean;
+    } | null }>(gql`
+      query MaintenanceDeployment($id: String!) {
+        deployment(id: $id) { id projectId environmentId serviceId status canRedeploy }
+      }
+    `, { id: snapshot.deploymentId });
+    return deployment?.id === snapshot.deploymentId && deployment.projectId === bindings.projectId
+      && deployment.environmentId === bindings.environmentId && deployment.serviceId === snapshot.serviceId
+      ? deployment : null;
+  }
+
   async resumeMaintenanceWorkload(
     environment: Environment,
     snapshot: MaintenanceWorkloadSnapshot
@@ -8038,20 +8061,20 @@ export class RailwayAdapter implements
       return { success: false, message: 'Railway workload was not restored', error: 'The exact bound workload state could not be verified.' };
     }
     try {
+      const reviewed = await this.getScopedMaintenanceDeployment(environment, snapshot);
+      if (!reviewed?.canRedeploy) {
+        return { success: false, message: 'Railway workload was not restored', error: 'The saved deployment could not be verified as redeployable in the bound service and environment.' };
+      }
       await this.updateMaintenanceInstance(current.environmentId, snapshot.serviceId, {
         ...(snapshot.numReplicas === undefined ? {} : { numReplicas: snapshot.numReplicas }),
         ...(snapshot.sleepApplication === undefined ? {} : { sleepApplication: snapshot.sleepApplication }),
       });
-      const redeploy = gql`
-        mutation ServiceInstanceRedeploy($serviceId: String!, $environmentId: String!) {
-          serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId)
+      const { deploymentRedeploy } = await this.client.request<{ deploymentRedeploy?: { id: string } }>(gql`
+        mutation MaintenanceDeploymentRedeploy($id: String!) {
+          deploymentRedeploy(id: $id) { id }
         }
-      `;
-      await this.client.request(redeploy, {
-        serviceId: snapshot.serviceId,
-        environmentId: current.environmentId,
-      });
-      if (!await this.waitForRailwayMaintenanceState(environment, snapshot, 'running')) {
+      `, { id: reviewed.id });
+      if (!deploymentRedeploy?.id || !await this.waitForRailwayMaintenanceState(environment, snapshot, 'running', deploymentRedeploy.id)) {
         return { success: false, message: 'Railway restoration was not verified', error: 'Railway did not report a successful deployment before the verification deadline.' };
       }
       if (snapshot.cronSchedule) {
@@ -8086,11 +8109,12 @@ export class RailwayAdapter implements
   private async waitForRailwayMaintenanceState(
     environment: Environment,
     snapshot: MaintenanceWorkloadSnapshot,
-    expected: 'running' | 'suspended'
+    expected: 'running' | 'suspended',
+    restoredDeploymentId?: string
   ): Promise<boolean> {
     for (let attempt = 1; attempt <= 120; attempt += 1) {
       const observed = await this.observeMaintenanceWorkload(environment, snapshot.serviceId, snapshot.workloadKind);
-      if (observed.state === expected) return true;
+      if (observed.state === expected && (!restoredDeploymentId || observed.deploymentId === restoredDeploymentId)) return true;
       if (observed.state === 'unknown' && ['FAILED', 'CRASHED'].includes(observed.deploymentStatus ?? '')) return false;
       if (attempt < 120) {
         const delay = Number(process.env.HYPERVIBE_RAILWAY_WAIT_DELAY_MS ?? 1000);
