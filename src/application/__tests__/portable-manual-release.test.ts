@@ -194,7 +194,8 @@ it.each(['ready', 'missing creation identity', 'replaced before build', 'replace
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const u = new URL(input), method = init?.method ?? 'GET';
     if (u.host === 'login.microsoftonline.com') return Response.json({ access_token: 'access', expires_in: 3600 });
-    if (u.host === host) { healthRead = true; return new Response('application ok'); }
+    // A computer with no image record reads health once before it builds. Only the read after the build is the release's own check.
+    if (u.host === host) { healthRead ||= built; return new Response('application ok'); }
     if (u.pathname === registry.id) return Response.json({ id: registry.id, tags: mode === 'stale registry' ? {} : tags, properties: { loginServer: registry.loginServer, roleAssignmentMode: 'LegacyRegistryPermissions', provisioningState: 'Succeeded' } });
     if (u.pathname === registry.id + '/tasks/' + prefix + '-images') return Response.json({ id: u.pathname, tags, properties: { status: mode === 'disabled build task' ? 'Disabled' : 'Enabled' } });
     if (u.pathname.endsWith('/listBuildSourceUploadUrl')) return Response.json({ uploadUrl: 'https://upload.example.test/source', relativePath: 'source/src.tgz' });
