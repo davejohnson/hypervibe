@@ -139,12 +139,39 @@ public struct DriftedResource: Codable, Equatable, Sendable {
     public let name: String
     public let actionType: String
     public let provider: String
+    // Optional so snapshots cached by older companion builds still decode.
+    /// Why Hypervibe wants this change, in its own words.
+    public let reason: String?
+    /// Names of the settings that differ. Their values are never kept.
+    public let fields: [String]?
 
-    public init(kind: String, name: String, actionType: String, provider: String) {
+    public init(
+        kind: String,
+        name: String,
+        actionType: String,
+        provider: String,
+        reason: String? = nil,
+        fields: [String]? = nil
+    ) {
         self.kind = kind
         self.name = name
         self.actionType = actionType
         self.provider = provider
+        self.reason = reason
+        self.fields = fields
+    }
+
+    /// "Update documents", in everyday words.
+    public var title: String {
+        let verb: String
+        switch actionType {
+        case "create": verb = "Add"
+        case "update": verb = "Update"
+        case "replace": verb = "Replace"
+        case "destroy": verb = "Remove"
+        default: verb = "Change"
+        }
+        return "\(verb) \(name)"
     }
 }
 
@@ -345,6 +372,13 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var isProductionTarget: Bool {
         production == true
     }
+
+    /// Every public address that was checked answered. Says nothing about
+    /// whether settings match, which needs cloud access.
+    public var isResponding: Bool {
+        guard let checks = publicEndpointHealth, !checks.isEmpty else { return false }
+        return checks.allSatisfy(\.ok)
+    }
 }
 
 public enum RecentRunStatus: String, Codable, Equatable, Sendable {
@@ -385,13 +419,57 @@ public struct ConnectionSummary: Equatable, Identifiable, Sendable {
     }
 }
 
+/// One account this project needs access to, and whether this Mac has it.
+/// Hypervibe works this out from the project's own setup.
+public struct ConnectionNeed: Equatable, Identifiable, Sendable {
+    public enum Status: String, Equatable, Sendable {
+        case verified
+        /// A credential is saved but has not been confirmed to work.
+        case unverified
+        case missing
+    }
+
+    public var id: String { "\(provider)|\(scope ?? "")|\(purposes.joined(separator: ","))" }
+
+    public let provider: String
+    public let scope: String?
+    public let status: Status
+    /// What the project uses it for, such as "hosting" or "domain DNS".
+    public let purposes: [String]
+    public let environments: [String]
+
+    public init(
+        provider: String,
+        scope: String? = nil,
+        status: Status,
+        purposes: [String] = [],
+        environments: [String] = []
+    ) {
+        self.provider = provider
+        self.scope = scope
+        self.status = status
+        self.purposes = purposes
+        self.environments = environments
+    }
+
+    /// Whether a saved connection plausibly serves this need. Used only to
+    /// sort the saved list; Hypervibe decides what is actually used.
+    public func mayUse(_ connection: ConnectionSummary) -> Bool {
+        guard connection.provider.caseInsensitiveCompare(provider) == .orderedSame else { return false }
+        guard let scope = scope?.lowercased(), connection.scope != "global" else { return true }
+        let saved = connection.scope.lowercased()
+        // A domain's access is often saved under its parent zone.
+        return saved == scope || scope.hasSuffix("." + saved)
+    }
+}
+
 public struct CompanionRefresh: Equatable, Sendable {
     public let snapshot: ProjectSnapshot
-    public let connections: [ConnectionSummary]
+    public let connections: [ConnectionNeed]
 
     public init(
         snapshot: ProjectSnapshot,
-        connections: [ConnectionSummary]
+        connections: [ConnectionNeed]
     ) {
         self.snapshot = snapshot
         self.connections = connections

@@ -159,6 +159,85 @@ struct ProjectStatusTests {
         )
     }
 
+    @Test
+    func aRunningAppWithWaitingChangesSaysBothOnceAndNamesEachChange() {
+        let running = environment("production", health: .drifted, endpointOK: true, url: appURL, drift: [
+            DriftedResource(kind: "storage", name: "documents", actionType: "update", provider: "railway",
+                reason: "Backups are declared but not scheduled.", fields: ["env:S3_BUCKET"]),
+            DriftedResource(kind: "storage", name: "documents", actionType: "update", provider: "railway",
+                reason: "CORS rules differ.", fields: ["cors"]),
+            DriftedResource(kind: "service", name: "old-worker", actionType: "destroy", provider: "railway"),
+        ], driftCount: 4)
+        let summary = EnvironmentSummary.evaluate(running, projectName: "shop")
+
+        #expect(summary.level == .good)
+        #expect(summary.headline == "Your app is running")
+        #expect(summary.appURL == appURL)
+        #expect(summary.issues.map(\.title) == ["4 changes are waiting in production"])
+        #expect(!summary.headlineStatesTheIssue)
+        #expect(summary.changes == [
+            WaitingChange(title: "Update documents", actionType: "update", kind: "storage", provider: "railway",
+                reasons: ["Backups are declared but not scheduled.", "CORS rules differ."],
+                settings: ["S3_BUCKET", "cors"]),
+            WaitingChange(title: "Remove old-worker", actionType: "destroy", kind: "service", provider: "railway",
+                reasons: [], settings: []),
+        ])
+        // Hypervibe counted one change it did not name; say so instead of hiding it.
+        #expect(summary.unnamedChangeCount == 1)
+    }
+
+    @Test
+    func anEnvironmentSummaryNeverRepeatsItsHeadlineAsARow() {
+        let waiting = EnvironmentSummary.evaluate(environment("staging", health: .drifted), projectName: "shop")
+        #expect(waiting.level == .attention)
+        #expect(waiting.headline == "2 changes are waiting in staging")
+        #expect(waiting.headlineStatesTheIssue)
+        // A snapshot cached by an older build has the count but no names.
+        #expect(waiting.changes.isEmpty)
+        #expect(waiting.unnamedChangeCount == 2)
+
+        let down = EnvironmentSummary.evaluate(
+            environment("production", health: .drifted, endpointOK: false, httpStatus: 503),
+            projectName: "shop"
+        )
+        #expect(down.level == .down)
+        #expect(down.headline == "1 service is down")
+        #expect(down.issues.map(\.level) == [.down, .attention])
+        #expect(!down.headlineStatesTheIssue)
+
+        let fine = EnvironmentSummary.evaluate(environment("production", health: .inSync), projectName: "shop")
+        #expect(fine.headline == "Up to date")
+        #expect(fine.issues.isEmpty && fine.changes.isEmpty && fine.unnamedChangeCount == 0)
+    }
+
+    @Test
+    func aStaleAnswerIsNotReportedAsRunning() {
+        let cached = snapshot([environment("production", health: .inSync, endpointOK: true)])
+            .markingObservationsStale().environments[0]
+        let summary = EnvironmentSummary.evaluate(cached, projectName: "shop")
+        #expect(summary.level == .unknown)
+        #expect(summary.headline == "Not checked yet")
+    }
+
+    @Test
+    func savedConnectionsAreSortedByWhetherThisProjectCouldUseThem() {
+        func saved(_ provider: String, _ scope: String) -> ConnectionSummary {
+            ConnectionSummary(provider: provider, scope: scope, status: .verified, lastVerifiedAt: nil)
+        }
+        let repository = ConnectionNeed(provider: "github", scope: "acme/shop", status: .verified)
+        #expect(repository.mayUse(saved("github", "Acme/Shop")))
+        #expect(repository.mayUse(saved("github", "global")))
+        #expect(!repository.mayUse(saved("github", "acme/other")))
+        #expect(!repository.mayUse(saved("sendgrid", "acme/shop")))
+
+        let domain = ConnectionNeed(provider: "cloudflare", scope: "app.example.com", status: .missing)
+        #expect(domain.mayUse(saved("cloudflare", "example.com")))
+        #expect(!domain.mayUse(saved("cloudflare", "notexample.com")))
+
+        let hosting = ConnectionNeed(provider: "railway", status: .verified)
+        #expect(hosting.mayUse(saved("railway", "any-workspace")))
+    }
+
     private func evaluate(_ environments: [EnvironmentSnapshot]) -> ProjectStatus {
         ProjectStatus.evaluate(
             snapshot: snapshot(environments),
@@ -184,7 +263,9 @@ struct ProjectStatusTests {
         httpStatus: Int? = nil,
         url: URL? = nil,
         production: Bool? = nil,
-        isPrimary: Bool = false
+        isPrimary: Bool = false,
+        drift: [DriftedResource]? = nil,
+        driftCount: Int? = nil
     ) -> EnvironmentSnapshot {
         let address = url ?? URL(string: "https://\(name).example.com")!
         return EnvironmentSnapshot(
@@ -197,7 +278,7 @@ struct ProjectStatusTests {
             isPrimary: isPrimary,
             observation: observation(health, services: endpointOK == nil ? nil : [
                 ServiceObservation(name: "web", status: .running, url: address, customDomains: []),
-            ], driftCount: health == .drifted ? 2 : 0),
+            ], driftCount: driftCount ?? (health == .drifted ? 2 : 0), drift: drift),
             publicEndpointHealth: endpointOK.map {
                 [PublicEndpointHealth(
                     service: "web",
@@ -215,7 +296,8 @@ struct ProjectStatusTests {
         _ health: EnvironmentHealth,
         services: [ServiceObservation]? = nil,
         blockedProviders: [String] = [],
-        driftCount: Int = 0
+        driftCount: Int = 0,
+        drift: [DriftedResource]? = nil
     ) -> ObservationSummary {
         ObservationSummary(
             health: health,
@@ -226,7 +308,7 @@ struct ProjectStatusTests {
             latestAttemptAt: Date(timeIntervalSince1970: 1),
             latestSuccessfulAt: Date(timeIntervalSince1970: 1),
             services: services,
-            driftedResources: nil
+            driftedResources: drift
         )
     }
 }

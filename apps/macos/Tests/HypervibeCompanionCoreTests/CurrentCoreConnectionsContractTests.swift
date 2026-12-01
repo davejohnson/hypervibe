@@ -26,7 +26,12 @@ struct CurrentCoreConnectionsContractTests {
         if operation == "refresh" {
             let refresh = try await client.refresh(project: project)
             #expect(refresh.snapshot.projectName == "companion-contract")
-            #expect(refresh.connections == [saved])
+            // The dashboard gets what the project needs, each with its state on this Mac.
+            #expect(refresh.connections.map(\.provider) == ["github", "railway"])
+            #expect(refresh.connections.first?.scope == saved.scope)
+            #expect(refresh.connections.first?.status == .unverified)
+            #expect(refresh.connections.last?.status == .missing)
+            #expect(refresh.connections.last?.purposes == ["hosting"])
         } else {
             let catalog = try await client.connectionCatalog(project: project)
             #expect(catalog.connections == [saved])

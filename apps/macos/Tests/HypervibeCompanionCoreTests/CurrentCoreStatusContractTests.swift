@@ -47,6 +47,13 @@ struct CurrentCoreStatusContractTests {
         )
         #expect(observation.verified)
         #expect(observation.engine == nil)
+        // The dashboard lists each waiting change with Hypervibe's reason for it.
+        #expect(observation.driftedResources == [
+            DriftedResource(
+                kind: "service", name: "web", actionType: "create", provider: "railway",
+                reason: "Service \"web\" is not deployed on railway"
+            ),
+        ])
         #expect(throws: HypervibeClientError.self) {
             try HypervibeResponseMapper.decodeObservation(
                 fixture("plannedProvider"), attemptedAt: Date(timeIntervalSince1970: 500), previous: nil
@@ -134,6 +141,18 @@ struct CurrentCoreStatusContractTests {
 
         let catalog = try HypervibeResponseMapper.decodeConnectionCatalog(refreshFixture("catalog"))
         #expect(!catalog.providers.isEmpty)
+
+        // The dashboard shows what this project needs. Another project's saved
+        // credential is in the catalog but is not one of this project's needs.
+        let needs = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("connectionNeeds"))
+        #expect(needs == [
+            ConnectionNeed(provider: "cloudrun", status: .missing, purposes: ["hosting"], environments: ["production"]),
+            ConnectionNeed(provider: "cloudsql", status: .missing, purposes: ["database"], environments: ["production"]),
+        ])
+        #expect(catalog.connections.contains { $0.provider == "sendgrid" })
+        #expect(!catalog.connections.contains { saved in needs.contains { $0.mayUse(saved) } })
+        #expect(HypervibeMCPClient.connectionNeedsArguments(projectName: "shop")
+            == ["project": "shop", "view": "requirements"])
     }
 
     @Test

@@ -214,9 +214,9 @@ public actor HypervibeMCPClient {
             let connectionsData = try await self.call(
                 client: client,
                 tool: "hv_connections",
-                arguments: ["project": .string(topology.projectName)]
+                arguments: Self.connectionNeedsArguments(projectName: topology.projectName)
             )
-            let connections = try HypervibeResponseMapper.decodeConnections(connectionsData)
+            let connections = try HypervibeResponseMapper.decodeConnectionNeeds(connectionsData)
             return CompanionRefresh(
                 snapshot: ProjectSnapshot(
                     projectID: project.id,
@@ -239,6 +239,25 @@ public actor HypervibeMCPClient {
                 arguments: ["repositoryContext": .bool(true)]
             )
             return try HypervibeResponseMapper.decodeConnectionCatalog(data)
+        }
+    }
+
+    static func connectionNeedsArguments(projectName: String) -> [String: Value] {
+        ["project": .string(projectName), "view": "requirements"]
+    }
+
+    /// The accounts this project needs, re-read after one is added or removed.
+    public func connectionNeeds(
+        project: CompanionProject,
+        projectName: String
+    ) async throws -> [ConnectionNeed] {
+        try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
+            let data = try await self.call(
+                client: client,
+                tool: "hv_connections",
+                arguments: Self.connectionNeedsArguments(projectName: projectName)
+            )
+            return try HypervibeResponseMapper.decodeConnectionNeeds(data)
         }
     }
 

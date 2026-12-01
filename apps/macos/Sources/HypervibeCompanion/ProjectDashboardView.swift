@@ -4,7 +4,7 @@ import SwiftUI
 
 struct ProjectDashboardView: View {
     @Environment(\.openWindow) private var openWindow
-    @State private var expandedEnvironments: [String: Bool] = [:]
+    @State private var checkDetailsExpanded = false
     @State private var recentRunsExpanded = false
     @State private var connectionsExpanded = false
     @State private var githubExpanded = false
@@ -13,42 +13,206 @@ struct ProjectDashboardView: View {
     let project: CompanionProject
     let status: ProjectStatus
     let snapshot: ProjectSnapshot?
-    let connections: [ConnectionSummary]
+    let connections: [ConnectionNeed]
     let refreshError: String?
-    let isRefreshing: Bool
+    @Binding var selectedEnvironment: String?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                statusCard
-
-                if let snapshot {
-                    ForEach(snapshot.environments) { environment in
-                        environmentCard(
-                            environment,
-                            status: EnvironmentStatus.evaluate(
-                                environment,
-                                projectName: snapshot.projectName
-                            ),
-                            isOnlyEnvironment: snapshot.environments.count == 1
-                        )
-                    }
-
-                    if !snapshot.recentRuns.isEmpty {
-                        recentRuns(snapshot.recentRuns)
-                    }
-
-                    connectionGrid
-
-                    githubCard(snapshot.github)
-                }
+        VStack(spacing: 0) {
+            if let snapshot, snapshot.environments.count > 1 {
+                environmentTabs(snapshot)
+                Divider()
             }
-            .padding(.vertical, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let snapshot, let environment = selectedEnvironment(in: snapshot) {
+                        let summary = EnvironmentSummary.evaluate(
+                            environment,
+                            projectName: snapshot.projectName
+                        )
+                        summaryCard(summary)
+                        resourcesCard(environment)
+                        moreCard(environment, snapshot: snapshot)
+                    } else {
+                        projectStatusCard
+                        if let snapshot {
+                            moreCard(nil, snapshot: snapshot)
+                        }
+                    }
+                }
+                .padding(12)
+            }
         }
     }
 
-    /// The answer to "is my app OK?", then what to do about it if not.
-    private var statusCard: some View {
+    // MARK: Environments
+
+    private func selectedEnvironment(in snapshot: ProjectSnapshot) -> EnvironmentSnapshot? {
+        if let name = selectedEnvironment,
+            let chosen = snapshot.environments.first(where: { $0.name == name }) {
+            return chosen
+        }
+        // Start on the environment people use, not whichever sorts first.
+        return snapshot.environments.first(where: \.isPrimary)
+            ?? snapshot.environments.first(where: \.isProductionTarget)
+            ?? snapshot.environments.first
+    }
+
+    private func environmentTabs(_ snapshot: ProjectSnapshot) -> some View {
+        let selected = selectedEnvironment(in: snapshot)?.name
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(snapshot.environments) { environment in
+                    let status = EnvironmentStatus.evaluate(
+                        environment,
+                        projectName: snapshot.projectName
+                    )
+                    let isSelected = environment.name == selected
+                    Button {
+                        selectedEnvironment = environment.name
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: status.level.systemImage)
+                                .font(.caption)
+                                .foregroundStyle(status.level.color)
+                            Text(environment.name)
+                                .font(.callout.weight(isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(Color.primary.opacity(isSelected ? 0.12 : 0))
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(environment.name), \(status.label)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .help("\(environment.name): \(status.label)")
+                    .clickTargetCursor()
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+    }
+
+    // MARK: Is it OK, and what needs me
+
+    private func summaryCard(_ summary: EnvironmentSummary) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 11) {
+                Image(systemName: summary.level.systemImage)
+                    .font(.system(size: 26))
+                    .foregroundStyle(summary.level.color)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(summary.headline)
+                        .font(.title3.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let host = summary.appURL?.host() {
+                        Text(host)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .textSelection(.enabled)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let url = summary.appURL {
+                    Link(destination: url) {
+                        Label("Open app", systemImage: "arrow.up.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Open \(url.absoluteString)")
+                    .clickTargetCursor()
+                }
+            }
+
+            if let refreshError {
+                Label(
+                    "Couldn't refresh, so this is the last known status. \(refreshError)",
+                    systemImage: StatusLevel.attention.systemImage
+                )
+                .font(.callout)
+                .foregroundStyle(CompanionColor.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !summary.issues.isEmpty {
+                Divider()
+                ForEach(summary.issues) { issue in
+                    let isChanges = !summary.changes.isEmpty || summary.unnamedChangeCount > 0
+                    issueRow(issue, showsTitle: !summary.headlineStatesTheIssue)
+                    if isChanges, issue.id.hasSuffix("|changes") {
+                        changeList(summary)
+                    }
+                }
+                // The change list carries its own instruction.
+                if !summary.headlineStatesTheIssue,
+                    summary.issues.contains(where: { !$0.id.hasSuffix("|changes") }) {
+                    Text("Paste a fix prompt into Claude or Codex to get it sorted.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCardSurface(cornerRadius: 12)
+    }
+
+    /// Each waiting change, by name, with Hypervibe's reason for it.
+    private func changeList(_ summary: EnvironmentSummary) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(summary.changes.enumerated()), id: \.offset) { _, change in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: change.systemImage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(change.title)
+                            .font(.callout.weight(.medium))
+                        + Text("  \(change.kindTitle) on \(ProviderLogo.displayName(for: change.provider))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(change.reasons, id: \.self) { reason in
+                            Text(change.reasons.count > 1 ? "• \(reason)" : reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                        if !change.settings.isEmpty {
+                            Text("Settings: \(change.settings.joined(separator: ", "))")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            if summary.unnamedChangeCount > 0 {
+                Text(summary.changes.isEmpty
+                    ? "Hypervibe didn't list them here. The review prompt asks chat to explain each one."
+                    : "…and \(summary.unnamedChangeCount) more that chat can explain.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Paste the review prompt into Claude or Codex. Nothing changes until you approve it there.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, 22)
+    }
+
+    /// Shown before a project has anything to look at.
+    private var projectStatusCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 11) {
                 Image(systemName: status.level.systemImage)
@@ -65,46 +229,16 @@ struct ProjectDashboardView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    freshness
                 }
                 Spacer(minLength: 0)
-                if let url = status.liveURL {
-                    Link(destination: url) {
-                        Label("Open app", systemImage: "arrow.up.right")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Open \(url.absoluteString)")
-                    .clickTargetCursor()
-                }
             }
-
-            if status.issues.count > 1 || status.issues.first?.chatPrompt != nil {
-                Divider()
-                ForEach(status.issues) { issue in
-                    issueRow(issue, showsTitle: status.issues.count > 1)
-                }
-            } else if snapshot == nil, project.readiness == .uninitialized {
+            if snapshot == nil, project.readiness == .uninitialized {
                 copyPromptButton(id: "starter", prompt: ChatPrompts.starter, title: "Copy starter prompt")
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .companionCardSurface(cornerRadius: 12)
-        .padding(.horizontal, 12)
-    }
-
-    private var freshness: some View {
-        HStack(spacing: 5) {
-            if isRefreshing {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Checking now…")
-            } else if let snapshot {
-                Text("Checked \(snapshot.generatedAt.formatted(.relative(presentation: .named)))")
-            }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
     }
 
     private func issueRow(_ issue: StatusIssue, showsTitle: Bool) -> some View {
@@ -116,14 +250,18 @@ struct ProjectDashboardView: View {
                 Text(issue.title)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Paste this into Claude or Codex to get it fixed.")
+            } else if !issue.id.hasSuffix("|changes") {
+                Text("Paste this into Claude or Codex to get it sorted.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
             if let prompt = issue.chatPrompt {
-                copyPromptButton(id: issue.id, prompt: prompt, title: "Copy fix prompt")
+                copyPromptButton(
+                    id: issue.id,
+                    prompt: prompt,
+                    title: issue.id.hasSuffix("|changes") ? "Copy review prompt" : "Copy fix prompt"
+                )
             }
         }
     }
@@ -144,7 +282,380 @@ struct ProjectDashboardView: View {
         .clickTargetCursor()
     }
 
-    private func githubCard(_ github: GitHubInfrastructureSummary?) -> some View {
+    // MARK: What this environment is made of
+
+    private func resourcesCard(_ environment: EnvironmentSnapshot) -> some View {
+        let hasService = environment.resources.contains { $0.kind == .service }
+        let workers = environment.observation?.workers ?? []
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("What's in \(environment.name)")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                if hasService {
+                    Button {
+                        showVariables(environment: environment.name)
+                    } label: {
+                        Label("Variables", systemImage: "key")
+                    }
+                    .controlSize(.small)
+                    .help("See runtime variables and secrets, with values hidden")
+                    .clickTargetCursor()
+                }
+                if hasService, environment.isProductionTarget {
+                    Button {
+                        showProductionDeployment(environment: environment.name)
+                    } label: {
+                        Label("Deploy…", systemImage: "paperplane.fill")
+                    }
+                    .controlSize(.small)
+                    .help("Review and start a production deployment")
+                    .clickTargetCursor()
+                }
+            }
+            if environment.resources.isEmpty {
+                Text("Nothing is set up here yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(environment.resources) { resource in
+                resourceRow(resource, environment: environment)
+            }
+            if !workers.isEmpty {
+                Divider()
+                Text(environment.observation?.health == .stale || environment.observation?.health == .failed
+                    ? "Background workers, as last seen"
+                    : "Background workers")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                ForEach(workers) { worker in
+                    workerRow(worker)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCardSurface(cornerRadius: 12)
+    }
+
+    private func resourceRow(
+        _ resource: ResourceSummary,
+        environment: EnvironmentSnapshot
+    ) -> some View {
+        let service = resource.kind == .service
+            ? environment.observation?.service(named: resource.name)
+            : nil
+        let check = environment.publicEndpointHealth?.first { $0.service == resource.name }
+        return HStack(spacing: 9) {
+            Image(systemName: resource.kind.systemImage)
+                .frame(width: 18)
+                .foregroundStyle(.secondary)
+                .help(resource.kind.title)
+            Text(resource.name)
+                .lineLimit(1)
+            if check?.ok == false || service?.status == .failed {
+                Text(check?.ok == false ? "not responding" : "failed")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
+            } else if service?.status == .empty {
+                Text("not deployed")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 6)
+            if let url = service?.preferredURL, let host = url.host() {
+                Link(destination: url) {
+                    Text(host)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .help("Open \(url.absoluteString)")
+                .clickTargetCursor()
+            }
+            ProviderLogo(provider: resource.desiredProvider, size: 20)
+        }
+        .font(.callout)
+    }
+
+    private func workerRow(_ worker: WorkerObservation) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Image(systemName: "gearshape.2")
+                .frame(width: 18)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(worker.service)
+                    .font(.callout)
+                Text(worker.configurationSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let checkedAt = worker.lastWakeAt {
+                    Text("Wake-up check \(checkedAt.formatted(.relative(presentation: .named)))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 6)
+            if let activity = worker.activitySummary {
+                Text(activity)
+                    .font(.caption)
+                    .foregroundStyle(worker.needsAttention ? CompanionColor.warning : .secondary)
+            }
+        }
+    }
+
+    // MARK: Everything else, folded away
+
+    private func moreCard(
+        _ environment: EnvironmentSnapshot?,
+        snapshot: ProjectSnapshot
+    ) -> some View {
+        let runs = snapshot.recentRuns.filter {
+            environment == nil || $0.environment == nil || $0.environment == environment?.name
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            if let environment, let observation = environment.observation {
+                checkDetailsSection(environment, observation: observation)
+                Divider()
+            }
+            if !runs.isEmpty {
+                recentRunsSection(runs)
+                Divider()
+            }
+            connectionsSection
+            Divider()
+            githubSection(snapshot.github)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCardSurface(cornerRadius: 12)
+    }
+
+    /// The evidence behind the headline, for when someone wants to know how
+    /// Hypervibe knows.
+    private func checkDetailsSection(
+        _ environment: EnvironmentSnapshot,
+        observation: ObservationSummary
+    ) -> some View {
+        DisclosureGroup(isExpanded: $checkDetailsExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(environment.publicEndpointHealth ?? []) { check in
+                    Label(
+                        endpointHealthSummary(check),
+                        systemImage: check.ok ? "heart.fill" : "heart.slash.fill"
+                    )
+                    .foregroundStyle(check.ok ? CompanionColor.success : Color.red)
+                }
+                if let checkedAt = observation.latestSuccessfulAt {
+                    Label(
+                        "Cloud settings compared \(checkedAt.formatted(.relative(presentation: .named)))",
+                        systemImage: "clock"
+                    )
+                }
+                if !observation.blockedProviders.isEmpty {
+                    Label(
+                        "Needs access: \(observation.blockedProviders.joined(separator: ", "))",
+                        systemImage: "lock"
+                    )
+                    .foregroundStyle(CompanionColor.warning)
+                }
+                if observation.unmanagedCount > 0 {
+                    Label(
+                        "\(observation.unmanagedCount) found in your cloud account that Hypervibe didn't set up",
+                        systemImage: "questionmark.diamond"
+                    )
+                }
+                if let infrastructureStatus = observation.infrastructureStatus {
+                    Label(infrastructureStatus, systemImage: "server.rack")
+                    if observation.workers == nil {
+                        Text("Worker status not observed on this cloud.")
+                    } else if observation.workers?.isEmpty == true {
+                        Text("No background workers configured.")
+                    }
+                }
+                if let facts = observation.partialEvidence {
+                    Label("Partly checked", systemImage: "exclamationmark.magnifyingglass")
+                    ForEach(facts, id: \.self) { fact in
+                        Text(fact)
+                    }
+                }
+                Text("Spec revision \(environment.specRevision)")
+                    .foregroundStyle(.tertiary)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+        } label: {
+            HStack {
+                Text("How it was checked")
+                    .font(.headline)
+                Spacer()
+            }
+            .clickTargetCursor()
+        }
+    }
+
+    private func endpointHealthSummary(_ check: PublicEndpointHealth) -> String {
+        let status = check.status.map { "HTTP \($0)" } ?? (check.ok ? "responded" : "no response")
+        let checked = check.checkedAt.formatted(.relative(presentation: .named))
+        return "\(check.url.host() ?? check.service): \(status) in \(check.latencyMs) ms, \(checked)"
+    }
+
+    private func recentRunsSection(
+        _ runs: [RecentRunSummary]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $recentRunsExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(runs.prefix(5))) { run in
+                        HStack(spacing: 8) {
+                            Image(systemName: run.status.systemImage)
+                                .foregroundStyle(run.status.color)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(run.type)
+                                    .lineLimit(1)
+                                if let environment = run.environment {
+                                    Text(environment)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(run.status.title)
+                                if let startedAt = run.startedAt {
+                                    Text(startedAt, style: .relative)
+                                        .font(.caption2)
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                recentRunsLabel(runs)
+                    .clickTargetCursor()
+            }
+        }
+    }
+
+    private func recentRunsLabel(_ runs: [RecentRunSummary]) -> some View {
+        HStack(spacing: 6) {
+            Text("Recent activity")
+                .font(.headline)
+            Spacer()
+            if !recentRunsExpanded, let latest = runs.first {
+                Image(systemName: latest.status.systemImage)
+                    .font(.caption)
+                    .foregroundStyle(latest.status.color)
+                Text(latestRunSummary(latest))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text("\(runs.count)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func latestRunSummary(_ run: RecentRunSummary) -> String {
+        var parts = ["\(run.type) \(run.status.title.lowercased())"]
+        if let startedAt = run.startedAt {
+            parts.append(startedAt.formatted(.relative(presentation: .named)))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Only the accounts this project needs, and whether this Mac has each.
+    private var connectionsSection: some View {
+        let unsettled = connections.filter { $0.status != .verified }.count
+        return DisclosureGroup(isExpanded: $connectionsExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(connections) { need in
+                    Button {
+                        showConnections(provider: need.provider)
+                    } label: {
+                        connectionRow(need)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Manage this connection")
+                    .clickTargetCursor()
+                }
+                if connections.isEmpty {
+                    Text("This project doesn't need any accounts connected yet.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, 9)
+        } label: {
+            HStack {
+                Text("Connections")
+                    .font(.headline)
+                Spacer()
+                if !connections.isEmpty {
+                    Text(unsettled == 0
+                        ? "All \(connections.count) connected"
+                        : "\(unsettled) of \(connections.count) \(unsettled == 1 ? "needs" : "need") connecting")
+                        .font(.caption)
+                        .foregroundStyle(unsettled == 0 ? Color.secondary : CompanionColor.warning)
+                }
+                Button {
+                    showConnections()
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .help("Add a connection")
+            }
+            .clickTargetCursor()
+        }
+    }
+
+    private func connectionRow(_ need: ConnectionNeed) -> some View {
+        HStack(spacing: 9) {
+            ProviderLogo(provider: need.provider, size: 20)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(ProviderLogo.displayName(for: need.provider))
+                    .font(.callout)
+                    .lineLimit(1)
+                let detail = (need.purposes + [need.scope].compactMap { $0 }).joined(separator: " · ")
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 6)
+            Label(need.status.title, systemImage: need.status.systemImage)
+                .font(.caption)
+                .foregroundStyle(need.status.color)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func connectionPrompt(_ message: String, provider: String) -> some View {
+        HStack {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(CompanionColor.warning)
+            Spacer()
+            Button("Connection Options…") { showConnections(provider: provider) }
+                .controlSize(.small)
+                .clickTargetCursor()
+        }
+    }
+
+    private func githubSection(_ github: GitHubInfrastructureSummary?) -> some View {
         let githubConnected = connections.contains { $0.provider == "github" && $0.status == .verified }
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -203,7 +714,7 @@ struct ProjectDashboardView: View {
                 .padding(.top, 9)
             } label: {
                 HStack {
-                    Label("GitHub", systemImage: "point.3.connected.trianglepath.dotted")
+                    Text("GitHub automation")
                         .font(.headline)
                     Spacer()
                     if github != nil {
@@ -211,7 +722,7 @@ struct ProjectDashboardView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Optional")
+                        Text("Not set up")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -219,90 +730,8 @@ struct ProjectDashboardView: View {
                 .clickTargetCursor()
             }
         }
-        .padding(12)
-        .companionCardSurface(cornerRadius: 12)
-        .padding(.horizontal, 12)
     }
 
-    private func connectionPrompt(_ message: String, provider: String) -> some View {
-        HStack {
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(CompanionColor.warning)
-            Spacer()
-            Button("Connection Options…") { showConnections(provider: provider) }
-                .controlSize(.small)
-                .clickTargetCursor()
-        }
-    }
-
-    private var connectionGrid: some View {
-        let groups = Dictionary(grouping: connections, by: \.provider)
-            .values
-            .sorted {
-                ($0.first?.provider ?? "")
-                    .localizedCaseInsensitiveCompare($1.first?.provider ?? "")
-                    == .orderedAscending
-            }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            DisclosureGroup(isExpanded: $connectionsExpanded) {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 8),
-                        GridItem(.flexible(), spacing: 8),
-                    ],
-                    spacing: 8
-                ) {
-                    ForEach(groups, id: \.first?.provider) { group in
-                        Button {
-                            showConnections(provider: group.first?.provider)
-                        } label: {
-                            ConnectionCard(connections: group)
-                        }
-                        .buttonStyle(.plain)
-                        .clickTargetCursor()
-                    }
-                }
-                .padding(.top, 9)
-                if connections.isEmpty {
-                    HStack {
-                        Text("No provider connections on this Mac. Add credentials you control, or use chat to prepare an owner handoff.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Add Connection…") {
-                            showConnections()
-                        }
-                        .clickTargetCursor()
-                    }
-                    .padding(.top, 8)
-                }
-            } label: {
-                HStack {
-                    Text("Connections")
-                        .font(.headline)
-                    Spacer()
-                    if !connections.isEmpty {
-                        Text("\(connections.filter { $0.status == .verified }.count) verified")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button {
-                        showConnections()
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Add provider connection")
-                }
-                .clickTargetCursor()
-            }
-        }
-        .padding(12)
-        .companionCardSurface(cornerRadius: 12)
-        .padding(.horizontal, 12)
-    }
 
     private func showConnections(provider: String? = nil) {
         let menuPanel = NSApplication.shared.keyWindow
@@ -311,199 +740,6 @@ struct ProjectDashboardView: View {
             value: ConnectionWindowRoute(projectID: project.id, provider: provider)
         )
         menuPanel?.orderOut(nil)
-    }
-
-    private func environmentCard(
-        _ environment: EnvironmentSnapshot,
-        status: EnvironmentStatus,
-        isOnlyEnvironment: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            DisclosureGroup(
-                isExpanded: environmentExpansion(
-                    environment.name,
-                    // Healthy extra environments start folded so the ones
-                    // that matter fit without scrolling.
-                    default: isOnlyEnvironment
-                        || environment.isPrimary
-                        || environment.isProductionTarget
-                        || status.level >= .attention
-                )
-            ) {
-                VStack(alignment: .leading, spacing: 9) {
-                    if let observation = environment.observation {
-                        HStack(spacing: 12) {
-                            if let checkedAt = observation.latestSuccessfulAt {
-                                Label(
-                                    "checked \(checkedAt.formatted(.relative(presentation: .named)))",
-                                    systemImage: "clock"
-                                )
-                                .help("Last successful observation of this environment")
-                            }
-                            if observation.driftCount > 0 {
-                                Label(
-                                    "\(observation.driftCount) \(observation.driftCount == 1 ? "change" : "changes") waiting",
-                                    systemImage: "arrow.triangle.2.circlepath"
-                                )
-                                .foregroundStyle(CompanionColor.warning)
-                                .help(driftSummary(observation))
-                            }
-                            if observation.unmanagedCount > 0 {
-                                Label(
-                                    "\(observation.unmanagedCount) unmanaged",
-                                    systemImage: "questionmark.diamond"
-                                )
-                                .help("Found in your cloud account but not set up by Hypervibe")
-                            }
-                            Spacer()
-                            if environment.resources.contains(where: { $0.kind == .service }) {
-                                Button {
-                                    showVariables(environment: environment.name)
-                                } label: {
-                                    Label("Variables", systemImage: "key")
-                                }
-                                .buttonStyle(.borderless)
-                                .help("Manage runtime variables and secrets")
-                                .clickTargetCursor()
-                            }
-                            if environment.isProductionTarget,
-                                environment.resources.contains(where: { $0.kind == .service }) {
-                                Button {
-                                    showProductionDeployment(environment: environment.name)
-                                } label: {
-                                    Label("Deploy…", systemImage: "paperplane.fill")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .help("Review and start a production deployment")
-                                .clickTargetCursor()
-                            }
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                        if let facts = observation.partialEvidence {
-                            Label("Partly checked", systemImage: "exclamationmark.magnifyingglass")
-                                .font(.caption.weight(.medium))
-                            ForEach(facts, id: \.self) { fact in
-                                Text(fact)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-
-                        if let infrastructureStatus = observation.infrastructureStatus {
-                            Label("OpenTofu", systemImage: "server.rack")
-                                .font(.caption.weight(.medium))
-                            Text(infrastructureStatus)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                            if let workers = observation.workers {
-                                if workers.isEmpty {
-                                    Text("No background workers configured.")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                } else {
-                                    Text(observation.health == .stale || observation.health == .failed ? "Last saved worker status" : "Worker status")
-                                        .font(.caption.weight(.medium))
-                                    ForEach(workers) { worker in
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(worker.service).font(.caption.weight(.medium))
-                                            Text(worker.configurationSummary)
-                                                .font(.caption).foregroundStyle(.secondary)
-                                            if let activity = worker.activitySummary {
-                                                Text(activity).font(.caption)
-                                                    .foregroundStyle(worker.needsAttention ? CompanionColor.warning : .secondary)
-                                            }
-                                            if let checkedAt = worker.lastWakeAt {
-                                                Text("Wake-up check \(checkedAt.formatted(.relative(presentation: .named)))")
-                                                    .font(.caption).foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text("Worker status not observed on this cloud.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-
-                        if let checks = environment.publicEndpointHealth,
-                            !checks.isEmpty {
-                            let failed = checks.filter { !$0.ok }
-                            Label(
-                                failed.isEmpty
-                                    ? (checks.count == 1 ? "App address responded" : "\(checks.count) app addresses responded")
-                                    : (failed.count == 1 ? "App address is not responding" : "\(failed.count) app addresses are not responding"),
-                                systemImage: failed.isEmpty
-                                    ? "heart.fill"
-                                    : "heart.slash.fill"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(
-                                failed.isEmpty ? CompanionColor.success : Color.red
-                            )
-                            .help(endpointHealthSummary(checks))
-                        }
-
-                        if !observation.blockedProviders.isEmpty {
-                            Text("Needs access: \(observation.blockedProviders.joined(separator: ", "))")
-                                .font(.caption)
-                                .foregroundStyle(CompanionColor.warning)
-                        }
-                    }
-
-                    Divider()
-
-                    ForEach(environment.resources) { resource in
-                        resourceRow(resource, observation: environment.observation)
-                    }
-                }
-                .padding(.top, 8)
-            } label: {
-                environmentHeader(environment, status: status)
-                    .clickTargetCursor()
-            }
-        }
-        .padding(12)
-        .companionCardSurface(cornerRadius: 12)
-        .padding(.horizontal, 12)
-    }
-
-    private func environmentHeader(
-        _ environment: EnvironmentSnapshot,
-        status: EnvironmentStatus
-    ) -> some View {
-        HStack {
-            Image(systemName: status.level.systemImage)
-                .foregroundStyle(status.level.color)
-            Text(environment.name)
-                .font(.headline)
-            Spacer()
-            Text(status.label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(status.level.color)
-        }
-        .help("Spec revision \(environment.specRevision)")
-    }
-
-    private func driftSummary(_ observation: ObservationSummary) -> String {
-        let drifted = observation.driftedResources ?? []
-        guard !drifted.isEmpty else {
-            return "Ask chat to review and apply these changes."
-        }
-        return drifted
-            .map { "\($0.name): \($0.actionType) pending on \($0.provider)" }
-            .joined(separator: "\n")
-    }
-
-    private func endpointHealthSummary(_ checks: [PublicEndpointHealth]) -> String {
-        checks.map { check in
-            let status = check.status.map(String.init) ?? (check.ok ? "healthy" : "failed")
-            let checked = check.checkedAt.formatted(.relative(presentation: .named))
-            return "\(check.service): \(status) · \(check.latencyMs) ms · checked \(checked) · \(check.url.host() ?? check.url.absoluteString)"
-        }.joined(separator: "\n")
     }
 
     private func showVariables(environment: String, service: String? = nil) {
@@ -530,143 +766,6 @@ struct ProjectDashboardView: View {
         )
         menuPanel?.orderOut(nil)
     }
-
-    private func environmentExpansion(
-        _ environment: String,
-        default defaultValue: Bool
-    ) -> Binding<Bool> {
-        let key = "\(project.id.uuidString):\(environment)"
-        return Binding(
-            get: { expandedEnvironments[key] ?? defaultValue },
-            set: { expandedEnvironments[key] = $0 }
-        )
-    }
-
-    private func resourceRow(
-        _ resource: ResourceSummary,
-        observation: ObservationSummary?
-    ) -> some View {
-        let service = resource.kind == .service
-            ? observation?.service(named: resource.name)
-            : nil
-        let drift = observation?.driftedResource(matching: resource)
-        return HStack(alignment: .top, spacing: 9) {
-            Image(systemName: resource.kind.systemImage)
-                .frame(width: 18)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(resource.name)
-                        .lineLimit(1)
-                    if let drift {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.caption2)
-                            .foregroundStyle(CompanionColor.warning)
-                            .help("\(drift.actionType) pending on \(drift.provider)")
-                    }
-                    if service?.status == .failed {
-                        Text("failed")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.red)
-                    } else if service?.status == .empty {
-                        Text("not deployed")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if !resource.relationships.isEmpty {
-                    Text(resource.relationships.map(\.displayText).joined(separator: " · "))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-                if let url = service?.preferredURL, let host = url.host() {
-                    Link(destination: url) {
-                        Text(host)
-                            .font(.caption2)
-                            .lineLimit(1)
-                    }
-                    .help("Open \(url.absoluteString)")
-                    .clickTargetCursor()
-                }
-            }
-            Spacer()
-            ProviderLogo(provider: resource.desiredProvider)
-        }
-        .font(.callout)
-    }
-
-    private func recentRuns(
-        _ runs: [RecentRunSummary]
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            DisclosureGroup(isExpanded: $recentRunsExpanded) {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(runs.prefix(5))) { run in
-                        HStack(spacing: 8) {
-                            Image(systemName: run.status.systemImage)
-                                .foregroundStyle(run.status.color)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(run.type)
-                                    .lineLimit(1)
-                                if let environment = run.environment {
-                                    Text(environment)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 1) {
-                                Text(run.status.title)
-                                if let startedAt = run.startedAt {
-                                    Text(startedAt, style: .relative)
-                                        .font(.caption2)
-                                }
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.top, 8)
-            } label: {
-                recentRunsLabel(runs)
-                    .clickTargetCursor()
-            }
-        }
-        .padding(12)
-        .companionCardSurface(cornerRadius: 12)
-        .padding(.horizontal, 12)
-    }
-
-    private func recentRunsLabel(_ runs: [RecentRunSummary]) -> some View {
-        HStack(spacing: 6) {
-            Text("Recent activity")
-                .font(.headline)
-            Spacer()
-            if !recentRunsExpanded, let latest = runs.first {
-                Image(systemName: latest.status.systemImage)
-                    .font(.caption)
-                    .foregroundStyle(latest.status.color)
-                Text(latestRunSummary(latest))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                Text("\(runs.count)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func latestRunSummary(_ run: RecentRunSummary) -> String {
-        var parts = ["\(run.type) \(run.status.title.lowercased())"]
-        if let startedAt = run.startedAt {
-            parts.append(startedAt.formatted(.relative(presentation: .named)))
-        }
-        return parts.joined(separator: " · ")
-    }
 }
 
 extension StatusLevel {
@@ -690,7 +789,66 @@ extension StatusLevel {
     }
 }
 
+private extension ConnectionNeed.Status {
+    var title: String {
+        switch self {
+        case .verified: "Connected"
+        case .unverified: "Needs checking"
+        case .missing: "Not connected"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .verified: "checkmark.circle.fill"
+        case .unverified: "questionmark.circle"
+        case .missing: "exclamationmark.triangle.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .verified: CompanionColor.success
+        case .unverified, .missing: CompanionColor.warning
+        }
+    }
+}
+
+private extension WaitingChange {
+    /// The kind of thing, in the words the rest of the screen uses.
+    var kindTitle: String {
+        switch kind {
+        case "storage": "file storage"
+        case "ci": "automatic deploys"
+        case "ios": "iPhone app"
+        case "repo": "repository"
+        case "payment": "payments"
+        default: kind.replacingOccurrences(of: "-", with: " ")
+        }
+    }
+
+    var systemImage: String {
+        switch actionType {
+        case "create": "plus.circle"
+        case "destroy": "minus.circle"
+        default: "arrow.triangle.2.circlepath"
+        }
+    }
+}
+
 private extension ResourceKind {
+    var title: String {
+        switch self {
+        case .service: "Service"
+        case .database: "Database"
+        case .storage: "File storage"
+        case .domain: "Domain"
+        case .queue: "Queue"
+        case .ci: "Automatic checks and deploys"
+        case .ios: "iPhone app"
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .service: "shippingbox"
@@ -700,20 +858,6 @@ private extension ResourceKind {
         case .queue: "tray.2"
         case .ci: "arrow.triangle.branch"
         case .ios: "apps.iphone"
-        }
-    }
-}
-
-private extension ResourceRelationship {
-    var displayText: String {
-        let target = targetResourceID
-            .split(separator: ":", maxSplits: 1)
-            .last
-            .map(String.init) ?? targetResourceID
-        return switch kind {
-        case .uses: "uses \(target)"
-        case .injectsInto: "injects into \(target)"
-        case .dependsOn: "depends on \(target)"
         }
     }
 }
