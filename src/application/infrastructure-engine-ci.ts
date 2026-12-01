@@ -104,6 +104,12 @@ function plain(label: string, value: string): string {
   return value;
 }
 
+/** Final shell invocation in each managed Cloud Run workload release step, also read during rollback. */
+export function cloudRunReleaseInvocation(service: ReleaseWorkflowInput['services'][number]): string {
+  const id = service.name.replace(/[^A-Za-z0-9_]/g, '_');
+  return `node release.mjs ${service.resource} ${service.image}@\${{ steps.build_${id}.outputs.digest }} ${service.healthPath ? `'${service.healthPath}'` : '""'} ${service.kind ?? 'services'}${service.kind === 'jobs' ? '' : ` "${Buffer.from(service.startCommand?.trim() ?? '').toString('base64')}"`}`;
+}
+
 export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   plain('environment name', input.environmentName); plain('Google Cloud project', input.gcpProjectId); plain('region', input.region);
   plain('identity provider', input.provider); plain('release identity', input.releaseIdentity);
@@ -187,17 +193,16 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     );
   }
   for (const service of input.services) {
-    const id = stepId(service.name);
     lines.push(
       ...verifySource(`Recheck production branch before releasing ${service.name}`),
       `      - name: Release ${service.name}`,
-      `        id: release_${id}`,
+      `        id: release_${stepId(service.name)}`,
       '        env:',
       ...(service.strictHealth ? ["          HYPERVIBE_HEALTH_STRICT: '1'"] : []),
       '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
       '        run: |',
       ...script,
-      `          node release.mjs ${service.resource} ${service.image}@\${{ steps.build_${id}.outputs.digest }} ${service.healthPath ? `'${service.healthPath}'` : '""'} ${service.kind ?? 'services'}${service.kind === 'jobs' ? '' : ` "${Buffer.from(service.startCommand?.trim() ?? '').toString('base64')}"`}`,
+      `          ${cloudRunReleaseInvocation(service)}`,
     );
   }
   const evidence = input.services.map(service => ({

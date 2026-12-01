@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
@@ -21,7 +23,9 @@ import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
-import { resolveDnsConnection } from '../adapters/dns-observation/connections.js';
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
+import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
+import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { applyDnsPlan } from './dns-hosting.js';
 import { grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
@@ -33,6 +37,7 @@ import { resolveAwsEngineContext } from './infrastructure-engine-aws.js';
 import { resolveAzureConnection } from './infrastructure-engine-azure.js';
 import { awsAccessCurrent } from '../adapters/providers/aws/aws-setup.client.js';
 import { azureCiSetupReady, azureMonitoringSetupReady } from '../adapters/providers/azure/azure-setup.client.js';
+import { cloudDomainProblem } from './cloud-domain.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
@@ -55,7 +60,10 @@ import {
   engineGcpAdapter,
   type EngineBinding,
   type EngineReleaseResult,
+  type DomainReadiness,
 } from './infrastructure-engine.js';
+
+type LaunchWorkflow = { path: string; changed: boolean; branch: string; filesToCommit?: string[] };
 
 /**
  * One guided path from a desired spec to a working app on an OpenTofu-managed
@@ -68,16 +76,17 @@ export type LaunchResult =
   | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[] }
   | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
-  | { status: 'needs_connection'; provider: string; url?: string; message: string }
+  | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string }
+  | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; provider?: string; message: string }
   | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[]; costReview?: EnvironmentCostReview }
     & ReturnType<typeof accessChangesForApproval>
   | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
   /** Returned only when a caller asked to stop after a phase (for example migration). */
-  | { status: 'ready'; phase: 'prepare' | 'infrastructure'; infrastructureRounds: number }
+  | { status: 'ready'; phase: 'prepare' | 'infrastructure'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[] }
   | { status: 'pending'; message: string; receipts: ActionReceipt[]; planId?: string; htmlPath?: string; confirmActions?: string[] }
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
-      ciWorkflow?: { path: string; changed: boolean; branch: string } };
+      ciWorkflow?: LaunchWorkflow };
 
 export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
@@ -161,6 +170,19 @@ async function runLaunch(ctx: CommandContext, params: {
     catch (error) { return { status: 'blocked', message: error instanceof Error ? error.message : 'CI release intent is invalid.' }; }
   }
 
+  const routes = environmentDomains(environmentSpec);
+  const registrationDomain = environmentSpec.domainRegistration?.register && routes[0]?.domain;
+  const missingDns = routes.find(route => !route.dns && route.domain !== registrationDomain);
+  if (missingDns) {
+    const hostname = missingDns.domain;
+    const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
+    const found = await discoverDnsZone(ctx, hostname, repository ?? undefined);
+    return { status: 'needs_dns', hostname, ...('dns' in found
+      ? { dns: found.dns, message: `The connected DNS zone matches the public delegation for ${hostname}. Save this zone for that hostname and continue launch.` }
+      : found) };
+  }
+  const domainProblem = cloudDomainProblem(environmentSpec);
+  if (domainProblem) return { status: 'blocked', message: domainProblem };
   const validation = firstProviderSpecValidationFailure(params.spec, params.environmentName);
   if (validation) return { status: 'blocked', message: validation.message, details: validation.details };
 
@@ -200,6 +222,10 @@ async function runLaunch(ctx: CommandContext, params: {
     : environmentSpec.hosting.provider === 'aws' ? await prepareAwsLaunch(ctx, params, approvedAccess)
       : await prepareGcpLaunch(ctx, params, environmentSpec, approvedAccess, resourceAccess);
   if (prepared) return prepared;
+  if (cloud) {
+    const dnsAccess = await prepareLaunchDns(ctx, params, environmentSpec);
+    if (dnsAccess) return dnsAccess;
+  }
 
   if (params.stopAfter === 'prepare') return { status: 'ready', phase: 'prepare', infrastructureRounds: 0 };
 
@@ -212,7 +238,8 @@ async function runLaunch(ctx: CommandContext, params: {
 
   // 2. Infrastructure, in as many reviewed rounds as staging requires.
   let rounds = 0;
-  const pendingCertificates = new Set<string>();
+  let certificateAttemptPending = false;
+  let readiness: DomainReadiness[] = [];
   const limit = 6 + 2 * (environmentSpec.domains?.length ?? 0);
   for (; rounds < limit; rounds++) {
     const usingReviewedPlan = reviewedPlan !== undefined;
@@ -229,13 +256,19 @@ async function runLaunch(ctx: CommandContext, params: {
       if (collected.status !== 'collected') return collected;
       planned = await planInfrastructureEngine(ctx, params);
     }
-    if ('blocked' in planned) return { status: 'blocked', message: planned.blocked.join('\n') };
-    const pending = planned.actions.filter((action) => action.type !== 'noop');
-    const onlyCertificate = pending.length > 0 && pending.every((action) => action.metadata?.operation === 'gcpDomainReady');
-    if (!pending.length) { pendingCertificates.clear(); break; }
-    if (onlyCertificate && pendingCertificates.size) {
-      pendingCertificates.clear();
-      for (const action of pending) pendingCertificates.add(String(action.metadata?.domain));
+    if ('blocked' in planned) {
+      const hostname = planned.suggestedDnsHostname ?? environmentSpec.domain;
+      if (planned.suggestedDns && hostname) return { status: 'needs_dns', hostname,
+        dns: planned.suggestedDns, message: planned.blocked.join(' ') };
+      return { status: 'blocked', message: planned.blocked.join('\n') };
+    }
+    const pending = planned.actions.filter(action => action.type !== 'noop');
+    const onlyCertificate = pending.length > 0 && pending.every(action => action.metadata?.operation === 'gcpDomainReady');
+    if (!pending.length || (onlyCertificate && certificateAttemptPending)) {
+      // A saved no-change plan carries no fresh evidence about the public hostname.
+      if (usingReviewedPlan && routes.length && !pending.length) continue;
+      const observed = planned.customDomains ?? (planned.customDomain ? [planned.customDomain] : []);
+      readiness = routes.map(({ domain }) => observed.find(item => item.name === domain) ?? { name: domain, status: 'pending' });
       break;
     }
     const tokens = planned.actions.filter((action) => planned.confirmActions.includes(action.id)).map(approvalToken);
@@ -277,12 +310,14 @@ async function runLaunch(ctx: CommandContext, params: {
     if (stillPending.some((receipt) => !receipt.actionId.startsWith('domain-ready:'))) {
       return { status: 'pending', planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId), confirmActions: tokens, message: 'Some changes are still settling. Continue with this same planId and its approved confirmActions.', receipts };
     }
-    pendingCertificates.clear();
-    for (const receipt of stillPending) pendingCertificates.add(receipt.actionId.slice('domain-ready:'.length));
+    certificateAttemptPending = stillPending.length > 0;
   }
 
   if (rounds === limit) return { status: 'blocked', message: 'Further infrastructure stages remain unverified. Run hv_launch again to review the next stage.' };
-  if (params.stopAfter === 'infrastructure') return { status: 'ready', phase: 'infrastructure', infrastructureRounds: rounds };
+  if (params.stopAfter === 'infrastructure') {
+    return { status: 'ready', phase: 'infrastructure', infrastructureRounds: rounds,
+      ...(readiness.length && { customDomains: readiness }), ...(environmentSpec.domain && readiness[0] && { customDomain: readiness[0] }) };
+  }
 
   // 3. Release the current code and verify it.
   const released = await releaseEngineServices(ctx, {
@@ -300,20 +335,25 @@ async function runLaunch(ctx: CommandContext, params: {
   const urls: Record<string, string> = Object.fromEntries(released.results.filter((r) => r.url).map((r) => [r.service, r.url!]));
 
   // 4. Keyless CI releases on push, when the spec asks for branch deploys.
-  let ciWorkflow: { path: string; changed: boolean; branch: string } | undefined;
+  let ciWorkflow: LaunchWorkflow | undefined;
   if (environmentSpec.deploy?.strategy === 'branch') {
     const ci = await ensureCiRelease(ctx, params);
     if ('status' in ci) return ci;
-    ciWorkflow = ci;
+    // Record the file as written, so rollback still recognizes it after the template changes.
+    const launched = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+    const record = launched && releaseWorkflowRecord(launched.platformBindings, fs.readFileSync(ci.path, 'utf8'));
+    if (record) ctx.repos.environments.updatePlatformBindings(launched.id, record);
+    const filesToCommit = ci.changed ? [ci.path] : [];
+    if (record) filesToCommit.push('.hypervibe/bindings.json');
+    ciWorkflow = { ...ci, ...(filesToCommit.length && { filesToCommit }) };
   }
-  const domains = environmentDomains(environmentSpec).map(({ domain }) => ({ name: domain,
-    status: pendingCertificates.has(domain) ? 'certificate_pending' as const : 'serving' as const }));
+  const domains = readiness.map(({ name, status }) => ({ name, status: status === 'serving' ? 'serving' as const : 'certificate_pending' as const }));
   const primary = environmentSpec.domain ? domains[0] : undefined;
   const publicService = desiredDomainServiceName(environmentSpec);
   const serviceUrl = publicService && urls[publicService];
-  if (primary?.status === 'serving') urls.custom = `https://${primary.name}`;
+  if (primary?.status === 'serving' && !Object.hasOwn(environmentSpec.services, 'custom')) urls.custom = `https://${primary.name}`;
   const edge = environmentSpec.edgeDomain ? await publicEdgeStatus(ctx, params) : undefined;
-  if (edge?.state === 'serving') urls.edge = edge.publicUrl;
+  if (edge?.state === 'serving' && !Object.hasOwn(environmentSpec.services, 'edge')) urls.edge = edge.publicUrl;
   const primaryUrl = edge?.state === 'serving' ? edge.publicUrl : primary?.status === 'serving' ? `https://${primary.name}` : serviceUrl;
   return {
     status: 'live',
@@ -324,6 +364,24 @@ async function runLaunch(ctx: CommandContext, params: {
     infrastructureRounds: rounds,
     ...(ciWorkflow ? { ciWorkflow } : {}),
   };
+}
+
+async function prepareLaunchDns(ctx: CommandContext, params: Parameters<typeof runLaunch>[1], environmentSpec: EnvironmentSpec): Promise<LaunchResult | undefined> {
+  // DNS access is scoped independently from the hosting project.
+  for (const { domain: domainName, dns } of environmentDomains(environmentSpec)) {
+    if (!dns) return { status: 'blocked', message: 'Set environment.dns to the exact DNS provider and zone for this domain. Hosting does not select DNS.' };
+    const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
+    const connection = await resolveDnsConnection({ context: ctx, zone: dnsZoneIdentity(dns),
+      connectionScope: dns.connectionScope, scopeHints: [repository, domainName, dns.zone.name].filter((value): value is string => Boolean(value)) });
+    if ('blocked' in connection) {
+      if (dns.provider !== 'cloudflare') return { status: 'needs_connection', provider: DNS_CONNECTION_PROVIDERS[dns.provider][0]!, dnsZone: dns.zone.name, message: connection.blocked };
+      const connected = await connectCloudflareInBrowser({ domain: domainName, waitMs: 3 * 60 * 1000, context: {
+        project: params.project.name, ...(repository ? { repository } : {}), environment: params.environmentName,
+        purpose: `serve the ${params.environmentName} environment at ${domainName}`,
+      } });
+      if (connected.status !== 'connected') return { status: 'needs_connection', provider: 'cloudflare', dnsZone: dns.zone.name, ...(connected.url ? { url: connected.url } : {}), message: connected.message };
+    }
+  }
 }
 
 /** Google Cloud project, region, DNS and add-on access. Returns a stop point, or undefined once everything is in place. */
@@ -400,21 +458,8 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       access: `Prepare build resources in ${region} using this saved OpenTofu plan. Shared resources in other regions are retained.`, grants: prepared };
   }
 
-  // DNS access is scoped independently from the hosting project.
-  for (const { domain: domainName, dns } of environmentDomains(environmentSpec)) {
-    if (!dns) return { status: 'blocked', message: 'Set environment.dns to the exact DNS provider and zone for this domain. Hosting does not select DNS.' };
-    const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
-    const connection = await resolveDnsConnection({ context: ctx, zone: dnsZoneIdentity(dns),
-      connectionScope: dns.connectionScope, scopeHints: [repository, domainName, dns.zone.name].filter((value): value is string => Boolean(value)) });
-    if ('blocked' in connection) {
-      if (dns.provider !== 'cloudflare') return { status: 'needs_connection', provider: dns.provider, message: connection.blocked };
-      const connected = await connectCloudflareInBrowser({ domain: domainName, waitMs: 3 * 60 * 1000, context: {
-        project: params.project.name, ...(repository ? { repository } : {}), environment: params.environmentName,
-        purpose: `serve the ${params.environmentName} environment at ${domainName}`,
-      } });
-      if (connected.status !== 'connected') return { status: 'needs_connection', provider: 'cloudflare', ...(connected.url ? { url: connected.url } : {}), message: connected.message };
-    }
-  }
+  const dnsAccess = await prepareLaunchDns(ctx, params, environmentSpec);
+  if (dnsAccess) return dnsAccess;
 
   // Refused before any access is requested: a grant must never be approved for something the plan will then turn down.
   const sharedDatabaseProblems = sharedDatabaseSpecProblems(params.spec, params.environmentName);
@@ -479,8 +524,9 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   if (!('blocked' in existing)) {
     const env = params.spec.environments[params.environmentName];
     const observation = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
-    if (!observation && !env?.spendWarning) return undefined;
-    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, observation, Boolean(env?.spendWarning));
+    const customDomains = !!env && environmentDomains(env).length > 0;
+    if (!observation && !env?.spendWarning && !customDomains) return undefined;
+    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, observation, Boolean(env?.spendWarning), customDomains);
     if (readiness === 'current') return undefined;
     if (typeof readiness === 'object') return { status: 'blocked', message: readiness.unknown };
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };
@@ -566,7 +612,7 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
   });
 }
 
-async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<{ path: string; changed: boolean; branch: string } | LaunchResult> {
+async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<LaunchWorkflow | LaunchResult> {
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
   if (!repository) return { status: 'blocked', message: 'CI releases need this project on GitHub (set gitRemoteUrl with hv_spec).' };
   if (!params.sourceDirectory) return { status: 'blocked', message: 'CI releases need the local repository so Hypervibe can add the workflow file.' };

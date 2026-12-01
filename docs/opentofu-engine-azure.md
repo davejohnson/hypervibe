@@ -37,10 +37,11 @@ environments, dedicated database servers or subsequent revisions.
 | Removing the project's setup (`hv_connections provider="azure" action="remove-project"`) | Built 2026-11-22; offline tests against Microsoft's documented responses only. No call has been made to Azure or Microsoft Graph, so no live result exists. See [Removing the setup](#removing-the-setup) |
 | `hv_launch` for testing environments (sign-in, subscription choice, one reviewed plan, health check) | Built; verified live: from no environment to a healthy app in one approval and one plan round, existing access reused without a sign-in, database, secret, storage and worker (jobs done 1.5 s and 1.7 s after due) working, empty plan after, then torn down cleanly |
 | CI releases | Implemented with a dedicated environment registry; offline verification, live unverified; see [branch releases](engine-ci-releases.md) |
+| Custom hostnames on public web services | Apex and subdomain hostnames can share a service or select different services. Route selection and ingress preservation have offline coverage. Live issuance and routing remain unverified. |
 | Dedicated private PostgreSQL, always-on web services and explicit workload sizes | Implemented and checked offline. Live validation pending. |
-| `hv_migrate`, custom hosting domains | Not built |
+| `hv_migrate` | Not built |
 
-The Azure planner reports unsupported Redis, queues and custom hosting domains.
+The Azure planner reports unsupported Redis and queues.
 Databases that use the same server must agree on its PostgreSQL version.
 [Azure planner](../src/application/infrastructure-engine-azure.ts)
 
@@ -483,13 +484,25 @@ preview warns that all of them go with it.
 - OpenTofu 1.13.9 supports the ephemeral resources and write-only attributes the
   database uses.
 
+## Custom HTTPS for a testing environment
+
+Set the primary hostname in `domain` and its public DNS zone in `dns`. When an environment has multiple public web services, select the primary service with `domainService`. Add aliases or independently routed hostnames to `domains`. Each entry has a `domain`, its own `dns` selection and an optional `service` that defaults to the primary service. For example, the apex and `www` can share the site while `api` targets a separate public Container App. The launch workflow can discover an accessible zone for each hostname.
+
+Azure requires an ASUID TXT proof and a DNS-only traffic record for each hostname. A subdomain points directly to its app through a CNAME. A zone apex points to the Container Apps environment's public IPv4 address through an A record. Existing CAA restrictions must allow DigiCert. [Azure DNS and certificate requirements](https://learn.microsoft.com/en-us/azure/container-apps/custom-domains-managed-certificates)
+
+Once public DNS reflects the reviewed records, successive saved plans attach the hostname, request its free managed certificate and bind the certificate to the selected app. HTTPS can be unavailable during issuance. Hypervibe checks each binding, public route and selected service's HTTPS health path before reporting that hostname as serving. Retirement removes the hostname's owned DNS records, detaches the hostname and then deletes its certificate.
+
+Azure replaces the app's complete hostname list when applying a TLS binding. Hypervibe carries forward sibling hostnames and certificates verified against their saved state and checks the list again at apply. An unowned hostname or certificate on that app blocks the change. [Azure Container Apps update API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/container-apps/update?view=rest-resource-manager-containerapps-2025-01-01)
+
+Each hostname uses a dedicated partition in the environment's selected state location. Existing apps keep their original hostname partition and certificate IDs. The private engine uses AzureRM 5.11.0 for hostnames and managed certificates and AzAPI 2.13.0 for TLS binding, through the scoped deployment identity. [AzureRM hostname resource](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.11.0/internal/services/containerapps/container_app_custom_domain_resource.go)
+
 ## Evidence boundaries and implementation gaps
 
 The testing demo's sign-in, setup, plan/apply, deployment and teardown are recorded
 above. That run does not prove the complete
 [common user journey](development/user-journey.md).
 
-`hv_migrate` and custom hosting domains remain unavailable. Dedicated servers, mixed-placement teardown and explicit web replica and compute settings have offline coverage. Live evidence is still
+`hv_migrate` remains unavailable. Dedicated servers, mixed-placement teardown and explicit web replica and compute settings have offline coverage. Live evidence is still
 missing here for outside-key collection and more than one testing environment
 sharing resources. BuildKit-dependent repository Dockerfiles now have an implemented
 multi-step task path; live execution remains unverified.

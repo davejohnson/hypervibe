@@ -74,7 +74,9 @@
     "prepublishOnly": "npm run build && npm run prepublish-check"
   },
   "dependencies": {
+    "@aws-sdk/client-acm": "3.1167.0",
     "@aws-sdk/client-budgets": "^3.1167.0",
+    "@aws-sdk/client-cloudfront": "3.1167.0",
     "@aws-sdk/client-cloudwatch-logs": "^3.1167.0",
     "@aws-sdk/client-codebuild": "^3.1106.0",
     "@aws-sdk/client-cost-explorer": "^3.1167.0",

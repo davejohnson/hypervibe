@@ -31,6 +31,13 @@ and HTTPS responses outside 2xx remaining pending. Readiness is bounded to one
 mapping observation and one HTTPS request per call, rather than holding apply
 open for certificate issuance.
 
+The staging tests exercise two public services with separate hostnames, health
+paths and certificate states. They inspect the generated Cloud Run mapping
+targets and the saved DNS source for an alias that retains its original engine
+address. Removal checks the retired mapping against its own native identity and
+retains a shared base-domain proof while a sibling still needs it. A saved
+readiness action rejects a changed service binding or a replaced mapping.
+
 These synthetic contracts do not establish live token permissions, registrar
 delegation, DNS propagation, or certificate issuance. A missing `items` field in
 the ownership inventory remains unknown; no live empty-account response has been

@@ -1,27 +1,29 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { dnsEngineBackend, buildDnsConfiguration, dnsRecordAddress, dnsRecordNativeId } from '../adapters/dns/tofu/dns-engine.backend.js';
 import { resolveDnsConnection, dnsZoneFingerprint } from '../adapters/dns-observation/connections.js';
 import type { DnsObserver } from '../adapters/dns-observation/http-observer.js';
-import { cnameConflictTypes, type DnsRecordIntent, type DnsRecordType, type DnsObservedRecord, type DnsZoneIdentity } from '../domain/ports/dns.port.js';
+import { cnameConflictTypes, isCloudFrontAlias, type DnsRecordIntent, type DnsRecordType, type DnsObservedRecord, type DnsZoneIdentity } from '../domain/ports/dns.port.js';
 import type { EngineActionSegment, EngineConfiguration, EngineSegmentResult, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
+import { dnsSpecSchema, type DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { DomainHandoffBlocked, exactHandoffDnsChanges, handoffDnsTarget, type HandoffDnsStage, type HandoffReview } from '../domain/plan/domain-handoff.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { resolveDnsPolicy } from '../domain/services/dns-policy.service.js';
 import { additionalGcpDomainDnsOwner } from '../domain/services/domain-scope.js';
-import { inspectDomainSecurity } from '../domain/services/domain-security.service.js';
+import { certificateIssuerProblem, effectiveCaaRecords, inspectDomainSecurity } from '../domain/services/domain-security.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
 
 export const DNS_ENGINE_OPERATION = 'dnsEngine';
 export const DNS_RECONCILE_OPERATION = 'dnsOwnershipReconcile';
-export interface DesiredDnsRecord { key: string; name: string; type: DnsRecordType; values: string[]; ttl: number; proxied?: boolean }
+export type DesiredDnsRecord = Omit<DnsRecordIntent, 'authority'>;
 interface ManagedRecord { owner: string; intent: DnsRecordIntent; address: string }
 interface DnsBinding {
   version: 1; zone: DnsZoneIdentity; domain: string; connectionScope?: string;
@@ -38,6 +40,8 @@ interface Snapshot { name: string; type: DnsRecordType; fingerprint: string }
 interface DnsPayload {
   configuration: EngineConfiguration; records: DnsRecordIntent[]; retired: DnsRecordIntent[];
   owners: Record<string, DesiredDnsRecord[]>; managed: ManagedRecord[]; observations: Snapshot[]; bindingFingerprint: string;
+  /** Exact public traffic records seen before the saved plan, retained privately for interrupted imports/updates. */
+  trafficBefore?: Record<string, DnsObservedRecord>;
   readOnlyReconciliation?: boolean; zoneNativeId?: string; trafficOnlyDomainId?: string;
 }
 
@@ -57,13 +61,15 @@ export function verifyHandoffDnsPayload(ctx: CommandContext, descriptor: DnsPlan
       && proof.id === (record.authority as { nativeId: string }).nativeId && proof.name === record.name));
 }
 export interface DnsPlanInput {
+  trafficChangeNotice?: string;
+  requiredCertificateIssuer?: 'digicert.com';
   handoff?: { review: HandoffReview } & HandoffDnsStage;
   ctx: CommandContext; project: Project; environment: Environment; environmentSpec: EnvironmentSpec;
   owner: string; domain: string; records: DesiredDnsRecord[]; remove?: boolean; retainExistingTypes?: DnsRecordType[];
   /** Import exact existing records without authorizing a provider mutation. */
   adoptOnly?: { mode: 'plan' | 'verify'; providerDomainId: string };
 }
-export interface DnsPreparedPlan { actions: PlanAction[]; descriptor?: DnsPlanDescriptor; ready: boolean; blocked?: string[] }
+export interface DnsPreparedPlan { actions: PlanAction[]; descriptor?: DnsPlanDescriptor; ready: boolean; blocked?: string[]; suggestedDns?: DnsSpec }
 export interface DnsEngineDependencies {
   connect: typeof resolveDnsConnection;
   engine: () => Promise<OpenTofuEngine>;
@@ -115,8 +121,17 @@ function sameZone(left: DnsZoneIdentity, right: DnsZoneIdentity): boolean {
   return left.provider === right.provider && left.zoneId === right.zoneId && normalized(left.zoneName) === normalized(right.zoneName)
     && ['accountId', 'projectId', 'subscriptionId', 'resourceGroup'].every(key => left.scope[key as keyof typeof left.scope] === right.scope[key as keyof typeof right.scope]);
 }
-const extraOwner = (owner?: string) => Boolean(owner && /^gcp-domain-[a-f0-9]{20}$/.test(owner));
+const extraOwner = (owner?: string) => Boolean(owner && /^(?:gcp|aws|azure)-domain-[a-f0-9]{20}$/.test(owner));
 const bindingKey = (owner?: string) => extraOwner(owner) || owner === 'edge-domain' ? `dnsEngine_${owner}` : 'dnsEngine';
+
+export function cloudDomainDnsOwner(provider: 'aws' | 'azure', domain: string): string {
+  const digest = createHash('sha256').update(normalized(domain)).digest('hex').slice(0, 20);
+  return `${provider}-domain-${digest}`;
+}
+export function ownedCloudDnsDomains(environment: Environment, provider: 'aws' | 'azure'): string[] {
+  return Object.keys(environment.platformBindings).filter(key => key.startsWith(`dnsEngine_${provider}-domain-`))
+    .flatMap(key => getDnsOwnedDomain(environment, key.slice(10)) ?? []);
+}
 
 /** The original primary DNS state also holds email and other integrations. Extra hosts have independent state and recovery. */
 export function gcpDomainDnsOwner(environment: Environment, domain: string, primary?: string, savedOwner?: string): string {
@@ -153,13 +168,17 @@ export function getDnsOwnedDomain(environment: Environment, owner: string): stri
   const saved = binding(environment, owner);
   return hasOwnedDnsRecords(environment, owner) ? saved?.ownerDomains?.[owner] ?? saved?.domain : undefined;
 }
+export function hasPublishedDomainDns(environment: Environment, owner: string, domain: string): boolean {
+  const saved = binding(environment, owner);
+  return Boolean(saved && !saved.attempt && saved.ownerDomains?.[owner] === domain && saved.ownedOwners?.includes(owner));
+}
 export function hasOwnedDnsRecords(environment: Environment, owner?: string): boolean {
   const saved = binding(environment, owner);
   return Boolean(saved && (saved.attempt && (!owner || saved.attempt.owner === owner)
     || (owner ? saved.ownedOwners?.includes(owner) : saved.ownedOwners?.length)));
 }
 export function ownedGcpDnsDomains(environment: Environment): string[] {
-  return ['gcp-domain', ...Object.keys(environment.platformBindings).filter(key => key.startsWith('dnsEngine_')).map(key => key.slice(10))]
+  return ['gcp-domain', ...Object.keys(environment.platformBindings).filter(key => key.startsWith('dnsEngine_gcp-domain-')).map(key => key.slice(10))]
     .flatMap(owner => getDnsOwnedDomain(environment, owner) ?? []);
 }
 export function onlyGoogleProofRemains(ctx: CommandContext, environment: Environment, owner: string, proofName: string): boolean {
@@ -187,6 +206,22 @@ export function readDnsOwnedRecords(ctx: CommandContext, environment: Environmen
     ...(record.intent.values.length === 0 ? { retainedOnly: true as const } : {}),
   }));
 }
+function sameRoute(expected: DesiredDnsRecord | DnsObservedRecord, observed: DnsObservedRecord): boolean {
+  return JSON.stringify(sorted(expected.values)) === JSON.stringify(sorted(observed.values))
+    && expected.ttl === observed.ttl && (expected.proxied ?? false) === (observed.proxied ?? false)
+    && expected.route53Alias?.hostedZoneId === observed.route53Alias?.hostedZoneId
+    && expected.route53Alias?.evaluateTargetHealth === observed.route53Alias?.evaluateTargetHealth;
+}
+
+const trafficTypes: readonly DnsRecordType[] = ['A', 'AAAA', 'CNAME'];
+function publicTrafficTargets(record: DnsObservedRecord): boolean {
+  if (!record.values.length) return false;
+  if (record.route53Alias) return record.values.length === 1 && isCloudFrontAlias(record.type, record.values[0]!, record.route53Alias);
+  if (record.type === 'CNAME') return record.values.length === 1 && record.values[0]!.length <= 253
+    && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(record.values[0]!);
+  return record.values.every(value => isIP(value) === (record.type === 'A' ? 4 : 6));
+}
+
 function recordFingerprint(records: DnsObservedRecord[]): string {
   return hash(records.map(record => ({ ...record, name: normalized(record.name), values: sorted(record.values) }))
     .sort((a, b) => a.nativeId.localeCompare(b.nativeId)));
@@ -279,9 +314,11 @@ function otherOwnership(ctx: CommandContext, environment: Environment, owner: st
       const inventory = owned(ctx, saved);
       const uncertain = saved.attempt ? ctx.secretStore.decryptObject<DnsPayload>(saved.attempt.payloadEncrypted).records : [];
       for (const intent of intents) {
-        const matches = (record: DnsRecordIntent) => normalized(record.name) === normalized(intent.name) && record.type === intent.type;
+        const exclusive = (record: DnsRecordIntent) => (intent.purpose === 'traffic' || record.purpose === 'traffic')
+          && trafficTypes.includes(intent.type) && trafficTypes.includes(record.type);
+        const matches = (record: DnsRecordIntent) => normalized(record.name) === normalized(intent.name) && (record.type === intent.type || exclusive(record));
         if (uncertain.some(matches) || inventory.some(record => matches(record.intent)
-          && (zone.provider !== 'cloudflare' || intent.authority.kind !== 'absent' && record.intent.authority.kind !== 'absent'
+          && (exclusive(record.intent) || zone.provider !== 'cloudflare' || intent.authority.kind !== 'absent' && record.intent.authority.kind !== 'absent'
             && intent.authority.nativeId === record.intent.authority.nativeId))) {
           return 'Another Hypervibe environment owns or is recovering this exact DNS record set. Preserve that state; transferring DNS ownership requires an explicit migration workflow.';
         }
@@ -331,7 +368,15 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
           const candidates = sorted([...record.values, ...(recovered.get(record.key)?.intent.values ?? []),
             ...(attempt.managed.find(entry => entry.intent.key === record.key)?.intent.values ?? [])]);
           let recoveredValues = candidates;
-          if (identity.provider === 'cloudflare') {
+          let recoveredRoute: DnsObservedRecord | undefined;
+          if (record.purpose === 'traffic') {
+            recoveredRoute = (await observeRecords(connection.observer, record.name, record.type)).find(entry => entry.nativeId === nativeId);
+            const before = attempt.trafficBefore?.[address];
+            if (recoveredRoute && !sameRoute(record, recoveredRoute) && !(before?.nativeId === nativeId && sameRoute(before, recoveredRoute))) {
+              return blocked('The interrupted traffic record differs from both reviewed routes. Inspect the current record before changing it.');
+            }
+            recoveredValues = recoveredRoute?.values ?? record.values;
+          } else if (identity.provider === 'cloudflare') {
             const observed = (await observeRecords(connection.observer, record.name, record.type)).find(entry => entry.nativeId === nativeId);
             if (observed) {
               if (observed.values.length !== 1 || !candidates.includes(observed.values[0]!)) return blocked('The interrupted Cloudflare record changed outside its reviewed before/after values. Preserve it and reconcile the external change.');
@@ -340,6 +385,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
           }
           recovered.set(record.key, { owner: ownerOf(record.key), address, intent: { ...record,
             values: recoveredValues,
+            ...(recoveredRoute ? { ttl: recoveredRoute.ttl, proxied: recoveredRoute.proxied, route53Alias: recoveredRoute.route53Alias } : {}),
             authority: { kind: 'managed', nativeId, preserveValues: record.authority.kind === 'absent' ? [] : record.authority.preserveValues } } });
         }
         previous = [...recovered.values()];
@@ -361,7 +407,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const previousOwnersFingerprint = hash(owners);
     const retained = (owners[input.owner] ?? []).filter(record => input.retainExistingTypes?.includes(record.type));
     owners[input.owner] = input.remove ? [] : input.records.flatMap(record => {
-      const base = { ...record, name: normalized(record.name), ttl: effective.dns?.ttl ?? record.ttl };
+      const base = { ...record, name: normalized(record.name), ttl: record.route53Alias ? 60 : effective.dns?.ttl ?? record.ttl };
       // Cloudflare owns individual values; other providers own a complete RRset.
       return identity.provider === 'cloudflare'
         ? normalizedValues(record.type, record.values).map((value, index) => ({ ...base, key: `${input.owner}:${record.key}.${index}`, values: [value] }))
@@ -370,18 +416,35 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     owners[input.owner].push(...retained.filter(record => !owners[input.owner]!.some(entry => entry.key === record.key)));
     const desired = Object.values(owners).flat();
     if (desired.some(record => !record || !Array.isArray(record.values))) return blocked('Saved DNS consumer records are unreadable.');
+    let suggestedDns: DnsSpec | undefined;
     const proxyValues = new Set<boolean>();
     const records: DnsRecordIntent[] = [];
+    const trafficBefore: Record<string, DnsObservedRecord> = {};
     for (const record of desired) {
       const present = await read(record.name, record.type);
-      if (identity.provider === 'cloudflare') for (const entry of present) if (entry.proxied !== undefined) proxyValues.add(entry.proxied);
+      if (identity.provider === 'cloudflare' && record.purpose !== 'verification') {
+        for (const entry of present) if (entry.proxied !== undefined) proxyValues.add(entry.proxied);
+        if (record.purpose === 'traffic' && !present.length) proxyValues.add(false);
+      }
       const recordAddress = dnsRecordAddress(identity, { ...record, authority: { kind: 'absent' } });
+      if (record.purpose === 'traffic') {
+        if (!trafficTypes.includes(record.type) || record.values.length !== 1) return blocked('A cloud traffic record needs one public target.');
+        if (present.length > 1) return blocked(`Several ${record.type} records serve ${record.name}. Review their separate owners before redirecting traffic.`);
+        if (present[0]) {
+          if (!publicTrafficTargets(present[0])) return blocked('The existing public traffic target is malformed or unsupported. Inspect the record with its DNS provider.');
+          trafficBefore[recordAddress] = present[0];
+        }
+        for (const other of trafficTypes.filter(type => type !== record.type)) {
+          if ((await read(record.name, other)).length) return blocked(`Existing ${other} records serve ${record.name}. Review their ownership before routing this hostname to the new app.`);
+        }
+      }
       const oldGroup = previous.filter(entry => entry.address === recordAddress);
       const old = oldGroup[0];
       if (old) {
         const nativeId = old.intent.authority.kind === 'managed' ? old.intent.authority.nativeId : '';
         const exact = present.find(entry => entry.nativeId === nativeId);
         if (!exact && present.length && identity.provider !== 'cloudflare') return blocked('An owned DNS record changed native identity. No replacement or adoption is authorized.');
+        if (record.purpose === 'traffic' && present.length && (!exact || !sameRoute(old.intent, exact))) return blocked('The owned traffic record changed outside this workflow. Review the current record before redirecting it.');
         if (identity.provider === 'cloudflare' && exact && JSON.stringify(sorted(exact.values)) !== JSON.stringify(sorted(old.intent.values))) {
           return blocked('An owned Cloudflare record changed outside the reviewed workflow. Preserve it and reconcile its exact value before updating it.');
         }
@@ -392,16 +455,36 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       } else {
         // Cloudflare's native identity is zone/record; the record ID alone, as its dashboard and API show it, selects the same record.
         const selects = (id: string, nativeId: string) => nativeId === id || (identity.provider === 'cloudflare' && nativeId === `${identity.zoneId}/${id}`);
-        const adoption = effective.dns.adoptRecords?.find(entry => normalized(entry.name) === normalized(record.name) && entry.type === record.type
+        let adoption = effective.dns.adoptRecords?.find(entry => normalized(entry.name) === normalized(record.name) && entry.type === record.type
           && present.some(observed => selects(entry.id, observed.nativeId)));
+        const live = present[0];
+        const cloud = effective.hosting.provider;
+        const existing = effective.dns.adoptRecords ?? [];
+        if (!adoption && live && present.length === 1 && live.nativeId && normalized(live.name) === record.name && live.type === record.type
+          && record.purpose === 'traffic' && record.name === normalized(input.domain) && ownerOf(record.key) === input.owner
+          && (cloud === 'aws' || cloud === 'azure') && input.owner === cloudDomainDnsOwner(cloud, input.domain)
+          && !input.remove && !input.adoptOnly && !input.handoff && !effective.domainProxy && effective.dns.policy?.proxy !== 'on'
+          // A suggested spec is public output. An earlier verification selection may contain a private value.
+          && !existing.length) {
+          const candidate = { name: record.name, type: record.type, id: live.nativeId, values: sorted(live.values) };
+          const draft = dnsSpecSchema.safeParse({ ...effective.dns, adoptRecords: [...existing, candidate],
+            ...(identity.provider === 'cloudflare' && { policy: { ...effective.dns.policy, proxy: 'off' } }) });
+          if (draft.success) {
+            adoption = candidate;
+            suggestedDns = draft.data;
+          }
+        }
         const exact = adoption && present.find(entry => selects(adoption.id, entry.nativeId));
+        if (record.purpose === 'traffic' && !exact && (present.length || effective.dns.adoptRecords?.some(entry => normalized(entry.name) === record.name && entry.type === record.type))) {
+          return blocked(`Review the existing ${record.type} record for ${record.name} in dns.adoptRecords with its exact native ID and current targets before redirecting traffic.`);
+        }
         if (exact && adoption) {
           if (JSON.stringify(sorted(exact.values)) !== JSON.stringify(normalizedValues(record.type, adoption.values))) return blocked('The DNS record changed after its adoption values were selected. Refresh the explicit adoption intent.');
           if (identity.provider === 'cloudflare' && present.filter(entry => entry.nativeId !== exact.nativeId).some(entry => entry.values.some(value => record.values.includes(value)))) return blocked('Several DNS records match the adoption target. Select each exact native record instead of guessing.');
           const desiredValues = desired.filter(entry => dnsRecordAddress(identity, { ...entry, authority: { kind: 'absent' } }) === recordAddress).flatMap(entry => entry.values);
-          // A name holds one CNAME, so taking over the reviewed record replaces its target; other types keep every existing value.
+          // Verification and shared RRsets preserve existing values. Explicit traffic adoption replaces the exact reviewed target set.
           records.push({ ...record, authority: { kind: 'adopt', nativeId: exact.nativeId, existingValues: exact.values,
-            preserveValues: record.type === 'CNAME' ? [] : exact.values.filter(value => !desiredValues.includes(value)) } });
+            preserveValues: record.type === 'CNAME' || record.purpose === 'traffic' ? [] : exact.values.filter(value => !desiredValues.includes(value)) } });
         } else if (present.length && record.type === 'CNAME') {
           return blocked(`${record.name} already has a CNAME that this DNS state does not own (record ${present[0]!.nativeId}), so a new one cannot be created. To point it at this environment instead, add that record's ID and its current target to dns.adoptRecords and review the plan.`);
         } else if (present.length && (identity.provider !== 'cloudflare' || present.some(entry => entry.values.some(value => record.values.includes(value))))) {
@@ -413,22 +496,27 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         if ((await read(record.name, other)).length) return blocked(`Existing ${other} records conflict with the desired CNAME for ${record.name}; preserve them and resolve the conflict explicitly.`);
       } else if (conflicts.includes(record.type) && (await read(record.name, 'CNAME')).length) return blocked(`An existing CNAME conflicts with ${record.type} at ${record.name}.`);
     }
-    const publicSecurity = input.remove ? undefined : await deps.security(input.domain);
+    const cname = input.requiredCertificateIssuer && input.records.find(r => r.purpose === 'traffic' && r.type === 'CNAME')?.values[0];
+    const publicSecurity = input.remove ? undefined : await deps.security(input.domain, cname ? { cnameTarget: cname } : undefined);
     const caaRecords = input.remove ? [] : await read(input.domain, 'CAA');
-    const caaIssuers = caaRecords.flatMap(record => record.values.flatMap(value => {
-      const match = /^0\s+issue\s+"([^";]+)"$/.exec(value); return match ? [match[1]!] : [];
-    }));
-    const policy = resolveDnsPolicy({ environmentSpec: effective, existingIdentity: saved?.zone,
+    const authoritativeCaa = caaRecords.length ? effectiveCaaRecords(caaRecords.flatMap(r => r.values), false) : undefined;
+    if (!input.remove && input.requiredCertificateIssuer) {
+      const problem = certificateIssuerProblem(publicSecurity?.caa, input.requiredCertificateIssuer)
+        ?? (authoritativeCaa && certificateIssuerProblem(authoritativeCaa, input.requiredCertificateIssuer));
+      if (problem) return blocked(problem);
+    }
+    const policy = resolveDnsPolicy({ environmentSpec: suggestedDns ? { ...effective, dns: suggestedDns } : effective, existingIdentity: saved?.zone,
       securityObservation: { dnssec: zone.value.dnssec, dnssecValidation: publicSecurity?.dnssec,
         caa: publicSecurity?.caa.status === 'unrestricted' ? { state: 'known', issuers: [] }
-          : publicSecurity?.caa.status === 'restricted' && !publicSecurity.caa.inherited && caaIssuers.length ? { state: 'known', issuers: caaIssuers } : { state: 'unknown' },
-        ...(proxyValues.size === 1 ? { proxy: [...proxyValues][0] } : {}) },
-      capabilities: { proxy: effective.hosting.provider !== 'cloudrun' && identity.provider === 'cloudflare' },
+          : publicSecurity?.caa.status === 'restricted' && publicSecurity.caa.issuers ? { state: 'known', issuers: publicSecurity.caa.issuers } : { state: 'unknown' },
+        ...(proxyValues.size === 1 ? { proxy: [...proxyValues][0] }
+          : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false } : {}) },
+      capabilities: { proxy: effective.hosting.provider !== 'cloudrun' && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner)) && identity.provider === 'cloudflare' },
     });
     if (!input.remove && policy.state !== 'ready') return blocked(policy.blockers.map(item => item.reason).join(' '));
     if (!input.remove && publicSecurity?.caa.status === 'issuance_denied') return blocked('Effective CAA policy denies certificate issuance. Preserve it and review the issuer policy before attaching the domain.');
-    for (const record of records) if (identity.provider === 'cloudflare' && ['A', 'AAAA', 'CNAME'].includes(record.type)) {
-      record.proxied = policy.policy?.proxy === 'on';
+    for (const record of records) if (identity.provider === 'cloudflare' && trafficTypes.includes(record.type)) {
+      record.proxied = record.purpose !== 'verification' && policy.policy?.proxy === 'on';
       if (record.proxied) record.ttl = 1;
     }
     const retired: DnsRecordIntent[] = [];
@@ -438,6 +526,8 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       if (authority.kind !== 'managed') return blocked('Retired DNS ownership is incomplete.');
       const present = await read(record.name, record.type);
       const exact = present.find(observed => observed.nativeId === authority.nativeId);
+      if (record.purpose === 'traffic' && exact && !sameRoute(record, exact)) return blocked('The owned traffic record changed outside this workflow. Review its current target before removing it.');
+      if (record.purpose === 'traffic' && exact) trafficBefore[entry.address] = exact;
       if (identity.provider === 'cloudflare' && exact && JSON.stringify(sorted(exact.values)) !== JSON.stringify(sorted(record.values))) {
         return blocked('An owned Cloudflare record changed outside the reviewed workflow. Preserve it and reconcile its exact value before removing it.');
       }
@@ -466,6 +556,9 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       }
     }
     const configuration = buildDnsConfiguration({ zone: identity, records, retiredRecords: retired });
+    if (suggestedDns) return { actions: [], ready: false, suggestedDns, blocked: [
+      'Save the observed traffic record with hv_spec, then review the current and proposed destinations before approving a DNS change.',
+    ] };
     const engine = await deps.engine();
     const state = dnsEngineState(current, identity.provider, input.owner);
     const publicTarget = input.handoff ? handoffDnsTarget(input.handoff.review, input.handoff) : undefined;
@@ -503,15 +596,30 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const reconcile = Boolean(saved && planned.actions.every(action => action.type === 'noop') && (hash(owners) !== previousOwnersFingerprint || saved.attempt || recoverTrafficReceipt));
     const payload: DnsPayload = { configuration, records, retired, owners, managed: previous, readOnlyReconciliation: reconcile, zoneNativeId: zone.value.providerNativeId,
       ...(input.adoptOnly && { trafficOnlyDomainId: input.adoptOnly.providerDomainId }),
-      observations: [...snapshots.values()].map(entry => entry.snapshot), bindingFingerprint: hash(saved ?? null) };
+      trafficBefore, observations: [...snapshots.values()].map(entry => entry.snapshot), bindingFingerprint: hash(saved ?? null) };
     const descriptor: DnsPlanDescriptor = { version: 1, planId, segment: planned.segment, state, zone: identity,
       owner: input.owner, domain: input.domain, connectionId: connection.connectionId, connectionScope: effective.dns.connectionScope,
       zoneFingerprint: dnsZoneFingerprint(zone.value), payloadEncrypted: input.ctx.secretStore.encryptObject(payload) };
-    const actions: PlanAction[] = planned.actions.map(action => ({ ...action,
-      ...(action.type !== 'noop' ? { requiresConfirm: true } : {}),
-      reason: action.type === 'noop' ? action.reason : `${action.reason} DNS values and unrelated records are preserved according to the exact reviewed record ownership.`,
-      metadata: { ...action.metadata, operation: DNS_ENGINE_OPERATION, domain: input.domain },
-    }));
+    const reviewedTraffic = new Map<string, string>();
+    const protectedValues = [...connection.auth.redact, ...privateValues(allIntents.filter(record => record.purpose !== 'traffic'))];
+    for (const record of allIntents.filter(record => record.purpose === 'traffic')) {
+      const address = dnsRecordAddress(identity, record);
+      const before = trafficBefore[address];
+      const from = before?.values.join(', ') ?? '(no record)';
+      const removing = retired.includes(record);
+      const to = removing ? '(remove record)' : record.values.join(', ');
+      const proxy = !removing && before?.proxied !== undefined && before.proxied !== record.proxied
+        ? ` Its Cloudflare proxy changes from ${before.proxied ? 'on' : 'off'} to ${record.proxied ? 'on' : 'off'}.` : '';
+      reviewedTraffic.set(address, redactEngineOutput(`Public ${record.type} traffic for ${record.name} changes from ${from} to ${to}.${proxy}`, protectedValues));
+    }
+    const actions: PlanAction[] = planned.actions.map(action => {
+      const routes = (engineSegmentOf(action)?.addresses ?? []).flatMap(address => reviewedTraffic.get(address) ?? []);
+      const details = routes.length ? [...routes, input.trafficChangeNotice].filter(Boolean).join(' ') : 'DNS values and unrelated records are preserved according to the exact reviewed record ownership.';
+      return { ...action,
+        ...(action.type !== 'noop' ? { requiresConfirm: true } : {}),
+        reason: action.type === 'noop' ? action.reason : `${action.reason} ${details}`,
+        metadata: { ...action.metadata, operation: DNS_ENGINE_OPERATION, domain: input.domain } };
+    });
     if (reconcile) actions.splice(0, actions.length, { id: `dns-reconcile:${input.owner}`, type: 'update', verified: true,
       resource: { kind: 'domain', provider: `dns-${identity.provider}`, name: input.domain },
       reason: recoverTrafficReceipt ? 'Verify the existing traffic record and finish recording its hosting attachment. This step makes no DNS changes.'
@@ -571,7 +679,7 @@ export async function executeDnsOwnershipReconciliation(input: {
         if (exact) return stop('The exact owned DNS resource is still present.');
         continue;
       }
-      if (!exact || JSON.stringify(exact.values) !== JSON.stringify(expected) || exact.ttl !== record.ttl
+      if (!exact || JSON.stringify(exact.values) !== JSON.stringify(expected) || exact.ttl !== record.ttl || record.purpose === 'traffic' && !sameRoute(record, exact)
         || d.zone.provider === 'cloudflare' && ['A', 'AAAA', 'CNAME'].includes(record.type) && exact.proxied !== (record.proxied ?? false)) return stop('DNS has not converged to the exact retained values and security settings.');
       managed.push({ owner: ownerOf(record.key), address, intent: { ...record, values: desired ? record.values : [] } });
     }
@@ -698,8 +806,14 @@ export async function executeDnsEngineSegment(input: {
         const nativeId = normalizeNativeId(d.zone, record, native);
         const exact = present.find(entry => entry.nativeId === nativeId);
         const expected = sorted([...payload.records.filter(entry => dnsRecordAddress(d.zone, entry) === address).flatMap(entry => entry.values), ...preserved]);
-        if (!exact || JSON.stringify(sorted(exact.values)) !== JSON.stringify(expected) || exact.ttl !== record.ttl
+        if (!exact || JSON.stringify(sorted(exact.values)) !== JSON.stringify(expected) || exact.ttl !== record.ttl || record.purpose === 'traffic' && !sameRoute(record, exact)
           || d.zone.provider === 'cloudflare' && ['A', 'AAAA', 'CNAME'].includes(record.type) && exact.proxied !== (record.proxied ?? false)) verificationFailed = true;
+        if (desired && record.purpose === 'traffic') {
+          if (present.length !== 1) verificationFailed = true;
+          for (const type of trafficTypes.filter(type => type !== record.type)) {
+            if ((await observeRecords(connection.observer, record.name, type)).length) verificationFailed = true;
+          }
+        }
         managed.push({ owner: ownerOf(record.key), address, intent: { ...record, values: desired ? record.values : [],
           authority: { kind: 'managed', nativeId, preserveValues: preserved } } });
       } else if (desired || record.authority.kind !== 'absent' && present.some(entry => entry.nativeId === (record.authority as { nativeId: string }).nativeId)) {

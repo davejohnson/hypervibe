@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
-import { dnsEngineState, observeEdgeDomainDns } from '../dns-engine.js';
+import { cloudDomainDnsOwner, dnsEngineState, observeEdgeDomainDns, ownedCloudDnsDomains, ownedGcpDnsDomains } from '../dns-engine.js';
 import type { HandoffReview } from '../../domain/plan/domain-handoff.js';
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { redactEngineOutput } from '../../adapters/engine/opentofu/runner.js';
@@ -34,11 +34,13 @@ beforeEach(() => {
 });
 afterEach(() => { SqliteAdapter.resetInstance(); });
 
-function fixture(provider: 'gcp' | 'cloudflare' = 'gcp') {
+function fixture(provider: 'gcp' | 'aws' | 'cloudflare' = 'gcp') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'dns-boundary', gitRemoteUrl: 'https://github.com/fixture-owner/dns-boundary.git', defaultPlatform: 'cloudrun' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'fixture' });
-  const identity: DnsZoneIdentity = provider === 'gcp' ? gcpZone : { provider, zoneId: cfZoneId, zoneName: 'example.com', scope: { accountId: '023e105f4ecef8ad9ca31a8372d0c355' } };
+  const identity: DnsZoneIdentity = provider === 'gcp' ? gcpZone
+    : provider === 'aws' ? { provider, zoneId: 'Z123', zoneName: 'example.com', scope: { accountId: '123456789012' } }
+    : { provider, zoneId: cfZoneId, zoneName: 'example.com', scope: { accountId: '023e105f4ecef8ad9ca31a8372d0c355' } };
   const zone: DnsZoneObservation = { identity, providerNativeId: provider === 'gcp' ? '123456' : cfZoneId, visibility: 'public', dnssec: 'disabled', nameservers: ['ns.example.net'] };
   const spec = { hosting: { provider: 'cloudrun' }, domain: name,
     dns: { provider, zone: { id: identity.zoneId, name: identity.zoneName, ...identity.scope }, connectionScope: 'fixture-owner/dns-boundary', policy: { proxy: 'off' } } } as EnvironmentSpec;
@@ -93,6 +95,164 @@ function fixture(provider: 'gcp' | 'cloudflare' = 'gcp') {
 }
 
 describe('DNS shared application authority', () => {
+  const traffic = { key: 'route', name, type: 'A' as const, purpose: 'traffic' as const, values: ['192.0.2.8'], ttl: 300 };
+  it('returns only an exact public traffic record for a fresh custom hostname, then separately reviews the saved DNS choice', async () => {
+    const f = fixture('cloudflare'); f.spec.hosting.provider = 'aws'; delete f.spec.dns!.policy;
+    const owner = cloudDomainDnsOwner('aws', name);
+    const route = { ...traffic, type: 'CNAME' as const, values: ['d123example.cloudfront.net'] };
+    const id = cfZoneId + '/' + cfRecordId;
+    f.observe(['old.example.net'], id, 'CNAME');
+    const draft = await f.prepare([route], owner);
+    expect(draft).toMatchObject({ ready:false, actions:[], suggestedDns:{
+      ...f.spec.dns, policy:{proxy:'off'}, adoptRecords:[{id, name, type:'CNAME', values:['old.example.net']}],
+    } });
+    expect(f.plan).not.toHaveBeenCalled();
+    f.spec.dns = draft.suggestedDns!;
+    f.actionType('update');
+    expect((await f.prepare([route], owner)).actions[0]).toMatchObject({ requiresConfirm:true,
+      reason: expect.stringContaining('from old.example.net to d123example.cloudfront.net') });
+    f.observe(['changed.example.net'], id, 'CNAME');
+    expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+    f.spec.dns!.adoptRecords![0]!.id = 'wrong-id';
+    expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+    f.spec.dns!.adoptRecords = [{ id: 'existing-proof', name: '_verify.example.com', type: 'TXT', values: ['previous-verification-material'] }];
+    const otherSelection = await f.prepare([route], owner);
+    expect(JSON.stringify(otherSelection)).not.toContain('previous-verification-material');
+    delete f.spec.dns!.adoptRecords;
+    f.observe(['192.0.2.9'], 'second', 'A');
+    expect((await f.prepare([route], owner)).suggestedDns).toBeUndefined();
+  });
+  it('preserves the existing apex A route when Azure needs a certificate and effective CAA allows only Let’s Encrypt', async () => {
+    const f = fixture();
+    const domain = 'example.com';
+    const id = 'projects/dns-project/managedZones/dns-zone/rrsets/example.com./A';
+    const old = { nativeId: id, name: domain, type: 'A' as const, values: ['192.0.2.20'], ttl: 300 };
+    f.observations.set(domain + '|A', { status: 'present', value: [old] });
+    f.spec.hosting.provider = 'azure';
+    f.spec.domain = domain;
+    f.spec.dns!.adoptRecords = [{ id, name: domain, type: 'A', values: old.values }];
+    f.actionType('update');
+    const { inspectDomainSecurity } = await import('../../domain/services/domain-security.service.js');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const u = new URL(String(input)), name = u.searchParams.get('name')!, type = Number(u.searchParams.get('type'));
+      return Response.json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ name, type }],
+        Answer: type === 257 && name === domain ? [{ name, type, data: '0 issue "letsencrypt.org"' }] : [] });
+    });
+    try {
+      const plan = await prepareDnsEnginePlan({ ctx: f.ctx, project: f.project, environment: f.fresh(), environmentSpec: f.spec,
+        domain, owner: cloudDomainDnsOwner('azure', domain), requiredCertificateIssuer: 'digicert.com',
+        records: [{ key: 'azure_traffic', name: domain, type: 'A', values: ['20.1.2.3'], ttl: 300, purpose: 'traffic' }],
+      }, { ...f.deps, security: inspectDomainSecurity });
+      expect(plan.blocked?.join(' ')).toMatch(/CAA.*digicert.com/i);
+      expect(plan.actions).toEqual([]);
+      expect(f.plan).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
+  });
+
+  it('plans a single A route takeover only with the exact existing record and current addresses for review', async () => {
+    const f = fixture();
+    const nativeId = gcpNativeId.replace(/TXT$/, 'A');
+    f.observe(['192.0.2.1', '192.0.2.2'], nativeId, 'A');
+    expect((await f.prepare([traffic])).blocked).toBeDefined();
+    f.spec.dns!.adoptRecords = [{ id: nativeId, name, type: 'A', values: ['192.0.2.1', '192.0.2.2'] }];
+    f.actionType('update');
+    const planned = await f.prepare([traffic]);
+    expect(planned.blocked).toBeUndefined();
+    const resource = (f.plan.mock.lastCall![0].configuration.files['dns.tf.json'] as { resource: { google_dns_record_set: Record<string, unknown> } }).resource.google_dns_record_set;
+    expect(Object.values(resource)).toMatchObject([{ rrdatas: ['192.0.2.8'] }]);
+    expect(planned.actions[0]!.reason).toContain('192.0.2.1, 192.0.2.2');
+    expect(planned.actions[0]!.reason).toContain('192.0.2.8');
+    f.observe(['192.0.2.3'], nativeId, 'A');
+    expect(Object.values((await f.execute(planned)).outcomes)).toEqual(['not_started']);
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+  it('blocks an A traffic cutover when a second address family or another Cloudflare record serves the hostname', async () => {
+    const f = fixture('cloudflare');
+    f.observe(['2001:db8::a'], undefined, 'AAAA');
+    expect((await f.prepare([traffic])).blocked).toBeDefined();
+    f.observations.clear();
+    f.observe(['192.0.2.7'], undefined, 'A');
+    expect((await f.prepare([traffic])).blocked).toBeDefined();
+  });
+  it('keeps an apply pending if another address family starts serving the hostname during the write', async () => {
+    const f = fixture();
+    const planned = await f.prepare([traffic]);
+    const nativeId = gcpNativeId.replace(/TXT$/, 'A');
+    f.engineState(engineSegmentOf(planned.actions[0])!.addresses[0], nativeId);
+    f.effects(() => {
+      f.observe(traffic.values, nativeId, 'A');
+      f.observe(['2001:db8::9'], gcpNativeId.replace(/TXT$/, 'AAAA'), 'AAAA');
+    });
+    expect(Object.values((await f.execute(planned)).outcomes)).toEqual(['unknown']);
+  });
+  it('discovers an interrupted CloudFront alias apply in its own DNS slot and blocks outside route changes during recovery', async () => {
+    const f = fixture('aws');
+    const owner = cloudDomainDnsOwner('aws', name);
+    expect(cloudDomainDnsOwner('aws', `${name.toUpperCase()}.`)).toBe(owner);
+    expect(cloudDomainDnsOwner('azure', name)).not.toBe(owner);
+    expect(dnsEngineState(f.fresh(), 'aws', owner)).not.toEqual(dnsEngineState(f.fresh(), 'aws'));
+    const record = { ...traffic, values: ['d123456example.cloudfront.net'], ttl: 60,
+      route53Alias: { hostedZoneId: 'Z2FDTNDATAQYW2', evaluateTargetHealth: false } };
+    f.spec.dns!.ttl = 600;
+    const planned = await f.prepare([record], owner);
+    expect(planned.blocked).toBeUndefined();
+    const address = engineSegmentOf(planned.actions[0])!.addresses[0];
+    const nativeId = 'Z123_app.example.com_A';
+    f.engineState(address, nativeId);
+    f.effects(() => f.observe(['192.0.2.5'], nativeId, 'A'));
+    expect(Object.values((await f.execute(planned)).outcomes)).toEqual(['unknown']);
+    expect(ownedCloudDnsDomains(f.fresh(), 'aws')).toEqual([name]);
+    expect(ownedGcpDnsDomains(f.fresh())).toEqual([]);
+    expect(ownedCloudDnsDomains(f.fresh(), 'azure')).toEqual([]);
+    expect((await f.prepare([], owner, true)).blocked?.join(' ')).toMatch(/interrupted traffic/);
+    f.observations.set(`${name}|A`, { status: 'present', value: [{ ...record, nativeId }] });
+    f.actionType('noop');
+    const retry = await f.prepare([record], owner);
+    expect(retry.blocked).toBeUndefined();
+    expect(retry.actions[0]?.metadata?.operation).toBe('dnsOwnershipReconcile');
+    expect(await f.reconcile(retry)).toMatchObject({ success: true });
+    f.observe(['192.0.2.5'], nativeId, 'A');
+    expect((await f.prepare([], owner, true)).blocked?.join(' ')).toMatch(/before removing/);
+  });
+  it('requires explicit DNS-only policy before switching an existing proxied hostname to a cloud origin', async () => {
+    const f = fixture('cloudflare'); f.spec.hosting.provider = 'aws'; delete f.spec.dns!.policy;
+    const route = { ...traffic, type: 'CNAME' as const, values: ['d123456example.cloudfront.net'] };
+    const live = { ...route, values: ['old.example.net'], nativeId: `${cfZoneId}/${cfRecordId}`, ttl: 1, proxied: true };
+    const owner = cloudDomainDnsOwner('aws', name);
+    f.spec.dns!.adoptRecords = [{ name, type: live.type, id: live.nativeId, values: live.values }];
+    f.observations.set(`${name}|CNAME`, { status: 'present', value: [live] });
+    f.actionType('update');
+    expect((await f.prepare([route], owner)).blocked?.join(' ')).toMatch(/proxy/i);
+    f.spec.dns!.policy = { proxy: 'off' };
+    const planned = await f.prepare([route], owner);
+    expect(planned.blocked).toBeUndefined();
+    expect(planned.actions[0]?.reason).toContain('proxy changes from on to off');
+  });
+  it('preserves a reviewed Cloudflare traffic proxy when its DNS-only certificate proof is also present', async () => {
+    const f = fixture('cloudflare'); f.spec.hosting.provider = 'ecs'; delete f.spec.dns!.policy;
+    const proof = { key: 'proof', name: '_acm.example.com', type: 'CNAME' as const, values: ['_proof.acm-validations.aws'], ttl: 300, purpose: 'verification' as const };
+    const route = { ...traffic, type: 'CNAME' as const, values: ['d123456example.cloudfront.net'] };
+    const existing = [{ ...proof, nativeId: `${cfZoneId}/${'d'.repeat(32)}`, proxied: false },
+      { ...route, nativeId: `${cfZoneId}/${cfRecordId}`, ttl: 1, proxied: true }];
+    f.spec.dns!.adoptRecords = existing.map(record => ({ name: record.name, type: record.type, id: record.nativeId, values: record.values }));
+    for (const record of existing) f.observations.set(`${record.name}|CNAME`, { status: 'present', value: [record] });
+    f.actionType('update');
+    const prepared = await f.prepare([proof, route]);
+    expect(prepared.blocked).toBeUndefined();
+    const resource = (f.plan.mock.lastCall![0].configuration.files['dns.tf.json'] as { resource: { cloudflare_dns_record: Record<string, unknown> } }).resource.cloudflare_dns_record;
+    expect(Object.values(resource)).toEqual(expect.arrayContaining([expect.objectContaining({ name: proof.name, proxied: false }), expect.objectContaining({ name, proxied: true })]));
+  });
+  it('keeps ACM validation DNS-only when the Cloudflare traffic policy enables its proxy', async () => {
+    const f = fixture('cloudflare');
+    f.spec.hosting.provider = 'ecs'; f.spec.dns!.policy = { proxy: 'on' };
+    const proof = { key: 'ownership', name: '_proof.example.com', type: 'CNAME' as const, purpose: 'verification' as const,
+      values: ['_proof.acm-validations.aws'], ttl: 300 };
+    const planned = await f.prepare([proof]);
+    expect(planned.blocked).toBeUndefined();
+    const resource = (f.plan.mock.lastCall![0].configuration.files['dns.tf.json'] as { resource: { cloudflare_dns_record: Record<string, unknown> } }).resource.cloudflare_dns_record;
+    expect(Object.values(resource)).toMatchObject([{ proxied: false }]);
+  });
+
   async function adoptedHandoffRecord() {
     const f = fixture('cloudflare');
     f.spec.hosting.provider = 'railway'; f.spec.dns!.policy = { proxy: 'on' };

@@ -309,14 +309,45 @@ Plan DNS through `hv_plan`, apply its saved stage, and plan again to continue th
 consumer workflow. Hypervibe manages OpenTofu privately; no separate installation
 or direct record-writing workaround is needed.
 
-On Cloud Run, set `environment.domain` and `environment.dns` for the main
-custom hostname. AWS and Azure currently issue a native HTTPS address. If a
-custom hostname is required on either, explain the hosting limitation before
-creating resources. On Cloud Run, put additional hostnames on the same public service with
-`environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
-zone and connection scope. Each mapping and certificate has its own readiness
-check. SendGrid records wait for an observed domain authorization. Existing
-records require explicit exact-ID adoption and preservation of unrelated values.
+On Google Cloud, AWS and Azure, use `environment.domain` for the canonical
+hostname and list additional names under `environment.domains`. Infer the
+destination services from the app and its routes. For a website and a separate
+API in the same environment the agent can record:
+
+```json
+{
+  "domain": "example.com",
+  "domainService": "website",
+  "domains": [
+    { "domain": "www.example.com" },
+    { "domain": "api.example.com", "service": "backend" }
+  ]
+}
+```
+
+Use the actual service names from the project. Additional hostnames inherit
+the primary service unless they specify their own. When the environment has
+one public web service, the hostname needs only its name. Each name has its
+own DNS selection and HTTPS status. For an existing user-owned domain, start
+with the requested hostnames. On `needs_dns`, save the connected zone selection
+for the returned hostname using `hv_spec`, keeping the other routes, and
+continue. Ask the user for access or a choice only when discovery needs it.
+
+AWS uses CloudFront in front of the existing public web service. The estimate
+includes requests and data transfer. A zone apex on AWS requires Route 53 or
+Cloudflare DNS. Azure publishes the route before it can issue its free managed
+certificate. Explain the possible HTTPS interruption if that hostname already
+serves a site. Show the current and proposed destinations for a traffic change.
+For a running app with HTTPS still pending, use `hv_plan` to check progress and
+apply any remaining reviewed changes. Share the custom URL once it is serving.
+
+SendGrid records wait for an observed domain authorization. For an existing, unambiguous traffic record,
+the agent can save the proposed native ID and its current public targets, then
+show the exact traffic change for approval. Conflicting record types or several
+competing routes require separate review. Verification values stay private.
+DNS ownership state currently requires the installation that managed the
+records. Project-owned DNS state for teammates is tracked in
+[the DNS ownership issue](https://github.com/davejohnson/hypervibe/issues/953).
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.

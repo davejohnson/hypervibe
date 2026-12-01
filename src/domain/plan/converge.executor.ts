@@ -1,3 +1,4 @@
+import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
@@ -14,6 +15,8 @@ import { API_POLICY_OPERATION } from '../services/api-policy.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
 import { createHash } from 'crypto';
 import { z } from 'zod';
+import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from '../spec/dns.schema.js';
+import { dnsZoneIdentity } from '../services/dns-policy.service.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import type { Run, RunReceipt } from '../entities/run.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
@@ -429,8 +432,8 @@ export const planRunDocumentSchema = z.object({
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
   const engineOperations = ['gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
-    'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop',
-    'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
+    'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
+    'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
   const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
   if (document.scope === 'project-engine-state') {
     const review = projectStateReviewSchema.safeParse(management).data;
@@ -964,9 +967,31 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
   if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];
   if (document.scope !== 'infrastructure-engine') return undefined;
+  const locks = new Set<string>();
   const domains = new Set<string>();
   for (const action of document.actions) {
     if (action.type === 'noop') continue;
+    const segment = engineSegmentOf(action);
+    const awsNativeDomain = segment?.addresses.some(address => /^(aws_acm_certificate|aws_cloudfront_distribution)\./.test(address));
+    if (awsNativeDomain || action.resource.provider === 'aws' && (action.resource.kind === 'domain' || action.id.startsWith('domain:'))) {
+      const claim = z.object({ intent: z.object({ domain: dnsHostnameSchema, additional: z.literal(true).optional() }), dns: dnsSpecSchema,
+        retire: z.boolean() });
+      const saved = z.object({ domainReview: claim.optional(), domainReviews: z.array(claim).optional(), planId: z.string() }).parse(document.engine);
+      const claims = saved.domainReviews ?? (saved.domainReview ? [saved.domainReview] : []);
+      if (saved.domainReviews && saved.domainReview || new Set(claims.map(review => review.intent.domain)).size !== claims.length ||
+        claims.filter(review => !review.intent.additional).length > 1) throw new Error('Conflicting AWS hostname claims.');
+      const forget = action.metadata?.operation === 'awsDomainForget';
+      const kind = action.id.startsWith('domain:certificate') ? 'certificate' : 'distribution';
+      const review = claims.find(({ intent }) => action.id === (forget ? 'aws-domain-forget:' + intent.domain : awsDomainResource(intent.domain, intent.additional, kind).actionId));
+      if (!review || action.resource.provider !== 'aws' || action.resource.kind !== 'domain' || !action.requiresConfirm ||
+        !dnsHostnameBelongsToZone(review.intent.domain, review.dns.zone.name)) throw new Error('Invalid AWS custom-domain claim.');
+      const expected = awsDomainResource(review.intent.domain, review.intent.additional, kind);
+      if (forget ? !review.retire || segment || action.type !== 'update' || action.resource.name !== review.intent.domain
+        : action.resource.name !== expected.name || segment?.id !== 'opentofu:' + saved.planId || segment.addresses.length !== 1 || segment.addresses[0] !== expected.address)
+        throw new Error('Invalid AWS custom-domain action.');
+      locks.add(dnsZoneLockKey(dnsZoneIdentity(review.dns)));
+      continue;
+    }
     const forget = action.metadata?.operation === 'gcpDomainForget';
     if (!forget && !action.id.startsWith('domain:')) continue;
     const domain = forget ? action.metadata?.domain : action.id.slice('domain:'.length);
@@ -979,7 +1004,7 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
     }
     domains.add(domain);
   }
-  if (!domains.size) return undefined;
+  if (!domains.size) return locks.size ? [...locks].sort() : undefined;
   const claims = z.object({ domainClaims: z.record(z.string(), z.object({ zone: dnsPlanDescriptorSchema.shape.zone,
     connectionScope: z.string().min(1).optional(), owner: z.string().optional() }).strict()) }).passthrough().parse(document.engine).domainClaims;
   for (const [domain, claim] of Object.entries(claims)) {
@@ -987,11 +1012,12 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
       throw new Error('The DNS owner does not belong to the saved hostname.');
     }
   }
-  return [...new Set([...domains].map(domain => {
+  for (const domain of domains) {
     const claim = claims[domain];
     if (!claim) throw new Error('The exact domain claim has no saved native DNS zone.');
-    return dnsZoneLockKey(claim.zone);
-  }))].sort();
+    locks.add(dnsZoneLockKey(claim.zone));
+  }
+  return [...locks].sort();
 }
 
 export class ConvergeExecutor {

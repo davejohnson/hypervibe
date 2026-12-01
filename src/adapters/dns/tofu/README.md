@@ -7,9 +7,14 @@ Cloud DNS, Route 53 and Azure DNS own the complete name/type record set.
 
 The application must supply fresh `absent`, exact `managed`, or explicitly approved
 `adopt` authority. In particular, Cloud DNS creates are authoritative: a matching
-name is not proof of absence or permission to overwrite. Adoption retains every
-observed value in desired or preserved values. Managed record sets must keep the
-persisted preserved values on later plans. CNAME conflicts, inconsistent TTLs and
+name is not proof of absence or permission to overwrite. Adoption preserves sibling
+values on shared record sets. An explicit adoption of a public traffic route
+reviews its complete existing target set and the single
+new target. A different record type or a separate traffic record at that hostname
+blocks the redirect. Route 53 can point an apex A alias at a CloudFront distribution
+using its [documented target zone and health settings](https://docs.aws.amazon.com/Route53/latest/APIReference/API_AliasTarget.html).
+Certificate validation records use DNS-only mode on Cloudflare. Managed record
+sets keep the persisted sibling values on later plans. CNAME conflicts, inconsistent TTLs and
 mixed authority within a record set are rejected. Route 53 overwrite-on-create is
 disabled. Azure automatic resource-provider registration is disabled because it
 would mutate infrastructure during a read or plan.

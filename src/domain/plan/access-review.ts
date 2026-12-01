@@ -46,7 +46,8 @@ export const accessClasses: Record<string, AccessClass> = {
     google_pubsub_subscription_iam_member google_sql_user aws_iam_role aws_iam_role_policy aws_iam_role_policy_attachment
     aws_iam_role_policy_attachments_exclusive aws_iam_role_policies_exclusive aws_s3_bucket_cors_configuration
     aws_s3_bucket_ownership_controls`),
-  ...classed('ask', `google_iam_deny_policy google_iam_workload_identity_pool google_iam_workload_identity_pool_provider
+  ...classed('ask', `aws_cloudfront_distribution azurerm_container_app_custom_domain azapi_resource_action
+    google_iam_deny_policy google_iam_workload_identity_pool google_iam_workload_identity_pool_provider
     google_project_iam_custom_role aws_s3_bucket_policy aws_lambda_permission azurerm_postgresql_flexible_server_firewall_rule
     azurerm_federated_identity_credential azurerm_postgresql_flexible_server_active_directory_administrator`),
   aws_security_group: { ask: ['ingress', 'egress'] },
@@ -59,7 +60,8 @@ export const accessClasses: Record<string, AccessClass> = {
   google_artifact_registry_repository: { ask: ['mode'] },
   azurerm_key_vault: { ask: ['access_policy', 'network_acls', 'public_network_access_enabled', 'rbac_authorization_enabled', 'enable_rbac_authorization'] },
   azurerm_container_registry: { ask: ['admin_enabled', 'public_network_access_enabled', 'anonymous_pull_enabled', 'network_rule_set'] },
-  ...classed('none', `aws_budgets_budget aws_cloudwatch_dashboard aws_cloudwatch_event_rule aws_cloudwatch_event_target
+  ...classed('none', `aws_acm_certificate azurerm_container_app_environment_managed_certificate
+    aws_budgets_budget aws_cloudwatch_dashboard aws_cloudwatch_event_rule aws_cloudwatch_event_target
     aws_cloudwatch_log_group aws_cloudwatch_log_metric_filter aws_cloudwatch_metric_alarm aws_codebuild_project aws_db_subnet_group
     aws_ecr_lifecycle_policy aws_ecs_cluster aws_ecs_cluster_capacity_providers aws_ecs_task_definition aws_lambda_function
     aws_rds_cluster aws_rds_cluster_parameter_group aws_route53_record aws_route53_zone aws_s3_bucket

@@ -15,10 +15,11 @@ export function completeHostingDomainInventory(observed: ObservedState | null | 
 }
 
 /** The reviewed spec, never a binding's insertion order, owns public traffic. */
-export function desiredDomainServiceName(spec: Pick<EnvironmentSpec, 'services'>): string | undefined {
+export function desiredDomainServiceName(spec: Pick<EnvironmentSpec, 'services' | 'domainService'>, selected = spec.domainService): string | undefined {
   const candidates = Object.entries(spec.services).filter(([, service]) => (
-    service.workloadKind === 'web' && service.public !== false
+    (service.workloadKind ?? 'web') === 'web' && service.public !== false
   ));
+  if (selected !== undefined) return candidates.find(([name]) => name === selected)?.[0];
   return candidates.length === 1 ? candidates[0]![0] : undefined;
 }
 

@@ -1,3 +1,4 @@
+import { releaseWorkflowRecord } from '../../domain/spec/release-workflow-record.js';
 import { ciRollbackCandidate } from '../engine-ci-rollback.js';
 import { renderEngineCiWorkflow } from '../engine-ci-workflow.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -159,6 +160,26 @@ it('resolves the receipt from the archived production runner workflow at its pro
       image: bindings.environments.production.platformBindings.engineCi.aws.repositoryUrl + '@' + digest }] });
   source.workflow = workflow + '\n# unrecognized producer';
   expect(await candidate()).toHaveProperty('blocked');
+});
+it('accepts a workflow from an older template recorded in the producing commit, and nothing else', async () => {
+  const f = fixture(); transport(f.github); const result = await executeEngineCiRelease(f);
+  // Stands in for a file written before the template changed: today's renderer no longer produces it.
+  const older = renderEngineCiWorkflow(f.binding).replace('timeout-minutes: 45', 'timeout-minutes: 30');
+  const source = { sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings, workflow: older, receipt: result };
+  serveReleaseArtifact(source);
+  const candidate = () => ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha);
+  const refusal = await candidate();
+  expect(refusal).toHaveProperty('blocked', expect.stringContaining('hypervibe-release-preview.yml'));
+  expect(refusal).toHaveProperty('blocked', expect.stringContaining(f.github.sha.slice(0, 7)));
+  expect(refusal).toHaveProperty('blocked', expect.stringContaining('Select another successful release'));
+  Object.assign(f.bindings.environments[f.environmentName]!.platformBindings, releaseWorkflowRecord({}, older));
+  expect(await candidate()).toMatchObject({ commit: f.github.sha, workloads: [{ resource: webArn, image: result.results![0]!.imageUri }] });
+  source.workflow = older + '\n# edited after Hypervibe wrote it';
+  expect(await candidate()).toHaveProperty('blocked');
+  // A recorded file never excuses the other checks: the spec at that commit must still point at this repository.
+  source.workflow = older;
+  source.spec = { ...f.rawSpec, gitRemoteUrl: 'https://github.com/example/other' };
+  expect(await candidate()).toEqual({ blocked: expect.stringContaining('could not verify the original release workflow') });
 });
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });

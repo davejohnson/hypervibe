@@ -499,10 +499,13 @@ export function bindingSourceCommit(file: BindingExport, published = false): str
 
 /** Preserve every binding except observations that a release can change on the same workload. */
 function releaseTargets(bindings: Record<string, unknown>): Record<string, unknown> {
-  const provider = bindings.provider;
-  if (provider !== 'aws' && provider !== 'azure') return bindings;
-  const data = asRecord(bindings[provider]);
-  if (!data || data.kind !== 'opentofu') return bindings;
+  // Workflow receipts identify files, not cloud resources. Rollback authenticates
+  // them separately against GitHub's published release branch.
+  const { releaseWorkflows: _workflows, ...resources } = bindings;
+  const provider = resources.provider;
+  if (provider !== 'aws' && provider !== 'azure') return resources;
+  const data = asRecord(resources[provider]);
+  if (!data || data.kind !== 'opentofu') return resources;
   const target = { ...data };
   const services = asRecord(bindings.services);
   if (provider === 'azure') {
@@ -521,7 +524,7 @@ function releaseTargets(bindings: Record<string, unknown>): Record<string, unkno
   } else {
     for (const field of ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile']) delete target[field];
   }
-  const result = { ...bindings, [provider]: target };
+  const result = { ...resources, [provider]: target };
   if (provider === 'aws' && services) {
     result.services = Object.fromEntries(Object.entries(services).map(([name, value]) => {
       const service = asRecord(value);

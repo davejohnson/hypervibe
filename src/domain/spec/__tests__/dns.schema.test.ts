@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { environmentDomains, routeEnvironment } from '../../services/infrastructure-engine-selection.js';
 import { environmentSpecSchema, projectSpecSchema } from '../spec.schema.js';
 
 const environment = { hosting: { provider: 'aws-ecs' }, domain: 'app.example.com' };
@@ -21,7 +22,29 @@ describe('DNS desired state at the environment boundary', () => {
     expect(environmentSpecSchema.parse(target).domains?.[0]).toEqual({ ...extra, domain: 'client.other.org' });
     expect(environmentSpecSchema.safeParse({ ...target, domains: [{ ...extra, dns: cloudflare }] }).success).toBe(false);
     expect(environmentSpecSchema.safeParse({ ...target, domains: [{ domain: 'app.example.com', dns: cloudflare }] }).success).toBe(false);
-    expect(environmentSpecSchema.safeParse({ ...target, hosting: { provider: 'aws' } }).success).toBe(false);
+    expect(environmentSpecSchema.safeParse({ ...target, hosting: { provider: 'railway' } }).success).toBe(false);
+  });
+
+  it.each(['cloudrun', 'aws', 'azure'])('routes apex and www to the website and api to its own service on %s', provider => {
+    const spec = { hosting: { provider }, services: { website: { workloadKind: 'web' }, backend: { workloadKind: 'web' } },
+      domain: 'example.com', domainService: 'website', dns: cloudflare,
+      domains: [{ domain: 'www.example.com' }, { domain: 'api.example.com', service: 'backend' }] };
+    expect(environmentSpecSchema.parse(spec)).toMatchObject({ domainService: 'website', domains: spec.domains });
+    for (const service of ['missing', 'internal', 'jobs']) {
+      const invalid = { ...spec, services: { ...spec.services, internal: { workloadKind: 'web', public: false }, jobs: { workloadKind: 'worker' } },
+        domains: [{ domain: 'api.example.com', service }] };
+      expect(environmentSpecSchema.safeParse(invalid).success).toBe(false);
+    }
+  });
+
+  it('uses the configured service regardless of the hostname label or its position', () => {
+    const site = environmentSpecSchema.parse({ hosting: { provider: 'azure' },
+      services: { catalog: {}, invoices: {} }, domain: 'portal.acme.org', domainService: 'catalog',
+      domains: [{ domain: 'api.acme.org' }, { domain: 'billing.other.org', service: 'invoices' }] });
+    expect(environmentDomains(site).map(route => [route.domain, route.service])).toEqual([
+      ['portal.acme.org', 'catalog'], ['api.acme.org', 'catalog'], ['billing.other.org', 'invoices'],
+    ]);
+    expect(routeEnvironment(site, 'billing.other.org').domainService).toBe('invoices');
   });
 
   it('keeps old custom-domain specs without adding DNS ownership', () => {
