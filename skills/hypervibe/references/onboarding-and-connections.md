@@ -145,6 +145,15 @@ from its database settings to use the hosting platform's own database (Railway
 Postgres, Cloud SQL, RDS or Azure PostgreSQL). Preserve an explicit provider choice.
 Leave the database block absent when the app does not need a database.
 
+For a Google Cloud site with staging, use separate Google projects for the two
+environments. Give staging its own database and login on the site's Cloud SQL
+instance. The default for a new preview records the host environment and an
+isolated Google project when the app or repository can identify it. Keep existing
+resource bindings. A new tenant on an established server requires restricted
+production logins and a reviewed grant for staging to connect. The staging
+plan covers its database, credentials and any additional storage or worker
+costs. Review any changes to the host instance separately with its owner.
+
 ## Application configuration
 
 For credential adoption or rotation, first inspect `hv_secrets` with an explicit
