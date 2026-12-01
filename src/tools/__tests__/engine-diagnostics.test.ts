@@ -72,11 +72,15 @@ it('reads exact Azure native identity and scoped workspace logs, and rejects unh
     if (url.includes('/token')) return Response.json({ access_token: 'synthetic-token', expires_in: 3600 });
     if (url.includes('api.loganalytics')) {
       const query = JSON.parse(String(init.body)).query as string;
-      const sameWorkloadElsewhere = !query.includes("EnvironmentName_s == 'exact-staging'") || !query.includes(managedEnvironmentId);
+      // What real Azure does: rows carry the environment's generated name and an empty resource ID, so a query
+      // that filters on the resource name or the resource ID matches nothing at all.
+      if (query.includes("EnvironmentName_s == 'exact-staging'") || query.includes('_ResourceId')) return Response.json({ tables: [{ name: 'PrimaryResult',
+        columns: [{ name: 'TimeGenerated', type: 'datetime' }, { name: 'Message', type: 'string' }, { name: 'Severity', type: 'string' }], rows: [] }] });
+      const sameWorkloadElsewhere = !query.includes("EnvironmentName_s == 'agreeableforest-646e2194'");
       const message = sameWorkloadElsewhere ? 'foreign-same-named-service' : 'ERROR synthetic-token';
       return Response.json({ tables: [{ name: 'PrimaryResult', columns: [{ name: 'TimeGenerated', type: 'datetime' }, { name: 'Message', type: 'string' }, { name: 'Severity', type: 'string' }], rows: [['2026-01-01T00:00:00Z', message, 'error']] }] });
     }
-    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
+    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { defaultDomain: 'agreeableforest-646e2194.northeurope.azurecontainerapps.io', appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
     if (url.includes('/revisions/')) return Response.json({ id: `${appId}/revisions/exact-revision`, properties: { provisioningState: 'Provisioned', healthState: 'Unhealthy', runningState: 'Running' } });
     return Response.json({ id: appId, name: 'exact-staging-web', location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: 'exact-revision', latestReadyRevisionName: 'older-revision' } });
   }));
@@ -181,7 +185,7 @@ function azureTransport(options: { replicas?: number; queryError?: boolean; reso
     calls.push(url);
     if (url.includes('/token')) return Response.json({ access_token: 'synthetic-token', expires_in: 3600 });
     if (url.includes('api.loganalytics')) return Response.json(options.queryError ? { error: { code: 'PartialError' }, tables: [] } : { tables: [{ name: 'PrimaryResult', columns: [{ name: 'TimeGenerated' }, { name: 'Message' }, { name: 'Severity' }], rows: [] }] });
-    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
+    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { defaultDomain: 'agreeableforest-646e2194.northeurope.azurecontainerapps.io', appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
     if (url.includes('/executions')) return Response.json({ value: [{ id: `${nativeId}/executions/exact-run`, properties: { status: options.jobStatus ?? 'Failed', startTime: '2026-11-01T00:00:00Z', template: { containers: [{ name: 'app', image: 'registry/app@sha256:exact' }] } } }], ...(options.nextLink ? { nextLink: options.nextLink } : {}) });
     if (options.readDenied) return Response.json({ error: { message: 'synthetic-token' } }, { status: 403 });
     if (options.resourceMissing) return Response.json({}, { status: 404 });

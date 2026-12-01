@@ -147,8 +147,9 @@ function azureLogTable(rows: unknown[]) {
   return { tables: [{ name: 'PrimaryResult', columns: ['TimeGenerated', 'Environment', 'Workload', 'Message', 'Severity', 'Item'].map(name => ({ name })), rows }] };
 }
 function azureResource(path: string) {
-  if (path === jobId) return { id: jobId, location: 'westus2', properties: { environmentId: managedEnvironmentId } };
-  if (path === managedEnvironmentId) return { id: managedEnvironmentId, properties: { appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } };
+  // As real Azure answers: a display-name location, and a generated environment name that log rows carry.
+  if (path === jobId) return { id: jobId, location: 'West US 2', properties: { environmentId: managedEnvironmentId } };
+  if (path === managedEnvironmentId) return { id: managedEnvironmentId, properties: { defaultDomain: 'agreeableforest-646e2194.westus2.azurecontainerapps.io', appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } };
   throw new Error('unexpected resource');
 }
 
@@ -163,7 +164,7 @@ it('reads scoped Azure execution pages and queries the verified shared workspace
     if (url.hostname !== 'api.loganalytics.azure.com') return Response.json(azureResource(url.pathname));
     if (body.timespan === since + '/' + until) return Response.json(azureLogTable(Array(501).fill([])));
     return Response.json(azureLogTable(body.timespan?.toString().startsWith(since) ? [
-      [end, 'acme-apps', 'acme-prod-nightly', 'Error: Authorization: Bearer logs-' + token, '', 'native-item'],
+      [end, 'agreeableforest-646e2194', 'acme-prod-nightly', 'Error: Authorization: Bearer logs-' + token, '', 'native-item'],
     ] : []));
   });
   const runs: RuntimeExecution[] = [];
@@ -177,7 +178,7 @@ it('reads scoped Azure execution pages and queries the verified shared workspace
   ]);
   const query = calls.find(c => c.url.hostname === 'api.loganalytics.azure.com')!;
   expect(query.url.pathname).toBe('/v1/workspaces/' + workspaceId + '/query');
-  expect(query.body.query).toContain("EnvironmentName_s == 'acme-apps' and ContainerJobName_s == 'acme-prod-nightly'");
+  expect(query.body.query).toContain("EnvironmentName_s == 'agreeableforest-646e2194' and ContainerJobName_s == 'acme-prod-nightly'");
   expect(query.init.headers).toMatchObject({ authorization: 'Bearer logs-' + token });
 });
 
@@ -268,8 +269,8 @@ it('reports an unpageable dense Azure millisecond, retains visible errors and co
     if (url.hostname !== 'api.loganalytics.azure.com') return Response.json(azureResource(url.pathname));
     const [from, to] = String(body.timespan).split('/');
     if (from <= start && start < to) return Response.json(azureLogTable(Array.from({ length: 501 }, (_, i) =>
-      [start, 'acme-apps', 'acme-prod-nightly', 'failure ' + i, 'ERROR', String(i)])));
-    return Response.json(azureLogTable(from <= later && later < to ? [[later, 'acme-apps', 'acme-prod-nightly', 'next failure', 'ERROR', 'later']] : []));
+      [start, 'agreeableforest-646e2194', 'acme-prod-nightly', 'failure ' + i, 'ERROR', String(i)])));
+    return Response.json(azureLogTable(from <= later && later < to ? [[later, 'agreeableforest-646e2194', 'acme-prod-nightly', 'next failure', 'ERROR', 'later']] : []));
   });
   const now = new Date(Date.parse(start) + 6000);
   const result = await pollRuntime({ binding: azure, repositoryId: '27', previous: {
