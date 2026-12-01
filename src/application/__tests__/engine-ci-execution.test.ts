@@ -168,14 +168,15 @@ it('accepts a workflow from an older template when this installation recorded wr
   serveReleaseArtifact(source);
   const written = new Set([older]);
   const candidate = (recorded?: (workflow: string) => boolean) => ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha, recorded);
-  expect(await candidate()).toHaveProperty('blocked');
+  // The refusal says what is wrong and both ways out.
+  expect(await candidate()).toEqual({ blocked: expect.stringMatching(/hypervibe-release-preview\.yml at [0-9a-f]{7}\) is not one Hypervibe recorded writing.*revert the commit and push.*install the Hypervibe version/s) });
   expect(await candidate(workflow => written.has(workflow))).toMatchObject({ commit: f.github.sha, workloads: [{ resource: webArn, image: result.results![0]!.imageUri }] });
   source.workflow = older + '\n# edited after Hypervibe wrote it';
   expect(await candidate(workflow => written.has(workflow))).toHaveProperty('blocked');
   // A recorded file never excuses the other checks: the spec at that commit must still point at this repository.
   source.workflow = older;
   source.spec = { ...f.rawSpec, gitRemoteUrl: 'https://github.com/example/other' };
-  expect(await candidate(workflow => written.has(workflow))).toHaveProperty('blocked');
+  expect(await candidate(workflow => written.has(workflow))).toEqual({ blocked: expect.stringContaining('could not verify the original release workflow') });
 });
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });

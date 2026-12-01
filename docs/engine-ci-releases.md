@@ -71,10 +71,13 @@ restores its per-workload image digests through the configured cloud connection.
 The local rollback skips builds, release commands and data recovery.
 
 Rollback accepts a past release only when its workflow file is one Hypervibe wrote.
-Each `hv_launch` records the exact file it writes in the local database, and a
-recorded file stays accepted after a later Hypervibe changes the template. A file
-with no local record, such as one written from another computer or before this
-record existed, is accepted only while the current template still renders it.
+Each `hv_launch` records a fingerprint of the exact file it writes under
+`releaseWorkflows` in the environment's entry in `.hypervibe/bindings.json`. Commit
+that change with the workflow file. A recorded file stays accepted after a later
+Hypervibe changes the template, on any computer with the repository. A file with
+no record is accepted only while the current template still renders it. The
+record guards against accidental edits; anyone who can push to the release
+branch can already release.
 Provider-specific refusals remain in force. A receipt establishes what the
 runner observed; it does not prove a later scheduled job succeeded or qualify
 backup/recovery readiness. Live qualification remains tracked separately from

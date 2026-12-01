@@ -23,6 +23,9 @@ const gcpBindings = z.object({ projectId: z.string(), environmentId: z.string(),
   kind: z.literal('opentofu'), releaseJob: z.string().optional(), ci: z.object({ repository: z.string(), provider: z.string(), releaseIdentity: z.string() }),
 }), services: z.record(z.string(), z.object({ resourceUid: z.string().min(1).optional(), serviceId: z.string().optional(), jobName: z.string().optional(), workerPoolName: z.string().optional() })) });
 
+/** The one refusal a person can act on: every other failure here means the release evidence itself is inconsistent. */
+class UnrecognizedWorkflow extends Error {}
+
 /** Derive the producing workflow and exact workload/registry identities from its own commit. */
 function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string; wrote: boolean }) {
   const { repository, branch, name } = input;
@@ -38,14 +41,14 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
     const config = gcpBoundRelease(spec, name, bound, { gcpProjectId: bound.projectId, region: bound.environmentId }, bound.engine.ci);
     if ('blocked' in config || !(input.wrote || input.workflow === renderReleaseWorkflow(config)
       || config.production === undefined && input.workflow === renderReleaseWorkflow({ ...config, production: false }))) {
-      throw new Error('The producing Google Cloud workflow is not recognized.');
+      throw new UnrecognizedWorkflow();
     }
     for (const w of config.services) expected.set(w.name, { resource: `projects/${bound.projectId}/locations/${bound.environmentId}/${w.kind}/${w.resource}`, registry: w.image, resourceUid: bound.services[w.name]?.resourceUid });
   } else {
     const admitted = admitEngineCiRelease({ ...input, environmentName: name, ref: 'refs/heads/' + branch });
     if (admitted.status !== 'ready') throw new Error('The original CI environment is not applied.');
     const { binding } = admitted;
-    if (!input.wrote && !isEngineCiReceiptProducer(binding, input.workflow)) throw new Error('The producing workflow is not recognized.');
+    if (!input.wrote && !isEngineCiReceiptProducer(binding, input.workflow)) throw new UnrecognizedWorkflow();
     const registry = binding.aws?.repositoryUrl ?? binding.azure!.registryLoginServer + '/' + AZURE_IMAGE_REPOSITORY;
     const bound = z.object({ services: z.record(z.string(), z.object({ serviceId: z.string(), resourceCreatedAt: z.string().min(1).optional() })).optional() })
       .parse(repoBindingsFileSchema.parse(input.bindings).environments[name]?.platformBindings);
@@ -58,7 +61,7 @@ function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow:
 }
 
 /**
- * `wrote` answers whether this installation recorded writing exactly this workflow file. Without it, a
+ * `wrote` answers whether the environment's bindings record Hypervibe writing exactly this workflow file. Without it, a
  * past file is recognized only when today's template still renders it, so every template change would
  * strand the releases made before it.
  */
@@ -118,7 +121,11 @@ export async function ciRollbackCandidate(current: ProjectSpec, name: string, sh
     const runStartedAt = run.run_started_at === currentRun.run_started_at && Date.parse(run.run_started_at ?? '') <= Date.parse(artifact.created_at) ? run.run_started_at : undefined;
     if (released.baseImage && !workloads.every(w => w.image.split('@')[0] === released.baseImage!.split('@')[0])) throw new Error('Different base image registry.');
     return { commit: sha, sourceRunId: String(run.id), ...(runStartedAt ? { runStartedAt } : {}), workloads, baseImage: released.baseImage, hasDockerfile: released.hasDockerfile };
-  } catch {
+  } catch (error) {
+    if (error instanceof UnrecognizedWorkflow) return { blocked: `The workflow file that made this release (${workflow} at ${sha.slice(0, 7)}) is not one Hypervibe recorded writing, `
+      + 'and the current Hypervibe would not write it. It was either edited by hand or written by an earlier Hypervibe before these records were kept, '
+      + 'so its release record cannot be trusted and nothing was changed. To undo the release, revert the commit and push so a new release runs. '
+      + 'Or install the Hypervibe version named in that workflow file and roll back with it.' };
     return { blocked: 'Hypervibe could not verify the original release workflow, commit, image receipt and workload identities for this SHA.' };
   }
 }

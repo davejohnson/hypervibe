@@ -5,7 +5,9 @@ import path from 'node:path';
 import * as infrastructure from '../infrastructure-engine.js';
 import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
-import { ReleaseWorkflowRepository } from '../../adapters/db/repositories/release-workflow.repository.js';
+import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
+import { mergeRepoPlatformBindings, publicPlatformBindings } from '../../domain/spec/repo-bindings-file.js';
+import { wroteReleaseWorkflow } from '../../domain/spec/release-workflow-record.js';
 import { environmentDeploymentContractHashForApply } from '../../domain/services/deployment-contract.service.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 
@@ -32,7 +34,9 @@ it('records the release workflow it writes, so a later rollback can recognize th
     services: { web: { serviceId: `arn:aws:ecs:${region}:${account}:service/${prefix}/${prefix}-web`, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`,
       sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
-  const ctx = { repos: { projects: { findById: () => project }, environments: { findByProjectAndName: () => ({ id: 'env1', name: 'preview', platformBindings: { engineCi } }) } } } as never;
+  const environments = new EnvironmentRepository();
+  const environment = environments.create({ projectId: project.id, name: 'preview', platformBindings: { engineCi } });
+  const ctx = { repos: { projects: { findById: () => project }, environments } } as never;
   resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: account } });
   vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);
   vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', message: 'verified', url: 'https://app.example.org' }] } as never);
@@ -40,7 +44,15 @@ it('records the release workflow it writes, so a later rollback can recognize th
   const result = await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'preview', sourceDirectory: directory });
   expect(result, JSON.stringify(result)).toMatchObject({ status: 'live', ciWorkflow: { changed: true } });
   const file = readFileSync(path.join(directory, '.github/workflows/hypervibe-release-preview.yml'), 'utf8');
-  const written = new ReleaseWorkflowRepository();
-  expect(written.wrote(project.id, 'preview', file)).toBe(true);
-  expect(written.wrote(project.id, 'preview', file + '# edited')).toBe(false);
+  const recorded = () => environments.findById(environment.id)!.platformBindings;
+  expect(wroteReleaseWorkflow(recorded(), file)).toBe(true);
+  expect(wroteReleaseWorkflow(recorded(), file + '# edited')).toBe(false);
+  // A teammate receives the record through the committed bindings file.
+  const committed = publicPlatformBindings(environments.findById(environment.id)!, undefined);
+  expect(wroteReleaseWorkflow(committed, file)).toBe(true);
+  // Pulling the file on another computer brings the record with it.
+  expect(wroteReleaseWorkflow(mergeRepoPlatformBindings({}, committed), file)).toBe(true);
+  // Launching again with the same file adds nothing.
+  await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'preview', sourceDirectory: directory });
+  expect(recorded().releaseWorkflows).toHaveLength(1);
 });
