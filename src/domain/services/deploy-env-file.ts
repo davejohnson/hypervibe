@@ -239,7 +239,12 @@ export function loadDeployEnvFile(options: {
   if (!filePath) return null;
   if (defaults) {
     const files = [defaults.base, ...(defaults.specific ? [defaults.specific] : [])];
-    preflightRepoEnvFiles(defaults.root, files.map(file => path.basename(file)));
+    const missingRules = preflightRepoEnvFiles(defaults.root, files.map(file => path.basename(file)))
+      .filter(name => existsSync(path.join(defaults.root, name)));
+    if (missingRules.length) {
+      const entries = missingRules.map(name => '/' + name).join(' and ');
+      throw new Error(`Git can stage ${missingRules.join(', ')}. Add ${entries} to the repository’s .gitignore, one entry per line, then retry.`);
+    }
     for (const file of files) {
       if (process.platform !== 'win32' && existsSync(file) && (lstatSync(file).mode & 0o077)) {
         throw new Error(`Only your user may have access to ${file}. Remove group and other permissions with chmod go-rwx on that file, then retry.`);

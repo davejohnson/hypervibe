@@ -882,11 +882,18 @@ describe('hv_spec', () => {
         { cwd: repoDir }
       )).toEqual(Buffer.alloc(0));
 
-      const syncPlan = await t.call('hv_plan', {
-        project: projectName,
-        env: 'staging',
-        includeEnvFile: true,
-      });
+      const ignoreFile = path.join(repoDir, '.gitignore');
+      const protectedRules = readFileSync(ignoreFile, 'utf8');
+      const exposedRules = protectedRules + '\n!/.env.staging\n';
+      writeFileSync(ignoreFile, exposedRules);
+      const input = { project: projectName, env: 'staging', includeEnvFile: true };
+      const refused = await t.call('hv_plan', input);
+      expect(refused.ok).toBe(false);
+      expect(refused.error?.message).toMatch(/\.env\.staging.*\.gitignore/);
+      expect(readFileSync(ignoreFile, 'utf8')).toBe(exposedRules);
+      expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
+      writeFileSync(ignoreFile, protectedRules);
+      const syncPlan = await t.call('hv_plan', input);
       expect(syncPlan.ok).toBe(true);
       expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
       expect(readFileSync(path.join(repoDir, '.env'), 'utf8')).toBe(baseValues);

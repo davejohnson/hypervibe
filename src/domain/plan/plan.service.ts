@@ -3188,7 +3188,7 @@ export class PlanService {
         .filter((key) => managedEnvKeys.has(key))
         .sort();
       if (envFile.missingEnvSpecificPath) {
-        envFileWarnings.push(`No environment-specific deploy env file found at ${envFile.missingEnvSpecificPath}; using base ${envFile.path} for environment "${environmentName}" and copying selected runtime keys into the plan. Create ${envFile.missingEnvSpecificPath} or adjust envFile.mode/include/exclude if these values should differ.`);
+        envFileWarnings.push(`No environment-specific deploy env file found at ${envFile.missingEnvSpecificPath}. This plan is using base ${envFile.path} for environment "${environmentName}". To use different values, create ${envFile.missingEnvSpecificPath} as a private, Git-ignored file or adjust envFile.mode/include/exclude, then rerun hv_plan and review the new plan before applying.`);
       }
       if (loadedKeys.length > 0) {
         const inherited = loadedKeys.filter(key => envFile.inheritedKeys?.includes(key));
@@ -3205,7 +3205,7 @@ export class PlanService {
         envFileWarnings.push(`Skipped ${envFile.localValueKeys.length} .env key(s) with local-only values in runtime mode: ${envFile.localValueKeys.join(', ')}.`);
       }
       if (envFile.emptyKeys.length > 0) {
-        envFileWarnings.push(`Missing values for ${envFile.emptyKeys.length} selected .env key(s): ${envFile.emptyKeys.join(', ')}. Fill them before apply.`);
+        envFileWarnings.push(`Missing values for ${envFile.emptyKeys.length} selected .env key(s): ${envFile.emptyKeys.join(', ')}. Fill them locally, then rerun hv_plan and review the new plan before applying.`);
       }
       if (shadowedByManaged.length > 0) {
         envFileWarnings.push(`Ignored ${shadowedByManaged.length} .env key(s) because Hypervibe manages them from infrastructure: ${shadowedByManaged.join(', ')}.`);

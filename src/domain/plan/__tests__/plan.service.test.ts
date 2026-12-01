@@ -3413,7 +3413,7 @@ describe('PlanService.plan', () => {
       expect(plan.warnings).toContainEqual(expect.stringContaining('Ignored 2 .env key(s) that do not match envFile policy: LOCAL_DEBUG_FLAG, NODE_ENV'));
       expect(plan.warnings).toContainEqual(expect.stringContaining('Skipped 1 .env key(s) with local-only values in runtime mode: WEBHOOK_URL'));
       expect(plan.warnings).toContainEqual(expect.stringContaining('Skipped 2 provider-only .env key(s): NPM_TOKEN, RAILWAY_API_TOKEN'));
-      expect(plan.warnings).toContainEqual(expect.stringContaining('Missing values for 1 selected .env key(s): SESSION_SECRET'));
+      expect(plan.warnings).toContainEqual(expect.stringMatching(/Missing values for 1 selected .env key\(s\): SESSION_SECRET.*hv_plan.*review the new plan/i));
 
       const doc = new RunRepository().findById(plan.planRunId)!.plan as Record<string, unknown>;
       const overrides = doc.overrides as Record<string, unknown>;
@@ -3476,10 +3476,19 @@ describe('PlanService.plan', () => {
 
       try {
         process.chdir(path.join(root, 'app'));
-        const result = await new PlanService().plan(project, 'staging', { includeEnvFile: true });
+        const service = new PlanService();
+        const before = new RunRepository().findByProjectId(project.id).map(run => run.id);
+        const refused = await service.plan(project, 'staging', { includeEnvFile: true });
+        expect(refused).toEqual({ error: expect.stringMatching(/\.env.*\.gitignore/) });
+        expect(JSON.stringify(refused)).not.toContain('SG.base');
+        expect(new RunRepository().findByProjectId(project.id).map(run => run.id)).toEqual(before);
+        expect(existsSync(path.join(realRoot, '.gitignore'))).toBe(false);
+        writeFileSync(path.join(realRoot, '.gitignore'), '/.env\n');
+        const result = await service.plan(project, 'staging', { includeEnvFile: true });
         const plan = result as Exclude<typeof result, { error: string }>;
 
         expect(existsSync(stagingEnvFile)).toBe(false);
+        expect(plan.warnings).toContainEqual(expect.stringMatching(/environment-specific deploy env file.*hv_plan.*review the new plan/i));
         expect(plan.warnings).toContainEqual(expect.stringContaining(`using base ${baseEnvFile}`));
         const doc = new RunRepository().findById(plan.planRunId)!.plan as Record<string, unknown>;
         const overrides = doc.overrides as Record<string, unknown>;

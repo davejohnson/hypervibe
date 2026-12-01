@@ -295,9 +295,9 @@ function repoEnvIgnoreChanges(
   return { gitignorePath, protectedNames, missingIgnoreRules, envExampleIgnored };
 }
 
-/** Validate the files and Git tracking state without preparing local files. */
-export function preflightRepoEnvFiles(root: string, protectedFileNames: string[]): void {
-  repoEnvIgnoreChanges(root, protectedFileNames);
+/** Validate the files and tracking state, and report paths missing a Git ignore rule. */
+export function preflightRepoEnvFiles(root: string, protectedFileNames: string[]): string[] {
+  return repoEnvIgnoreChanges(root, protectedFileNames).missingIgnoreRules;
 }
 
 export function ensureRepoEnvFilesIgnored(

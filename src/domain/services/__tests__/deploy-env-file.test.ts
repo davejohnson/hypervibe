@@ -23,8 +23,9 @@ function isolatedGitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function initRepo(root: string): void {
+function initRepo(root: string, ignoreRules = '/.env\n/.env.production\n/.env.staging\n'): void {
   execFileSync('git', ['init', '--quiet'], { cwd: root, env: isolatedGitEnv() });
+  writeFileSync(path.join(root, '.gitignore'), ignoreRules);
 }
 
 describe('deploy-env-file', () => {
@@ -146,10 +147,11 @@ describe('deploy-env-file', () => {
 
   it('reads the base .env when the environment-specific file is missing', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-deploy-env-fallback-'));
-    initRepo(root);
+    initRepo(root, '/.env\n');
     mkdirSync(path.join(root, 'app'));
     const basePath = path.join(root, '.env');
     const stagingPath = path.join(root, '.env.staging');
+    expect(loadDeployEnvFile({ startDir: root, envName: 'staging' })).toBeNull();
     writeFileSync(basePath, 'SENDGRID_API_KEY=SG.base\n', { mode: 0o600 });
 
     expect(defaultDeployEnvFilePath(path.join(root, 'app'), 'staging')).toBe(basePath);
@@ -166,7 +168,7 @@ describe('deploy-env-file', () => {
       emptyKeys: [],
     });
     expect(existsSync(stagingPath)).toBe(false);
-    expect(existsSync(path.join(root, '.gitignore'))).toBe(false);
+    expect(readFileSync(path.join(root, '.gitignore'), 'utf8')).toBe('/.env\n');
   });
 
   it('reads only policy-selected portable values from the fallback', () => {
