@@ -51,7 +51,12 @@ permission to transfer an existing domain or create billable resources.
 
 Choose the settings on the user's behalf. For example, an interactive site
 may need always-on web capacity. A short-lived preview can scale down.
-Set the branch and automatic deploy behavior from the requested release workflow.
+For a new preview app on Google Cloud, AWS or Azure, `hv_spec` selects
+deploy-on-push from the verified GitHub default branch when GitHub Actions
+supports its workloads. Honor an explicit release choice. If the default branch
+is unavailable, follow the warning from `hv_spec` and set the verified branch
+explicitly once GitHub is connected. Review and approve the planned access
+before applying it, then publish the release workflow to activate it.
 Do not require staging for a site that only needs a live environment. If several
 existing sites could be the target, use the request and route evidence to
 resolve which one before paying for resources or changing traffic.

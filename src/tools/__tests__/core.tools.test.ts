@@ -427,6 +427,137 @@ describe('hv_spec', () => {
     } finally { vi.restoreAllMocks(); await t.close(); }
   });
 
+  it('records push releases on the verified default branch for new cloud previews', async () => {
+    const project = 'preview-releases';
+    const cwd = process.cwd();
+    const root = realpathSync(mkdtempSync(path.join(tempDir, 'checkout-')));
+    const t = await makeClient();
+    const app = (provider: string) => ({ hosting: { provider }, services: { web: {} } });
+    try {
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: root });
+      git('init', '-q', '-b', 'feature');
+      git('-c', 'user.name=Example', '-c', 'user.email=example@example.com', 'commit', '-qm', 'Example app', '--allow-empty');
+      git('remote', 'add', 'origin', 'https://github.com/example/' + project + '.git');
+      git('update-ref', 'refs/remotes/origin/trunk', 'HEAD');
+      git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk');
+      process.chdir(root);
+      const result = await t.call('hv_spec', { project, spec: {
+        primaryEnvironment: 'staging',
+        environments: {
+          staging: app('cloudrun'), production: app('cloudrun'), verify: app('aws'), demo: app('azure'),
+          tools: { hosting: { provider: 'aws' }, database: {} },
+          manual: { ...app('azure'), deploy: { strategy: 'manual' } },
+          cleared: { ...app('aws'), deploy: null },
+          custom: { ...app('aws'), deploy: { strategy: 'branch', trigger: 'ci', branch: 'next', autoDeploy: false } },
+          legacyhost: app('railway'),
+          internal: { ...app('aws'), services: { api: { public: false } } },
+        },
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const { environments } = (await t.call('hv_spec', { project })).data.spec;
+      for (const name of ['production', 'verify', 'demo']) {
+        expect(environments[name].deploy).toEqual({ strategy: 'branch', trigger: 'ci', branch: 'trunk', autoDeploy: true });
+      }
+      for (const name of ['staging', 'tools', 'legacyhost', 'internal', 'cleared']) expect(environments[name].deploy).toBeUndefined();
+      expect(environments.manual.deploy).toEqual({ strategy: 'manual' });
+      expect(environments.custom.deploy).toEqual({ strategy: 'branch', trigger: 'ci', branch: 'next', autoDeploy: false });
+    } finally { process.chdir(cwd); await t.close(); }
+  });
+
+  it('keeps an offline preview manual and accepts its verified branch through an explicit spec edit', async () => {
+    const t = await makeClient();
+    const project = 'offline-preview';
+    const gitRemoteUrl = 'https://github.com/example/' + project + '.git';
+    const app = { hosting: { provider: 'aws' }, production: false, services: { web: {} } };
+    try {
+      const existing = new ProjectRepository().create({ name: project, gitRemoteUrl });
+      new SpecStore().replace(existing, { version: 1, project, environments: { legacy: app } });
+      new EnvironmentRepository().create({ projectId: existing.id, name: 'installed' });
+      const branch = vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue(undefined);
+      const added = await t.call('hv_spec', { project, spec: { environments: { preview: app, installed: app, cleared: { ...app, deploy: null } } } });
+      expect(added.ok, JSON.stringify(added)).toBe(true);
+      expect(added.warnings).toContainEqual(expect.stringContaining('Verify the default branch of example/' + project));
+      expect(branch).toHaveBeenCalledExactlyOnceWith('example/' + project, null);
+      branch.mockClear().mockResolvedValue('release');
+      const unrelated = await t.call('hv_spec', { project, spec: {} });
+      expect(unrelated.ok).toBe(true);
+      expect(branch).not.toHaveBeenCalled();
+      const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
+      const saved = await read();
+      for (const name of ['preview', 'legacy', 'installed', 'cleared']) expect(saved[name].deploy).toBeUndefined();
+      const deploy = { strategy: 'branch', trigger: 'ci', branch: 'release', autoDeploy: true };
+      const edited = await t.call('hv_spec', { project, spec: { environments: { preview: { deploy } } } });
+      expect(edited.ok, JSON.stringify(edited)).toBe(true);
+      expect((await read()).preview.deploy).toEqual(deploy);
+    } finally { await t.close(); }
+  });
+
+  it('preserves the manual release chosen while a new preview looks up the GitHub branch', async () => {
+    const t = await makeClient();
+    const project = 'concurrent-preview';
+    const remote = 'https://github.com/example/' + project;
+    const cwd = process.cwd();
+    const repoSetting = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+    const [first, second] = ['a', 'b'].map(dir => {
+      const checkout = path.join(tempDir, dir);
+      mkdirSync(checkout);
+      execFileSync('git', ['init', '-q'], { cwd: checkout });
+      execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: checkout });
+      return checkout;
+    });
+    try {
+      process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
+      process.chdir(first!);
+      const app = { hosting: { provider: 'aws' }, services: { web: {} } };
+      const initial = await t.call('hv_spec', { project, spec: {
+        gitRemoteUrl: remote, projectCare: { runtimeObservation: false, backups: false }, environments: { live: app },
+      } });
+      expect(initial.ok).toBe(true);
+      const file = '.hypervibe/spec.json';
+      mkdirSync(path.join(second!, '.hypervibe'));
+      writeFileSync(path.join(second!, file), readFileSync(path.join(first!, file)));
+      let lookupStarted!: () => void;
+      let finishLookup!: (branch: string) => void;
+      const started = new Promise<void>(resolve => { lookupStarted = resolve; });
+      vi.spyOn(careBranch, 'projectDefaultBranch').mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; lookupStarted(); }));
+      const edit = t.call('hv_spec', { project, spec: { environments: { test: app } } });
+      await started;
+      process.chdir(second!);
+      const manual = await t.call('hv_spec', { project, spec: { environments: { test: { ...app, deploy: { strategy: 'manual' } } } } });
+      process.chdir(first!);
+      finishLookup('trunk');
+      expect(manual.ok).toBe(true);
+      expect((await edit).error.message).toContain('Project settings changed');
+      expect(JSON.parse(readFileSync(path.join(first!, file), 'utf8')).environments.test).toBeUndefined();
+      expect(JSON.parse(readFileSync(path.join(second!, file), 'utf8')).environments.test.deploy).toEqual({ strategy: 'manual' });
+    } finally {
+      process.chdir(cwd);
+      if (repoSetting === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+      else process.env.HYPERVIBE_DISABLE_REPO_SPEC = repoSetting;
+      await t.close();
+    }
+  });
+
+  it('validates a promotion against the completed preview policy and the target cloud', async () => {
+    const t = await makeClient();
+    const project = 'review-promotion';
+    vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue('trunk');
+    try {
+      const app = { hosting: { provider: 'aws' }, services: { web: {} } };
+      const setup = { gitRemoteUrl: 'https://github.com/example/' + project, environments: {
+        preview: { ...app, production: false }, live: { ...app, production: true,
+          deploy: { strategy: 'branch', trigger: 'ci', branch: 'trunk', autoDeploy: false, promoteFrom: 'preview' } },
+      } };
+      const result = await t.call('hv_spec', { project, spec: setup });
+      expect(result.ok).toBe(false);
+      expect(result.error.message).toContain('deploy.promoteFrom is not yet managed');
+      const invalid = await t.call('hv_spec', { project, spec: { ...setup, environments: { ...setup.environments,
+        preview: { ...setup.environments.preview, deploy: { strategy: 'manual' } },
+      } } });
+      expect(invalid.error.details).toContainEqual(expect.objectContaining({ message: expect.stringContaining('promoteFrom source') }));
+    } finally { await t.close(); }
+  });
+
   it('records where a new app is live and preserves that choice on a full spec replacement', async () => {
     const t = await makeClient();
     const project = 'environment-roles';

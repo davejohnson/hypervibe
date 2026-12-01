@@ -18,6 +18,10 @@ export interface ProjectSpecRow {
 }
 
 export class ProjectSpecRepository {
+  withWriteTransaction<T>(write: () => T): T {
+    return getDb().transaction(write).immediate();
+  }
+
   insert(projectId: string, revision: number, document: unknown, writer: ProjectSpecWriter = currentSpecWriter()): ProjectSpecRow {
     const db = getDb();
     const id = randomUUID();
