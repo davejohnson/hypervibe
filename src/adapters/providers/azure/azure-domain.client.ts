@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { z } from 'zod';
 import { PublicDnsClient, normalizeDnsName } from '../../dns/public-dns.client.js';
-import { ARM, AZURE_SCOPES, azureRest, type RestResult, type AzureTokenProvider } from './azure-ops.client.js';
+import { ARM, AZURE_SCOPES, AZURE_TIMESTAMP, azureRest, type RestResult, type AzureTokenProvider } from './azure-ops.client.js';
 import { azureCertificateId, type AzureDomainScope, type AzureHostnameBinding } from './tofu/azure-domain.config.js';
 import { dnsHostnameSchema } from '../../../domain/spec/dns.schema.js';
 import type { DesiredDnsRecord } from '../../../application/dns-engine.js';
 
 const nativeId = z.string().min(1);
-const resource = z.object({ id: nativeId, tags: z.record(z.string(), z.string()), systemData: z.object({ createdAt: z.string().datetime({ offset: true }) }) });
+const resource = z.object({ id: nativeId, tags: z.record(z.string(), z.string()), systemData: z.object({ createdAt: z.string().regex(AZURE_TIMESTAMP) }) });
 const nativeHostname = z.string().refine(name => name.trim() === name && dnsHostnameSchema.safeParse(name).success);
 const appSchema = resource.extend({ properties: z.object({
   provisioningState: z.literal('Succeeded'), managedEnvironmentId: nativeId.optional(), environmentId: nativeId.optional(),

@@ -3,7 +3,7 @@ import type { ProviderRuntimeLogsRequest, ProviderRuntimeLogsResult } from '../.
 import { stateResources, stateString, workloadBinding, workloadOwnerTag, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
 import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 import type { AzureEngineCredentials } from './azure-engine.adapter.js';
-import { ARM, AZURE_SCOPES, AzureTokens, azureRest } from './azure-ops.client.js';
+import { ARM, AZURE_SCOPES, AzureTokens, azureRest, sameAzureLocation } from './azure-ops.client.js';
 const APPS_API = 'api-version=2025-01-01';
 
 import { azureKey } from './tofu/azure-engine.config.js';
@@ -61,7 +61,7 @@ export class AzureWorkloadDiagnostics {
       const properties = record(resource.properties);
       const environmentId = properties.environmentId ?? properties.managedEnvironmentId;
       if (typeof environmentId !== 'string' || environmentId.toLowerCase() !== b.managedEnvironmentId!.toLowerCase()
-        || typeof resource.location !== 'string' || resource.location.toLowerCase() !== b.region.toLowerCase()) throw new Error('Azure did not confirm the recorded workload environment and location.');
+        || !sameAzureLocation(resource.location, b.region)) throw new Error('Azure did not confirm the recorded workload environment and location.');
     }
     return resource;
   }

@@ -675,6 +675,10 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   if (problems.length) return { blocked: problems };
   const context = await resolveAzureEngineContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
+  // A release keeps its image record on the computer that made it. Without it, a plan would rebuild from this checkout or leave the workloads out.
+  const { ensureAzureImageRecord } = await import('./azure-image-record.js');
+  const imageUnknown = await ensureAzureImageRecord((id, bindings) => ctx.repos.environments.updatePlatformBindings(id, bindings), context, environmentSpec.services);
+  if (imageUnknown) return { blocked: [imageUnknown] };
 
   const observerIntent = runtimeObservationIntent(spec, environmentName);
   const needsCollector = Boolean(observerIntent && Object.keys(environmentSpec.services).length);
