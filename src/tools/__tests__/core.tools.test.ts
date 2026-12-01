@@ -228,7 +228,9 @@ describe('hv_spec', () => {
       const result = await t.call('hv_spec', { project, spec: {
         gitRemoteUrl: 'https://github.com/examples/shared-site.git', primaryEnvironment: 'site',
         environments: { rehearsal: cloud, site: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
-          separate: { ...cloud, database: { placement: 'dedicated' } } },
+          separate: { ...cloud, database: { placement: 'dedicated' } },
+          overseas: { ...cloud, hosting: { ...cloud.hosting, region: 'europe-west1' } },
+          nextMajor: { ...cloud, database: { version: 18 } } },
       } });
       expect(result.ok, JSON.stringify(result)).toBe(true);
       const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
@@ -238,6 +240,8 @@ describe('hv_spec', () => {
       expect(saved.rehearsal.hosting.gcpProjectId).not.toEqual(saved.site.hosting.gcpProjectId);
       expect(saved.site.database).toMatchObject({ placement: 'dedicated', appAccess: 'database-only' });
       expect(saved.separate.database).not.toHaveProperty('hostEnvironment');
+      expect(saved.overseas.database).toMatchObject({ placement: 'dedicated' });
+      expect(saved.nextMajor.database).toMatchObject({ placement: 'dedicated', version: 18 });
       const databaseCosts = gcpCostReview(saved.rehearsal).items.filter(item => item.item.includes('Postgres'));
       expect(databaseCosts).toEqual([expect.objectContaining({ item: expect.stringContaining('site’s existing Cloud SQL') })]);
       expect(databaseCosts[0]).not.toHaveProperty('sharedMonthlyUsd');

@@ -47,6 +47,8 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
   const environments = Object.entries(spec.environments);
   const primary = primaryEnvironment(spec);
   const owner = primary ? spec.environments[primary] : undefined;
+  const newOwner = primary && !previous?.environments[primary]?.database && !retainedDatabase(bindings[primary], 'engine');
+  const ownerVersion = owner?.database?.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
   for (const [name, env] of environments) {
     const { hosting, database } = env;
     if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql'
@@ -55,6 +57,8 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
     if (primary && primary !== name && env.production === false && owner?.production !== false
       && owner?.hosting.provider === 'cloudrun' && owner.database?.provider === 'cloudsql'
       && owner.database.placement !== 'app' && !owner.database.hostEnvironment
+      && (!hosting.region || hosting.region === (owner.hosting.region ?? 'us-central1'))
+      && (!database.version || !ownerVersion || database.version === ownerVersion)
       && !database.placement && !database.size && !database.server && !database.restoreCopy
       && !database.allowWorkerQueries && database.deletionProtection === undefined && !database.appAccess) {
       const boundOwner = bindings[primary]?.projectId;
@@ -66,8 +70,7 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
       database.hostEnvironment = primary;
       database.placement = 'app';
       hosting.region ??= owner.hosting.region;
-      const newOwner = !previous?.environments[primary]?.database && !retainedDatabase(bindings[primary], 'engine');
-      database.version ??= owner.database.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
+      database.version ??= ownerVersion;
       continue;
     }
     database.placement ??= newCloudSqlSettings.placement;
