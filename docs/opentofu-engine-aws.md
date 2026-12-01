@@ -112,16 +112,17 @@ not current quotes.
   EventBridge Scheduler check, like the GCP worker pool and Workflows waker.
 - **Cron:** EventBridge Scheduler running a Fargate task.
 - **Aurora placement and capacity.** Each environment gets its own PostgreSQL
-  database, owner login and worker login. With `database.placement: "app"`,
-  these databases run on the app's Aurora Serverless cluster. Its tenants share
+  database, owner login and worker login. New databases default to
+  `database.placement: "app"` and run on the app's Aurora Serverless cluster. Its tenants share
   an AWS account, region and PostgreSQL major. Set cluster capacity and the
   idle pause delay in `databaseServers.aws`. Existing app clusters keep their
   resource names, state and database logins.
 - With `database.placement: "dedicated"`, the environment gets its own Aurora
   cluster, writer and final snapshot, managed in a separate OpenTofu state.
   Its region, PostgreSQL major and `database.server` capacity are independent of
-  other environments. New live database declarations default to this placement and
-  0.5–2 capacity units. Setting the minimum to zero enables idle pausing.
+  other environments. Dedicated clusters default to 0.5–2 capacity units.
+  Setting the minimum to zero enables idle pausing. A new tenant cannot join an
+  existing dedicated cluster. Creating another cluster requires an explicit placement.
   Older dedicated clusters recorded in the original workload state retain
   their existing bindings. The current planner cannot reconfigure those clusters.
 - **App-shared database verification.** The app and worker logins can connect
