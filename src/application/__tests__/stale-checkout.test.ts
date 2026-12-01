@@ -167,12 +167,17 @@ describe('production source', () => {
       return { ok: true };
     });
     const rollback = () => registry.execute('hv_rollback', { env: 'production' });
-    expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toContain('M');
-    const restored = await rollback();
-    expect(restored.ok, JSON.stringify(restored.error)).toBe(true);
     const file = path.join(current, '.hypervibe/bindings.json');
     const raw = readFileSync(file, 'utf8');
-    writeFileSync(file, raw.replace(digest, 'edited-image'));
+    // An AWS release keeps its image on this computer, so the committed file stays as published.
+    if (provider === 'aws') {
+      expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toBe('');
+      expect(raw).not.toContain(digest);
+    } else expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toContain('M');
+    const restored = await rollback();
+    expect(restored.ok, JSON.stringify(restored.error)).toBe(true);
+    writeFileSync(file, provider === 'aws' ? raw.replace('"kind": "opentofu"', '"kind": "opentofu",\n        "imageUri": "edited-image"') : raw.replace(digest, 'edited-image'));
+    expect(readFileSync(file, 'utf8')).toContain('edited-image');
     expect((await rollback()).ok).toBe(false);
     writeFileSync(file, raw);
     ctx.repos.environments.updatePlatformBindings(env.id, { services: { web: { ...services.web, serviceId: 'different-service' } } });
