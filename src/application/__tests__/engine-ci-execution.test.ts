@@ -1,5 +1,5 @@
 import { releaseWorkflowRecord } from '../../domain/spec/release-workflow-record.js';
-import { ciRollbackCandidate } from '../engine-ci-rollback.js';
+import { ciReleaseInFlight, ciRollbackCandidate } from '../engine-ci-rollback.js';
 import { renderEngineCiWorkflow } from '../engine-ci-workflow.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { serveReleaseArtifact } from './engine-ci-rollback.fixture.js';
@@ -180,6 +180,17 @@ it('accepts a workflow from an older template recorded in the producing commit, 
   source.workflow = older;
   source.spec = { ...f.rawSpec, gitRemoteUrl: 'https://github.com/example/other' };
   expect(await candidate()).toEqual({ blocked: expect.stringContaining('could not verify the original release workflow') });
+});
+it('sees a push release that is still running, so a rollback from this computer\'s own record waits for it', async () => {
+  const f = fixture(); transport(f.github); const result = await executeEngineCiRelease(f);
+  const served = serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings, workflow: renderEngineCiWorkflow(f.binding), receipt: result });
+  const spec = projectSpecSchema.parse(f.rawSpec);
+  expect(await ciReleaseInFlight(spec, f.environmentName)).toBeUndefined();
+  vi.spyOn(served.adapter, 'listWorkflowRuns').mockResolvedValue({ total_count: 2, workflow_runs: [{ ...served.run, id: 124, status: 'in_progress', conclusion: null }, served.run] } as never);
+  expect(await ciReleaseInFlight(spec, f.environmentName)).toEqual({ blocked: expect.stringContaining('A release is running or queued') });
+  // The emergency path is not held by a failed read.
+  vi.spyOn(served.adapter, 'listWorkflowRuns').mockRejectedValue(new Error('GitHub is unavailable'));
+  expect(await ciReleaseInFlight(spec, f.environmentName)).toBeUndefined();
 });
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });

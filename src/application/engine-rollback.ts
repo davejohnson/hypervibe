@@ -129,7 +129,13 @@ export async function rollbackEngineRelease(ctx: CommandContext, project: Projec
   if (!engine || !env || !settings) return;
   const commit = sha.toLowerCase();
   let candidate = localCandidate(ctx, project, environment, env, engine.id, commit);
-  if (!candidate && env.deploy?.strategy === 'branch' && (environment.platformBindings.engineCi || (environment.platformBindings.engine as { ci?: unknown } | undefined)?.ci)) {
+  const pushReleases = env.deploy?.strategy === 'branch' && Boolean(environment.platformBindings.engineCi || (environment.platformBindings.engine as { ci?: unknown } | undefined)?.ci);
+  if (candidate && pushReleases) {
+    const { ciReleaseInFlight } = await import('./engine-ci-rollback.js');
+    const running = await ciReleaseInFlight(settings.spec, name);
+    if (running) return commandError('VALIDATION', running.blocked);
+  }
+  if (!candidate && pushReleases) {
     const { ciRollbackCandidate } = await import('./engine-ci-rollback.js');
     const source = await ciRollbackCandidate(settings.spec, name, commit);
     if ('blocked' in source) return commandError('VALIDATION', source.blocked);
