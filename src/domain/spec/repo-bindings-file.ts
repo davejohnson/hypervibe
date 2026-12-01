@@ -1,3 +1,4 @@
+import { HYPERVIBE_VERSION } from '../../version.js';
 import { projectStateBindingSchema } from './project-engine-state.js';
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
@@ -36,6 +37,7 @@ export interface RepoBindingsEnvironment {
 
 export interface RepoBindingsFile {
   version: 1;
+  hypervibe?: { writtenBy: string; oldestReader: string };
   project: string;
   environments: Record<string, RepoBindingsEnvironment>;
 }
@@ -178,7 +180,9 @@ export function mergeRepoPlatformBindings(
       const incoming = projectStateBindingSchema.parse(repoBindings.projectState);
       for (const previous of local.partitions) {
         const next = incoming.partitions.find(p => p.partition === previous.partition && p.environmentId === previous.environmentId);
-        if (!next || previous.lineage && next.lineage !== previous.lineage)
+        if (!next) throw new Error('This checkout\'s bindings file is missing a cloud state location this computer has already recorded for the environment. '
+          + 'The checkout is probably older than the last applied change: run git pull, or switch back to the branch that has it. Nothing was changed.');
+        if (previous.lineage && next.lineage !== previous.lineage)
           throw new Error('The repository would discard or change an established project state lineage.');
       }
       if (local.googleOperator && canonicalJsonSha256(local.googleOperator) !== canonicalJsonSha256(incoming.googleOperator ?? null)) {
@@ -439,6 +443,11 @@ function parseDocument(raw: unknown, file: string, projectName?: string): RepoBi
       + 'Fix the file (or intentionally delete it when no shared bindings should remain) and retry.'
     );
   }
+  const stamp = parsed.data.hypervibe;
+  if (stamp && newerVersion(stamp.oldestReader, HYPERVIBE_VERSION)) {
+    throw new Error(`${file} was written by Hypervibe ${stamp.writtenBy} and needs Hypervibe ${stamp.oldestReader} or newer. This is ${HYPERVIBE_VERSION}. `
+      + 'Upgrade Hypervibe and retry. Nothing was changed.');
+  }
   if (projectName && parsed.data.project !== projectName) {
     throw new Error(
       `${file} belongs to project "${parsed.data.project}", not resolved project "${projectName}". `
@@ -454,9 +463,18 @@ function parseDocument(raw: unknown, file: string, projectName?: string): RepoBi
   }
   return {
     version: 1,
+    ...(stamp ? { hypervibe: stamp } : {}),
     project: parsed.data.project,
     environments: normalized,
   };
+}
+
+/** Compares release numbers only; a pre-release of the same number counts as that number. */
+function newerVersion(required: string, current: string): boolean {
+  const parts = (version: string) => version.split('-')[0]!.split('.').map(Number);
+  const [a, b] = [parts(required), parts(current)];
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
+  return false;
 }
 
 function readExistingBindingsFile(file: string): string | null {
