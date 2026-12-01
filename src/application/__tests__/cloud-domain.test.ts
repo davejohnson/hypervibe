@@ -28,7 +28,8 @@ it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engin
     const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
     const dnsPlan = { ...saved, planRunId: 'exact-dns-plan' };
     vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(dnsPlan);
-    expect(await planInfrastructureEngine(ctx, input)).toEqual(dnsPlan);
+    expect(await planInfrastructureEngine(ctx, input)).toEqual({ ...dnsPlan, customDomain: { name: domain, status: 'pending' },
+      customDomains: [{ name: domain, status: 'pending' }] });
     expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ domain, records, environment }));
     const suggestedDns = { ...input.spec.environments.site!.dns!, adoptRecords: [{ id: 'verified-id', name:domain, type:'CNAME' as const, values:['original.example.org'] }] };
     prepare.mockResolvedValue({actions:[],ready:false,blocked:['save the exact record'],suggestedDns});
@@ -45,6 +46,26 @@ it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engin
     if (original) Object.defineProperty(engine, 'observeDomain', original);
     else Reflect.deleteProperty(engine, 'observeDomain');
   }
+});
+
+it.each(['aws', 'azure'] as const)('reports only the %s hostnames checked before the next DNS stage', async provider => {
+  const input = params(provider);
+  const env = input.spec.environments.site!;
+  const waiting = 'api.example.org';
+  env.domains = [{ domain: waiting, dns: env.dns }, { domain: 'later.example.org', dns: env.dns }];
+  const observe = vi.fn(async (_ctx, _params, name) => ({
+    identity: name, records: [{ ...records[0]!, name }], serving: true,
+  }));
+  vi.spyOn(network, 'fetchWithRetry').mockResolvedValue(new Response('healthy'));
+  vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValueOnce({ ready: true, actions: [] })
+    .mockResolvedValueOnce({ ready: false, actions: [], descriptor: {} as never });
+  vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue({ ...saved, planRunId: 'next-dns' });
+  const result = await planCloudDomain(ctx, input, saved, observe);
+  if ('blocked' in result) throw Error(result.blocked.join(' '));
+  expect(result.planRunId).toBe('next-dns');
+  expect(result.customDomains).toEqual([{ name: domain, status: 'serving' }, { name: waiting, status: 'pending' }]);
+  expect(result.customDomain).toEqual({ name: domain, status: 'serving' });
+  expect(observe.mock.calls.map(([, , name]) => name)).toEqual([domain, waiting]);
 });
 
 it('rechecks issuer authorization before applying Azure traffic and leaves an already-issued certificate alone', async () => {

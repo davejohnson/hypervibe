@@ -137,9 +137,10 @@ it('retires only the removed hostname partition after a primary route is moved i
   const params = { project: { id: 'p' }, environmentName: 'test', specRevision: 1, spec: { environments: { test: env } } } as unknown as EnginePlanParams;
   const expected = azureDomainState(context.state, removed.domain);
   const plan = vi.fn(async () => ({ ok: true, actions: [], blockers: [] }));
+  let restored = false;
   const inspectState = vi.fn(async (input: { state: typeof expected; project: (s: unknown) => unknown }) => {
-    if (input.state.environmentId === expected.environmentId) return { ok: true, present: false };
-    const sibling = input.state.environmentId === 'e1-domain' ? apex : www;
+    if (input.state.environmentId === expected.environmentId && !restored) return { ok: true, present: false };
+    const sibling = input.state.environmentId === expected.environmentId ? removed : input.state.environmentId === 'e1-domain' ? apex : www;
     return { ok: true, present: true, value: input.project({ values: { root_module: { resources: [
       { address: AZURE_HOSTNAME, values: { id: app.serviceId + '/customDomainName/' + sibling.domain, name: sibling.domain, container_app_id: app.serviceId } },
     ] } } }) };
@@ -162,11 +163,14 @@ it('retires only the removed hostname partition after a primary route is moved i
   const ctx = { repos: { environments: { findById: () => context.environment,
     updatePlatformBindings: (_id: string, patch: object) => Object.assign(context.environment.platformBindings, patch) } } } as unknown as CommandContext;
   vi.spyOn(ConvergeExecutor.prototype, 'execute').mockImplementation(async input => {
+    restored = true;
+    expect(await input.handler(result.actions[0]!, { applyRunId: 'stale' })).toMatchObject({ success: false, status: 'blocked' });
+    restored = false;
     expect(await input.handler(result.actions[0]!, { applyRunId: 'run' })).toMatchObject({ success: true });
     return { success: true, receipts: [] };
   });
   await applyAzureDomain(ctx, context, { ...params, planId: 'plan', confirmActions: [] }, 'engine-plan', review, engine, new ConvergeExecutor());
-  expect(native).toHaveBeenCalledTimes(2);
+  expect(native).toHaveBeenCalledTimes(3);
   expect(apply).not.toHaveBeenCalled();
   expect(context.environment.platformBindings.azure).toMatchObject({ domain: { scope: apex }, domains: { [www.domain]: { scope: www } } });
   expect(Object.keys((context.environment.platformBindings.azure as { domains: object }).domains)).toEqual([www.domain]);

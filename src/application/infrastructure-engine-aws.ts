@@ -456,7 +456,7 @@ async function awsEngineConfigurationFor(context: AwsEngineContext, spec: Projec
   // The login is created in the same apply, before anything starts, so workloads are wired to DATABASE_URL from the start.
   const secretKeys = [...ownedSecretKeys, ...(environmentSpec.database ? [ENGINE_DATABASE_URL_KEY] : [])];
   const input = buildAwsEngineInput(spec, environmentName, context, { secretKeys, image, webImage });
-  const routes = awsDomainRoutes(environmentSpec, binding);
+  const routes = awsDomainRoutes(environmentSpec, binding, context.prefix);
   if ('blocked' in routes) return { blocked: [routes.blocked] };
   const observedRoutes = await observeAwsDomainRoutes(context, routes, scope.teardown);
   if ('blocked' in observedRoutes) return { blocked: [observedRoutes.blocked] };
@@ -852,6 +852,11 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   }
   const access = awsAccess(context);
   const environmentSpec = params.spec.environments[environmentName]!;
+  const saveDomains = (reviews: AwsDomainReview[]) => {
+    if (!reviews.length) return;
+    const current = ctx.repos.environments.findById(context.environment.id)!;
+    ctx.repos.environments.updatePlatformBindings(current.id, { aws: updateAwsDomainBindings(awsBinding(current), reviews) });
+  };
   const reserveDatabase = () => {
     const current = ctx.repos.environments.findById(context.environment.id)!;
     const stored = awsBinding(current);
@@ -873,7 +878,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
         if (metadata.operation === 'awsDomainForget') {
           const current = ctx.repos.environments.findById(context.environment.id)!;
           const review = reviewed.domainReviews?.find(review => review.intent.domain === action.resource.name);
-          const routes = awsDomainRoutes(environmentSpec, awsBinding(current));
+          const routes = awsDomainRoutes(environmentSpec, awsBinding(current), context.prefix);
           const route = Array.isArray(routes) && routes.find(route => route.intent.domain === action.resource.name && route.retire);
           if (!route || !review?.retire || cloudDomainRemovalPending(current, environmentSpec, teardown) ||
             !isDeepStrictEqual(route.intent, review.intent) || !isDeepStrictEqual(route.dns, review.dns)) {
@@ -884,7 +889,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
           if (!fresh || fresh.hasCertificate || fresh.hasDistribution || fresh.observation.identity !== review.identity) {
             return { success: false, status: 'blocked', message: 'AWS could not confirm that the reviewed hostname and certificate are absent.' };
           }
-          ctx.repos.environments.updatePlatformBindings(current.id, { aws: updateAwsDomainBindings(awsBinding(current), [review]) });
+          saveDomains([review]);
           return { success: true, message: 'Released the saved AWS hostname binding.' };
         }
         if (metadata.operation === AWS_PARAMETER_OPERATION) return await ensureGeneratedParameter(access, (action.metadata as { name: string }).name);
@@ -984,7 +989,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
           return { outcomes: {}, diagnostics: ['Remove the reviewed custom-domain DNS records before changing AWS hostname resources.'] };
         }
         if (changingAddresses.length) {
-          const routes = awsDomainRoutes(environmentSpec, awsBinding(current));
+          const routes = awsDomainRoutes(environmentSpec, awsBinding(current), context.prefix);
           if ('blocked' in routes) return { outcomes: {}, diagnostics: [routes.blocked] };
           const selected = routes.filter(route => changes.some(change => change.intent.domain === route.intent.domain));
           if (selected.length !== changes.length || !changes.length) return { outcomes: {}, diagnostics: ['Review the exact AWS hostnames in a new plan.'] };
@@ -1008,7 +1013,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
               }
             }
           }
-          if (!teardown) ctx.repos.environments.updatePlatformBindings(current.id, { aws: updateAwsDomainBindings(awsBinding(current), changes.filter(review => !review.retire)) });
+          if (!teardown) saveDomains(changes.filter(review => !review.retire));
         }
       }
       if (target === reviewed.shared && teardown && context.shared.placement === 'app' &&
@@ -1025,9 +1030,8 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
       }
       const outcome = await engine.apply({ backend: awsEngineBackend, auth: context.auth, state: target.state, planId: target.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses });
-      if (!teardown && changes.some(review => review.retire) && addresses.every(address => outcome.outcomes[address] === 'succeeded')) {
-        const current = ctx.repos.environments.findById(context.environment.id)!;
-        ctx.repos.environments.updatePlatformBindings(current.id, { aws: updateAwsDomainBindings(awsBinding(current), changes.filter(review => review.retire)) });
+      if (!teardown && changes.length && addresses.every(address => outcome.outcomes[address] === 'succeeded')) {
+        saveDomains(changes.filter(review => review.retire));
       }
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
     },

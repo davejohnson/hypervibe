@@ -22,15 +22,20 @@ import { awsEngineBackend } from '../adapters/providers/aws/tofu/aws-engine.back
 import { AwsDomainEvidenceError, projectAwsDomainState, readAwsDomain } from '../adapters/providers/aws/aws-custom-domain.client.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import type { AwsDomainInput } from '../adapters/providers/aws/tofu/aws-custom-domain.config.js';
-import { awsBinding, resolveAwsEngineContext, type AwsEngineContext } from './infrastructure-engine-aws.js';
+import { awsWebServiceArn } from '../adapters/providers/aws/aws-release.client.js';
+import { awsBinding, awsResourceName, resolveAwsEngineContext, type AwsEngineContext } from './infrastructure-engine-aws.js';
 import { openTofuEngine } from './engine-shared.js';
 
-export function awsDomainIntent(env: EnvironmentSpec): AwsDomainInput | { blocked: string } {
+export function awsDomainIntent(env: EnvironmentSpec, prefix?: string): AwsDomainInput | { blocked: string } {
   const problem = cloudDomainProblem(env);
   if (problem) return { blocked: problem };
   const domain = dnsHostnameSchema.safeParse(env.domain);
   const serviceName = domainServiceFor(env);
   if (!domain.success || domain.data.length > 64 || !serviceName) return { blocked: 'AWS HTTPS enrollment requires one public web service and a hostname of up to 64 characters.' };
+  if (Object.keys(env.services).some(name => name !== serviceName && (awsKey(name) === awsKey(serviceName)
+    || prefix && awsResourceName(prefix, name) === awsResourceName(prefix, serviceName)))) {
+    return { blocked: 'The selected web service shares an AWS resource name with another workload. Give them distinct names before routing this hostname.' };
+  }
   return { domain: domain.data, serviceName };
 }
 
@@ -49,13 +54,13 @@ export interface AwsDomainReview extends AwsRoute {
   aliasTraffic?: { fingerprint: string; destinations: string[] };
 }
 
-export function awsDomainRoutes(env: EnvironmentSpec, binding: AwsDomainBindings): AwsRoute[] | { blocked: string } {
+export function awsDomainRoutes(env: EnvironmentSpec, binding: AwsDomainBindings, prefix: string): AwsRoute[] | { blocked: string } {
   const saved = [ ...(binding.customDomain ? [binding.customDomain] : []), ...(binding.customDomains ?? []) ];
   if (new Set(saved.map(route => route.domain)).size !== saved.length) return { blocked: 'The AWS hostname ownership bindings contain a duplicate. Recover their original identities before continuing.' };
   const desired = environmentDomains(env);
   const routes: AwsRoute[] = [];
   for (const { domain, dns } of desired) {
-    const intent = awsDomainIntent(routeEnvironment(env, domain));
+    const intent = awsDomainIntent(routeEnvironment(env, domain), prefix);
     if ('blocked' in intent) return intent;
     if (!dns) return { blocked: 'The AWS hostname needs its exact public DNS zone.' };
     const prior = saved.find(route => route.domain === domain);
@@ -134,6 +139,8 @@ async function observeAwsRoute(context: AwsEngineContext, route: AwsRoute, state
   let origin: string | undefined;
   let serviceCreatedAt: string | undefined;
   if (state.serviceArn) {
+    const expected = awsWebServiceArn({ ...context.connection, prefix: context.prefix }, awsResourceName(context.prefix, intent.serviceName));
+    if (state.serviceArn !== expected) throw new AwsDomainEvidenceError('The saved ECS identity belongs to a different service. Preserve the existing AWS route.');
     // A partial first apply can retain the exact ECS resource before exporting a portable receipt.
     const prior = (context.environment.platformBindings.services as Record<string, EngineWorkloadBinding> | undefined)?.[intent.serviceName];
     if (!fromState || fromState.serviceId !== state.serviceArn || fromState.region !== scope.region || fromState.resourceType !== 'ecs-express'
@@ -172,7 +179,7 @@ async function observeAwsRoute(context: AwsEngineContext, route: AwsRoute, state
 export async function observeAwsEngineDomain(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<CloudDomainObservation> {
   const context = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
   if ('blocked' in context) return context;
-  const routes = awsDomainRoutes(params.spec.environments[params.environmentName]!, awsBinding(context.environment));
+  const routes = awsDomainRoutes(params.spec.environments[params.environmentName]!, awsBinding(context.environment), context.prefix);
   if ('blocked' in routes) return routes;
   const route = routes.find(item => item.intent.domain === domain && !item.retire);
   if (!route) return { blocked: 'The selected AWS hostname is no longer declared.' };

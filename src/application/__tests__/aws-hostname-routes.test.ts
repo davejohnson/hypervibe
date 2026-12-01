@@ -8,7 +8,7 @@ import { CloudFrontClient } from '@aws-sdk/client-cloudfront';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { parseEnginePlan, translateEnginePlan } from '../../adapters/engine/opentofu/plan-mapping.js';
-import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
+import type { EngineConfiguration, EngineSegmentResult } from '../../domain/ports/infrastructure-engine.port.js';
 import * as backend from '../../adapters/providers/aws/tofu/aws-engine.backend.js';
 import * as setup from '../../adapters/providers/aws/aws-setup.client.js';
 import { projectSpecSchema, type ProjectSpec } from '../../domain/spec/spec.schema.js';
@@ -79,7 +79,7 @@ it('plans and applies each certificate independently, preserving the original ad
       parsed: parseEnginePlan(JSON.stringify({ format_version: '1.2', resource_changes: changes })),
       segment: { id: 'opentofu:' + planId, engine: 'opentofu', planDigest: 'fixture-digest', configurationDigest: 'fixture-config', engineVersion: '1.13.9', providerVersions: {} } }) };
   };
-  const apply = vi.fn(async ({ planId, approvedAddresses }: { planId: string; approvedAddresses: string[] }) => {
+  const apply = vi.fn(async ({ planId, approvedAddresses }: { planId: string; approvedAddresses: string[] }): Promise<EngineSegmentResult> => {
     const desired = pending.get(planId)!;
     for (const address of approvedAddresses) {
       if (desired.has(address)) state.set(address, desired.get(address)!);
@@ -103,7 +103,12 @@ it('plans and applies each certificate independently, preserving the original ad
     expect(outcome).toMatchObject({ kind: 'executed', result: { success: true } });
   };
   const single = specFor([]);
-  await run(single, await read(single));
+  const first = await read(single);
+  // A plan reviewed on the previous release stored its sole hostname under domainReview.
+  const saved = ctx.repos.runs.findById(first.planRunId)!.plan as { engine: { domainReviews: unknown[] } };
+  const { domainReviews, ...engine } = saved.engine;
+  ctx.repos.runs.updatePlan(first.planRunId, { ...saved, engine: { ...engine, domainReview: domainReviews[0] } });
+  await run(single, first);
   const original = state.get('aws_acm_certificate.site');
   const multi = specFor(['www.example.com', 'api.example.com']);
   inspectState.mockClear(); acm.mockClear(); list.mockClear();
@@ -129,4 +134,16 @@ it('plans and applies each certificate independently, preserving the original ad
   expect(binding().customDomains).toEqual([expect.objectContaining({ domain: 'api.example.com', serviceName: 'api' })]);
   expect(binding().customDomain?.domain).toBe('example.com');
   expect((await read(keepApi)).actions.every(action => action.type === 'noop')).toBe(true);
+
+  // A provider failure can leave a reservation before the certificate exists. Release only that hostname.
+  const retry = await read(multi);
+  apply.mockResolvedValueOnce({ outcomes: {}, diagnostics: ['Fixture provider did not create a certificate.'] });
+  const failed = await applyAwsInfrastructureEngine(ctx, { project, spec: multi, specRevision: 1, planId: retry.planRunId, confirmActions: retry.confirmActions });
+  expect(failed).toMatchObject({ kind: 'executed', result: { success: false } });
+  expect(binding().customDomains?.some(route => route.domain === 'www.example.com')).toBe(true);
+  const forget = await read(keepApi);
+  expect(forget.confirmActions).toEqual(['aws-domain-forget:www.example.com']);
+  await run(keepApi, forget);
+  expect(binding().customDomains?.map(route => route.domain)).toEqual(['api.example.com']);
+  expect(state.get('aws_acm_certificate.site')).toEqual(original);
 });

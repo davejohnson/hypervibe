@@ -3,6 +3,8 @@ import * as dnsAccess from '../../adapters/dns-observation/connections.js';
 import * as discover from '../../adapters/dns-observation/discover-zone.js';
 import * as awsSetup from '../../adapters/providers/aws/aws-setup.client.js';
 import * as infrastructure from '../infrastructure-engine.js';
+import * as handoff from '../domain-handoff.js';
+import * as handoffGuard from '../../domain/services/domain-handoff-guard.js';
 
 const gcpBootstrap = vi.fn();
 const connectAzure = vi.fn();
@@ -49,6 +51,30 @@ describe('hv_launch on AWS and Azure', () => {
       expect(result).toMatchObject({ status: 'blocked', message: 'Reached native infrastructure planning.' });
       expect(access).not.toHaveBeenCalled();
     } finally { access.mockRestore(); planner.mockRestore(); }
+  });
+
+  it('keeps service URLs when a service is named custom or edge', async () => {
+    resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
+    const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue('current');
+    const dnsAccessCheck = vi.spyOn(dnsAccess, 'resolveDnsConnection').mockResolvedValue({} as never);
+    const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({
+      actions: [], customDomains: [{ name: domain, status: 'serving' }],
+    } as never);
+    const services = { web: { workloadKind: 'web' }, custom: { workloadKind: 'web' }, edge: { workloadKind: 'web' } };
+    const urls = Object.fromEntries(Object.keys(services).map(name => [name, `https://${name}.provider.example`]));
+    const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({
+      results: Object.entries(urls).map(([service, url]) => ({ service, url, status: 'released', message: 'verified' })), applyRunId: 'release',
+    });
+    const edge = vi.spyOn(handoff, 'publicEdgeStatus').mockResolvedValue({
+      state: 'serving', publicUrl: 'https://edge.example.org', service: 'web', nativeOrigin: urls.web!,
+    });
+    const completedTransfer = vi.spyOn(handoffGuard, 'domainHandoffBlocker').mockReturnValue(undefined);
+    try {
+      const site = { services, domain, domainService: 'web', dns };
+      expect(await launch('aws', 'site', site)).toMatchObject({ status: 'live', primaryUrl: `https://${domain}`, urls });
+      expect(await launch('aws', 'site', { ...site, edgeDomain: { hostname: 'edge.example.org', service: 'web', fromEnvironment: 'old' } }))
+        .toMatchObject({ status: 'live', primaryUrl: 'https://edge.example.org', urls });
+    } finally { completedTransfer.mockRestore(); edge.mockRestore(); release.mockRestore(); planner.mockRestore(); dnsAccessCheck.mockRestore(); access.mockRestore(); }
   });
 
   it('connects AWS through its own sign-in, never Google Cloud setup', async () => {

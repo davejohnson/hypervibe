@@ -169,6 +169,24 @@ describe('Google hosting and DNS stage composition', () => {
     });
   });
 
+  it('reports only the GCP hostnames checked before the next DNS stage', async () => {
+    const f = fixture({ owned: true, mapping: true, apiMapping: true });
+    const env = f.spec.environments.staging!;
+    env.services.api = { ...env.services.web! };
+    env.domainService = 'web';
+    env.domains = [{ domain: 'api.example.com', dns: env.dns, service: 'api' }, { domain: 'later.example.com', dns: env.dns }];
+    f.prepare.mockResolvedValueOnce({ ready: true, actions: [] });
+    f.mapping.status.conditions = [{ type: 'Ready', status: 'True' }, { type: 'CertificateProvisioned', status: 'True' }];
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | Request | URL, init?: RequestInit) =>
+      String(input) === 'https://app.example.com/' ? new Response('healthy') : original(input, init)));
+    const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
+    if ('blocked' in result) throw Error(result.blocked.join(' '));
+    expect(result.customDomains).toEqual([{ name: 'app.example.com', status: 'serving' }, { name: 'api.example.com', status: 'pending' }]);
+    expect(result.customDomain).toEqual({ name: 'app.example.com', status: 'serving' });
+    expect(f.requests.some(request => request.url.includes('later.example.com'))).toBe(false);
+  });
+
   it('rechecks the DNS stage for an alias against its selected service', async () => {
     const f = fixture({ owned: true, mapping: true });
     const env = f.spec.environments.staging!;
@@ -382,6 +400,8 @@ describe('Google hosting and DNS stage composition', () => {
     const params = { ...f, specRevision: 1, environmentName: 'staging' };
     const plan = await planInfrastructureEngine(f.ctx, params);
     if ('blocked' in plan) throw Error(plan.blocked.join(' '));
+    expect(plan.customDomains).toBeUndefined();
+    expect(plan.customDomain).toBeUndefined();
     expect(plan.actions.map(action => action.id)).toEqual(['domain:example.com:register']);
     expect(plan.confirmActions).toEqual(['domain:example.com:register']);
     const apply = (confirmActions: string[]) => applyInfrastructureEngine(f.ctx, { ...params, planId: plan.planRunId, confirmActions });

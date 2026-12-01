@@ -26,7 +26,7 @@ import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 export const azureDomainState = (state: EngineStateIdentity, domain?: string): EngineStateIdentity => ({
   ...state, environmentId: state.environmentId + '-domain' + (domain ? '-' + canonicalJsonSha256(domain).slice(0, 20) : ''),
 });
-export interface AzureDomainReview { scope: AzureDomainScope; fingerprint: string; teardown: boolean; retiring: boolean; perHostname?: boolean }
+export interface AzureDomainReview { scope: AzureDomainScope; fingerprint: string; teardown: boolean; retiring: boolean; perHostname?: boolean; owned?: Owned }
 export interface AzureDomainBinding { scope: AzureDomainScope; certificateCreatedAt?: string }
 
 export function azureDomainBindings(binding: AzureEngineBinding): AzureDomainBinding[] {
@@ -106,18 +106,22 @@ async function observed(context: AzureEngineContext, env: EnvironmentSpec, scope
   if ('blocked' in native) return native;
   // The ARM ingress PATCH replaces its array. Confirm that every included sibling
   // belongs to its own exact engine state before carrying it into the saved plan.
-  for (const claim of [scope, ...native.siblings.map(s => saved.find(owner => owner.domain === s.name)!)]) {
-    if (!reads.owned.has(claim.domain)) {
+  const claims = [{ claim: scope, hostname: native.attached, certificate: native.certificate !== 'absent' },
+    ...native.siblings.map(s => ({ claim: saved.find(owner => owner.domain === dnsHostnameSchema.parse(s.name)), hostname: true, certificate: s.bindingType === 'SniEnabled' }))];
+  for (const { claim, hostname, certificate } of claims) {
+    if (!claim) return { blocked: 'An Azure sibling hostname has no matching saved resource identity.' };
+    let owned = reads.owned.get(claim.domain);
+    if (!owned) {
       const recorded = await engine.inspectState({ backend: azureDomainBackend, configuration: azureDomainConfiguration(claim, context.connection, empty()),
         auth: context.auth, state: targetState(context, env, claim.domain), project: state => ownership(state, claim) });
       if (!recorded.ok) return { blocked: 'The private Azure hostname state could not verify the reviewed resources. Preserve its original state.' };
-      reads.owned.set(claim.domain, recorded.present ? recorded.value : empty());
+      owned = recorded.present ? recorded.value : empty();
+      reads.owned.set(claim.domain, owned);
     }
-    if (claim !== scope && !reads.owned.get(claim.domain)!.hostname) return { blocked: 'An Azure sibling hostname is outside its reviewed engine state. Preserve its current owner.' };
+    if (hostname && !owned.hostname || certificate && !owned.certificate)
+      return { blocked: 'Azure has an existing hostname or certificate outside the reviewed engine state. Preserve its current owner.' };
   }
   const owned = reads.owned.get(scope.domain)!;
-  if (native.attached && !owned.hostname || native.certificate !== 'absent' && !owned.certificate)
-    return { blocked: 'Azure has an existing hostname or certificate outside the reviewed engine state. Preserve its current owner.' };
   const prior = azureDomainBindings(azureBinding(context.environment)).find(b => b.scope.domain === scope.domain);
   if (prior?.certificateCreatedAt && native.certificateCreatedAt !== prior.certificateCreatedAt && native.certificate !== 'absent')
     return { blocked: 'The Azure certificate at this ID has been replaced. Preserve the newly observed resource.' };
@@ -216,7 +220,7 @@ async function planAzureHostname(context: AzureEngineContext, params: EnginePlan
       verified: true, metadata: { operation: 'azureDomainForget' }, reason: 'Release the saved hostname identity after verifying the attachment and certificate are absent.' });
   }
   const review: AzureDomainReview = { scope, fingerprint: read.native.fingerprint, teardown, retiring,
-    perHostname: state.environmentId !== azureDomainState(context.state).environmentId };
+    perHostname: state.environmentId !== azureDomainState(context.state).environmentId, owned: read.owned };
   return recordEnginePlan({ projectId: params.project.id, environmentId: context.environment.id, environmentName: params.environmentName,
     specRevision: params.specRevision, actions: planned.actions, warnings: [], engine: { planId, state: context.state, azureDomain: review,
       azure: { subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix } } });
@@ -239,7 +243,8 @@ export async function applyAzureDomain(ctx: CommandContext, context: AzureEngine
     const read = await observed(context, env, scope, engine);
     if ('blocked' in read) return read.blocked;
     if (retiring && !await azureDomainRouteRetired(scope.domain, read.native)) return 'Public DNS still points to this Azure ingress or cannot be verified. Keep the reviewed hostname.';
-    if (read.native.fingerprint !== review.fingerprint) return 'Azure hostname, certificate or ingress evidence changed after review. Plan again.';
+    if (read.native.fingerprint !== review.fingerprint || review.owned && !isDeepStrictEqual(read.owned, review.owned))
+      return 'Azure hostname, certificate or ingress evidence changed after review. Plan again.';
     if (!retiring && (!hasPublishedDomainDns(context.environment, cloudDomainDnsOwner('azure', scope.domain), scope.domain) || !await azureDomainDnsReady(read.native.records)))
       return 'The reviewed traffic and verification records have not propagated. Plan again after DNS is ready.';
     return read.native;

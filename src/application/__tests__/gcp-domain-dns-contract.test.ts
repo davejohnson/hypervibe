@@ -71,9 +71,22 @@ describe('Cloud Run domain source contract', () => {
   });
 
   it('does not silently move base-domain proof into a delegated child zone', async () => {
-    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    const fetch = vi.fn(async () => json({ items: [] })); vi.stubGlobal('fetch', fetch);
     expect((await planDomain(context, 'app.example.com', '/', 'app.example.com')).blocked).toContain('example.com');
-    expect(fetch).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('plans traffic in a delegated zone when the base domain is already verified', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      if (String(input).endsWith('/webResource')) return json(owned);
+      if (String(input).includes('/domainmappings/')) return json(mapping);
+      if (String(input) === 'https://app.example.com/') return new Response('healthy');
+      throw new Error('Unexpected request');
+    }));
+    const plan = await planDomain(context, 'app.example.com', '/', 'app.example.com');
+    expect(plan).toMatchObject({ ownershipPresent: true, serving: true, dnsRecords: [
+      { name: 'app.example.com', type: 'CNAME', values: ['provider-observed.example.net'] },
+    ] });
   });
 
   it('verifies only the already staged base-domain TXT without requesting a new token', async () => {

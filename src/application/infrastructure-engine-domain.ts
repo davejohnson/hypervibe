@@ -137,10 +137,12 @@ export async function planDomain(context: DomainContext, requestedDomain: string
   const url = healthUrl(domain, healthPath);
   if (!url) return block('The health check must stay on the reviewed HTTPS hostname.');
   const verificationDomain = dnsZoneScopeForDomain(domain);
-  if (zoneName && !dnsHostnameBelongsToZone(verificationDomain, zoneName)) return block(`Google requires ownership proof at ${verificationDomain}; the selected DNS zone cannot contain that base-domain record.`);
   const ownership = await observeOwnership(context, verificationDomain);
   if (typeof ownership === 'object') return block(ownership.unknown);
   if (ownership === 'api-disabled') return block('The Google Site Verification API is disabled. Review project access preparation before continuing.');
+  if (ownership === 'absent' && zoneName && !dnsHostnameBelongsToZone(verificationDomain, zoneName)) {
+    return block(`Google needs ownership proof in the DNS zone for ${verificationDomain} before it can serve ${domain}.`);
+  }
   const mapping = await observeDomainMapping(context, domain);
   if (mapping.state === 'unknown') return block(mapping.reason);
   const dnsRecords: DesiredDnsRecord[] = [];

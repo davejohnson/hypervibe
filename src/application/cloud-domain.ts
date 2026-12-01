@@ -60,6 +60,13 @@ function sourceDigest(observation: Exclude<CloudDomainObservation, { blocked: st
   return createHash('sha256').update(JSON.stringify([observation.identity, observation.records])).digest('hex');
 }
 
+/** Intermediate stages report only hostnames checked while preparing this plan. */
+export function withDomainReadiness(plan: EnginePlanOutcome, customDomains: DomainReadiness[], primary?: string): EnginePlanOutcome {
+  if ('blocked' in plan || !customDomains.length) return plan;
+  const customDomain = customDomains.find(route => route.name === primary);
+  return { ...plan, customDomains, ...(customDomain && { customDomain }) };
+}
+
 export async function planCloudDomain(ctx: CommandContext, params: EnginePlanParams, native: EnginePlanOutcome, observe: Observer): Promise<EnginePlanOutcome> {
   const env = params.spec.environments[params.environmentName]!;
   if ('blocked' in native) return native;
@@ -72,6 +79,7 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
   if (!environment) return { blocked: ['The web environment must be bound before its DNS can change.'] };
   const customDomains: DomainReadiness[] = [];
+  const primary = env.domain && routes[0]?.domain;
   for (const { domain, service } of routes) {
     const observation = domainObservations?.[domain] ?? await observe(ctx, params, domain);
     if ('blocked' in observation) return { blocked: [observation.blocked] };
@@ -85,13 +93,17 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
         }),
         ...(!traffic && { retainExistingTypes: ['A', 'AAAA', 'CNAME'] }) });
       if (prepared.blocked) return { blocked: prepared.blocked, ...(prepared.suggestedDns && { suggestedDns: prepared.suggestedDns, suggestedDnsHostname: domain }) };
-      if (!prepared.ready) return persistDnsPlanRun(ctx, { ...params, environment, prepared,
-        source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach', fingerprint: sourceDigest(observation) } });
+      if (!prepared.ready) {
+        const stage = persistDnsPlanRun(ctx, { ...params, environment, prepared,
+          source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach', fingerprint: sourceDigest(observation) } });
+        customDomains.push({ name: domain, status: 'pending' });
+        return withDomainReadiness(stage, customDomains, primary);
+      }
     }
     const ready = traffic && observation.serving && !!service && await domainHttpsReady(domain, env.services[service]!.healthCheckPath ?? '/', observation.responseHeader);
     customDomains.push({ name: domain, status: ready ? 'serving' : 'pending' });
   }
-  return { ...plan, customDomains, ...(env.domain && { customDomain: customDomains[0] }) };
+  return withDomainReadiness(plan, customDomains, primary);
 }
 
 /** Validate live DNS requirements inside the approved apply attempt before any provider write. */

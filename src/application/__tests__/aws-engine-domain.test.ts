@@ -110,21 +110,19 @@ it('can continue an interrupted first apply from an owned ECS state row, and wit
     : {Certificate:{ CertificateArn:cert, Status:status, Type:'AMAZON_ISSUED', DomainName:'example.com', SubjectAlternativeNames:['example.com'],
       DomainValidationOptions:[{DomainName:'example.com',ValidationMethod:'DNS',ResourceRecord:{Name:'_a.example.com.',Type:'CNAME',Value:'_b.acm-validations.aws.'}}] }});
   const edge = vi.spyOn(CloudFrontClient.prototype,'send').mockResolvedValue({ DistributionList:{Quantity:0,IsTruncated:false} } as never);
-  const ecs = vi.spyOn(ECSClient.prototype,'send').mockResolvedValue({ service:{serviceArn:arn,status:{statusCode:'ACTIVE'},
+  let liveArn = arn;
+  const ecs = vi.spyOn(ECSClient.prototype,'send').mockImplementation(async () => ({ service:{serviceArn:liveArn,status:{statusCode:'ACTIVE'},
     createdAt:new Date('2026-01-01'),tags:Object.entries(tags).map(([key,value])=>({key,value})),
-    activeConfigurations:[{ingressPaths:[{endpoint,accessType:'PUBLIC'}]}]} } as never);
+    activeConfigurations:[{ingressPaths:[{endpoint,accessType:'PUBLIC'}]}]} } as never));
   try {
     expect(await check()).toMatchObject({ input:{domain:'example.com',serviceName:'web'}, observation:{serving:false,
       records:[{name:'_a.example.com',values:['_b.acm-validations.aws'],purpose:'verification',proxied:false}]} });
     expect((await check() as { input: { origin?: string } }).input.origin).toBeUndefined();
     status = 'ISSUED';
     expect(await check()).toMatchObject({ input:{origin:endpoint}, hasDistribution:false, observation:{serving:false} });
-    native.values.root_module.resources[1]!.values.service_arn = arn.replace('hv-example-web', 'hv-example-api');
-    ecs.mockResolvedValueOnce({ service:{serviceArn:arn.replace('hv-example-web', 'hv-example-api'),status:{statusCode:'ACTIVE'},
-      createdAt:new Date('2026-01-01'),tags:Object.entries(tags).map(([key,value])=>({key,value})),
-      activeConfigurations:[{ingressPaths:[{endpoint,accessType:'PUBLIC'}]}]} } as never);
+    liveArn = native.values.root_module.resources[1]!.values.service_arn = arn.replace('hv-example-web', 'hv-example-api');
     expect(await check()).toHaveProperty('blocked');
-    native.values.root_module.resources[1]!.values.service_arn = arn;
+    liveArn = native.values.root_module.resources[1]!.values.service_arn = arn;
     ctx.environment.platformBindings = { services:{web:{serviceId:arn,resourceCreatedAt:'2025-01-01T00:00:00.000Z'}} };
     expect(await check()).toHaveProperty('blocked');
   } finally { opened.mockRestore(); acm.mockRestore(); edge.mockRestore(); ecs.mockRestore(); }
@@ -141,9 +139,10 @@ it('routes the apex and www to web and API to its own public service with indepe
       resource.name === domain + ' CloudFront HTTPS route');
     if (!distribution) throw new Error('Missing CloudFront route for ' + domain);
     const key = distribution[0].split('.')[1]!;
-    const file = Object.values(configuration.files).find((file: any) => file.resource?.aws_cloudfront_distribution?.[key]) as any;
+    const files = Object.values(configuration.files) as Array<{ resource?: { aws_cloudfront_distribution?: Record<string, unknown> } }>;
+    const edge = files.map(file => file.resource?.aws_cloudfront_distribution?.[key]).find(Boolean);
     return { address: distribution[0], action: distribution[1], certificate: configuration.resources['aws_acm_certificate.' + key],
-      edge: file.resource.aws_cloudfront_distribution[key] };
+      edge };
   };
   const isolated = generate([api]);
   expect(all.files['custom-domain.tf.json']).toEqual(buildAwsConfiguration({ ...input, customDomain: primary }).files['custom-domain.tf.json']);
@@ -152,7 +151,7 @@ it('routes the apex and www to web and API to its own public service with indepe
     expect(edge).toMatchObject({ aliases: [route.domain], depends_on: ['aws_ecs_express_gateway_service.' + route.serviceName],
       origin: [{ domain_name: route.origin }], viewer_certificate: [{ acm_certificate_arn: '${aws_acm_certificate.' + address.split('.')[1] + '.arn}' }] });
     expect(action.requiresConfirm).toBe(true);
-    expect(certificate.requiresConfirm).toBe(true);
+    expect(certificate?.requiresConfirm).toBe(true);
   }
   expect(new Set([primary, www, api].map(route => native(all, route.domain).action.actionId)).size).toBe(3);
   expect(native(isolated, api.domain)).toEqual(native(all, api.domain));

@@ -9,11 +9,12 @@ import type { DesiredDnsRecord } from '../../../application/dns-engine.js';
 
 const nativeId = z.string().min(1);
 const resource = z.object({ id: nativeId, tags: z.record(z.string(), z.string()), systemData: z.object({ createdAt: z.string().datetime({ offset: true }) }) });
+const nativeHostname = z.string().refine(name => name.trim() === name && dnsHostnameSchema.safeParse(name).success);
 const appSchema = resource.extend({ properties: z.object({
   provisioningState: z.literal('Succeeded'), managedEnvironmentId: nativeId.optional(), environmentId: nativeId.optional(),
   customDomainVerificationId: z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/),
   configuration: z.object({ ingress: z.object({ external: z.literal(true), fqdn: dnsHostnameSchema,
-    customDomains: z.array(z.object({ name: dnsHostnameSchema, bindingType: z.enum(['Disabled', 'SniEnabled']), certificateId: nativeId.nullish() }).strict()).nullish(),
+    customDomains: z.array(z.object({ name: nativeHostname, bindingType: z.enum(['Disabled', 'SniEnabled']), certificateId: nativeId.nullish() }).strict()).nullish(),
   }) }),
 }) });
 const envSchema = resource.extend({ properties: z.object({ provisioningState: z.literal('Succeeded'), staticIp: z.string().optional(),
@@ -47,17 +48,18 @@ export async function readAzureDomain(tokens: AzureTokenProvider, scope: AzureDo
     const ingress = app.data.properties.configuration.ingress;
     if (ingress.fqdn !== scope.appId.split('/').at(-1)?.toLowerCase() + '.' + env.data.properties.defaultDomain)
       return { blocked: 'The app ingress hostname does not belong to the reviewed Container Apps environment.' };
-    const domains = ingress.customDomains ?? [];
-    if (new Set(domains.map(d => d.name)).size !== domains.length) return { blocked: 'Azure returned duplicate hostname bindings on this app.' };
-    for (const entry of domains) {
-      const owner = entry.name === scope.domain ? scope : saved.find(s => s.domain === entry.name && sameId(s.appId, scope.appId)
+    const entries = ingress.customDomains ?? [];
+    const domains = new Map(entries.map(entry => [normalizeDnsName(entry.name), entry]));
+    if (domains.size !== entries.length) return { blocked: 'Azure returned duplicate hostname bindings on this app.' };
+    for (const [name, entry] of domains) {
+      const owner = name === scope.domain ? scope : saved.find(s => s.domain === name && sameId(s.appId, scope.appId)
         && s.owner === scope.owner && s.appCreatedAt === scope.appCreatedAt && sameId(s.environmentId, scope.environmentId));
       if (!owner) return { blocked: 'The app has a hostname outside the saved Hypervibe bindings. Preserve its existing ingress configuration.' };
       if (entry.bindingType === 'SniEnabled' ? !sameId(entry.certificateId, azureCertificateId(owner)) : entry.certificateId)
         return { blocked: 'A hostname is bound to another certificate. Preserve the existing attachment.' };
     }
-    const binding = domains.find(d => d.name === scope.domain);
-    const siblings = domains.filter(d => d.name !== scope.domain).sort((a, b) => a.name.localeCompare(b.name));
+    const binding = domains.get(scope.domain);
+    const siblings = entries.filter(d => d !== binding).sort((a, b) => a.name.localeCompare(b.name));
     let certificate: AzureDomainObservation['certificate'] = 'absent';
     let certCreation: string | undefined;
     if (rawCert.status !== 404) {
