@@ -129,7 +129,12 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
   const apps = names('azurerm_container_app');
   const jobs = names('azurerm_container_app_job');
   const workloadsFilter = [apps && `tostring(column_ifexists('ContainerAppName_s', '')) in (${apps})`, jobs && `tostring(column_ifexists('ContainerJobName_s', '')) in (${jobs})`].filter(Boolean).join(' or ');
-  const environment = input.shared.appsEnvironmentId.split('/').at(-1)!;
+  // Log rows carry the environment's generated name, the first label of its default domain, not its resource
+  // name (observed live on 2026-12-01). The environment belongs to the project's shared state, so it is read here.
+  const [, appsGroup, appsName] = /\/resourceGroups\/([^/]+)\/providers\/Microsoft\.App\/managedEnvironments\/([^/]+)$/i.exec(input.shared.appsEnvironmentId) ?? [];
+  if (!appsGroup || !appsName) throw new Error('The Container Apps environment identity is not a managed environment ID.');
+  files['runtime-monitoring.tf.json'] = { resource, data: { azurerm_container_app_environment: { logs: { name: appsName, resource_group_name: appsGroup } } } };
+  const environment = '${split(".", data.azurerm_container_app_environment.logs.default_domain)[0]}';
   const query = ['ContainerAppConsoleLogs_CL', `where EnvironmentName_s == '${environment}'`, `where ${workloadsFilter}`,
     "extend payload=parse_json(Log_s)", "where tostring(payload.level) in~ ('error','fatal','critical','50','60') or tostring(payload.severity) in~ ('error','critical','alert','emergency') or Log_s has_any ('error', 'exception', 'fatal')",
     'project TimeGenerated'].join(' | ');

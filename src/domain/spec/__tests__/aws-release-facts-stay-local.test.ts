@@ -34,8 +34,12 @@ it('does not carry an image into an environment the file says was removed', () =
   expect(mergeRepoPlatformBindings({ provider: 'aws', aws: { kind: 'opentofu', ...facts } }, removed).aws).toEqual(removed.aws);
 });
 
-it('leaves other providers and older AWS bindings as they are', () => {
-  const azure = { kind: 'opentofu', image: 'registry/app@sha256:' + 'a'.repeat(64), imageUri: 'kept' };
-  expect(publicPlatformBindings({ ...environment({}), platformBindings: { provider: 'azure', azure } } as never, undefined).azure).toEqual(azure);
+it('applies the same rule to Azure, and leaves other values and older AWS bindings as they are', () => {
+  const azure = { kind: 'opentofu', image: 'registry/app@sha256:' + 'a'.repeat(64), imageCommit: 'a'.repeat(40), imageEvidence: 'release',
+    verifiedWebReleases: { web: { image: 'registry/app@sha256:' + 'a'.repeat(64) } }, buildRegistry: { loginServer: 'registry' }, imageUri: 'kept' };
+  expect(publicPlatformBindings({ ...environment({}), platformBindings: { provider: 'azure', azure } } as never, undefined).azure)
+    .toEqual({ kind: 'opentofu', buildRegistry: { loginServer: 'registry' }, imageUri: 'kept' });
+  expect(mergeRepoPlatformBindings({ provider: 'azure', azure }, { provider: 'azure', azure: { kind: 'opentofu', image: 'registry/app@sha256:' + 'b'.repeat(64) } }).azure)
+    .toMatchObject({ image: azure.image, imageCommit: azure.imageCommit, imageEvidence: 'release' });
   expect(publicPlatformBindings(environment({ imageUri: image('a') }), undefined).aws).toEqual({ imageUri: image('a') });
 });

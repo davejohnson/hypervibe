@@ -49,7 +49,10 @@ it('uses the bound Azure resources in each tile and metric alert; the scheduled 
   expect(tiles).toEqual([{ name: 'Requests', resourceId: '${azurerm_container_app.web.id}' }, { name: 'Replicas', resourceId: '${azurerm_container_app.worker.id}' }, { name: 'Executions', resourceId: '${azurerm_container_app_job.nightly.id}' }, { name: 'Availability', resourceId: '${azurerm_storage_account.files.id}' }]);
   const query = r.azurerm_monitor_scheduled_query_rules_alert_v2.runtime_errors;
   expect(query.scopes).toEqual([azureObservation.workspaceResourceId]);
-  for (const scope of ['hv-billforge-shared-apps','hv-billforge-test-web','hv-billforge-test-worker','hv-billforge-test-nightly']) expect(query.criteria[0].query).toContain("'" + scope + "'");
+  for (const scope of ['hv-billforge-test-web','hv-billforge-test-worker','hv-billforge-test-nightly']) expect(query.criteria[0].query).toContain("'" + scope + "'");
+  // Log rows carry the environment's generated name, so the filter reads it from the environment's default domain.
+  expect(query.criteria[0].query).toContain(`EnvironmentName_s == '\${split(".", data.azurerm_container_app_environment.logs.default_domain)[0]}'`);
+  expect(query.criteria[0].query).not.toContain("'hv-billforge-shared-apps'");
   expect(r.azurerm_monitor_metric_alert.runtime_nightly).toMatchObject({ scopes: ['${azurerm_container_app_job.nightly.id}'], criteria: [{ metric_namespace: 'Microsoft.App/jobs', metric_name: 'RestartCount', threshold: 0 }] });
   expect(r.azurerm_monitor_metric_alert.runtime_web.criteria[0].metric_name).toEqual('ResiliencyRequestTimeouts');
 });

@@ -73,6 +73,10 @@ export async function releaseAzureEngineServices(ctx: CommandContext, params: En
   if (!params.sourceDirectory) return { blocked: 'Azure releases build from this project\'s local git repository; run Hypervibe from the repository.' };
   const context = await resolveAzureEngineContext(ctx, params.project, params.environmentName);
   if ('blocked' in context) return context;
+  // Without a known image this would be taken for a first release, which builds and switches nothing.
+  const { ensureAzureImageRecord } = await import('./azure-image-record.js');
+  const imageUnknown = await ensureAzureImageRecord((id, bindings) => ctx.repos.environments.updatePlatformBindings(id, bindings), context, environmentSpec.services);
+  if (imageUnknown) return { blocked: imageUnknown };
   const workloads = selectReleaseWorkloads(environmentSpec, params.services);
   if ('blocked' in workloads) return workloads;
   const { selected, startCommand } = workloads;

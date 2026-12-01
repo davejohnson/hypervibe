@@ -1,4 +1,4 @@
-import { ARM, AZURE_SCOPES } from '../providers/azure/azure-ops.client.js';
+import { ARM, AZURE_SCOPES, sameAzureLocation } from '../providers/azure/azure-ops.client.js';
 import { capacity, check, logHints, object, pages, readJson, timestamp } from './read.js';
 import type { ReadContext, RuntimeAccess, RuntimeSource } from './types.js';
 
@@ -65,7 +65,7 @@ export async function readAzure(source: RuntimeSource, ctx: ReadContext, access:
     const actualEnvironment = properties.environmentId ?? properties.managedEnvironmentId;
     check(typeof workload.id === 'string' && workload.id.toLowerCase() === service.serviceId.toLowerCase() &&
       typeof actualEnvironment === 'string' && actualEnvironment.toLowerCase() === managedId.toLowerCase() &&
-      typeof workload.location === 'string' && workload.location.toLowerCase() === service.region.toLowerCase(), 'Azure did not confirm the bound workload scope.');
+      sameAzureLocation(workload.location, service.region), 'Azure did not confirm the bound workload scope.');
     const env = await readJson(`${ARM}${managedId}?${version}`, armToken, undefined, ctx.signal);
     check(typeof env.id === 'string' && env.id.toLowerCase() === managedId.toLowerCase());
     const configuration = object(object(object(env.properties).appLogsConfiguration).logAnalyticsConfiguration);
@@ -73,7 +73,10 @@ export async function readAzure(source: RuntimeSource, ctx: ReadContext, access:
     const token = await access.getToken('https://api.loganalytics.io/.default');
     check(token);
     ctx.redact.push(token);
-    await logs(ctx, match[4], managedId.slice(prefix.length), token);
+    // Log rows carry the environment's generated name, the first label of its default domain, not its resource name.
+    const logName = String(object(env.properties).defaultDomain ?? '').split('.')[0]!;
+    check(/^[a-z0-9][a-z0-9-]{0,62}$/.test(logName), 'Azure did not report the name its logs use for this environment.');
+    await logs(ctx, match[4], logName, token);
     return;
   }
   const path = service.serviceId + '/executions';

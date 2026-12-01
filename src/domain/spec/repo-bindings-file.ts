@@ -324,7 +324,7 @@ export function mergeRepoPlatformBindings(
   if (!parseServiceVolumeBindings({ platformBindings: merged })) {
     throw new Error('Malformed or duplicate merged service-volume identity; refusing to overwrite recovery state.');
   }
-  keepLocalAwsReleaseFacts(existing, merged);
+  keepLocalReleaseFacts(existing, merged);
   return merged;
 }
 
@@ -363,30 +363,39 @@ function presentStorageInstanceScopes(platformBindings: Record<string, unknown>)
 }
 
 /**
- * What a release changes on AWS. These stay on the computer that released and are never written to the repository,
- * so a release does not change the committed file. A computer without them reads them from AWS.
+ * What a release changes on AWS and Azure. These stay on the computer that released and are never written to the
+ * repository, so a release does not change the committed file. A computer without them reads them from the cloud.
  */
-const AWS_RELEASE_FACTS = ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile'];
+const RELEASE_FACTS: Record<string, string[]> = {
+  aws: ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile'],
+  azure: ['image', 'imageCommit', 'imageEvidence', 'verifiedWebReleases'],
+};
 
-function withoutAwsReleaseFacts(bindings: Record<string, unknown>): Record<string, unknown> {
-  const aws = asRecord(bindings.aws);
-  if (aws?.kind !== 'opentofu' || !AWS_RELEASE_FACTS.some(field => Object.hasOwn(aws, field))) return bindings;
-  return { ...bindings, aws: Object.fromEntries(Object.entries(aws).filter(([field]) => !AWS_RELEASE_FACTS.includes(field))) };
+function withoutReleaseFacts(bindings: Record<string, unknown>): Record<string, unknown> {
+  let result = bindings;
+  for (const [provider, facts] of Object.entries(RELEASE_FACTS)) {
+    const native = asRecord(bindings[provider]);
+    if (native?.kind !== 'opentofu' || !facts.some(field => Object.hasOwn(native, field))) continue;
+    result = { ...result, [provider]: Object.fromEntries(Object.entries(native).filter(([field]) => !facts.includes(field))) };
+  }
+  return result;
 }
 
 /**
  * This computer's own release facts win. A file written by an earlier version may still carry them: they are kept
- * only when this computer has none, as a starting point that AWS is asked to confirm before it is used.
+ * only when this computer has none, as a starting point that the cloud is asked to confirm before it is used.
  */
-function keepLocalAwsReleaseFacts(existing: Record<string, unknown>, merged: Record<string, unknown>): void {
-  const local = asRecord(existing.aws), next = asRecord(merged.aws);
-  if (!local || !next || next.kind !== 'opentofu' || next.tornDownAt !== undefined) return;
-  const kept = { ...next };
-  for (const field of AWS_RELEASE_FACTS) {
-    if (local[field] !== undefined) kept[field] = local[field];
-    else if (AWS_RELEASE_FACTS.some(other => local[other] !== undefined)) delete kept[field];
+function keepLocalReleaseFacts(existing: Record<string, unknown>, merged: Record<string, unknown>): void {
+  for (const [provider, facts] of Object.entries(RELEASE_FACTS)) {
+    const local = asRecord(existing[provider]), next = asRecord(merged[provider]);
+    if (!local || !next || next.kind !== 'opentofu' || next.tornDownAt !== undefined) continue;
+    const kept = { ...next };
+    for (const field of facts) {
+      if (local[field] !== undefined) kept[field] = local[field];
+      else if (facts.some(other => local[other] !== undefined)) delete kept[field];
+    }
+    merged[provider] = kept;
   }
-  merged.aws = kept;
 }
 
 function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, unknown> {
@@ -652,7 +661,7 @@ export function bindingSourceAdvances(
 }
 
 export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {
-  const projected = presentStorageInstanceScopes(withoutAwsReleaseFacts(sanitizePlatformBindings(environment.platformBindings)));
+  const projected = presentStorageInstanceScopes(withoutReleaseFacts(sanitizePlatformBindings(environment.platformBindings)));
   if (Object.keys(projected).length && backups?.mode === 'daily' && backups.runnerImage) {
     if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
     projected.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);

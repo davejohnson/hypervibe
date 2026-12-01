@@ -1,4 +1,4 @@
-import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from './azure-ops.client.js';
+import { ARM, AZURE_SCOPES, AZURE_TIMESTAMP, azureRest, sameAzureLocation, type AzureTokenProvider } from './azure-ops.client.js';
 import { APPS_API } from './azure-release.client.js';
 import { workloadOwnerTag, type EngineWorkloadBinding } from '../../../domain/ports/workload-diagnostics.port.js';
 import type { AzureBuildRegistry } from '../../../domain/spec/engine-ci-registry.js';
@@ -7,7 +7,7 @@ export async function observeAzureReleaseWorkload(tokens: AzureTokenProvider, bo
   const r = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${bound.serviceId}?${APPS_API}`);
   const p = r.body.properties as { environmentId?: string; managedEnvironmentId?: string; template?: { containers?: Array<{ name?: string }> } } | undefined;
   if (r.status !== 200 || String(r.body.id).toLowerCase() !== bound.serviceId.toLowerCase()
-    || String(r.body.location).toLowerCase() !== bound.region.toLowerCase() || !bound.managedEnvironmentId
+    || !sameAzureLocation(r.body.location, bound.region) || !bound.managedEnvironmentId
     || (p?.environmentId ?? p?.managedEnvironmentId)?.toLowerCase() !== bound.managedEnvironmentId.toLowerCase()
     || !Array.isArray(p?.template?.containers) || !p.template.containers.some(c => c.name === 'app')) throw new Error('Azure did not confirm the exact workload and its managed environment before release.');
   return r;
@@ -35,7 +35,7 @@ export async function observeAzureManualIdentity(tokens: AzureTokenProvider, bou
   const createdAt = (observed.body.systemData as { createdAt?: unknown } | undefined)?.createdAt;
   const owner = workloadOwnerTag(observed.body.tags);
   if (!owner || bound.ownerEnvironmentId && owner !== bound.ownerEnvironmentId
-    || typeof createdAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(createdAt)
+    || typeof createdAt !== 'string' || !AZURE_TIMESTAMP.test(createdAt)
     || !Number.isFinite(Date.parse(createdAt))) throw new Error('Azure did not confirm the workload owner and creation time.');
   return { observed, owner, createdAt };
 }

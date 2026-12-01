@@ -169,14 +169,12 @@ describe('production source', () => {
     const rollback = () => registry.execute('hv_rollback', { env: 'production' });
     const file = path.join(current, '.hypervibe/bindings.json');
     const raw = readFileSync(file, 'utf8');
-    // An AWS release keeps its image on this computer, so the committed file stays as published.
-    if (provider === 'aws') {
-      expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toBe('');
-      expect(raw).not.toContain(digest);
-    } else expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toContain('M');
+    // A release keeps its image on this computer, so the committed file stays as published.
+    expect(git(current, 'status', '--porcelain', '--', '.hypervibe/bindings.json')).toBe('');
+    expect(raw).not.toContain(digest);
     const restored = await rollback();
     expect(restored.ok, JSON.stringify(restored.error)).toBe(true);
-    writeFileSync(file, provider === 'aws' ? raw.replace('"kind": "opentofu"', '"kind": "opentofu",\n        "imageUri": "edited-image"') : raw.replace(digest, 'edited-image'));
+    writeFileSync(file, raw.replace('"kind": "opentofu"', `"kind": "opentofu",\n        "${provider === 'aws' ? 'imageUri' : 'image'}": "edited-image"`));
     expect(readFileSync(file, 'utf8')).toContain('edited-image');
     expect((await rollback()).ok).toBe(false);
     writeFileSync(file, raw);
@@ -345,7 +343,9 @@ describe('repository setup and recorded provider bindings', () => {
       const { ctx, env } = open(checkout, database);
       ctx.repos.environments.updatePlatformBindings(env.id, { azure: { ...first.azure, imageCommit: letter.repeat(40) } });
       if (letter === 'b') ctx.repos.environments.create({ projectId: env.projectId, name: 'testing', platformBindings: { projectId: 'separate' } });
-      git(checkout, 'commit', '-qam', 'Publish release ' + letter); git(checkout, 'push', '-q');
+      // A release changes nothing in the committed file, so only the first device's new environment is there to publish.
+      if (letter === 'b') { git(checkout, 'commit', '-qam', 'Publish the new environment'); git(checkout, 'push', '-q'); }
+      else expect(git(checkout, 'status', '--porcelain')).toBe('');
     };
     release(current, 'first.db', 'b');
     git(stale, 'pull', '-q'); release(stale, 'second.db', 'c');
@@ -357,7 +357,8 @@ describe('repository setup and recorded provider bindings', () => {
     expect(status.ok, JSON.stringify(status.error)).toBe(true);
     expect(ctx.repos.environments.findById(env.id)).toEqual(env);
     expect(ctx.resolveProjectOrThrow({}).name).toBe('app');
-    expect(ctx.repos.environments.findById(env.id)!.platformBindings.azure).toMatchObject({ imageCommit: 'c'.repeat(40) });
+    // Each device keeps the record of its own release; the other's is read from Azure when it is needed.
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings.azure).toMatchObject({ imageCommit: 'b'.repeat(40) });
   });
 
   it('takes a teammate\'s published change after this device made a write that published nothing', () => {
@@ -405,7 +406,8 @@ describe('repository setup and recorded provider bindings', () => {
     const next = { ...initial.azure, imageCommit: 'b'.repeat(40) };
     ctx.repos.environments.updatePlatformBindings(env.id, { azure: next });
     process.chdir(stale);
-    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    // The other checkout's file, written by an earlier version, still names the earlier image. It neither replaces this device's release nor locks it out.
+    expect(ctx.resolveProjectOrThrow({ project: project.id }).id).toBe(project.id);
     expect(ctx.repos.environments.findById(env.id)!.platformBindings.azure).toEqual(next);
   });
 

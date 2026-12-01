@@ -142,17 +142,26 @@ export class AwsWorkloadDiagnostics {
             seen.add(nextToken);
           }
         }
-        const tasks: Task[] = []; const ids = [...arns];
+        const tasks: Task[] = []; const earlier: Task[] = []; const ids = [...arns];
         for (let offset = 0; offset < ids.length; offset += 100) {
           const chunk = ids.slice(offset, offset + 100);
           const described = await ecs.send(new DescribeTasksCommand({ cluster: b.clusterArn, tasks: chunk }));
           if (described.failures?.length || described.tasks?.length !== chunk.length || new Set(described.tasks.map((task) => task.taskArn)).size !== chunk.length || described.tasks.some((task) => !task.taskArn || !chunk.includes(task.taskArn) || task.clusterArn !== b.clusterArn)) throw new Error('AWS did not confirm every exact scheduled task identity.');
           tasks.push(...described.tasks.filter((task) => task.taskDefinitionArn === currentArn));
+          earlier.push(...described.tasks.filter((task) => task.taskDefinitionArn !== currentArn && taskDefinitionIdentity(task.taskDefinitionArn)?.familyArn === recorded.familyArn));
         }
         if (tasks.some((task) => !task.createdAt || !Number.isFinite(task.createdAt.getTime()))) throw new Error('AWS task history has no reliable ordering.');
         tasks.sort((a, b) => b.createdAt!.getTime() - a.createdAt!.getTime());
         const latest = tasks[0];
-        if (!latest) return { presence: 'present', status: 'unknown', reason: 'No retained execution for the current task definition was observed. ECS keeps stopped task history for a limited time.' };
+        if (!latest) {
+          // Every release registers a new revision, so a job reads as never run until its next scheduled run. Say what its last run did.
+          const previous = earlier.filter((task) => task.createdAt && Number.isFinite(task.createdAt.getTime())).sort((a, b) => b.createdAt!.getTime() - a.createdAt!.getTime())[0];
+          if (!previous) return { presence: 'present', status: 'unknown', reason: 'No retained execution for the current task definition was observed. ECS keeps stopped task history for a limited time.' };
+          const ended = previous.containers ?? [];
+          const outcome = previous.stopCode === 'TaskFailedToStart' || ended.some((c) => typeof c.exitCode === 'number' && c.exitCode !== 0) ? 'failed'
+            : previous.lastStatus === 'STOPPED' && ended.length > 0 && ended.every((c) => c.exitCode === 0) ? 'succeeded' : 'did not finish with a readable result';
+          return { presence: 'present', status: 'unknown', reason: `The current release has not run yet. The last retained run, made by an earlier release at ${previous.createdAt!.toISOString()}, ${outcome}.` };
+        }
         if (tasks[1]?.createdAt?.getTime() === latest.createdAt!.getTime()) return { presence: 'present', status: 'unknown', reason: 'Current task executions have an ambiguous latest timestamp.' };
         const containers = latest.containers ?? [];
         const failed = latest.stopCode === 'TaskFailedToStart' || containers.some((c) => typeof c.exitCode === 'number' && c.exitCode !== 0);

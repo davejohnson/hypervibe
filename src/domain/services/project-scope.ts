@@ -1,17 +1,20 @@
 import type { Project } from '../entities/project.entity.js';
 
 /**
- * Build ordered scope hints from a project's git remote.
+ * Build ordered scope hints from a project's git remote and its name.
  * Most-specific first, so connection lookup can try exact then fallback.
  */
 export function getProjectScopeHints(project: Project): string[] {
+  // AWS and Azure sign-ins are saved under the project's name, with or without a git remote.
+  // It comes last, so a connection scoped to the repository still wins.
+  const named = project.name?.trim() ? [project.name.trim()] : [];
   if (!project.gitRemoteUrl) {
-    return [];
+    return named;
   }
 
   const parsed = parseGitRemote(project.gitRemoteUrl);
   if (!parsed) {
-    return [];
+    return named;
   }
 
   const hints: string[] = [];
@@ -26,7 +29,7 @@ export function getProjectScopeHints(project: Project): string[] {
     }
   }
 
-  return hints;
+  return [...hints, ...named.filter(name => !hints.includes(name))];
 }
 
 interface ParsedRemote {

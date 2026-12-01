@@ -72,11 +72,15 @@ it('reads exact Azure native identity and scoped workspace logs, and rejects unh
     if (url.includes('/token')) return Response.json({ access_token: 'synthetic-token', expires_in: 3600 });
     if (url.includes('api.loganalytics')) {
       const query = JSON.parse(String(init.body)).query as string;
-      const sameWorkloadElsewhere = !query.includes("EnvironmentName_s == 'exact-staging'") || !query.includes(managedEnvironmentId);
+      // What real Azure does: rows carry the environment's generated name and an empty resource ID, so a query
+      // that filters on the resource name or the resource ID matches nothing at all.
+      if (query.includes("EnvironmentName_s == 'exact-staging'") || query.includes('_ResourceId')) return Response.json({ tables: [{ name: 'PrimaryResult',
+        columns: [{ name: 'TimeGenerated', type: 'datetime' }, { name: 'Message', type: 'string' }, { name: 'Severity', type: 'string' }], rows: [] }] });
+      const sameWorkloadElsewhere = !query.includes("EnvironmentName_s == 'agreeableforest-646e2194'");
       const message = sameWorkloadElsewhere ? 'foreign-same-named-service' : 'ERROR synthetic-token';
       return Response.json({ tables: [{ name: 'PrimaryResult', columns: [{ name: 'TimeGenerated', type: 'datetime' }, { name: 'Message', type: 'string' }, { name: 'Severity', type: 'string' }], rows: [['2026-01-01T00:00:00Z', message, 'error']] }] });
     }
-    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
+    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { defaultDomain: 'agreeableforest-646e2194.northeurope.azurecontainerapps.io', appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
     if (url.includes('/revisions/')) return Response.json({ id: `${appId}/revisions/exact-revision`, properties: { provisioningState: 'Provisioned', healthState: 'Unhealthy', runningState: 'Running' } });
     return Response.json({ id: appId, name: 'exact-staging-web', location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: 'exact-revision', latestReadyRevisionName: 'older-revision' } });
   }));
@@ -181,7 +185,7 @@ function azureTransport(options: { replicas?: number; queryError?: boolean; reso
     calls.push(url);
     if (url.includes('/token')) return Response.json({ access_token: 'synthetic-token', expires_in: 3600 });
     if (url.includes('api.loganalytics')) return Response.json(options.queryError ? { error: { code: 'PartialError' }, tables: [] } : { tables: [{ name: 'PrimaryResult', columns: [{ name: 'TimeGenerated' }, { name: 'Message' }, { name: 'Severity' }], rows: [] }] });
-    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
+    if (url.includes('/managedEnvironments/')) return Response.json({ id: managedEnvironmentId, properties: { defaultDomain: 'agreeableforest-646e2194.northeurope.azurecontainerapps.io', appLogsConfiguration: { logAnalyticsConfiguration: { customerId: workspaceId } } } });
     if (url.includes('/executions')) return Response.json({ value: [{ id: `${nativeId}/executions/exact-run`, properties: { status: options.jobStatus ?? 'Failed', startTime: '2026-11-01T00:00:00Z', template: { containers: [{ name: 'app', image: 'registry/app@sha256:exact' }] } } }], ...(options.nextLink ? { nextLink: options.nextLink } : {}) });
     if (options.readDenied) return Response.json({ error: { message: 'synthetic-token' } }, { status: 403 });
     if (options.resourceMissing) return Response.json({}, { status: 404 });
@@ -256,6 +260,20 @@ it('observes a CI-created worker revision in the exact bound task family', async
   expect((await collectProjectDeploymentHealth(request)).state).toBe('healthy');
   definition = `${ecs}:task-definition/unrelated:2`;
   expect((await collectProjectDeploymentHealth(request)).state).toBe('unknown');
+});
+it('says what a job last did when the current release has not run yet, without counting that run as the current one', async () => {
+  // Seen live on 2026-12-01: every release registers a new revision, so the job read as never run until its next schedule.
+  const { project, environment } = fixture('aws'); const ecs = `arn:aws:ecs:eu-west-1:${account}`; const clusterArn = `${ecs}:cluster/exact`;
+  const recorded = `${ecs}:task-definition/nightly:1`; const current = `${ecs}:task-definition/nightly:2`; const taskOld = `${ecs}:task/exact/old`;
+  (environment.platformBindings as any).services.web = { serviceId: recorded, taskDefinitionArn: recorded, clusterArn, resourceType: 'ecs-task', workloadKind: 'cron', region: 'eu-west-1' };
+  awsTransport((r) => {
+    if (r.target.endsWith('DescribeTaskDefinition')) return { data: { taskDefinition: { taskDefinitionArn: r.body.taskDefinition === recorded ? recorded : current, family: 'nightly', status: 'ACTIVE' } } };
+    if (r.target.endsWith('ListTasks')) return { data: { taskArns: r.body.desiredStatus === 'STOPPED' ? [taskOld] : [] } };
+    if (r.target.endsWith('DescribeTasks')) return { data: { tasks: [{ taskArn: taskOld, taskDefinitionArn: recorded, clusterArn, createdAt: 1700000000, lastStatus: 'STOPPED', containers: [{ name: 'app', exitCode: 0 }] }] } };
+  });
+  const health = await collectProjectDeploymentHealth({ project, environments: [environment], desiredServiceNamesByEnvironment: { staging: ['web'] } });
+  expect(health.state).toBe('unknown');
+  expect(JSON.stringify(health)).toMatch(/The current release has not run yet\. The last retained run, made by an earlier release at 2023-11-14T22:13:20\.000Z, succeeded\./);
 });
 it('matches cron history to the latest ACTIVE revision after CI without accepting an older successful execution', async () => {
   const { project, environment } = fixture('aws'); const ecs = `arn:aws:ecs:eu-west-1:${account}`; const clusterArn = `${ecs}:cluster/exact`;
