@@ -15,7 +15,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
-import { reviewDedicatedBackupPlan } from '../../../providers/gcp/tofu/gcp-dedicated-database.js';
+import { dedicatedDatabase, GCP_DATABASE_SETUP_LOGIN, matchesDedicatedSetupLogin, reviewDedicatedSetupLogin, reviewDedicatedBackupPlan } from '../../../providers/gcp/tofu/gcp-dedicated-database.js';
 import { buildAwsSharedConfiguration } from '../../../providers/aws/tofu/aws-engine.config.js';
 import { addAwsRecoveryCopy } from '../../../providers/aws/tofu/aws-recovery-copy.js';
 import { addAzureRecoveryCopy } from '../../../providers/azure/tofu/azure-recovery-copy.js';
@@ -142,6 +142,78 @@ run "ordinary_plan" {
     const sql = configuration.files['cloudsql.tf.json'] as { resource: { google_sql_database_instance: { db: Record<string, any> } } };
     return structuredClone(sql.resource.google_sql_database_instance.db);
   }
+
+  it('supplies a write-only setup password at saved apply and leaves the installed login alone on the next plan', async () => {
+    const project = 'demo-project', instance = 'hv-prod-db', region = 'us-central1';
+    const generated = dedicatedDatabase({ projectId: project, region, database: { databaseName: 'app', instanceName: instance, setupLogin: true, wireServices: false } });
+    // This fixture supplies an existing PostgreSQL instance. Exercise the generated login itself against the real Google provider.
+    const { depends_on: _existingInstance, ...setup } = generated.resource.google_sql_user!.app_setup as Record<string, unknown>;
+    let supplied: string | undefined;
+    let inserts = 0;
+    let missingPassword = false;
+    const server = http.createServer(async (request, response) => {
+      const pathname = new URL(request.url!, 'http://localhost').pathname;
+      const reply = (body: unknown, status = 200) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      if (pathname.endsWith('/users') && request.method === 'POST') {
+        let body = '';
+        for await (const chunk of request) body += chunk;
+        const user = JSON.parse(body) as { name?: string; password?: string; type?: string };
+        if (user.name !== GCP_DATABASE_SETUP_LOGIN || (user.type !== undefined && user.type !== 'BUILT_IN') || !user.password) {
+          missingPassword = !user.password;
+          reply({ error: { code: 400, message: 'A built-in PostgreSQL login requires a password.' } }, 400);
+          return;
+        }
+        inserts++;
+        supplied = user.password;
+        reply({ name: 'setup-operation', status: 'DONE' });
+      } else if (request.method === 'GET' && pathname.endsWith('/instances/' + instance)) {
+        reply({ project, name: instance, databaseVersion: 'POSTGRES_16', settings: { activationPolicy: 'ALWAYS' } });
+      } else if (request.method === 'GET' && pathname.endsWith('/users')) {
+        reply({ items: supplied ? [{ project, instance, name: GCP_DATABASE_SETUP_LOGIN, type: 'BUILT_IN' }] : [] });
+      } else if (request.method === 'GET' && pathname.endsWith('/operations/setup-operation')) {
+        reply({ name: 'setup-operation', status: 'DONE' });
+      } else reply({}, 404);
+    });
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const config = { resource: { google_sql_user: { app_setup: setup } },
+        provider: { google: [{ project, region, sql_custom_endpoint: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/sql/v1beta4/' }] } };
+      const work = materializeWorkingDirectory({ parent: directory, requirements: gcpEngineBackend.providerRequirements,
+        configuration: { resources: {}, files: { 'setup.tf.json': config } } });
+      const initEnv: Record<string, string> = {};
+      for (const key of ['TF_PLUGIN_CACHE_DIR', 'TF_CLI_CONFIG_FILE']) if (process.env[key]) initEnv[key] = process.env[key];
+      const runtime = { binary, workingDirectory: work, redact: [], env: { ...initEnv, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic', GCE_METADATA_HOST: '127.0.0.1:1',
+        HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1' } };
+      const init = await runTofu({ kind: 'init' }, { ...runtime, env: initEnv });
+      expect(init.exitCode, init.stderr).toBe(0);
+      const planned = await runTofu({ kind: 'plan', out: 'approved.tfplan' }, runtime);
+      expect(planned.exitCode, planned.stderr).toBe(2);
+      const apply = await runTofu({ kind: 'apply', planFile: 'approved.tfplan' }, runtime);
+      expect(missingPassword, 'The real Google provider sent a built-in PostgreSQL user without a password.').toBe(false);
+      expect(apply.exitCode).toBe(0);
+      expect(inserts).toBe(1);
+      expect((supplied?.length ?? 0) >= 32).toBe(true);
+      const shown = await runTofu({ kind: 'show-plan', planFile: 'approved.tfplan' }, runtime);
+      expect(shown.exitCode).toBe(0);
+      const document = JSON.parse(shown.stdout);
+      expect(reviewDedicatedSetupLogin(document, { projectId: project, instanceName: instance })).toBe('create');
+      const installed = await runTofu({ kind: 'show-state' }, runtime);
+      expect(installed.exitCode).toBe(0);
+      expect(matchesDedicatedSetupLogin(JSON.parse(installed.stdout).values.root_module.resources[0].values, { projectId: project, instanceName: instance })).toBe(true);
+      // Check the saved plan's underlying files as well as the rendered JSON (write-only values must appear in neither).
+      const archive = await execFileAsync('unzip', ['-p', path.join(work, 'approved.tfplan')], { encoding: 'buffer' });
+      expect(archive.stdout.includes(Buffer.from(supplied!))).toBe(false);
+      const contents = [installed.stdout, JSON.stringify(config), fs.readFileSync(path.join(work, 'terraform.tfstate'), 'utf8'), shown.stdout, apply.stdout, apply.stderr, planned.stdout, planned.stderr];
+      expect(contents.some(content => content.includes(supplied!))).toBe(false);
+      const again = await runTofu({ kind: 'plan', out: 'again.tfplan' }, runtime);
+      expect(again.exitCode, again.stderr).toBe(0);
+      const retained = await runTofu({ kind: 'show-plan', planFile: 'again.tfplan' }, runtime);
+      expect(reviewDedicatedSetupLogin(JSON.parse(retained.stdout), { projectId: project, instanceName: instance })).toBe('present');
+      expect(inserts).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }, 300_000);
 
   it('reviews the backup tier and switch returned by the real Google provider before approving an existing instance', async () => {
     const name = 'existing-production-db';

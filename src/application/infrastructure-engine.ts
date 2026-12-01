@@ -52,7 +52,8 @@ import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
-import { iamDatabaseUser, reviewDedicatedBackupPlan } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
+import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan, reviewDedicatedSetupInstance, reviewDedicatedSetupLogin } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
+import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
 import { gcpDatabaseRecoverySource, gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
 import { googleSharedDatabaseCloud, sharedDatabase, type SharedDatabaseEngine } from './shared-database/index.js';
@@ -94,7 +95,7 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import {
   executeDatabaseCredential, grantWorkerWakeRead, observeDatabaseCredential, otherLogin,
-  type DatabaseCredentialMetadata, type DatabaseCredentialObservation, type DatabaseLogin,
+  type DatabaseCredentialMetadata, type DatabaseCredentialObservation, type DatabaseLogin, type WorkerWakeGrantMetadata,
 } from './infrastructure-engine-database.js';
 import {
   DOMAIN_DNS_OPERATION, DOMAIN_DNS_REMOVE_OPERATION, DOMAIN_READY_OPERATION, DOMAIN_VERIFY_OPERATION,
@@ -719,6 +720,11 @@ async function ensureStorageS3Key(token: string, action: PlanAction): Promise<Ac
 
 // ---------------------------------------------------------------- Database login lifecycle
 
+function workerWakeNames(environment: EnvironmentSpec): string[] {
+  return Object.entries(environment.services)
+    .filter(([, service]) => service.workloadKind === 'worker' && service.onDemand).map(([name]) => name);
+}
+
 /** Exported for tests. */
 export async function planDatabaseCredential(params: {
   token: string;
@@ -728,11 +734,15 @@ export async function planDatabaseCredential(params: {
   databaseSecretId: string;
   labels: Record<string, string>;
   observation: DatabaseCredentialObservation;
+  appAccess?: 'database-only';
+  workerIamUser?: string;
   desiredGeneration: number;
   dependsOn: string[];
   servicesUpdating: boolean;
 }): Promise<PlanAction[] | { blocked: string }> {
   const { observation, database } = params;
+  // Finish the previous credential change with its original permissions.
+  const appAccess = observation.retirePending ? observation.appAccess : params.appAccess ?? observation.appAccess;
   const base = {
     id: 'database-credential:postgres',
     resource: { kind: 'secret' as const, name: ENGINE_DATABASE_URL_KEY, provider: 'gcp' },
@@ -740,20 +750,37 @@ export async function planDatabaseCredential(params: {
   };
   const metadata = (mode: DatabaseCredentialMetadata['mode'], login?: DatabaseLogin): DatabaseCredentialMetadata => ({
     operation: ENGINE_DATABASE_CREDENTIAL_OPERATION, mode, gcpProjectId: params.context.gcpProjectId, instanceName: database.instanceName,
-    secretId: params.databaseSecretId, labels: params.labels, databaseName: database.databaseName, generation: params.desiredGeneration,
+    secretId: params.databaseSecretId, labels: params.labels, databaseName: database.databaseName,
+    generation: mode === 'restrict' || (appAccess && mode === 'revoke') ? observation.generation : params.desiredGeneration,
+    ...(appAccess ? { appAccess, ...(mode === 'initialize' ? { setupLogin: true } : {}), region: params.context.region, ...(params.workerIamUser ? { workerIamUser: params.workerIamUser } : {}),
+      ...(observation.latestVersion ? { expectedVersion: observation.latestVersion } : {}) } : {}),
     ...(login ? { login } : {}),
   });
+  const permissionScope = `Remove server administration privileges from app_a and app_b. Keep app_owner as the owner of app objects and remove public access to database ${database.databaseName} on ${database.instanceName}.${params.workerIamUser ? ` Preserve access for the worker login ${params.workerIamUser}.` : ''}`;
   if (!observation.ready) {
+    if (appAccess && (observation.latestVersion || observation.login)) {
+      return { blocked: 'The connection secret already records a database login. Verify its current instance and version before changing app access.' };
+    }
     return [{ ...base, type: 'create', ...(params.dependsOn.length ? { dependsOn: params.dependsOn } : {}),
-      reason: `Hypervibe will create two database logins that take turns, generate their passwords and store the connection URL in Secret Manager (${params.databaseSecretId}). Passwords never enter OpenTofu.`,
+      reason: `Hypervibe will create two database logins that take turns, generate their passwords and store the connection URL in Secret Manager (${params.databaseSecretId}). Passwords never enter OpenTofu.${appAccess ? ` Use the engine-owned setup login to create the owner role. ${permissionScope}` : ''}`,
       metadata: metadata('initialize') as unknown as Record<string, unknown> }];
+  }
+  if (appAccess && (!observation.login || !observation.latestVersion)) {
+    return { blocked: 'The current database login and its exact secret version must be known before changing app access.' };
+  }
+  if (appAccess && !observation.appAccess) {
+    return [{ id: 'database-access:postgres', type: 'update', verified: true, requiresConfirm: true,
+      resource: { kind: 'database', name: 'postgres', provider: 'gcp' },
+      reason: `${permissionScope} Keep the current passwords and DATABASE_URL version ${observation.latestVersion}.`,
+      ...(params.dependsOn.length ? { dependsOn: params.dependsOn } : {}),
+      metadata: metadata('restrict', observation.login) as unknown as Record<string, unknown> }];
   }
   if (observation.retirePending) {
     // Revoke only once every service runs the published version; otherwise wait for the rollout.
     if (params.servicesUpdating) return [];
     const pinned = await pinnedDatabaseVersions(params.token, params.context);
     if ('blocked' in pinned) return pinned;
-    if (pinned.versions.some((version) => version !== observation.latestVersion)) return [];
+    if (((params.appAccess || observation.appAccess) && pinned.unsettled.length) || pinned.versions.some((version) => version !== observation.latestVersion)) return [];
     return [{ ...base, type: 'update',
       reason: `Every service now uses the new database password; Hypervibe will revoke the previous password (${observation.retirePending}).`,
       metadata: metadata('revoke', observation.retirePending) as unknown as Record<string, unknown> }];
@@ -1240,6 +1267,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (placed?.credential.version) secretVersions[ENGINE_DATABASE_URL_KEY] = placed.credential.version;
   if (move?.workloads) secretVersions[ENGINE_DATABASE_URL_KEY] = move.workloads.secretVersion;
   const databaseCredentialReady = placed ? placed.credential.ready : move?.workloads ? true : databaseCredential.ready;
+  const ownDatabaseDesired = Boolean(databaseSpec && !placed && move?.ownServer !== 'remove');
+  const retiringDatabase = Boolean((!databaseSpec && boundDatabase) || move?.ownServer === 'remove');
+  const needsInitialSetup = !move && !databaseCredential.ready && !databaseCredential.login && !databaseCredential.latestVersion && databaseSpec?.appAccess === 'database-only';
+  let setupLogin = ownDatabaseDesired && Boolean(databaseCredential.setupLogin || needsInitialSetup);
+  let retireSetupLogin = false;
+  const setupScope = { projectId: context.gcpProjectId, region: context.region, environmentId: context.environment.id, instanceName };
   // Cache: OpenTofu owns the Redis instance; Hypervibe publishes REDIS_URL from Google's generated AUTH string.
   const cacheSpec = environmentSpec!.cache;
   const cacheInstanceName = engineBinding.cache?.instanceName
@@ -1446,6 +1479,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(placed?.connection ? { databaseConnection: placed.connection } : {}),
     ...(move?.workloads?.connection ? { workloadDatabase: { connection: move.workloads.connection, credential: { secretId: databaseSecretId, version: move.workloads.secretVersion }, databaseSecretIds: [databaseSecretId] } } : {}),
     ...(databaseSpec && databaseShape && !placed && move?.ownServer !== 'remove' ? { database: { instanceName, databaseName: database.databaseName, wireServices: databaseCredentialReady,
+      ...(setupLogin ? { setupLogin: true } : {}),
       // ignore_changes applies only after creation, including when the old instance is rediscovered by import.
       preserveTier: databaseShape.preserveTier || Boolean(move?.ownServer),
       preserveProtection: move?.ownServer === 'keep' || (move?.ownServer !== 'unprotect' && databaseShape.preserveProtection),
@@ -1453,7 +1487,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       retainedBackups: databaseShape.retainedBackups, transactionLogDays: databaseShape.transactionLogDays,
       ...(dedicatedAutomatedBackups ? { automatedBackups: true } : {}),
       ...(databaseSpec.version ? { majorVersion: databaseSpec.version } : {}) } } : {}),
-    ...((!databaseSpec && engineBinding.database && !placed) || move?.ownServer === 'remove' ? { retiredDatabase: true } : {}),
+    ...(retiringDatabase ? { retiredDatabase: retireSetupLogin ? 'with-setup-login' : true } as const : {}),
     ...(cacheSpec ? { cache: {
       instanceName: cacheInstanceName, tier: (cacheSpec.tier === 'STANDARD_HA' ? 'STANDARD_HA' : 'BASIC') as 'BASIC' | 'STANDARD_HA',
       memorySizeGb: Math.max(1, parseInt(cacheSpec.size ?? '1', 10) || 1),
@@ -1481,22 +1515,55 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   let planId = crypto.randomUUID();
   let grantChanges: RuntimeSecretGrant[] = [];
   let checkCreatingInstance = true;
+  let reviewedSetupLogin: 'create' | 'present' | undefined;
+  let restoreSetupLogin = false;
   const planEnvironment = (adopt?: { databaseInstance?: string; buckets?: string[] }) => planWithCloudRunRevisionMinimums(input.services, async verifyPlannedChanges => {
-    let backupBlocker: string | undefined;
+    let databaseBlocker: string | undefined;
     const result = await engine.plan({ backend: gcpEngineBackend, configuration: configure(adopt), auth: context.auth,
       state: context.state, planId, verifyPlannedChanges: shown => {
         grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail);
+        if (setupLogin) {
+          reviewedSetupLogin = reviewDedicatedSetupLogin(shown, setupScope);
+          if (!reviewedSetupLogin || (reviewedSetupLogin === 'create' && !needsInitialSetup)) {
+            databaseBlocker = 'The engine could not verify the setup login for this dedicated Cloud SQL instance. Check its saved state before changing database permissions.';
+            return false;
+          }
+          if (!move && !databaseCredential.ready) {
+            const instance = reviewDedicatedSetupInstance(shown, setupScope);
+            if (!instance) {
+              databaseBlocker = 'The engine could not verify the instance and its environment owner before setting up the database login.';
+              return false;
+            }
+            checkCreatingInstance = instance === 'create';
+          }
+        } else if ((shown as { resource_changes?: { address?: string }[] }).resource_changes?.some(row => row.address === GCP_DATABASE_SETUP_ADDRESS) || retireSetupLogin) {
+          if (!(ownDatabaseDesired || retiringDatabase) || !retainedDatabaseSetupLogin(shown, setupScope)) {
+            databaseBlocker = 'The engine could not verify the previously managed database setup login. Check its saved state before changing database permissions.';
+            return false;
+          }
+          if (!retireSetupLogin) {
+            // Replan with the exact state-owned login retained, or mapped for removal with its instance.
+            restoreSetupLogin = true;
+            return false;
+          }
+        }
         if (dedicatedAutomatedBackups) {
           const review = reviewDedicatedBackupPlan(shown, instanceName, { projectId: context.gcpProjectId, region: context.region, environmentId: context.environment.id });
-          if ('blocked' in review) { backupBlocker = review.blocked; return false; }
+          if ('blocked' in review) { databaseBlocker = review.blocked; return false; }
           // Creating a login or logical database can also appear as a grouped database create. Only a new instance needs adoption discovery.
           checkCreatingInstance = review.instance === 'create';
         }
         return verifyPlannedChanges(shown);
       } });
-    return !result.ok && backupBlocker ? { ...result, error: backupBlocker } : result;
+    return !result.ok && databaseBlocker ? { ...result, error: databaseBlocker } : result;
   });
   let planned = await planEnvironment();
+  if (!planned.ok && restoreSetupLogin) {
+    setupLogin = ownDatabaseDesired;
+    retireSetupLogin = retiringDatabase;
+    planId = crypto.randomUUID();
+    planned = await planEnvironment();
+  }
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   // A create for something that already exists means engine state lost track of it (for example,
   // an apply interrupted mid-create). Adopt it only with proof it is ours; otherwise block.
@@ -1524,6 +1591,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   }
   if (planned.blockers.length) return { blocked: planned.blockers };
+  if (setupLogin && !reviewedSetupLogin) return { blocked: ['The engine could not verify the dedicated database setup login in the reviewed plan.'] };
   if (restorePoint && 'backupRunId' in restorePoint && recoverySource &&
       planned.actions.some(action => action.id === 'database:restore-copy' && ['create', 'replace'].includes(action.type))) {
     const read = (suffix: string) => sqlAdmin(token, context.gcpProjectId, 'instances/' + recoverySource.instanceName + suffix,
@@ -1597,6 +1665,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (dependencies.length && action.type !== 'noop') action.dependsOn = dependencies;
   }
   const databaseAction = serviceActions.find((action) => action.id === 'database:postgres');
+  if (reviewedSetupLogin === 'create' && databaseAction) {
+    databaseAction.reason += ' Create a private setup login on this dedicated instance so the app logins can run without server administration privileges.';
+  }
   if (dedicatedAutomatedBackups && databaseAction?.metadata?.engineAdopt === true) {
     databaseAction.reason += ` This plan adopts ${instanceName} with its current settings. Run hv_plan again to review its automated backups.`;
   }
@@ -1619,31 +1690,36 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const dependencies = typeof action.metadata?.secretId === 'string' ? secretDependencies([action.metadata.secretId]) : [];
     if (dependencies.length && action.type !== 'noop') action.dependsOn = [...new Set([...(action.dependsOn ?? []), ...dependencies])];
   }
+  const onDemandWorkers = workerWakeNames(environmentSpec!);
+  const wakeUser = context.runtimeServiceAccountEmail ? iamDatabaseUser(context.runtimeServiceAccountEmail) : undefined;
   const credentialActions = databaseSpec && !placed
     ? await planDatabaseCredential({
       token, context, environmentName, database, databaseSecretId, labels,
-      // An instance on its way out gets no login step of its own.
-      observation: move?.ownServer ? { ready: true, generation: databaseSpec.passwordGeneration ?? 1 } : databaseCredential,
+      // A move needs only its destination's initial login. Delay other credential changes until it settles.
+      observation: move && (move.ownServer || databaseCredential.ready)
+        ? { ready: true, generation: databaseSpec.passwordGeneration ?? 1 } : databaseCredential,
+      appAccess: move ? undefined : databaseSpec.appAccess ?? (setupLogin && !databaseCredential.ready ? 'database-only' : undefined),
+      workerIamUser: onDemandWorkers.length ? wakeUser : undefined,
       desiredGeneration: databaseSpec.passwordGeneration ?? 1,
       dependsOn: [...(databaseAction && databaseAction.type !== 'noop' ? [databaseAction.id] : []), ...secretDependencies([databaseSecretId])],
       servicesUpdating: serviceActions.some((action) => action.id.startsWith('service:') && action.type !== 'noop'),
     })
     : [];
   if ('blocked' in credentialActions) return { blocked: [credentialActions.blocked] };
-  const onDemandWorkers = Object.entries(environmentSpec!.services).filter(([, service]) => service.workloadKind === 'worker' && service.onDemand).map(([name]) => name);
-  const wakeUser = context.runtimeServiceAccountEmail ? iamDatabaseUser(context.runtimeServiceAccountEmail) : undefined;
   // Even an incomplete restore may replace tables and invalidate earlier grants.
   const copiedAt = engineBinding.migration?.copiedAt ?? engineBinding.migration?.copyAttempt?.startedAt;
   const grantStale = engineBinding.workerWakeGrant !== wakeUser
     || Boolean(copiedAt && (!engineBinding.workerWakeGrantAt || engineBinding.workerWakeGrantAt < copiedAt));
+  const workerAppAccess = !move && (databaseSpec?.appAccess ?? databaseCredential.appAccess);
   const wakeGrantActions: PlanAction[] = databaseSpec && !placed && wakeUser && onDemandWorkers.length && grantStale ? [{
     id: 'worker-wake-grant:postgres', type: 'update', verified: true,
     resource: { kind: 'database', name: 'postgres', provider: 'gcp' },
-    reason: `Hypervibe will let the on-demand worker waker read pending work: read-only access to the app's tables for ${wakeUser}.`,
+    reason: workerAppAccess ? `Let the on-demand worker login ${wakeUser} connect to ${database.databaseName} on ${instanceName} and read the app's tables to count pending work.`
+      : `Hypervibe will let the on-demand worker waker read pending work: read-only access to the app's tables for ${wakeUser}.`,
     dependsOn: [databaseAction, ...credentialActions, ...serviceActions.filter((action) => onDemandWorkers.some((name) => action.id === `service:${name}`))]
       .filter((action): action is PlanAction => Boolean(action && action.type !== 'noop')).map((action) => action.id),
     metadata: { operation: ENGINE_WORKER_WAKE_GRANT_OPERATION, gcpProjectId: context.gcpProjectId, instanceName, databaseName: database.databaseName,
-      secretId: databaseSecretId, iamUser: wakeUser },
+      secretId: databaseSecretId, iamUser: wakeUser, ...(workerAppAccess ? { appAccess: workerAppAccess, region: context.region, labels } : {}) },
   }] : [];
   const cacheAction = serviceActions.find((action) => action.id === 'cache:redis');
   const s3CredentialActions: PlanAction[] = pendingS3Storage.map((storageName) => {
@@ -1722,6 +1798,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
       ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
       ...(scopeWorkloads ? { scopeWorkloads } : {}),
+      ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
+      ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
       observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
       ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
       ...(imageRepository ? { imageRepository } : {}),
@@ -1891,7 +1969,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; databaseAliasImports?: string[];
+    teardown?: boolean; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -1933,6 +2011,14 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const applyToTarget = (change: () => Promise<ActionResult> | ActionResult): Promise<ActionResult> | ActionResult => {
     const conflict = claimTarget();
     return conflict ? { success: false, status: 'blocked', message: conflict } : change();
+  };
+  const matchesDedicatedDatabase = (meta: { databaseName: string; instanceName: string; region?: string; labels?: Record<string, string> }): boolean => {
+    const binding = ctx.repos.environments.findById(context.environment.id)?.platformBindings.engine as EngineBinding | undefined;
+    const source = binding && gcpDatabaseRecoverySource({ projectId: params.project.id, cloudProject: context.gcpProjectId,
+      region: context.region, environmentId: context.environment.id }, binding);
+    return !reviewed.sharedDatabase && !reviewed.teardown && !binding?.database?.movedFrom && source?.owner.tag === 'hv-environment'
+      && source.instanceName === meta.instanceName && source.databaseName === meta.databaseName && meta.region === context.region
+      && meta.labels?.['managed-by'] === 'hypervibe' && meta.labels['hv-environment'] === labelValue(context.environment.id);
   };
   const result = await executor.execute({
     planRunId: params.planId,
@@ -2016,14 +2102,48 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       if (operation === ENGINE_CACHE_CREDENTIAL_OPERATION) return applyToTarget(() => ensureCacheCredential(token, action));
       if (operation === ENGINE_STORAGE_S3_KEY_OPERATION) return applyToTarget(() => ensureStorageS3Key(token, action));
       if (operation === ENGINE_DATABASE_CREDENTIAL_OPERATION) {
-        if ((action.metadata as { instanceName?: string }).instanceName !== reviewedDatabase?.instanceName) {
+        const meta = action.metadata as unknown as DatabaseCredentialMetadata;
+        if (!reviewedDatabase || meta.instanceName !== reviewedDatabase.instanceName) {
           return { success: false, status: 'blocked', message: 'Database target changed; re-run hv_plan.' };
+        }
+        const env = params.spec.environments[environmentName]!;
+        if (!reviewed.sharedDatabase && env.database?.appAccess && meta.appAccess !== env.database.appAccess) {
+          // Upgrading permissions may first finish a rotation reviewed with the previous access policy.
+          const observed = meta.mode === 'revoke' && meta.secretId === engineSecretId(environmentName, ENGINE_DATABASE_URL_KEY)
+            ? await observeDatabaseCredential(token, context.gcpProjectId, meta.secretId, meta.instanceName, labelValue(context.environment.id)) : undefined;
+          if (!observed || 'blocked' in observed || !observed.ready || !observed.retirePending || observed.retirePending !== meta.login || observed.appAccess) {
+            return { success: false, status: 'blocked', message: 'The credential action does not match the requested database permissions. Run hv_plan again.' };
+          }
+        }
+        if (meta.appAccess || meta.mode === 'restrict') {
+          const worker = workerWakeNames(env).length ? iamDatabaseUser(context.runtimeServiceAccountEmail) : undefined;
+          const restrictionApproved = meta.mode !== 'restrict' || (env.database?.appAccess === 'database-only'
+            && action.requiresConfirm === true && params.confirmActions.includes('database-access:postgres'));
+          if (!restrictionApproved || meta.appAccess !== 'database-only' || !matchesDedicatedDatabase(meta)
+            || meta.databaseName !== reviewedDatabase.databaseName || meta.workerIamUser !== worker
+            || meta.secretId !== engineSecretId(environmentName, ENGINE_DATABASE_URL_KEY)) {
+            return { success: false, status: 'blocked', message: 'The database, environment, worker login or permission approval differs from the reviewed action. Run hv_plan again.' };
+          }
+          if (meta.mode === 'initialize') {
+            if (!reviewed.setupLogin || !meta.setupLogin) return { success: false, status: 'blocked', message: 'The setup login was not reviewed for this database. Run hv_plan again.' };
+            const owned = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth,
+              configuration: gcpEngineBackend.buildAuthenticationProbe({ projectId: context.gcpProjectId }),
+              project: state => databaseSetupLoginInState(state, { projectId: context.gcpProjectId, instanceName: meta.instanceName }) });
+            if (!owned.ok || !owned.present || !owned.value) return { success: false, status: 'blocked', message: 'The engine state does not confirm this environment owns the database setup login. Run hv_plan again.' };
+          }
         }
         return applyToTarget(() => executeDatabaseCredential(token, JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown>, action));
       }
       if (operation === ENGINE_WORKER_WAKE_GRANT_OPERATION) {
-        if ((action.metadata as { instanceName?: string }).instanceName !== reviewedDatabase?.instanceName) {
+        const meta = action.metadata as unknown as WorkerWakeGrantMetadata;
+        const env = params.spec.environments[environmentName]!;
+        if (!reviewedDatabase || meta.instanceName !== reviewedDatabase.instanceName || meta.databaseName !== reviewedDatabase.databaseName
+          || meta.secretId !== engineSecretId(environmentName, ENGINE_DATABASE_URL_KEY) || !workerWakeNames(env).length
+          || meta.iamUser !== iamDatabaseUser(context.runtimeServiceAccountEmail)) {
           return { success: false, status: 'blocked', message: 'Database target changed; re-run hv_plan.' };
+        }
+        if ((meta.appAccess || env.database?.appAccess) && (meta.appAccess !== 'database-only' || !matchesDedicatedDatabase(meta))) {
+          return { success: false, status: 'blocked', message: 'The database access differs from the reviewed worker login grant. Run hv_plan again.' };
         }
         const granted = await applyToTarget(() => grantWorkerWakeRead(token, JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown>, action));
         if (granted.success) {
@@ -2137,11 +2257,25 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       // Applying a saved plan can refresh retained state for unchanged resources too.
       await preserveLegacyReleaseIdentities(ctx, context, params.spec.environments[environmentName]!.services, engine);
       let changes: ReturnType<typeof releaseWorkloadChanges> = new Map();
+      const recordWorkloads = members.some(member => member.id.startsWith('service:') || member.id === 'release-job:migrations');
+      const initializesLogin = document.actions.some(entry => entry.metadata?.operation === ENGINE_DATABASE_CREDENTIAL_OPERATION
+        && entry.metadata.mode === 'initialize' && entry.metadata.setupLogin === true);
+      const reviewSetup = reviewed.setupLogin && (addresses.includes(GCP_DATABASE_SETUP_ADDRESS) || initializesLogin);
+      const retireSetup = addresses.includes(GCP_DATABASE_SETUP_ADDRESS) && !reviewSetup;
       const outcome = await engine.apply({
         backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses,
-        ...(members.some(m => m.id.startsWith('service:') || m.id === 'release-job:migrations') ? {
-          verifySavedPlan: (shown: unknown) => { changes = releaseWorkloadChanges(shown); return true; },
+        ...(reviewSetup || retireSetup || recordWorkloads ? {
+          verifySavedPlan: (shown: unknown) => {
+            if (recordWorkloads) changes = releaseWorkloadChanges(shown);
+            if (retireSetup) return Boolean(reviewed.retiredSetupLoginInstance && members.some(member => member.id === 'database:postgres' && member.type === 'destroy')
+              && retainedDatabaseSetupLogin(shown, { projectId: context.gcpProjectId, instanceName: reviewed.retiredSetupLoginInstance }));
+            if (!reviewSetup) return true;
+            if (!reviewedDatabase) return false;
+            const scope = { projectId: context.gcpProjectId, instanceName: reviewedDatabase.instanceName, region: context.region, environmentId: context.environment.id };
+            return reviewDedicatedSetupLogin(shown, scope) === reviewed.setupLogin
+              && (!initializesLogin || Boolean(reviewDedicatedSetupInstance(shown, scope)));
+          },
         } : {}),
       });
       await recordServiceBindings(ctx, context, environmentName, members, outcome.outcomes, token, engine, changes, reviewedDatabase?.instanceName, reviewed.runtimeGrants);

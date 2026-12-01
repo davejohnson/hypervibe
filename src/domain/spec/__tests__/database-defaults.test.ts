@@ -30,6 +30,17 @@ describe('host-native database default', () => {
     expect(projectSpecSchema.safeParse(spec('unknown-host')).success).toBe(false);
   });
 
+  it('accepts database-only app access on a dedicated Cloud SQL database and preserves an omitted policy', () => {
+    expect(projectSpecSchema.parse(spec('cloudrun')).environments.production.database).not.toHaveProperty('appAccess');
+    expect(projectSpecSchema.parse(spec('cloudrun', { appAccess: 'database-only' })).environments.production.database?.appAccess).toBe('database-only');
+    for (const host of ['railway', 'aws', 'azure']) {
+      expect(projectSpecSchema.safeParse(spec(host, { placement: 'dedicated', appAccess: 'database-only' })).success).toBe(false);
+    }
+    for (const db of [{ placement: 'app' }, { provider: 'railway' }]) {
+      expect(projectSpecSchema.safeParse(spec('cloudrun', { ...db, appAccess: 'database-only' })).success).toBe(false);
+    }
+  });
+
   it.each(['cloudrun', 'aws', 'azure'])('accepts opt-in automated backups for the native %s database', (hosting) => {
     const database = (settings: Record<string, unknown>) => projectSpecSchema.parse(spec(hosting, settings)).environments.production.database;
     expect(database({ automatedBackups: true })?.automatedBackups).toBe(true);

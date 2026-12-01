@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Environment } from '../../domain/entities/environment.entity.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
+import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { engineDatabaseComponent } from '../../domain/services/database-access.service.js';
 import { gcpDatabaseConnectionName, gcpDatabaseLocation, gcpDatabasePlanBlocker } from '../gcp-database-location.js';
 import type { DatabaseCredentialMetadata } from '../infrastructure-engine-database.js';
@@ -62,6 +63,45 @@ describe('readers follow the location', () => {
       operation: 'gcpDatabaseCredentialEnsure', mode: 'initialize', gcpProjectId: 'env-project', instanceName: 'hv-prod-db-a1b2c3',
       secretId: 'production-database-url', labels: { 'managed-by': 'hypervibe' }, databaseName: 'app', generation: 1,
     }));
+  });
+
+  it('reviews an opted-in permission change for the exact current login before any requested rotation', async () => {
+    const database = { gcpProjectId: 'env-project', instanceName: 'hv-prod-db-a1b2c3', databaseName: 'app' };
+    const params = {
+      token: 'token', context: { gcpProjectId: 'env-project', region: 'us-central1', environment: environment(database) },
+      database, environmentName: 'production', databaseSecretId: 'hv-production-database-url',
+      labels: { 'managed-by': 'hypervibe', 'hv-environment': 'env-1' }, desiredGeneration: 3,
+      observation: { ready: true, generation: 2, login: 'app_b' as const, latestVersion: '7' },
+      dependsOn: ['database:postgres'], servicesUpdating: false, workerIamUser: 'worker@env-project.iam',
+    };
+    const restricted = { ...params, appAccess: 'database-only' as const };
+    expect(await planDatabaseCredential({ ...params, desiredGeneration: 2 })).toEqual([]);
+    const actions = await planDatabaseCredential(restricted);
+    expect(actions).toMatchObject([{
+      id: 'database-access:postgres', type: 'update', requiresConfirm: true, dependsOn: ['database:postgres'],
+      resource: { kind: 'database', name: 'postgres', provider: 'gcp' },
+      metadata: { operation: 'gcpDatabaseCredentialEnsure', mode: 'restrict', appAccess: 'database-only', login: 'app_b',
+        generation: 2, expectedVersion: '7', databaseName: 'app', instanceName: database.instanceName, region: 'us-central1', workerIamUser: params.workerIamUser },
+    }]);
+    const action = (actions as PlanAction[])[0]!;
+    const saved = (changes: Partial<PlanAction>) => planRunDocumentSchema.safeParse({ kind: 'hv_plan', scope: 'infrastructure-engine',
+      environmentName: 'production', specRevision: 1, observedFingerprint: null, engine: { planId: 'reviewed' }, actions: [{ ...action, ...changes }] }).success;
+    expect(saved({})).toBe(true);
+    expect(saved({ id: 'database-credential:postgres' })).toBe(false);
+    expect(saved({ requiresConfirm: false })).toBe(false);
+    expect(saved({ metadata: { ...action.metadata, mode: 'rotate' } })).toBe(false);
+    expect(await planDatabaseCredential({ ...restricted, observation: { ready: true, generation: 2 } })).toHaveProperty('blocked');
+    const retiring = await planDatabaseCredential({ ...restricted, observation: { ...params.observation, retirePending: 'app_a' } });
+    expect(retiring).toMatchObject([{ metadata: { mode: 'revoke', login: 'app_a' } }]);
+    expect((retiring as PlanAction[])[0]!.metadata).not.toHaveProperty('appAccess');
+    const converged = { ...params.observation, appAccess: 'database-only' as const };
+    expect(await planDatabaseCredential({ ...restricted, desiredGeneration: 2, observation: converged })).toEqual([]);
+    expect(await planDatabaseCredential({ ...params, observation: converged })).toMatchObject([{
+      metadata: { mode: 'rotate', login: 'app_a', appAccess: 'database-only', generation: 3, expectedVersion: '7' },
+    }]);
+    expect(await planDatabaseCredential({ ...restricted, observation: { ready: false, generation: 0 } })).toMatchObject([{
+      metadata: { mode: 'initialize', appAccess: 'database-only', setupLogin: true, region: 'us-central1', workerIamUser: params.workerIamUser },
+    }]);
   });
 
   it('names the socket with the instance\'s own project and region', () => {

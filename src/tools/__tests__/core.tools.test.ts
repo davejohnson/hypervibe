@@ -248,15 +248,16 @@ describe('hv_spec', () => {
       expect(saved.azure.database).toMatchObject({ provider: 'azure-postgres', engine: 'postgres', version: 17, placement: 'app' });
       expect(saved.shared.database).toMatchObject({ version: 16, placement: 'app' });
       for (const target of ['existing', 'production', 'sandbox']) {
-        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true, version: 16, placement: 'dedicated' });
+        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true, version: 16, placement: 'dedicated', appAccess: 'database-only' });
       }
       expect(saved.custom.database).toMatchObject({ size: 'large', deletionProtection: false });
       for (const target of ['staging', 'retained', 'shared', 'aws', 'azure']) {
         expect(saved[target].database).not.toHaveProperty('size');
         expect(saved[target].database).not.toHaveProperty('deletionProtection');
+        expect(saved[target].database).not.toHaveProperty('appAccess');
       }
       const moved = await t.call('hv_spec', { project: name, spec: { environments: {
-        sandbox: { database: { placement: 'app', size: null, deletionProtection: null } },
+        sandbox: { database: { placement: 'app', size: null, deletionProtection: null, appAccess: null } },
       } } });
       expect(moved.ok, JSON.stringify(moved)).toBe(true);
       const movedDatabase = (await t.call('hv_spec', { project: name })).data.spec.environments.sandbox.database;
@@ -376,7 +377,8 @@ describe('hv_spec', () => {
       expect(environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
       expect(environments.production.database).not.toHaveProperty('size');
       expect(environments.production.database).not.toHaveProperty('deletionProtection');
-      expect(environments.new.database).toMatchObject({ size: 'micro', deletionProtection: true });
+      expect(environments.production.database).not.toHaveProperty('appAccess');
+      expect(environments.new.database).toMatchObject({ size: 'micro', deletionProtection: true, appAccess: 'database-only' });
     } finally {
       process.chdir(oldCwd);
       if (oldDisable === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;

@@ -243,6 +243,15 @@ in `databaseServers.aws` (Aurora capacity units and idle delay) or
 `databaseServers.azure` (server SKU and storage in MiB). The next infrastructure
 plan shows the shared change. Existing declarations keep their previous settings.
 
+New dedicated Cloud SQL databases record `database.appAccess: "database-only"`.
+The app can migrate its schema and its logins have no server administration
+rights. To apply that policy to an existing dedicated instance, set the field
+with `hv_spec`, then review and confirm `database-access:postgres` in the
+environment's plan. The change preserves the active password and removes
+public access to the app database. An on-demand worker keeps its read access.
+Moving a restricted dedicated database onto the shared server is currently
+blocked because the move cannot preserve its explicit connection grants.
+
 An app whose environments use `database.placement: "app"` on Google Cloud shares
 one database server. Tearing down an environment removes only its own database;
 the server keeps running and keeps costing money until it is removed on its own

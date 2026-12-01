@@ -129,7 +129,7 @@ export interface GcpCloudRunEngineInput {
   /** Cloud SQL Postgres owned by the engine. Users and passwords stay with Hypervibe. */
   database?: GcpCloudSqlInput;
   /** A database this environment previously created that is no longer desired. */
-  retiredDatabase?: boolean;
+  retiredDatabase?: boolean | 'with-setup-login';
   /** A database this configuration does not create: workloads are simply connected to it. Never given together with `database`. */
   databaseConnection?: GcpDatabaseConnection;
   /**
