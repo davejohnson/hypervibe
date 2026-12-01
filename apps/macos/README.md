@@ -24,13 +24,17 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
-- a plain-language status headline per project, with a copyable chat prompt
-  for each thing that needs attention;
+- a project menu and one tab per environment, each opening on whether the app
+  is running, then each thing that needs attention with a copyable chat prompt;
+- every waiting change listed by name with Hypervibe's reason for it, grouped
+  per resource, so "3 changes waiting" is never the whole story;
 - status checks at launch and about every 15 minutes, with a notification when
   an app stops or resumes responding (both can be turned off in Settings);
 - recent plan/apply activity from `hv_runs`;
-- memory-only connected-app summaries and provider form metadata from
-  `hv_connections`;
+- the accounts this project needs and whether this Mac has each, from
+  `hv_connections view="requirements"`; credentials saved for other projects
+  appear only in the connections window, folded under their own heading;
+- memory-only provider form metadata from `hv_connections`;
 - project-scoped provider add, verify, and remove through the existing
   `hv_connections` MCP tool;
 - contextual credential links refreshed through read-only connection guidance,

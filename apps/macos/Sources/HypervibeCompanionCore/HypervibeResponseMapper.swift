@@ -149,7 +149,9 @@ enum HypervibeResponseMapper {
                         kind: resource.kind,
                         name: resource.name,
                         actionType: action.type ?? "change",
-                        provider: resource.provider
+                        provider: resource.provider,
+                        reason: action.reason,
+                        fields: action.diff?.map(\.field)
                     )
                 }
             },
@@ -264,6 +266,25 @@ enum HypervibeResponseMapper {
 
     static func decodeConnections(_ data: Data) throws -> [ConnectionSummary] {
         try decodeConnectionCatalog(data).connections
+    }
+
+    /// The answer to hv_connections view="requirements": what this project
+    /// needs, not everything saved on the Mac.
+    static func decodeConnectionNeeds(_ data: Data) throws -> [ConnectionNeed] {
+        let envelope: ToolEnvelope<ConnectionNeedsToolData> = try decodeEnvelope(data)
+        guard let payload = envelope.data else {
+            throw HypervibeClientError.malformedResponse("hv_connections returned no data.")
+        }
+        return payload.connections.map { need in
+            ConnectionNeed(
+                provider: need.provider,
+                scope: need.scope,
+                // Anything not confirmed is shown as needing a look, never as fine.
+                status: ConnectionNeed.Status(rawValue: need.status) ?? .unverified,
+                purposes: need.reasons ?? [],
+                environments: need.environments ?? []
+            )
+        }
     }
 
     static func decodeConnectionCatalog(_ data: Data) throws -> ConnectionCatalog {
@@ -890,6 +911,13 @@ private struct StatusToolData: Decodable {
     struct DriftAction: Decodable {
         let type: String?
         let resource: Resource?
+        let reason: String?
+        let diff: [FieldDiff]?
+
+        /// Only the setting's name is kept; old and new values are discarded.
+        struct FieldDiff: Decodable {
+            let field: String
+        }
 
         struct Resource: Decodable {
             let kind: String
@@ -1011,6 +1039,18 @@ private struct UpgradeToolData: Decodable {
 
     struct SQLite: Decodable {
         let needsMigration: Bool
+    }
+}
+
+private struct ConnectionNeedsToolData: Decodable {
+    let connections: [Need]
+
+    struct Need: Decodable {
+        let provider: String
+        let status: String
+        let scope: String?
+        let environments: [String]?
+        let reasons: [String]?
     }
 }
 

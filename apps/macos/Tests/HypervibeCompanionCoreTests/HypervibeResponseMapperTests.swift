@@ -253,6 +253,8 @@ struct HypervibeResponseMapperTests {
                   "id": "service:worker",
                   "type": "update",
                   "resource": { "kind": "service", "name": "worker", "provider": "railway" },
+                  "reason": "The start command differs from the spec.",
+                  "diff": [{ "field": "startCommand", "from": "sentinel-old-value", "to": "sentinel-new-value" }],
                   "metadata": { "token": "sentinel-secret-value" }
                 }],
                 "unmanaged": [],
@@ -284,16 +286,21 @@ struct HypervibeResponseMapperTests {
                     kind: "service",
                     name: "worker",
                     actionType: "update",
-                    provider: "railway"
+                    provider: "railway",
+                    reason: "The start command differs from the spec.",
+                    fields: ["startCommand"]
                 ),
             ]
         )
+        #expect(observation.driftedResources?.first?.title == "Update worker")
         #expect(
             observation.latestSuccessfulAt
                 == ISO8601DateFormatter().date(from: "2026-07-20T10:00:00Z")
         )
         let encoded = try JSONEncoder().encode(observation)
         #expect(!String(decoding: encoded, as: UTF8.self).contains("sentinel-secret-value"))
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("sentinel-old-value"))
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("sentinel-new-value"))
         #expect(!String(decoding: encoded, as: UTF8.self).contains("sentinel-path"))
         #expect(!String(decoding: encoded, as: UTF8.self).contains("sentinel-query"))
         #expect(!String(decoding: encoded, as: UTF8.self).contains("sentinel-password"))

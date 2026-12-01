@@ -9,6 +9,10 @@ struct ProviderLogo: View {
         ProviderVisual(provider: provider)
     }
 
+    static func displayName(for provider: String) -> String {
+        ProviderVisual(provider: provider).displayName
+    }
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)

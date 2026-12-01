@@ -251,6 +251,8 @@ The cache contains strict app models only:
 - project and environment names;
 - resource kind, name, desired provider, and relationship labels;
 - observation result, drift count, blockers, warnings, and timestamps;
+- for each waiting change, its resource, Hypervibe's stated reason, and the
+  names of the settings that differ (never their old or new values);
 - recent run identifiers, kinds, terminal states, and safe error summaries;
 - sanitized plan-review fields when available.
 

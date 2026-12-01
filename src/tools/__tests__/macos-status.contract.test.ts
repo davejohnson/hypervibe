@@ -55,7 +55,8 @@ it('captures current registered hv_status responses for the companion decoder co
   for (const [name, provider] of Object.entries({ gcp: 'cloudrun', gcpNoWorkers: 'cloudrun', aws: 'aws', azure: 'azure', railway: 'railway', plannedProvider: 'fixture-planned-hosting' })) {
     if (name === 'gcpNoWorkers') workerStatus.mockResolvedValueOnce({ workers: [], warnings: [] });
     const project = ctx.repos.projects.create({ name: `companion-${name}`, defaultPlatform: provider });
-    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: { hosting: { provider }, services: {} } } });
+    // Railway declares a service the provider does not have, so its answer carries a waiting change.
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: { hosting: { provider }, services: name === 'railway' ? { web: {} } : {} } } });
     new ProjectSpecRepository().insert(project.id, 1, spec);
     captures[name] = await commands.execute('hv_status', { project: project.name, env: 'testing' });
   }
@@ -96,6 +97,9 @@ it('captures the other answers the companion refresh decodes', async () => {
     const github = ctx.repos.connections.create({ provider: 'github', scope: 'example/companion-refresh', credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'synthetic-token' }) });
     captures.runs = await commands.execute('hv_runs', { action: 'list', project: project.name, limit: 10 });
     captures.connections = await commands.execute('hv_connections', { project: project.name });
+    // The dashboard lists what this project needs, not every credential saved on the Mac.
+    ctx.repos.connections.create({ provider: 'sendgrid', scope: 'another-project', credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-key' }) });
+    captures.connectionNeeds = await commands.execute('hv_connections', { project: project.name, view: 'requirements' });
     captures.catalog = await commands.execute('hv_connections', { repositoryContext: true });
     const origin = 'https://github.com/example/companion-refresh.git';
     execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', origin]);
