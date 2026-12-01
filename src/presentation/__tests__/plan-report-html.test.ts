@@ -39,20 +39,19 @@ describe('standalone infrastructure plan report', () => {
     expect(rowsOf(html, 'create')).toBe(0);
     expect(rowsOf(html, 'grant')).toBe(1);
     expect(html).toContain('<option value="grant">Grant access</option>');
-    expect(html).toContain('<span class="status">Grant access</span>');
-    expect(html).toContain('<span class="action-name">App read access to ' + key + '</span>');
+    expect(html).toContain('<span class="action-name">Allow the app to read ' + key + '</span>');
     expect(html).toContain('<span class="node-title">Secret permissions</span>');
     // The stored secret already exists and nothing happens to it, so it is counted, not listed.
     expect(html).not.toContain('<span class="node-title">Secrets</span>');
     expect(html).not.toContain('data-action="' + stored.id + '"');
-    expect(html).toContain('1 other thing already matches and is left alone.');
+    expect(html).toContain('1 other step needs no action.');
     expect(html).toContain('data-action="' + grant.id + '"');
     expect(html).toContain('Needs your OK');
 
     const mixed = renderPlanReportHtml(report([{ ...stored, type: 'create' }, { ...grant, type: 'destroy' }]));
     expect(rowsOf(mixed, 'create')).toBe(1);
     expect(rowsOf(mixed, 'revoke')).toBe(1);
-    expect(mixed).toContain('<span class="status">Remove access</span>');
+    expect(mixed).toContain('<span class="action-name">Remove the app’s read permission for ' + key + '</span>');
   });
 
   it.each(['azure', 'aws'])('distinguishes the bundled %s app identity from a service named runtime', provider => {
@@ -61,7 +60,7 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([appIdentity, service]));
     expect(html).toContain('<span class="node-title">App identity and permissions</span>');
     expect(html).toContain('<span class="node-title">runtime</span>');
-    expect(html).toContain('<span class="action-name">App runtime identity</span>');
+    expect(html).toContain('<span class="action-name">Create the account the app runs as</span>');
     expect(rowsOf(html, 'create')).toBe(2);
     expect(html).not.toContain('<option value="grant">');
   });
@@ -94,7 +93,7 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('db', 'Catalog', {
       type: 'replace', requiresConfirm: true, billable: true, dataBearing: true, verified: false, fields: ['size'],
     })], { blocked: ['Choose target'], warnings: ['Check backup'] }));
-    for (const text of ['Replace', 'Costs money', 'Needs your OK', 'Holds data',
+    for (const text of ['Replace', 'May incur charges', 'Needs your OK', 'Holds data',
       'Not confirmed with the provider when this plan was made', 'Choose target', 'Check backup']) {
       expect(html).toContain(text);
     }
@@ -102,14 +101,14 @@ describe('standalone infrastructure plan report', () => {
     expect(rowsOf(html, 'create')).toBe(0);
   });
 
-  it('opens with one plain sentence and always says whether anything is deleted', () => {
+  it('counts proposed actions and explicitly names deletions and replacements', () => {
     const sentence = (actions: PlanReportAction[]) => /<p class="headline"><span>([^<]*)<\/span>/.exec(renderPlanReportHtml(report(actions)))?.[1];
-    expect(sentence([action('a', 'A'), action('b', 'B'), action('c', 'C', { type: 'update' })])).toBe('This plan adds 2 things and changes 1 thing. Nothing is deleted.');
-    expect(sentence([action('a', 'A'), action('d', 'D', { type: 'destroy' })])).toBe('This plan adds 1 thing and deletes 1 thing.');
-    expect(sentence([action('r', 'R', { type: 'replace' })])).toBe('This plan replaces 1 thing. Replacing removes the old one; nothing else is deleted.');
-    expect(sentence([action('n', 'N', { type: 'noop' })])).toBe('Nothing needs to change. Everything already matches.');
-    expect(sentence([])).toBe('This plan has nothing in it.');
-    expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBe('This plan adds 1 thing. Nothing is deleted. 2 other things already match and are left alone.');
+    expect(sentence([action('a', 'A'), action('b', 'B'), action('c', 'C', { type: 'update' })])).toBe('3 proposed actions.');
+    expect(sentence([action('a', 'A'), action('d', 'D', { type: 'destroy' })])).toBe('2 proposed actions, including 1 removal.');
+    expect(sentence([action('r', 'R', { type: 'replace' })])).toBe('1 proposed action, including 1 replacement.');
+    expect(sentence([action('n', 'N', { type: 'noop' })])).toBe('No changes proposed. The to-do list can take a nap.');
+    expect(sentence([])).toBe('This plan lists no actions.');
+    expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBe('1 proposed action. 2 other steps need no action.');
   });
 
   it('lists only what changes, plus anything unchanged that still needs an OK', () => {
@@ -121,7 +120,7 @@ describe('standalone infrastructure plan report', () => {
     expect(html).toContain('data-action="ask"');
     // A prerequisite that is already in place is not something that still has to happen first.
     expect(html).not.toContain('Happens after');
-    expect(html).toContain('1 other thing already matches and is left alone.');
+    expect(html).toContain('1 other step needs no action.');
     // With nothing unchanged left on the page, the filter does not offer it.
     expect(renderPlanReportHtml(report([action('web', 'web'), action('kept', 'kept', { type: 'noop' })]))).not.toContain('<option value="noop">');
   });
@@ -147,9 +146,9 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([
       action('db', 'Catalog', { requiresConfirm: true, billable: true, dataBearing: true }), action('web', 'web', { billable: true }), action('key', 'key'),
     ]));
-    expect(html).toContain('<span class="badge" data-badge="confirm" title="1 step will not run until you approve." aria-label="1 step will not run until you approve.">1 needs your OK</span>');
-    expect(html).toContain('title="2 steps create or change something you pay for."');
-    expect(html).toContain('>2 cost money</span>');
+    expect(html).toContain('<span class="badge" data-badge="confirm" title="1 step requires explicit confirmation." aria-label="1 step requires explicit confirmation.">1 flagged for confirmation</span>');
+    expect(html).toContain('title="2 steps may incur provider charges."');
+    expect(html).toContain('>2 may incur charges</span>');
     expect(html).toContain('title="1 step touches something that stores your data."');
     expect(html).not.toMatch(/class="(counts|stat|review-flags)[" ]/);
     expect(renderPlanReportHtml(report([action('key', 'key')]))).not.toContain('class="badge"');
@@ -188,7 +187,7 @@ describe('standalone infrastructure plan report', () => {
     expect(map.edges).toEqual([{ from: 1, to: 0 }, { from: 2, to: 1 }]);
     const html = renderPlanReportHtml(report([worker, web, db]));
     expect(html).toContain('<span class="node-title">worker</span>');
-    expect(html.indexOf('<span class="action-name">worker</span>')).toBeLessThan(html.indexOf('<span class="action-name">web</span>'));
+    expect(html.indexOf('<span class="action-name">Create the “worker” app service</span>')).toBeLessThan(html.indexOf('<span class="action-name">Create the “web” app service</span>'));
   });
 
   it('retains the empty plan and its blockers without an interactive map', () => {
@@ -288,7 +287,7 @@ describe('the review page states each fact once', () => {
       expect(html).toContain('<dt>Saved</dt>');
       expect(html).toContain('<p class="where"><span>Google Cloud project <a href="https://console.cloud.google.com/welcome?project=hv-billforge-prod-012d0f4e" target="_blank" rel="noopener noreferrer"');
       // What is being approved is all still there.
-      expect(html).toContain('Approve plan');
+      expect(html).toContain(input.approval === 'whole-plan' ? '>Approve plan</button>' : '>Approve all 2 actions</button>');
       expect(count(html, 'class="action-row"')).toBe(2);
     }
     expect(local(engine)).toContain('The database is created with deletion protection on.');

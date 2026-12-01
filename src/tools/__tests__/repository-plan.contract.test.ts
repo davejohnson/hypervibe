@@ -6,6 +6,7 @@ import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adap
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { createCommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
+import { toMcpToolResponse } from '../../interfaces/mcp/adapter.js';
 import * as infrastructure from '../../application/infrastructure-engine.js';
 import { mockManagedPublication } from '../../domain/services/__tests__/managed-publication.test-utils.js';
 import { ConvergeExecutor, planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
@@ -72,6 +73,10 @@ it.each(['aws', 'cloudrun', 'azure'])('reviews and applies new %s app repository
   const plan = () => commands.execute('hv_plan', { project, scope: 'repository' });
   const first = await plan();
   expect(first, JSON.stringify(first.error)).toMatchObject({ ok: true, data: { environment: 'repository', scope: 'repository', blocked: [] } });
+  const text = toMcpToolResponse(first, 'hv_plan').content[0]!.text;
+  expect(text).toMatch(/pull request[^\n]*acme\/sample/i);
+  expect(text).toMatch(/files[^\n]+merg(?:e|es|ed)/i);
+  expect(text).toContain('.github/workflows/hyperteam-backlog.yml · Create the declared file');
   expect(saved.hint).toContain('hv_plan scope="repository"');
   const planId = (first.data as { planId: string }).planId;
   const reviewed = new ConvergeExecutor().loadPlan(planId);

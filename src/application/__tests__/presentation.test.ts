@@ -105,13 +105,114 @@ describe('command presentation', () => {
     expect(output).toContain('📋  HYPERVIBE · PLAN READY');
     expect(output).toContain('production · plan plan-123…90-abcdef');
     expect(output).toContain('2 changes · 3 already in sync · 1 confirmation');
-    expect(output).toContain('➕ service:web');
-    expect(output).toContain('create · railway');
-    expect(output).toContain('🔧 domain:example.com');
-    expect(output).toContain('confirmation required');
+    expect(output).toContain('➕ Create the “web” app service');
+    expect(output).toContain('Service is missing.');
+    expect(output).toContain('Railway');
+    expect(output).toContain('🔧 Update the “example.com” domain');
+    expect(output).toContain('Needs your OK · Action ID domain:example.com');
     expect(output).toContain('➡️  NEXT\n`hv_apply`');
     expect(output).not.toMatch(/\u001b\[/);
     expect(envelope.data).toMatchObject({ planId: 'plan-1234567890-abcdef' });
+  });
+
+  it('honors exact confirmation lists and distinguishes charges from approval', () => {
+    const action = { id: 'storage:photos', type: 'create', verified: true, billable: true,
+      resource: { kind: 'storage', name: 'photos', provider: 'aws' } };
+    const review = (extra = {}) => formatCommandResult('hv_plan', commandSuccess({ actions: [action], ...extra }));
+    // The regular plan derives confirmation from flags. Other scopes return their exact confirmation IDs.
+    expect(review()).toContain('1 confirmation');
+    expect(review({ confirmActions: [] })).not.toContain('1 confirmation');
+    expect(review({ confirmActions: [] })).toMatch(/(?:may|can|could) (?:incur charges|cost money)|costs money/i);
+    expect(review({ confirmActions: [action.id] })).toContain('1 confirmation');
+  });
+
+  it('includes each reviewed setting in a long service change without printing private field values', () => {
+    const fields = ['startCommand', 'releaseCommand', 'healthCheckPath', 'cronSchedule', 'deploySource'];
+    const output = formatCommandResult('hv_plan', commandSuccess({
+      actions: [{ id: 'service:store', type: 'update', resource: { kind: 'service', name: 'store', provider: 'railway' },
+        verified: true, diff: fields.map(field => ({ field, from: 'fixture-before', to: 'fixture-after' })) }],
+    }));
+    expect(output).toContain('the command that starts the service');
+    expect(output).toContain('the command run before a release');
+    expect(output).toContain('the address used to check the service’s health');
+    expect(output).toContain('when the scheduled job runs');
+    expect(output).toContain('the source used to deploy the service');
+    expect(output).not.toMatch(/fixture-before|fixture-after/);
+  });
+
+  it('retains the full ID, provider and reason when a future action has no recognized description', () => {
+    const id = 'future:an-action-with-a-long-exact-identifier-for-approval';
+    const text = formatCommandResult('hv_plan', commandSuccess({
+      actions: [{ id, type: 'archive', resource: { name: 'atlas', provider: 'new-host' },
+        reason: 'Archives must be retained for seven days.', metadata: { privateCommand: 'DO-NOT-PRINT' } }],
+      confirmActions: [id],
+    }));
+    expect(text).toContain(id);
+    expect(text).toContain('atlas');
+    expect(text).toMatch(/new.host/i);
+    expect(text).toContain('archive');
+    expect(text).toContain('Archives must be retained for seven days.');
+    expect(text).not.toContain('DO-NOT-PRINT');
+    expect(text).toContain('1 confirmation');
+  });
+
+  it('reserves a light tone for verified plans and keeps problems literal', () => {
+    const action = { id: 'queue:receipts', type: 'create', verified: true,
+      resource: { kind: 'queue', name: 'receipts', provider: 'railway' } };
+    const data = { verified: true, actions: [action], pendingActionCount: 1, scope: 'full' };
+    const queue = (extra = {}, warnings: string[] = []) =>
+      formatCommandResult('hv_plan', commandSuccess({ ...data, ...extra }, { warnings }));
+    const joke = /take a number/i;
+    expect(queue()).toMatch(joke);
+    expect(queue({}, ['Only part of this plan could be checked.'])).not.toMatch(joke);
+    expect(queue({ inputRequired: ['supply a reference'] })).not.toMatch(joke);
+    expect(queue({ actions: [action, { ...action, id: 'queue:old', type: 'destroy' }] })).not.toMatch(joke);
+    expect(queue({ actions: [{ ...action, verified: false }] })).not.toMatch(joke);
+    expect(queue({ actions: [{ ...action, billable: true }] })).not.toMatch(joke);
+  });
+
+  it('distinguishes a verified idle plan from incomplete checks and a read-only observation', () => {
+    const idle = { verified: true, scope: 'full', actions: [], pendingActionCount: 0, totalActionCount: 2, noopActionCount: 2 };
+    expect(formatCommandResult('hv_plan', commandSuccess(idle))).toContain('The to-do list can take a nap.');
+    const uncertain = formatCommandResult('hv_plan', commandSuccess({ ...idle, verified: false }));
+    expect(uncertain).not.toContain('HYPERVIBE · IN SYNC');
+    expect(uncertain).not.toContain('take a nap');
+    const observed = formatCommandResult('hv_plan', commandSuccess({ mode: 'observation', scope: 'backups',
+      nativeBackups: { status: 'unknown' } }));
+    expect(observed).not.toContain('HYPERVIBE · IN SYNC');
+    expect(observed).not.toContain('take a nap');
+    expect(observed).toContain('unknown');
+  });
+
+  it('shows diagnostic differences in status without presenting an executable plan', () => {
+    const text = formatCommandResult('hv_status', commandSuccess({ inSync: false, verified: true,
+      drift: [{ id: 'database:credential-aliases', type: 'update',
+        resource: { kind: 'database', name: 'postgres', provider: 'railway' },
+        reason: 'One configured name still points at the previous credential.' }],
+    }, { next: ['hv_plan'] }));
+    expect(text).toContain('DRIFT DETECTED');
+    expect(text).toContain('One configured name still points at the previous credential.');
+    expect(text).toContain('hv_plan');
+    expect(text).not.toContain('PLAN READY');
+    expect(text).not.toContain('hv_apply');
+  });
+
+  it('shows every complete reason in a launch approval, including changes beyond the first table page', () => {
+    const reason = 'Removing this database also removes its backups. Restoring those backups will no longer be possible.';
+    const changes = [
+      ...Array.from({ length: 12 }, (_, n) => ({ id: 'setting:' + n, change: 'Change the saved setting.' })),
+      { id: 'database:orders', change: reason },
+      { id: 'release-command:migrations', change: 'Run cli --password PRIVATE-FIXTURE-ARGUMENT' },
+    ];
+    const envelope = commandSuccess({ status: 'needs_confirmation', planId: 'plan-1', changes,
+      confirmActions: ['destroy:database:orders'] });
+    const text = formatCommandResult('hv_launch', envelope);
+    expect(text).toContain('LAUNCH NEEDS APPROVAL');
+    expect(text).toContain(reason);
+    expect(text).toContain('Run the configured release command before switching services to the new code.');
+    expect(text).not.toContain('PRIVATE-FIXTURE-ARGUMENT');
+    expect(text).toContain('destroy:database:orders');
+    expect(envelope.data).toMatchObject({ changes });
   });
 
   it('distinguishes in-sync status from provider verification', () => {

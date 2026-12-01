@@ -86,7 +86,8 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
     const html = (body: string) => response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(body);
     if (!id) { html(reviewIndex(catalog.list(), home)); return; }
     const all = action ? undefined : catalog.list();
-    const item = all ? resolveLocalReview(all, id) : catalog.get(id);
+    let item = all ? resolveLocalReview(all, id) : catalog.get(id);
+    if (all && item?.kind === 'plan') item = catalog.get(item.id);
     if (!item) { response.writeHead(404).end(); return; }
     const path = home + 'r/' + id;
     if (action === 'report') {

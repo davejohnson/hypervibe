@@ -1,0 +1,125 @@
+import { engineKey, secretEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import type { PlanReportAction } from '../domain/plan/plan-report.js';
+
+type Subjects = Readonly<Record<string, string>>;
+
+const googleDatabase = {
+  'google_sql_database_instance.db': 'the PostgreSQL server',
+  'google_sql_database.app': 'the app’s PostgreSQL database',
+  'google_sql_user.worker_waker': 'the database login used to check for background work',
+};
+const awsDatabase = {
+  'aws_rds_cluster.postgres': 'the PostgreSQL database cluster',
+  'aws_rds_cluster_instance.postgres': 'the server that runs PostgreSQL',
+  'aws_rds_cluster_parameter_group.postgres': 'the settings for the database cluster',
+  'aws_db_subnet_group.postgres': 'the list of networks where the database can run',
+  'aws_security_group.postgres': 'the firewall rules for database connections',
+};
+const azureDatabase = {
+  'azurerm_postgresql_flexible_server.postgres': 'the PostgreSQL server',
+  'azurerm_postgresql_flexible_server_active_directory_administrator.deploy': 'the deployment account’s database administrator permission',
+  'azurerm_private_endpoint.postgres': 'the private network connection to the database',
+};
+
+function subjectsFor({ id, kind, name, provider }: PlanReportAction): Subjects | undefined {
+  if (kind === 'database') {
+    if (provider === 'gcp' && id === 'database:postgres' && name === 'postgres') return googleDatabase;
+    if (provider === 'aws' && ['database:cluster', 'shared:database'].includes(id) && name === 'postgres') return awsDatabase;
+    if (provider === 'azure' && id === 'database:postgres' && name === 'dedicated database server') return azureDatabase;
+    if (provider === 'azure' && id === 'shared:database' && name === 'shared database server') return {
+      ...azureDatabase, 'azurerm_postgresql_flexible_server_firewall_rule.public': 'the database firewall rule for public connections',
+    };
+  }
+  if (kind === 'secret' && provider === 'gcp' && id === 'secret-runtime-access:' + name && /^[a-z0-9_-]{1,255}$/i.test(name)) {
+    return { ['google_secret_manager_secret_iam_member.' + secretEngineKey(name)]: 'permission for the app to read this secret' };
+  }
+  if (kind !== 'service') return;
+  if (id === 'identity:runtime' && name === 'runtime') {
+    if (provider === 'aws') return {
+      'aws_iam_role.runtime': 'the account the app runs as',
+      'aws_iam_role_policy.runtime': 'the rules for what the app’s account can access',
+    };
+    if (provider === 'azure') return {
+      'azurerm_user_assigned_identity.runtime': 'the account the app runs as',
+      'azurerm_role_assignment.runtime_pull': 'permission for the app to read its container images',
+      'azurerm_role_assignment.runtime_ci_pull': 'permission for the app to read images built for this environment',
+      'azurerm_role_assignment.runtime_storage': 'permission for the app to read and write its files',
+    };
+  }
+  if (id !== 'service:' + name || !/^[a-z][a-z0-9_-]{0,127}$/i.test(name)) return;
+  const key = engineKey(name);
+  if (provider === 'gcp') return {
+    ['google_cloud_run_v2_service.' + key]: 'the service that runs the app',
+    ['google_cloud_run_v2_service_iam_member.' + key + '_public']: 'the rule for who can call the app service',
+    ['google_cloud_run_v2_worker_pool.' + key]: 'the pool of background workers',
+    ['google_cloud_run_v2_job.' + key]: 'the job that runs the app’s code',
+    ['google_cloud_scheduler_job.' + key + '_schedule']: 'the schedule for starting the job',
+    ['google_cloud_run_v2_job_iam_member.' + key + '_invoker']: 'permission to start the scheduled job',
+    ['google_workflows_workflow.' + key + '_waker']: 'the workflow that starts and stops the worker as work arrives',
+    ['google_cloud_scheduler_job.' + key + '_waker']: 'the schedule for checking whether a worker is needed',
+    ['google_cloud_run_v2_worker_pool_iam_member.' + key + '_waker']: 'permission used to start and stop the worker',
+  };
+  if (provider === 'aws') return {
+    ['aws_ecs_service.' + key]: 'the service that runs the app',
+    ['aws_ecs_express_gateway_service.' + key]: 'the service that handles web requests',
+    ['aws_ecs_task_definition.' + key]: 'the instructions AWS uses to run the app container',
+    ['aws_scheduler_schedule.' + key]: 'the schedule for starting the job',
+  };
+  if (provider === 'azure') return {
+    ['azurerm_container_app.' + key]: 'the service that runs the app',
+    ['azurerm_container_app_job.' + key]: 'the job that runs the app’s code',
+  };
+}
+
+const adopt = 'adopt the explicitly selected existing';
+const verbs = { create: 'Create', update: 'Update', delete: 'Remove', replace: 'Replace' } as const;
+type Operation = keyof typeof verbs | typeof adopt;
+
+function componentEffect(address: string, subject: string, operation: Operation): string {
+  if (operation === adopt) return 'Bring ' + subject + ' under Hypervibe management.';
+  // Older declarations used the same login address with a different deletion policy.
+  // Neither the report nor the command includes the policy for the login or the app database.
+  if ((operation === 'delete' || operation === 'replace')
+    && (address === 'google_sql_user.worker_waker' || address === 'google_sql_database.app')) {
+    const resource = address === 'google_sql_user.worker_waker' ? 'login' : 'database';
+    const change = operation === 'delete' ? 'Remove ' + subject + ' from Hypervibe’s configuration.' : 'Set up a replacement for ' + subject + '.';
+    return change + ' The review omits the setting that determines whether this also deletes the existing ' + resource + '.';
+  }
+  const verb = operation === 'create' && subject.startsWith('permission ') ? 'Grant' : verbs[operation];
+  return verb + ' ' + subject + '.';
+}
+
+/** The command keeps the engine's generated operation list when it omits execution metadata.
+ * Accept its exact grammar and agreement with any saved addresses. Only fixed labels reach the reader. */
+export function cloudChangeEffects(action: PlanReportAction): string[] {
+  const prefix = 'OpenTofu will ';
+  const reason = action.reason;
+  if (!action.verified || !reason?.startsWith(prefix) || !reason.endsWith('.') || reason.length > 8192) return [];
+  const subjects = subjectsFor(action);
+  if (!subjects) return [];
+
+  const clauses = reason.slice(prefix.length, -1).split(', ');
+  if (action.addresses.length && action.addresses.length !== clauses.length) return [];
+  const addresses = new Set<string>();
+  const operations = new Set<Operation>();
+  const effects: string[] = [];
+  for (const [index, clause] of clauses.entries()) {
+    const match = /^(create|update|delete|replace|adopt the explicitly selected existing) ([a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*)$/.exec(clause);
+    if (!match) return [];
+    const operation = match[1] as Operation;
+    const address = match[2];
+    if (addresses.has(address) || (action.addresses.length && action.addresses[index] !== address)) return [];
+    addresses.add(address);
+    operations.add(operation);
+    if (Object.hasOwn(subjects, address)) effects.push(componentEffect(address, subjects[address], operation));
+  }
+
+  // translateEnginePlan ranks the whole group. A delete plus a create is a replacement
+  // even when the two operations refer to different components.
+  const groupType = operations.has('delete') ? (operations.has('create') ? 'replace' : 'destroy')
+    : operations.has('replace') ? 'replace' : operations.has('create') ? 'create' : 'update';
+  if (action.type !== groupType || !effects.length) return [];
+  const remaining = clauses.length - effects.length;
+  if (remaining) effects.push(remaining === 1 ? 'This step includes one other cloud change.' : 'This step includes ' + remaining + ' other cloud changes.');
+  return effects;
+}

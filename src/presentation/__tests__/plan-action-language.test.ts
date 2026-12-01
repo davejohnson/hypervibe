@@ -1,0 +1,112 @@
+import { describe, expect, it } from 'vitest';
+import { makePlanReport, type PlanReport } from '../../domain/plan/plan-report.js';
+import { renderPlanReportHtml } from '../plan-report-html.js';
+import { reviewDetail } from '../local-review.js';
+
+const step = (type: string, kind: string, name: string, extra: Record<string, unknown> = {}) => ({
+  id: kind + ':' + name, type, verified: true, resource: { kind, name, provider: 'railway' }, ...extra,
+});
+const report = (actions: unknown[], extra: { blocked?: string[]; warnings?: string[] } = {}) =>
+  makePlanReport({ planId: 'plan-id', project: 'Post Office', environment: 'staging', scope: 'full', actions, ...extra });
+function decision(input: PlanReport) {
+  return reviewDetail({ id: input.planId, kind: 'plan', title: 'Infrastructure plan', project: input.project, report: input,
+    details: [], aliases: [], status: 'Awaiting approval', approval: { digest: 'example' } }, '/v/local/', '/v/local/r/plan-id', [], 'test-csrf');
+}
+const text = (html: string) => html.replace(/<(style|script)[^>]*>[\s\S]*?<\/\1>/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+const beforeApproval = (html: string) => text(html.slice(0, html.indexOf('id="approval"')));
+const row = (html: string, id: string) => text(html.split('data-action="' + id + '"')[1]!.split('<summary>')[1]!.split('</summary>')[0]!);
+
+describe('explaining plan actions to an app builder', () => {
+  it('names the empty migration secret beside approval and in the exported setup plan', () => {
+    const suffix = '0123456789abcdef0123';
+    const name = 'Empty migration secret container · hv-transfer-' + suffix;
+    const address = 'google_secret_manager_secret.transfer_' + suffix;
+    const input = makePlanReport({ planId: 'setup-example', project: 'example', scope: 'Google Cloud project setup',
+      setupPurpose: 'railway-transfer', approval: 'whole-plan',
+      actions: [step('create', 'secret', name, { id: 'transfer-slot:secret:' + suffix,
+        resource: { kind: 'secret', name, provider: 'gcp' }, metadata: { engineSegment: { addresses: [address] } } })] });
+    const local = decision(input);
+    expect(local.slice(0, local.indexOf('id="approval"'))).toContain('href="#action-0">' + name + '</a>');
+    expect(renderPlanReportHtml(input)).toContain('<span class="action-name">' + name + '</span>');
+  });
+
+  it('names the resource, setting and data at risk before approval and in the closed action rows', () => {
+    const input = report([
+      step('create', 'queue', 'receipts'),
+      step('update', 'service', 'checkout', { diff: [{ field: 'workloadKind', from: 'web', to: 'worker' }] }),
+      step('destroy', 'database', 'archive', { dataBearing: true, billable: true }),
+    ]);
+    const local = decision(input), exported = renderPlanReportHtml(input);
+    for (const html of [local, exported]) {
+      expect(row(html, 'queue:receipts')).toMatch(/(create|add|set up).*receipts.*queue|queue.*receipts/i);
+      expect(row(html, 'service:checkout')).toMatch(/web.*worker/i);
+      expect(row(html, 'database:archive')).toMatch(/(erase|lost|lose).*data|data.*(lost|loss)/i);
+    }
+    const explanation = beforeApproval(local);
+    for (const name of ['receipts', 'checkout', 'archive']) expect(explanation).toContain(name);
+    expect(explanation).toMatch(/web.*worker/i);
+    expect(explanation).toMatch(/(erase|lost|lose).*data|data.*(lost|loss)/i);
+    expect(explanation).toMatch(/charg|cost/i);
+    expect(explanation).not.toMatch(/take a number|take a nap|changes \d+ things?/i);
+    expect(explanation).toMatch(/background jobs.*worker/i);
+    expect(local).toContain('>Approve all 3 actions</button>');
+    expect(local.indexOf('href="#review">View action details')).toBeLessThan(local.indexOf('id="approval-note"'));
+  });
+
+  it('gives ordinary work a little personality and keeps an uncertain or blocked plan literal', () => {
+    const queued = step('create', 'queue', 'receipts');
+    expect(text(renderPlanReportHtml(report([queued])))).toContain('take a number');
+    const already = step('noop', 'service', 'checkout');
+    expect(text(renderPlanReportHtml(report([already])))).toContain('The to-do list can take a nap.');
+    for (const input of [report([already], { blocked: ['Connect the account'] }), report([{ ...already, verified: false }]),
+      report([queued], { warnings: ['Check access first'] }), report([{ ...queued, billable: true }])]) {
+      expect(text(renderPlanReportHtml(input))).not.toMatch(/take a number|take a nap|Everything already matches/i);
+    }
+  });
+
+  it('distinguishes removing read permission, removing a queue connection and deleting data', () => {
+    const input = report([step('destroy', 'secret', 'API_KEY', { id: 'secret-runtime-access:API_KEY' }),
+      step('destroy', 'queue', 'emails', { id: 'queue:emails:destroy', verified: false,
+        reason: 'Queue "emails" was removed from the spec; clearing the binding (postgres tables are app-managed and untouched)' })]);
+    const html = renderPlanReportHtml(input);
+    expect(row(html, 'secret-runtime-access:API_KEY')).toMatch(/read.*permission|permission.*read/i);
+    expect(row(html, 'queue:emails:destroy')).toMatch(/disconnect|connection/i);
+    expect(beforeApproval(decision(input))).not.toMatch(/delete the.*secret|delete the.*queue|erase.*data/i);
+  });
+
+  it('keeps an existing deployment problem visible beside the setting that would change', () => {
+    const changed = step('update', 'service', 'web', { reason: 'The latest deployment failed.',
+      diff: [{ field: 'public', from: 'false', to: 'true' }] });
+    const summary = beforeApproval(decision(report([changed])));
+    expect(summary).toMatch(/private.*public/);
+    expect(summary).toContain('The latest deployment failed.');
+  });
+
+  it('keeps later destructive actions visible when a long plan has more steps than fit beside approval', () => {
+    const creates = ['web', 'worker', 'jobs', 'metrics', 'images'].map(name => step('create', 'service', name));
+    const html = decision(report([...creates, step('replace', 'volume', 'uploads', { dataBearing: true })]));
+    expect(beforeApproval(html)).toMatch(/uploads/);
+    expect(beforeApproval(html)).toMatch(/6 (proposed )?actions/i);
+    expect(html).toContain('href="#review"');
+  });
+
+  it('previews long lists of settings and links to the complete explanation', () => {
+    const settings = ['A', 'B', 'C', 'D', 'E'].map(name => ({ field: 'env:' + name }));
+    const html = decision(report([step('update', 'service', 'web', { diff: settings })]));
+    const preview = beforeApproval(html);
+    expect(preview).toContain('2 more setting changes');
+    expect(preview).not.toContain('the E environment variable');
+    expect(html).toContain('the E environment variable');
+    expect(html).toContain('href="#action-0"');
+  });
+
+  it.each([['create', 'create', /add/i], ['destroy', 'delete', /remove/i], ['replace', 'replace', /replace/i]] as const)(
+    'preserves the proposed %s operation for a cloud component it cannot name', (type, operation, verb) => {
+      const address = 'google_storage_bucket.storage_uploads';
+      const input = report([step(type, 'storage', 'uploads', {
+        reason: 'OpenTofu will ' + operation + ' ' + address + '.',
+        resource: {kind: 'storage', name: 'uploads', provider:'gcp'}, metadata: {engineSegment: {addresses:[address]}},
+      })]);
+      expect(row(renderPlanReportHtml(input), 'storage:uploads')).toMatch(verb);
+    });
+});

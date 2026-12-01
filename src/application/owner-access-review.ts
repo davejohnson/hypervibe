@@ -1,4 +1,4 @@
-import { storedAccess } from '../adapters/engine/opentofu/access-review.js';
+import { storedAccess } from '../domain/plan/access-review.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { secretServicesFor } from '../domain/services/secret-service-scope.js';

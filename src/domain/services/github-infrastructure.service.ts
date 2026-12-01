@@ -1388,7 +1388,7 @@ function infrastructureAction(params: {
     verified: params.verified,
     reason: params.type === 'noop'
       ? 'GitHub-managed repository files are in sync'
-      : `GitHub infrastructure needs a reviewable repository change (${params.drift.join(', ') || 'state unavailable'})`,
+      : `Open or update a pull request in ${params.repository} to review the managed repository files${params.drift.length ? ` (${params.drift.join(', ')})` : ''}.`,
     ...(params.drift.length > 0
       ? { diff: params.fileDiff ?? params.drift.map((path) => ({ field: `file:${path}`, from: params.verified ? 'Observed' : 'unknown', to: 'Review the declared repository change' })) }
       : {}),
