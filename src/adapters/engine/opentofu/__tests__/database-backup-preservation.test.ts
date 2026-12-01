@@ -26,6 +26,7 @@ import { buildAzureSharedConfiguration } from '../../../providers/azure/tofu/azu
 import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.backend.js';
 import { fullSharedInput } from '../../../providers/azure/tofu/__tests__/azure-fixtures.js';
 import type { InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
+import { databaseHostAccessConfiguration, databaseHostGrantsInState, desiredDatabaseHostGrants, reviewDatabaseHostGrantPlan } from '../../../providers/gcp/tofu/gcp-database-host-access.js';
 import { gcpDatabaseShape } from '../../../../application/gcp-database-shape.js';
 import { ensureEngineBinary } from '../install.js';
 import { materializeWorkingDirectory } from '../workspace.js';
@@ -83,6 +84,57 @@ run "ordinary_plan" {
         (error: { code: number; stdout: string; stderr: string }) => ({ exitCode: error.code, output: error.stdout + error.stderr }));
     expect(result.exitCode, result.output).toBe(0);
   }
+
+  it('preserves unrelated host IAM while creating, refreshing and removing a conditional cross-project connection with the pinned Google provider', async () => {
+    const project = 'owner-project', consumer = 'child-project', email = 'hypervibe-runtime@child-project.iam.gserviceaccount.com';
+    const host = { id: 'owner', name: 'owner', instanceName: 'primary-db', gcpProjectId: project, region: 'us-west1', createdAt: '2026-01-01T00:00:00Z' };
+    const target = { projectId: 'app', environmentId: 'staging', consumerProjectId: consumer, region: host.region, hostEnvironment: host,
+      runtimeServiceAccountEmail: email, clientAccounts: [email], onDemand: false };
+    const grants = desiredDatabaseHostGrants(target, false);
+    const original = { role: 'roles/cloudsql.client', members: ['serviceAccount:unrelated@owner-project.iam.gserviceaccount.com'] };
+    let policy = { version: 3, etag: 'YWJj', bindings: [original] };
+    let writes = 0;
+    const server = http.createServer(async (req, res) => {
+      const pathname = new URL(req.url!, 'http://fixture.test').pathname;
+      if (req.method !== 'POST' || !pathname.includes('/projects/' + project + ':')) { res.writeHead(404).end(); return; }
+      let body = '';
+      for await (const chunk of req) body += chunk.toString();
+      if (pathname.endsWith(':setIamPolicy')) { policy = JSON.parse(body).policy; writes++; }
+      else if (!pathname.endsWith(':getIamPolicy')) { res.writeHead(404).end(); return; }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(policy));
+    });
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const program = databaseHostAccessConfiguration({}, grants);
+      program.files['fixture.tf.json'] = { provider: { google: [{ project,
+        resource_manager_custom_endpoint: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1/' }] } };
+      const work = materializeWorkingDirectory({ parent: directory, requirements: gcpEngineBackend.providerRequirements, configuration: program });
+      const initEnv: Record<string, string> = {};
+      for (const key of ['TF_PLUGIN_CACHE_DIR', 'TF_CLI_CONFIG_FILE']) if (process.env[key]) initEnv[key] = process.env[key];
+      const runtime = { binary, workingDirectory: work, redact: [], env: { ...initEnv, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic', GCE_METADATA_HOST: '127.0.0.1:1',
+        HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1' } };
+      const init = await runTofu({ kind: 'init' }, { ...runtime, env: initEnv });
+      expect(init.exitCode, init.stderr).toBe(0);
+      for (const step of ['create', 'refresh', 'remove']) {
+        if (step === 'remove') fs.writeFileSync(path.join(work, 'database-host-access.tf.json'), JSON.stringify(databaseHostAccessConfiguration(grants, {}).files['database-host-access.tf.json']));
+        const planFile = step + '.tfplan';
+        const planned = await runTofu({ kind: 'plan', out: planFile }, runtime);
+        expect(planned.exitCode, planned.stderr).toBe(step === 'refresh' ? 0 : 2);
+        const shown = await runTofu({ kind: 'show-plan', planFile }, runtime);
+        const document = JSON.parse(shown.stdout);
+        expect(reviewDatabaseHostGrantPlan(document, step === 'create' ? {} : grants, step === 'remove' ? {} : grants),
+          JSON.stringify(document.resource_changes)).toBe(true);
+        if (step === 'refresh') continue;
+        const applied = await runTofu({ kind: 'apply', planFile }, runtime);
+        expect(applied.exitCode, applied.stderr).toBe(0);
+        const state = await runTofu({ kind: 'show-state' }, runtime);
+        expect(databaseHostGrantsInState(JSON.parse(state.stdout), target)).toEqual(step === 'remove' ? {} : grants);
+        expect(policy.bindings).toContainEqual(original);
+      }
+      expect(writes).toBe(2);
+      expect(policy.bindings).toEqual([original]);
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+  }, 120_000);
 
   it.each(['google', 'google-backup', 'aws', 'azure'])('validates an isolated recovery copy with the pinned %s provider', async provider => {
     const config: EngineConfiguration = { files: {}, resources: {} };

@@ -549,6 +549,14 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   if (warning && !input.environmentId) throw new Error('The monthly warning requires an environment identity.');
   const seen = new Set<string>();
   const connection = input.workloadDatabase?.connection ?? dedicatedDatabaseConnection(input.projectId, input.database) ?? input.databaseConnection;
+  if (connection?.hostEnvironment) {
+    const { gcpProjectId, instanceName, region } = connection.hostEnvironment;
+    if (gcpProjectId === input.projectId || region !== input.region || connection.connectionName !== [gcpProjectId, region, instanceName].join(':')
+      || connection.workerQuery.projectId !== gcpProjectId || connection.workerQuery.instanceName !== instanceName
+      || connection.workerQuery.databaseName === 'app' || connection.workerQuery.databaseName === 'postgres') {
+      throw new Error('The workload socket and the worker query must target the same reviewed cross-project instance and the consumer database.');
+    }
+  }
   const onDemand = input.services.some((service) => service.workload === 'worker' && service.pendingWorkQuery);
   const jobs: Record<string, unknown> = {};
   const schedules: Record<string, unknown> = {};
