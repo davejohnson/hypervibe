@@ -665,6 +665,8 @@ The policy removes privileges granted to every login through PostgreSQL's `PUBLI
 
 An upgrade preserves existing database declarations and credentials. To change one existing dedicated environment, set `environments.<name>.database.appAccess` to `"database-only"` with `hv_spec`. Review the `database-access:postgres` action from `hv_plan` and confirm it with `hv_apply`. The action keeps the app's current password, `DATABASE_URL` version and object ownership. Password rotations preserve the recorded permissions.
 
+On PostgreSQL 16 and later, a database initialized by an older Hypervibe release can carry an automatic grant that lets `app_a` grant `app_owner` to other logins. Hypervibe checks for this grant after Cloud SQL updates both logins. If it remains, the upgrade stops. Ask Cloud SQL support to remove the creator’s `ADMIN OPTION` while preserving ordinary `app_owner` membership for both logins, then run the permission plan again. [PostgreSQL creator grants](https://www.postgresql.org/docs/16/role-attributes.html)
+
 A database moving from shared to dedicated placement finishes the move before a separate permission review. Moving a restricted dedicated database onto the shared server is currently blocked. The move cannot reproduce the dedicated database's explicit connection grants on the shared database.
 
 ### Automatic storage tiering

@@ -29,10 +29,10 @@ vi.mock('../infrastructure-engine-database.js', async original => ({
 }));
 
 describe('provider-owned setup login for scoped Cloud SQL initialization', () => {
-  it('declares and maps the exact passwordless setup login only for installations that request it', () => {
+  it('declares and maps the private setup login only for installations that request it', () => {
     const render = (database: typeof input & { setupLogin?: boolean }) => dedicatedDatabase({ projectId, region: 'us-central1', database, workerLoginEmail: 'worker@demo-project.iam.gserviceaccount.com' });
     const fresh = render({ ...input, setupLogin: true });
-    expect(fresh.resource.google_sql_user?.app_setup).toEqual({ name: 'hv_app_setup', type: 'BUILT_IN', project: projectId, instance: instanceName, depends_on: ['google_sql_database_instance.db'], deletion_policy: 'ABANDON' });
+    expect(fresh.resource.google_sql_user?.app_setup).toEqual({ name: 'hv_app_setup', type: 'BUILT_IN', project: projectId, instance: instanceName, depends_on: ['google_sql_database_instance.db'], password_wo: 'Hv4!${uuid()}', password_wo_version: 1, deletion_policy: 'ABANDON' });
     expect(fresh.resource.google_sql_user?.worker_waker).toBeDefined();
     expect(fresh.mappings['google_sql_user.app_setup']?.actionId).toBe('database:postgres');
     expect(render(input).resource.google_sql_user?.app_setup).toBeUndefined();
@@ -60,6 +60,7 @@ describe('provider-owned setup login for scoped Cloud SQL initialization', () =>
     const present = { ...vals, host: '', id: 'hv_app_setup//' + instanceName };
     const plan = (change: unknown) => ({ resource_changes: [{ address: 'google_sql_user.app_setup', mode: 'managed', type: 'google_sql_user', change }] });
     expect(reviewDedicatedSetupLogin(plan({ before: null, after: vals, actions: ['create'] }), scope)).toBe('create');
+    expect(reviewDedicatedSetupLogin(plan({ before: null, after: { ...vals, type: null }, after_unknown: { type: true }, actions: ['create'] }), scope)).toBeUndefined();
     expect(reviewDedicatedSetupLogin(plan({ before: present, after: present, actions: ['no-op'] }), scope)).toBe('present');
     for (const bad of [{ id: 'hv_app_setup//wrong' }, { project: 'other' }, { host: '%' }, { type: 'CLOUD_IAM_USER' }]) {
       expect(reviewDedicatedSetupLogin(plan({ before: { ...present, ...bad }, after: present, actions: ['no-op'] }), scope)).toBeUndefined();

@@ -10,34 +10,37 @@ const acl = async (database = 'app') => (await server.boot.query('SELECT datacl:
 
 beforeEach(async () => {
   server = await startPostgres('hv-app-perms');
-  // The older built-in users had Cloud SQL's admin membership even after switching to app_owner.
-  // A separate privileged session represents the Admin API: runtime users cannot remove that grant themselves.
-  await server.boot.query(`
-    CREATE ROLE cloudsqlsuperuser NOLOGIN CREATEROLE CREATEDB;
-    CREATE ROLE postgres LOGIN PASSWORD 'synthetic-postgres' IN ROLE cloudsqlsuperuser;
-    CREATE ROLE cloudsqlagent LOGIN PASSWORD 'synthetic-agent';
-    CREATE ROLE app_owner NOLOGIN;
-    CREATE ROLE app_a LOGIN PASSWORD 'synthetic-a' IN ROLE cloudsqlsuperuser, app_owner;
-    CREATE ROLE app_b LOGIN PASSWORD 'synthetic-b' IN ROLE cloudsqlsuperuser, app_owner;
-    ALTER ROLE app_a SET role = 'app_owner';
-    ALTER ROLE app_b SET role = 'app_owner';
-    CREATE ROLE "${worker}" LOGIN PASSWORD 'synthetic-worker';
-  `);
-  await server.boot.query('CREATE DATABASE app OWNER app_owner TEMPLATE template0');
-  const app = await appSession();
-  await app.query(`
-    ALTER SCHEMA public OWNER TO app_owner;
-    CREATE TABLE orders (id integer);
-    GRANT USAGE ON SCHEMA public TO "${worker}";
-    GRANT SELECT ON TABLE orders TO "${worker}";
-    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO "${worker}";
-  `);
-  await server.close(app);
 }, 30_000);
 
 afterEach(async () => { if (server) expect(await server.stop()).toBe(true); });
 
 describe('dedicated Cloud SQL database permissions on real PostgreSQL', () => {
+  beforeEach(async () => {
+    // The older built-in users had Cloud SQL's admin membership even after switching to app_owner.
+    // A separate privileged session represents the Admin API: runtime users cannot remove that grant themselves.
+    await server.boot.query(`
+      CREATE ROLE cloudsqlsuperuser NOLOGIN CREATEROLE CREATEDB;
+      CREATE ROLE postgres LOGIN PASSWORD 'synthetic-postgres' IN ROLE cloudsqlsuperuser;
+      CREATE ROLE cloudsqlagent LOGIN PASSWORD 'synthetic-agent';
+      CREATE ROLE app_owner NOLOGIN;
+      CREATE ROLE app_a LOGIN PASSWORD 'synthetic-a' IN ROLE cloudsqlsuperuser, app_owner;
+      CREATE ROLE app_b LOGIN PASSWORD 'synthetic-b' IN ROLE cloudsqlsuperuser, app_owner;
+      ALTER ROLE app_a SET role = 'app_owner';
+      ALTER ROLE app_b SET role = 'app_owner';
+      CREATE ROLE "${worker}" LOGIN PASSWORD 'synthetic-worker';
+    `);
+    await server.boot.query('CREATE DATABASE app OWNER app_owner TEMPLATE template0');
+    const app = await appSession();
+    await app.query(`
+      ALTER SCHEMA public OWNER TO app_owner;
+      CREATE TABLE orders (id integer);
+      GRANT USAGE ON SCHEMA public TO "${worker}";
+      GRANT SELECT ON TABLE orders TO "${worker}";
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO "${worker}";
+    `);
+    await server.close(app);
+  });
+
   it('denies ungranted connections while preserving migrations, worker reads, rotation and provider access', async () => {
     const app = await appSession();
     const unrelatedBefore = await acl('postgres');
@@ -113,4 +116,55 @@ describe('dedicated Cloud SQL database permissions on real PostgreSQL', () => {
     await server.boot.query('ALTER ROLE app_b NOCREATEDB; ALTER ROLE app_b IN DATABASE app SET role = NONE');
     await expect(verifyGcpAppDatabasePermissions(app, 'app', worker)).rejects.toThrow('login settings');
   });
+});
+
+it('recognizes only the PostgreSQL 16 creator grant from historical initialization and requires its removal before verification', async context => {
+  const version = (await server.boot.query("SELECT current_setting('server_version_num')::int AS version")).rows[0].version;
+  context.skip(version < 160000, 'PostgreSQL 16 introduced automatic creator memberships');
+  await server.boot.query(`
+    CREATE ROLE cloudsqlsuperuser NOLOGIN;
+    CREATE ROLE app_a LOGIN CREATEROLE CREATEDB PASSWORD 'synthetic-a' IN ROLE cloudsqlsuperuser;
+    CREATE ROLE app_b LOGIN CREATEROLE CREATEDB PASSWORD 'synthetic-b' IN ROLE cloudsqlsuperuser;
+  `);
+  await server.boot.query('CREATE DATABASE app OWNER cloudsqlsuperuser TEMPLATE template0');
+  const creator = await appSession();
+  await creator.query('CREATE ROLE app_owner NOLOGIN');
+  await creator.query('GRANT app_owner TO app_a, app_b');
+  await creator.query('ALTER DATABASE app OWNER TO app_owner');
+  await creator.query('ALTER SCHEMA public OWNER TO app_owner');
+  await creator.query("ALTER ROLE app_a SET role = 'app_owner'");
+  const other = await server.connect('app_b', 'synthetic-b', 'app');
+  await other.query("ALTER ROLE app_b SET role = 'app_owner'");
+  const app = await appSession();
+  const grants = (await app.query(`SELECT pg_get_userbyid(m.grantor) AS grantor, pg_get_userbyid(m.member) AS member,
+      m.admin_option, m.set_option, m.inherit_option FROM pg_auth_members m WHERE m.roleid = 'app_owner'::regrole`)).rows;
+  expect(grants).toEqual(expect.arrayContaining([
+    { grantor: 'boot', member: 'app_a', admin_option: true, set_option: false, inherit_option: false },
+    ...['app_a', 'app_b'].map(member => ({ grantor: 'app_a', member, admin_option: false, set_option: true, inherit_option: true })),
+  ]));
+  await server.boot.query('CREATE ROLE reporting_reader');
+  await creator.query('GRANT app_owner TO reporting_reader');
+  const previous = await acl();
+  await expect(prepareGcpAppDatabasePermissions(app, 'app')).rejects.toThrow('unexpected role memberships');
+  expect(await acl()).toBe(previous);
+  await creator.query('REVOKE app_owner FROM reporting_reader');
+  await prepareGcpAppDatabasePermissions(app, 'app');
+  // On a retry Google may already have given the idle login ordinary membership itself.
+  await server.boot.query('GRANT app_owner TO app_b');
+  await creator.query('REVOKE app_owner FROM app_b');
+  await prepareGcpAppDatabasePermissions(app, 'app');
+  await server.boot.query('REVOKE cloudsqlsuperuser FROM app_a, app_b; ALTER ROLE app_a NOCREATEROLE NOCREATEDB; ALTER ROLE app_b NOCREATEROLE NOCREATEDB');
+  await expect(verifyGcpAppDatabasePermissions(app, 'app')).rejects.toThrow('creator grant');
+  // Only the original superuser (simulating the provider) can change this grant. Keep both
+  // ordinary memberships independently granted before removing the creator's ability to delegate.
+  await server.boot.query(`
+    BEGIN;
+    GRANT app_owner TO app_a, app_b WITH INHERIT TRUE, SET TRUE;
+    REVOKE ADMIN OPTION FOR app_owner FROM app_a CASCADE;
+    COMMIT;
+  `);
+  await verifyGcpAppDatabasePermissions(app, 'app');
+  const migrated = await server.connect('app_b', 'synthetic-b', 'app');
+  await migrated.query('CREATE TABLE after_upgrade(id int)');
+  expect((await migrated.query('SELECT current_user')).rows[0].current_user).toBe('app_owner');
 });

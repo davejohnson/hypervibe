@@ -42,9 +42,6 @@ async function checkRoles(client: pg.Client, databaseName: string, allowLegacy: 
     const active = attributes.filter(attribute => role[`rol${attribute}`]).map(attribute => attribute === 'super' ? 'SUPERUSER' : attribute.toUpperCase());
     if (active.length) elevated.push(`${role.rolname} (${active.join(', ')})`);
   }
-  if (elevated.length) {
-    throw new AppDatabasePermissionError(`Server privileges remain on ${elevated.join(' and ')}. Keep this database on its dedicated server until both logins and their owner role are restricted.`);
-  }
   if (rows.length !== 3 || rows.some(role => role.rolname === DATABASE_OWNER_ROLE
     ? role.rolcanlogin : !role.rolcanlogin || !role.defaults_to_owner || role.overridden)) {
     throw new AppDatabasePermissionError('The application roles have unexpected login settings.');
@@ -53,16 +50,33 @@ async function checkRoles(client: pg.Client, databaseName: string, allowLegacy: 
   // Check grants themselves: USAGE alone misses SET-only and non-inherited memberships. PG16
   // introduced per-grant SET; older versions always permit SET ROLE for a member.
   const memberships = (await client.query(`
-    SELECT member.rolname AS member, parent.rolname AS parent, m.admin_option,
-           COALESCE((to_jsonb(m)->>'set_option')::boolean, true) AS can_set
+    SELECT member.rolname AS member, parent.rolname AS parent, pg_get_userbyid(m.grantor) AS grantor,
+           m.grantor = 10::oid AS bootstrap_grantor, m.admin_option,
+           COALESCE((to_jsonb(m)->>'set_option')::boolean, true) AS can_set,
+           COALESCE((to_jsonb(m)->>'inherit_option')::boolean, true) AS inherits
       FROM pg_auth_members m JOIN pg_roles member ON member.oid = m.member JOIN pg_roles parent ON parent.oid = m.roleid
      WHERE member.rolname = ANY($1::text[])
+        OR (parent.rolname = 'app_owner' AND pg_get_userbyid(m.grantor) = 'app_a')
   `, [[...DATABASE_LOGINS, DATABASE_OWNER_ROLE]])).rows;
-  if (memberships.some(m => m.member === DATABASE_OWNER_ROLE || m.admin_option
+  // PG16+ automatically granted the creator of app_owner ADMIN alone, from BOOTSTRAP_SUPERUSERID (10).
+  // Our original app_a then granted ordinary membership to both logins. A provider role update can
+  // replace either ordinary membership on retry. Reject any dependent grant to an outside role.
+  const creator = memberships.find(m => m.member === 'app_a' && m.parent === DATABASE_OWNER_ROLE
+    && m.bootstrap_grantor && m.admin_option && !m.can_set && !m.inherits);
+  const legacyCreator = creator && DATABASE_LOGINS.every(login => memberships.some(m => m.member === login
+    && m.parent === DATABASE_OWNER_ROLE && !m.admin_option && m.can_set && m.inherits
+    && (m.grantor === 'app_a' || m.bootstrap_grantor)));
+  const problems: string[] = [];
+  if (memberships.some(m => !DATABASE_LOGINS.includes(m.member) || (m.admin_option && !(legacyCreator && m === creator))
     || (m.parent !== DATABASE_OWNER_ROLE && !(allowLegacy && m.parent === 'cloudsqlsuperuser')))
     || DATABASE_LOGINS.some(login => !memberships.some(m => m.member === login && m.parent === DATABASE_OWNER_ROLE && m.can_set))) {
-    throw new AppDatabasePermissionError('The application roles have unexpected role memberships or grant options.');
+    problems.push('The application roles have unexpected role memberships or grant options.');
   }
+  if (elevated.length) problems.push(`Server privileges remain on ${elevated.join(' and ')}. Keep this database on its dedicated server until both logins and their owner role are restricted.`);
+  if (legacyCreator && !allowLegacy) {
+    problems.push('The original PostgreSQL creator grant still gives app_a ADMIN OPTION on app_owner. Ask Cloud SQL support to remove that grant option while preserving ordinary app_owner membership for app_a and app_b, then run the access plan again.');
+  }
+  if (problems.length) throw new AppDatabasePermissionError(problems.join(' '));
 }
 
 async function readDatabaseAcl(client: pg.Client): Promise<{ grantee: string | null; privilege: DatabasePrivilege }[]> {

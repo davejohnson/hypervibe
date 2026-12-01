@@ -139,6 +139,9 @@ export function dedicatedDatabase(params: {
       sql.google_sql_user = { app_setup: {
         name: GCP_DATABASE_SETUP_LOGIN, project: params.projectId, instance: params.database.instanceName,
         type: 'BUILT_IN', depends_on: ['google_sql_database_instance.db'],
+        // OpenTofu's uuid() draws 16 bytes from crypto/rand at apply. The write-only field never enters state.
+        // Keep this version constant: later control-plane operations supply and discard their own passwords.
+        password_wo: 'Hv4!${uuid()}', password_wo_version: 1,
         // This user administers the non-login owner. Removing the instance removes both together.
         deletion_policy: 'ABANDON',
       } };
@@ -216,7 +219,8 @@ interface SetupScope { projectId: string; instanceName: string }
 function matchesSetupScope(value: unknown, scope: SetupScope): boolean {
   const user = value as Record<string, unknown> | null;
   return user?.name === GCP_DATABASE_SETUP_LOGIN && user.project === scope.projectId && user.instance === scope.instanceName
-    && user.type === 'BUILT_IN' && (user.host === undefined || user.host === '' || user.host === null);
+    // google 8.9.0 suppresses the BUILT_IN default, representing it as an explicit null in a fresh plan.
+    && (user.type === 'BUILT_IN' || user.type === '' || user.type === null) && (user.host === undefined || user.host === '' || user.host === null);
 }
 
 /** The pinned Google provider refreshes PostgreSQL user IDs as name//instance (PostgreSQL users have no host). */
@@ -227,13 +231,13 @@ export function matchesDedicatedSetupLogin(value: unknown, scope: SetupScope): b
 
 /** The exact native login may be newly created or retained. Importing, replacing or updating it is outside this authorization. */
 export function reviewDedicatedSetupLogin(shown: unknown, scope: SetupScope): 'create' | 'present' | undefined {
-  type Row = { address?: string; mode?: string; type?: string; tainted?: boolean; deposed?: unknown; change?: { before?: unknown; after?: unknown; actions?: string[]; importing?: unknown } };
+  type Row = { address?: string; mode?: string; type?: string; tainted?: boolean; deposed?: unknown; change?: { before?: unknown; after?: unknown; after_unknown?: { type?: boolean }; actions?: string[]; importing?: unknown } };
   const rows = (shown as { resource_changes?: Row[] } | null)?.resource_changes;
   if (!Array.isArray(rows)) return undefined;
   const found = rows.filter(row => row.address === GCP_DATABASE_SETUP_ADDRESS);
   if (found.length !== 1 || found[0]?.deposed || found[0]?.tainted || found[0]?.mode !== 'managed' || found[0]?.type !== 'google_sql_user') return undefined;
   const change = found[0]?.change;
-  if (!change || change.importing || change.actions?.length !== 1 || !matchesSetupScope(change.after, scope)) return undefined;
+  if (!change || change.importing || change.after_unknown?.type || change.actions?.length !== 1 || !matchesSetupScope(change.after, scope)) return undefined;
   if (change.actions[0] === 'create' && change.before === null) return 'create';
   if (change.actions[0] === 'no-op' && matchesDedicatedSetupLogin(change.before, scope) && matchesDedicatedSetupLogin(change.after, scope)) return 'present';
   return undefined;
