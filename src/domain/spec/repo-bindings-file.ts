@@ -325,7 +325,7 @@ export function mergeRepoPlatformBindings(
     throw new Error('Malformed or duplicate merged service-volume identity; refusing to overwrite recovery state.');
   }
   keepLocalReleaseFacts(existing, merged);
-  return merged;
+  return keepTaskRevisions(existing, merged);
 }
 
 function sanitize(value: unknown): unknown {
@@ -396,6 +396,30 @@ function keepLocalReleaseFacts(existing: Record<string, unknown>, merged: Record
     }
     merged[provider] = kept;
   }
+}
+
+/**
+ * A release moves an AWS worker or scheduled job to a new revision of the same task. That number says nothing
+ * about what the environment is, so it stays where it was: `kept` holds the values that win, and a revision from
+ * it replaces the one in `bindings` whenever both name the same task.
+ */
+export function keepTaskRevisions(kept: Record<string, unknown> | undefined, bindings: Record<string, unknown>): Record<string, unknown> {
+  const from = asRecord(kept?.services), services = asRecord(bindings.services);
+  if (!from || !services || bindings.provider !== 'aws') return bindings;
+  let changed = false;
+  const next = Object.fromEntries(Object.entries(services).map(([name, value]) => {
+    const service = asRecord(value), source = asRecord(from[name]);
+    if (!service || !source || service.resourceType !== source.resourceType || !['ecs-service', 'ecs-task'].includes(String(service.resourceType))) return [name, value];
+    const stable = { ...service };
+    for (const key of service.resourceType === 'ecs-task' ? ['taskDefinitionArn', 'serviceId'] : ['taskDefinitionArn']) {
+      const family = typeof service[key] === 'string' ? taskDefinitionIdentity(service[key])?.familyArn : undefined;
+      if (family && typeof source[key] === 'string' && source[key] !== service[key] && taskDefinitionIdentity(source[key])?.familyArn === family) {
+        stable[key] = source[key]; changed = true;
+      }
+    }
+    return [name, stable];
+  }));
+  return changed ? { ...bindings, services: next } : bindings;
 }
 
 function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, unknown> {
@@ -706,7 +730,8 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
   } else if (spec && (previousObserver || binding === null) && (!observation || !hasWorkloads) && !binding) {
     reconcileRuntimeObservationWorkflow(root, environment.name);
   }
-  const platformBindings = publicPlatformBindings(environment, spec?.environments[environment.name]?.backups, loadComponents);
+  const platformBindings = keepTaskRevisions(current.environments[environment.name]?.platformBindings,
+    publicPlatformBindings(environment, spec?.environments[environment.name]?.backups, loadComponents));
   if (Object.keys(platformBindings).length === 0) {
     delete current.environments[environment.name];
   } else {
