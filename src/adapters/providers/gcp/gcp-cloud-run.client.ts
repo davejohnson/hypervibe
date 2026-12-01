@@ -62,6 +62,28 @@ function commandMatches(container: Record<string, unknown>, startCommand: string
 
 type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url' | 'resourceUid'> & { etag?: string };
 
+/** The image Google Cloud workloads are created on before their first release. */
+const HOLDING_IMAGE = /^us-docker\.pkg\.dev\/cloudrun\/container\/hello(?:[:@]|$)/;
+
+/**
+ * Switches on the schedule of a job that has just been released. A new job's schedule is created paused so it
+ * cannot run before the job has an image of its own. Returns `none` for a job with no schedule or one already on.
+ * A schedule that could not be read is reported only on a first release, the one case where it is known to be paused.
+ */
+export async function startJobSchedule(token: string, target: CloudRunTarget, job: string, firstRelease: boolean,
+  fetchImpl: typeof fetch = fetch): Promise<'started' | 'none' | { paused: string }> {
+  const url = `https://cloudscheduler.googleapis.com/v1/projects/${target.gcpProjectId}/locations/${target.region}/jobs/${`${job}-schedule`.slice(0, 500)}`;
+  const stillPaused = (why: string) => ({ paused: `Its schedule is still paused, so it will not run yet: ${why} Run hv_deploy for it from a computer with this project's Google connection to switch it on.` });
+  try {
+    const read = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (read.status === 404) return 'none';
+    if (!read.ok) return firstRelease ? stillPaused(`the schedule could not be read (HTTP ${read.status}).`) : 'none';
+    if ((await read.json() as { state?: string }).state !== 'PAUSED') return 'none';
+    const resumed = await fetchImpl(`${url}:resume`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' });
+    return resumed.ok ? 'started' : stillPaused(`Google refused to switch it on (HTTP ${resumed.status}).`);
+  } catch { return firstRelease ? stillPaused('Google did not answer.') : 'none'; }
+}
+
 export function releaseJobImage(token: string, target: CloudRunTarget, resource: string, imageUri: string, reuseCurrent = false,
   expectedCommand?: string, reviewed?: Record<string, any>): Promise<ImageRelease> {
   return updateWorkloadImage(token, target, resource, imageUri, 'jobs', reuseCurrent, expectedCommand ? { startCommand: expectedCommand } : undefined, reviewed);
@@ -93,6 +115,7 @@ async function updateWorkloadImage(
     return { status: 'unknown', message: `Cloud Run has not verified the reviewed command on job ${resource}.` };
   }
 
+  const previousImage = container.image;
   const reuse = reuseCurrent && container.image === imageUri && (job || !start || commandMatches(container, start.startCommand));
   if (!reuse) {
     // Jobs require the whole observed resource. Services and worker pools accept a container-only patch.
@@ -137,9 +160,11 @@ async function updateWorkloadImage(
     return { status: 'unknown', message: `Cloud Run has not confirmed the new image for ${resource} yet.` };
   }
   const destination = job ? `scheduled job ${resource}; its next run uses it` : resource;
+  const schedule = job ? await startJobSchedule(token, target, resource, HOLDING_IMAGE.test(String(previousImage ?? ''))) : undefined;
   return {
     status: 'released',
-    message: reuse ? `Cloud Run verified the cutover image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`,
+    message: (reuse ? `Cloud Run verified the cutover image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`)
+      + (schedule === 'started' ? ' Its schedule is now switched on.' : schedule && typeof schedule === 'object' ? ` ${schedule.paused}` : ''),
     ...(job && (reviewed || expectedJobCommand) && { etag: observed.value.etag }),
     ...(typeof current.uid === 'string' && { resourceUid: current.uid }),
     ...(!job && typeof observed.value.uri === 'string' && { url: observed.value.uri }),

@@ -523,6 +523,11 @@ function addScheduledJob(
       body: Buffer.from('{}').toString('base64'),
       oauth_token: [{ service_account_email: service.runtimeServiceAccountEmail, scope: 'https://www.googleapis.com/auth/cloud-platform' }],
     }],
+    // A job is created before its first release, on an image that cannot run its command, and every scheduled run
+    // until that release failed (observed live on 2026-12-01). The schedule is created paused and the first
+    // release switches it on. After creation the release owns that switch, so it is never reported as drift.
+    paused: true,
+    lifecycle: [{ ignore_changes: ['paused'] }],
   };
   jobIam[`${key}_invoker`] = {
     project: input.projectId,
