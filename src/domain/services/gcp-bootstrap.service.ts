@@ -1,4 +1,4 @@
-import { proposedGcpProjectId } from '../spec/gcp-project-id.js';
+import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
 import { hasGcpProjectSetup, runGcpProjectSetup } from './gcp-project-setup.service.js';

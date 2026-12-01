@@ -1,10 +1,10 @@
 import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newCloudSqlSettings, sharedCloudSqlMajor, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
 import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
-import { proposedGcpProjectId } from '../domain/spec/gcp-project-id.js';
-import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
+import { primaryCloudSqlHost, proposedGcpProjectId } from '../domain/spec/gcp-environment-defaults.js';
+import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 
 type Bindings = Record<string, unknown>;
 
@@ -44,30 +44,27 @@ function retainedDatabase(bindings: Bindings | undefined, provider: 'engine' | '
 
 /** Write provisioning choices only when a database is first requested. Reading a spec never fills these in. */
 export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>, gitRemoteUrl?: string) {
+  const owner = primaryCloudSqlHost(spec);
+  const newOwner = owner && !previous?.environments[owner.name]?.database && !retainedDatabase(bindings[owner.name], 'engine');
+  const ownerVersion = owner?.database.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
   const environments = Object.entries(spec.environments);
   const primary = primaryEnvironment(spec);
-  const owner = primary ? spec.environments[primary] : undefined;
-  const newOwner = primary && !previous?.environments[primary]?.database && !retainedDatabase(bindings[primary], 'engine');
-  const ownerVersion = owner?.database?.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
-  for (const [name, env] of environments) {
-    const { hosting, database } = env;
+  for (const [name, { hosting, database }] of environments) {
     if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql'
       || previous?.environments[name]?.database || retainedDatabase(bindings[name], 'engine')) continue;
     if (database.hostEnvironment) continue;
-    if (primary && primary !== name && env.production === false && owner?.production !== false
-      && owner?.hosting.provider === 'cloudrun' && owner.database?.provider === 'cloudsql'
-      && owner.database.placement !== 'app' && !owner.database.hostEnvironment
+    if (owner && owner.name !== name && spec.environments[name]!.production === false
       && (!hosting.region || hosting.region === (owner.hosting.region ?? 'us-central1'))
       && (!database.version || !ownerVersion || database.version === ownerVersion)
       && !database.placement && !database.size && !database.server && !database.restoreCopy
       && !database.allowWorkerQueries && database.deletionProtection === undefined && !database.appAccess) {
-      const boundOwner = bindings[primary]?.projectId;
+      const boundOwner = bindings[owner.name]?.projectId;
       const ownerProject = owner.hosting.gcpProjectId ?? (typeof boundOwner === 'string' ? boundOwner : undefined);
       const scope = ownerProject ?? normalizeGitRemoteIdentity(spec.gitRemoteUrl ?? gitRemoteUrl);
       if (!hosting.gcpProjectId && scope && !previous?.environments[name] && !bindings[name]) {
         hosting.gcpProjectId = proposedGcpProjectId(`${spec.project}-${name}`, JSON.stringify([scope, name]));
       }
-      database.hostEnvironment = primary;
+      database.hostEnvironment = owner.name;
       database.placement = 'app';
       hosting.region ??= owner.hosting.region;
       database.version ??= ownerVersion;
