@@ -49,14 +49,26 @@ describe('release migration admission', () => {
   ] as const) {
     it.each([
       ['testing', undefined], ['sibling', undefined], ['testing', 'project'], ['sibling', 'project'],
-    ] as const)(`admits a fresh dedicated ${cloud} declaration for %s and identifies the missing setup (management state %s)`, async (name, managementState) => {
+    ] as const)(`identifies missing ${cloud} setup after database placement is explicit beside a dedicated declaration for %s (management state %s)`, async (name, managementState) => {
       const f = fixture(provider);
       f.spec.environments.testing!.hosting.managementState = managementState;
       const database = { provider: provider === 'aws' ? 'rds' : 'azure-postgres', engine: 'postgres' as const };
       f.spec.environments.testing!.database = database;
       f.spec.environments[name] = { ...f.spec.environments.testing!, database: { ...database, placement: 'dedicated' } };
       new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
-      const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'testing', scope: 'infrastructure' });
+      const plan = () => f.commands.execute('hv_plan', { project: f.project.name, env: 'testing', scope: 'infrastructure' });
+      if (name === 'sibling') {
+        // Planning from Git cannot assume the operator chose a second billable server.
+        expect(await plan()).toMatchObject({ ok: false, error: { details: {
+          blocked: [expect.stringContaining('set environments.testing.database.placement')],
+        } } });
+        expect(f.connections).not.toHaveBeenCalled();
+        expect(f.ctx.repos.runs.findByProjectId(f.project.id)).toEqual([]);
+        expect(fetch).not.toHaveBeenCalled();
+        f.spec.environments.testing!.database!.placement = 'app';
+        expect((await f.commands.execute('hv_spec', { project: f.project.name, spec: f.spec })).ok).toBe(true);
+      }
+      const result = await plan();
       const prerequisite = managementState === 'project' ? 'Git repository identity' : `no ${cloud} access`;
       expect(result).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringContaining(prerequisite)] } } });
       expect(f.ctx.repos.runs.findByProjectId(f.project.id)).toEqual([]);
