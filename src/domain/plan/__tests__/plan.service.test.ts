@@ -2,7 +2,7 @@ import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { createHash } from 'crypto';
@@ -3398,7 +3398,7 @@ describe('PlanService.plan', () => {
       });
     });
 
-    it('creates the environment-specific env file from base .env before loading deploy vars', async () => {
+    it('plans with the base .env without creating an environment file', async () => {
       const oldCwd = process.cwd();
       const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-env-fallback-plan-'));
       mkdirSync(path.join(root, 'app'));
@@ -3417,7 +3417,7 @@ describe('PlanService.plan', () => {
         'DATABASE_URL=postgres://production-only',
         'SENDGRID_API_KEY=SG.base',
         '',
-      ].join('\n'));
+      ].join('\n'), { mode: 0o600 });
       new SpecStore().replace(project, {
         version: 1,
         project: project.name,
@@ -3449,13 +3449,11 @@ describe('PlanService.plan', () => {
         const result = await new PlanService().plan(project, 'staging', { includeEnvFile: true });
         const plan = result as Exclude<typeof result, { error: string }>;
 
-        expect(plan.warnings).toContainEqual(expect.stringContaining(`Created environment-specific deploy env file at ${stagingEnvFile}`));
-        expect(plan.warnings).toContainEqual(expect.stringContaining(`from base ${baseEnvFile}`));
-        expect(existsSync(stagingEnvFile)).toBe(true);
-        expect(readFileSync(stagingEnvFile, 'utf8')).toBe('SENDGRID_API_KEY=SG.base\n');
+        expect(existsSync(stagingEnvFile)).toBe(false);
+        expect(plan.warnings).toContainEqual(expect.stringContaining(`using base ${baseEnvFile}`));
         const doc = new RunRepository().findById(plan.planRunId)!.plan as Record<string, unknown>;
         const overrides = doc.overrides as Record<string, unknown>;
-        expect(overrides.envFilePath).toBe(stagingEnvFile);
+        expect(overrides.envFilePath).toBe(baseEnvFile);
         expect(overrides.envFileKeys).toEqual(['SENDGRID_API_KEY']);
       } finally {
         process.chdir(oldCwd);

@@ -27,20 +27,6 @@ function initRepo(root: string): void {
   execFileSync('git', ['init', '--quiet'], { cwd: root, env: isolatedGitEnv() });
 }
 
-function isIgnored(root: string, file: string): boolean {
-  try {
-    execFileSync('git', ['check-ignore', '--no-index', '--quiet', '--', file], {
-      cwd: root,
-      stdio: 'ignore',
-      env: isolatedGitEnv(),
-    });
-    return true;
-  } catch (error) {
-    if ((error as { status?: number }).status === 1) return false;
-    throw error;
-  }
-}
-
 describe('deploy-env-file', () => {
   it.each(['runtime', 'all', 'explicit'] as const)('never includes HYPERVIBE_ credentials in %s mode, even when explicitly selected', mode => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-reserved-env-'));
@@ -121,7 +107,7 @@ describe('deploy-env-file', () => {
     expect(defaultDeployEnvFilePath(path.join(root, 'app'), 'bad/env')).toBe(basePath);
   });
 
-  it('removes group and world access from existing base and environment-specific files', () => {
+  it('leaves file modes unchanged and loads the defaults after their permissions are private', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-deploy-env-permissions-'));
     initRepo(root);
     mkdirSync(path.join(root, 'app'));
@@ -132,31 +118,14 @@ describe('deploy-env-file', () => {
     chmodSync(basePath, 0o644);
     chmodSync(productionPath, 0o644);
 
-    expect(loadDeployEnvFile({
-      startDir: path.join(root, 'app'),
-      envName: 'production',
-    })).toEqual({
-      path: productionPath,
-      permissionsUpdated: true,
-      vars: {
-        SENDGRID_API_KEY: 'SG.prod',
-      },
-      ignoredKeys: [],
-      skippedKeys: [],
-      excludedKeys: [],
-      localValueKeys: [],
-      emptyKeys: [],
-    });
-    expect(statSync(basePath).mode & 0o777).toBe(0o600);
-    expect(statSync(productionPath).mode & 0o777).toBe(0o600);
-
-    const second = loadDeployEnvFile({
-      startDir: path.join(root, 'app'),
-      envName: 'production',
-    });
-    expect(second).not.toHaveProperty('permissionsUpdated');
-    expect(statSync(basePath).mode & 0o777).toBe(0o600);
-    expect(statSync(productionPath).mode & 0o777).toBe(0o600);
+    const load = () => loadDeployEnvFile({ startDir: root, envName: 'production' });
+    expect(load).toThrow(/Remove group and other permissions/);
+    expect(statSync(basePath).mode & 0o777).toBe(0o644);
+    expect(statSync(productionPath).mode & 0o777).toBe(0o644);
+    chmodSync(basePath, 0o600);
+    expect(load).toThrow(/Remove group and other permissions/);
+    chmodSync(productionPath, 0o600);
+    expect(load()?.vars).toEqual({ SENDGRID_API_KEY: 'SG.prod' });
   });
 
   it('does not change permissions for an explicit arbitrary env file', () => {
@@ -175,7 +144,7 @@ describe('deploy-env-file', () => {
     expect(statSync(explicitPath).mode & 0o777).toBe(0o644);
   });
 
-  it('creates an environment-specific env file from base .env when it is missing', () => {
+  it('reads the base .env when the environment-specific file is missing', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-deploy-env-fallback-'));
     initRepo(root);
     mkdirSync(path.join(root, 'app'));
@@ -185,10 +154,8 @@ describe('deploy-env-file', () => {
 
     expect(defaultDeployEnvFilePath(path.join(root, 'app'), 'staging')).toBe(basePath);
     expect(loadDeployEnvFile({ startDir: path.join(root, 'app'), envName: 'staging' })).toEqual({
-      path: stagingPath,
-      baseEnvPath: basePath,
-      createdEnvSpecificPath: stagingPath,
-      syncedFromBaseKeys: ['SENDGRID_API_KEY'],
+      path: basePath,
+      missingEnvSpecificPath: stagingPath,
       vars: {
         SENDGRID_API_KEY: 'SG.base',
       },
@@ -198,17 +165,11 @@ describe('deploy-env-file', () => {
       localValueKeys: [],
       emptyKeys: [],
     });
-    expect(existsSync(stagingPath)).toBe(true);
-    expect(readFileSync(stagingPath, 'utf-8')).toBe('SENDGRID_API_KEY=SG.base\n');
-    expect(statSync(stagingPath).mode & 0o777).toBe(0o600);
-    expect(isIgnored(root, '.env')).toBe(true);
-    expect(isIgnored(root, '.env.staging')).toBe(true);
-    expect(isIgnored(root, '.env.example')).toBe(false);
-    expect(isIgnored(root, '.env.test.example')).toBe(false);
-    expect(isIgnored(root, '.env.defaults')).toBe(false);
+    expect(existsSync(stagingPath)).toBe(false);
+    expect(existsSync(path.join(root, '.gitignore'))).toBe(false);
   });
 
-  it('copies only policy-selected portable values into a new environment-specific file', () => {
+  it('reads only policy-selected portable values from the fallback', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-deploy-env-portable-'));
     initRepo(root);
     mkdirSync(path.join(root, 'app'));
@@ -229,14 +190,13 @@ describe('deploy-env-file', () => {
     })!;
 
     expect(result.vars).toEqual({ PUBLIC_LABEL: 'Shared label' });
-    expect(result.syncedFromBaseKeys).toEqual(['PUBLIC_LABEL']);
     expect(result.ignoredKeys).toEqual(['CUSTOM_WORKER_FLAG']);
     expect(result.localValueKeys).toEqual(['APP_BASE_URL']);
     expect(result.skippedKeys).toEqual(['RAILWAY_TOKEN']);
-    expect(readFileSync(stagingPath, 'utf8')).toBe('PUBLIC_LABEL=Shared label\n');
+    expect(existsSync(stagingPath)).toBe(false);
   });
 
-  it('syncs portable base values cleanly into an existing empty environment file', () => {
+  it('inherits portable base values while leaving an existing empty environment file alone', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-deploy-env-empty-target-'));
     initRepo(root);
     const stagingPath = path.join(root, '.env.staging');
@@ -245,12 +205,9 @@ describe('deploy-env-file', () => {
 
     const result = loadDeployEnvFile({ startDir: root, envName: 'staging' })!;
 
-    expect(result.syncedFromBaseKeys).toEqual(['PUBLIC_LABEL']);
-    expect(readFileSync(stagingPath, 'utf8')).toBe([
-      '# Copied from .env by Hypervibe. Review before deploying if values should differ.',
-      'PUBLIC_LABEL=Shared label',
-      '',
-    ].join('\n'));
+    expect(result.vars).toEqual({ PUBLIC_LABEL: 'Shared label' });
+    expect(result.inheritedKeys).toEqual(['PUBLIC_LABEL']);
+    expect(readFileSync(stagingPath, 'utf8')).toBe('');
   });
 
   it('refuses a symlinked environment-specific env file without changing its external target', () => {
@@ -277,7 +234,7 @@ describe('deploy-env-file', () => {
     }
   });
 
-  it('copies newly added base .env keys into an existing environment-specific file', () => {
+  it('selects new base keys in memory while retaining environment-specific values', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-deploy-env-sync-'));
     initRepo(root);
     mkdirSync(path.join(root, 'app'));
@@ -306,8 +263,7 @@ describe('deploy-env-file', () => {
     })).toEqual({
       path: stagingPath,
       baseEnvPath: basePath,
-      syncedFromBaseKeys: ['STRIPE_SECRET_KEY'],
-      divergentFromBaseKeys: ['SENDGRID_API_KEY'],
+      inheritedKeys: ['STRIPE_SECRET_KEY'],
       vars: {
         SENDGRID_API_KEY: 'SG.staging',
         SESSION_SECRET: 'session-base',
@@ -315,14 +271,13 @@ describe('deploy-env-file', () => {
       },
       ignoredKeys: ['CUSTOM_WORKER_FLAG'],
       skippedKeys: ['RAILWAY_TOKEN'],
-      excludedKeys: [],
+      excludedKeys: ['OWNER_MANAGED_SECRET'],
       localValueKeys: ['APP_BASE_URL'],
       emptyKeys: [],
     });
     const staging = readFileSync(stagingPath, 'utf-8');
     expect(staging).toContain('SENDGRID_API_KEY=SG.staging');
-    expect(staging).toContain('STRIPE_SECRET_KEY=stripe-base');
-    expect(staging).toContain('Copied from .env by Hypervibe');
+    expect(staging).not.toContain('STRIPE_SECRET_KEY');
     expect(staging).not.toContain('APP_BASE_URL');
     expect(staging).not.toContain('CUSTOM_WORKER_FLAG');
     expect(staging).not.toContain('OWNER_MANAGED_SECRET');
@@ -390,19 +345,15 @@ describe('deploy-env-file', () => {
       'ANTHROPIC_API_KEY=owner-key',
       'SENDGRID_API_KEY=sendgrid-key',
       '',
-    ].join('\n'));
+    ].join('\n'), { mode: 0o600 });
 
     const result = loadDeployEnvFile({
       startDir: path.join(root, 'app'),
       envName: 'production',
       excludeKeys: ['ANTHROPIC_API_KEY'],
     })!;
-    const productionFile = readFileSync(path.join(root, '.env.production'), 'utf8');
-
-    expect(productionFile).not.toContain('owner-key');
-    expect(productionFile).toContain('SENDGRID_API_KEY=sendgrid-key');
+    expect(existsSync(path.join(root, '.env.production'))).toBe(false);
     expect(result.vars).toEqual({ SENDGRID_API_KEY: 'sendgrid-key' });
-    expect(result.syncedFromBaseKeys).toEqual(['SENDGRID_API_KEY']);
     expect(result.emptyKeys).toEqual([]);
   });
 
@@ -423,29 +374,21 @@ describe('deploy-env-file', () => {
       'NODE_AUTH_TOKEN=github-package-token',
       'SENDGRID_API_KEY=SG.runtime',
       '',
-    ].join('\n'));
+    ].join('\n'), { mode: 0o600 });
 
     const result = loadDeployEnvFile({
       startDir: path.join(root, 'app'),
       envName: 'production',
     })!;
-    const production = readFileSync(productionPath, 'utf8');
 
     expect(result.vars).toEqual({ SENDGRID_API_KEY: 'SG.runtime' });
-    expect(result.syncedFromBaseKeys).toEqual(['SENDGRID_API_KEY']);
     expect(result.emptyKeys).toEqual(['SESSION_SECRET']);
     expect(result.skippedKeys).toEqual([
       'HYPERVIBE_GITHUB_TOKEN',
       'HYPERVIBE_RAILWAY_TOKEN',
       'NODE_AUTH_TOKEN',
     ]);
-    expect(production).toContain('SENDGRID_API_KEY=SG.runtime');
-    expect(production).not.toContain('SESSION_SECRET=');
-    expect(production).not.toContain('HYPERVIBE_');
-    expect(production).not.toContain('NODE_AUTH_TOKEN');
-    expect(production).not.toContain('GitHub API connection');
-    expect(production).not.toContain('Railway connection');
-    expect(statSync(productionPath).mode & 0o777).toBe(0o600);
+    expect(existsSync(productionPath)).toBe(false);
   });
 
   it('reports a selected blank value as missing instead of deploying it', () => {

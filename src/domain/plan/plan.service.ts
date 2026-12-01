@@ -2074,7 +2074,7 @@ export class PlanService {
         mode: envFilePolicy?.mode,
         includeKeys: envFilePolicy?.include,
         excludeKeys: excludedEnvKeys,
-        syncExcludeKeys: [...declaredInfrastructureManagedEnvKeys],
+        baseExcludeKeys: [...declaredInfrastructureManagedEnvKeys],
         envName: environmentName,
       });
     } catch (error) {
@@ -3178,19 +3178,13 @@ export class PlanService {
       const shadowedByManaged = Object.keys(envFile.vars)
         .filter((key) => managedEnvKeys.has(key))
         .sort();
-      if (envFile.createdEnvSpecificPath && envFile.baseEnvPath) {
-        envFileWarnings.push(`Created environment-specific deploy env file at ${envFile.createdEnvSpecificPath} from base ${envFile.baseEnvPath} for environment "${environmentName}". Review it if these values should differ before apply.`);
-      } else if (envFile.syncedFromBaseKeys && envFile.syncedFromBaseKeys.length > 0 && envFile.baseEnvPath) {
-        envFileWarnings.push(`Updated environment-specific deploy env file ${envFile.path} with ${envFile.syncedFromBaseKeys.length} key(s) copied from base ${envFile.baseEnvPath}: ${envFile.syncedFromBaseKeys.join(', ')}.`);
-      }
-      if (envFile.divergentFromBaseKeys && envFile.divergentFromBaseKeys.length > 0 && envFile.baseEnvPath) {
-        envFileWarnings.push(`Preserved ${envFile.divergentFromBaseKeys.length} environment-specific .env key(s) in ${envFile.path} that differ from base ${envFile.baseEnvPath}: ${envFile.divergentFromBaseKeys.join(', ')}.`);
-      }
-      if (envFile.usedBaseEnvFallback && envFile.missingEnvSpecificPath) {
+      if (envFile.missingEnvSpecificPath) {
         envFileWarnings.push(`No environment-specific deploy env file found at ${envFile.missingEnvSpecificPath}; using base ${envFile.path} for environment "${environmentName}" and copying selected runtime keys into the plan. Create ${envFile.missingEnvSpecificPath} or adjust envFile.mode/include/exclude if these values should differ.`);
       }
       if (loadedKeys.length > 0) {
-        envFileWarnings.push(`Loaded ${loadedKeys.length} deploy env var(s) from ${envFile.path}.`);
+        const inherited = loadedKeys.filter(key => envFile.inheritedKeys?.includes(key));
+        const sources = inherited.length ? `${envFile.path} and ${envFile.baseEnvPath} (inherited ${inherited.join(', ')})` : envFile.path;
+        envFileWarnings.push(`Loaded ${loadedKeys.length} deploy env var(s) from ${sources}.`);
       }
       if (envFile.ignoredKeys.length > 0) {
         envFileWarnings.push(`Ignored ${envFile.ignoredKeys.length} .env key(s) that do not match envFile policy: ${envFile.ignoredKeys.join(', ')}.`);
