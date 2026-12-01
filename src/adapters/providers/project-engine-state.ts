@@ -2,7 +2,7 @@ import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { engineStateKey, type EngineStateIdentity, type ProjectEngineState, type EngineAuthentication } from '../../domain/ports/infrastructure-engine.port.js';
 import type { Environment } from '../../domain/entities/environment.entity.js';
 import { projectStateBindingSchema, type ProjectStateBinding, type ProjectStore } from '../../domain/spec/project-engine-state.js';
-import { azureStateGroup, azureProjectStateNames } from './azure/tofu/azure-state-names.js';
+import { azureStateGroup, azureProjectStateNames, isAzureDomainStateId } from './azure/tofu/azure-state-names.js';
 import { azureVaultUri } from './azure/azure-ops.client.js';
 
 export function projectStateConfiguration(store: ProjectStore, identity: EngineStateIdentity): ProjectEngineState {
@@ -55,7 +55,7 @@ export function isEnvironmentBackupPartition(identity: EngineStateIdentity, bind
 
 export function isAzureDomainPartition(identity: EngineStateIdentity, binding: ProjectStateBinding) {
   return identity.provider === 'azure' && binding.store.provider === 'azure' && identity.projectId === binding.project
-    && identity.partition === 'environment' && identity.environmentId === binding.environment + '-domain';
+    && identity.partition === 'environment' && isAzureDomainStateId(binding.environment, identity.environmentId);
 }
 
 /** Enroll a dedicated Aurora server added after the environment already adopted project state. */

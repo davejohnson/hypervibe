@@ -53,6 +53,16 @@ describe('Cloud Run domain source contract', () => {
     expect((await planDomain(context, 'app.example.com', '/', 'example.com')).blocked).toContain('service');
   });
 
+  it('does not certify a replacement mapping that appeared after the readiness plan', async () => {
+    let returned = mapping;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => String(input).endsWith('/webResource')
+      ? json(owned) : String(input).startsWith('https://app.example.com') ? new Response('ok') : json(returned)));
+    const planned = await planDomain(context, 'app.example.com', '/', 'example.com');
+    returned = { ...mapping, metadata: { ...mapping.metadata, uid: 'replacement-uid' } };
+    const action = planned.after[0]!;
+    expect(await executeDomainAction(context, action)).toMatchObject({ status: 'blocked' });
+  });
+
   it('returns a readiness noop only after the mapped hostname returns successful HTTPS', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => String(input).endsWith('/webResource')
       ? json(owned) : String(input).startsWith('https://app.example.com') ? new Response('ready', { status: 200 }) : json(mapping)));

@@ -1,4 +1,8 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { canonicalJsonSha256 } from '../lib/canonical-json.js';
+import { isAzureDomainStateId } from '../adapters/providers/azure/tofu/azure-state-names.js';
+import type { RestResult } from '../adapters/providers/azure/azure-ops.client.js';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -8,19 +12,56 @@ import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import { stateResources, workloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import { engineSegmentOf, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import { domainServiceFor } from '../domain/services/infrastructure-engine-selection.js';
+import { domainServiceFor, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
 import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { cloudDomainRemovalPending, type CloudDomainObservation } from './cloud-domain.js';
 import { cloudDomainDnsOwner, hasPublishedDomainDns } from './dns-engine.js';
 import { openTofuEngine, recordEnginePlan } from './engine-shared.js';
-import { azureBinding, azureBindingToSave, azureResourceName, resolveAzureEngineContext, type AzureEngineContext } from './infrastructure-engine-azure.js';
+import { azureBinding, azureBindingToSave, azureResourceName, resolveAzureEngineContext, type AzureEngineContext, type AzureEngineBinding } from './infrastructure-engine-azure.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 
-export const azureDomainState = (state: EngineStateIdentity): EngineStateIdentity => ({ ...state, environmentId: state.environmentId + '-domain' });
-export interface AzureDomainReview { scope: AzureDomainScope; fingerprint: string; teardown: boolean; retiring: boolean }
+export const azureDomainState = (state: EngineStateIdentity, domain?: string): EngineStateIdentity => ({
+  ...state, environmentId: state.environmentId + '-domain' + (domain ? '-' + canonicalJsonSha256(domain).slice(0, 20) : ''),
+});
+export interface AzureDomainReview { scope: AzureDomainScope; fingerprint: string; teardown: boolean; retiring: boolean; perHostname?: boolean }
+export interface AzureDomainBinding { scope: AzureDomainScope; certificateCreatedAt?: string }
+
+export function azureDomainBindings(binding: AzureEngineBinding): AzureDomainBinding[] {
+  return [...(binding.domain ? [binding.domain] : []), ...Object.values(binding.domains ?? {})];
+}
+
+function targetState(context: AzureEngineContext, env: EnvironmentSpec, domain: string) {
+  const binding = azureBinding(context.environment);
+  const legacy = binding.domain ? binding.domain.scope.domain === domain
+    : !binding.domains?.[domain] && dnsHostnameSchema.safeParse(env.domain).data === domain;
+  return azureDomainState(context.state, legacy ? undefined : domain);
+}
+
+/** Include private or project-backed states left by an interrupted apply, even if its receipt was lost. */
+function retainedPartitions(context: AzureEngineContext) {
+  const base = context.state;
+  const project = context.environment.platformBindings.projectState as { partitions?: Array<{ environmentId: string; partition: string; lineage?: string }> } | undefined;
+  const retained = new Map<string, boolean>();
+  for (const p of project?.partitions ?? []) {
+    if (p.partition === base.partition && p.lineage && isAzureDomainStateId(base.environmentId, p.environmentId)) retained.set(p.environmentId, true);
+  }
+  const directory = dirname(dirname(engineStatePaths(base).root));
+  if (existsSync(directory)) for (const name of readdirSync(directory)) {
+    if (!retained.has(name) && isAzureDomainStateId(base.environmentId, name) && existsSync(engineStatePaths({ ...base, environmentId: name }).statePath))
+      retained.set(name, false);
+  }
+  return retained;
+}
+
+export function azureDomainPartitions(context: AzureEngineContext, env: EnvironmentSpec) {
+  const ids = new Set(retainedPartitions(context).keys());
+  for (const { domain } of environmentDomains(env)) ids.add(targetState(context, env, domain).environmentId);
+  for (const { scope } of azureDomainBindings(azureBinding(context.environment))) ids.add(targetState(context, env, scope.domain).environmentId);
+  return [...ids].map(environmentId => ({ ...context.state, environmentId }));
+}
 type Owned = { hostname: boolean; certificate: boolean; bind: boolean };
 const azureIssuanceFailure = 'Azure reports that managed certificate issuance failed. Check that the public DNS route points directly to this app and that any CAA policy permits digicert.com. Remove the hostname through a reviewed plan before retrying it.';
 const empty = (): Owned => ({ hostname: false, certificate: false, bind: false });
@@ -56,32 +97,49 @@ function ownership(raw: unknown, scope: AzureDomainScope): Owned {
   return { hostname: Boolean(hostname), certificate: Boolean(certificate), bind: Boolean(bind) };
 }
 
-async function observed(context: AzureEngineContext, scope: AzureDomainScope, engine: OpenTofuEngine) {
-  const native = await readAzureDomain(context.tokens, scope, context.shared.label);
+type ReadScope = { native: Map<string, Promise<RestResult>>; owned: Map<string, Owned> };
+const freshReads = (): ReadScope => ({ native: new Map(), owned: new Map() });
+
+async function observed(context: AzureEngineContext, env: EnvironmentSpec, scope: AzureDomainScope, engine: OpenTofuEngine, reads = freshReads()) {
+  const saved = azureDomainBindings(azureBinding(context.environment)).map(b => b.scope);
+  const native = await readAzureDomain(context.tokens, scope, context.shared.label, saved, reads.native);
   if ('blocked' in native) return native;
-  const recorded = await engine.inspectState({ backend: azureDomainBackend, configuration: azureDomainConfiguration(scope, context.connection, empty()),
-    auth: context.auth, state: azureDomainState(context.state), project: state => ownership(state, scope) });
-  if (!recorded.ok) return { blocked: 'The private Azure hostname state could not verify the reviewed resources. Preserve its original state.' };
-  const owned = recorded.present ? recorded.value : empty();
+  // The ARM ingress PATCH replaces its array. Confirm that every included sibling
+  // belongs to its own exact engine state before carrying it into the saved plan.
+  for (const claim of [scope, ...native.siblings.map(s => saved.find(owner => owner.domain === s.name)!)]) {
+    if (!reads.owned.has(claim.domain)) {
+      const recorded = await engine.inspectState({ backend: azureDomainBackend, configuration: azureDomainConfiguration(claim, context.connection, empty()),
+        auth: context.auth, state: targetState(context, env, claim.domain), project: state => ownership(state, claim) });
+      if (!recorded.ok) return { blocked: 'The private Azure hostname state could not verify the reviewed resources. Preserve its original state.' };
+      reads.owned.set(claim.domain, recorded.present ? recorded.value : empty());
+    }
+    if (claim !== scope && !reads.owned.get(claim.domain)!.hostname) return { blocked: 'An Azure sibling hostname is outside its reviewed engine state. Preserve its current owner.' };
+  }
+  const owned = reads.owned.get(scope.domain)!;
   if (native.attached && !owned.hostname || native.certificate !== 'absent' && !owned.certificate)
     return { blocked: 'Azure has an existing hostname or certificate outside the reviewed engine state. Preserve its current owner.' };
-  const prior = azureBinding(context.environment).domain;
+  const prior = azureDomainBindings(azureBinding(context.environment)).find(b => b.scope.domain === scope.domain);
   if (prior?.certificateCreatedAt && native.certificateCreatedAt !== prior.certificateCreatedAt && native.certificate !== 'absent')
     return { blocked: 'The Azure certificate at this ID has been replaced. Preserve the newly observed resource.' };
   return { native, owned };
 }
 
-export async function observeAzureEngineDomain(ctx: CommandContext, params: EnginePlanParams): Promise<CloudDomainObservation> {
+function observation(native: AzureDomainObservation, dnsReady: boolean): CloudDomainObservation {
+  return { identity: native.identity, records: native.records, needsCertificateIssuance: native.certificate !== 'issued', serving: native.serving && dnsReady };
+}
+
+export async function observeAzureEngineDomain(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<CloudDomainObservation> {
   const context = await resolveAzureEngineContext(ctx, params.project, params.environmentName);
   if ('blocked' in context) return context;
-  const scope = scoped(context, params.spec.environments[params.environmentName]!);
+  const env = params.spec.environments[params.environmentName]!;
+  const scope = scoped(context, routeEnvironment(env, domain));
   if ('blocked' in scope) return scope;
   const engine = await openTofuEngine();
   if ('blocked' in engine) return engine;
-  const read = await observed(context, scope, engine);
+  const read = await observed(context, env, scope, engine);
   if ('blocked' in read) return read;
   if (read.native.certificate === 'failed') return { blocked: azureIssuanceFailure };
-  return { identity: read.native.identity, records: read.native.records, needsCertificateIssuance: read.native.certificate !== 'issued', serving: read.native.serving && await azureDomainDnsReady(read.native.records) };
+  return observation(read.native, read.native.serving && await azureDomainDnsReady(read.native.records));
 }
 
 // Each pass is a separate saved native plan. Azure validates DNS before accepting a
@@ -93,32 +151,50 @@ export function azureDomainStage(owned: Owned, native: AzureDomainObservation, r
     bind: owned.bind || native.attached && native.certificate === 'issued' && !native.serving && dnsReady };
 }
 
-export async function planAzureDomain(context: AzureEngineContext, params: EnginePlanParams, engine: OpenTofuEngine, teardown = false) {
+export async function planAzureDomain(context: AzureEngineContext, params: EnginePlanParams, engine: OpenTofuEngine, teardown = false,
+  observations: Record<string, CloudDomainObservation> = {}) {
   const env = params.spec.environments[params.environmentName]!;
-  const prior = azureBinding(context.environment).domain;
-  if (!prior && (teardown || !env.domain)) {
-    const state = azureDomainState(context.state);
-    const project = context.environment.platformBindings.projectState as { partitions?: Array<{ environmentId: string; lineage?: string }> } | undefined;
-    const retained = project?.partitions?.some(partition => partition.environmentId === state.environmentId && partition.lineage);
-    if (!retained && !existsSync(engineStatePaths(state).statePath)) return;
-    const checked = await engine.inspectState({ backend: azureDomainBackend, configuration: { files: {}, resources: {} }, state, auth: context.auth,
-      project: raw => {
+  const saved = azureDomainBindings(azureBinding(context.environment));
+  const desired = teardown ? [] : environmentDomains(env).map(route => route.domain);
+  const domains = [...new Set([...saved.map(b => b.scope.domain).filter(d => !desired.includes(d)), ...desired])];
+  const partitions = new Set(domains.map(domain => targetState(context, env, domain).environmentId));
+  for (const [environmentId, remote] of retainedPartitions(context)) {
+    if (partitions.has(environmentId)) continue;
+    const checked = await engine.inspectState({ backend: azureDomainBackend, configuration: { files: {}, resources: {} },
+      state: { ...context.state, environmentId }, auth: context.auth, project: raw => {
         const root = (raw as { values?: { root_module?: { resources?: unknown[]; child_modules?: unknown[] } } }).values?.root_module;
         return !root?.resources?.length && !root?.child_modules?.length;
       } });
-    if (!checked.ok || !checked.present && retained || checked.present && !checked.value) return { blocked: ['The Azure domain partition still has an unverified hostname identity. Restore its reviewed environment binding before removing the app.'] };
-    return;
+    if (!checked.ok || !checked.present && remote || checked.present && !checked.value) return { blocked: ['The Azure domain partition still has an unverified hostname identity. Restore its reviewed environment binding before removing the app.'] };
   }
-  const scope = scoped(context, env, prior?.scope);
-  if ('blocked' in scope) return prior ? { blocked: [scope.blocked] } : undefined; // A new app must be created before its ingress can be read.
-  const retiring = teardown || env.domain?.toLowerCase().replace(/\.$/, '') !== scope.domain;
-  if (!retiring && prior && !isDeepStrictEqual(scoped(context, env), scope)) return { blocked: ['Retire the existing Azure hostname before changing its service or validation method.'] };
-  const read = await observed(context, scope, engine);
+  const reads = freshReads();
+  for (const domain of domains) {
+    const prior = saved.find(b => b.scope.domain === domain);
+    const retiring = !desired.includes(domain);
+    const route = retiring ? env : routeEnvironment(env, domain);
+    const scope = scoped(context, route, prior?.scope);
+    if ('blocked' in scope) {
+      if (prior) return { blocked: [scope.blocked] };
+      observations[domain] = scope;
+      continue; // Let infrastructure create the new app before reading its ingress.
+    }
+    if (!retiring && prior && !isDeepStrictEqual(scoped(context, route), scope))
+      return { blocked: ['Retire the existing Azure hostname before changing its service or validation method.'] };
+    const read = await observed(context, env, scope, engine, reads);
+    const result = await planAzureHostname(context, params, engine, scope, prior, read, teardown, retiring, observations);
+    if (result) return result;
+  }
+}
+
+async function planAzureHostname(context: AzureEngineContext, params: EnginePlanParams, engine: OpenTofuEngine, scope: AzureDomainScope,
+  prior: AzureDomainBinding | undefined, read: Awaited<ReturnType<typeof observed>>, teardown: boolean, retiring: boolean,
+  observations: Record<string, CloudDomainObservation>) {
   if ('blocked' in read) return { blocked: [read.blocked] };
   if (retiring && !await azureDomainRouteRetired(scope.domain, read.native)) return { blocked: ['Public DNS still points to the Azure ingress or its route is unknown. Keep the hostname until the change propagates.'] };
   if (!retiring && read.native.certificate === 'failed') return { blocked: [azureIssuanceFailure] };
   const managedDns = hasPublishedDomainDns(context.environment, cloudDomainDnsOwner('azure', scope.domain), scope.domain);
   const dnsReady = !retiring && managedDns && await azureDomainDnsReady(read.native.records);
+  if (!retiring) observations[scope.domain] = observation(read.native, dnsReady);
   if (!retiring && !dnsReady) return; // The DNS engine owns the next reviewed step.
   const desired = azureDomainStage(read.owned, read.native, retiring, dnsReady);
   if (!Object.values(desired).some(Boolean) && !Object.values(read.owned).some(Boolean) && !prior) return;
@@ -127,8 +203,8 @@ export async function planAzureDomain(context: AzureEngineContext, params: Engin
     desired.bind = false;
   }
   const planId = randomUUID();
-  const state = azureDomainState(context.state);
-  const planned = await engine.plan({ backend: azureDomainBackend, configuration: azureDomainConfiguration(scope, context.connection, desired),
+  const state = targetState(context, params.spec.environments[params.environmentName]!, scope.domain);
+  const planned = await engine.plan({ backend: azureDomainBackend, configuration: azureDomainConfiguration(scope, context.connection, desired, read.native.siblings),
     auth: context.auth, state, planId });
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   if (planned.blockers.length) return { blocked: planned.blockers };
@@ -139,7 +215,8 @@ export async function planAzureDomain(context: AzureEngineContext, params: Engin
     planned.actions.push({ id: 'azure-domain-forget:' + scope.domain, type: 'update', resource: { kind: 'domain', name: scope.domain, provider: 'azure' },
       verified: true, metadata: { operation: 'azureDomainForget' }, reason: 'Release the saved hostname identity after verifying the attachment and certificate are absent.' });
   }
-  const review: AzureDomainReview = { scope, fingerprint: read.native.fingerprint, teardown, retiring };
+  const review: AzureDomainReview = { scope, fingerprint: read.native.fingerprint, teardown, retiring,
+    perHostname: state.environmentId !== azureDomainState(context.state).environmentId };
   return recordEnginePlan({ projectId: params.project.id, environmentId: context.environment.id, environmentName: params.environmentName,
     specRevision: params.specRevision, actions: planned.actions, warnings: [], engine: { planId, state: context.state, azureDomain: review,
       azure: { subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix } } });
@@ -149,44 +226,56 @@ export async function applyAzureDomain(ctx: CommandContext, context: AzureEngine
   enginePlanId: string, review: AzureDomainReview, engine: OpenTofuEngine, executor: ConvergeExecutor) {
   const { scope, retiring, teardown } = review;
   const env = params.spec.environments[params.environmentName]!;
+  const state = azureDomainState(context.state, review.perHostname ? scope.domain : undefined);
+  function prior() { return azureDomainBindings(azureBinding(context.environment)).find(b => b.scope.domain === scope.domain); }
   async function check() {
     context.environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-    const prior = azureBinding(context.environment).domain;
-    const expected = scoped(context, env, retiring ? prior?.scope : undefined);
-    if (!isDeepStrictEqual(expected, scope) || retiring && !prior || (teardown || env.domain?.toLowerCase().replace(/\.$/, '') !== scope.domain) !== retiring
-      || cloudDomainRemovalPending(context.environment, env, teardown)) return 'The reviewed Azure hostname or DNS retirement changed. Review a fresh plan.';
-    const read = await observed(context, scope, engine);
+    const declared = environmentDomains(env).some(route => route.domain === scope.domain);
+    const saved = prior();
+    const expected = retiring ? saved && scoped(context, env, saved.scope) : declared && scoped(context, routeEnvironment(env, scope.domain));
+    if (!isDeepStrictEqual(expected, scope) || (teardown || !declared) !== retiring
+      || !isDeepStrictEqual(targetState(context, env, scope.domain), state) || cloudDomainRemovalPending(context.environment, env, teardown))
+      return 'The reviewed Azure hostname or DNS retirement changed. Review a fresh plan.';
+    const read = await observed(context, env, scope, engine);
     if ('blocked' in read) return read.blocked;
     if (retiring && !await azureDomainRouteRetired(scope.domain, read.native)) return 'Public DNS still points to this Azure ingress or cannot be verified. Keep the reviewed hostname.';
     if (read.native.fingerprint !== review.fingerprint) return 'Azure hostname, certificate or ingress evidence changed after review. Plan again.';
     if (!retiring && (!hasPublishedDomainDns(context.environment, cloudDomainDnsOwner('azure', scope.domain), scope.domain) || !await azureDomainDnsReady(read.native.records)))
       return 'The reviewed traffic and verification records have not propagated. Plan again after DNS is ready.';
+    return read.native;
   }
-  function save(value: { scope: AzureDomainScope; certificateCreatedAt?: string } | undefined) {
+  function save(value: AzureDomainBinding | undefined) {
     const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-    ctx.repos.environments.updatePlatformBindings(current.id, { azure: { ...azureBindingToSave(current), domain: value } });
+    const binding = azureBindingToSave(current);
+    if (review.perHostname) {
+      const domains = { ...binding.domains };
+      if (value) domains[scope.domain] = value;
+      else delete domains[scope.domain];
+      binding.domains = domains;
+    } else binding.domain = value;
+    ctx.repos.environments.updatePlatformBindings(current.id, { azure: binding });
   }
   const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
     handler: async action => {
-      const problem = await check();
-      if (problem || action.metadata?.operation !== 'azureDomainForget' || action.id !== 'azure-domain-forget:' + scope.domain || !retiring) return { success: false, status: 'blocked', message: problem ?? 'Unrecognized Azure domain operation.' };
+      const verified = await check();
+      if (typeof verified === 'string' || action.metadata?.operation !== 'azureDomainForget' || action.id !== 'azure-domain-forget:' + scope.domain || !retiring) return { success: false, status: 'blocked', message: typeof verified === 'string' ? verified : 'Unrecognized Azure domain operation.' };
       save(undefined);
       return { success: true, message: 'Azure confirmed removal of the hostname and its certificate.' };
     },
     segmentHandler: async (segment, members) => {
-      const problem = await check();
-      if (problem) return { outcomes: {}, diagnostics: [problem] };
+      const verified = await check();
+      if (typeof verified === 'string') return { outcomes: {}, diagnostics: [verified] };
       const addresses = members.flatMap(member => engineSegmentOf(member)?.addresses ?? []);
-      save({ ...azureBinding(context.environment).domain, scope });
-      const applied = await engine.apply({ backend: azureDomainBackend, auth: context.auth, state: azureDomainState(context.state), planId: enginePlanId,
+      save({ ...prior(), scope });
+      const applied = await engine.apply({ backend: azureDomainBackend, auth: context.auth, state, planId: enginePlanId,
         segment: { ...segment, addresses }, approvedAddresses: addresses });
-      const after = await readAzureDomain(context.tokens, scope, context.shared.label);
+      const after = await readAzureDomain(context.tokens, scope, context.shared.label, azureDomainBindings(azureBinding(context.environment)).map(b => b.scope));
       for (const member of members) {
         const metadata = engineSegmentOf(member);
         for (const address of metadata?.addresses ?? []) {
           if (applied.outcomes[address] !== 'succeeded') continue;
           const destroy = (metadata?.operations?.[address] ?? member.type) === 'destroy';
-          if (!('blocked' in after) && (address === AZURE_HOSTNAME && after.attached !== destroy
+          if (!('blocked' in after) && isDeepStrictEqual(verified.siblings, after.siblings) && (address === AZURE_HOSTNAME && after.attached !== destroy
             || address === AZURE_CERTIFICATE && (destroy ? after.certificate === 'absent' : after.certificate === 'issued')
             || address === AZURE_SNI && (destroy || after.serving))) continue;
           applied.outcomes[address] = 'unknown';

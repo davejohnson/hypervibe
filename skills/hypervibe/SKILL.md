@@ -309,12 +309,29 @@ Plan DNS through `hv_plan`, apply its saved stage, and plan again to continue th
 consumer workflow. Hypervibe manages OpenTofu privately; no separate installation
 or direct record-writing workaround is needed.
 
-Use `environment.domain` and `environment.dns` for the primary hostname.
-For an AWS or Azure launch, start with the hostname the user supplied. If DNS
-is unspecified, `hv_launch` looks for its publicly delegated zone using the
-project’s connected accounts. On `needs_dns` with a matching zone, save the
-returned `dns` selection with `hv_spec` and continue. Ask the user for DNS
-access or a choice of accounts only when needed.
+On Google Cloud, AWS and Azure, use `environment.domain` for the canonical
+hostname and list additional names under `environment.domains`. Infer the
+destination services from the app and its routes. For a website and a separate
+API in the same environment the agent can record:
+
+```json
+{
+  "domain": "example.com",
+  "domainService": "website",
+  "domains": [
+    { "domain": "www.example.com" },
+    { "domain": "api.example.com", "service": "backend" }
+  ]
+}
+```
+
+Use the actual service names from the project. Additional hostnames inherit
+the primary service unless they specify their own. When the environment has
+one public web service, the hostname needs only its name. Each name has its
+own DNS selection and HTTPS status. For an existing user-owned domain, start
+with the requested hostnames. On `needs_dns`, save the connected zone selection
+for the returned hostname using `hv_spec`, keeping the other routes, and
+continue. Ask the user for access or a choice only when discovery needs it.
 
 AWS uses CloudFront in front of the existing public web service. The estimate
 includes requests and data transfer. A zone apex on AWS requires Route 53 or
@@ -324,10 +341,7 @@ serves a site. Show the current and proposed destinations for a traffic change.
 For a running app with HTTPS still pending, use `hv_plan` to check progress and
 apply any remaining reviewed changes. Share the custom URL once it is serving.
 
-On Cloud Run, put additional hostnames on the same public service with
-`environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
-zone and connection scope. Each mapping and certificate has its own readiness
-check. SendGrid records wait for an observed domain authorization. For an existing, unambiguous traffic record,
+SendGrid records wait for an observed domain authorization. For an existing, unambiguous traffic record,
 the agent can save the proposed native ID and its current public targets, then
 show the exact traffic change for approval. Conflicting record types or several
 competing routes require separate review. Verification values stay private.

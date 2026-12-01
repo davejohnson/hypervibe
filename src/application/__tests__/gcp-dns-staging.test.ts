@@ -24,14 +24,14 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
-function fixture(options: { owned?: boolean; mapping?: boolean; remove?: boolean } = {}) {
+function fixture(options: { owned?: boolean; mapping?: boolean; apiMapping?: boolean; remove?: boolean } = {}) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'gcp-dns-stages', defaultPlatform: 'cloudrun' });
   project.gitRemoteUrl = 'https://github.com/example/dns-stages';
   const identity = { provider: 'aws' as const, zoneId: 'Z123456', zoneName: 'example.com', scope: { accountId: '123456789012' } };
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: {
     engine: { kind: 'opentofu', ...(options.remove ? { domains: ['app.example.com'] } : {}) },
-    services: { web: { serviceId: 'native-web-staging' } },
+    services: { web: { serviceId: 'native-web-staging' }, ...(options.apiMapping && { api: { serviceId: 'native-api-staging' } }) },
     ...(options.remove ? { dnsEngine: { version: 1, zone: identity, domain: 'app.example.com', ownedOwners: ['gcp-domain'],
       recordsEncrypted: ctx.secretStore.encryptObject([]), ownersEncrypted: ctx.secretStore.encryptObject({}),
       configurationEncrypted: ctx.secretStore.encryptObject({}), zoneFingerprint: 'observed-zone' } } : {}),
@@ -70,12 +70,19 @@ function fixture(options: { owned?: boolean; mapping?: boolean; remove?: boolean
   const mapping = { metadata: { name: 'app.example.com', namespace: '123456789', uid: 'native-mapping-uid', generation: 1 },
     spec: { routeName: 'native-web-staging' }, status: { observedGeneration: 1, conditions: [{ type: 'Ready', status: 'False' }],
       resourceRecords: [{ name: 'app', type: 'CNAME', rrdata: 'provider-returned.example.net.' }] } };
+  const apiMapping = { metadata: { ...mapping.metadata, name: 'api.example.com', uid: 'api-mapping-uid' },
+    spec: { routeName: 'native-api-staging' }, status: { ...mapping.status,
+      resourceRecords: [{ name: 'api', type: 'CNAME', rrdata: 'api-origin.example.net.' }] } };
+  // State is a saved snapshot; changing the provider fixture must not change this ownership evidence.
+  const stateMappings = [mapping, ...(options.apiMapping ? [apiMapping] : [])].map(live => ({
+    mode: 'managed', type: 'google_cloud_run_domain_mapping',
+    address: `google_cloud_run_domain_mapping.${domainEngineKey(live.metadata.name, live === apiMapping)}`,
+    values: { id: `locations/us-central1/namespaces/demo-project/domainmappings/${live.metadata.name}`,
+      name: live.metadata.name, project: 'demo-project', location: 'us-central1',
+      metadata: [{ namespace: 'demo-project', uid: live.metadata.uid }], spec: [{ route_name: live.spec.routeName }] },
+  }));
   const inspect = vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async params => ({ ok: true, present: true,
-    value: params.project({ format_version: '1.0', values: { root_module: { resources: [{
-      mode: 'managed', address: `google_cloud_run_domain_mapping.${domainEngineKey('app.example.com')}`,
-      type: 'google_cloud_run_domain_mapping', values: { id: 'locations/us-central1/namespaces/demo-project/domainmappings/app.example.com',
-        name: 'app.example.com', project: 'demo-project', location: 'us-central1', metadata: [{ namespace: 'demo-project', uid: 'native-mapping-uid' }], spec: [{ route_name: 'native-web-staging' }] },
-    }] } } }),
+    value: params.project({ format_version: '1.0', values: { root_module: { resources: stateMappings } } }),
   }));
   const requests: Array<{ url: string; method: string }> = [];
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -84,7 +91,8 @@ function fixture(options: { owned?: boolean; mapping?: boolean; remove?: boolean
       site: { type: 'INET_DOMAIN', identifier: 'example.com' }, owners: ['deploy@demo-project.iam.gserviceaccount.com'] }] : [] });
     if (url.endsWith('/token')) return Response.json({ token: 'google-site-verification=staged-fixture', method: 'DNS_TXT' });
     if (init?.method && init.method !== 'GET') throw Error('Planning must not mutate provider infrastructure');
-    if (url.includes('/domainmappings/')) return options.mapping ? Response.json(mapping) : new Response('', { status: 404 });
+    if (url.endsWith('/domainmappings/api.example.com') && options.apiMapping) return Response.json(apiMapping);
+    if (url.endsWith('/domainmappings/app.example.com') && options.mapping) return Response.json(mapping);
     if (url.includes('/secrets?')) return Response.json({ secrets: [] });
     return new Response('', { status: 404 });
   }));
@@ -130,6 +138,103 @@ function registrarFixture() {
 }
 
 describe('Google hosting and DNS stage composition', () => {
+  it('maps each hostname to its selected service and reports only independently verified HTTPS as serving', async () => {
+    const f = fixture({ owned: true, mapping: true, apiMapping: true });
+    const env = f.spec.environments.staging!;
+    const web = env.services.web!;
+    env.services = { web: { ...web, healthCheckPath: '/web-health' }, api: { ...web, healthCheckPath: '/api-health' } };
+    env.domainService = 'web';
+    env.domains = [{ domain: 'api.example.com', dns: env.dns, service: 'api' }];
+    f.prepare.mockResolvedValue({ ready: true, actions: [] });
+    f.mapping.status.conditions = [{ type: 'Ready', status: 'True' }, { type: 'CertificateProvisioned', status: 'True' }];
+    const original = globalThis.fetch;
+    const fetch = vi.fn(async (input: string | Request | URL, init?: RequestInit) => {
+      if (String(input) === 'https://app.example.com/web-health') return new Response('ok');
+      return original(input, init);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
+    if ('blocked' in result) throw Error(result.blocked.join(' '));
+    expect(result.customDomains).toEqual([{ name: 'app.example.com', status: 'serving' }, { name: 'api.example.com', status: 'pending' }]);
+    const config = f.engine.mock.calls[0]![0].configuration.files['cloudrun.tf.json'];
+    expect(config).toMatchObject({ resource: { google_cloud_run_domain_mapping: {
+      [domainEngineKey('app.example.com')]: { name: 'app.example.com', spec: [{ route_name: '${google_cloud_run_v2_service.web.name}' }] },
+      [domainEngineKey('api.example.com', true)]: { name: 'api.example.com', spec: [{ route_name: '${google_cloud_run_v2_service.api.name}' }] },
+    } } });
+    expect(result.actions.find(action => action.id === 'domain-ready:app.example.com')).toMatchObject({
+      type: 'noop', metadata: { serviceName: 'native-web-staging', healthPath: '/web-health' },
+    });
+    expect(result.actions.find(action => action.id === 'domain-ready:api.example.com')).toMatchObject({
+      type: 'update', metadata: { serviceName: 'native-api-staging', healthPath: '/api-health' },
+    });
+  });
+
+  it('rechecks the DNS stage for an alias against its selected service', async () => {
+    const f = fixture({ owned: true, mapping: true });
+    const env = f.spec.environments.staging!;
+    env.services.api = { ...env.services.web! };
+    env.domain = 'api.example.com';
+    env.domainService = 'api';
+    env.domains = [{ domain: 'app.example.com', dns: env.dns, service: 'web' }];
+    // This hostname predates the second service and keeps its legacy native address.
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { kind: 'opentofu', domains: ['app.example.com'] } });
+    const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
+    if ('blocked' in result) throw Error(result.blocked.join(' '));
+    expect(result.customDomains).toEqual([{ name: 'api.example.com', status: 'pending' }, { name: 'app.example.com', status: 'pending' }]);
+    const plan = new ConvergeExecutor().loadPlan(result.planRunId);
+    if ('error' in plan) throw Error(plan.error);
+    const source = plan.document.dns!.source!;
+    expect(source).toMatchObject({ serviceName: 'native-web-staging', domain: 'app.example.com' });
+    expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, source)).toEqual({ ready: true });
+    env.domains[0]!.service = 'api';
+    expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, source)).toMatchObject({ ready: false });
+  });
+
+  it('retires an owned mapping independently of the surviving hostname’s service and keeps their shared ownership proof', async () => {
+    const f = fixture({ owned: true, mapping: true, remove: true });
+    const env = f.spec.environments.staging!;
+    env.services.api = { ...env.services.web! };
+    env.domain = 'api.example.com';
+    env.domainService = 'api';
+    env.dns = { provider: 'aws', zone: { id: 'Z123456', name: 'example.com', accountId: '123456789012' } };
+    const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
+    if ('blocked' in result) throw Error(result.blocked.join(' '));
+    expect(f.prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      domain: 'app.example.com', remove: true, owner: 'gcp-domain', retainExistingTypes: ['TXT'],
+    }));
+    const saved = new ConvergeExecutor().loadPlan(result.planRunId);
+    if ('error' in saved) throw Error(saved.error);
+    expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, saved.document.dns!.source!)).toEqual({ ready: true });
+    expect(f.engine).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the selected service binding before issuing a saved readiness receipt', async () => {
+    const f = fixture({ owned: true, mapping: true });
+    const params = { ...f, specRevision: 1, environmentName: 'staging' };
+    f.prepare.mockResolvedValue({ ready: true, actions: [] });
+    f.engine.mockResolvedValue({ ok: true, segment: { id: 'empty', engine: 'opentofu', planDigest: 'empty', configurationDigest: 'empty', engineVersion: '1.13.9', providerVersions: {} },
+      segmentId: 'empty', planFile: '/unused', actions: [], blockers: [], unmanagedDeletes: [] });
+    const plan = await planInfrastructureEngine(f.ctx, params);
+    if ('blocked' in plan) throw Error(plan.blocked.join(' '));
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'other-native-service' } } });
+    f.mapping.status.conditions = [{ type: 'Ready', status: 'True' }, { type: 'CertificateProvisioned', status: 'True' }];
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | Request | URL, init?: RequestInit) =>
+      String(input) === 'https://app.example.com/' ? new Response('ready') : original(input, init)));
+    const applied = await applyInfrastructureEngine(f.ctx, { ...params, planId: plan.planRunId, confirmActions: [] });
+    expect(applied).toMatchObject({ kind: 'executed', result: { receipts: expect.arrayContaining([
+      expect.objectContaining({ actionId: 'domain-ready:app.example.com', status: 'blocked' }),
+    ]) } });
+  });
+
+  it('keeps traffic DNS when a retired mapping has changed its native service', async () => {
+    const f = fixture({ owned: true, mapping: true, remove: true });
+    f.mapping.spec.routeName = 'different-native-service';
+    const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
+    expect(result).toHaveProperty('blocked');
+    expect(f.prepare).not.toHaveBeenCalled();
+  });
+
   // Cloudflare's Create Registration examples distinguish immediate 4xx error envelopes
   // (success: false, result: null) from a workflow. A later status 404 proves neither.
   // https://developers.cloudflare.com/api/resources/registrar/subresources/registrations/methods/create/

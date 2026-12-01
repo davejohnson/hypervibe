@@ -1,3 +1,4 @@
+import { awsDomainResource } from '../../services/aws-domain-resource.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -53,17 +54,20 @@ function infrastructurePlan(label: string, zone: DnsZoneIdentity, mode: 'mapping
   return { planRunId, address, actionId: action.id };
 }
 
-function awsDomainPlan(label: string, kind: 'certificate' | 'distribution', dns = { provider: 'aws', zone: { id:'Z12345', name:'example.com', accountId:'123456789012' } }) {
+function awsDomainPlan(label: string, kind: 'certificate' | 'distribution', dns = { provider: 'aws', zone: { id:'Z12345', name:'example.com', accountId:'123456789012' } },
+  additional?: { domain: string; addressFor?: string }) {
   const projectId = new ProjectRepository().create({ name: label }).id;
   const environmentId = new EnvironmentRepository().create({projectId,name:'fixture'}).id;
-  const address = kind === 'certificate' ? 'aws_acm_certificate.site' : 'aws_cloudfront_distribution.site';
-  const actionId = 'domain:' + kind;
+  const domain = additional?.domain ?? 'app.example.com';
+  const {actionId, name} = awsDomainResource(domain, Boolean(additional), kind);
+  const address = awsDomainResource(additional?.addressFor ?? domain, Boolean(additional), kind).address;
   const engineSegment = {engine:'opentofu',id:'opentofu:' + label,addresses:[address],engineVersion:'1.13.9',providerVersions:{aws:'6.70.0'},
     planDigest:'saved-digest',configurationDigest:'config-digest'};
-  const resource = { provider:'aws',kind:'domain',name:'app.example.com ' + (kind === 'certificate' ? 'HTTPS certificate' : 'CloudFront HTTPS route') };
+  const resource = { provider:'aws',kind:'domain',name };
+  const review = {intent:{domain,serviceName:'web', ...(additional && { additional: true })},identity:'e'.repeat(64),retire:false,dns};
   const planRunId = new RunRepository().create({ projectId,environmentId,type:'plan',plan:{kind:'hv_plan',scope:'infrastructure-engine',
     environmentName:'fixture',specRevision:1,observedFingerprint:null,engine:{planId:label,
-      domainReview:{intent:{domain:'app.example.com',serviceName:'web'},identity:'e'.repeat(64),retire:false,dns}},
+      ...(additional ? { domainReviews: [review] } : { domainReview: review })},
     actions:[{id:actionId,type:'create',resource,verified:true,requiresConfirm:true,reason:'Reviewed AWS domain resource',metadata:{engineSegment}}] } }).id;
   return {planRunId, actionId, address};
 }
@@ -115,6 +119,14 @@ describe('DNS zone authority is serialized across application projects', () => {
   it('serializes a CloudFront alias change against an in-flight DNS writer in the same native zone', async () => {
     await crossScope(plan('dns-writer',awsZone),awsDomainPlan('edge-app','distribution'));
     await crossScope(awsDomainPlan('second-edge','distribution'),plan('second-writer',awsZone));
+  });
+  it('locks a secondary CloudFront hostname against a DNS writer and rejects a sibling resource substituted at its address', async () => {
+    const selected = awsDomainPlan('additional-api', 'distribution', undefined, { domain: 'api.example.com' });
+    await crossScope(plan('publisher-app', awsZone), selected);
+    const mixed = awsDomainPlan('mixed-alias', 'distribution', undefined, { domain: 'api.example.com', addressFor: 'www.example.com' });
+    const segmentHandler = vi.fn();
+    const result = await new ConvergeExecutor().execute({ planRunId: mixed.planRunId, currentSpecRevision: 1, confirmActions: [mixed.actionId], handler: vi.fn(), segmentHandler });
+    expect(result.success).toBe(false); expect(result.applyRunId).toBeUndefined(); expect(segmentHandler).not.toHaveBeenCalled();
   });
   it('rejects an AWS claim whose reviewed DNS zone does not own its hostname', async () => {
     const selected = awsDomainPlan('wrong-zone','distribution',{provider:'aws',zone:{id:'ZOTHER',name:'elsewhere.com',accountId:'123456789012'}});

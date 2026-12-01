@@ -32,7 +32,7 @@ it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engin
     expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ domain, records, environment }));
     const suggestedDns = { ...input.spec.environments.site!.dns!, adoptRecords: [{ id: 'verified-id', name:domain, type:'CNAME' as const, values:['original.example.org'] }] };
     prepare.mockResolvedValue({actions:[],ready:false,blocked:['save the exact record'],suggestedDns});
-    expect(await planInfrastructureEngine(ctx, input)).toEqual({blocked:['save the exact record'],suggestedDns});
+    expect(await planInfrastructureEngine(ctx, input)).toEqual({blocked:['save the exact record'],suggestedDns,suggestedDnsHostname:domain});
     prepare.mockResolvedValue({ actions: [], ready: true });
     const fetch = vi.spyOn(network, 'fetchWithRetry').mockResolvedValue(new Response('wrong', { status: 503 }));
     expect(await planInfrastructureEngine(ctx, input)).toMatchObject({ customDomain: { name: domain, status: 'pending' } });
@@ -113,4 +113,23 @@ it('keeps a former site returning 200 from being reported as the deployed CloudF
   expect(await planCloudDomain(ctx, input, saved, observe)).toMatchObject({ customDomain: { status: 'pending' } });
   get.mockResolvedValue(new Response('app', { headers: { 'x-amz-cf-id': 'request-id' } }));
   expect(await planCloudDomain(ctx, input, saved, observe)).toMatchObject({ customDomain: { status: 'serving' } });
+});
+
+it('uses each native observation once per plan and checks the health path of the selected service', async () => {
+  const input = params('aws');
+  const env = input.spec.environments.site!;
+  Object.assign(env, { domain: 'example.org', domainService: 'web', domains: [
+    { domain: 'www.example.org', dns: env.dns }, { domain: 'api.example.org', service: 'backend', dns: env.dns },
+  ], services: { web: { workloadKind: 'web', healthCheckPath: '/web' }, backend: { workloadKind: 'web', healthCheckPath: '/api' } } });
+  const names = ['example.org', 'www.example.org', 'api.example.org'];
+  const observations = Object.fromEntries(names.map(name => [name, { identity: name, serving: true, records: [{ ...records[0], name }] }]));
+  const fresh = vi.fn();
+  const get = vi.spyOn(network, 'fetchWithRetry').mockImplementation(async url =>
+    new Response('site', { status: String(url).includes('www.') ? 503 : 200 }));
+  vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ ready: true, actions: [] });
+  expect(await planCloudDomain(ctx, input, { ...saved, domainObservations: observations }, fresh)).toMatchObject({
+    customDomains: names.map(name => ({ name, status: name.startsWith('www') ? 'pending' : 'serving' })),
+  });
+  expect(fresh).not.toHaveBeenCalled();
+  expect(get.mock.calls.map(([url]) => String(url))).toEqual(['https://example.org/web', 'https://www.example.org/web', 'https://api.example.org/api']);
 });

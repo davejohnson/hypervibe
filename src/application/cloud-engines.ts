@@ -27,7 +27,7 @@ export interface EngineReleaseParams {
   /** Immutable application commit verified at the production command boundary. */
   reviewedCommit?: string;
 }
-export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[]; suggestedDns?: DnsSpec };
+export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[]; suggestedDns?: DnsSpec; suggestedDnsHostname?: string };
 export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string };
 export type EngineReleaseOutcome =
   | { results: EngineReleaseResult[]; applyRunId: string; source?: { kind: string; revision: string; commitSha?: string; uncommittedChangesExcluded?: boolean } }
@@ -94,7 +94,7 @@ export interface CloudEngine {
   readSpend?(context: SpendContext): Promise<BillingReport>;
   projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
-  observeDomain?(ctx: CommandContext, params: EnginePlanParams): Promise<import('./cloud-domain.js').CloudDomainObservation>;
+  observeDomain?(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<import('./cloud-domain.js').CloudDomainObservation>;
   planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
   openBucketArchive?(ctx: CommandContext, project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<DailyBucketArchive | undefined>;
@@ -191,7 +191,7 @@ const aws: CloudEngine = {
     if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
     return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
   },
-  observeDomain: async (ctx, params) => (await import('./aws-engine-domain.js')).observeAwsEngineDomain(ctx, params),
+  observeDomain: async (ctx, params, domain) => (await import('./aws-engine-domain.js')).observeAwsEngineDomain(ctx, params, domain),
   planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
     ?? (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
   removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./aws-setup-removal.js')).runAwsSetupRemoval({ project, awsAccountId: cloudProjectId, previewId, confirm }) }),
@@ -220,7 +220,7 @@ const azure: CloudEngine = {
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/azure/azure-ci-release.js')).createAzureCiReleaseTarget(binding, context, spec),
   projectManagement: async (...args) => (await import('./azure-project-management.js')).prepareAzureProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureInfrastructureEngine(ctx, params),
-  observeDomain: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).observeAzureEngineDomain(ctx, params),
+  observeDomain: async (ctx, params, domain) => (await import('./infrastructure-engine-azure.js')).observeAzureEngineDomain(ctx, params, domain),
   planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
     ?? (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
   apply: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).applyAzureInfrastructureEngine(ctx, params),

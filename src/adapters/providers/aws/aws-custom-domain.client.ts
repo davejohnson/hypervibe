@@ -1,10 +1,11 @@
+import { awsDomainResource } from '../../../domain/services/aws-domain-resource.js';
 import { ACMClient, DescribeCertificateCommand, ListCertificatesCommand, ListTagsForCertificateCommand, type CertificateDetail } from '@aws-sdk/client-acm';
 import { CloudFrontClient, GetDistributionCommand, ListDistributionsCommand, ListTagsForResourceCommand, type Distribution } from '@aws-sdk/client-cloudfront';
 import { cloudFrontAliasZoneId } from '../../../domain/ports/dns.port.js';
 import type { AwsAccess } from './aws-engine.client.js';
 import { AWS_DOMAIN_CACHE_POLICY, AWS_DOMAIN_METHODS, AWS_DOMAIN_ORIGIN_POLICY } from './tofu/aws-custom-domain.config.js';
 
-export interface AwsDomainScope { accountId: string; environmentId: string; region: string; domain: string; serviceName: string }
+export interface AwsDomainScope { accountId: string; environmentId: string; region: string; domain: string; serviceName: string; additional?: true }
 export interface AwsDomainState { certificateArn?: string; distributionArn?: string; serviceArn?: string }
 export class AwsDomainEvidenceError extends Error {}
 const fail = (message: string): never => { throw new AwsDomainEvidenceError(message); };
@@ -29,7 +30,9 @@ export function projectAwsDomainState(document: unknown, scope: AwsDomainScope, 
     }
     return row.values;
   }
-  const certificate = resource('aws_acm_certificate.site'), distribution = resource('aws_cloudfront_distribution.site'), service = resource(serviceAddress);
+  const certificate = resource(awsDomainResource(scope.domain, scope.additional, 'certificate').address);
+  const distribution = resource(awsDomainResource(scope.domain, scope.additional, 'distribution').address);
+  const service = resource(serviceAddress);
   const owns = (value: Record<string, unknown>) => hasScope((value.tags_all ?? {}) as Record<string, unknown>, scope);
   if (certificate && (!owns(certificate) || certificate.domain_name !== scope.domain || typeof certificate.arn !== 'string'
     || !new RegExp('^arn:aws:acm:us-east-1:' + scope.accountId + ':certificate/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$').test(certificate.arn))) {
@@ -83,29 +86,35 @@ export function awsEdgeRoute(edge: Distribution | undefined, state: AwsDomainSta
   return edge.Status === 'Deployed' ? edge.DomainName : undefined;
 }
 
-/** Missing state cannot establish that AWS has no existing hostname enrollment. Never adopt by name. */
-async function requireNoUnboundCertificate(acm: ACMClient, scope: AwsDomainScope, signal: AbortSignal) {
+/** Read-only inventories live for one planning or apply attempt in one AWS account. */
+export interface AwsDomainInventory {
+  certificates?: Map<string, string[]>;
+  aliases?: Set<string>;
+}
+
+async function listCertificates(acm: ACMClient, accountId: string, signal: AbortSignal) {
+  const byDomain = new Map<string, string[]>();
   let next: string | undefined;
   for (let page = 0; page < 100; page++) {
     const result = await acm.send(new ListCertificatesCommand({ NextToken: next, MaxItems: 1000, Includes: { keyTypes: ['RSA_2048'] } }), { abortSignal: signal });
     const certificates = result.CertificateSummaryList ?? fail('AWS returned an incomplete certificate inventory.');
-    if (certificates.some(cert => !cert.DomainName || !cert.CertificateArn?.startsWith('arn:aws:acm:us-east-1:' + scope.accountId + ':certificate/'))) {
-      throw new AwsDomainEvidenceError('AWS returned incomplete certificate identities for this account.');
-    }
-    for (const cert of certificates.filter(row => normalized(row.DomainName) === scope.domain)) {
-      if (!cert.CertificateArn) throw new AwsDomainEvidenceError('AWS returned an unidentified certificate for this hostname.');
-      const tags = (await acm.send(new ListTagsForCertificateCommand({ CertificateArn: cert.CertificateArn }), { abortSignal: signal })).Tags;
-      if (!Array.isArray(tags) || tagMap(tags)['hv-environment'] === scope.environmentId.toLowerCase()) {
-        throw new AwsDomainEvidenceError('There is an AWS certificate for this environment without its saved ownership. Recover the original state before requesting another.');
+    for (const cert of certificates) {
+      const domain = normalized(cert.DomainName);
+      if (!domain || !cert.CertificateArn?.startsWith('arn:aws:acm:us-east-1:' + accountId + ':certificate/')) {
+        throw new AwsDomainEvidenceError('AWS returned incomplete certificate identities for this account.');
       }
+      const arns = byDomain.get(domain) ?? [];
+      arns.push(cert.CertificateArn);
+      byDomain.set(domain, arns);
     }
-    if (!result.NextToken) return;
+    if (!result.NextToken) return byDomain;
     next = result.NextToken;
   }
   throw new AwsDomainEvidenceError('AWS certificate inventory exceeded the review limit.');
 }
 
-async function requireNoUnboundRoute(edge: CloudFrontClient, domain: string, signal: AbortSignal) {
+async function listAliases(edge: CloudFrontClient, signal: AbortSignal) {
+  const aliases = new Set<string>();
   let marker: string | undefined;
   let inspected = 0;
   let declared = 0;
@@ -114,27 +123,38 @@ async function requireNoUnboundRoute(edge: CloudFrontClient, domain: string, sig
     if (!list || typeof list.IsTruncated !== 'boolean' || !Number.isSafeInteger(list.Quantity) || list.Quantity! < (list.Items ?? []).length || (list.IsTruncated && (!list.NextMarker || list.NextMarker === marker))) {
       throw new AwsDomainEvidenceError('AWS returned an incomplete CloudFront hostname inventory.');
     }
-    if ((list.Items ?? []).some(item => !item.Aliases || (item.Aliases.Items ?? []).length !== item.Aliases.Quantity ||
-      item.Aliases.Items?.some(alias => normalized(alias) === domain))) throw new AwsDomainEvidenceError('CloudFront already has a claim on this hostname or could not verify its absence. Preserve the existing route.');
+    for (const item of list.Items ?? []) {
+      if (!item.Aliases || item.Aliases.Quantity !== (item.Aliases.Items ?? []).length) throw new AwsDomainEvidenceError('AWS returned an incomplete CloudFront hostname inventory.');
+      for (const alias of item.Aliases.Items ?? []) aliases.add(normalized(alias)!);
+    }
     inspected += (list.Items ?? []).length;
     declared = Math.max(declared, list.Quantity!);
     if (!list.IsTruncated) {
       if (inspected < declared) throw new AwsDomainEvidenceError('AWS returned an incomplete CloudFront hostname inventory.');
-      return;
+      return aliases;
     }
     marker = list.NextMarker;
   }
   throw new AwsDomainEvidenceError('CloudFront hostname inventory exceeded the review limit.');
 }
 
-export async function readAwsDomain(access: AwsAccess, scope: AwsDomainScope, state: AwsDomainState, origin?: string, retiring = false): Promise<{ issued: boolean; verification?: {name: string; value: string}; delivery?: string }> {
+export async function readAwsDomain(access: AwsAccess, scope: AwsDomainScope, state: AwsDomainState, origin?: string, retiring = false, inventory: AwsDomainInventory = {}): Promise<{ issued: boolean; verification?: {name: string; value: string}; delivery?: string }> {
   const acm = new ACMClient({ ...access, region: 'us-east-1', maxAttempts: 2 });
   const edge = new CloudFrontClient({ ...access, region: 'us-east-1', maxAttempts: 2 });
   const options = { abortSignal: AbortSignal.timeout(30_000) };
   try {
-    if (!state.distributionArn) await requireNoUnboundRoute(edge, scope.domain, options.abortSignal);
+    if (!state.distributionArn) {
+      inventory.aliases ??= await listAliases(edge, options.abortSignal);
+      if (inventory.aliases.has(scope.domain)) throw new AwsDomainEvidenceError('CloudFront already has a claim on this hostname. Preserve the existing route.');
+    }
     if (!state.certificateArn) {
-      await requireNoUnboundCertificate(acm, scope, options.abortSignal);
+      inventory.certificates ??= await listCertificates(acm, scope.accountId, options.abortSignal);
+      for (const arn of inventory.certificates.get(scope.domain) ?? []) {
+        const { Tags } = await acm.send(new ListTagsForCertificateCommand({ CertificateArn: arn }), options);
+        if (!Array.isArray(Tags) || tagMap(Tags)['hv-environment'] === scope.environmentId.toLowerCase()) {
+          throw new AwsDomainEvidenceError('There is an AWS certificate for this environment without its saved ownership. Recover the original state before requesting another.');
+        }
+      }
       return { issued: false };
     }
     const [certificate, certificateTags] = await Promise.all([

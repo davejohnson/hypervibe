@@ -1,6 +1,6 @@
 import { cloudDomainProblem } from './cloud-domain.js';
-import { applyAzureDomain, planAzureDomain, type AzureDomainReview } from './azure-domain.js';
-import type { AzureDomainScope } from '../adapters/providers/azure/tofu/azure-domain.config.js';
+import { applyAzureDomain, azureDomainBindings, planAzureDomain, type AzureDomainBinding, type AzureDomainReview } from './azure-domain.js';
+import type { CloudDomainObservation } from './cloud-domain.js';
 export { observeAzureEngineDomain } from './azure-domain.js';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
@@ -81,7 +81,8 @@ export function isAzureEngineEnvironment(spec: ProjectSpec, environmentName: str
 }
 
 export interface AzureEngineBinding {
-  domain?: { scope: AzureDomainScope; certificateCreatedAt?: string };
+  domain?: AzureDomainBinding;
+  domains?: Record<string, AzureDomainBinding>;
   databasePlacement?: 'app' | 'dedicated';
   database?: import('../domain/services/engine-database-access.service.js').AzureDatabaseBinding;
   kind?: 'opentofu';
@@ -706,7 +707,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
 
   const engine = await engineFor();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
-  const domainPlan = await planAzureDomain(context, params, engine);
+  const domainObservations: Record<string, CloudDomainObservation> = {};
+  const domainPlan = await planAzureDomain(context, params, engine, false, domainObservations);
   if (domainPlan) return domainPlan;
   // 1. Resources owned by the project, including the private DNS zone for either database placement.
   const sharedPlanId = crypto.randomUUID();
@@ -782,8 +784,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
     if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
   }
-  const domainOwner = azureBinding(context.environment).domain?.scope;
-  if (domainOwner && planned.actions.some(action => action.id === 'service:' + domainOwner.service && ['replace', 'destroy', 'create'].includes(action.type)))
+  const domainOwners = azureDomainBindings(azureBinding(context.environment));
+  if (domainOwners.some(({ scope }) => planned.actions.some(action => action.id === 'service:' + scope.service && ['replace', 'destroy', 'create'].includes(action.type))))
     return { blocked: ['Retire the Azure hostname through a reviewed DNS and hosting plan before replacing its original Container App.'] };
   const imageBlocker = await azureWorkloadImageBlocker(ctx, context, spec, planned.actions);
   if (imageBlocker) return { blocked: [imageBlocker] };
@@ -808,7 +810,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(Object.keys(input.secretServices ?? {}).length ? [`Limited secrets (${Object.entries(input.secretServices!).map(([key, services]) => `${key}: ${services.join(', ') || 'no service'}`).join('; ')}): each named service runs as its own identity, and the shared runtime identity is given no role on them. Hypervibe checked the shared identity's built-in role assignments in Azure and found none that reaches them; custom roles and roles held through a group are not checked. A value that other services held before this apply stays known to them; rotate it afterwards.`] : []),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
-  return recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
+  const recorded = recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
+  return actions.every(action => action.type === 'noop') && Object.keys(domainObservations).length ? { ...recorded, domainObservations } : recorded;
 }
 
 /**
@@ -1082,8 +1085,8 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     },
     segmentHandler: async (segment, members) => {
       const fresh = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-      const holder = azureBinding(fresh).domain?.scope;
-      if (holder && (reviewed.teardown || members.some(a => a.id === 'service:' + holder.service && ['create', 'destroy', 'replace'].includes(a.type)))) {
+      const owners = azureDomainBindings(azureBinding(fresh));
+      if (owners.some(({ scope }) => reviewed.teardown || members.some(a => a.id === 'service:' + scope.service && ['create', 'destroy', 'replace'].includes(a.type)))) {
         return { outcomes: {}, diagnostics: ['The Container App still holds an Azure hostname. Review its DNS and native retirement before replacing or deleting the app.'] };
       }
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];

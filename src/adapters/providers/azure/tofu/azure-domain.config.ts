@@ -11,6 +11,7 @@ export interface AzureDomainScope {
   owner: string;
   validation: 'HTTP' | 'CNAME';
 }
+export interface AzureHostnameBinding { name: string; bindingType: 'Disabled' | 'SniEnabled'; certificateId?: string | null }
 export const AZURE_HOSTNAME = 'azurerm_container_app_custom_domain.hostname';
 export const AZURE_CERTIFICATE = 'azurerm_container_app_environment_managed_certificate.tls';
 export const AZURE_SNI = 'azapi_resource_action.bind';
@@ -43,7 +44,7 @@ export const azureDomainBackend = {
 };
 
 export function azureDomainConfiguration(scope: AzureDomainScope, connection: { subscriptionId: string; tenantId: string },
-  desired: { hostname: boolean; certificate: boolean; bind: boolean }): EngineConfiguration {
+  desired: { hostname: boolean; certificate: boolean; bind: boolean }, siblings: readonly AzureHostnameBinding[] = []): EngineConfiguration {
   const resource: Record<string, unknown> = {};
   const name = scope.domain;
   if (desired.hostname) resource.azurerm_container_app_custom_domain = { hostname: {
@@ -56,10 +57,12 @@ export function azureDomainConfiguration(scope: AzureDomainScope, connection: { 
   } };
   if (desired.bind) resource.azapi_resource_action = { bind: {
     type: 'Microsoft.App/containerApps@2025-01-01', resource_id: scope.appId, method: 'PATCH',
-    body: { properties: { configuration: { ingress: { customDomains: [
+    body: { properties: { configuration: { ingress: { customDomains: [...siblings,
       { name, bindingType: 'SniEnabled', certificateId: '${azurerm_container_app_environment_managed_certificate.tls.id}' },
     ] } } } },
     response_export_values: [], depends_on: [AZURE_HOSTNAME],
+    // Invoke this action once. A sibling added later must never replay an old array.
+    lifecycle: [{ ignore_changes: ['body'] }],
   } };
   return { files: { 'provider.tf.json': { provider: {
     azurerm: [{ subscription_id: connection.subscriptionId, tenant_id: connection.tenantId, resource_provider_registrations: 'none', features: [{}] }],

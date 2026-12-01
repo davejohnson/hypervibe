@@ -1727,8 +1727,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   ]).optional(),
   cache: cacheSpecSchema.optional(),
   domain: z.string().min(1).optional(),
-  /** Additional Cloud Run hostnames on the same public service, each with its own DNS authority. */
-  domains: z.array(z.object({ domain: dnsHostnameSchema, dns: dnsSpecSchema }).strict()).optional(),
+  /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
+  domainService: z.string().trim().min(1).optional(),
+  domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
   /** Whether Cloudflare proxies the custom-domain traffic record. Disable temporarily when origin certificate validation is stuck. */
@@ -1799,13 +1800,25 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['database', 'automatedBackups'],
       message: 'Automated database backups require the native PostgreSQL database on Google Cloud, AWS or Azure.' });
   }
+  const validateRouteService = (service: string | undefined, path: (number | string)[]) => {
+    if (!service) return;
+    const target = Object.hasOwn(environment.services, service) && environment.services[service];
+    if (!target || target.workloadKind !== 'web' || target.public === false) ctx.addIssue({ code: 'custom', path,
+      message: 'Select a declared public web service for this hostname.' });
+  };
+  if (environment.domainService) {
+    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider) || !environment.domain) ctx.addIssue({ code: 'custom', path: ['domainService'],
+      message: 'A primary hostname service requires a domain on Google Cloud, AWS or Azure.' });
+    validateRouteService(environment.domainService, ['domainService']);
+  }
   if (environment.domains?.length) {
-    if (environment.hosting.provider !== 'cloudrun') ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['domains'],
-      message: 'Multiple custom domains are currently supported on Google Cloud Run.' });
+    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) ctx.addIssue({ code: 'custom', path: ['domains'],
+      message: 'Multiple custom hostnames require Google Cloud, AWS or Azure hosting.' });
     const seen = new Set([environment.domain?.trim().toLowerCase().replace(/\.$/, '')]);
     for (const [index, item] of environment.domains.entries()) {
-      if (seen.has(item.domain) || !dnsHostnameBelongsToZone(item.domain, item.dns.zone.name) || item.dns.policy?.proxy === 'on') {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['domains', index], message: 'Each extra hostname must be unique and use its own DNS-only zone selection.' });
+      validateRouteService(item.service, ['domains', index, 'service']);
+      if (seen.has(item.domain) || (item.dns && !dnsHostnameBelongsToZone(item.domain, item.dns.zone.name)) || item.dns?.policy?.proxy === 'on') {
+        ctx.addIssue({ code: 'custom', path: ['domains', index], message: 'Each extra hostname must be unique and use a DNS-only zone that contains it.' });
       }
       seen.add(item.domain);
     }
