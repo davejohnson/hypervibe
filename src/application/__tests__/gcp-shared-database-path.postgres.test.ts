@@ -501,6 +501,14 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     });
     const verify = vi.spyOn(access, 'verifyDatabaseHostAccess').mockResolvedValue(undefined);
     try {
+      const removingProject = await plan(spec, child.name);
+      ctx.repos.projects.updatePolicies(project.id, current => ({ ...current.policies, gcpProjectRemovals: {
+        [identity.gcpProjectId]: { stage: 'requested', requestId: 'concurrent-deletion', projectNumber: '4242' },
+      } }));
+      expect((await apply(removingProject)).success).toBe(false);
+      expect(applyAccess).not.toHaveBeenCalled();
+      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).not.toHaveProperty('databaseHost');
+      ctx.repos.projects.updatePolicies(project.id, current => ({ ...current.policies, gcpProjectRemovals: {} }));
       const interrupted = await plan(spec, child.name);
       expect((await apply(interrupted)).success).toBe(false);
       expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toMatchObject({ databaseHost: receipt });

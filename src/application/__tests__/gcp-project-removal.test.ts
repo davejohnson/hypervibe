@@ -82,7 +82,8 @@ describe('removing a Google project Hypervibe created', () => {
     expect(done).toMatchObject({ success: true, mode: 'confirm', removedConnections: ['cloudrun (o/r)', 'cloudrun (o/second-app)', 'cloudsql (o/r)'] });
     expect(cloud.calls.filter((call) => call.startsWith('DELETE'))).toEqual(['DELETE cloudresourcemanager.googleapis.com']);
     expect(connections.map((entry) => entry.id)).toEqual(['c3']);
-    expect(policies.value).toEqual({ cloudPreparation: {}, gcpProjectPreparations: { 'another-project': { gcpProjectId: 'another-project' } } });
+    expect(policies.value).toEqual({ cloudPreparation: {}, gcpProjectPreparations: { 'another-project': { gcpProjectId: 'another-project' } },
+      gcpProjectRemovals: { [GCP]: { stage: 'removed', projectNumber: '4242', requestId: preview.previewId } } });
     const parent = path.dirname(engineStatePaths({ provider: 'gcp', projectId: 'p1', environmentId: GCP, partition: 'project-shared' }, dataDir).root);
     expect(fs.readdirSync(parent)).toEqual([`project-shared.removed-${now}`]);
     expect(audits.map((entry) => entry.action)).toContain('gcp.project.removed');
@@ -158,6 +159,24 @@ describe('removing a Google project Hypervibe created', () => {
     cloud.state = 'ACTIVE';
     delete engine.databaseHost;
     expect(await run(cloud)).toMatchObject({ success: true, mode: 'preview' });
+  });
+
+  it.each(['inventory', 'confirmation'])('preserves attachments that appear during removal %s', async stage => {
+    const cloud = google();
+    const preview = await run(cloud);
+    const attach = () => environments.push({ name: 'staging', platformBindings: { projectId: GCP, engine: {
+      databaseHost: { consumerProjectId: GCP, identity: { gcpProjectId: 'owner-project' } },
+    } } });
+    if (stage === 'inventory') cloud.lists['storage.googleapis.com'] = () => { attach(); return json(200, {}); };
+    else {
+      cloud.deleteAnswer = () => json(200, {});
+      cloud.onWait = () => { attach(); cloud.state = 'DELETE_REQUESTED'; };
+    }
+    const result = await run(cloud, { previewId: preview.previewId, confirm: true });
+    expect(result).toMatchObject({ success: false, found: ['environment demo/staging'] });
+    expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(stage === 'inventory' ? 0 : 1);
+    expect(connections).toHaveLength(4);
+    if (stage === 'confirmation') expect(result.error).toMatch(/scheduled.*retained/i);
   });
 
   it('preserves a retained backup when the Storage API is off after the app was torn down', async () => {
@@ -261,6 +280,12 @@ describe('removing a Google project Hypervibe created', () => {
     const preview = await run(cloud);
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
     expect(connections).toHaveLength(4);
+    expect(policies.value.gcpProjectRemovals).toEqual({ [GCP]: { stage: 'requested', requestId: preview.previewId, projectNumber: '4242' } });
+    // A rejected retry cannot establish the outcome of the first accepted call.
+    cloud.deleteAnswer = () => json(403);
+    const retry = await run(cloud);
+    expect(await run(cloud, { previewId: retry.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
+    expect(policies.value.gcpProjectRemovals).toEqual({ [GCP]: { stage: 'requested', requestId: preview.previewId, projectNumber: '4242' } });
   });
 
   it('reports a refused deletion as unchanged and keeps its access', async () => {
@@ -268,6 +293,7 @@ describe('removing a Google project Hypervibe created', () => {
     const preview = await run(cloud);
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, error: expect.stringContaining('unchanged') });
     expect(connections).toHaveLength(4);
+    expect(policies.value.gcpProjectRemovals).toEqual({});
     // A preview is used once.
     cloud.deleteAnswer = undefined;
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, status: 'blocked' });

@@ -67,6 +67,9 @@ export function findSharedServer(servers: SeenServer[], scope: SharedServerScope
   const wanted = sharedServerLabels(scope);
   const ours = servers.filter((server) => server.region === scope.region && server.labels['managed-by'] === 'hypervibe' && server.labels[SHARED_SERVER_LABEL] === wanted[SHARED_SERVER_LABEL]);
   if (ours.length > 1) return { state: 'unclear', reason: `More than one shared database server for this app exists in ${scope.region} (${ours.map((server) => server.instanceName).sort().join(', ')}). Hypervibe will not choose between them.` };
+  if (ours[0] && Object.hasOwn(ours[0].labels, 'hv-environment')) {
+    return { state: 'unclear', reason: `Hypervibe could not confirm the owner of ${ours[0].instanceName}. Google labels it for both this app and an individual environment.` };
+  }
   return ours[0] ? { state: 'present', server: ours[0] } : { state: 'absent' };
 }
 

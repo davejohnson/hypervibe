@@ -4,14 +4,14 @@ import { z } from 'zod';
 import { gcpBootstrapServiceAccountEmail } from '../gcp-identities.js';
 import { ciReleaseIdentity } from './gcp-ci.backend.js';
 import type { EngineConfiguration, EngineStateIdentity } from '../../../../domain/ports/infrastructure-engine.port.js';
-import type { GcpDatabaseHostEnvironment } from './gcp-database-connection.js';
+import type { GcpDatabaseHost } from '../../../../domain/services/gcp-database-location.js';
 
 export interface DatabaseHostAccessTarget {
   projectId: string;
   environmentId: string;
   consumerProjectId: string;
   region: string;
-  hostEnvironment: GcpDatabaseHostEnvironment;
+  hostEnvironment: GcpDatabaseHost;
   runtimeServiceAccountEmail: string;
   clientAccounts: string[];
   onDemand: boolean;

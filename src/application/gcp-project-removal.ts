@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { getDb } from '../adapters/db/sqlite.adapter.js';
+import type { HostReceipt } from './gcp-database-host.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
@@ -73,6 +76,35 @@ function recordedEnvironments(gcpProjectId: string, onlyOutstandingHostAccess: b
       return database?.gcpProjectId === gcpProjectId || bindings.projectId === gcpProjectId
         && (holds(bindings.services) || ['database', 'cache', 'storage', 'queues', 'secrets', 'releaseJob'].some((key) => typeof engine[key] === 'string' ? Boolean(engine[key]) : holds(engine[key])));
     }).map((environment) => `${project.name}/${environment.name}`));
+}
+
+/** A confirmed removal holds both projects out of new attachments. After deletion only a verified restoration can use the project. */
+export async function claimDatabaseHostReceipt(environmentId: string, receipt: HostReceipt, tokens: { consumerToken: string; hostToken: string }): Promise<boolean> {
+  const targets = new Map([[receipt.consumerProjectId, tokens.consumerToken], [receipt.identity.gcpProjectId, tokens.hostToken]]);
+  const removalRecords = () => projectRepo.findAll().flatMap(project => [...targets.keys()].flatMap(target => {
+    const removals = asRecord(project.policies.gcpProjectRemovals);
+    return Object.hasOwn(removals, target) ? [{ target, source: project.id, record: asRecord(removals[target]) }] : [];
+  }));
+  const checked = removalRecords();
+  for (const item of checked) {
+    const saved = item.record;
+    if (saved.stage !== 'removed') return false;
+    const live = await readGcpProjectLifecycle(fetch, targets.get(item.target)!, item.target);
+    if (live.state !== 'active' || live.projectNumber !== saved.projectNumber) return false;
+  }
+  // The remover takes this same SQLite write lock to verify dependencies and reserve its Google request.
+  const claimed = getDb().transaction(() => {
+    if (!isDeepStrictEqual(checked, removalRecords())) return false;
+    const environment = environmentRepo.findById(environmentId);
+    if (!environment || environment.platformBindings.projectId !== receipt.consumerProjectId) return false;
+    const engine = asRecord(environment.platformBindings.engine);
+    if (engine.databaseHost) return isDeepStrictEqual(engine.databaseHost, receipt);
+    return environmentRepo.replacePlatformBindingsIfUnchanged(environment, {
+      ...environment.platformBindings, engine: { ...engine, kind: 'opentofu', databaseHost: receipt },
+    });
+  }).immediate();
+  if (claimed) environmentRepo.syncRepoBindingsForId(environmentId);
+  return claimed;
 }
 
 /** After Google accepts the deletion: the keys, the setup record and the saved state for the project are of no further use. */
@@ -153,7 +185,27 @@ export async function runGcpProjectRemoval(
   if (observed.state === 'unknown') return blocked(observed.reason);
   if (created.created && observed.projectNumber !== created.projectNumber) return blocked(`Google project ${gcpProjectId} is not the one Hypervibe created (its project number differs).`);
   const projectNumber = observed.projectNumber;
+  const dependencyBlocker = (names: string[], deleting: boolean) => blocked(deleting
+    ? `Google has already scheduled project ${gcpProjectId} for deletion. Hypervibe retained its credentials because ${names.join(', ')} still depend on it. Restore the project before completing their teardown.`
+    : `These environments still depend on ${gcpProjectId}: ${names.join(', ')}. Finish their teardown first (hv_plan scope="teardown").`,
+    { found: names.map(name => `environment ${name}`) });
+  const recordDecision = (stage: 'requested' | 'removed'): string[] => {
+    let dependants: string[] = [];
+    projectRepo.updatePolicies(params.project.id, current => {
+      dependants = recordedEnvironments(gcpProjectId, stage === 'removed');
+      if (dependants.length) return current.policies;
+      const previous = asRecord(asRecord(current.policies.gcpProjectRemovals)[gcpProjectId]);
+      // A second confirmation cannot release an earlier request whose outcome is still unknown.
+      if (stage === 'requested' && previous.stage === 'requested') return current.policies;
+      return { ...current.policies, gcpProjectRemovals: { ...asRecord(current.policies.gcpProjectRemovals),
+        [gcpProjectId]: { projectNumber, requestId: params.previewId, stage },
+      } };
+    });
+    return dependants;
+  };
   const finish = (): GcpProjectRemovalResult => {
+    const dependencies = recordDecision('removed');
+    if (dependencies.length) return dependencyBlocker(dependencies, true);
     const removedConnections = forgetProject(params.project, gcpProjectId, dataDir, deps.now());
     auditRepo.create({ action: 'gcp.project.removed', resourceType: 'project', resourceId: params.project.id, details: { gcpProjectId, projectNumber, removedConnections } });
     return { success: true, mode, gcpProjectId, projectNumber, removedConnections,
@@ -168,8 +220,7 @@ export async function runGcpProjectRemoval(
     return matches;
   };
   const environments = recordedEnvironments(gcpProjectId, observed.state === 'deleting');
-  if (environments.length) return blocked(`These environments still depend on ${gcpProjectId}: ${environments.join(', ')}. Finish their teardown first (hv_plan scope="teardown").`,
-    { found: environments.map((name) => `environment ${name}`) });
+  if (environments.length) return dependencyBlocker(environments, observed.state === 'deleting');
   // A deletion that Google already accepted (an earlier confirm whose answer was lost, or one made in the console) only needs the local records cleared.
   if (observed.state === 'deleting') {
     if (mode === 'confirm') return reviewed() ? finish() : blocked(stale);
@@ -205,6 +256,8 @@ export async function runGcpProjectRemoval(
   }
 
   if (!reviewed()) return blocked(stale);
+  const dependencies = recordDecision('requested');
+  if (dependencies.length) return dependencyBlocker(dependencies, false);
   const status = await requestGcpProjectDeletion(deps.fetch, token, gcpProjectId);
   // Google answers the delete before the project shows as deleting, so an accepted or lost request is read again for a minute.
   const accepted = status === undefined || (status >= 200 && status < 300);
@@ -214,7 +267,18 @@ export async function runGcpProjectRemoval(
     after = await readGcpProjectLifecycle(deps.fetch, token, gcpProjectId);
   }
   if (after.state === 'deleting' && after.projectNumber === projectNumber) return finish();
-  if (after.state === 'active' && !accepted) return { success: false, mode, gcpProjectId, projectNumber, error: `Google did not delete project ${gcpProjectId}${status ? ` (HTTP ${status})` : ''}. It is unchanged. Preview the removal again.` };
+  if (after.state === 'active' && !accepted) {
+    // Only a confirmed refusal on this same request permits new attachments again.
+    let released = false;
+    projectRepo.updatePolicies(params.project.id, current => {
+      const removals = { ...asRecord(current.policies.gcpProjectRemovals) };
+      if (asRecord(removals[gcpProjectId]).requestId !== params.previewId) return current.policies;
+      delete removals[gcpProjectId];
+      released = true;
+      return { ...current.policies, gcpProjectRemovals: removals };
+    });
+    if (released) return { success: false, mode, gcpProjectId, projectNumber, error: `Google did not delete project ${gcpProjectId}${status ? ` (HTTP ${status})` : ''}. It is unchanged. Preview the removal again.` };
+  }
   return { success: false, mode, status: 'pending', gcpProjectId, projectNumber,
     error: `Hypervibe asked Google to delete project ${gcpProjectId} but could not confirm the result. Preview the removal again to see whether it was deleted.` };
 
