@@ -557,6 +557,17 @@ export function matchesLocalReleaseExport(root: string, project: string, environ
   return readExistingBindingsFile(file) === JSON.stringify(original, null, 2) + '\n';
 }
 
+/**
+ * The HEAD commit when the working file is exactly what HEAD holds. A local write that leaves the file like that
+ * published nothing new, so this device still agrees with HEAD and has nothing waiting to appear in Git.
+ */
+export function unchangedBindingExport(file: string): string | null {
+  try {
+    const raw = readExistingBindingsFile(file);
+    return raw === null ? null : bindingSourceCommit({ path: file, document: parseDocument(parseBindingsJson(raw, file), file) });
+  } catch { return null; }
+}
+
 /** A local provider write must appear in Git after this checkout before another device can replace it. */
 export function pendingBindingExport(file: string): string | null {
   const root = path.dirname(path.dirname(file));
