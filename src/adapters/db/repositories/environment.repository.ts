@@ -6,7 +6,7 @@ import { projectStateBindingSchema } from '../../../domain/spec/project-engine-s
 import { platformBindingsColumnSchema } from '../column.schemas.js';
 import type { Environment, CreateEnvironmentInput } from '../../../domain/entities/environment.entity.js';
 import { ProjectRepository } from './project.repository.js';
-import { pendingBindingExport, writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindings-file.js';
+import { pendingBindingExport, unchangedBindingExport, writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindings-file.js';
 import { ComponentRepository } from './component.repository.js';
 
 export class EnvironmentRepository {
@@ -146,7 +146,7 @@ export class EnvironmentRepository {
       const file = writeRepoBindingsForEnvironment(project, environment, undefined,
         () => new ComponentRepository().findByEnvironmentId(environment.id));
       if (file && !this.bindingSource(environment.id)) {
-        const receipt = pendingBindingExport(file);
+        const receipt = unchangedBindingExport(file) ?? pendingBindingExport(file);
         if (receipt) getDb().transaction(() => {
           if (!this.bindingSource(environment.id) && isDeepStrictEqual(this.findById(environment.id)?.platformBindings, environment.platformBindings))
             this.rememberBindingSource(environment.id, receipt);

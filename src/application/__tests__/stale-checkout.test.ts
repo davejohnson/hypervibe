@@ -355,6 +355,38 @@ describe('repository setup and recorded provider bindings', () => {
     expect(ctx.repos.environments.findById(env.id)!.platformBindings.azure).toMatchObject({ imageCommit: 'c'.repeat(40) });
   });
 
+  it('takes a teammate\'s published change after this device made a write that published nothing', () => {
+    const { current, stale } = repositories(0);
+    for (const checkout of [current, stale]) git(checkout, 'remote', 'set-url', 'origin', 'file://mirror' + path.join(base, 'remote.git'));
+    const spec = { version: 1, project: 'app', environments: { staging: { hosting: { provider: 'aws' }, services: { web: {} } } } };
+    writeFileSync(path.join(current, '.hypervibe/spec.json'), JSON.stringify(spec));
+    git(current, 'commit', '-qam', 'Configure AWS'); git(current, 'push', '-q');
+    const first = { provider: 'aws', projectId: 'account', environmentId: 'region', services: { web: { serviceId: 'one' } }, aws: { kind: 'opentofu' } };
+    writeFileSync(path.join(current, bindingsFile), JSON.stringify({ version: 1, project: 'app', environments: { staging: { platformBindings: first } } }, null, 2) + '\n');
+    git(current, 'add', bindingsFile); git(current, 'commit', '-qm', 'Bind application'); git(current, 'push', '-q');
+    const open = (checkout: string, database: string) => {
+      process.chdir(checkout);
+      SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(base, database)).migrate();
+      const ctx = createCommandContext();
+      const project = ctx.resolveProjectOrThrow({ project: 'app' });
+      new SpecStore().get(project);
+      return { ctx, env: ctx.repos.environments.findByProjectAndName(project.id, 'staging')! };
+    };
+    // This device records something that is never written to the repository, so the committed file does not change.
+    const mine = open(current, 'first.db');
+    mine.ctx.repos.environments.updatePlatformBindings(mine.env.id, { delegatedEnvBindings: { noted: 'locally' } });
+    expect(git(current, 'status', '--porcelain')).toBe('');
+    // A teammate applies an infrastructure change and publishes it.
+    git(stale, 'pull', '-q');
+    const theirs = open(stale, 'second.db');
+    theirs.ctx.repos.environments.updatePlatformBindings(theirs.env.id, { services: { web: { serviceId: 'two' } } });
+    git(stale, 'commit', '-qam', 'Publish the replaced service'); git(stale, 'push', '-q');
+    // Pulling it must not lock this device out, and must not cost it its own release record.
+    git(current, 'pull', '-q');
+    const after = open(current, 'first.db');
+    expect(after.env.platformBindings).toMatchObject({ services: { web: { serviceId: 'two' } }, delegatedEnvBindings: { noted: 'locally' } });
+  });
+
   it('keeps an unpublished release on the same workload when another checkout still contains a published image', () => {
     const { current, stale } = repositories(0);
     for (const checkout of [current, stale]) git(checkout, 'remote', 'set-url', 'origin', 'file://mirror' + path.join(base, 'remote.git'));
