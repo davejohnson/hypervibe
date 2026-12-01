@@ -25,6 +25,16 @@ import { releaseCommandFor, type EngineReleaseResult } from './infrastructure-en
  * engine creates workloads from an existing image; the next infrastructure plan
  * creates them. Never creates infrastructure itself.
  */
+/**
+ * The recorded image must come from this environment's own registry. The first apply records the tag it created the
+ * workloads from; each release after it records a digest. Both forms name the same registry.
+ */
+export function recordedImageBelongs(imageUri: string | undefined, target: Pick<AwsBuildTarget, 'accountId' | 'region' | 'prefix'>): boolean {
+  const registry = `${target.accountId}.dkr.ecr.${target.region}.amazonaws.com/${target.prefix}`;
+  return imageUri !== undefined && (/^@sha256:[0-9a-f]{64}$/.test(imageUri.slice(registry.length)) || /^:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(imageUri.slice(registry.length)))
+    && imageUri.startsWith(registry);
+}
+
 export async function releaseAwsEngineServices(ctx: CommandContext, params: EngineReleaseParams): Promise<{ results: EngineReleaseResult[]; applyRunId: string; source?: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }> {
   const environmentSpec = params.spec.environments[params.environmentName]!;
   if (releaseCommandFor(environmentSpec)) return { blocked: 'Release commands are not available on AWS yet; run migrations when the app starts instead.' };
@@ -50,7 +60,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: Engi
   let buildProject: { webCommands: boolean } | undefined;
   if (boundRelease) {
     if (firstImage || binding.provider !== 'aws' || engine?.kind !== 'opentofu' || binding.projectId !== target.accountId || binding.environmentId !== target.region
-      || !awsBinding(context.environment).imageUri?.startsWith(`${target.accountId}.dkr.ecr.${target.region}.amazonaws.com/${target.prefix}@sha256:`)) {
+      || !recordedImageBelongs(awsBinding(context.environment).imageUri, target)) {
       return { blocked: 'The recorded AWS service and image do not match this release target. Check the committed bindings and AWS connection.' };
     }
     const applied = appliedReleaseOwner(params.project, context.environment, context.prefix);

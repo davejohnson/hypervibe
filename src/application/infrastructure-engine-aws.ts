@@ -38,7 +38,7 @@ import {
   awsKey, awsRegistryUrl, awsSharedClusterArn, buildAwsBuildConfiguration, buildAwsSharedConfiguration, type AwsEngineInput, type AwsSharedInput,
 } from '../adapters/providers/aws/tofu/aws-engine.config.js';
 import { awsSecretScopes } from '../adapters/providers/aws/aws-secret-scope.js';
-import { awsImageTag, awsRequiredDockerfile, usesAwsWebCommand } from '../adapters/providers/aws/aws-release.client.js';
+import { awsImageTag, awsLatestTaskImages, awsRequiredDockerfile, usesAwsWebCommand } from '../adapters/providers/aws/aws-release.client.js';
 import { localRepositoryFor } from './local-repository.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
@@ -335,8 +335,15 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
   /** The image the plan builds first, when the environment has none yet. */
   image?: string;
   webImage?: string;
+  /**
+   * The image AWS reports in the latest revision of each existing task, by service name. A release from CI or
+   * another computer moves it without updating this computer's record, and a plan built from the record would
+   * put the task back on the older image.
+   */
+  runningImages?: Record<string, string>;
 }): AwsEngineInput {
   const environmentSpec = spec.environments[environmentName]!;
+  const running = extra.runningImages ?? {};
   const imageUri = extra.image ?? awsBinding(context.environment).imageUri;
   const webImageUri = extra.webImage ?? awsBinding(context.environment).webImageUri;
   const name = (service: string) => awsResourceName(context.prefix, service);
@@ -380,18 +387,18 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     })),
     webCommands: services.some(([, service]) => usesAwsWebCommand(service)),
     services: withImage.filter(([, service]) => (service.workloadKind ?? 'web') === 'web').map(([logicalName, service]) => ({
-      logicalName, resourceName: name(logicalName), initialImageUri: service.startCommand && webImageUri ? webImageUri : imageUri!, public: service.public ?? true,
+      logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? (service.startCommand && webImageUri ? webImageUri : imageUri!), public: service.public ?? true,
       ...(webImageUri && service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
       env: envFor(logicalName), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
     })),
     workers: withImage.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
       ...(service.workerPaused ? { paused: true } : {}),
-      logicalName, resourceName: name(logicalName), initialImageUri: imageUri!, env: envFor(logicalName),
+      logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, env: envFor(logicalName),
       ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
       ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery, ...(service.onDemand.nextWorkAtQuery ? { nextWorkAtQuery: service.onDemand.nextWorkAtQuery } : {}) } : {}),
     })),
     jobs: withImage.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
-      logicalName, resourceName: name(logicalName), initialImageUri: imageUri!, env: envFor(logicalName),
+      logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, env: envFor(logicalName),
       schedule: service.cronSchedule!, timeZone: service.timeZone ?? 'UTC', ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
@@ -450,12 +457,12 @@ async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, e
 
 /** The engine configuration for an environment as it stands: what plans compare against and teardown destroys. */
 async function awsEngineConfigurationFor(context: AwsEngineContext, spec: ProjectSpec, environmentName: string, ownedSecretKeys: string[],
-  scope: { ctx: CommandContext; project: Project; teardown?: boolean }, image?: string, webImage?: string) {
+  scope: { ctx: CommandContext; project: Project; teardown?: boolean }, image?: string, webImage?: string, runningImages?: Record<string, string>) {
   const environmentSpec = spec.environments[environmentName]!;
   const binding = awsBinding(context.environment);
   // The login is created in the same apply, before anything starts, so workloads are wired to DATABASE_URL from the start.
   const secretKeys = [...ownedSecretKeys, ...(environmentSpec.database ? [ENGINE_DATABASE_URL_KEY] : [])];
-  const input = buildAwsEngineInput(spec, environmentName, context, { secretKeys, image, webImage });
+  const input = buildAwsEngineInput(spec, environmentName, context, { secretKeys, image, webImage, runningImages });
   const routes = awsDomainRoutes(environmentSpec, binding, context.prefix);
   if ('blocked' in routes) return { blocked: [routes.blocked] };
   const observedRoutes = await observeAwsDomainRoutes(context, routes, scope.teardown);
@@ -697,8 +704,16 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const registry = awsRegistryUrl({ ...context.connection, prefix: context.prefix });
   const firstImage = commit ? `${registry}:${awsImageTag(commit.commitSha)}` : undefined;
   const webImage = commit && needsWebImage ? `${registry}:${awsImageTag(commit.commitSha, true)}` : undefined;
+  // Existing tasks keep the image AWS says they have. Only a task that does not exist yet starts from the recorded image.
+  const tasks = Object.entries(environmentSpec.services).filter(([, service]) => service.workloadKind === 'worker' || service.workloadKind === 'cron' || service.public === false).map(([name]) => name);
+  let runningImages: Record<string, string> | undefined;
+  if (tasks.length && previous.imageUri && !commit) {
+    const read = await awsLatestTaskImages({ region: context.connection.region, credentials: context.credentials }, tasks.map(name => awsResourceName(context.prefix, name)));
+    if ('unknown' in read) return { blocked: [read.unknown] };
+    runningImages = Object.fromEntries(tasks.flatMap(name => { const image = read.images[awsResourceName(context.prefix, name)]; return image ? [[name, image]] : []; }));
+  }
   // An optional key without a value is left out, so no workload references a parameter that does not exist.
-  const built = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], { ctx, project }, firstImage, webImage);
+  const built = await awsEngineConfigurationFor(context, spec, environmentName, [...generated, ...imported.filter((key) => !secrets.unset?.includes(key))], { ctx, project }, firstImage, webImage, runningImages);
   if ('blocked' in built) return { blocked: built.blocked! };
   const { binding, input, configuration } = built;
   if (environmentSpec.database && hasDedicatedAwsCluster(context.environment.platformBindings)) {
