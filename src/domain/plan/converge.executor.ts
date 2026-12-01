@@ -1020,6 +1020,13 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
   return [...locks].sort();
 }
 
+export function approvalToken(action: PlanAction): string {
+  if (action.type === 'replace' || action.type === 'destroy') return `${action.type}:${action.id}`;
+  if (action.metadata?.engineAdopt === true) return `adopt:${action.id}`;
+  if (action.metadata?.engineMajorUpgrade === true) return `upgrade:${action.id}`;
+  return action.id;
+}
+
 export class ConvergeExecutor {
   constructor(private runRepo = new RunRepository()) {}
 
@@ -1119,9 +1126,12 @@ export class ConvergeExecutor {
       };
     }
     const applyRun = reservation.run;
+    // Whatever goes wrong below, the run must not be left holding its environment.
+    try {
 
     const receipts: ActionReceipt[] = [];
-    const unconfirmed = ordered.find(action => requiresActionConfirmation(action) && !confirmed.has(action.id));
+    // The id alone, or the kind-qualified form hv_launch shows, which cannot be reused for a different kind of change.
+    const unconfirmed = ordered.find(action => requiresActionConfirmation(action) && !confirmed.has(action.id) && !confirmed.has(approvalToken(action)));
     if (unconfirmed) {
       const message = `Requires explicit confirmation: pass confirmActions: ["${unconfirmed.id}"]`;
       for (const action of ordered) {
@@ -1266,5 +1276,11 @@ export class ConvergeExecutor {
       ...(firstError ? { error: firstError } : {}),
       receipts,
     };
+    } catch (error) {
+      if (this.runRepo.findById(applyRun.id)?.status === 'running') {
+        this.runRepo.updateStatus(applyRun.id, 'failed', `The apply stopped unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      throw error;
+    }
   }
 }

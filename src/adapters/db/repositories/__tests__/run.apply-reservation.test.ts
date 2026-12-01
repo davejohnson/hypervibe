@@ -4,7 +4,8 @@ import { tmpdir } from 'os';
 import path from 'path';
 import { EnvironmentRepository } from '../environment.repository.js';
 import { ProjectRepository } from '../project.repository.js';
-import { RunRepository } from '../run.repository.js';
+import { applyOwnerIsGone, INTERRUPTED_APPLY, RunRepository } from '../run.repository.js';
+import { hostname } from 'node:os';
 import { getDb, initializeDatabase, SqliteAdapter } from '../../sqlite.adapter.js';
 
 describe('apply-run reservation persistence', () => {
@@ -129,6 +130,26 @@ describe('apply-run reservation persistence', () => {
       'idx_runs_running_apply_environment',
       'idx_runs_succeeded_apply_plan',
     ]);
+  });
+
+  it('closes an apply whose process is gone, and leaves every other running apply alone', () => {
+    const repository = new RunRepository();
+    const reserve = (name: string) => repository.reserveApply({ projectId, environmentId, environmentName: 'production', planRunId: planRunId(name), specRevision: 1 });
+    const first = reserve('first');
+    if (!first.reserved) throw new Error('expected a reservation');
+    const owner = (value: unknown) => getDb().prepare(`UPDATE runs SET plan = json_set(plan, '$.owner', json(?)) WHERE id = ?`).run(JSON.stringify(value), first.run.id);
+    // Started by this process, by a living process, on another computer, or before owners were recorded: still running.
+    for (const alive of [{ pid: process.pid, host: hostname() }, { pid: process.ppid, host: hostname() }, { pid: 2 ** 22 + 1234, host: 'another-computer' }, null]) {
+      owner(alive);
+      expect(reserve('blocked')).toMatchObject({ reserved: false, reason: 'environment_in_progress', conflictingRunId: first.run.id });
+    }
+    // Started on this computer by a process that no longer exists.
+    owner({ pid: 2 ** 22 + 1234, host: hostname() });
+    expect(applyOwnerIsGone({ pid: 2 ** 22 + 1234, host: hostname() })).toBe(true);
+    const next = reserve('after');
+    expect(next).toMatchObject({ reserved: true });
+    expect(repository.findById(first.run.id)).toMatchObject({ status: 'failed', error: INTERRUPTED_APPLY });
+    expect(next.reserved && (next.run.plan as { owner?: unknown }).owner).toEqual({ pid: process.pid, host: hostname() });
   });
 
   it('atomically conflicts when either apply locks the other environment', () => {
