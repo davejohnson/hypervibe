@@ -142,26 +142,68 @@ describe('launch exact saved-plan approval', () => {
     expect((await f.launch()).error?.message).toContain('inherited has existing OpenTofu state with no recorded Google Cloud project');
     expect(f.grant).not.toHaveBeenCalled();
   });
-  it.each(['added sibling', 'missing shared record', 'same membership'])('checks the project’s applied trust before reusing an older environment receipt (%s)', async scenario => {
+  it('previews incomplete Google CI trust changes again and reuses only confirmed access', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
     const f = ciFixture({ staging: currentProject });
     const scope = (environmentName: string) => ({ environmentName, branch: 'main', autoDeploy: false });
-    const release = scope('staging');
-    const projectNumber = '987654321';
-    const oldReceipt = { repository: repo, trust: createHash('sha256').update(JSON.stringify(['123', repo, [release]])).digest('hex'),
-      provider: ciWorkloadIdentityProvider(projectNumber), releaseIdentity: ciReleaseIdentity(currentProject) };
+    const releases = [scope('staging')];
+    const number = '987654321';
+    const old = { repository: repo, trust: createHash('sha256').update(JSON.stringify(['123', repo, releases])).digest('hex'),
+      provider: ciWorkloadIdentityProvider(number), releaseIdentity: ciReleaseIdentity(currentProject) };
     const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
-    f.ctx.repos.environments.updatePlatformBindings(env.id, { engine: { kind: 'opentofu', ci: oldReceipt } });
-    const applied = buildCiReleaseConfiguration({ projectId: currentProject, projectNumber, repository: repo, repositoryId: '123',
-      releases: scenario === 'added sibling' ? [scope('moved'), release] : [release], runtimeServiceAccountEmail: 'runtime@' + currentProject + '.iam.gserviceaccount.com' });
-    vi.spyOn(setup, 'getGcpProjectSetupContribution').mockReturnValue(scenario === 'missing shared record' ? undefined : applied);
-    const result = await f.launch();
-    if (scenario === 'same membership') {
-      expect(result.data).toMatchObject({ status: 'live' });
-      expect(f.grant).not.toHaveBeenCalled();
-    } else {
-      expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'needs_access' });
-      expect(f.grant.mock.calls[0]![0].releases).toEqual([release]);
-    }
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { engine: { kind: 'opentofu', ci: old } });
+    const access = { projectId: currentProject, projectNumber: number, repository: repo, repositoryId: '123',
+      runtimeServiceAccountEmail: 'runtime@' + currentProject + '.iam.gserviceaccount.com' };
+    const target = (names: string[]) => ({ projectId: f.project.id, gcpProjectId: currentProject, dataDir: directory, auth: { env: {}, redact: [] },
+      contribution: { id: 'ci-release', configuration: buildCiReleaseConfiguration({ ...access, releases: names.map(scope) }) } });
+    const address = 'google_iam_workload_identity_pool_provider.ci_github';
+    let complete = true;
+    let current = false;
+    const engine: setup.GcpProjectSetupDependencies['engine'] = {
+      plan: async ({ planId, configuration }) => {
+        const segment = { id: planId, engine: 'opentofu' as const, planDigest: 'digest', configurationDigest: 'config', engineVersion: '1', providerVersions: {} };
+        return { ok: true, segmentId: planId, planFile: 'encrypted.tfplan', segment, blockers: [], unmanagedDeletes: [],
+          actions: [...new Set(Object.values(configuration.resources).map(resource => resource.actionId))].map(id => ({
+            id, type: current || id !== 'ci-access:ci_github' ? 'noop' : 'update', verified: true, reason: 'Reconcile workflow trust',
+            resource: { kind: 'ci', name: 'workflow trust', provider: 'gcp' }, metadata: { engineSegment: { ...segment, addresses: [address] } },
+          })) };
+      },
+      apply: async () => ({ outcomes: { [address]: complete ? 'succeeded' : 'failed' }, diagnostics: [] }),
+    };
+    const run = (names: string[], confirm = false) => setup.runGcpProjectSetup({ ...target(names), confirm }, { engine });
+    const narrow = ['staging'], wide = ['moved', 'staging'];
+    expect((await run(wide)).success).toBe(true);
+    expect((await run(wide, true)).success).toBe(true);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    f.grant.mockClear();
+    complete = false;
+    expect((await run(narrow)).success).toBe(true);
+    expect((await run(narrow, true)).success).toBe(false);
+    // The executor retains approved intent even when Google still trusts the old workflow.
+    expect(setup.getGcpProjectSetupContribution(f.project.id, currentProject, 'ci-release', directory)).toEqual(target(narrow).contribution.configuration);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    current = true;
+    f.grant.mockClear().mockImplementationOnce(async () => ({ ...await run(narrow), projectNumber: number,
+      provider: old.provider, releaseIdentity: old.releaseIdentity }));
+    expect((await f.launch()).data).toMatchObject({ status: 'live' });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    f.grant.mockClear();
+    vi.mocked(preparation.getDefaultAdminAccessToken).mockClear();
+    expect((await f.launch()).data).toMatchObject({ status: 'live' });
+    expect(f.grant).not.toHaveBeenCalled();
+    expect(preparation.getDefaultAdminAccessToken).not.toHaveBeenCalled();
+    // An ambiguous widening also invalidates the earlier success, even if the next launch wants the old scope.
+    current = false;
+    expect((await run(wide)).success).toBe(true);
+    expect((await run(wide, true)).success).toBe(false);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    complete = true;
+    expect((await run(narrow)).success).toBe(true);
+    expect((await run(narrow, true)).success).toBe(true);
+    f.grant.mockClear();
+    expect((await f.launch()).data).toMatchObject({ status: 'live' });
+    expect(f.grant).not.toHaveBeenCalled();
   });
   it('returns a native result link for completed, differing and incomplete migration comparisons', async () => {
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);

@@ -157,8 +157,12 @@ workflow, branch and triggering-event combinations in the access preview.
 Each Google project trusts the branch workflows assigned to it. Hypervibe checks
 the environment’s declared project against its recorded native and portable
 bindings. An unbound environment with no project selected can join the verified
-repository connection’s project. A launch checks the project’s applied CI setup
-record before reusing an environment’s previous approval.
+repository connection’s project. Launch reuses an environment’s CI receipt
+when it matches the project’s confirmed setup. Before changing trust, Hypervibe
+clears the project confirmation. A failed change requires another preview.
+On a new installation or upgrade without a confirmation, the Google setup
+identity previews the current access. A verified no-change plan records it
+without an approval. Subsequent matching launches use that record locally.
 
 For an upgraded multi-project installation, run `hv_launch` for a branch
 environment in each Google project with existing grants and review the revised

@@ -22,7 +22,7 @@ import path from 'path';
  */
 import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
-import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 export interface CiReleaseAccessPreview {
@@ -58,10 +58,10 @@ export function matchesAppliedCiReleaseAccess(access: CiReleaseAccess,
   const number = receipt.provider.split('/')[1];
   if (!number || !/^[1-9][0-9]*$/.test(number) || receipt.provider !== ciWorkloadIdentityProvider(number)
     || receipt.releaseIdentity !== ciReleaseIdentity(access.gcpProjectId)) return false;
-  const applied = getGcpProjectSetupContribution(access.projectId, access.gcpProjectId, 'ci-release');
-  if (!applied) return false;
+  const verified = getVerifiedGcpCiRelease(access.projectId, access.gcpProjectId);
+  if (!verified) return false;
   const desired = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: number });
-  return configurationDigest(applied) === configurationDigest(desired);
+  return verified === configurationDigest(desired);
 }
 
 /** Plans or applies the exact reviewed CI identity configuration through OpenTofu. */

@@ -664,7 +664,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       const granted = await grantCiReleaseAccess({
         ...access, projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
       });
-      if (!confirm) return {
+      if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',
         access: `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
         grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, context.runtimeServiceAccountEmail, releases),
