@@ -26,6 +26,10 @@ The current v0 slice contains:
   credentialed provider drift;
 - a project menu and one tab per environment, each opening on whether the app
   is running, then each thing that needs attention with a copyable chat prompt;
+- how fast the app last answered and when it was last deployed, a live state
+  beside each service, and sections whose whole title row opens them;
+- a plain "update Hypervibe" message when the app's bundled server is older
+  than the Hypervibe data on the Mac, instead of an exit code;
 - every waiting change listed by name with Hypervibe's reason for it, grouped
   per resource, so "3 changes waiting" is never the whole story;
 - status checks at launch and about every 15 minutes, with a notification when
