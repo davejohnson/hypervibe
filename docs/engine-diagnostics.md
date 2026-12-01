@@ -71,11 +71,13 @@ Cloud infrastructure plans show `accessReview` alongside their actions. It lists
 
 ## Alarms without a GitHub repository
 
-Set `"alarms": true` on an AWS or Azure environment to create its cloud alarms and dashboard. Nothing else is needed: no GitHub repository, no scheduled job. The alarms notify nobody. Their state is read from the cloud each time `hv_status` runs and is returned as `alarms`:
+Set `"alarms": true` on an AWS, Azure or Google Cloud environment to create its cloud alarms and dashboard. Nothing else is needed: no GitHub repository, no scheduled job. The alarms notify nobody. Their state is read from the cloud each time `hv_status` runs and is returned as `alarms`:
 
 - `state: "reported"` lists each alarm as `firing`, `ok` or `no-data`, with `firing` giving the number that are firing.
 - `state: "off"` means the environment has not asked for alarms.
 - `state: "unknown"` means the alarms could not be read or are not all created yet. It never means quiet.
+
+On Google Cloud the alarms belong to the project, so `hv_launch` shows them as one monitoring change to approve. The same approval gives Hypervibe's deployment identity read-only access to Cloud Monitoring (`roles/monitoring.viewer`), which is what lets `hv_status` read alarm state there.
 
 `runtimeObservation` includes these alarms and adds a scheduled GitHub Actions job that reads the environment. Use it when you also want that job.
 

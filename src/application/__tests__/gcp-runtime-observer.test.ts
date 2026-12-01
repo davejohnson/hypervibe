@@ -121,6 +121,27 @@ it('reconciles native dashboards and alerts for an applied resource-only environ
   expect(record).not.toHaveBeenCalled();
 });
 
+// Observed live on 2026-12-01: alarms existed only as part of the scheduled GitHub observer, and nothing could read their state.
+it('creates service alarms from the alarms setting alone, with no GitHub identity, and lets the deployment identity read them', async () => {
+  const selected = spec();
+  const env = selected.environments.dev!;
+  delete (env as { runtimeObservation?: unknown }).runtimeObservation;
+  Object.assign(env, { alarms: true });
+  const owner = { ...project, policies: { cloudPreparation: { cloudrun: { provider: 'cloudrun', version: 'gcp-cloudrun-v2', preparedAt: '2026-12-01T00:00:00.000Z',
+    gcpProjectId: 'hv-test-project', deployServiceAccountEmail: 'hypervibe-deploy@hv-test-project.iam.gserviceaccount.com' } } } } as typeof project;
+  const plan = await ensureGcpRuntimeObserver(context, { project: owner, spec: selected, environmentName: 'dev' });
+  expect(plan?.status).toBe('needs_access');
+  const input = setup.mock.lastCall![0];
+  const graph = JSON.stringify(input.contribution.configuration.files);
+  expect(graph).toContain('api — HTTP 5xx response');
+  expect(graph).toContain('daily — failed execution');
+  expect(graph).toContain('"role":"roles/monitoring.viewer"');
+  expect(graph).toContain('serviceAccount:hypervibe-deploy@hv-test-project.iam.gserviceaccount.com');
+  expect(graph).not.toContain('google_iam_workload_identity_pool');
+  expect(JSON.stringify(input.runtimeObservationAccess)).toContain('No GitHub repository is used');
+  expect(getGitHubAdapter).not.toHaveBeenCalled();
+});
+
 it('retires only its former alert and grant addresses, updates replacement filters, and disables the collector after the last workload', async () => {
   await run(true, true);
   const former = scope.runtimeObserver as GoogleObserver;

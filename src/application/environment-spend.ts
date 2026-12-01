@@ -114,3 +114,23 @@ export async function azureAlarms({ project, environment, spec }: SpendContext):
   if (read.length < expected) return unknownAlarms(`Azure has ${read.length} of this environment's ${expected} alarms. Run hv_plan and hv_apply to create the rest.`);
   return alarmReport(read.map(alarm => alarm.name), read);
 }
+
+export async function gcpAlarms({ ctx, project, environment, spec }: SpendContext): Promise<AlarmReport> {
+  const { resolveEngineContext } = await import('./infrastructure-engine.js');
+  const context = await resolveEngineContext(ctx, project, spec, environment.name);
+  if ('blocked' in context || context.environment.id !== environment.id) return unknownAlarms('The Google Cloud connection for this environment could not be verified.');
+  const { readGcpAlarms } = await import('../adapters/providers/gcp/gcp-alarms.js');
+  let read;
+  try { read = await readGcpAlarms(await context.adapter.engineAccessToken(), { gcpProjectId: context.gcpProjectId, prefix: `${project.name} / ${environment.name} / ` }); }
+  catch (error) {
+    // The deployment identity is given read access to Cloud Monitoring by the same approval that creates the alarms.
+    if (/HTTP 403/.test(error instanceof Error ? error.message : '')) return unknownAlarms('Hypervibe is not yet allowed to read alarms in this Google project. Run hv_launch and approve the monitoring change, which creates the alarms and grants that read access.');
+    throw error;
+  }
+  // One alarm for each service, database, cache, queue and bucket.
+  const desired = spec.environments[environment.name]!;
+  const expected = Object.keys(desired.services).length + (desired.database ? 1 : 0) + (desired.cache ? 1 : 0)
+    + Object.keys(desired.storage ?? {}).length + Object.keys(desired.queues ?? {}).length;
+  if (read.length < expected) return unknownAlarms(`Google Cloud has ${read.length} of this environment's ${expected} alarms. Run hv_launch and approve the monitoring change to create the rest.`);
+  return alarmReport(read.map(alarm => alarm.name), read);
+}
