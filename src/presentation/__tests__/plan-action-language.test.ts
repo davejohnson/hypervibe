@@ -17,6 +17,24 @@ const beforeApproval = (html: string) => text(html.slice(0, html.indexOf('id="ap
 const row = (html: string, id: string) => text(html.split('data-action="' + id + '"')[1]!.split('<summary>')[1]!.split('</summary>')[0]!);
 
 describe('explaining plan actions to an app builder', () => {
+  it('shows the one decision before approval and puts the underlying setup behind a disclosure', () => {
+    const unchanged = Array.from({ length: 48 }, (_, n) => step('noop', 'service', 'service-' + n));
+    const plan = makePlanReport({ planId: 'setup-example', project: 'field-notes', scope: 'Google Cloud project setup',
+      setupPurpose: 'google-project-rename', approval: 'whole-plan', cloudTarget: {provider: 'gcp', projectId: 'field-notes-app'},
+      billingAccount: 'ABCDEF-123456-ABCDEF', actions: [...unchanged, step('update', 'project', 'unused', {
+        id: 'project-setup:google_project.hypervibe', resource: {kind: 'project', provider: 'gcp', name: 'Rename Google project 123456 from “Hypervibe” to “Field Notes”'},
+        reason: 'OpenTofu will update google_project.hypervibe.', diff: [{ field: 'name' }],
+      })] });
+    const html = decision(plan);
+    expect(html).toContain('<h1>Rename “Hypervibe” to “Field Notes”</h1>');
+    const firstScreen = html.split('<details class="plan-details"')[0]!;
+    expect(beforeApproval(firstScreen)).toContain('field-notes-app');
+    expect(firstScreen).toContain('>Approve rename</button>');
+    expect(firstScreen).not.toMatch(/48 other|1 proposed action|changed settings individually|Billing account|View action details|Resource map/);
+    expect(html).toContain('<summary>Plan details</summary>');
+    expect(html).toContain('ABCDEF-123456-ABCDEF');
+  });
+
   it('names the empty migration secret beside approval and in the exported setup plan', () => {
     const suffix = '0123456789abcdef0123';
     const name = 'Empty migration secret container · hv-transfer-' + suffix;
@@ -26,7 +44,7 @@ describe('explaining plan actions to an app builder', () => {
       actions: [step('create', 'secret', name, { id: 'transfer-slot:secret:' + suffix,
         resource: { kind: 'secret', name, provider: 'gcp' }, metadata: { engineSegment: { addresses: [address] } } })] });
     const local = decision(input);
-    expect(local.slice(0, local.indexOf('id="approval"'))).toContain('href="#action-0">' + name + '</a>');
+    expect(beforeApproval(local)).toContain(name);
     expect(renderPlanReportHtml(input)).toContain('<span class="action-name">' + name + '</span>');
   });
 
@@ -50,7 +68,7 @@ describe('explaining plan actions to an app builder', () => {
     expect(explanation).not.toMatch(/take a number|take a nap|changes \d+ things?/i);
     expect(explanation).toMatch(/background jobs.*worker/i);
     expect(local).toContain('>Approve all 3 actions</button>');
-    expect(local.indexOf('href="#review">View action details')).toBeLessThan(local.indexOf('id="approval-note"'));
+    expect(local).toContain('<summary>Plan details</summary>');
   });
 
   it('gives ordinary work a little personality and keeps an uncertain or blocked plan literal', () => {
@@ -96,8 +114,7 @@ describe('explaining plan actions to an app builder', () => {
     const preview = beforeApproval(html);
     expect(preview).toContain('2 more setting changes');
     expect(preview).not.toContain('the E environment variable');
-    expect(html).toContain('the E environment variable');
-    expect(html).toContain('href="#action-0"');
+    expect(html.split('<summary>Plan details</summary>')[1]).toContain('the E environment variable');
   });
 
   it.each([['create', 'create', /add/i], ['destroy', 'delete', /remove/i], ['replace', 'replace', /replace/i]] as const)(

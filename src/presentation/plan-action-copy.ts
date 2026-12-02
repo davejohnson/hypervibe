@@ -1,4 +1,4 @@
-import type { PlanReportAction } from '../domain/plan/plan-report.js';
+import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
 import { actionTitle, isSecretReadPermission, providerName } from './plan-report-map.js';
 import { cloudChangeEffects } from './plan-cloud-changes.js';
 
@@ -80,8 +80,12 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false): { title: string; effect?: string; more?: string[] } {
-  const title = actionLabel(action);
+export function describePlanAction(action: PlanReportAction, lightTone = false, purpose?: PlanReport['setupPurpose']): { title: string; effect?: string; more?: string[] } {
+  // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
+  const rename = purpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
+    && action.id === 'project-setup:google_project.hypervibe'
+    && action.type === 'update' && action.name.match(/^Rename Google project [1-9][0-9]* from (“[^”]+”) to (“[^”]+”)$/);
+  const title = rename ? `Rename ${rename[1]} to ${rename[2]}` : actionLabel(action);
   const facts: string[] = [];
   const components = cloudChangeEffects(action);
   // An abandoned cloud login leaves management. A generic engine access diff describes
@@ -108,6 +112,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false):
     if (reason) facts.push(reason);
     const routine = lightTone && action.verified && !action.billable && !action.dataBearing && !action.requiresConfirm;
     for (const change of changes.slice(0, 3)) {
+      if (rename && change === 'This plan does not describe the changed settings individually.') continue;
       facts.push(routine && change === 'Change the address used to check the service’s health.'
         ? 'Change the address the host uses for its “still there?” check.' : change);
     }
@@ -115,7 +120,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false):
     if (action.verified && action.type === 'create' && action.kind === 'queue' && action.id === 'queue:' + action.name) {
       facts.push(routine ? 'Background jobs can take a number here and wait for a worker.' : 'Background jobs wait here until a worker is ready.');
     }
-    if (!facts.length && action.type === 'update' && !action.githubSecretTarget) {
+    if (!rename && !facts.length && action.type === 'update' && !action.githubSecretTarget) {
       facts.push(isCloudGroup(action) ? 'The detailed action lists the individual cloud resources.' : 'The plan gives no further detail about this update.');
     }
   }

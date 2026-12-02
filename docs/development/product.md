@@ -66,6 +66,8 @@ CLI/MCP explanations, approvals and errors:
   “credential request.” Give each step one primary action. Put IDs, exact IAM
   permissions and internal stages in optional details unless needed for consent.
   Keep costs, access, recipients and consequences visible beside the action.
+  A plan with one change should name it in the heading. Omit counts of unchanged
+  resources and put the full action list in the plan details.
 - **Explain failures from evidence.** Say what worked, what remains incomplete
   and the supported next action. Unknown does not mean absent or permission
   denied. A retry or administrator invitation must address the observed failure.
