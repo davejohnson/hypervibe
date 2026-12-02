@@ -167,13 +167,13 @@ struct CurrentCoreStatusContractTests {
             projectedUsage: 28.5,
             projectedBillable: 15
         )))
-        #expect(usage.headline == "GitHub Actions $15.20 so far")
+        #expect(usage.headline == "GitHub Actions $8.00 billed so far")
         #expect(usage.caption == "example's account, through Nov 16")
         #expect(usage.lines.map { "\($0.label): \($0.value)" } == [
-            "Used this month: $15.20 · 550 minutes",
-            "Billed after the free allowance: $8.00",
-            "On track for: $28.50 · $15.00 billed",
-            "This project's share: $3.20 · 400 minutes",
+            "Billed so far this month: $8.00",
+            "On track to be billed: $15.00",
+            "This project's part of the bill: $0.00",
+            "Minutes run, charged or free: 550 minutes · 400 minutes here",
         ])
         #expect(HypervibeMCPClient.actionsUsageArguments(projectName: "shop")
             == ["project": "shop", "include": ["usage"]])
@@ -194,8 +194,8 @@ struct CurrentCoreStatusContractTests {
         // Early in the month the estimate is the word "unknown".
         let early = Data(#"{"ok":true,"data":{"usage":{"state":"reported","account":"a","currency":"USD","through":"2026-11-02","accountTotals":{"minutes":1,"usage":1,"billable":0},"repositoryTotals":{"minutes":1,"usage":1,"billable":0},"projectedUsage":"unknown","projectedBillable":"unknown"}}}"#.utf8)
         let lines = try #require(try HypervibeResponseMapper.decodeActionsUsage(early)).lines
-        #expect(lines.contains(.init(label: "On track for", value: "Too early in the month to say")))
-        #expect(lines.contains(.init(label: "This project's share", value: "$1.00 · 1 minute")))
+        #expect(lines.contains(.init(label: "On track to be billed", value: "Too early in the month to say")))
+        #expect(lines.contains(.init(label: "Minutes run, charged or free", value: "1 minute · 1 minute here")))
     }
 
     @Test

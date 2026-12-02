@@ -67,7 +67,7 @@ public enum ActionsUsage: Equatable, Sendable {
     public var headline: String {
         switch self {
         case .reported(let report):
-            "GitHub Actions \(Self.money(report.accountTotals.usage, report.currency)) so far"
+            "GitHub Actions \(Self.money(report.accountTotals.billable, report.currency)) billed so far"
         case .unknown:
             "GitHub Actions not available"
         }
@@ -77,28 +77,24 @@ public enum ActionsUsage: Equatable, Sendable {
         guard case .reported(let report) = self else { return [] }
         let account = report.accountTotals
         var lines = [
-            Line(
-                label: "Used this month",
-                value: "\(Self.money(account.usage, report.currency)) · \(Self.minutes(account.minutes))"
-            ),
-            Line(
-                label: "Billed after the free allowance",
-                value: Self.money(account.billable, report.currency)
-            ),
+            Line(label: "Billed so far this month", value: Self.money(account.billable, report.currency)),
         ]
-        if let projected = report.projectedUsage {
-            var value = Self.money(projected, report.currency)
-            if let billable = report.projectedBillable {
-                value += " · \(Self.money(billable, report.currency)) billed"
-            }
-            lines.append(Line(label: "On track for", value: value))
+        if let billable = report.projectedBillable {
+            lines.append(Line(label: "On track to be billed", value: Self.money(billable, report.currency)))
         } else {
-            lines.append(Line(label: "On track for", value: "Too early in the month to say"))
+            lines.append(Line(label: "On track to be billed", value: "Too early in the month to say"))
         }
         lines.append(
             Line(
-                label: "This project's share",
-                value: "\(Self.money(report.projectTotals.usage, report.currency)) · \(Self.minutes(report.projectTotals.minutes))"
+                label: "This project's part of the bill",
+                value: Self.money(report.projectTotals.billable, report.currency)
+            )
+        )
+        // Public repositories and the free allowance run minutes that are never charged.
+        lines.append(
+            Line(
+                label: "Minutes run, charged or free",
+                value: "\(Self.minutes(account.minutes)) · \(Self.minutes(report.projectTotals.minutes)) here"
             )
         )
         return lines
