@@ -100,7 +100,12 @@ the repository, environment branch, base, workflow inputs and immutable head.
 Retries reobserve the exact branch and PR even after an unclear response or an
 edited PR description. Closing or merging a PR permits a new proposal from the
 current default branch; the prior branch stays intact. For legacy publications,
-GitHub must confirm the exact repository, head and base of the closed PR.
+GitHub must confirm the exact repository, head branch and base branch of every
+PR. If an older publisher reused the legacy branch, a complete history of
+distinct closed PRs permits a fresh branch named for the highest PR number.
+Any retained legacy ref must still point to that PR's head commit. An open
+proposal on an earlier successor branch is reused only if the receipt matches.
+Unfinished or unrecognized work there blocks a new publication.
 A changed head, an active legacy PR or unowned work requires owner review.
 Review or finish the existing PR and run a fresh publication plan. Publication
 only prepares repository changes for review.

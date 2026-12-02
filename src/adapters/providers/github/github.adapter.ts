@@ -2,7 +2,7 @@ import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../do
 import type { ReleaseArtifact, ReleaseRun, RollbackHistoryReader, WorkflowAttemptJob, WorkflowHistory } from '../../../domain/ports/github-workflow-history.port.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { z } from 'zod';
-import type { GitHubPullRequestSummary, GitHubWorkflowPublicationPort } from '../../../domain/ports/github-workflow-publication.port.js';
+import { GITHUB_PULL_REQUEST_PAGE_SIZE, type GitHubPullRequestSummary, type GitHubWorkflowPublicationPort } from '../../../domain/ports/github-workflow-publication.port.js';
 export type { GitHubPullRequestSummary } from '../../../domain/ports/github-workflow-publication.port.js';
 import { createRequire } from 'module';
 import { readBoundedArtifactBody, readReleaseArtifactFilesZip, RELEASE_ARTIFACT_LIMIT } from './github-artifact.js';
@@ -418,7 +418,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     repo: string,
     options: { state?: 'open' | 'closed' | 'all'; head?: string; base?: string } = {}
   ): Promise<GitHubPullRequestSummary[]> {
-    const params = new URLSearchParams({ state: options.state ?? 'open', per_page: '100' });
+    const params = new URLSearchParams({ state: options.state ?? 'open', per_page: String(GITHUB_PULL_REQUEST_PAGE_SIZE) });
     if (options.head) params.set('head', options.head);
     if (options.base) params.set('base', options.base);
     return this.request('GET', `/repos/${owner}/${repo}/pulls?${params.toString()}`);
@@ -1328,7 +1328,7 @@ async function inspectGitHubResources(
       pullRequests: pullRequests.slice(0, request.limit),
       ...(pullRequests.length === 0 && request.name ? { name: request.name } : {}),
       truncated: pullRequests.length > request.limit,
-      partial: pullRequests.length >= 100,
+      partial: pullRequests.length >= GITHUB_PULL_REQUEST_PAGE_SIZE,
     };
   }
   if (resource === 'branch-protection') {
