@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { chmodSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import type { ProjectSpec } from './spec.schema.js';
@@ -485,4 +485,35 @@ export function ensureRepoEnvTemplate(
       ?? 'Required by Hypervibe; keep this template empty and place the value only in the gitignored .env.',
   }));
   return ensureCommentedEnvFile(path.join(root, '.env.example'), templateRequirements);
+}
+
+export interface RepoEnvFileRemoval {
+  path: string;
+  removed: boolean;
+  /** Keys that still hold a value; present when the file was left in place because of them. */
+  keptValues?: string[];
+}
+
+/**
+ * An environment that has left the spec no longer needs its private `.env.<name>` file. A file with
+ * only empty slots is deleted. One that still holds values is deleted only when the caller says the
+ * environment itself was destroyed; otherwise it is left and the keys are named, because those values
+ * may exist nowhere else. Returns undefined when there is no such file.
+ */
+export function removeRepoEnvironmentLocalEnv(
+  root: string,
+  environmentName: string,
+  options?: { evenWithValues?: boolean }
+): RepoEnvFileRemoval | undefined {
+  // The name becomes part of a path; anything that could step outside the repository is not looked for.
+  if (!/^[A-Za-z0-9_-]+$/.test(environmentName)) return undefined;
+  const filePath = path.join(root, `.env.${environmentName}`);
+  if (!regularFileExists(filePath)) return undefined;
+  const keptValues = readFileSync(filePath, 'utf8').split(/\r?\n/)
+    .map(assignment)
+    .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry && !entry.commented && !entry.empty))
+    .map((entry) => entry.key);
+  if (keptValues.length > 0 && !options?.evenWithValues) return { path: filePath, removed: false, keptValues };
+  rmSync(filePath);
+  return { path: filePath, removed: true };
 }
