@@ -75,7 +75,7 @@ describe('one saved project setup plan', () => {
     const base = { gcpProjectId: projectId, deployServiceAccountEmail, runtimeServiceAccountEmail,
       runtimeServiceAccountGrantRoles: [] };
     const composed = composeGcpProjectConfiguration({
-      bootstrap: buildGcpBootstrapConfiguration({ projectId, billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail, runtimeServiceAccountEmail }),
+      bootstrap: buildGcpBootstrapConfiguration({ projectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail, runtimeServiceAccountEmail }),
       storage: buildGcpPreparationConfiguration({ ...base, enableApis: ['storage.googleapis.com'], grantRoles: ['roles/storage.admin'], runtimeGrantRoles: ['roles/storage.objectUser'] }),
       workers: buildGcpPreparationConfiguration({ ...base, enableApis: ['run.googleapis.com', 'workflows.googleapis.com', 'cloudscheduler.googleapis.com'],
         grantRoles: ['roles/workflows.admin'], runtimeGrantRoles: ['roles/run.developer'], runtimeSelfGrantRoles: ['roles/iam.serviceAccountTokenCreator'] }),
@@ -499,7 +499,7 @@ describe('one saved project setup plan', () => {
   it('reconstructs a legacy setup report using only saved actions, actual dependencies and the selected billing account', async () => {
     const params = parameters('bootstrap');
     const projectId = params.gcpProjectId;
-    params.contribution.configuration = buildGcpBootstrapConfiguration({ projectId, billingAccountName: 'billingAccounts/123456-ABCDEF-789012',
+    params.contribution.configuration = buildGcpBootstrapConfiguration({ projectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/123456-ABCDEF-789012',
       deployServiceAccountEmail: 'deploy@example-project.iam.gserviceaccount.com', runtimeServiceAccountEmail: 'runtime@example-project.iam.gserviceaccount.com' });
     const preview = await runGcpProjectSetup(params, { engine: engine() });
     const plans = path.dirname(preview.htmlPath!);

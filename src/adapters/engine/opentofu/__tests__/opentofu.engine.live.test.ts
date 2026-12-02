@@ -25,6 +25,7 @@ import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.b
 import { withBackupEnrollmentProvider, frozenEnrollmentWitness } from '../../../providers/backup-enrollment-witness.js';
 import { ensureEngineBinary } from '../install.js';
 import { buildCiReleaseConfiguration } from '../../../providers/gcp/tofu/gcp-ci.backend.js';
+import { verifyProjectRenamePlan } from '../../../providers/gcp/tofu/project-display-name.js';
 import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration, defaultGcpPreparationInput, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { composeGcpProjectConfiguration } from '../../../../domain/services/gcp-project-setup.service.js';
 import { recordStateWrite, stateBeforeReviewedWrite, stateWriteReceiptPath } from '../state-write.js';
@@ -350,11 +351,50 @@ describe('OpenTofu engine (real binary, no cloud writes)', () => {
     expect(verifyBackupAccessPlan(JSON.parse(result.stdout), { scope, before, after })).toBe(true);
   }, 300000);
 
+  it('plans only an in-place display name update for a legacy project without Hypervibe creation labels', async () => {
+    const projectId = 'fixture-project';
+    const billing = 'ABC123-456789-DEF012';
+    const displayName = 'Field Notes Production';
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId, displayName, billingAccountName: 'billingAccounts/' + billing,
+      deployServiceAccountEmail: 'deploy@fixture-project.iam.gserviceaccount.com', runtimeServiceAccountEmail: 'runtime@fixture-project.iam.gserviceaccount.com' });
+    const { google_project } = (bootstrap.files['bootstrap.tf.json'] as { resource: { google_project: unknown } }).resource;
+    const configuration = { resources: bootstrap.resources, files: { 'project.tf.json': { provider: { google: [{ project: projectId }] }, resource: { google_project } } } };
+    const work = materializeWorkingDirectory({ parent: dataDir, configuration, requirements: gcpEngineBackend.providerRequirements });
+    const env: Record<string, string> = {};
+    for (const key of ['TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR']) if (process.env[key]) env[key] = process.env[key];
+    const options = { binary, workingDirectory: work, env, redact: [], timeoutMs: 300000 };
+    const init = await runTofu({ kind: 'init' }, options);
+    expect(init.exitCode, init.stderr).toBe(0);
+    const state = path.join(work, 'old.tfstate'), plan = path.join(work, 'rename.tfplan');
+    const providerLabels = { 'goog-terraform-provisioned': 'true' };
+    fs.writeFileSync(state, JSON.stringify({ version: 4, serial: 1, resources: [{ mode: 'managed', type: 'google_project', name: 'hypervibe',
+      provider: 'provider["registry.opentofu.org/hashicorp/google"]', instances: [{ schema_version: 1, attributes: {
+        id: 'projects/' + projectId, project_id: projectId, number: '123456789', name: 'Hypervibe', billing_account: billing,
+        auto_create_network: true, deletion_policy: 'PREVENT', labels: {}, terraform_labels: providerLabels, effective_labels: providerLabels,
+      } }] }] }));
+    const offline = engineProcessEnv({ ...env, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic', GCE_METADATA_HOST: '127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1' });
+    await promisify(execFile)(binary, ['plan', '-no-color', '-refresh=false', '-state=' + state, '-out=' + plan], { cwd: work, env: offline, timeout: 300000 });
+    const shown = await runTofu({ kind: 'show-plan', planFile: plan }, options);
+    expect(shown.exitCode, shown.stderr).toBe(0);
+    const document = JSON.parse(shown.stdout);
+    const changes = document.resource_changes;
+    const review = { projectId, projectNumber: '123456789', billingAccountName: 'billingAccounts/' + billing, scope: 'example/repo', before: 'Hypervibe', after: displayName };
+    expect(verifyProjectRenamePlan(document, review)).toBe(true);
+    expect(changes).toMatchObject([{ address: 'google_project.hypervibe', change: { actions: ['update'], before: { name: 'Hypervibe' } } }]);
+    expect(changes[0].change.after).toEqual({ ...changes[0].change.before, name: displayName });
+    for (const change of [{ number: '999' }, { project_id: 'other-project' }, { name: 'Other Name' }, { billing_account: 'other' },
+      { deletion_policy: 'ABANDON' }, { labels: { 'managed-by': 'hypervibe' } }]) {
+      const modified = structuredClone(document);
+      Object.assign(modified.resource_changes[0].change.after, change);
+      expect(verifyProjectRenamePlan(modified, review)).toBe(false);
+    }
+  }, 300000);
+
   it('validates bootstrap plus later worker and CI access as one shared resource graph', async () => {
     const projectId = 'demo-project';
     const deployServiceAccountEmail = `hypervibe-deploy@${projectId}.iam.gserviceaccount.com`;
     const runtimeServiceAccountEmail = `hypervibe-runtime@${projectId}.iam.gserviceaccount.com`;
-    const bootstrap = buildGcpBootstrapConfiguration({ projectId, billingAccountName: 'billingAccounts/ABCDEF-123456-ABCDEF',
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId, displayName: 'Demo Project', billingAccountName: 'billingAccounts/ABCDEF-123456-ABCDEF',
       deployServiceAccountEmail, runtimeServiceAccountEmail });
     const worker = defaultGcpPreparationInput(projectId, deployServiceAccountEmail, runtimeServiceAccountEmail);
     worker.enableApis.push('workflows.googleapis.com');

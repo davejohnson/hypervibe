@@ -65,6 +65,19 @@ its generated project and credential creation. Preserve the preview's exact
 project/account and repository scope. Do not assume a provider supports a
 bootstrap or local setup action merely because another provider does.
 
+New Google projects use the app name as their display name, adapted to Google's
+naming rules. Existing projects keep their display name. To rename a project
+created by bootstrap, use the computer with its saved setup state. Preview
+`hv_connections` with `action="bootstrap"`, `provider="cloudrun"`,
+`adminAuth="default"`, the Hypervibe project, its exact `gcpProjectId` and
+`gcpProjectDisplayName`. Select the environment if it declares a dedicated
+Google project. The CLI flag is `--gcp-project-display-name`. Review the
+display name and approve its exact plan. The rename keeps the current payer,
+Google project ID and connections.
+For older projects without Hypervibe's creation labels, keep the original
+setup state after a rename. Another computer uses the old name and setup
+identities as its fallback evidence for removing those projects.
+
 If Google created the project but billing setup failed, preview bootstrap again
 with the same project, region and selected billing account. When Hypervibe
 returns `projectRecovery`, explain which existing project the local repair
