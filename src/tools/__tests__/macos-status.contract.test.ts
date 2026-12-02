@@ -48,6 +48,7 @@ it('captures current registered hv_status responses for the companion decoder co
   const ctx = createCommandContext();
   const commands = new CommandRegistry(); registerCoreTools(commands, ctx);
   const captures: Record<string, unknown> = {};
+  const { version: packageVersion } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
   const template = providerRegistry.get('railway')!;
   providerRegistry.register({ ...template, metadata: { ...template.metadata, name: 'fixture-planned-hosting',
     maturity: { ...template.metadata.maturity, lifecycle: { ...template.metadata.maturity?.lifecycle,
@@ -58,7 +59,13 @@ it('captures current registered hv_status responses for the companion decoder co
     // Railway declares a service the provider does not have, so its answer carries a waiting change.
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: { hosting: { provider }, services: name === 'railway' ? { web: {} } : {} } } });
     new ProjectSpecRepository().insert(project.id, 1, spec);
-    captures[name] = await commands.execute('hv_status', { project: project.name, env: 'testing' });
+    const response = await commands.execute('hv_status', { project: project.name, env: 'testing' });
+    if (response.error?.build) {
+      expect(response.error.build.version).toBe(packageVersion);
+      // Keep the Swift decoder fixture identical across npm releases.
+      response.error.build.version = '0.0.0';
+    }
+    captures[name] = response;
   }
   const serialized = JSON.stringify(captures, null, 2) + '\n';
   if (process.env.HYPERVIBE_UPDATE_COMPANION_FIXTURES === '1') {
