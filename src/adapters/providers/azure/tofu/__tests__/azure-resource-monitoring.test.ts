@@ -137,6 +137,13 @@ it('creates every alarm, including errors in the logs, with the alarms setting a
   expect(Object.keys(r.azurerm_monitor_metric_alert).sort()).toEqual(['runtime_nightly', 'runtime_web', 'storage_availability']);
   expect(r.azurerm_monitor_scheduled_query_rules_alert_v2.runtime_errors.scopes).toEqual([
     `/subscriptions/${conn.subscriptionId}/resourceGroups/${conn.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`]);
+  // Seen live on 2026-12-01: a first launch failed its plan because the log alarm read a shared app environment that
+  // the same apply was about to create. Until it exists the other alarms are planned and nothing reads it.
+  const first = buildAzureEnvironmentConfiguration(buildAzureEngineInput(projectSpecSchema.parse(source), 'test', context, { secretKeys: [], image: 'registry.azurecr.io/app:test', logsEnvironmentPending: true }));
+  expect(Object.keys(native(first)!.azurerm_monitor_metric_alert).sort()).toEqual(['runtime_nightly', 'runtime_web', 'storage_availability']);
+  expect(native(first)!.azurerm_monitor_scheduled_query_rules_alert_v2).toBeUndefined();
+  expect(JSON.stringify(first.files)).not.toContain('azurerm_container_app_environment":{"logs"');
+  expect(JSON.stringify(configured.files)).toContain('azurerm_container_app_environment":{"logs"');
   // Without the setting there is nothing.
   expect(native(config(spec(env({ storage: { uploads: bucket } }))))).toBeUndefined();
 });

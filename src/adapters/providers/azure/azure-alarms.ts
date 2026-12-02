@@ -1,7 +1,7 @@
 import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from './azure-ops.client.js';
 import type { AlarmReading } from '../../../domain/services/alarm-report.js';
 
-type Rule = { id: string; name: string; description?: string; kind: 'metric' | 'query'; shared: boolean };
+type Rule = { id: string; name: string; description?: string; kind: 'metric' | 'query'; shared: boolean; createdAt?: string };
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /**
@@ -30,7 +30,8 @@ export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subsc
         const own = String(tags['hv-environment']).toLowerCase() === scope.environmentId.toLowerCase();
         const shared = !own && scope.sharedLabel !== undefined && tags['hv-environment'] === undefined && tags['hv-shared'] === scope.sharedLabel;
         if (!own && !shared) continue;
-        rules.push({ id: rule.id, name: rule.name, kind, shared, ...(typeof properties.description === 'string' ? { description: properties.description } : {}) });
+        const createdAt = record(rule.systemData).createdAt;
+        rules.push({ id: rule.id, name: rule.name, kind, shared, ...(typeof createdAt === 'string' ? { createdAt } : {}), ...(typeof properties.description === 'string' ? { description: properties.description } : {}) });
       }
       next = typeof body.nextLink === 'string' && body.nextLink.startsWith(ARM + '/') ? body.nextLink.slice(ARM.length) : undefined;
     }
@@ -43,10 +44,15 @@ export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subsc
   const raised = rules.some(rule => rule.kind === 'query')
     ? await get(`${group}/providers/Microsoft.AlertsManagement/alerts?api-version=2019-05-05-preview&timeRange=7d&monitorCondition=Fired`) : {};
   const open = new Map<string, string | undefined>();
+  const created = new Map(rules.flatMap(rule => rule.createdAt ? [[rule.id.toLowerCase(), rule.createdAt] as const] : []));
   for (const item of Array.isArray(raised.value) ? raised.value : []) {
     const essentials = record(record(record(item).properties).essentials);
     if (essentials.monitorCondition !== 'Fired' || typeof essentials.alertRule !== 'string') continue;
     const key = essentials.alertRule.toLowerCase(), started = typeof essentials.startDateTime === 'string' ? essentials.startDateTime : undefined;
+    // Seen live on 2026-12-02: a rule deleted with its environment leaves its unresolved alert behind for days, and a new
+    // rule of the same name has the same ID. An alert raised before the rule was created is not this rule's.
+    const born = created.get(key);
+    if (born && started && Date.parse(started) < Date.parse(born)) continue;
     if (!open.has(key) || (started && (!open.get(key) || started < open.get(key)!))) open.set(key, started);
   }
   const readings = await Promise.all(rules.map(async (rule): Promise<AlarmReading> => {

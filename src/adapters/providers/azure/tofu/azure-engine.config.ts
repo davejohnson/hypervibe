@@ -68,7 +68,8 @@ export interface AzureEngineInput extends AzurePlacement {
   retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
   observation?: ObserverFederation & { workspaceResourceId: string };
-  monitoring?: { project: string; postgresServerId?: string; workspaceResourceId?: string };
+  /** `logsEnvironmentPending`: the shared app environment is created by this same apply, so the alert that reads its generated name waits for the next plan. */
+  monitoring?: { project: string; postgresServerId?: string; workspaceResourceId?: string; logsEnvironmentPending?: boolean };
   previousObserverServices?: string[];
   kind?: 'environment';
   /** Environment id stamped on owned resources so adoption can prove ownership. */
