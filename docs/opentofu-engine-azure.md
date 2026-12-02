@@ -89,7 +89,7 @@ Databases that use the same server must agree on its PostgreSQL version.
     ([docs](https://learn.microsoft.com/en-us/graph/api/application-upsert?view=graph-rest-1.0)).
     GitHub Actions signs in with federated credentials, one per Azure environment
     (`repo:<owner>/<repo>:environment:<env>`); Entra matches subjects exactly.
-  - A client secret, valid one year, stored encrypted as the `azure` connection and
+  - A client secret, valid 90 days, stored encrypted as the `azure` connection and
     never shown. Running connect again before expiry reuses it; within 30 days of
     expiry it creates a new one.
   - Roles **on `hv-<project>` only**, never on the subscription:

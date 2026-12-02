@@ -10,6 +10,12 @@ import { azureProjectVaultName } from './tofu/azure-engine.config.js';
 import { ARM_SCOPE, GRAPH_SCOPE, azureTokenFor, type AzureSignInSession } from './azure-entra.client.js';
 
 /**
+ * How long a client secret Hypervibe issues for this computer stays valid. A leaked secret is useful for at most this
+ * long. hv_connections action="connect" issues a new one, after a browser sign-in, once less than a month is left.
+ */
+export const AZURE_LOCAL_SECRET_DAYS = 90;
+
+/**
  * One-time Azure setup, mirroring AWS: the person signs in once (an Owner of
  * the subscription), approves this exact list, and Hypervibe creates its own
  * limited access. Afterwards the sign-in is not used again.
@@ -257,7 +263,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
     const existing = await existingEnrollment(fetchImpl, tokens, base, stateGroup);
     if (existing) return { ...base, ...existing, changes: [
       { id: 'local-secret', state: 'update', change: `Verify or issue this computer's private credential for ${appName} in ${group}.` },
-      { id: 'state-local-secret', state: 'update', change: `Verify or issue this computer's private credential for ${existing.stateOperator.appName} in ${stateGroup}. Newly issued credentials last one year and are stored encrypted here.` },
+      { id: 'state-local-secret', state: 'update', change: `Verify or issue this computer's private credential for ${existing.stateOperator.appName} in ${stateGroup}. Newly issued credentials last ${AZURE_LOCAL_SECRET_DAYS} days and are stored encrypted here.` },
     ] };
   }
 
@@ -338,7 +344,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   changes.push({ id: 'roles', state: rolesState,
     change: `Roles on ${group} only (none on the subscription): ${grants.map((grant) => grant.label).join('; ')}` });
   changes.push({ id: 'local-secret', state: 'create',
-    change: `A client secret for ${appName}, valid one year: lets this computer deploy; stored encrypted here and never shown` });
+    change: `A client secret for ${appName}, valid ${AZURE_LOCAL_SECRET_DAYS} days: lets this computer deploy; stored encrypted here and never shown` });
   const stateOperator = target.projectState && target.repository ? await readStateOperator(fetchImpl, tokens, {
     subscriptionId, tenantId, location: target.location,
     group: azureProjectStateNames(target.repository, target.project, subscriptionId, tenantId, group).group,
@@ -348,7 +354,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
     { id: 'state-resource-group', state: recordMonitoring ? 'update' : stateOperator.groupExists ? 'ok' : 'create', change: `Resource group ${stateOperator.group} in ${target.location} for private infrastructure state.${base.monitoringResourceProviders ? ' Record the verified Azure monitoring provider registrations here.' : ''}` },
     { id: 'state-operator', state: stateOperator.principalId ? 'ok' : 'create', change: `Operator application ${stateOperator.appName} for this project's infrastructure records. GitHub workflows cannot sign in as this application.` },
     { id: 'state-roles', state: stateOperator.missingRoles.length ? 'create' : 'ok', change: `Contributor and Storage Blob Data Contributor for the operator on ${stateOperator.group} only.` },
-    { id: 'state-local-secret', state: 'update', change: `Verify this computer's private operator credential or issue a one-year credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
+    { id: 'state-local-secret', state: 'update', change: `Verify this computer's private operator credential or issue a ${AZURE_LOCAL_SECRET_DAYS}-day credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
   );
   return {
     ...(stateOperator && { stateOperator }),
@@ -458,7 +464,7 @@ export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSe
     return issueOperatorConnection(fetchImpl, tokens, plan, { clientId, servicePrincipalId, appObjectId }, options.createSecret, options.storedOperator, delay);
   }
   if (!options.createSecret) return { clientId, servicePrincipalId, resourceGroup: plan.resourceGroup };
-  const endDateTime = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
+  const endDateTime = new Date(Date.now() + AZURE_LOCAL_SECRET_DAYS * 24 * 3600 * 1000).toISOString();
   const created = ensure(await rest(fetchImpl, tokens.graph, 'POST', `${GRAPH}/applications/${appObjectId}/addPassword`, {
     passwordCredential: { displayName: `hypervibe-local ${os.hostname()}`.slice(0, 100), endDateTime },
   }), 'Creating the local client secret', [200]);
@@ -580,7 +586,7 @@ async function issueSetupPassword(fetchImpl: Fetch, token: string, objectId: str
   // A unique receipt label also lets us identify only this password if the
   // write succeeded but Microsoft lost the response containing its secret.
   const displayName = label.slice(0, 60) + ' ' + crypto.randomUUID();
-  const endDateTime = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
+  const endDateTime = new Date(Date.now() + AZURE_LOCAL_SECRET_DAYS * 24 * 3600 * 1000).toISOString();
   const resource = GRAPH + '/applications/' + objectId;
   const expiresAsReviewed = (value: unknown) => typeof value === 'string' && Math.abs(Date.parse(value) - Date.parse(endDateTime)) < 1000;
   const remember = (keyId: string) => undo.push(async () => { await rest(fetchImpl, token, 'POST', resource + '/removePassword', { keyId }); });

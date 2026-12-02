@@ -337,6 +337,11 @@ describe('Azure project state operator connection', () => {
     expect(additions.map(c => c.url)).toEqual([objectId, ordinaryObject].map(id => 'https://graph.microsoft.com/v1.0/applications/' + id + '/addPassword'));
     expect(releasePasswords).toHaveLength(2);
     expect(first.secret!.value).not.toBe(second.secret!.value);
+    // Every credential issued for this computer lasts 90 days, not a year: a leaked one is useful for that long at most.
+    for (const expiresAt of [first.secret!.expiresAt, second.secret!.expiresAt, ...receipts.map(receipt => (receipt as { endDateTime: string }).endDateTime)]) {
+      const days = (Date.parse(expiresAt) - Date.now()) / (24 * 3600_000);
+      expect(days).toBeGreaterThan(89); expect(days).toBeLessThanOrEqual(90);
+    }
     expect(cloud.calls.slice(start).some(c => /subscriptions\/[^/]+\/providers\/Microsoft/.test(c.url))).toBe(false);
     expect(first.projectStateAccess).toMatchObject({ resourceGroup: group, clientId, principalId: principal, clientSecret: secrets[0] });
     expect(second.projectStateAccess?.clientSecret).toBe(secrets[1]);
