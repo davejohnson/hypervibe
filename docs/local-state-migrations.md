@@ -1,5 +1,7 @@
 # Local SQLite history reconciliation
 
+On the Mac that originally ran an apply, `hv_runs action="mark-interrupted"` can close an older running record that predates process tracking. Check the original deployment and any provider operations first. Supply its exact project, environment, run ID and `confirmStopped=true`. Hypervibe checks the processes holding the database on local disk, preserves the receipts and records that the cloud outcome is unknown. Run `hv_status` and make a fresh plan. Newer applies already record their process identity and use the existing automatic recovery.
+
 Local SQLite migration versions are unrelated to PostgreSQL database schemas.
 Invoice Perfect's `public` and `invoice_perfect_workflow` schemas are intentional
 application namespaces. This reconciliation neither opens nor changes those
