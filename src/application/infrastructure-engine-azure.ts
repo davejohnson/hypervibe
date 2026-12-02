@@ -417,9 +417,12 @@ function azureDatabaseTarget(environment: EnvironmentSpec, context: Pick<AzureEn
     dnsZoneId: group + '/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com' };
 }
 
-/** One environment's configuration input. Workloads are created from `image` (the last build, or the commit this apply builds). */
+/**
+ * One environment's configuration input. Workloads are created from `image` (the last build, or the commit this apply builds);
+ * `images` names a different one for single services. Azure ignores it for a workload that already exists.
+ */
 export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<AzureEngineContext, 'observerRepository' | 'connection' | 'prefix' | 'shared' | 'vault'> & Partial<Pick<AzureEngineContext, 'legacyNames'>> & { environment: Pick<Environment, 'id'> & Partial<Pick<Environment, 'platformBindings'>> },
-  extra: { secretKeys: string[]; image?: string }): AzureEngineInput {
+  extra: { secretKeys: string[]; image?: string; images?: Record<string, string> }): AzureEngineInput {
   const environmentSpec = spec.environments[environmentName]!;
   const storageAccount = azureStorageAccountName({ subscriptionId: context.connection.subscriptionId, environmentId: context.environment.id, prefix: context.prefix });
   const services = extra.image ? Object.entries(environmentSpec.services).sort(([a], [b]) => a.localeCompare(b)) : [];
@@ -471,15 +474,15 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       const env = envFor(logicalName);
       const port = Number(env.PORT);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Service ${logicalName}: PORT must be a port number.`);
-      return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, public: service.public ?? true, targetPort: port, env,
+      return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, public: service.public ?? true, targetPort: port, env,
         ...(service.alwaysOn ? { alwaysOn: true } : {}), ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
     }),
     workers: services.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
-      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, env: envFor(logicalName), ...command(service.startCommand),
+      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, env: envFor(logicalName), ...command(service.startCommand),
       ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
     })),
     jobs: services.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
-      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.image!, env: envFor(logicalName),
+      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, env: envFor(logicalName),
       schedule: service.cronSchedule!, ...command(service.startCommand),
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
@@ -781,7 +784,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const commit = !binding.image && workloads ? await localCommit(project) : undefined;
   const buildRegistry = azureSelectedBuildRegistry(buildInput);
   const image = binding.image ?? (commit ? `${buildRegistry.loginServer}/${AZURE_IMAGE_REPOSITORY}:${commit.commitSha}` : undefined);
-  const buildActions: PlanAction[] = commit ? [{
+  let buildActions: PlanAction[] = commit ? [{
     id: 'build:image', type: 'create', verified: true, resource: { kind: 'service', name: 'image', provider: 'azure' },
     reason: `Hypervibe will build commit ${commit.commitSha.slice(0, 12)} with ACR Tasks (about 2 cents) so the workloads start from it.`,
     dependsOn: [...sharedChanging, ...changing(buildInfrastructureActions), ...changing(secretActions)],
@@ -819,6 +822,28 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
     if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
   }
+  // A service this plan creates has no release of its own. Started from the last release's image it fails when its
+  // code is newer than that release. So it is built from the commit being planned. Every service that already
+  // exists keeps its image (Azure ignores the planned one for it), and the release record is not changed.
+  const starting = binding.image ? planned.actions.filter(action => action.type === 'create' && action.resource.kind === 'service'
+    && action.id === 'service:' + action.resource.name && environmentSpec.services[action.resource.name]).map(action => action.resource.name).sort() : [];
+  const checkout = starting.length ? await localCommit(project) : undefined;
+  const fresh = checkout && binding.imageCommit !== checkout.commitSha ? checkout : undefined;
+  if (fresh) {
+    const freshImage = `${buildRegistry.loginServer}/${AZURE_IMAGE_REPOSITORY}:${fresh.commitSha}`;
+    input = { ...buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all.filter((key) => !secrets.unset?.includes(key)), image: binding.image!,
+      images: Object.fromEntries(starting.map(name => [name, freshImage])) }), retireSpendWarning: input.retireSpendWarning, ...(input.adoptRoleAssignments ? { adoptRoleAssignments: input.adoptRoleAssignments } : {}) };
+    planId = crypto.randomUUID();
+    planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, retirementScope });
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
+    buildActions = [{
+      id: 'build:image', type: 'create', verified: true, resource: { kind: 'service', name: 'image', provider: 'azure' },
+      reason: `Hypervibe will build commit ${fresh.commitSha.slice(0, 12)} with ACR Tasks (about 2 cents) for ${starting.join(', ')}, which ${starting.length > 1 ? 'do' : 'does'} not exist yet. Services that are already running keep their current release.`,
+      dependsOn: [...sharedChanging, ...changing(buildInfrastructureActions), ...changing(secretActions)],
+      metadata: { operation: AZURE_IMAGE_BUILD_OPERATION, subscriptionId: context.connection.subscriptionId, commitSha: fresh.commitSha, directory: fresh.directory, newWorkloads: starting },
+    }];
+  }
   const domainOwners = azureDomainBindings(azureBinding(context.environment));
   if (domainOwners.some(({ scope }) => planned.actions.some(action => action.id === 'service:' + scope.service && ['replace', 'destroy', 'create'].includes(action.type))))
     return { blocked: ['Retire the Azure hostname through a reviewed DNS and hosting plan before replacing its original Container App.'] };
@@ -844,7 +869,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(networkingUnchecked ? ['Hypervibe could not check that networking (Microsoft.Network) is turned on for this subscription. If the apply reports that the subscription is not registered for it, run hv_connections provider="azure" action="connect" and apply again.'] : []),
     ...(Object.keys(input.secretServices ?? {}).length ? [`Limited secrets (${Object.entries(input.secretServices!).map(([key, services]) => `${key}: ${services.join(', ') || 'no service'}`).join('; ')}): each named service runs as its own identity, and the shared runtime identity is given no role on them. Hypervibe checked the shared identity's built-in role assignments in Azure and found none that reaches them; custom roles and roles held through a group are not checked. A value that other services held before this apply stays known to them; rotate it afterwards.`] : []),
     ...newWorkloadImageNote(actions, Object.keys(environmentSpec.services), { released: Boolean(binding.image),
-      fromThisCommit: binding.imageCommit !== undefined && binding.imageCommit === (await localCommit(project))?.commitSha }),
+      fromThisCommit: Boolean(fresh) || (binding.imageCommit !== undefined && binding.imageCommit === (await localCommit(project))?.commitSha) }),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   const recorded = recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
@@ -1002,7 +1027,8 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
       const build = deps.buildImage ?? (await import('./infrastructure-engine-azure-release.js')).buildAzureImage;
       const built = await build(context, { directory: String(metadata.directory), commitSha: String(metadata.commitSha) });
       if ('error' in built) return { success: false, ...(built.unknown ? { status: 'pending' as const } : {}), message: built.error, error: built.error, ...(built.logsUrl ? { data: { buildLogsUrl: built.logsUrl } } : {}) };
-      updateBinding(ctx, context, { image: built.image, imageCommit: String(metadata.commitSha), imageEvidence: 'bootstrap' });
+      // An image built only for services that do not exist yet is not the environment's release: the others still run the earlier one.
+      if (!Array.isArray(metadata.newWorkloads)) updateBinding(ctx, context, { image: built.image, imageCommit: String(metadata.commitSha), imageEvidence: 'bootstrap' });
       return { success: true, message: `Built ${built.image}.`, data: { imageUri: built.image, ...(built.logsUrl ? { buildLogsUrl: built.logsUrl } : {}) } };
     }
     case AZURE_DATABASE_LOGIN_OPERATION: {
