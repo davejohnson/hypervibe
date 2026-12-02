@@ -1,3 +1,5 @@
+import type { GcpDatabaseHost } from '../../../../domain/services/gcp-database-location.js';
+
 /**
  * Everything a workload may know about its database: where the socket is and
  * where an on-demand worker counts pending work. Nothing here says who created
@@ -6,6 +8,8 @@
  * owns from one it was handed.
  */
 export interface GcpDatabaseConnection {
+  /** Owner evidence kept by the attachment lifecycle. Workloads receive only the socket and database target. */
+  hostEnvironment?: GcpDatabaseHost;
   /** `project:region:instance` for the Cloud Run socket: a literal, or a reference into this configuration. */
   connectionName: string;
   /** False until the app's login exists, so a first deployment never points services at a database they cannot log in to. */

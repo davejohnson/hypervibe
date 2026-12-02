@@ -1,3 +1,4 @@
+import { grantHostWorker } from './host-worker.js';
 import crypto from 'node:crypto';
 import {
   TENANT_WRITER_LOCK, TenantBusyError, TenantRefusedError, dropTenant, ensureTenant, listTenants, observeTenant, retireTenantLogin, setTenantLoginPassword, tenantNames,
@@ -5,7 +6,7 @@ import {
 } from '../../adapters/providers/database/tenant-database.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
-import { gcpDatabaseOnSharedServer, type GcpDatabaseBinding } from '../gcp-database-location.js';
+import { gcpDatabaseOnSharedServer, type GcpDatabaseHost, type GcpDatabaseBinding } from '../gcp-database-location.js';
 import { connectionUrl } from '../infrastructure-engine-database.js';
 import { SERVER_BUSY, Stop, blocked, newPassword, pending, withAdministrator, type ServerAddress } from './administrator.js';
 import type { Seen, SeenConnectionSecret, SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
@@ -29,6 +30,7 @@ export interface StepMetadata {
   instanceName: string;
   databaseName: string;
   tenantId: string;
+  host?: GcpDatabaseHost;
   /** The environment's connection secret and its ownership labels. */
   secretId?: string;
   labels?: Record<string, string>;
@@ -228,6 +230,7 @@ async function issueCredential(context: StepContext, server: ServerAddress, tena
 
 const recordOf = (context: StepContext, identity: TenantIdentity, state: { activeLogin: string } | { allocation: 'started' }): SharedDatabaseRecord => ({
   instanceName: context.metadata.instanceName, gcpProjectId: context.scope.gcpProjectId, region: context.scope.region,
+  ...(context.scope.host && { hostEnvironment: context.scope.host }),
   databaseName: identity.names.database, placement: 'app', tenantId: identity.tenantId, ...state,
 });
 
@@ -267,6 +270,7 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
       // A new database is made only when the server itself says none exists and none was ever finished for this environment.
       await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? DEFAULT_CONNECTION_LIMIT,
         preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' });
+      if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
       const current = await credential();
       if (current.ready) {
         context.record(recordOf(context, identity, { activeLogin: current.login! }));

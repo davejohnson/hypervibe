@@ -196,7 +196,6 @@
   ],
   "engine-name-branch": [],
   "cloud-api-outside-adapters": [
-    "src/application/infrastructure-engine-database.ts -> googleapis.com",
     "src/domain/services/cloud-prepare.execute.ts -> googleapis.com",
     "src/domain/services/connection-guidance.ts -> login.microsoftonline.com",
     "src/domain/services/connection-guidance.ts -> signin.aws.amazon.com",

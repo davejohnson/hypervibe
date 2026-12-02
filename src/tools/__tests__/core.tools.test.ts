@@ -7,6 +7,7 @@ import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as publishedSetup from '../../application/production-git.js';
 import * as careBranch from '../../application/project-care-defaults.js';
+import { gcpCostReview } from '../../application/environment-costs.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -219,6 +220,36 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('gives a new cloud preview its own Google project and a database on the live app server', async () => {
+    const t = await makeClient();
+    const project = 'shared-site';
+    try {
+      const cloud = { hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { web: {} }, database: {} };
+      const result = await t.call('hv_spec', { project, spec: {
+        gitRemoteUrl: 'https://github.com/examples/shared-site.git', primaryEnvironment: 'site',
+        environments: { rehearsal: cloud, site: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
+          separate: { ...cloud, database: { placement: 'dedicated' } },
+          overseas: { ...cloud, hosting: { ...cloud.hosting, region: 'europe-west1' } },
+          nextMajor: { ...cloud, database: { version: 18 } } },
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
+      const saved = await read();
+      expect(saved.rehearsal.database).toMatchObject({ placement: 'app', hostEnvironment: 'site', version: 16 });
+      expect(saved.rehearsal.hosting.gcpProjectId).toMatch(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/);
+      expect(saved.rehearsal.hosting.gcpProjectId).not.toEqual(saved.site.hosting.gcpProjectId);
+      expect(saved.site.database).toMatchObject({ placement: 'dedicated', appAccess: 'database-only' });
+      expect(saved.separate.database).not.toHaveProperty('hostEnvironment');
+      expect(saved.overseas.database).toMatchObject({ placement: 'dedicated' });
+      expect(saved.nextMajor.database).toMatchObject({ placement: 'dedicated', version: 18 });
+      const databaseCosts = gcpCostReview(saved.rehearsal).items.filter(item => item.item.includes('Postgres'));
+      expect(databaseCosts).toEqual([expect.objectContaining({ item: expect.stringContaining('site’s existing Cloud SQL') })]);
+      expect(databaseCosts[0]).not.toHaveProperty('sharedMonthlyUsd');
+      expect((await t.call('hv_spec', { project, spec: {} })).ok).toBe(true);
+      expect(await read()).toEqual(saved);
+    } finally { await t.close(); }
+  });
+
   it('records new managed database defaults and leaves existing database declarations alone', async () => {
     const t = await makeClient();
     const name = 'database-settings';

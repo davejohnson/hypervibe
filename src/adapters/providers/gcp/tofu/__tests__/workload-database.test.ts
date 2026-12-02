@@ -104,6 +104,30 @@ describe('with a database named for the workloads', () => {
     for (const template of Object.values(containers({ ...base, database: { ...ownInstance, wireServices: false }, workloadDatabase: elsewhere }))) expect(wiring(template)).toEqual(ON_ELSEWHERE);
   });
 
+  it('attaches every staging workload to the owner socket, with staging credentials and a staging-only wake query', () => {
+    const host = { id: 'owner', name: 'live', gcpProjectId: 'host-project', instanceName: 'production-server', region: base.region, createdAt: '2026-01-01T00:00:00Z' };
+    const socket = host.gcpProjectId + ':' + host.region + ':' + host.instanceName;
+    const credential = { secretId: 'staging-database-url', version: '3' };
+    const childDatabase = 'app_staging_0123456789ab';
+    const target = { connection: { ...elsewhere.connection, connectionName: socket, hostEnvironment: host,
+      workerQuery: { projectId: host.gcpProjectId, instanceName: host.instanceName, databaseName: childDatabase } },
+      credential, databaseSecretIds: [own.secretId, credential.secretId] };
+    const input = { ...base, services: [web, { ...worker, pendingWorkQuery: 'SELECT count(*) FROM jobs' }, cron], workloadDatabase: target };
+    for (const template of Object.values(containers(input))) {
+      const refs = wiring(template);
+      expect(refs.sockets).toEqual([socket]);
+      expect(refs.secrets.DATABASE_URL).toBe('staging-database-url@3');
+    }
+    const wake = files(input)['workerpools.tf.json']!.resource.google_workflows_workflow.jobs_waker;
+    expect(wake.project).toBe(base.projectId);
+    expect(wake.service_account).toBe(runtime);
+    expect(wake.source_contents).toContain('/projects/host-project/instances/production-server/executeSql');
+    expect(wake.source_contents).toContain('"database":"' + childDatabase + '"');
+    expect(wake.source_contents).toContain('/projects/' + base.projectId + '/locations/' + base.region + '/workerPools/');
+    const wrong = { ...target, connection: { ...target.connection, workerQuery: { ...target.connection.workerQuery, databaseName: 'app' } } };
+    expect(() => files({ ...input, workloadDatabase: wrong })).toThrow(/consumer database/);
+  });
+
   it('points an on-demand worker\'s pending-work check at it too, and nothing in that check names the own instance', () => {
     const counting = { ...worker, pendingWorkQuery: 'SELECT count(*) FROM jobs' };
     const check = (input: GcpCloudRunEngineInput): string => files(input)['workerpools.tf.json']!.resource.google_workflows_workflow.jobs_waker.source_contents;

@@ -22,6 +22,9 @@ import type { EngineConfiguration } from '../../domain/ports/infrastructure-engi
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext, type CommandContext } from '../context.js';
+import * as hosts from '../gcp-database-host.js';
+import * as access from '../gcp-database-host-access.js';
+import * as logins from '../gcp-database-host-logins.js';
 import { applyGcpInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../infrastructure-engine.js';
 
 function postgresBin(): string {
@@ -431,4 +434,115 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     expect(JSON.stringify(ctx.repos.environments.findById(environments.production!.id)!.platformBindings)).not.toMatch(/hv_admin|password/i);
     expect(JSON.stringify(ctx.repos.runs.findByEnvironmentId(environments.production!.id, 100))).not.toMatch(/hv_admin/);
   });
+  it('routes the saved consumer plan and releases its data before forgetting the owner lock', async () => {
+    const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });
+    const child = ctx.repos.environments.create({ projectId: project.id, name: 'consumer' });
+    const hostSpec = { hosting: { provider: 'cloudrun', region: REGION }, services: {}, database: { provider: 'cloudsql', appAccess: 'database-only' } };
+    const childSpec = { hosting: { provider: 'cloudrun', region: REGION },
+      services: { web: { databaseEnvAliases: { JOB_DB_URL: 'DATABASE_URL' } } }, database: { provider: 'cloudsql', hostEnvironment: 'host' } };
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { host: hostSpec, consumer: childSpec } });
+    ctx.repos.environments.updatePlatformBindings(owner.id, { provider: 'cloudrun', projectId: 'owner-project', environmentId: REGION, engine: { kind: 'opentofu', database: { instanceName: 'original-instance' } } });
+    const original = ctx.repos.environments.findById(owner.id)!.platformBindings;
+
+    const held = await planGcpTeardown(ctx, { project, spec, specRevision: ++revision, environmentName: 'host' });
+    expect(held).toMatchObject({ blocked: [expect.stringMatching(/consumer.*host/)] });
+    ctx.repos.environments.updatePlatformBindings(child.id, { engine: { kind: 'opentofu', database: { instanceName: 'older-dedicated' } } });
+    const existing = await planGcpInfrastructureEngine(ctx, { project, spec, specRevision: ++revision, environmentName: 'consumer' });
+    expect(existing).toMatchObject({ blocked: [expect.stringMatching(/fresh consumer/)] });
+    expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toMatchObject({ database: { instanceName: 'older-dedicated' } });
+    ctx.repos.environments.updatePlatformBindings(child.id, { engine: {} });
+
+    const identity = { id: owner.id, name: owner.name, gcpProjectId: 'owner-project', instanceName: 'original-instance', region: REGION, createdAt: '2026-01-01T00:00:00Z' };
+    const runtimeEmail = 'runtime@demo-project.iam.gserviceaccount.com';
+    const receipt = { identity, consumerProjectId: GCP, runtimeServiceAccountEmail: runtimeEmail, clientAccounts: [runtimeEmail], onDemand: false };
+    const saved = (ctx.repos.environments.findById(child.id)!.platformBindings.engine ?? {}) as Record<string, unknown>;
+    expect(saved.database).toBeUndefined();
+    // The separate IAM, native host and login controllers have their own provider-contract tests.
+    // Supply their verified output here. The environment planner, SQL allocation, saved plans, executor and receipts remain real.
+    const mockHost = vi.spyOn(hosts, 'resolveDatabaseHost').mockResolvedValue({
+      receipt, ownerToken: 'synthetic-host-token',
+      attachment: { identity, administrator: 'hv_test_consumer_setup' }, loginTarget: { projectId: project.id, childId: child.id, host: identity },
+      accessTarget: {
+        projectId: project.id, environmentId: child.id, consumerProjectId: GCP, region: REGION, runtimeServiceAccountEmail: runtimeEmail,
+        clientAccounts: [runtimeEmail], onDemand: false, hostEnvironment: identity
+      }, engine: {} as never,
+      cloud: childCloud => ({
+        ...childCloud, listServers: async () => ({
+          state: 'listed', servers: [{
+            instanceName: identity.instanceName, createdAt: identity.createdAt,
+            nativeConnectionName: [identity.gcpProjectId, REGION, identity.instanceName].join(':'), majorVersion: major, region: REGION, runnable: true, deletionProtection: true,
+            labels: { 'managed-by': 'hypervibe', 'hv-environment': owner.id.toLowerCase() }
+          }]
+        })
+      })
+    });
+    const state = vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockResolvedValue({ ok: true, present: false });
+    const sqlUsers = vi.spyOn(logins, 'planHostLogins').mockResolvedValue(undefined);
+    let granted = false;
+    let failFirstGrant = true;
+    const connections = vi.spyOn(access, 'planDatabaseHostAccess').mockImplementation(async (target, _tokens, remove = false) => {
+      if (granted === !remove) return;
+      const id = crypto.randomUUID();
+      return {
+        id: 'database-host-access:' + id, verified: true, requiresConfirm: true, type: 'update', reason: 'Change the exact consumer grant.',
+        resource: { kind: 'project', name: identity.gcpProjectId, provider: 'gcp' },
+        metadata: { planId: id, operation: 'gcpDatabaseHostAccess', hostEnvironmentId: identity.id, gcpProjectId: target.consumerProjectId,
+          fingerprint: remove ? 'remove-test-grant' : 'attach-test-grant', segment: segmentOf(id) },
+      };
+    });
+    const applyAccess = vi.spyOn(access, 'applyDatabaseHostAccess').mockImplementation(async (_target, _tokens, action, confirmed, remove = false) => {
+      if (!confirmed.includes(action.id) || granted === !remove) throw Error('Approved grant was not sent to apply.');
+      if (failFirstGrant) {
+        failFirstGrant = false;
+        return { success: false, status: 'blocked', message: 'Temporary Google error before granting access.' };
+      }
+      granted = !remove;
+      return { success: true, message: 'Verified exact grant.' };
+    });
+    const verify = vi.spyOn(access, 'verifyDatabaseHostAccess').mockResolvedValue(undefined);
+    try {
+      const removingProject = await plan(spec, child.name);
+      ctx.repos.projects.updatePolicies(project.id, current => ({ ...current.policies, gcpProjectRemovals: {
+        [identity.gcpProjectId]: { stage: 'requested', requestId: 'concurrent-deletion', projectNumber: '4242' },
+      } }));
+      expect((await apply(removingProject)).success).toBe(false);
+      expect(applyAccess).not.toHaveBeenCalled();
+      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).not.toHaveProperty('databaseHost');
+      ctx.repos.projects.updatePolicies(project.id, current => ({ ...current.policies, gcpProjectRemovals: {} }));
+      const interrupted = await plan(spec, child.name);
+      expect((await apply(interrupted)).success).toBe(false);
+      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toMatchObject({ databaseHost: receipt });
+      expect(granted).toBe(false);
+      const attach = await plan(spec, child.name);
+      expect(attach.actions).toHaveLength(1);
+      const grant = attach.actions[0]!;
+      expect(grant.metadata?.operation).toBe('gcpDatabaseHostAccess');
+      expect((await apply(attach)).success).toBe(true);
+      expect(applyAccess.mock.calls[1]?.[2]).toEqual(grant);
+      const first = await plan(spec, child.name);
+      expect(first.confirmActions).toContain('shared-database:allocate');
+      expect(first.saved).toMatchObject({ lockEnvironmentIds: [owner.id], engine: { databaseHost: receipt } });
+      expect((await apply(first)).success).toBe(true);
+      const bound = ctx.repos.environments.findById(child.id)!.platformBindings.engine as { database?: { databaseName?: string } };
+      expect(await reach(urls(child.name)[0]!)).toBe(bound.database?.databaseName);
+      expect(changes(await plan(spec, child.name))).toEqual([]);
+      const tear = await plan(spec, child.name, true);
+      expect(tear.actions.map(a => a.id)).toContain('shared-database:release');
+      expect(tear.actions.map(a => a.id)).not.toContain('cleanup:leftovers');
+      expect((await apply(tear)).success).toBe(true);
+      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toMatchObject({ databaseHost: receipt });
+      const detach = await plan(spec, child.name, true);
+      expect(detach.actions).toHaveLength(1);
+      expect(detach.actions[0]?.metadata?.operation).toBe('gcpDatabaseHostAccess');
+      expect((await apply(detach)).success).toBe(true);
+      expect(applyAccess.mock.calls[2]?.[2]).toEqual(detach.actions[0]);
+      expect(applyAccess.mock.calls[2]?.[4]).toBe(true);
+      const finish = await plan(spec, child.name, true);
+      expect(changes(finish)).toEqual(['update database-host:forget']);
+      expect((await apply(finish)).success).toBe(true);
+      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).not.toHaveProperty('databaseHost');
+      expect(ctx.repos.environments.findById(owner.id)!.platformBindings).toEqual(original);
+    } finally { mockHost.mockRestore(); state.mockRestore(); sqlUsers.mockRestore(); connections.mockRestore(); applyAccess.mockRestore(); verify.mockRestore(); }
+  });
+
 });

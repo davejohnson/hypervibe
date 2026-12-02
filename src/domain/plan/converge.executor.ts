@@ -85,6 +85,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     const honest = action.id === `shared-database:${sharedStep}` && action.resource.kind === 'database' && action.metadata?.engineSegment === undefined && (types[sharedStep] ?? []).includes(action.type)
       && (!destroys || (action.dataBearing === true && action.requiresConfirm === true))
       && (sharedStep !== 'unprotect-server' || action.requiresConfirm === true)
+      && (sharedStep !== 'allocate' || action.metadata?.host === undefined || action.requiresConfirm === true)
       // The switch shuts the app out of its database for a while: it is never applied without the person saying so.
       && (sharedStep !== 'switch' || action.requiresConfirm === true)
       && (sharedStep !== 'server' || (action.billable === true && action.requiresConfirm === true));
@@ -438,7 +439,7 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A domain handoff requires its own plan.' });
   }
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
-  const engineOperations = ['gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports',
+  const engineOperations = ['gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
@@ -460,11 +461,32 @@ export const planRunDocumentSchema = z.object({
   }
   if (document.scope === 'infrastructure-engine') {
     const engine = (document as { engine?: { planId?: unknown } }).engine;
+    const host = (engine as { databaseHost?: { identity?: { id?: string } } } | undefined)?.databaseHost;
+    const hostLock = host === undefined ? !document.lockEnvironmentIds?.length : typeof host?.identity?.id === 'string'
+      && isDeepStrictEqual(document.lockEnvironmentIds, [host.identity.id]);
+    const hostStage = document.actions.find(action => ['gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
+    if (hostStage && (!host || document.actions.length !== 1 || !hostStage.verified || hostStage.resource.provider !== 'gcp'
+      || hostStage.resource.kind !== 'environment' || engineSegmentOf(hostStage)
+      || !(hostStage.id === 'database-host:logins' && hostStage.metadata?.operation === 'gcpDatabaseHostLogins' && hostStage.requiresConfirm === true
+        && ['update', 'destroy'].includes(hostStage.type) || hostStage.id === 'database-host:forget' && hostStage.metadata?.operation === 'gcpDatabaseHostForget' && hostStage.type === 'update'))) {
+      ctx.addIssue({ code: 'custom', message: 'The tenant login and detach stages require their exact reviewed host and action.' });
+    }
     if (typeof engine?.planId !== 'string' || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || document.lockEnvironmentIds?.length
+      || document.integrationFingerprints || !hostLock
       || document.actions.some((action) => action.type !== 'noop' && !engineSegmentOf(action)
         && !engineOperations.includes(String(action.metadata?.operation)))) {
       ctx.addIssue({ code: 'custom', message: 'Engine plans contain only reviewed engine changes and Hypervibe-owned secret actions.' });
+    }
+    const hostAccess = document.actions.find(action => action.metadata?.operation === 'gcpDatabaseHostAccess');
+    if (hostAccess) {
+      const metadata = hostAccess.metadata!;
+      if (document.actions.length !== 1 || !hostAccess.verified || !hostAccess.requiresConfirm || hostAccess.type !== 'update'
+        || hostAccess.resource.kind !== 'project' || hostAccess.resource.provider !== 'gcp' || engineSegmentOf(hostAccess)
+        || !z.uuid().safeParse(metadata.planId).success || hostAccess.id !== 'database-host-access:' + metadata.planId
+        || metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId || hostAccess.resource.name === metadata.gcpProjectId
+        || !isDeepStrictEqual(document.lockEnvironmentIds, [metadata.hostEnvironmentId])) {
+        ctx.addIssue({ code: 'custom', message: 'Database host IAM requires one exact reviewed grant stage locked to both environments.' });
+      }
     }
     const observer = document.actions.find(action => action.metadata?.operation === 'gcpRuntimeObserverSetup');
     if (observer && (document.actions.filter(a => a.type !== 'noop').length !== 1 || observer.type !== 'update'

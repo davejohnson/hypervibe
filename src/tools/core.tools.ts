@@ -610,7 +610,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
           recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
-            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])));
+            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
