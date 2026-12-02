@@ -2,6 +2,7 @@ import { serviceRuntimeEnv } from '../services/runtime-env-policy.js';
 import type { EnvironmentSpec, ProjectRuntimeSpec, ServiceSpec } from '../spec/spec.schema.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { createHash } from 'crypto';
+import { normalizeGitSourceRepo } from '../../lib/git-remote.js';
 import { migrationReleaseCommandWarning, withMigrationReleaseCommand } from '../spec/spec-bootstrap.js';
 import type { ObservedState, ObservedService } from '../ports/observe.port.js';
 import { hashEnvValue } from '../ports/observe.port.js';
@@ -1745,23 +1746,13 @@ function seedCommandHash(command: string): string {
 }
 
 /** Strip URL prefixes/.git and lowercase so "owner/repo" forms compare equal. */
-function normalizeRepo(repo?: string): string | undefined {
-  if (!repo) return undefined;
-  return repo
-    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '')
-    .toLowerCase() || undefined;
-}
-
 /** Returns a human-readable drift reason when the live deploy source diverges from the spec. */
 function diffDeploySource(
   expected: { repo: string; branch: string },
   live: ObservedService
 ): string | undefined {
-  const liveRepo = normalizeRepo(live.source?.repo);
-  const wantedRepo = normalizeRepo(expected.repo);
+  const liveRepo = normalizeGitSourceRepo(live.source?.repo);
+  const wantedRepo = normalizeGitSourceRepo(expected.repo);
   if (!liveRepo) {
     return `Deploy source is not connected (expected ${expected.repo}@${expected.branch}); pushes will not deploy`;
   }

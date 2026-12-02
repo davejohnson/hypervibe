@@ -14,6 +14,10 @@ export interface GitDeploySource {
   branch: string;
 }
 
+export function isManualNativeDeploy(deploy: DesiredState['deploy']): boolean {
+  return deploy?.strategy === 'branch' && deploy.trigger === 'native' && deploy.autoDeploy === false;
+}
+
 export function resolveGitDeploySource(
   project: { id?: string; gitRemoteUrl?: string },
   environmentName: string,

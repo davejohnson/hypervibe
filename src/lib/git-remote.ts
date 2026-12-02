@@ -97,6 +97,16 @@ export function repositoryIdentity(remote?: string | null): string | null {
   return path.isAbsolute(remote) ? createHash('sha256').update(remote).digest('hex') : null;
 }
 
+/** Compare a provider's GitHub source slug or remote URL with a desired source. */
+export function normalizeGitSourceRepo(repo?: string): string | undefined {
+  return repo?.trim()
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase() || undefined;
+}
+
 /**
  * Parse an "owner/repo" pair from a GitHub remote URL.
  * Supports https, ssh://, and scp-style (git@github.com:owner/repo) remotes.

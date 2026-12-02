@@ -37,6 +37,17 @@ Production can release independently when the project also has staging. Set
 If an installed workflow already requires staging, explain the effect of
 removing that requirement in the workflow pull request.
 
+For an existing Railway app linked to a GitHub branch, keep `strategy="branch"`
+and `trigger="native"` to retain the source for manual releases. To turn off
+automatic releases before a policy change lands, run `hv_plan` with
+`scope="pause-autodeploy"` from the published production branch, review its
+service targets and apply that plan. Check the switches in
+`hv_status.deploySource.autoDeployByService`. Each service should read
+`false` before merging the policy change. An unknown value needs a fresh
+provider check. Set `deploy.autoDeploy=false` in the environment's published
+spec to keep this policy. A later explicit `hv_deploy` releases the reviewed
+branch commit for that environment.
+
 ### Change a setting without releasing new code
 
 Save the value first, then apply it. Non-secret values go in the environment's

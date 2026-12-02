@@ -48,7 +48,7 @@ import {
   isStripeWebhookAction,
 } from '../services/stripe-env.service.js';
 import { isHostingEnvRemovalAction } from '../services/hosting-env.service.js';
-import { isProviderNativeDeploySourceAction } from '../services/provider-native-deploy-source.service.js';
+import { PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { CACHE_OPERATIONS, isCacheAction } from '../services/cache-plan.service.js';
 import {
   GITHUB_ACTIONS_ROLLBACK_OPERATION,
@@ -105,6 +105,7 @@ export type PlanMutationCapability =
   | 'stripe.webhook.mutate'
   | 'hosting.env.remove'
   | 'hosting.deploy-source.disconnect'
+  | 'hosting.auto-deploy.set'
   | 'cache.provision'
   | 'cache.env.remove'
   | 'cache.destroy'
@@ -832,12 +833,15 @@ export function resolvePlanActionAuthority(
     return authority(action, 'hosting.env.remove');
   }
   if (
-    isProviderNativeDeploySourceAction(action)
+    action.metadata?.operation === PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION
     && exactResource(action, 'service')
     && action.type === 'update'
     && metadataString(action, 'serviceId')
   ) {
     return authority(action, 'hosting.deploy-source.disconnect');
+  }
+  if (reviewedNativeAutoDeploy(action) && providerRegistry.getMetadata(action.resource.provider)?.orchestration?.nativeBranchDeploy?.environmentAutoDeploy) {
+    return authority(action, 'hosting.auto-deploy.set');
   }
   if (
     isCacheAction(action)

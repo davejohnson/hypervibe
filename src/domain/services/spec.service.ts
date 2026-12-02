@@ -35,6 +35,7 @@ export interface DesiredState {
   deploy?: {
     strategy?: 'branch' | 'manual';
     trigger?: 'ci' | 'native';
+    autoDeploy?: boolean;
     /** Explicit branch for the current environment. */
     branch?: string;
     /** Legacy staging/production branch mapping. */

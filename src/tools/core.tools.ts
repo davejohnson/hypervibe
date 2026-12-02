@@ -6,7 +6,8 @@ import { recordNewDatabaseSettings } from '../application/new-database-settings.
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
-import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { normalizeGitSourceRepo, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
@@ -111,7 +112,7 @@ import {
   introducedEnvironmentVariableCoverageIssues,
   type EnvironmentVariableCoverageReport,
 } from '../domain/services/environment-variable-coverage.service.js';
-import { planProviderNativeDeploySources } from '../domain/services/provider-native-deploy-source.service.js';
+import { isNativeAutoDeployAction, observedNativeAutoDeployByService, planProviderNativeDeploySources } from '../domain/services/provider-native-deploy-source.service.js';
 import { planMaintenance } from '../domain/services/maintenance-plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { eligibleCredentialRequirements } from '../application/credential-plan-handoff.js';
@@ -215,20 +216,6 @@ function runtimeHealthSummary(observed: ObservedState | null) {
     status: 'unverified',
     reason: 'hv_status verifies desired infrastructure and managed variable attachment, not application behavior. Use hv_health for HTTP services and hv_logs source="service" errorsOnly=true for workers.',
   };
-}
-
-function normalizeGitSourceRepo(repo?: string): string | undefined {
-  if (!repo) {
-    return undefined;
-  }
-
-  return repo
-    .trim()
-    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '')
-    .toLowerCase() || undefined;
 }
 
 /** Normalize an observed service endpoint to a public http(s) origin. */
@@ -728,13 +715,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
   commands.register(
     'hv_plan',
-    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="repository" reviews GitHub files and native settings for the project. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
+    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="pause-autodeploy" turns off automatic releases on an existing native branch link before merging a manual release policy. scope="repository" reviews GitHub files and native settings for the project. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
     {
       project: projectField,
       env: envField,
       credential: z.string().optional().describe('Declared credential role to review across all aliases and environments.'),
       intent: z.enum(['adopt', 'rotate', 'remove']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database.'),
-      scope: z.enum(['full', 'repository', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Default full. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
+      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Default full. pause-autodeploy reviews turning off GitHub push deployments for the selected native branch environment. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Planning leaves both files unchanged. Loaded values are encrypted in the stored plan and never returned.'),
@@ -783,6 +770,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const cloudRunEnvironment = routingSpec?.spec.environments[routingEnvironment]?.hosting.provider === 'cloudrun';
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, routingEnvironment);
       const selected = routingSpec?.spec.environments[routingEnvironment];
+      if (scope === 'pause-autodeploy') {
+        if ([services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
+          return commandError('VALIDATION', 'Pausing automatic releases takes only project, env and scope.');
+        }
+        const native = selected && providerRegistry.getMetadata(selected.hosting.provider)?.orchestration?.nativeBranchDeploy;
+        if (!native?.environmentAutoDeploy || selected?.deploy?.strategy !== 'branch' || selected.deploy.trigger !== 'native') {
+          return commandError('VALIDATION', 'Select an existing environment that deploys through a supported native GitHub branch connection.');
+        }
+      }
       if (scope === 'spend') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent, deleteFinalSnapshot].some(value => value !== undefined)) {
           return commandError('VALIDATION', 'A billing report takes only project, env and scope="spend".');
@@ -958,7 +954,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const currentSpec = currentSpecResult?.spec;
       const plannedEnvironment = routingEnvironment;
       if (currentSpec && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery) validateInstalledProviders(currentSpec, plannedEnvironment);
-      const envRoot = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups'
+      const envRoot = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups' && scope !== 'pause-autodeploy'
         ? projectEnvRoot({ source: currentSpecResult?.source, projectName: project.name, projectGitRemoteUrl: project.gitRemoteUrl })
         : undefined;
       if (envRoot) preflightRepoEnvFiles(envRoot, scope === 'retained-cleanup' ? ['.env'] : ['.env', `.env.${plannedEnvironment}`]);
@@ -977,6 +973,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       let dnsActionsChanged = false;
       if (currentSpec && result.scope === 'full' && (scope === undefined || scope === 'full')
+        && !result.actions.some(isNativeAutoDeployAction)
         && ![services, envVars, envFile, secretRefs, credential, intent].some(value => value !== undefined)) {
         const hosted = await planHostedDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
           specRevision: result.specRevision, observed: result.observed, actions: result.actions });
@@ -1068,6 +1065,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       } else if (pending.length === 0) {
         hint = repositoryOnly
           ? 'The reviewed GitHub files and repository settings are in sync.'
+          : result.scope === 'pause-autodeploy'
+          ? 'Automatic releases are already paused for the selected services.'
           : result.scope === 'credentials'
           ? 'The reviewed credential configuration matches or has recorded synchronization. Write-only values, deployment, application operation and revocation still need their own evidence.'
           : result.scope === 'secrets'
@@ -1304,6 +1303,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ? buildCacheEnvVarsFromComponent(localCache).envVars
         : undefined;
       const hostingMetadata = providerRegistry.getMetadata(envSpec.hosting.provider);
+      const expectedSource = planService.expectedDeploySource(projectForStatus, envName, envSpec);
+      const nativeBranchDeploy = hostingMetadata?.orchestration?.nativeBranchDeploy;
       const diff = diffEnvironment({
         spec: envSpec,
         envName,
@@ -1313,7 +1314,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         customDomainManagement: hostingMetadata?.lifecycle?.hosting?.customDomains,
         customDomainRetarget: hostingMetadata?.lifecycle?.hosting?.customDomainRetarget,
         customDomainTrafficProxy: hostingMetadata?.lifecycle?.hosting?.domainTrafficProxy,
-        expectedSource: planService.expectedDeploySource(projectForStatus, envName, envSpec),
+        expectedSource,
         managedDatabaseEnvVars,
         managedCacheEnvVars,
       });
@@ -1341,12 +1342,16 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         verified: true,
         reason: 'Database password aliases do not reference their issuer. Run hv_plan with scope="database-credential-aliases" to review a repair.',
       }] : [];
-      const nativeDeploySources = planProviderNativeDeploySources({
+      const nativeSourceOptions = {
         environmentSpec: envSpec,
         observed,
         providerDisplayName: hostingMetadata?.displayName ?? envSpec.hosting.provider,
-        nonNativeSourcePolicy: hostingMetadata?.orchestration?.nativeBranchDeploy?.nonNativeSourcePolicy,
-      });
+        nonNativeSourcePolicy: nativeBranchDeploy?.nonNativeSourcePolicy,
+        supportsEnvironmentAutoDeploy: nativeBranchDeploy?.environmentAutoDeploy,
+        expectedSource,
+        bindings: parseHostingBindings(environment),
+      };
+      const nativeDeploySources = planProviderNativeDeploySources(nativeSourceOptions);
       const nativeDeploySourceDrift = nativeDeploySources.actions.filter((action) => action.type !== 'noop');
       const maintenance = observed && environment
         ? planMaintenance({
@@ -1358,7 +1363,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         : { actions: [] as PlanAction[], pending: false, providers: [] as string[], warnings: [] as string[] };
       const maintenanceDrift = maintenance.actions.filter((action) => action.type !== 'noop');
 
-      const expectedSource = planService.expectedDeploySource(projectForStatus, envName, envSpec);
       const observedSources = Object.fromEntries(
         (observed?.services ?? [])
           .filter((s) => s.source?.repo)
@@ -1382,6 +1386,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
       const deployStrategy = envSpec.deploy?.strategy ?? 'manual';
       const deployTrigger = deployStrategy === 'branch' ? envSpec.deploy?.trigger ?? 'ci' : undefined;
+      const autoDeployByService = deployTrigger === 'native' && nativeBranchDeploy?.environmentAutoDeploy
+        ? observedNativeAutoDeployByService(nativeSourceOptions)
+        : undefined;
       const ciDeploy = deployTrigger === 'ci'
         ? await planManagedCiDeploy({
           project: projectForStatus,
@@ -1515,13 +1522,21 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           },
         }
         : undefined;
-      const nativePushToDeploy = Boolean(
+      const nativeSourceReady = Boolean(
         deployStrategy === 'branch'
         && deployTrigger === 'native'
         && expectedSource
         && allServicesLinkedToExpectedSource
         && sourceWarnings.length === 0
       );
+      // One enabled service can release on push. Report "off" only when every switch is known to be off.
+      let nativePushToDeploy: boolean | null = nativeSourceReady;
+      if (autoDeployByService) {
+        const switches = Object.values(autoDeployByService);
+        nativePushToDeploy = null;
+        if (switches.includes(true) && sourceWarnings.length === 0) nativePushToDeploy = true;
+        else if (switches.length && switches.every(enabled => enabled === false)) nativePushToDeploy = false;
+      }
 
       return commandSuccess(
         {
@@ -1609,6 +1624,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ...(deployTrigger ? { trigger: deployTrigger } : {}),
             ...(expectedSource ? { expected: `${expectedSource.repo}@${expectedSource.branch}` } : {}),
             observed: observedSources,
+            ...(autoDeployByService ? { autoDeployByService } : {}),
             ...(deployStrategy === 'branch' && deployTrigger === 'ci'
               ? { ci: ciDeploySource }
               : {}),

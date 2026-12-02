@@ -2,6 +2,9 @@ import { localConnectionRoleInputs } from '../../../domain/services/connection-r
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
 import { createRailwayRegistryCredentialLifecycle } from './railway-registry-credential.js';
 import { railwayDeploySource } from './railway-deploy-source.js';
+import {
+  observeRailwayNativeRelease, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy, verifyRailwayNativeCommitTarget,
+} from './railway-native-release.js';
 import { runRailwayDatabaseTask } from './railway-database-task.js';
 import { createRailwayDatabaseInitializationInspection } from './railway-database-initialization-inspection.js';
 import { GraphQLClient, gql } from 'graphql-request';
@@ -40,6 +43,8 @@ import {
   parseHostingBindings,
   parseHostingServiceCreateRecovery,
   type EnvironmentTaskOptions,
+  type NativeCommitReleaseRequest,
+  type ServiceAutoDeployUpdate,
   type HostingServiceCreateRecovery,
 } from '../../../domain/ports/hosting.port.js';
 import {
@@ -5779,6 +5784,22 @@ export class RailwayAdapter implements
     }
   }
 
+  setServiceAutoDeploy(request: ServiceAutoDeployUpdate) {
+    return setRailwayAutoDeploy(this.client, request);
+  }
+
+  verifyNativeCommitTarget(request: NativeCommitReleaseRequest) {
+    return verifyRailwayNativeCommitTarget(this.client, request);
+  }
+
+  releaseNativeCommit(request: NativeCommitReleaseRequest, onAccepted?: (deploymentId: string) => void | Promise<void>) {
+    return releaseRailwayNativeCommit(this.client, request, onAccepted);
+  }
+
+  observeNativeCommitRelease(receipt: NativeCommitReleaseRequest & { deploymentId: string }) {
+    return observeRailwayNativeRelease(this.client, receipt);
+  }
+
   async disconnectDeploySource(params: { serviceId: string; projectId?: string; environmentId?: string }): Promise<Receipt> {
     if (!this.client) {
       throw new Error('Not connected. Call connect() first.');
@@ -7754,12 +7775,16 @@ export class RailwayAdapter implements
       // A project-global Service can have different sources and deployment
       // triggers in each environment. The first parent trigger is not evidence
       // about this instance. Incomplete or contradictory scope stays unknown.
+      const configuredSource = environmentConfig?.services?.[node.id]?.source;
       const sourceObservation = railwayDeploySource({
         projectId, serviceId: node.id, environmentId,
-        triggers: node.repoTriggers, instanceRepo: instanceSourceRepo, instanceSourceObserved,
+        triggers: node.repoTriggers, instanceRepo: instanceSourceRepo, instanceSourceObserved, configuredSource,
         cachedSource: bindings.services?.[observedServiceName]?.source,
       });
-      const sourceState = sourceObservation.state;
+      const autoDeploy = sourceObservation.state === 'connected' || instanceSourceRepo || instance.source?.repo || configuredSource?.repo
+        ? await readRailwayAutoDeploy(this.client, { projectId, environmentId, serviceId: node.id }) : undefined;
+      const source = autoDeploy?.source ?? sourceObservation.source;
+      const sourceState = autoDeploy ? 'connected' : sourceObservation.state;
       if (sourceState === 'unknown') {
         partial = true;
         warnings.push(`Could not verify environment-scoped deploy-source evidence for "${observedServiceName}"; source state remains unknown.`);
@@ -7783,10 +7808,9 @@ export class RailwayAdapter implements
           cronSchedule,
           public: isPublic,
         },
-        ...(sourceObservation.source
-          ? { source: sourceObservation.source }
-          : {}),
+        ...(source ? { source } : {}),
         sourceState,
+        ...(autoDeploy ? { autoDeployEnabled: autoDeploy.enabled } : {}),
         envVarKeys,
         envVarHashes,
         envVarState,
@@ -8263,7 +8287,10 @@ export interface RailwayProjectDetails {
       node: {
         id: string;
         name: string;
-        config?: { buckets?: Record<string, { region?: string; isCreated?: boolean; isDeleted?: boolean }> };
+        config?: {
+          buckets?: Record<string, { region?: string; isCreated?: boolean; isDeleted?: boolean }>;
+          services?: Record<string, { source?: { repo?: string; branch?: string; image?: string } }>;
+        };
       };
     }>;
   };
@@ -8397,6 +8424,7 @@ providerRegistry.register({
       },
       nativeBranchDeploy: {
         needsGitHubAppAccess: true,
+        environmentAutoDeploy: true,
         githubAppInstallUrl: 'https://github.com/apps/railway-app/installations/new',
         nonNativeSourcePolicy: 'disconnect',
       },

@@ -113,6 +113,7 @@ export function specToBootstrapParams(
     deploy = {
       strategy: env.deploy.strategy,
       ...(env.deploy.trigger ? { trigger: env.deploy.trigger } : {}),
+      ...(env.deploy.autoDeploy !== undefined ? { autoDeploy: env.deploy.autoDeploy } : {}),
       ...(env.deploy.branch ? { branch: env.deploy.branch } : {}),
     };
   }

@@ -3,6 +3,8 @@ import { isEngineManaged, releaseEngineServices } from '../application/infrastru
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
+import { releaseNativeServices } from '../application/native-commit-release.js';
+import { isManualNativeDeploy } from '../domain/services/deploy-source.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { deploymentPrerequisitePhase } from '../domain/plan/plan-stage.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
@@ -117,7 +119,7 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
 export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_deploy',
-    'Deploy services to an environment (staging, production, etc.). Plan-gated direct/manual deploys build and immediately apply a plan; managed-CI environments must dispatch only through hv_ci_trigger after selecting the reviewed definition with hv_ci_status, never through gh or a direct CI/provider API. To apply saved settings on a managed-CI environment without releasing new commits, pass redeployCurrent=true: it redeploys the exact verified image already running. The planId and applyRunId are returned for the audit trail. Hypervibe-owned application secrets are generated and installed automatically. Externally owned secret slots accept values only through secretRefs={KEY:"env:NAME"|"dotenv:/absolute/path/.env#KEY"|"file:/absolute/path"|"<manager>://..."}; values are resolved locally and encrypted into the plan. Ordinary envVars and env files cannot override managed keys. By default, .env.<env> then repo .env are considered as deploy input in envFile.mode="runtime". Requires a spec (hv_spec). Protected environments require confirm=true.',
+    'Deploy services to an environment (staging, production, etc.). With push deployments disabled on a supported native GitHub connection, hv_deploy releases the configured branch’s current full commit SHA to the existing services using their saved settings. It verifies the resulting deployment IDs. Change runtime settings separately with hv_plan and hv_apply. Plan-gated direct/manual deploys build and immediately apply a plan; managed-CI environments must dispatch only through hv_ci_trigger after selecting the reviewed definition with hv_ci_status, never through gh or a direct CI/provider API. To apply saved settings on a managed-CI environment without releasing new commits, pass redeployCurrent=true: it redeploys the exact verified image already running. The planId and applyRunId are returned for the audit trail. Hypervibe-owned application secrets are generated and installed automatically. Externally owned secret slots accept values only through secretRefs={KEY:"env:NAME"|"dotenv:/absolute/path/.env#KEY"|"file:/absolute/path"|"<manager>://..."}; values are resolved locally and encrypted into the plan. Ordinary envVars and env files cannot override managed keys. By default, .env.<env> then repo .env are considered as deploy input in envFile.mode="runtime". Requires a spec (hv_spec). Protected environments require confirm=true.',
     {
       project: projectField,
       env: envField,
@@ -217,6 +219,14 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
             ? { warnings: ['Only committed code was deployed; uncommitted changes in this repository were not included.'] } : {}),
           next: ['hv_health'],
         });
+      }
+
+      if (isManualNativeDeploy(envSpec.deploy)) {
+        if ([envVars, envFile, includeEnvFile, secretRefs].some(value => value !== undefined)) {
+          return commandError('VALIDATION', 'This release uses the existing service settings. Save configuration changes with hv_plan and hv_apply, then run hv_deploy.', { next: ['hv_plan'] });
+        }
+        return releaseNativeServices(ctx, { project, environment, spec: specResult.spec, specRevision: specResult.revision,
+          services, checkout: localRepositoryFor(project, specResult.source) });
       }
 
       const ciDeploy = ciBranchDeployGuidance(project, envName);
