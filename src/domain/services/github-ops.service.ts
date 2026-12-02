@@ -55,6 +55,15 @@ export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter }
   return { adapter };
 }
 
+/** Usage is read-only and optional: a missing connection or permission is an answer, not a failure. */
+export async function actionsUsage(slug: string): ReturnType<GitHubAdapter['readActionsUsage']> {
+  const [owner, repo] = slug.split('/');
+  if (!owner || !repo || slug.split('/').length !== 2) return { state: 'unknown', reason: 'The GitHub repository could not be determined.' };
+  const result = getGitHubAdapter(slug);
+  if ('error' in result) return { state: 'unknown', reason: 'No verified GitHub connection covers this repository.' };
+  return result.adapter.readActionsUsage(owner, repo);
+}
+
 
 export type {
   BranchDeployEnvironmentKind,

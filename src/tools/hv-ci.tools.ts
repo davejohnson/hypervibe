@@ -1,10 +1,10 @@
 import { checkedProductionSource } from '../application/production-checkout.js';
-import type { ActionsUsageReport } from '../adapters/providers/github/github-actions-usage.js';
 import { productionSource } from '../lib/production-source.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
+  actionsUsage,
   getGitHubAdapter,
 } from '../domain/services/github-ops.service.js';
 import {
@@ -153,15 +153,6 @@ function resolveRepoOrThrow(project: Project, repoOverride: string | undefined) 
     });
   }
   return { project: project.name, owner: parts[0], repo: parts[1] };
-}
-
-/** Usage is read-only and optional: a missing connection or permission is an answer, not a failure. */
-async function actionsUsage(slug: string): Promise<ActionsUsageReport> {
-  const [owner, repo] = slug.split('/');
-  if (!owner || !repo || slug.split('/').length !== 2) return { state: 'unknown', reason: 'The GitHub repository could not be determined.' };
-  const result = getGitHubAdapter(slug);
-  if ('error' in result) return { state: 'unknown', reason: 'No verified GitHub connection covers this repository.' };
-  return result.adapter.readActionsUsage(owner, repo);
 }
 
 function githubAdapterOrThrow({ project, owner, repo }: RepoRef): ConnectedGitHubAdapter {
