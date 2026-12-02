@@ -1,3 +1,4 @@
+import { mockManagedPublication } from './managed-publication.test-utils.js';
 import { AuditRepository } from '../../../adapters/db/repositories/audit.repository.js';
 import fs from 'fs';
 import os from 'os';
@@ -688,14 +689,25 @@ describe('GitHub infrastructure plan/apply', () => {
     expect(JSON.stringify(applied)).not.toContain('unavailable-secret-value');
   });
 
-  it.each([true, false])('starts a fresh managed publication after an exact closed legacy PR (merged=%s) and reuses it after lost acknowledgments', async merged => {
+  it.each([
+    {merged: true, multiple: false, retained: true},
+    {merged: false, multiple: false, retained: true},
+    {merged: true, multiple: true, retained: true},
+    {merged: true, multiple: true, retained: false},
+    {merged: false, multiple: true, retained: false},
+  ])('starts a fresh managed publication after closed legacy PRs and reuses it after lost acknowledgments ($merged, $multiple, $retained)', async ({merged, multiple, retained}) => {
     const branch = 'hypervibe/managed-ci-staging-e919a753';
     const base = 'b'.repeat(40), oldHead = 'c'.repeat(40), nextHead = 'd'.repeat(40);
-    const refs = new Map([['heads/main', base], ['heads/' + branch, oldHead]]);
+    const refs = new Map([['heads/main', base]]);
+    if (retained) refs.set('heads/' + branch, oldHead);
     const repos = {full_name: REPOSITORY};
     const old = infrastructurePull({number: 237, title: 'Renamed by reviewer', body: 'Superseded',
       state: 'closed', merged_at: merged ? '2026-10-30T10:00:00Z' : null, head: {ref: branch, sha: oldHead, repo: repos}, base: {ref: 'main', sha: base, repo: repos}});
-    const pulls: GitHubPullRequestSummary[] = [old];
+    const pulls: GitHubPullRequestSummary[] = multiple ? [
+      {...old, number: 152, merged_at: '2026-09-30T10:00:00Z', head: {...old.head, sha: '1'.repeat(40)}},
+      old,
+      {...old, number: 93, head: {...old.head, sha: '2'.repeat(40)}},
+    ] : [old];
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
     vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({default_branch: 'main'});
     vi.spyOn(GitHubAdapter.prototype, 'getRef').mockImplementation(async (_o, _r, ref) => refs.has(ref) ? {ref: 'refs/' + ref, object: {sha: refs.get(ref)!}} : null);
@@ -709,22 +721,108 @@ describe('GitHub infrastructure plan/apply', () => {
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue('old');
     const createCommit = vi.spyOn(GitHubAdapter.prototype, 'createPublicationCommit').mockResolvedValue(nextHead);
     const createPull = vi.spyOn(GitHubAdapter.prototype, 'createPullRequest').mockImplementation(async (_o, _r, input) => {
-      pulls.push(infrastructurePull({number: 238, title: input.title, html_url: 'https://github.com/owner/example/pull/238', state: 'open', merged_at: null,
+      const number = Math.max(...pulls.map(pull => pull.number)) + 1;
+      pulls.push(infrastructurePull({number, title: input.title, html_url: 'https://github.com/owner/example/pull/' + number, state: 'open', merged_at: null,
         head: {repo: repos, ref: input.head, sha: nextHead}, base: {repo: repos, ref: 'main', sha: base}}));
       throw new Error('Lost response');
     });
     const proposal = {repository: REPOSITORY, targetBranch: 'main', proposalBranch: branch, requireDefaultTarget: true, publicationAudit: new AuditRepository(),
       desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed content', hash: 'a'.repeat(64)}]};
-    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {pullRequestNumber: 238}});
-    pulls[1].title = 'Edited after publication'; pulls[1].body = null;
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {
+      branch: branch + '-after-237', previousPullRequestNumber: 237, pullRequestNumber: 238, head: nextHead,
+    }});
+    const created = pulls.at(-1)!;
+    created.title = 'Edited after publication'; created.body = null;
     expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {pullRequestNumber: 238}});
     expect(createPull).toHaveBeenCalledTimes(1);
     expect(createCommit).toHaveBeenCalledTimes(1);
     expect(update).not.toHaveBeenCalled();
-    expect(refs.get('heads/' + branch)).toBe(oldHead);
-    refs.set('heads/' + pulls[1].head.ref, 'e'.repeat(40));
+    expect(createCommit).toHaveBeenCalledWith('owner', 'example', base, expect.any(String), expect.any(Array));
+    expect(refs.get('heads/' + branch)).toBe(retained ? oldHead : undefined);
+    if (!retained) {
+      // An older publisher reused the deleted legacy branch while our successor PR was open.
+      pulls.push({...old, number: 242, head: {...old.head, sha: '4'.repeat(40)}});
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {
+        branch: created.head.ref, previousPullRequestNumber: 237, pullRequestNumber: 238,
+      }});
+      expect(createPull).toHaveBeenCalledTimes(1);
+    }
+    refs.set('heads/' + created.head.ref, 'e'.repeat(40));
     expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'blocked'});
     expect(createPull).toHaveBeenCalledTimes(1);
+    if (!retained) {
+      refs.set('heads/' + created.head.ref, nextHead);
+      created.state = 'closed';
+      const unfinished = 'heads/' + branch + '-after-238';
+      refs.set(unfinished, '5'.repeat(40));
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'blocked'});
+      expect(createPull).toHaveBeenCalledTimes(1);
+      refs.delete(unfinished);
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {
+        branch: branch + '-after-242', previousPullRequestNumber: 242, pullRequestNumber: 243,
+      }});
+      expect(createPull).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('keeps the v2 proposal when the first legacy PR closes between retries', async () => {
+    const {pulls, createPull, write} = mockManagedPublication(18);
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    const branch = 'hypervibe/managed-ci-legacy';
+    const proposal = {repository: REPOSITORY, targetBranch: 'main', proposalBranch: branch, requireDefaultTarget: true,
+      publicationAudit: new AuditRepository(), desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed', hash: 'a'.repeat(64)}]};
+    const original = {status: 'pending', data: {branch: branch + '-v2', pullRequestNumber: 18}};
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject(original);
+    const repository = {full_name: REPOSITORY};
+    pulls.push(infrastructurePull({number: 19, base: {ref: 'main', sha: 'a'.repeat(40), repo: repository},
+      head: {ref: branch, sha: 'c'.repeat(40), repo: repository}}));
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject(original);
+    expect(createPull).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  describe('ambiguous legacy publication history', () => {
+    const branch = 'hypervibe/managed-ci-legacy';
+    const repository = {full_name: REPOSITORY};
+    const base = 'a'.repeat(40);
+    const older = infrastructurePull({number: 12, head: {ref: branch, sha: '1'.repeat(40), repo: repository},
+      base: {ref: 'main', sha: base, repo: repository}});
+    const latest = {...older, number: 19, head: {...older.head, sha: '2'.repeat(40)}};
+
+    it.each([
+      {reason: 'an older PR is still open', history: [{...older, state: 'open' as const, merged_at: null}, latest]},
+      {reason: 'an older PR targets another branch', history: [{...older, base: {...older.base, ref: 'release'}}, latest]},
+      {reason: 'an older PR targets another repository', history: [{...older, base: {...older.base, repo: {full_name: 'other/example'}}}, latest]},
+      {reason: 'an older head belongs to another branch', history: [{...older, head: {...older.head, ref: 'unrelated'}}, latest]},
+      {reason: 'an older head belongs to another repository', history: [{...older, head: {...older.head, repo: {full_name: 'fork/example'}}}, latest]},
+      {reason: 'a PR number appears twice', history: [latest, latest]},
+      {reason: 'the list fills the GitHub response page', history: Array.from({length: 100}, (_, i) => ({...older, number: i + 1}))},
+      {reason: 'the legacy ref points to an older PR', history: [older, latest], ref: {ref: 'refs/heads/' + branch, object: {sha: older.head.sha}}},
+      {reason: 'the legacy ref has unpublished work', history: [older, latest], ref: {ref: 'refs/heads/' + branch, object: {sha: '3'.repeat(40)}}},
+      {reason: 'GitHub returned another ref', history: [older, latest], ref: {ref: 'refs/heads/unrelated', object: {sha: latest.head.sha}}},
+    ])('blocks before writing when $reason', async ({history, ref}) => {
+      vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
+      vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({default_branch: 'main'});
+      vi.spyOn(GitHubAdapter.prototype, 'getRef').mockImplementation(async (_owner, _repo, name) =>
+        name === 'heads/main' ? {ref: 'refs/heads/main', object: {sha: base}} : ref ?? null);
+      const list = vi.spyOn(GitHubAdapter.prototype, 'listPullRequests').mockResolvedValue(history);
+      vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+      const createCommit = vi.spyOn(GitHubAdapter.prototype, 'createPublicationCommit').mockResolvedValue('c'.repeat(40));
+      const createRef = vi.spyOn(GitHubAdapter.prototype, 'createRef').mockResolvedValue();
+      const createPull = vi.spyOn(GitHubAdapter.prototype, 'createPullRequest').mockRejectedValue(new Error('Unexpected PR'));
+      const updateRef = vi.spyOn(GitHubAdapter.prototype, 'updateRef').mockResolvedValue();
+
+      const proposal = await proposeGitHubInfrastructureFiles({repository: REPOSITORY, targetBranch: 'main',
+        proposalBranch: branch, requireDefaultTarget: true, publicationAudit: new AuditRepository(),
+        desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed content', hash: 'a'.repeat(64)}]});
+      expect(proposal.status).toBe('blocked');
+      expect(list.mock.calls).toEqual([['owner', 'example', {head: 'owner:' + branch, state: 'all'}]]);
+      expect(createCommit).not.toHaveBeenCalled();
+      expect(createRef).not.toHaveBeenCalled();
+      expect(createPull).not.toHaveBeenCalled();
+      expect(updateRef).not.toHaveBeenCalled();
+    });
   });
 
   it('creates a deterministic infrastructure branch and returns a pending PR receipt', async () => {
