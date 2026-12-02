@@ -405,6 +405,8 @@ export function planDelegatedSecrets(params: {
   suppliedValues?: Record<string, string>;
   generatedValues?: Record<string, string>;
   destinationsAreKnownAbsent?: boolean;
+  /** Delegated keys whose value already on the provider is to be accepted as it stands. */
+  acceptLive?: readonly string[];
 }): {
   actions: PlanAction[];
   desiredEnvVars: Record<string, string>;
@@ -755,6 +757,36 @@ export function planDelegatedSecrets(params: {
       continue;
     }
 
+    // The owner put the value on the provider themselves. Accepting it records its fingerprint as the
+    // accepted value and writes nothing; it needs one readable value that every service agrees on.
+    if (params.acceptLive?.includes(key)) {
+      if (live.state === 'consistent' && live.hash) {
+        actions.push({
+          id: actionId,
+          type: 'update',
+          resource: { kind: 'secret', name: key, provider: params.hostingProvider },
+          verified: true,
+          reason: `Accept the value of ${key} that is already live as the one supplied by ${slot.principal}. Nothing is written`,
+          metadata: {
+            operation: DELEGATED_SECRET_OPERATION,
+            principal: slot.principal,
+            inputProvided: false,
+            acceptLive: true,
+            expectedValueHash: live.hash,
+            driftPolicy: slot.driftPolicy,
+            services: serviceNames,
+          },
+        });
+        continue;
+      }
+      blockers.push({ key, reason: live.state === 'missing'
+        ? `there is no live value of ${key} to accept`
+        : live.state === 'unknown'
+        ? `the live value of ${key} cannot be read, so it cannot be accepted`
+        : `the live value of ${key} is missing from a service or differs between services, so it cannot be accepted` });
+      continue;
+    }
+
     if (!slot.required && !binding && live.state === 'missing') {
       actions.push({
         id: actionId,
@@ -892,4 +924,32 @@ export function recordDelegatedSecretBinding(params: {
     throw new Error(`Failed to persist accepted metadata for managed secret ${params.key}.`);
   }
   return updated;
+}
+
+/**
+ * Records a live value as the accepted one for a delegated secret, from its fingerprint alone. Used
+ * when the owner set the value on the provider directly, so Hypervibe never held the value.
+ */
+export function recordAcceptedLiveSecretBinding(params: {
+  environment: Environment;
+  spec: ProjectSpec;
+  environmentName: string;
+  key: string;
+  valueHash: string;
+  applyRunId: string;
+  actionId: string;
+  now?: string;
+}): Environment {
+  const slot = new Map(managedSecretsForEnvironment(params.spec, params.environmentName)).get(params.key);
+  if (!slot || slot.ownership !== 'delegated') throw new Error(`${params.key} is not a delegated secret of ${params.environmentName}.`);
+  const delegatedEnvBindings = [
+    ...parseDelegatedSecretBindings(params.environment).filter((binding) => binding.name !== params.key),
+    { name: params.key, principal: slot.principal, valueHash: params.valueHash, source: 'delegated-plan-input' as const,
+      syncedAt: params.now ?? new Date().toISOString(), applyRunId: params.applyRunId, actionId: params.actionId },
+  ].sort((left, right) => left.name.localeCompare(right.name));
+  const updated = new EnvironmentRepository().updatePlatformBindings(params.environment.id, { delegatedEnvBindings });
+  if (!parseDelegatedSecretBindings(updated).some((binding) => binding.name === params.key && binding.applyRunId === params.applyRunId)) {
+    throw new Error(`Failed to persist accepted metadata for managed secret ${params.key}.`);
+  }
+  return updated!;
 }

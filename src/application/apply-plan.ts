@@ -66,6 +66,7 @@ import {
   immutableSecretConflict,
   liveHashesForSecret,
   recordDelegatedSecretBinding,
+  recordAcceptedLiveSecretBinding,
   type DelegatedSecretInputRequirement,
 } from '../domain/services/delegated-secret.service.js';
 import { recordRuntimeRolloutRequirements } from '../domain/services/runtime-rollout.service.js';
@@ -1778,6 +1779,34 @@ export async function executePlanApply(ctx: CommandContext, params: {
         && new Set(destinationServices).size === destinationServices.length
         && [...destinationServices].sort().every((serviceName, index) => serviceName === expectedServices[index]);
 
+      if (metadata?.acceptLive === true) {
+        // Nothing is written: the value the owner set on the provider is re-read, and its fingerprint is
+        // recorded as accepted only if it is still the one that was reviewed.
+        const expectedValueHash = stringField(metadata, 'expectedValueHash');
+        if (!latestEnvironment || !declaredSecret || declaredSecret.ownership !== 'delegated' || !declaredSecret.environments.includes(envName)
+          || action.resource.provider !== envSpec.hosting.provider || stringField(metadata, 'principal') !== declaredSecret.principal
+          || !destinationsMatch || !expectedValueHash || value !== undefined) {
+          return blockedActionIdentity(action, `${key}, its owner or its services changed after this plan was reviewed.`);
+        }
+        let liveNow: ReturnType<typeof liveHashesForSecret>;
+        try {
+          liveNow = liveHashesForSecret((await planService.observeEnvironment(applyProject, latestEnvironment, envSpec, { hostingOnly: true })).observed, destinationServices, key);
+        } catch {
+          return blockedActionIdentity(action, `The live value of ${key} could not be read, so it was not accepted.`);
+        }
+        if (liveNow.state !== 'consistent' || liveNow.hash !== expectedValueHash) {
+          return blockedActionIdentity(action, `The live value of ${key} changed after this plan was reviewed, so it was not accepted.`);
+        }
+        try {
+          recordAcceptedLiveSecretBinding({ environment: latestEnvironment, spec, environmentName: envName, key,
+            valueHash: expectedValueHash, applyRunId: executionContext.applyRunId, actionId: action.id });
+        } catch (error) {
+          return { success: false, message: `Failed to record the accepted value of ${key}`, error: error instanceof Error ? error.message : String(error),
+            data: { requestedCount: destinationServices.length, appliedCount: 0, failedCount: 0, skippedCount: destinationServices.length, bindingRecorded: false, failureStage: 'binding' } };
+        }
+        return { success: true, message: `Accepted the live value of ${key} supplied by ${declaredSecret.principal} without changing it`,
+          data: { requestedCount: destinationServices.length, appliedCount: 0, failedCount: 0, skippedCount: destinationServices.length, bindingRecorded: true } };
+      }
       if (value === undefined || !latestEnvironment) {
         return {
           success: false,

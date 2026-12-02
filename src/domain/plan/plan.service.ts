@@ -162,6 +162,8 @@ export interface PlanOptions {
   includeEnvFile?: boolean;
   /** Explicit chat-safe references for delegated secret slots declared in the spec. */
   secretRefs?: Record<string, string>;
+  /** Delegated secret keys whose value already on the provider is accepted as it stands; nothing is written. */
+  acceptLiveSecrets?: string[];
 }
 
 export interface EnvironmentPlan {
@@ -2043,6 +2045,13 @@ export class PlanService {
         error: `secretRefs contains keys that are not delegated secret slots for environment "${environmentName}": ${unknownSecretRefs.join(', ')}.`,
       };
     }
+    const acceptLiveSecrets = [...new Set(options?.acceptLiveSecrets ?? [])].sort();
+    const notAcceptable = acceptLiveSecrets.filter((key) => !delegatedSecretSlots.has(key) || requestedSecretRefs?.[key] !== undefined);
+    if (notAcceptable.length > 0 || (serviceFilter && acceptLiveSecrets.length > 0)) {
+      return { error: notAcceptable.length > 0
+        ? `acceptLiveSecrets can name only delegated secret slots of "${environmentName}" that are not also given in secretRefs: ${notAcceptable.join(', ')}.`
+        : 'Accepting a live secret value requires a full environment plan; remove services= and re-run hv_plan.' };
+    }
     const delegatedSecretValues: Record<string, string> = {};
     try {
       for (const [key, ref] of Object.entries(requestedSecretRefs ?? {})) {
@@ -2249,6 +2258,7 @@ export class PlanService {
         suppliedValues: delegatedSecretValues,
         generatedValues: generatedSecretValues,
         destinationsAreKnownAbsent,
+        ...(acceptLiveSecrets.length ? { acceptLive: acceptLiveSecrets } : {}),
       });
     const managedSecretValues = {
       ...delegatedSecretValues,

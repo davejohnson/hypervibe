@@ -729,8 +729,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input and base-value syncing; the private .env.<env> scaffold is still prepared. Ignored for repository-only plans, which never load deploy env files.'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database\'s final snapshot (or, for an environment already torn down, plan deleting just that snapshot). Default keeps it so the data can be restored.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
+      acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys whose value is already set on the hosting provider by its owner. The plan accepts that value as it stands: it records its fingerprint and writes nothing. Use when the owner set the value directly instead of supplying it here. Needs one readable value that every service agrees on.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, deleteFinalSnapshot }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
         return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
@@ -951,6 +952,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           );
         }
       }
+      if (acceptLiveSecrets?.length && scope !== undefined && scope !== 'full') {
+        return commandError('VALIDATION', 'acceptLiveSecrets is taken only by a full environment plan; remove scope and re-run hv_plan.', { next: ['hv_plan'] });
+      }
       const currentSpecResult = specStore.get(project);
       const currentSpec = currentSpecResult?.spec;
       const plannedEnvironment = routingEnvironment;
@@ -968,6 +972,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ...(envFile !== undefined && (scope === 'secrets' || envFile) ? { envFile } : {}),
         ...(includeEnvFile !== undefined ? { includeEnvFile } : {}),
         ...(secretRefs && Object.keys(secretRefs).length > 0 ? { secretRefs } : {}),
+        ...(acceptLiveSecrets?.length ? { acceptLiveSecrets } : {}),
       });
       if ('error' in result) {
         return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
@@ -1055,6 +1060,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
       } else if (result.inputRequired.length > 0) {
         hint = `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. If values are already available here, re-run hv_plan with secretRefs mapping each key to env:, dotenv:, file:, or a secret-manager reference. Otherwise confirm who supplies these inputs. Do not paste raw values into chat.`;
+        const liveNow = result.inputRequired.filter(({ reason }) => /^Live delegated secret /.test(reason)).map(({ key }) => key);
+        if (liveNow.length) hint += ` ${liveNow.join(', ')} already ${liveNow.length === 1 ? 'has a value' : 'have values'} on the provider that Hypervibe did not put there. If the owner set ${liveNow.length === 1 ? 'it' : 'them'} on purpose, ask the user, then re-run hv_plan with acceptLiveSecrets=${JSON.stringify(liveNow)} to keep ${liveNow.length === 1 ? 'that value' : 'those values'}; nothing is written.`;
         if (envRoot) {
           // Say which keys are ready to use and which slots are still empty. Every key used to be offered as
           // ready whenever the environment's file existed, and an empty slot then failed the next plan.

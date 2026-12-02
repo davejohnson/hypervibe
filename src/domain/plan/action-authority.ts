@@ -282,7 +282,10 @@ function managedSecretAuthorityMetadataIsValid(action: PlanAction): boolean {
   // those persisted plans while requiring the complete generated contract for
   // Hypervibe-owned values.
   if (ownership === undefined || ownership === 'delegated') {
-    return true;
+    // Accepting a live value authorizes recording one exact fingerprint and nothing else.
+    return action.metadata?.acceptLive === undefined
+      || (metadataBoolean(action, 'acceptLive') === true && metadataSha256(action, 'expectedValueHash') !== undefined
+        && metadataBoolean(action, 'inputProvided') === false);
   }
   if (ownership !== 'hypervibe' || principal !== 'hypervibe') {
     return false;
