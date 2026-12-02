@@ -47,6 +47,7 @@ import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevocation } from './gcp-runtime-observer.js';
 import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
@@ -1138,7 +1139,7 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   const dependants = owner ? hostDependants(ctx, params.project, params.spec, owner) : [];
   if (dependants.length) return { blocked: [`Release the databases of ${dependants.join(', ')} before tearing down their host ${name}.`] };
   const receipt = owner?.platformBindings;
-  if (declared.runtimeObservation || gcpObserverNeedsRevocation(params.project.id, name, receipt)) return {
+  if (monitorsEnvironment(declared) || gcpObserverNeedsRevocation(params.project.id, name, receipt)) return {
     blocked: [`Remove runtimeObservation from ${name} and apply its saved Google monitoring removal with hv_plan and hv_apply before tearing down the environment.`],
   };
   if (environmentDomains(declared).length) {
@@ -1856,7 +1857,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       : []),
     ...(placed?.warnings ?? []), ...(move?.warnings ?? []),
   ];
-  if (!options.teardown && (environmentSpec!.runtimeObservation || gcpObserverNeedsRevocation(project.id, environmentName, context.environment.platformBindings))) {
+  if (!options.teardown && (monitorsEnvironment(environmentSpec) || gcpObserverNeedsRevocation(project.id, environmentName, context.environment.platformBindings))) {
     warnings.push(...runtimeMonitoringCoverage(spec, environmentName, actions));
     const pending = ordinary.filter(action => action.type !== 'noop');
     if (pending.some(action => action.metadata?.operation !== 'gcpDomainReady')) {
@@ -2073,7 +2074,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const context = await resolveEngineContext(ctx, params.project, params.spec, environmentName);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   const reviewed = document.engine;
-  if (reviewed.teardown && (params.spec.environments[environmentName]?.runtimeObservation || gcpObserverNeedsRevocation(params.project.id, environmentName, context.environment.platformBindings))) {
+  if (reviewed.teardown && (monitorsEnvironment(params.spec.environments[environmentName]) || gcpObserverNeedsRevocation(params.project.id, environmentName, context.environment.platformBindings))) {
     return { kind: 'blocked', reason: 'Revoke runtime observer access with hv_plan and hv_apply before applying this environment teardown.' };
   }
   const reviewedDatabase = gcpDatabaseLocation(reviewed.gcpProjectId, reviewed);

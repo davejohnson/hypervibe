@@ -10,9 +10,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
 import { buildGcpObserverConfiguration, disableGcpObserverConfiguration, googleObserverBinding, observerKey, retainObserverRemovals, type GoogleObserver } from '../adapters/providers/gcp/tofu/gcp-observer.config.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
+import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
+import { GCP_ALARM_READER_ROLE } from '../adapters/providers/gcp/gcp-alarms.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { runtimeObservationIntent, runtimeObserverSchema } from '../domain/spec/runtime-observation.js';
+import { monitorsEnvironment, runtimeObservationIntent, runtimeObserverSchema } from '../domain/spec/runtime-observation.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from './context.js';
@@ -56,7 +58,42 @@ export function gcpObserverNeedsRevocation(projectId: string, name: string, scop
   if (!saved) return false;
   const file = saved.files[key.replaceAll('_', '-') + '.tf.json'] as { resource?: { google_service_account?: Record<string, { disabled?: boolean }> } } | undefined;
   const dashboard = saved.files['observer-dashboard-' + key.replaceAll('_', '-') + '.tf.json'];
-  return Boolean(dashboard || (file && file.resource?.google_service_account?.[key]?.disabled !== true) || scope?.runtimeObserver !== null);
+  // The read access given for alarms is removed with them, even after the alarms themselves are gone.
+  const reads = Object.values(saved.files).some(document => Object.values((document as { resource?: Record<string, Record<string, { role?: string }>> }).resource?.google_project_iam_member ?? {})
+    .some(member => member.role === GCP_ALARM_READER_ROLE));
+  return Boolean(dashboard || reads || (file && file.resource?.google_service_account?.[key]?.disabled !== true) || scope?.runtimeObserver !== null);
+}
+
+/** Adds the resources of `extra` to `base`, file by file and type by type. Nothing in `base` is replaced by a different value. */
+function withResources<T extends { files: Record<string, unknown>; resources: Record<string, unknown> }>(base: T, extra: T | undefined): T {
+  if (!extra) return base;
+  const files: Record<string, unknown> = { ...base.files };
+  for (const [name, added] of Object.entries(extra.files)) {
+    const existing = files[name] as { resource?: Record<string, Record<string, unknown>> } | undefined;
+    const incoming = added as { resource?: Record<string, Record<string, unknown>> };
+    if (!existing) { files[name] = added; continue; }
+    if (!incoming.resource) continue;
+    const resource: Record<string, Record<string, unknown>> = { ...existing.resource };
+    for (const [type, entries] of Object.entries(incoming.resource ?? {})) resource[type] = { ...entries, ...resource[type] };
+    files[name] = { ...existing, resource };
+  }
+  return { ...base, files, resources: { ...extra.resources, ...base.resources } };
+}
+
+/** Takes the alarm read grant out of a setup that no longer has alarms. Returns the addresses it removed. */
+function withoutAlarmReader(config: { files: Record<string, unknown>; resources: Record<string, unknown> }): string[] {
+  const removed: string[] = [];
+  for (const document of Object.values(config.files)) {
+    const members = (document as { resource?: Record<string, Record<string, { role?: string }>> }).resource?.google_project_iam_member;
+    for (const [label, member] of Object.entries(members ?? {})) {
+      if (member.role !== GCP_ALARM_READER_ROLE) continue;
+      delete members![label];
+      delete config.resources['google_project_iam_member.' + label];
+      removed.push('google_project_iam_member.' + label);
+    }
+    if (members && !Object.keys(members).length) delete (document as { resource: Record<string, unknown> }).resource.google_project_iam_member;
+  }
+  return removed;
 }
 
 type SetupReview = Extract<LaunchResult, { status: 'needs_access' | 'blocked' }>;
@@ -68,17 +105,20 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   const intent = collector ? runtimeObservationIntent(spec, environmentName) : undefined;
   const scope = environment?.platformBindings;
   const disappeared = params.gcpSetupPlanId ? { status: 'blocked' as const, message: 'The saved monitoring target changed. Run hv_plan again.' } : undefined;
-  const hasNativeTargets = env.database || env.cache || Object.keys(env.storage ?? {}).length || Object.keys(env.queues ?? {}).length;
-  if ((!env.runtimeObservation || !collector && !hasNativeTargets) && !scope?.projectId && !scope?.runtimeObserver && !scope?.runtimeObserverSetupPending) return disappeared;
+  // Alarms and the dashboard are wanted by the scheduled observer or by "alarms" alone. Only the observer needs GitHub.
+  const monitored = monitorsEnvironment(env);
+  const alarmServices = Boolean(env.alarms && !env.runtimeObservation && Object.keys(env.services).length);
+  const hasNativeTargets = env.database || env.cache || Object.keys(env.storage ?? {}).length || Object.keys(env.queues ?? {}).length || alarmServices;
+  if ((!monitored || !collector && !hasNativeTargets) && !scope?.projectId && !scope?.runtimeObserver && !scope?.runtimeObserverSetupPending) return disappeared;
   const gcpProject = scope?.projectId;
   if (!environment || !scope || typeof gcpProject !== 'string' || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(gcpProject)
     || scope.provider !== 'cloudrun' || (env.hosting.gcpProjectId && env.hosting.gcpProjectId !== gcpProject)) {
-    if (!env.runtimeObservation && !scope?.runtimeObserver) return disappeared;
+    if (!monitored && !scope?.runtimeObserver) return disappeared;
     return { status: 'blocked', message: 'The observer needs the applied Google Cloud project and workload bindings. Review and apply the environment infrastructure first.' };
   }
   const key = observerKey(project.id, environmentName);
   const previous = getGcpProjectSetupContribution(project.id, gcpProject, key);
-  if (!env.runtimeObservation && !previous) {
+  if (!monitored && !previous) {
     if (scope.runtimeObserver) return { status: 'blocked', message: 'The observer binding has no matching Google setup record. Restore the project setup state before removing access.' };
     return disappeared;
   }
@@ -86,10 +126,11 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   let binding: GoogleObserver | null = null;
   let access: string[];
   let admin: string | undefined;
+  let readerGrants: string[] = [];
   const region = scope.environmentId;
   if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) || (env.hosting.region && env.hosting.region !== region)) throw new Error('The observer region does not match the applied Google environment.');
-  const targets = env.runtimeObservation ? appliedGcpMetricTargets(env, environmentName, scope, gcpProject, region, environment.id) : [];
-  if (intent) {
+  const targets = monitored ? appliedGcpMetricTargets(env, environmentName, scope, gcpProject, region, environment.id) : [];
+  const appliedServices = (): GoogleObserver['services'] => {
     const resources = scope.services as Record<string, { serviceId?: string; workerPoolName?: string; jobName?: string }> | undefined;
     const services: GoogleObserver['services'] = {};
     for (const [name, service] of Object.entries(env.services)) {
@@ -97,9 +138,13 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
       const native = resources?.[name];
       const collection = kind === 'cron' ? 'jobs' : kind === 'worker' ? 'workerPools' : 'services';
       const short = kind === 'cron' ? native?.jobName : kind === 'worker' ? native?.workerPoolName : native?.serviceId;
-      if (!short || !/^[a-z][a-z0-9-]{0,62}$/.test(short)) throw new Error('The runtime observer requires an applied Cloud Run workload identity for ' + name + '.');
+      if (!short || !/^[a-z][a-z0-9-]{0,62}$/.test(short)) throw new Error('Monitoring needs an applied Cloud Run workload identity for ' + name + '. Apply the environment first.');
       services[name] = { workloadKind: kind, region, serviceId: `projects/${gcpProject}/locations/${region}/${collection}/${short}` };
     }
+    return services;
+  };
+  if (intent) {
+    const services = appliedServices();
     const github = getGitHubAdapter(intent.repository);
     if ('error' in github) throw new Error(github.error);
     const [owner, repo] = intent.repository.split('/');
@@ -121,24 +166,30 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
       `Create the native monitoring dashboard and alert policies. The collector runs every ${env.runtimeObservation?.intervalMinutes ?? 5} minutes on GitHub-hosted runners. Provider monitoring operations may incur charges.`,
       ...(env.runtimeObservation?.hostedReview ? ['Send redacted findings and terminal job results to the hosted daily review for this repository and environment.'] : []),
     ];
-  } else if (env.runtimeObservation && targets.length) {
-    const base = previous ? disableGcpObserverConfiguration(previous, key) : buildGcpPreparationConfiguration({
-      gcpProjectId: gcpProject, deployServiceAccountEmail: '', enableApis: ['monitoring.googleapis.com'],
-      grantRoles: [], runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [],
-    });
-    const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: {}, gcp: { projectId: gcpProject } }, key, targets);
+  } else if (monitored && (targets.length || alarmServices)) {
+    // hv_status reads alarm state as the deployment identity, which otherwise cannot see Cloud Monitoring.
+    const prepared = env.alarms && project.policies ? getCloudPreparation(project, 'cloudrun', gcpProject) ?? getCloudPreparation(project, 'cloudrun') : undefined;
+    const reader = prepared?.gcpProjectId === gcpProject ? prepared.deployServiceAccountEmail : undefined;
+    const prepare = (deploy: string, grantRoles: string[]) => buildGcpPreparationConfiguration({
+      gcpProjectId: gcpProject, deployServiceAccountEmail: deploy, enableApis: ['monitoring.googleapis.com'], grantRoles, runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
+    // An earlier observer is switched off exactly as before; the read grant is added beside whatever that leaves.
+    const base = withResources(previous ? disableGcpObserverConfiguration(previous, key) : prepare('', []), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
+    const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: alarmServices ? appliedServices() : {}, gcp: { projectId: gcpProject } }, key, targets);
     config = { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } };
-    access = ['Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
+    access = [alarmServices ? 'Create the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. They notify nobody; hv_status reads their state. No GitHub repository is used.'
+      : 'Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
+      ...(reader ? [`Grant ${reader} ${GCP_ALARM_READER_ROLE}, read-only, so hv_status can read the state of these alert policies.`] : []),
       ...(scope.runtimeObserver ? ['Revoke all workload collector access, disable its identity and stop the generated workflow.'] : [])];
   } else {
     if (!previous) return disappeared;
     config = disableGcpObserverConfiguration(previous, key);
-    access = ['Revoke impersonation and all observer log and execution grants. Disable the dedicated identity, pool and provider. Remove the observer dashboard and alert policies. Keep disabled identity names available for reactivation.'];
+    readerGrants = withoutAlarmReader(config);
+    access = [...(readerGrants.length ? ['Remove the read-only Cloud Monitoring access given to the deployment identity for these alarms.'] : []), 'Revoke impersonation and all observer log and execution grants. Disable the dedicated identity, pool and provider. Remove the observer dashboard and alert policies. Keep disabled identity names available for reactivation.'];
   }
   access.push(...targets.map(t => `Monitor ${t.kind} ${t.name} (${t.native}) in Google project ${gcpProject}.`));
   for (const t of targets) if (t.tenantDatabase) access.push('Monitor deadlocks for PostgreSQL database ' + t.tenantDatabase + ' on ' + t.native + '. Its server CPU is shared across tenants.');
-  const allowDestroyAddresses = retainObserverRemovals(config, previous, key);
-  if (!env.runtimeObservation && scope.runtimeObserver === null && !scope.runtimeObserverSetupPending && isDeepStrictEqual(config, previous)) return disappeared;
+  const allowDestroyAddresses = retainObserverRemovals(config, previous, key, readerGrants);
+  if (!monitored && scope.runtimeObserver === null && !scope.runtimeObserverSetupPending && isDeepStrictEqual(config, previous)) return disappeared;
   const browser = params.browserAccess === 'runtime-observer' && Boolean(params.gcpSetupPlanId);
   const confirm = browser || Boolean(params.approveAccess?.includes('runtime-observer'));
   if (confirm && !params.gcpSetupPlanId) return { status: 'blocked', message: 'Confirm runtime monitoring with the gcpSetupPlanId from its saved access preview.' };

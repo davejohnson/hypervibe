@@ -142,6 +142,7 @@ const gcp: CloudEngine = {
   costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
+  readAlarms: async context => (await import('./environment-spend.js')).gcpAlarms(context),
   planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');

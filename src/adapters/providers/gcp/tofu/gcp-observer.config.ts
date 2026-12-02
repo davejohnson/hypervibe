@@ -96,7 +96,7 @@ export function disableGcpObserverConfiguration(previous: EngineConfiguration, k
 
 // Project-setup saves its desired manifest before native apply. Keep the mappings for removed, previously owned
 // resources so a partial removal can be reviewed and retried against the remaining Google state.
-export function retainObserverRemovals(config: EngineConfiguration, previous: EngineConfiguration | undefined, key: string): string[] {
+export function retainObserverRemovals(config: EngineConfiguration, previous: EngineConfiguration | undefined, key: string, alsoOwned: string[] = []): string[] {
   if (!previous) return [];
   const declared = new Set(Object.values(config.files).flatMap(document => {
     const resources = (document as { resource?: Record<string, Record<string, unknown>> }).resource ?? {};
@@ -107,7 +107,7 @@ export function retainObserverRemovals(config: EngineConfiguration, previous: En
     + '|(?:google_cloud_run_v2_job_iam_member|google_monitoring_alert_policy)\\.' + key + '_[0-9a-f]{16})$');
   const removed = Object.keys(previous.resources).filter(address => !declared.has(address));
   for (const address of removed) {
-    if (!ownAddress.test(address)) {
+    if (!ownAddress.test(address) && !alsoOwned.includes(address)) {
       throw new Error('An unrecognized resource would be removed from Google observer setup. Preserve the existing state.');
     }
     config.resources[address] = previous.resources[address]!;
