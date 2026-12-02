@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenTofuEngine, EnginePlanResult } from '../../../../engine/opentofu/engine.js';
+import { setupDataDigest } from '../../../../storage/review-authorization.js';
 import { configurationDigest, engineStatePaths, fileDigest } from '../../../../engine/opentofu/workspace.js';
 import { buildGcpBootstrapConfiguration, executeGcpProjectSetup, gcpSetupBackend, type GcpProjectSetupParams } from '../gcp-setup.backend.js';
 
@@ -18,8 +19,10 @@ afterEach(() => { fs.rmSync(dataDir, { recursive: true, force: true }); });
 async function partialApply() {
   const state = { provider: 'gcp', projectId: 'local-fixture', environmentId: projectId, partition: 'project-shared' } as const;
   const paths = engineStatePaths(state, dataDir);
-  const config = buildGcpBootstrapConfiguration({ projectId, billingAccountName: 'billingAccounts/ABC123-456789-DEF012',
+  const config = buildGcpBootstrapConfiguration({ projectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/ABC123-456789-DEF012',
     deployServiceAccountEmail: `deploy@${projectId}.iam.gserviceaccount.com`, runtimeServiceAccountEmail: `runtime@${projectId}.iam.gserviceaccount.com` });
+  // Captured from the old generator with its literal display name. Recovery must still match that approved create.
+  expect(setupDataDigest(config)).toBe('0f364d9ff0ae5bebfa8dc88bfe22be8b7fc8c40f866853f6c0381822a0cdaa26');
   const params: GcpProjectSetupParams = { projectId: state.projectId, gcpProjectId: projectId, dataDir,
     auth: { env: {}, redact: [] }, contribution: { id: 'bootstrap', configuration: config } };
   let applied = false;

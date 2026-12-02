@@ -8,8 +8,12 @@ import { AuditRepository } from '../../../adapters/db/repositories/audit.reposit
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { getSecretStore, SecretStore } from '../../../adapters/secrets/secret-store.js';
+import { LocalReviewCatalog } from '../../../adapters/storage/local-review-catalog.js';
+import { configurationDigest, engineStatePaths, fileDigest } from '../../../adapters/engine/opentofu/workspace.js';
+import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
+import { getGcpProjectSetupContribution } from '../gcp-project-setup.service.js';
 import type { OpenTofuEngine } from '../../../adapters/engine/opentofu/engine.js';
-import { executeGcpProjectSetup, gcpSetupBackend } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
+import { buildGcpBootstrapConfiguration, withGcpProjectDisplayName, executeGcpProjectSetup, gcpSetupBackend } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import '../../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../../adapters/providers/gcp/cloudsql.adapter.js';
 import {
@@ -38,7 +42,9 @@ const SERVICE_ACCOUNT_EMAIL = gcpBootstrapServiceAccountEmail(GCP_PROJECT_ID);
 const RUNTIME_SERVICE_ACCOUNT_EMAIL = gcpBootstrapRuntimeServiceAccountEmail(GCP_PROJECT_ID);
 const BILLING_ACCOUNT = 'billingAccounts/ABCDEF-123456-789ABC';
 vi.mock('../gcp-project-setup.service.js', () => ({
-  hasGcpProjectSetup: () => true,
+  withGcpProjectDisplayName: (...args: Parameters<typeof withGcpProjectDisplayName>) => withGcpProjectDisplayName(...args),
+  getGcpProjectSetupContribution: vi.fn((_local: string, projectId: string) => buildGcpBootstrapConfiguration({ projectId, displayName: 'Hypervibe',
+    billingAccountName: BILLING_ACCOUNT, deployServiceAccountEmail: gcpBootstrapServiceAccountEmail(projectId), runtimeServiceAccountEmail: gcpBootstrapRuntimeServiceAccountEmail(projectId) })),
   runGcpProjectSetup: vi.fn(async () => ({ success: true, mode: 'confirm' as const, planId: 'saved-setup', actions: [] })),
 }));
 
@@ -195,6 +201,109 @@ describe('runGcpBootstrap', () => {
     expect(client.updateProjectBillingInfo).not.toHaveBeenCalled();
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
     expect(dependencies.prepareCloud).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['new project', null, undefined, 'Field Notes'],
+    ['legacy project on upgrade', observedProject, undefined, 'Hypervibe'],
+    ['operator name on upgrade', { ...observedProject, displayName: 'Finance Production' }, undefined, 'Finance Production'],
+    ['requested rename', observedProject, 'Field Notes Production', 'Field Notes Production'],
+  ] as const)('plans the Google display name and keeps the immutable ID for a %s', async (_case, existing, requested, expected) => {
+    const project = { ...seedProject(), name: 'Field Notes' };
+    const client = makeClient({ getProject: vi.fn(async () => existing) });
+    const dependencies = makeDependencies(client);
+    const preview = await runGcpBootstrap({ project, gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT,
+      ...(requested && { gcpProjectDisplayName: requested }) }, dependencies);
+    expect(preview.success).toBe(true);
+    const input = vi.mocked(dependencies.setupProject).mock.lastCall![0];
+    expect(input.contribution.configuration.files['bootstrap.tf.json']).toMatchObject({
+      resource: { google_project: { hypervibe: { name: expected, project_id: GCP_PROJECT_ID, deletion_policy: 'PREVENT' } } },
+    });
+    expect(preview.target).toMatchObject({ projectId: GCP_PROJECT_ID, displayName: expected });
+    expect(input.confirm).toBe(false);
+    expect(client.createServiceAccountKey).not.toHaveBeenCalled();
+  });
+
+  it('shows the new name in the saved review and applies only that change without access to a deployment credential', async () => {
+    const selection = { project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, gcpProjectDisplayName: 'Field Notes Production' };
+    const address = 'google_project.hypervibe';
+    let liveProject = { ...observedProject };
+    const client = makeClient({ getProject: vi.fn(async () => liveProject) });
+    const setupPaths = engineStatePaths({ provider: 'gcp', projectId: selection.project.id, environmentId: GCP_PROJECT_ID, partition: 'project-shared' }, tempDir);
+    fs.mkdirSync(setupPaths.root, { recursive: true });
+    const retained = getGcpProjectSetupContribution(selection.project.id, GCP_PROJECT_ID, 'bootstrap');
+    fs.writeFileSync(path.join(setupPaths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { bootstrap: retained } }), { mode: 0o600 });
+    let unrelatedChange = true;
+    const plan = vi.fn<OpenTofuEngine['plan']>(async input => {
+      const project = (input.configuration.files['bootstrap.tf.json'] as { resource: { google_project: { hypervibe: { project_id: string; name: string } } } }).resource.google_project.hypervibe;
+      const before = { id: 'projects/' + GCP_PROJECT_ID, number: '123456789', project_id: GCP_PROJECT_ID, name: liveProject.displayName, billing_account: BILLING_ACCOUNT.split('/')[1], deletion_policy: 'PREVENT' };
+      const change = { actions: ['update'], before, after: { ...before, project_id: project.project_id, name: project.name }, after_unknown: {} };
+      const shown = { format_version: '1.2', resource_changes: [{ address, mode: 'managed', type: 'google_project', provider_name: 'registry.opentofu.org/hashicorp/google', name: 'hypervibe', change },
+        ...(unrelatedChange ? [{ address: 'google_service_account.runtime', mode: 'managed', type: 'google_service_account', change: { actions: ['create'], before: null, after: {} } }] : [])] };
+      if (input.verifyPlannedChanges && !input.verifyPlannedChanges(shown)) return { ok: false, stage: 'plan review', error: 'Unexpected native project rename plan.' };
+      const planFile = path.join(setupPaths.plans, input.planId + '.tfplan');
+      fs.writeFileSync(planFile, input.planId);
+      fs.writeFileSync(path.join(setupPaths.plans, input.planId + '.config.json'), JSON.stringify(input.configuration));
+      const segment = { id: 'opentofu:' + input.planId, engine: 'opentofu' as const, planDigest: fileDigest(planFile),
+        configurationDigest: configurationDigest(input.configuration), engineVersion: '1.13.9', providerVersions: {} };
+      return { ok: true, segmentId: segment.id, segment, planFile,
+        ...translateEnginePlan({ provider: 'gcp', parsed: parseEnginePlan(JSON.stringify(shown)), configuration: input.configuration, segment }) };
+    });
+    const apply = vi.fn(async () => {
+      liveProject = { ...observedProject, displayName: selection.gcpProjectDisplayName };
+      return { outcomes: { [address]: 'succeeded' as const }, diagnostics: [] };
+    });
+    const dependencies = makeDependencies(client, { setupProject: input => executeGcpProjectSetup(gcpSetupBackend, { ...input, dataDir: tempDir }, { engine: { plan, apply } }) });
+    expect((await runGcpBootstrap(selection, dependencies)).success).toBe(false);
+    unrelatedChange = false;
+    const preview = await runGcpBootstrap(selection, dependencies);
+    expect(preview).toMatchObject({ success: true, actions: [{ type: 'update', diff: [{ field: 'google_project.name' }] }],
+      confirmCall: { gcpProjectDisplayName: selection.gcpProjectDisplayName, gcpSetupPlanId: preview.planId } });
+    expect(fs.readFileSync(preview.htmlPath as string, 'utf8')).toContain('Field Notes Production');
+    const confirm = { ...selection, confirm: true };
+    for (const change of [{}, { gcpSetupPlanId: 'stale-plan' }, { gcpSetupPlanId: preview.planId as string, gcpProjectDisplayName: 'Something Else' }]) {
+      expect((await runGcpBootstrap({ ...confirm, ...change }, dependencies)).success).toBe(false);
+    }
+    liveProject = { ...observedProject, displayName: 'Operator Changed Name' };
+    expect((await runGcpBootstrap({ ...confirm, gcpSetupPlanId: preview.planId as string }, dependencies)).success).toBe(false);
+    liveProject = { ...observedProject };
+    const browser = { ...confirm, gcpSetupPlanId: preview.planId as string, requireBrowserApproval: true };
+    expect((await runGcpBootstrap(browser, dependencies)).success).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+    const catalog = new LocalReviewCatalog(tempDir);
+    const artifact = catalog.get(browser.gcpSetupPlanId)!;
+    expect(artifact.report?.setupPurpose).toBe('google-project-rename');
+    expect(artifact.report?.bootstrapConnection).toBeUndefined();
+    catalog.approve(browser.gcpSetupPlanId, artifact.approval!.digest);
+    expect(await runGcpBootstrap(browser, dependencies)).toMatchObject({
+      success: true, target: { projectId: GCP_PROJECT_ID, displayName: selection.gcpProjectDisplayName },
+    });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(new ConnectionRepository().findByProviderAndScope('cloudrun', SCOPE)).toBeNull();
+    expect(client.getServiceAccountKey).not.toHaveBeenCalled();
+    expect(client.createServiceAccountKey).not.toHaveBeenCalled();
+  });
+
+  it('requires an owned project, rejects a rename during billing recovery and verifies the result before storing access', async () => {
+    const selection = { project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, gcpProjectDisplayName: 'Field Notes' };
+    const client = makeClient();
+    const dependencies = makeDependencies(client);
+    vi.mocked(getGcpProjectSetupContribution).mockReturnValueOnce(undefined);
+    expect(await runGcpBootstrap(selection, dependencies)).toMatchObject({ success: false, error: expect.stringContaining('not owned') });
+    vi.mocked(client.getProjectBillingInfo).mockResolvedValueOnce({ ...linkedBilling, billingEnabled: false, billingAccountName: '' });
+    expect(await runGcpBootstrap(selection, dependencies)).toMatchObject({ success: false, error: expect.stringContaining('billing setup') });
+    expect(dependencies.setupProject).not.toHaveBeenCalled();
+    expect(await runGcpBootstrap({ ...selection, confirm: true, gcpSetupPlanId: 'approved-plan' }, dependencies)).toMatchObject({
+      success: false, error: expect.stringContaining('did not verify the planned project display name'),
+    });
+    expect(client.createServiceAccountKey).not.toHaveBeenCalled();
+  });
+
+  it.each([['A', GCP_PROJECT_ID], ['Café_Notes', 'Cafe Notes'], ['a'.repeat(45), 'a'.repeat(30)]])('derives a Google-compatible name from %s', async (name, displayName) => {
+    const dependencies = makeDependencies(makeClient({ getProject: vi.fn(async () => null) }));
+    const selection = { project: { ...seedProject(), name }, gcpProjectId: GCP_PROJECT_ID };
+    expect(await runGcpBootstrap(selection, dependencies)).toMatchObject({ success: true, target: { displayName } });
+    expect(await runGcpBootstrap({ ...selection, gcpProjectDisplayName: name }, dependencies)).toMatchObject({ success: false });
   });
 
   it('offers a scoped project repair using fresh Google identity and unlinked billing evidence', async () => {
@@ -791,7 +900,7 @@ describe('runGcpBootstrap', () => {
   it('applies the saved project setup before minting credentials and storing both verified connections', async () => {
     const order: string[] = [];
     const client = makeClient({
-      getProject: vi.fn().mockResolvedValueOnce(null).mockResolvedValue(observedProject),
+      getProject: vi.fn().mockResolvedValueOnce(null).mockResolvedValue({ ...observedProject, displayName: 'hypervibe-cli' }),
       createServiceAccountKey: vi.fn(async () => { order.push('key'); return {
         name: KEY_NAME, privateKeyData: Buffer.from(serviceAccountJson()).toString('base64') }; }),
     });

@@ -565,6 +565,19 @@ describe('hv_connections', () => {
     await t.close();
   });
 
+  it('passes an explicit Google display name only for a Cloud Run bootstrap', async () => {
+    const app = new ProjectRepository().create({ name: 'example-app', defaultPlatform: 'cloudrun', gitRemoteUrl: 'git@github.com:example/app.git' });
+    const input = { project: app.name, provider: 'cloudrun', adminAuth: 'default', gcpProjectDisplayName: 'Example App' };
+    vi.mocked(runGcpBootstrap).mockResolvedValue({ success: true, mode: 'preview' });
+    const t = await makeClient();
+    try {
+      expect((await t.call('hv_connections', { ...input, action: 'prepare' })).ok).toBe(false);
+      expect(runGcpBootstrap).not.toHaveBeenCalled();
+      expect((await t.call('hv_connections', { ...input, action: 'bootstrap' })).ok).toBe(true);
+      expect(runGcpBootstrap).toHaveBeenCalledWith(expect.objectContaining({ gcpProjectDisplayName: 'Example App' }));
+    } finally { await t.close(); }
+  });
+
   it('offers only a local project repair when a bootstrap preview needs recovery', async () => {
     const project = new ProjectRepository().create({ name: 'recovery-app', defaultPlatform: 'cloudrun', gitRemoteUrl: 'git@github.com:owner/repo.git' });
     const input = { provider: 'cloudrun', action: 'bootstrap', project: project.name, gcpProjectId: 'example-project',

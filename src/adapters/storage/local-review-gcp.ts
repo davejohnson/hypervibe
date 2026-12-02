@@ -204,7 +204,7 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
           item.details.push('Approved for this project setup. Last recorded update '+record.updatedAt+'.');
         }
       } else if (saved && original && isDeepStrictEqual(original,report) && currentSetup(directory,saved) &&
-          !report.blocked.length && (report.bootstrapConnection || report.actions.some(a => a.type !== 'noop')) && report.actions.every(a => a.verified || a.type === 'noop')) {
+          !report.blocked.length && (report.bootstrapConnection || report.setupPurpose === 'google-project-rename' || report.actions.some(a => a.type !== 'noop')) && report.actions.every(a => a.verified || a.type === 'noop')) {
         item.status = 'Awaiting approval';
         item.approval = {digest:item.originalDigest!};
       } else item.details.push('This saved setup has no confirmed execution outcome in the local journal.');

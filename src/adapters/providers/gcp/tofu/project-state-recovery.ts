@@ -21,9 +21,13 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function selectedProjectBilling(configuration: EngineConfiguration, projectId: string): string | undefined {
+export function configuredBootstrapProject(configuration: EngineConfiguration): Record<string, unknown> {
   const bootstrap = record(configuration.files['bootstrap.tf.json']);
-  const project = record(record(record(bootstrap.resource).google_project).hypervibe);
+  return record(record(record(bootstrap.resource).google_project).hypervibe);
+}
+
+export function selectedProjectBilling(configuration: EngineConfiguration, projectId: string): string | undefined {
+  const project = configuredBootstrapProject(configuration);
   if (project.project_id === projectId && project.deletion_policy === 'PREVENT'
     && record(project.lifecycle).prevent_destroy === true && typeof project.billing_account === 'string' && project.billing_account) return project.billing_account;
 }

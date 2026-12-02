@@ -44,7 +44,7 @@ export interface PlanReport {
   project: string;
   environment?: string;
   scope: string;
-  setupPurpose?: 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
+  setupPurpose?: 'google-project-rename' | 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
   bucketCopy?: { storageName: string; sourceBucket: string; targetBucket: string; copyAccount: string };
   bootstrapConnection?: { scope: string; deploymentAccount: string };
   ciReleaseAccess?: string[];
@@ -233,7 +233,7 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
     ...(input.billingAccount ? { billingAccount: display(input.billingAccount) } : {}),
     ...(input.createdAt ? { createdAt: input.createdAt } : {}),
     ...(input.approval ? { approval: input.approval } : {}),
-    ...((input.setupPurpose === 'railway-transfer' || input.setupPurpose === 'railway-transfer-isolation' || input.setupPurpose === 'railway-bucket-copy')
+    ...((input.setupPurpose === 'google-project-rename' || input.setupPurpose === 'railway-transfer' || input.setupPurpose === 'railway-transfer-isolation' || input.setupPurpose === 'railway-bucket-copy')
       ? { setupPurpose: input.setupPurpose } : {}),
     ...(bucketCopy && { bucketCopy }),
     ...(input.bootstrapConnection && { bootstrapConnection: { scope: display(input.bootstrapConnection.scope), deploymentAccount: display(input.bootstrapConnection.deploymentAccount) } }),

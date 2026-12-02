@@ -13,8 +13,9 @@ import { getDataDir, hardenPrivateFile } from '../../../storage/paths.js';
 import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
+import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
 import {
-  bootstrapProjectAddress, bootstrappedProjectNumber, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
+  bootstrapProjectAddress, bootstrappedProjectNumber, configuredBootstrapProject, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
   type GcpProjectRecovery, type ObservedLinkedProject, type ObservedUnlinkedProject, type RecoveryBinding,
 } from './project-state-recovery.js';
 
@@ -69,6 +70,7 @@ export interface GcpProjectSetupParams {
   /** Fresh Resource Manager ACTIVE and Billing API unlinked observations for this exact project. */
   observedUnlinkedProject?: ObservedUnlinkedProject;
   observedLinkedProject?: ObservedLinkedProject;
+  projectRename?: ProjectRenameReview;
   /** Authorizes only the reviewed local state repair during a new preview. */
   recoverProjectState?: string;
   /** Exact saved setup plan approved for cloud changes. */
@@ -395,7 +397,17 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         configuration.resources[grant.address] = { ...configuration.resources[grant.address]!, name: grant.name, requiresConfirm: true };
       }
     }
+    const rename = params.projectRename;
+    if (rename) {
+      const retained = existing.contributions.bootstrap;
+      if (params.contribution.id !== 'bootstrap' || !retained || rename.projectId !== params.gcpProjectId || (params.confirm && !params.gcpSetupPlanId)) {
+        return fail('Review the exact saved display name plan for the existing Google project.');
+      }
+      const expected = withGcpProjectDisplayName(retained, rename.projectId, rename.billingAccountName, rename.after);
+      if (!expected || digest(expected) !== digest(params.contribution.configuration)) return fail('The saved project setup changed. Preview the Google project name again.');
+    }
     const intentFor = (jobReview?: TransferBucketJobReview) => digest({ gcpProjectId: params.gcpProjectId, contribution: params.contribution,
+      ...(rename && { projectRename: rename }),
       ...(review ? { transferSlotReview: review } : {}),
       ...(jobReview ? { transferBucketJobReview: jobReview } : {}),
       ...(isolation ? { transferIsolationReview: isolation } : {}),
@@ -435,7 +447,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           return fail('Preview GitHub release access again to review the workflows, branches, environments and triggers before approving.');
         }
         if (preview.planId !== params.gcpSetupPlanId || !readReviewApproval(dataDir, preview.planId, originalReviewDigest)
-          || (bootstrap && (!preview.bootstrapConnection || !params.bootstrapConnection
+          || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
             || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)))) {
           return { ...fail('This exact setup and its connection scope still need approval. Open the saved review before continuing.'),
             ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
@@ -481,6 +493,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (!binary.ok) return fail(binary.error);
       engine = new OpenTofuEngine({ binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), dataDir: params.dataDir });
     }
+    if (rename) saved.setupPurpose = 'google-project-rename';
     const interruptedGrant = 'OpenTofu still tracks the previous version of a reviewed app grant. ' + isolationRecoveryRequired;
     const inspectIsolation = async (evidence: TransferIsolationEvidence) => {
       const observed = await engine.inspectState?.({ backend, configuration, auth: params.auth, state,
@@ -523,6 +536,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       let backupMismatch: string | undefined;
       let interruptedIsolation = false;
       let verifiedBilling = false;
+      let verifiedRename = false;
       const planInput = { backend, configuration, auth: params.auth, state, planId: saved.planId,
         ...(backupAccess ? { verifyPlannedChanges: (raw: unknown) => verifiedBackupAccess = verifyBackupAccessPlan(raw, backupAccess, originalAddresses) } : {}),
         ...(isolation ? { verifyPlannedChanges: (document: unknown) => {
@@ -541,6 +555,10 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           return verifiedTransfer;
         } } : {}),
         ...(bootstrap ? { verifyPlannedChanges: (document: unknown) => {
+          if (rename) {
+            verifiedRename = verifyProjectRenamePlan(document, rename);
+            return verifiedRename;
+          }
           const valid = verifyBootstrapBillingPlan(document, params.gcpProjectId, selectedAccount, observed ?? linked, !!linked);
           verifiedBilling = valid && !!(observed ?? linked);
           return valid;
@@ -556,6 +574,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       let planned = await engine.plan(planInput);
       if (interruptedIsolation) return fail(interruptedGrant);
       if (!planned.ok) {
+        if (rename && planned.stage === 'plan review') return fail('The Google plan differs from the reviewed project name change. Check the existing project, payer and other setup changes before retrying.');
         if (backupMismatch && planned.stage === 'plan review') return fail(backupMismatch);
         const review = await reviewFailedProjectPreview(planned, engine, params, planInput, paths, intent, existing);
         if (!review) return fail(recoveryRequested ? staleRecovery : planned.error);
@@ -570,6 +589,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         planned = await engine.plan(planInput);
         if (!planned.ok) return fail(`The local project state was repaired. The new setup preview failed. ${planned.error}`);
       } else if (recoveryRequested) return fail(staleRecovery);
+      if (rename && (!verifiedRename || planned.unmanagedDeletes.length)) return fail('The native plan must change only the verified Google project display name.');
       if (observed || linked) {
         if (!verifiedBilling || (observed && !isInPlaceBillingUpdate(planned.actions))) {
           return fail('The setup plan did not retain the existing project with an in-place billing update. Review the project and its saved setup before continuing.');
@@ -618,6 +638,17 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         if (digest(actual) !== digest(expected)) return fail('The displayed actions do not exactly cover the reviewed application permission changes.');
       }
       if (planned.blockers.length || unexpected) return fail(planned.blockers.join(' ') || 'The setup plan changes resources outside this approval. Review the affected project setup separately.');
+      if (rename) {
+        const projectAction = planned.actions.find(action => action.id === 'project-setup:' + bootstrapProjectAddress);
+        if (projectAction) projectAction.resource.name = rename.before === rename.after ? `Google project “${rename.after}”`
+          : `Rename Google project ${rename.projectNumber} from “${rename.before}” to “${rename.after}”`;
+      } else if (bootstrap) {
+        const projectAction = soleProjectAction(planned.actions);
+        const project = configuredBootstrapProject(configuration);
+        if (projectAction?.type === 'create' && typeof project.name === 'string') {
+          projectAction.resource.name += ` (display name “${project.name}”)`;
+        }
+      }
       saved.planned = planned;
       const prior = readJson<SetupPreview | undefined>(previewFile, undefined);
       if (prior) {

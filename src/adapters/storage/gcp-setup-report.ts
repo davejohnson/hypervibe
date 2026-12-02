@@ -152,7 +152,7 @@ export function findSavedSetupReport(projectId: string, gcpProjectId: string, pl
     const connection = record(saved.bootstrapConnection);
     return saveSetupReport(scope, {
       planId, planned: { actions: record(saved.planned).actions, blockers: record(saved.planned).blockers },
-      setupPurpose: saved.setupPurpose === 'railway-transfer' || saved.setupPurpose === 'railway-transfer-isolation' || saved.setupPurpose === 'railway-bucket-copy'
+      setupPurpose: saved.setupPurpose === 'google-project-rename' || saved.setupPurpose === 'railway-transfer' || saved.setupPurpose === 'railway-transfer-isolation' || saved.setupPurpose === 'railway-bucket-copy'
         ? saved.setupPurpose : undefined,
       bootstrapConnection: typeof connection.scope === 'string' && typeof connection.deploymentAccount === 'string'
         ? { scope: connection.scope, deploymentAccount: connection.deploymentAccount } : undefined,

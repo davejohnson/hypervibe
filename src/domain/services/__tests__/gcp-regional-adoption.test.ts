@@ -156,7 +156,7 @@ describe('legacy engine regional setup adoption', () => {
   });
   it('keeps previously approved bootstrap resources in their existing contribution', async () => {
     const f = fixture();
-    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
     Object.keys(bootstrap.resources).forEach((address) => f.managed.add(address));
     const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: gcpProjectId, partition: 'project-shared' }, directory);
     ensureEngineStateDirectories(paths);
@@ -177,7 +177,7 @@ describe('legacy engine regional setup adoption', () => {
   });
   it('blocks a create for an observed existing resource when shared engine state is missing', async () => {
     const f = fixture();
-    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
     const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: gcpProjectId, partition: 'project-shared' }, directory);
     ensureEngineStateDirectories(paths);
     fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { bootstrap } }), { mode: 0o600 });

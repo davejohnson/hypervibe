@@ -12,6 +12,7 @@ export {
   type GcpProjectSetupParams, type GcpProjectSetupResult,
 } from './project-setup-executor.js';
 
+export { withGcpProjectDisplayName } from './project-display-name.js';
 export { verifiedGcpRuntimeStorageRoles } from './verified-runtime-storage-roles.js';
 export { isolationGrants, type TransferIsolationScope } from './transfer-isolation.js';
 export { readSecretScopeInput, secretScopePolicyProblems, SECRET_ACCESSOR_ROLE } from './secret-scope-setup.js';
@@ -155,14 +156,14 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
 }
 
 export function buildGcpBootstrapConfiguration(input: {
-  projectId: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string;
+  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string;
 }): EngineConfiguration {
   const prep = defaultGcpPreparationInput(input.projectId, input.deployServiceAccountEmail, input.runtimeServiceAccountEmail);
   prep.enableApis.push('iam.googleapis.com');
   prep.region = input.region;
   const configuration = buildGcpPreparationConfiguration(prep, true);
   configuration.files['bootstrap.tf.json'] = { resource: {
-    google_project: { hypervibe: { project_id: input.projectId, name: 'Hypervibe', billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
+    google_project: { hypervibe: { project_id: input.projectId, name: input.displayName, billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
       auto_create_network: true, deletion_policy: 'PREVENT',
       // Any computer can tell from these that Hypervibe created the project. A project created before they existed is left as it is.
       labels: GCP_CREATED_PROJECT_LABELS, lifecycle: { prevent_destroy: true, ignore_changes: ['labels'] } } },

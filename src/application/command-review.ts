@@ -89,7 +89,7 @@ export async function withCommandReview(command: string, input: Fields, result: 
     const response = { ...result, data: shown };
     if (!artifact.approval || data.status === 'pending' || command === 'hv_apply' || command === 'hv_deploy') return response;
 
-    const guidance = approvalGuidance(command, id, data, input, Boolean(artifact.approval.approvedAt), Boolean(artifact.report?.bootstrapConnection));
+    const guidance = approvalGuidance(command, id, data, input, Boolean(artifact.approval.approvedAt), Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'));
     return guidance ? { ...response, ...guidance } : response;
   } catch {
     // A local viewer failure cannot invalidate the saved plan or hide its original command result.
