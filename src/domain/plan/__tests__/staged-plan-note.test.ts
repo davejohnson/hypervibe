@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { STAGED_PLAN_NOTE_PREFIX, stagedPlanNote } from '../staged-plan-note.js';
 import type { PlanAction } from '../plan.types.js';
 
-const action = (kind: string, name: string, type: PlanAction['type'] = 'create'): PlanAction =>
+const action = (kind: PlanAction['resource']['kind'], name: string, type: PlanAction['type'] = 'create'): PlanAction =>
   ({ id: `${kind}:${name}`, type, resource: { kind, name, provider: 'railway' }, verified: true, reason: 'test' });
 
 describe('the note on a plan that is only a first step', () => {
