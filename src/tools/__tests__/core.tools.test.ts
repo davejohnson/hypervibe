@@ -1068,6 +1068,13 @@ describe('hv_spec', () => {
       writeFileSync(ignoreFile, protectedRules);
       const syncPlan = await t.call('hv_plan', input);
       expect(syncPlan.ok).toBe(true);
+      // The staging file has empty slots, so the three delegated secrets are inherited from the shared .env,
+      // and the plan says where they came from instead of asking for them.
+      expect(syncPlan.data.inputRequired ?? []).toEqual([]);
+      expect(syncPlan.warnings).toContainEqual(
+        'Using OWNER_MANAGED_SECRET, PUBLIC_WIDGET_KEY, WEBHOOK_SIGNING_SECRET from the shared .env, because .env.staging has no value for them. Check these are right for "staging".'
+      );
+      expect(JSON.stringify(syncPlan)).not.toContain('production-owner-secret');
       expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
       expect(readFileSync(path.join(repoDir, '.env'), 'utf8')).toBe(baseValues);
       expect(syncPlan.warnings).toContainEqual(expect.stringContaining(

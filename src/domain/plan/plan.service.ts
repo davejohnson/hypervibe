@@ -1,5 +1,6 @@
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { stagedPlanNote } from './staged-plan-note.js';
+import { localSecretRefs } from '../services/local-secret-refs.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { planServiceInstances } from '../services/service-instance.service.js';
@@ -107,6 +108,7 @@ import {
   delegatedSecretInputsForEnvironment,
   managedSecretsForEnvironment,
   planDelegatedSecrets,
+  delegatedSecretHasNoLiveValue,
   type DelegatedSecretInputRequirement,
 } from '../services/delegated-secret.service.js';
 import { deriveHypervibeSecretValues } from '../services/hypervibe-secret-value.js';
@@ -162,6 +164,11 @@ export interface PlanOptions {
   includeEnvFile?: boolean;
   /** Explicit chat-safe references for delegated secret slots declared in the spec. */
   secretRefs?: Record<string, string>;
+  /**
+   * Local env files, most specific first, that a delegated secret with no value yet may be read from
+   * (.env.<env>, then the shared .env). Only consulted for keys the plan would otherwise ask for.
+   */
+  localSecretFiles?: string[];
 }
 
 export interface EnvironmentPlan {
@@ -2238,18 +2245,44 @@ export class PlanService {
         error: 'Environment maintenance must use a full environment plan. Remove services= and re-run hv_plan.',
       };
     }
-    const delegatedSecrets = serviceFilter
+    const delegatedSecretPlanInput = {
+      spec: specResult.spec,
+      environmentName,
+      hostingProvider: environmentSpec.hosting.provider,
+      environment: withReceiptValidatedManagedSecretBindings(environmentForObserve, this.runRepo),
+      observed,
+      suppliedValues: delegatedSecretValues,
+      generatedValues: generatedSecretValues,
+      destinationsAreKnownAbsent,
+    };
+    let delegatedSecrets: ReturnType<typeof planDelegatedSecrets> = serviceFilter
       ? { actions: [], desiredEnvVars: {}, inputRequired: [], warnings: [], blockers: [] }
-      : planDelegatedSecrets({
-        spec: specResult.spec,
-        environmentName,
-        hostingProvider: environmentSpec.hosting.provider,
-        environment: withReceiptValidatedManagedSecretBindings(environmentForObserve, this.runRepo),
-        observed,
-        suppliedValues: delegatedSecretValues,
-        generatedValues: generatedSecretValues,
-        destinationsAreKnownAbsent,
-      });
+      : planDelegatedSecrets(delegatedSecretPlanInput);
+    // A delegated secret nobody supplied inherits from the local env files: the environment's own file
+    // first, then the shared .env. Only keys the plan would otherwise ask for are read, so a value that is
+    // already live is never replaced by a local one.
+    // A value someone put on the provider directly, or changed there since it was accepted, is theirs: a
+    // local file must not overwrite it. Only a secret with nothing live is filled from the files.
+    const nothingLive = delegatedSecrets.inputRequired.filter(delegatedSecretHasNoLiveValue);
+    if (!serviceFilter && options?.localSecretFiles?.length && nothingLive.length > 0) {
+      const found = localSecretRefs(nothingLive.map(({ key }) => key), options.localSecretFiles);
+      try {
+        for (const [key, ref] of Object.entries(found.refs)) {
+          const value = await resolveSecretValueRef(ref, { projectId: project.id, environmentName });
+          if (value) delegatedSecretValues[key] = value;
+        }
+      } catch (error) {
+        return { error: `Failed to read a delegated secret from the local env files: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const inherited = Object.keys(found.refs).filter((key) => delegatedSecretValues[key]).sort();
+      if (inherited.length > 0) {
+        delegatedSecrets = planDelegatedSecrets({ ...delegatedSecretPlanInput, suppliedValues: delegatedSecretValues });
+        const fromShared = inherited.filter((key) => found.shared.includes(key));
+        const fromOwn = inherited.filter((key) => !found.shared.includes(key));
+        if (fromOwn.length) delegatedSecrets.warnings.push(`Using ${fromOwn.join(', ')} from ${path.basename(options.localSecretFiles[0])}.`);
+        if (fromShared.length) delegatedSecrets.warnings.push(`Using ${fromShared.join(', ')} from the shared .env, because ${path.basename(options.localSecretFiles[0])} has no value for ${fromShared.length > 1 ? 'them' : 'it'}. Check ${fromShared.length > 1 ? 'these are' : 'this is'} right for "${environmentName}".`);
+      }
+    }
     const managedSecretValues = {
       ...delegatedSecretValues,
       ...generatedSecretValues,
