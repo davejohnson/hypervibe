@@ -36,7 +36,7 @@ describe('accepting a delegated secret value that is already live', () => {
         name, externalId: `rail-${name}`, workloadKind: name === 'worker' ? 'worker' as const : 'web' as const,
         customDomains: [], config: {}, sourceState: 'disconnected' as const,
         envVarKeys: live.has(name) ? [KEY] : [],
-        envVarHashes: live.has(name) ? { [KEY]: hashEnvValue(live.get(name)!) } : {},
+        envVarHashes: (live.has(name) ? { [KEY]: hashEnvValue(live.get(name)!) } : {}) as Record<string, string>,
         status: 'running' as const,
       })),
       databases: [], partial: false, warnings: [],

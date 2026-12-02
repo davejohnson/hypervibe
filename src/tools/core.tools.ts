@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs';
-import { localSecretRefs } from '../domain/services/local-secret-refs.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
@@ -685,6 +683,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ...(nativeDeploys.length > 0 ? [nativeDeployConfirmationHint(nativeDeploys)] : []),
         ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
         ...checkRuntimeIssues,
+        ...(result.removedEnvironmentEnvFiles ?? []).filter((file) => !file.removed).map((file) =>
+          `${path.basename(file.path)} belongs to an environment no longer in the spec but still holds values for ${(file.keptValues ?? []).join(', ')}, so it was left in place. Delete it once those values are not needed.`),
         ...(coverageReport.issues.length > 0
           ? [`The spec has ${coverageReport.issues.length} pre-existing or rename-exposed environment-variable declaration gap(s). These are not proof of missing live variables. Existing values and ownership remain unchanged; new input gaps are blocked.`]
           : []),
@@ -697,6 +697,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           specSource: result.source ?? { kind: 'local' },
           envTemplate: result.envTemplate ?? null,
           environmentEnvFiles: result.environmentEnvFiles ?? [],
+          removedEnvironmentEnvFiles: result.removedEnvironmentEnvFiles ?? [],
           localEnv: localEnv ?? null,
           changed,
           runtimeReview,
@@ -973,6 +974,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ...(includeEnvFile !== undefined ? { includeEnvFile } : {}),
         ...(secretRefs && Object.keys(secretRefs).length > 0 ? { secretRefs } : {}),
         ...(acceptLiveSecrets?.length ? { acceptLiveSecrets } : {}),
+        // A delegated secret nobody supplied is read from the environment's own file, then the shared .env.
+        ...(envRoot && scope !== 'retained-cleanup' && includeEnvFile !== false ? { localSecretFiles: [path.join(envRoot, `.env.${plannedEnvironment}`), path.join(envRoot, '.env')] } : {}),
       });
       if ('error' in result) {
         return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
@@ -1063,18 +1066,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const liveNow = result.inputRequired.filter(({ reason }) => /^Live delegated secret /.test(reason)).map(({ key }) => key);
         if (liveNow.length) hint += ` ${liveNow.join(', ')} already ${liveNow.length === 1 ? 'has a value' : 'have values'} on the provider that Hypervibe did not put there. If the owner set ${liveNow.length === 1 ? 'it' : 'them'} on purpose, ask the user, then re-run hv_plan with acceptLiveSecrets=${JSON.stringify(liveNow)} to keep ${liveNow.length === 1 ? 'that value' : 'those values'}; nothing is written.`;
         if (envRoot) {
-          // Say which keys are ready to use and which slots are still empty. Every key used to be offered as
-          // ready whenever the environment's file existed, and an empty slot then failed the next plan.
+          // Anything still asked for here had no value in either local file: the plan already looked.
           const own = path.join(envRoot, `.env.${plannedEnvironment}`);
           const keys = result.inputRequired.map(({ key }) => key);
-          const found = localSecretRefs(keys, [own, path.join(envRoot, '.env')]);
-          const refsFor = (wanted: string[], file?: string) => JSON.stringify(Object.fromEntries(
-            wanted.map((key) => [key, file ? `dotenv:${file}#${key}` : found.refs[key]])));
-          const ready = keys.filter((key) => found.refs[key] && !found.shared.includes(key));
-          const empty = keys.filter((key) => !ready.includes(key));
-          if (ready.length) hint += ` Values are already in ${own} for ${ready.join(', ')}: use secretRefs=${refsFor(ready)}.`;
-          if (empty.length && existsSync(own)) hint += ` ${own} has no value yet for ${empty.join(', ')}: once added there, use secretRefs=${refsFor(empty, own)}.`;
-          if (found.shared.length) hint += ` The shared .env does hold ${found.shared.join(', ')} (secretRefs=${refsFor(found.shared)}), but it may be a local-development value: ask the user whether it is right for "${plannedEnvironment}" before using it.`;
+          hint += includeEnvFile === false
+            ? ` Local env files were not read (includeEnvFile=false). For values in ${own}, use secretRefs=${JSON.stringify(Object.fromEntries(keys.map((key) => [key, `dotenv:${own}#${key}`])))}.`
+            : ` Neither ${own} nor the shared .env holds a value for ${keys.join(', ')}. Once added to either file, re-run hv_plan and it is picked up; the environment's own file wins.`;
         }
         hint += hostedCredentialHint;
       } else if (pending.length === 0) {

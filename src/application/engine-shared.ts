@@ -15,6 +15,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { removeReleaseWorkflow } from './infrastructure-engine-ci.js';
+import { removeRepoEnvironmentLocalEnv } from '../domain/spec/repo-env-file.js';
 import { localRepositoryFor } from './local-repository.js';
 import type { InfrastructurePlanResult } from './infrastructure-engine.js';
 
@@ -46,7 +47,7 @@ export function specWithoutEnvironment(spec: ProjectSpec, environmentName: strin
 
 /**
  * The last step of every cloud's teardown: removes the environment from the spec, so the next plan does not recreate
- * it, and deletes its release workflow from the local repository. Returns a sentence about the workflow, or ''.
+ * it, and deletes its release workflow and its private .env.<name> file from the local repository. Returns a sentence about them, or ''.
  */
 export function forgetTornDownEnvironment(project: Project, spec: ProjectSpec, environmentName: string): string {
   const saved = new SpecStore().merge(project, specWithoutEnvironment(spec, environmentName));
@@ -55,7 +56,13 @@ export function forgetTornDownEnvironment(project: Project, spec: ProjectSpec, e
   try { root = localRepositoryFor(project, saved?.source); } catch {
     return ` Hypervibe could not confirm this folder is the project's repository, so it did not look for ${environmentName}'s release workflow. Delete .github/workflows/hypervibe-release-${environmentName}.yml from the project's repository if it exists.`;
   }
-  return root ? removeReleaseWorkflow(root, environmentName) : '';
+  if (!root) return '';
+  // The environment and its secrets are destroyed, so its private file goes too, values included.
+  let envFile = '';
+  try {
+    if (removeRepoEnvironmentLocalEnv(root, environmentName, { evenWithValues: true })?.removed) envFile = ` Hypervibe deleted .env.${environmentName}.`;
+  } catch { envFile = ` Hypervibe could not delete .env.${environmentName}; delete it yourself.`; }
+  return removeReleaseWorkflow(root, environmentName) + envFile;
 }
 
 export function describeFixedWorkerCountChanges(actions: PlanAction[], environment: EnvironmentSpec, countField: string): void {

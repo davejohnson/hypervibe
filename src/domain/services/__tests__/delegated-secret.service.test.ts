@@ -9,6 +9,7 @@ import { hashEnvValue, type ObservedState } from '../../ports/observe.port.js';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
 import {
   delegatedGitHubSecretsForEnvironment,
+  delegatedSecretHasNoLiveValue,
   delegatedSecretInputsForEnvironment,
   parseDelegatedSecretBindings,
   planDelegatedSecrets,
@@ -806,6 +807,9 @@ describe('delegated-secret.service', () => {
       observed: observed(hashEnvValue('some-other-live-key')),
     });
     expect(unaccepted.inputRequired[0]?.reason).toContain('has not been accepted');
+    // Local env files may fill a secret with nothing live, never one somebody set on the provider.
+    expect(delegatedSecretHasNoLiveValue(missing.inputRequired[0]!)).toBe(true);
+    expect(delegatedSecretHasNoLiveValue(unaccepted.inputRequired[0]!)).toBe(false);
     expect(unaccepted.warnings[0]).toContain('preserved');
   });
 
