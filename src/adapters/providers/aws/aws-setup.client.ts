@@ -13,7 +13,7 @@ import { AWS_WEB_INFRASTRUCTURE_ROLE } from './tofu/aws-engine.config.js';
  * limited access. Afterwards the sign-in is not used again.
  *
  * - hypervibe-local (IAM user): this computer's credential; it can only
- *   assume Hypervibe deploy roles. Stored encrypted locally, rotated by Hypervibe.
+ *   assume Hypervibe deploy roles. Stored encrypted locally; the key has no expiry.
  * - hypervibe-deploy-<project> (role): what OpenTofu deploys with, from this
  *   computer and from the repository's GitHub Actions (keyless OIDC).
  * - hypervibe-app-boundary (policy): the most any role Hypervibe creates for
@@ -318,7 +318,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
     changes.push({ id: 'retire-project-roles', state: 'update', change: `Remove the older per-project roles (${retiringRoles.join(', ')}); ${role} replaces them` });
   }
   const hasUser = await exists(() => iam.send(new GetUserCommand({ UserName: LOCAL_USER })));
-  changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here and rotated by Hypervibe` });
+  changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
   return {
     accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
     changes, ready: changes.every((change) => change.state === 'ok'),
