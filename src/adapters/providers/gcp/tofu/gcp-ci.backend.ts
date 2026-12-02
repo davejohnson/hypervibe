@@ -9,6 +9,9 @@ export const CI_RELEASE_ACCOUNT_ID = 'hypervibe-release';
 export const CI_POOL_ID = 'hypervibe-github';
 export const CI_PROVIDER_ID = 'github';
 export const CI_RELEASE_PROJECT_ROLES = ['roles/run.developer', 'roles/artifactregistry.writer'] as const;
+/** A released job's schedule is created paused. The release reads it and switches it on, and may do nothing else to schedules. */
+export const CI_SCHEDULE_START_ROLE_ID = 'hypervibeScheduleStart';
+export const CI_SCHEDULE_START_PERMISSIONS = ['cloudscheduler.jobs.get', 'cloudscheduler.jobs.enable'] as const;
 export const ciReleaseIdentity = (project: string): string => `${CI_RELEASE_ACCOUNT_ID}@${project}.iam.gserviceaccount.com`;
 export const ciWorkloadIdentityProvider = (number: string): string => `projects/${number}/locations/global/workloadIdentityPools/${CI_POOL_ID}/providers/${CI_PROVIDER_ID}`;
 
@@ -61,6 +64,13 @@ export function buildCiReleaseConfiguration(input: {
     project: input.projectId, account_id: CI_RELEASE_ACCOUNT_ID, display_name: 'Hypervibe CI releases (image updates only)',
     depends_on: dependencies, lifecycle: [{ prevent_destroy: true }],
   }, 'CI release identity');
+  add('google_project_iam_custom_role', 'ci_schedule_start', { project: input.projectId, role_id: CI_SCHEDULE_START_ROLE_ID,
+    title: 'Hypervibe: switch on a released job schedule', permissions: [...CI_SCHEDULE_START_PERMISSIONS], depends_on: dependencies,
+  }, 'Read a job schedule and switch it on');
+  add('google_project_iam_member', 'ci_schedule_start', { project: input.projectId, member: `serviceAccount:${account}`,
+    role: `projects/${input.projectId}/roles/${CI_SCHEDULE_START_ROLE_ID}`,
+    depends_on: ['google_service_account.ci_release', 'google_project_iam_custom_role.ci_schedule_start'],
+  }, 'Let CI releases switch on the schedule of a job they release');
   add('google_iam_workload_identity_pool', 'ci_github', {
     project: input.projectId, workload_identity_pool_id: CI_POOL_ID, display_name: 'Hypervibe GitHub Actions',
     description: 'Keyless CI releases managed by Hypervibe', depends_on: dependencies, lifecycle: [{ prevent_destroy: true }],

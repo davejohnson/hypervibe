@@ -59,7 +59,15 @@ spec editing still work offline. When making an existing preview live, finish it
 in-flight releases, apply the new role and publish the updated workflow. Jobs
 already running use the workflow and settings from their original commit.
 
-Hypervibe records whether a new branch deployment runs automatically. A live site defaults to manual release and a preview can deploy on push. The user can request either policy for any environment.
+For a new Google Cloud, AWS or Azure preview with app services and supported
+GitHub Actions releases, `hv_spec` records branch CI with deploy-on-push when
+release settings are omitted. The branch comes from the matching clone’s origin
+HEAD or the verified GitHub repository. If neither has branch evidence, the
+preview stays manual. The agent can configure branch CI with an explicit spec
+edit once it verifies the branch. The default follows the environment’s recorded
+role. Live sites default to manual release. Existing environments keep their
+release policy, and the owner can set either policy explicitly. The workflow takes effect after its
+access is approved and its files are published.
 Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
 An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.
 If that workflow predates the production branch-head check, Hypervibe can still
@@ -154,6 +162,20 @@ and `roles/artifactregistry.writer` in the Google Cloud project. It grants
 `roles/iam.workloadIdentityUser` on the release account to the named GitHub
 repository's numeric identity. Review the complete list of environment,
 workflow, branch and triggering-event combinations in the access preview.
+Each Google project trusts the branch workflows assigned to it. Hypervibe checks
+the environment’s declared project against its recorded native and portable
+bindings. An unbound environment with no project selected can join the verified
+repository connection’s project. Launch reuses an environment’s CI receipt
+when it matches the project’s confirmed setup. Before changing trust, Hypervibe
+clears the project confirmation. A failed change requires another preview.
+On a new installation or upgrade without a confirmation, the Google setup
+identity previews the current access. A verified no-change plan records it
+without an approval. Subsequent matching launches use that record locally.
+
+For an upgraded multi-project installation, run `hv_launch` for a branch
+environment in each Google project with existing grants and review the revised
+workflow list. Grant changes take effect on approval. If a project no longer
+has any branch environment, `hv_launch` cannot revoke its last grant.
 Production defaults to manual dispatch. GitHub environment protection rules
 apply to the release job. No credential is retired during this setup.
 

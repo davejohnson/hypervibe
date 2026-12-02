@@ -110,7 +110,9 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
     }
     lines.push({ item: `${service.workloadKind === 'worker' ? 'Worker' : 'Web service'} ${name} (always on, ${cpu} vCPU, ${memory})`, estimate: `about $${monthly} per month`, fixedMonthlyUsd: monthly });
   }
-  if (environment.database?.placement === 'app') lines.push({ item: 'Its own Postgres database on the app\'s one shared Cloud SQL server (db-f1-micro, 10 GB, daily backups)', estimate: 'about $10 per month for the server, plus storage and backups, charged once for the whole app', sharedMonthlyUsd: 10 });
+  if (environment.database?.hostEnvironment) lines.push({ item: `Postgres database on ${environment.database.hostEnvironment}’s existing Cloud SQL instance`,
+    estimate: 'The existing instance covers compute. Additional data and backups can increase storage charges.' });
+  else if (environment.database?.placement === 'app') lines.push({ item: 'Its own Postgres database on the app\'s one shared Cloud SQL server (db-f1-micro, 10 GB, daily backups)', estimate: 'about $10 per month for the server, plus storage and backups, charged once for the whole app', sharedMonthlyUsd: 10 });
   else if (environment.database) {
     const shape = gcpDatabaseShape(environment.database);
     lines.push({ item: 'Cloud SQL Postgres (' + shape.tier + ')', estimate: `about $${shape.monthlyUsd} per month for compute, plus storage and backups`, fixedMonthlyUsd: shape.monthlyUsd });

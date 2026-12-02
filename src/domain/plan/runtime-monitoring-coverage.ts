@@ -7,7 +7,8 @@ export function runtimeMonitoringCoverage(spec: ProjectSpec, environmentName: st
   const env = spec.environments[environmentName];
   if (!monitorsEnvironment(env)) return [];
   const gaps: string[] = [];
-  if (env.hosting.provider === 'cloudrun' && env.database?.placement === 'app') gaps.push('CPU usage attributable to a single tenant on the shared Cloud SQL instance');
+  if (env.hosting.provider === 'cloudrun' && env.database?.hostEnvironment) gaps.push('Cloud SQL metrics for the database hosted in ' + env.database.hostEnvironment);
+  else if (env.hosting.provider === 'cloudrun' && env.database?.placement === 'app') gaps.push('CPU usage attributable to a single tenant on the shared Cloud SQL instance');
   if (env.cache && env.hosting.provider !== 'cloudrun') gaps.push('the cache');
   if (Object.keys(env.queues ?? {}).length && env.hosting.provider !== 'cloudrun') gaps.push('message queues');
   if (env.domain || env.domains?.length || env.dns || env.domainRegistration) gaps.push('custom domains and DNS');

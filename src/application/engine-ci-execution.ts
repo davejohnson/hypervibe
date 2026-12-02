@@ -1,3 +1,4 @@
+import { engineCiWorkloadLimit } from '../domain/spec/engine-ci.js';
 import { GitHubAdapter } from '../adapters/providers/github/github.adapter.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionReleaseSourceProblem } from '../domain/services/production-release-source.js';
@@ -69,7 +70,7 @@ export async function executeEngineCiRelease(input: EngineCiReleaseInput): Promi
     if (Object.values(environment.services).some((s) => (s.workloadKind ?? 'web') === 'web' && s.public === false)) return { version: 1, status: 'blocked', message: 'CI cannot verify private web services on AWS or Azure yet. No build or release was started.' };
     if (environment.migrations?.mode === 'releaseCommand' || Object.values(environment.services).some((s) => s.releaseCommand)) throw new Error('Release commands are not implemented for these engine CI releases.');
     const workloads = selectReleaseWorkloads(environment, undefined);
-    if ('blocked' in workloads || workloads.selected.length === 0 || workloads.selected.length > 20) throw new Error('CI release requires between one and twenty exact workload bindings.');
+    if ('blocked' in workloads || workloads.selected.length === 0 || workloads.selected.length > engineCiWorkloadLimit) throw new Error('CI release requires between one and twenty exact workload bindings.');
     const sourceProblem = async () => {
       if (!requiresPublishedSource(environment.production)) return;
       if (!input.githubToken) return 'The release runner needs read access to the production branch. Update the managed release workflow and start a new run.';

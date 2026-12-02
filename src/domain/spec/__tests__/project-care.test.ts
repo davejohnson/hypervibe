@@ -37,6 +37,20 @@ describe('project care', () => {
     expect(branch).toHaveBeenCalledWith('shop/invoices');
   });
 
+  it.each([
+    { github: { enabled: false } },
+    { github: { repository: 'another/invoices' } },
+    { devops: { code: { provider: 'github', scope: 'another/invoices' }, ci: { provider: 'github-actions' } } },
+    { devops: { code: { provider: 'github', scope: 'shop/invoices' } } },
+  ])('requires a matching release repository and GitHub Actions authority', async authority => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'invoices', gitRemoteUrl: remote, ...authority,
+      environments: { preview: { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
+    const lookup = vi.fn().mockResolvedValue('trunk');
+    await applyProjectCareDefaults(spec, null, lookup);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(spec.environments.preview.deploy).toBeUndefined();
+  });
+
   it('completes delayed branch enrollment after connection, and respects a later removal', async () => {
     const initial = setup('aws', 's3');
     await applyProjectCareDefaults(initial, null, async () => undefined);

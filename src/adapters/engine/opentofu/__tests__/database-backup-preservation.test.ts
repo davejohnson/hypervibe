@@ -26,6 +26,9 @@ import { buildAzureSharedConfiguration } from '../../../providers/azure/tofu/azu
 import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.backend.js';
 import { fullSharedInput } from '../../../providers/azure/tofu/__tests__/azure-fixtures.js';
 import type { InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
+import { databaseHostAccessConfiguration, databaseHostGrantsInState, desiredDatabaseHostGrants, reviewDatabaseHostGrantPlan } from '../../../providers/gcp/tofu/gcp-database-host-access.js';
+import { hostAdministrator, hostLoginConfiguration, reviewHostLoginPlan } from '../../../../application/gcp-database-host-logins.js';
+import { reviewHostWorkerSettings } from '../../../../application/gcp-database-worker-settings.js';
 import { gcpDatabaseShape } from '../../../../application/gcp-database-shape.js';
 import { ensureEngineBinary } from '../install.js';
 import { materializeWorkingDirectory } from '../workspace.js';
@@ -83,6 +86,57 @@ run "ordinary_plan" {
         (error: { code: number; stdout: string; stderr: string }) => ({ exitCode: error.code, output: error.stdout + error.stderr }));
     expect(result.exitCode, result.output).toBe(0);
   }
+
+  it('preserves unrelated host IAM while creating, refreshing and removing a conditional cross-project connection with the pinned Google provider', async () => {
+    const project = 'owner-project', consumer = 'child-project', email = 'hypervibe-runtime@child-project.iam.gserviceaccount.com';
+    const host = { id: 'owner', name: 'owner', instanceName: 'primary-db', gcpProjectId: project, region: 'us-west1', createdAt: '2026-01-01T00:00:00Z' };
+    const target = { projectId: 'app', environmentId: 'staging', consumerProjectId: consumer, region: host.region, hostEnvironment: host,
+      runtimeServiceAccountEmail: email, clientAccounts: [email], onDemand: false };
+    const grants = desiredDatabaseHostGrants(target, false);
+    const original = { role: 'roles/cloudsql.client', members: ['serviceAccount:unrelated@owner-project.iam.gserviceaccount.com'] };
+    let policy = { version: 3, etag: 'YWJj', bindings: [original] };
+    let writes = 0;
+    const server = http.createServer(async (req, res) => {
+      const pathname = new URL(req.url!, 'http://fixture.test').pathname;
+      if (req.method !== 'POST' || !pathname.includes('/projects/' + project + ':')) { res.writeHead(404).end(); return; }
+      let body = '';
+      for await (const chunk of req) body += chunk.toString();
+      if (pathname.endsWith(':setIamPolicy')) { policy = JSON.parse(body).policy; writes++; }
+      else if (!pathname.endsWith(':getIamPolicy')) { res.writeHead(404).end(); return; }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(policy));
+    });
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const program = databaseHostAccessConfiguration({}, grants);
+      program.files['fixture.tf.json'] = { provider: { google: [{ project,
+        resource_manager_custom_endpoint: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1/' }] } };
+      const work = materializeWorkingDirectory({ parent: directory, requirements: gcpEngineBackend.providerRequirements, configuration: program });
+      const initEnv: Record<string, string> = {};
+      for (const key of ['TF_PLUGIN_CACHE_DIR', 'TF_CLI_CONFIG_FILE']) if (process.env[key]) initEnv[key] = process.env[key];
+      const runtime = { binary, workingDirectory: work, redact: [], env: { ...initEnv, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic', GCE_METADATA_HOST: '127.0.0.1:1',
+        HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1' } };
+      const init = await runTofu({ kind: 'init' }, { ...runtime, env: initEnv });
+      expect(init.exitCode, init.stderr).toBe(0);
+      for (const step of ['create', 'refresh', 'remove']) {
+        if (step === 'remove') fs.writeFileSync(path.join(work, 'database-host-access.tf.json'), JSON.stringify(databaseHostAccessConfiguration(grants, {}).files['database-host-access.tf.json']));
+        const planFile = step + '.tfplan';
+        const planned = await runTofu({ kind: 'plan', out: planFile }, runtime);
+        expect(planned.exitCode, planned.stderr).toBe(step === 'refresh' || step === 'empty' ? 0 : 2);
+        const shown = await runTofu({ kind: 'show-plan', planFile }, runtime);
+        const document = JSON.parse(shown.stdout);
+        expect(reviewDatabaseHostGrantPlan(document, step === 'create' ? {} : grants, step === 'remove' ? {} : grants),
+          JSON.stringify(document.resource_changes)).toBe(true);
+        if (step === 'refresh') continue;
+        const applied = await runTofu({ kind: 'apply', planFile }, runtime);
+        expect(applied.exitCode, applied.stderr).toBe(0);
+        const state = await runTofu({ kind: 'show-state' }, runtime);
+        expect(databaseHostGrantsInState(JSON.parse(state.stdout), target)).toEqual(step === 'remove' ? {} : grants);
+        expect(policy.bindings).toContainEqual(original);
+      }
+      expect(writes).toBe(2);
+      expect(policy.bindings).toEqual([original]);
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+  }, 120_000);
 
   it.each(['google', 'google-backup', 'aws', 'azure'])('validates an isolated recovery copy with the pinned %s provider', async provider => {
     const config: EngineConfiguration = { files: {}, resources: {} };
@@ -142,6 +196,81 @@ run "ordinary_plan" {
     const sql = configuration.files['cloudsql.tf.json'] as { resource: { google_sql_database_instance: { db: Record<string, any> } } };
     return structuredClone(sql.resource.google_sql_database_instance.db);
   }
+
+  it('creates, retains and deletes only the hosted tenant setup and worker logins with the pinned Google provider', async () => {
+    const project = 'demo-owner', instance = 'owned-instance', worker = 'runtime@demo-child.iam';
+    const target = {
+      projectId: 'app', childId: 'preview-id', host: {
+        name: 'primary', id: 'owner-id', gcpProjectId: project,
+        instanceName: instance, region: 'us-central1', createdAt: '2026-01-01T00:00:00Z'
+      }, workerEmail: worker + '.gserviceaccount.com'
+    };
+    const admin = hostAdministrator(target.childId);
+    const native = new Map<string, string>([['app_a', 'BUILT_IN']]);
+    const calls: string[] = [];
+    const server = http.createServer(async (request, response) => {
+      const url = new URL(request.url!, 'http://fixture');
+      const reply = (body: unknown, status = 200) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      if (url.pathname.endsWith('/users')) {
+        if (request.method === 'GET') { reply({ items: [...native].map(([name, type]) => ({ name, type, project, instance })) }); return; }
+        if (request.method === 'POST') {
+          let body = '';
+          for await (const chunk of request) body += chunk;
+          const user = JSON.parse(body);
+          if (native.has(user.name) || !(user.name === admin && user.password?.length >= 32 || user.name === worker && user.type === 'CLOUD_IAM_SERVICE_ACCOUNT')) {
+            reply({}, 409); return;
+          }
+          native.set(user.name, user.type || 'BUILT_IN'); calls.push('create ' + user.name);
+        } else if (request.method === 'DELETE') {
+          const name = url.searchParams.get('name')!;
+          if (![worker, admin].includes(name)) { reply({}, 403); return; }
+          native.delete(name); calls.push('delete ' + name);
+        } else { reply({}, 405); return; }
+        reply({ name: 'test-operation', status: 'DONE' }); return;
+      }
+      if (url.pathname.endsWith('/instances/' + instance)) reply({ project, name: instance, databaseVersion: 'POSTGRES_16', settings: { activationPolicy: 'ALWAYS' } });
+      else if (url.pathname.endsWith('/operations/test-operation')) reply({ name: 'test-operation', status: 'DONE' });
+      else reply({}, 404);
+    });
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const config = hostLoginConfiguration(target, false);
+      config.files['fixture.tf.json'] = { provider: { google: [{ project, sql_custom_endpoint: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/sql/v1beta4/' }] } };
+      const work = materializeWorkingDirectory({ parent: directory, requirements: gcpEngineBackend.providerRequirements, configuration: config });
+      const initEnv: Record<string, string> = {};
+      for (const key of ['TF_PLUGIN_CACHE_DIR', 'TF_CLI_CONFIG_FILE']) if (process.env[key]) initEnv[key] = process.env[key];
+      const runtime = {
+        binary, workingDirectory: work, redact: [], env: {
+          ...initEnv, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic', GCE_METADATA_HOST: '127.0.0.1:1',
+          HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1'
+        }
+      };
+      const init = await runTofu({ kind: 'init' }, { ...runtime, env: initEnv });
+      expect(init.exitCode, init.stderr).toBe(0);
+      for (const step of ['create', 'refresh', 'delete', 'empty']) {
+        if (step === 'delete') fs.writeFileSync(path.join(work, 'logins.tf.json'), JSON.stringify(hostLoginConfiguration(target, true).files['logins.tf.json']));
+        const file = step + '.tfplan';
+        const planned = await runTofu({ kind: 'plan', out: file }, runtime);
+        expect(planned.exitCode, planned.stderr).toBe(step === 'refresh' || step === 'empty' ? 0 : 2);
+        const shown = JSON.parse((await runTofu({ kind: 'show-plan', planFile: file }, runtime)).stdout);
+        if (step === 'empty') {
+          expect(reviewHostLoginPlan(shown, target, true, native), JSON.stringify(shown)).toEqual([]);
+          expect(reviewHostLoginPlan(shown, target, true, new Map([[admin, 'BUILT_IN']]))).toBeUndefined();
+          continue;
+        }
+        const rows = reviewHostLoginPlan(shown, target, step === 'delete', native);
+        expect(rows?.map(row => row.action), JSON.stringify(shown.resource_changes)).toEqual(Array(2).fill(step === 'refresh' ? 'no-op' : step));
+        if (step === 'create') expect(reviewHostLoginPlan(shown, target, false, new Map([[admin, 'BUILT_IN']]))).toBeUndefined();
+        expect(reviewHostLoginPlan(shown, { ...target, host: { ...target.host, gcpProjectId: 'different' } }, step === 'delete', native)).toBeUndefined();
+        if (step !== 'refresh') {
+          const applied = await runTofu({ kind: 'apply', planFile: file }, runtime);
+          expect(applied.exitCode, applied.stderr).toBe(0);
+        }
+      }
+      expect(calls.sort()).toEqual(['create ' + worker, 'create ' + admin, 'delete ' + worker, 'delete ' + admin].sort());
+      expect([...native]).toEqual([['app_a', 'BUILT_IN']]);
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+  }, 120_000);
 
   it('supplies a write-only setup password at saved apply and leaves the installed login alone on the next plan', async () => {
     const project = 'demo-project', instance = 'hv-prod-db', region = 'us-central1';
@@ -221,6 +350,7 @@ run "ordinary_plan" {
     const region = 'us-central1';
     const id = `projects/${project}/instances/${name}`;
     let backupTier = 'STANDARD';
+    const retainedFlags = [{ name: 'log_connections', value: 'on' }];
     let enabled = false;
     const ownerLabels: Record<string, string> = { 'managed-by': 'hypervibe', 'hv-environment': 'env-1' };
     const scope = { projectId: project, region, environmentId: 'env-1' };
@@ -233,6 +363,7 @@ run "ordinary_plan" {
         name, project, region, connectionName: `${project}:${region}:${name}`, databaseVersion: 'POSTGRES_16', instanceType: 'CLOUD_SQL_INSTANCE', state: 'RUNNABLE',
         settings: { tier: 'db-custom-1-3840', edition: 'ENTERPRISE', availabilityType: enabled ? 'REGIONAL' : 'ZONAL', deletionProtectionEnabled: false,
           ipConfiguration: { ipv4Enabled: true }, userLabels: ownerLabels,
+          databaseFlags: retainedFlags, dataApiAccess: 'DISALLOW_DATA_API', activationPolicy: 'ALWAYS', pricingPlan: 'PER_USE', storageAutoResize: true,
           retainBackupsOnDelete: true, finalBackupConfig: { enabled: true, retentionDays: 30 },
           backupConfiguration: { enabled, backupTier, startTime: '04:00', location: 'us-east4', pointInTimeRecoveryEnabled: enabled,
             transactionLogRetentionDays: 5, backupRetentionSettings: { retainedBackups: 30, retentionUnit: 'COUNT' } } },
@@ -289,6 +420,23 @@ run "ordinary_plan" {
           expect(reviewDedicatedBackupPlan(document, name, { ...scope, ...wrong })).toEqual({ blocked: expect.stringMatching(/ownership|verify/i) });
         }
       }
+      // This owner step may change exactly the Data API and the IAM authentication flag.
+      backupTier = 'STANDARD';
+      enabled = true;
+      const flags = [{ name: 'cloudsql.iam_authentication', value: 'on' }, ...retainedFlags];
+      const db = gcpInstance(undefined, true);
+      db.settings[0].database_flags = flags;
+      db.settings[0].data_api_access = 'ALLOW_DATA_API';
+      fs.writeFileSync(path.join(work, 'database.tf.json'), JSON.stringify({ resource: { google_sql_database_instance: { db } } }));
+      const seeded = JSON.parse(fs.readFileSync(path.join(work, 'terraform.tfstate'), 'utf8'));
+      seeded.resources[0].instances[0].attributes.id = name;
+      fs.writeFileSync(path.join(work, 'terraform.tfstate'), JSON.stringify(seeded));
+      const settingsPlan = await planDocument();
+      const workerChange = settingsPlan.resource_changes[0].change;
+      expect(workerChange.actions).toEqual(['update']);
+      expect(reviewHostWorkerSettings(settingsPlan, { ...scope, instanceName: name }, flags), JSON.stringify(workerChange)).toBe(true);
+      workerChange.after.settings[0].tier = 'db-custom-8-30720';
+      expect(reviewHostWorkerSettings(settingsPlan, { ...scope, instanceName: name }, flags)).toBe(false);
       // State was lost after a create. An import may carry an update in OpenTofu JSON, yet the public translator
       // represents it as adoption. Require an actual import-only plan, then review enabling backups separately.
       backupTier = 'STANDARD';

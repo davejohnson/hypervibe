@@ -145,7 +145,9 @@ async function answer(input: string | URL, init?: RequestInit): Promise<Response
   }
   if (url.hostname === 'sqladmin.googleapis.com' && method === 'GET') {
     if (url.pathname.endsWith('/instances')) return json({ items: google.servers });
-    if (users) return json({ items: (await sideOf(users[1]!).boot.query('SELECT rolname FROM pg_roles WHERE rolcanlogin')).rows.map((row) => ({ name: row.rolname })) });
+    if (users) return json({ items: (await sideOf(users[1]!).boot.query('SELECT rolname FROM pg_roles WHERE rolcanlogin')).rows.map((row) => ({ name: row.rolname, project:GCP,instance:users[1] })) });
+    const inventory = /\/instances\/([^/]+)\/databases$/.exec(url.pathname);
+    if (inventory) return json({items:(await sideOf(inventory[1]!).boot.query('SELECT datname FROM pg_database')).rows.map(row=>({name:row.datname,project:GCP,instance:inventory[1]}))});
     const server = google.servers.find((entry) => url.pathname.endsWith(`/instances/${entry.name}`));
     return server ? json(server) : json({}, 404);
   }

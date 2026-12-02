@@ -225,7 +225,11 @@ replica. [Azure resource combinations](https://learn.microsoft.com/en-us/azure/c
   - Azure HorizonDB is in preview and is not serverless
     ([InfoWorld](https://www.infoworld.com/article/4207403/microsofts-postgresql-alternative-horizondb-worth-the-wait.html)).
 
-  Databases using app placement share one PostgreSQL version. Each dedicated server can choose its own version.
+  New production and staging databases default to app placement. They share
+  one private server and PostgreSQL version, with a database and login for each
+  environment. A dedicated server can choose its own version. A new tenant
+  cannot join an existing dedicated server. Creating another server beside it
+  requires an explicit placement.
 - **The app's database login.** Flexible Server has no SQL-over-HTTPS API like
   Aurora's Data API or Cloud SQL's, so there is no Azure-native way to create a login
   without connecting to the server.

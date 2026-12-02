@@ -1,4 +1,5 @@
 import { sqlAdmin } from '../adapters/providers/gcp/gcp-data.client.js';
+import type { CloudRunAdapter } from '../adapters/providers/gcp/cloudrun.adapter.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { GCP_PROJECT_ID_PATTERN, gcpCredentialsMatchProject, gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
@@ -31,10 +32,10 @@ function dedicatedDestination(project: Project, destination: Environment, target
 }
 
 // The saved binding and provider response must agree before any child reads use the instance.
-export async function observeDedicatedCloudSql(project: Project, destination: Environment, target: EnvironmentSpec) {
+export async function observeDedicatedCloudSql(project: Project, destination: Environment, target: EnvironmentSpec, selectedAdapter?: CloudRunAdapter) {
   const database = dedicatedDestination(project, destination, target);
   if (!database) return;
-  const adapter = await engineGcpAdapter(project, target.hosting.gcpProjectId);
+  const adapter = selectedAdapter ?? await engineGcpAdapter(project, target.hosting.gcpProjectId, destination);
   if (!adapter || !gcpCredentialsMatchProject(adapter.engineConnection(), database.gcpProjectId, { allowLegacyKey: !target.hosting.gcpProjectId })) return;
   const token = await adapter.engineAccessToken();
   const options: RequestInit = { signal: AbortSignal.timeout(15_000), redirect: 'error' };
@@ -51,5 +52,5 @@ export async function observeDedicatedCloudSql(project: Project, destination: En
     || instance.name !== database.instanceName || instance.connectionName !== database.connectionName
     || instance.state !== 'RUNNABLE' || instance.instanceType !== 'CLOUD_SQL_INSTANCE' || !/^POSTGRES_[0-9]+$/.test(instance.databaseVersion ?? '')
     || !gcpDedicatedDatabaseOwner(instance.settings?.userLabels, destination.id)) return;
-  return { database, createdAt: instance.createTime, read };
+  return { database, createdAt: instance.createTime, majorVersion: Number(instance.databaseVersion!.slice(9)), read };
 }

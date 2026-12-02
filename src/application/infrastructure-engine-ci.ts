@@ -21,7 +21,8 @@ import path from 'path';
  * each other.
  */
 import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
-import { runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
+import { getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 export interface CiReleaseAccessPreview {
@@ -37,21 +38,37 @@ export function previewCiReleaseAccess(gcpProjectId: string, repository: string,
     grants: [
       ...releases.map(scope => `${repository}/.github/workflows/hypervibe-release-${scope.environmentName}.yml on ${scope.branch}, environment ${scope.environmentName} (${scope.autoDeploy ? 'push or manual' : 'manual only'}), may use ${ciReleaseIdentity(gcpProjectId)}`),
       ...CI_RELEASE_PROJECT_ROLES.map((role) => `${ciReleaseIdentity(gcpProjectId)}: ${role}`),
+      `${ciReleaseIdentity(gcpProjectId)} may read a scheduled job's schedule and switch it on after releasing the job`,
       `${ciReleaseIdentity(gcpProjectId)} may deploy revisions that run as ${runtimeServiceAccountEmail}`,
     ],
   };
 }
 
-/** Plans or applies the exact reviewed CI identity configuration through OpenTofu. */
-export async function grantCiReleaseAccess(params: {
+interface CiReleaseAccess {
   projectId: string;
-  projectName?: string;
-  adminToken: string;
   gcpProjectId: string;
   repository: string;
   repositoryId: string;
   releases: GcpCiReleaseScope[];
   runtimeServiceAccountEmail: string;
+}
+
+/** An environment's older receipt can match its desired scopes while a later launch widened the project provider. */
+export function matchesAppliedCiReleaseAccess(access: CiReleaseAccess,
+  receipt: { provider: string; releaseIdentity: string }) {
+  const number = receipt.provider.split('/')[1];
+  if (!number || !/^[1-9][0-9]*$/.test(number) || receipt.provider !== ciWorkloadIdentityProvider(number)
+    || receipt.releaseIdentity !== ciReleaseIdentity(access.gcpProjectId)) return false;
+  const verified = getVerifiedGcpCiRelease(access.projectId, access.gcpProjectId);
+  if (!verified) return false;
+  const desired = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: number });
+  return verified === configurationDigest(desired);
+}
+
+/** Plans or applies the exact reviewed CI identity configuration through OpenTofu. */
+export async function grantCiReleaseAccess(params: CiReleaseAccess & {
+  projectName?: string;
+  adminToken: string;
   confirm?: boolean;
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;

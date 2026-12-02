@@ -30,6 +30,12 @@ const json = (status: number, body: unknown = {}) => new Response(JSON.stringify
 // Google's own answer for an API that was never switched on in the project.
 const disabled = () => json(403, { error: { status: 'PERMISSION_DENIED', details: [{ reason: 'SERVICE_DISABLED' }] } });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 let dataDir: string;
 let now: number;
 beforeEach(() => {
@@ -45,7 +51,7 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
-interface Cloud { displayName?: string; labels?: Record<string, string>; identities?: Record<string, string | number>; state: string; number: string; lists: Record<string, Response | (() => Response)>; deleteAnswer?: () => Response | never; calls: string[]; waits?: number; onWait?: () => void }
+interface Cloud { displayName?: string; labels?: Record<string, string>; identities?: Record<string, string | number>; state: string; number: string; lists: Record<string, Response | (() => Response)>; deleteAnswer?: () => Response | Promise<Response>; calls: string[]; waits?: number; onWait?: () => void }
 function google(overrides: Partial<Cloud> = {}): Cloud {
   const cloud: Cloud = { state: 'ACTIVE', number: '4242', lists: {}, calls: [], ...overrides };
   return cloud;
@@ -82,7 +88,8 @@ describe('removing a Google project Hypervibe created', () => {
     expect(done).toMatchObject({ success: true, mode: 'confirm', removedConnections: ['cloudrun (o/r)', 'cloudrun (o/second-app)', 'cloudsql (o/r)'] });
     expect(cloud.calls.filter((call) => call.startsWith('DELETE'))).toEqual(['DELETE cloudresourcemanager.googleapis.com']);
     expect(connections.map((entry) => entry.id)).toEqual(['c3']);
-    expect(policies.value).toEqual({ cloudPreparation: {}, gcpProjectPreparations: { 'another-project': { gcpProjectId: 'another-project' } } });
+    expect(policies.value).toEqual({ cloudPreparation: {}, gcpProjectPreparations: { 'another-project': { gcpProjectId: 'another-project' } },
+      gcpProjectRemovals: { [GCP]: { stage: 'removed', projectNumber: '4242', requestId: preview.previewId } } });
     const parent = path.dirname(engineStatePaths({ provider: 'gcp', projectId: 'p1', environmentId: GCP, partition: 'project-shared' }, dataDir).root);
     expect(fs.readdirSync(parent)).toEqual([`project-shared.removed-${now}`]);
     expect(audits.map((entry) => entry.action)).toContain('gcp.project.removed');
@@ -136,6 +143,46 @@ describe('removing a Google project Hypervibe created', () => {
     const cloud = google();
     expect(await run(cloud)).toMatchObject({ success: false, status: 'blocked', found: ['environment demo/staging'] });
     untouched(cloud);
+  });
+
+  it.each(['consumer', 'owner'])('keeps the %s project until the final database host connection is forgotten', async side => {
+    const cloud = google();
+    const preview = await run(cloud);
+    expect(preview.success).toBe(true);
+    const consumer = side === 'consumer' ? GCP : 'another-project';
+    const host = side === 'owner' ? GCP : 'owner-project';
+    const engine: Record<string, unknown> = {
+      kind: 'opentofu', databaseHost: { consumerProjectId: consumer, identity: { id: 'owner-id', name: 'production', gcpProjectId: host } },
+    };
+    environments.push({ name: 'staging', platformBindings: { projectId: consumer, engine } });
+    const blocked = { success: false, status: 'blocked', found: ['environment demo/staging'] };
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject(blocked);
+    expect(await run(cloud)).toMatchObject(blocked);
+    // Outside deletion still needs the retained account and state for recovery.
+    cloud.state = 'DELETE_REQUESTED';
+    expect(await run(cloud)).toMatchObject(blocked);
+    untouched(cloud);
+    cloud.state = 'ACTIVE';
+    delete engine.databaseHost;
+    expect(await run(cloud)).toMatchObject({ success: true, mode: 'preview' });
+  });
+
+  it.each(['inventory', 'confirmation'])('preserves attachments that appear during removal %s', async stage => {
+    const cloud = google();
+    const preview = await run(cloud);
+    const attach = () => environments.push({ name: 'staging', platformBindings: { projectId: GCP, engine: {
+      databaseHost: { consumerProjectId: GCP, identity: { gcpProjectId: 'owner-project' } },
+    } } });
+    if (stage === 'inventory') cloud.lists['storage.googleapis.com'] = () => { attach(); return json(200, {}); };
+    else {
+      cloud.deleteAnswer = () => json(200, {});
+      cloud.onWait = () => { attach(); cloud.state = 'DELETE_REQUESTED'; };
+    }
+    const result = await run(cloud, { previewId: preview.previewId, confirm: true });
+    expect(result).toMatchObject({ success: false, found: ['environment demo/staging'] });
+    expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(stage === 'inventory' ? 0 : 1);
+    expect(connections).toHaveLength(4);
+    if (stage === 'confirmation') expect(result.error).toMatch(/scheduled.*retained/i);
   });
 
   it('preserves a retained backup when the Storage API is off after the app was torn down', async () => {
@@ -239,6 +286,67 @@ describe('removing a Google project Hypervibe created', () => {
     const preview = await run(cloud);
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
     expect(connections).toHaveLength(4);
+    expect(policies.value.gcpProjectRemovals).toEqual({ [GCP]: { stage: 'requested', requestId: preview.previewId, projectNumber: '4242' } });
+    // A rejected retry cannot establish the outcome of the first accepted call.
+    cloud.deleteAnswer = () => json(403);
+    const retry = await run(cloud);
+    expect(await run(cloud, { previewId: retry.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
+    expect(policies.value.gcpProjectRemovals).toEqual({ [GCP]: { stage: 'requested', requestId: preview.previewId, projectNumber: '4242' } });
+  });
+
+  it.each([403, 200])('serializes overlapping confirmations when the first DELETE returns HTTP %s', async firstStatus => {
+    const cloud = google();
+    const original = await run(cloud);
+    const reachedDelete = deferred<void>();
+    const originalAnswer = deferred<Response>();
+    cloud.deleteAnswer = () => { reachedDelete.resolve(); return originalAnswer.promise; };
+    const inFlight = run(cloud, { previewId: original.previewId, confirm: true });
+    await reachedDelete.promise;
+    const again = await run(cloud);
+    cloud.deleteAnswer = () => json(200, {});
+    const overlapping = await run(cloud, { previewId: again.previewId, confirm: true });
+    expect(overlapping.status).toBe('pending');
+    expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(1);
+    expect(policies.value.gcpProjectRemovals).toMatchObject({ [GCP]: { stage: 'requested', requestId: original.previewId } });
+    originalAnswer.resolve(json(firstStatus));
+    await inFlight;
+    if (firstStatus === 403) {
+      expect(policies.value.gcpProjectRemovals).toEqual({});
+      cloud.deleteAnswer = undefined;
+      const fresh = await run(cloud);
+      expect(await run(cloud, { previewId: fresh.previewId, confirm: true })).toMatchObject({ success: true });
+      expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(2);
+    } else {
+      expect(policies.value.gcpProjectRemovals).toMatchObject({ [GCP]: { stage: 'requested', requestId: original.previewId } });
+      cloud.state = 'DELETE_REQUESTED';
+      const settled = await run(cloud);
+      expect(await run(cloud, { previewId: settled.previewId, confirm: true })).toMatchObject({ success: true });
+      expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(1);
+    }
+  });
+
+  it('requires a fresh deletion preview after the request a pending-status preview observed has been refused', async () => {
+    const cloud = google();
+    const original = await run(cloud);
+    const started = deferred<void>();
+    const answer = deferred<Response>();
+    cloud.deleteAnswer = () => { started.resolve(); return answer.promise; };
+    const inFlight = run(cloud, { previewId: original.previewId, confirm: true });
+    await started.promise;
+    const observation = await run(cloud);
+    expect(observation.status).toBe('pending');
+    answer.resolve(json(403));
+    await inFlight;
+    cloud.deleteAnswer = undefined;
+    expect(await run(cloud, { previewId: observation.previewId, confirm: true })).toMatchObject({ success: false, status: 'blocked' });
+    expect(cloud.calls.filter(call => call.startsWith('DELETE'))).toHaveLength(1);
+  });
+
+  it('keeps the removal claim after a server error and a still-active lifecycle read', async () => {
+    const cloud = google({ deleteAnswer: () => json(500) });
+    const preview = await run(cloud);
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, status: 'pending' });
+    expect(policies.value.gcpProjectRemovals).toMatchObject({ [GCP]: { stage: 'requested', requestId: preview.previewId } });
   });
 
   it('reports a refused deletion as unchanged and keeps its access', async () => {
@@ -246,6 +354,7 @@ describe('removing a Google project Hypervibe created', () => {
     const preview = await run(cloud);
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, error: expect.stringContaining('unchanged') });
     expect(connections).toHaveLength(4);
+    expect(policies.value.gcpProjectRemovals).toEqual({});
     // A preview is used once.
     cloud.deleteAnswer = undefined;
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: false, status: 'blocked' });

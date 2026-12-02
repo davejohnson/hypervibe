@@ -308,15 +308,45 @@ export function azureEngineLayout(project: Pick<Project, 'id' | 'name'>, environ
   };
 }
 
+/** Joining a project must address the same Flexible Server as its retained tenants, even after reconnecting Azure. */
+function azureSharedDatabaseScopeProblem(environments: Environment[], selectedId: string, connection: AzureEngineCredentials, serverId: string): string | undefined {
+  const matches = (value: unknown, expected: string) => typeof value === 'string' && value.toLowerCase() === expected.toLowerCase();
+  for (const member of environments) {
+    const binding = azureBinding(member);
+    if (binding.tornDownAt || boundDatabasePlacement('azure', binding) !== 'app') continue;
+    const platform = member.platformBindings;
+    const previous = (platform.projectState as { store?: { provider?: string; subscription?: string; resourceGroup?: string } } | undefined)?.store;
+    const scopes = [
+      ...(platform.provider === 'azure' ? [[platform.projectId, platform.environmentId]] : []),
+      ...(previous?.provider === 'azure' ? [[previous.subscription, previous.resourceGroup]] : []),
+    ];
+    if (binding.database && !matches(binding.database.serverId, serverId)
+      || scopes.some(([subscription, group]) => !matches(subscription, connection.subscriptionId) || !matches(group, connection.resourceGroup))) {
+      return `The Azure connection does not match the shared PostgreSQL server recorded for ${member.name}. Restore that server's subscription and resource group before continuing.`;
+    }
+    if (member.id !== selectedId && !binding.database && !scopes.length) {
+      return `The subscription and resource group of ${member.name}'s shared PostgreSQL server are unknown. Restore its recorded Azure bindings before planning another environment.`;
+    }
+  }
+}
+
 export async function resolveAzureEngineContext(ctx: CommandContext, project: Project, environmentName: string): Promise<AzureEngineContext | { blocked: string }> {
   const access = resolveAzureConnection(project);
   if ('blocked' in access) return access;
   const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName)
     ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
+  const layout = azureEngineLayout(project, environmentName, environment.id, access.connection, azureLegacyNames(environment));
   return {
     project, environmentName, connection: access.connection, auth: withProjectState(azureEngineAuthentication(access.connection), environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'azure', tenant: access.connection.tenantId, subscription: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup }, project.name, recordProjectStateLineage(ctx, environment.id)), tokens: new AzureTokens(access.connection),
-    environment, ...azureEngineLayout(project, environmentName, environment.id, access.connection, azureLegacyNames(environment)),
+    environment, ...layout,
   };
+}
+
+export async function resolveAzureInfrastructureContext(ctx: CommandContext, project: Project, environmentName: string) {
+  const context = await resolveAzureEngineContext(ctx, project, environmentName);
+  if ('blocked' in context) return context;
+  const problem = azureSharedDatabaseScopeProblem(ctx.repos.environments.findByProjectId(project.id), context.environment.id, context.connection, context.shared.serverId);
+  return problem ? { blocked: problem } : context;
 }
 
 /** The environment's slice of the project Key Vault, as the shared secret flows (collect, needs_secrets) see it. */
@@ -674,7 +704,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const bindings = azureProjectBindings(ctx, project.id);
   const problems = [...azureEngineProblems(spec, environmentName, bindings), ...placement.blocked];
   if (problems.length) return { blocked: problems };
-  const context = await resolveAzureEngineContext(ctx, project, environmentName);
+  const context = await resolveAzureInfrastructureContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
   // A release keeps its image record on the computer that made it. Without it, a plan would rebuild from this checkout or leave the workloads out.
   const { ensureAzureImageRecord } = await import('./azure-image-record.js');
@@ -840,7 +870,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   const bindings = azureProjectBindings(ctx, project.id);
   const blocked = azureOwnershipProblems(spec, environmentName, bindings);
   if (blocked.length) return { blocked };
-  const context = await resolveAzureEngineContext(ctx, project, environmentName);
+  const context = await resolveAzureInfrastructureContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
   const engine = await engineFor();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
@@ -1054,7 +1084,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     const remaining = azureProjectEnvironments(params.spec).filter(name => name !== environmentName);
     if (azureSharedTenants(params.spec, remaining, bindings).length) return { kind: 'blocked', reason: 'Another Azure database now uses the shared PostgreSQL server. Run hv_plan again.' };
   }
-  const context = await resolveAzureEngineContext(ctx, params.project, environmentName);
+  const context = await resolveAzureInfrastructureContext(ctx, params.project, environmentName);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState)) || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
     || reviewed.azure.subscriptionId !== context.connection.subscriptionId || reviewed.azure.resourceGroup !== context.connection.resourceGroup || reviewed.azure.prefix !== context.prefix) {

@@ -1,8 +1,10 @@
-import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newCloudSqlSettings, sharedCloudSqlMajor, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
-import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
+import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, nativeDatabaseProvider, newCloudSqlSettings, requestedDatabasePlacement, sharedCloudSqlMajor, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { HvError } from './results.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
+import { primaryCloudSqlHost, proposedGcpProjectId } from '../domain/spec/gcp-environment-defaults.js';
+import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 
 type Bindings = Record<string, unknown>;
 
@@ -12,21 +14,52 @@ export function hasDedicatedAwsCluster(bindings: Bindings | undefined): boolean 
   return !aws?.databasePlacement && boundDatabasePlacement('aws', aws) === 'dedicated';
 }
 
+/** A tenant cannot join a server owned by another environment. Require a choice before introducing a second server. */
+function separateServerProblem(cloud: 'aws' | 'azure', spec: ProjectSpec, bindings: Record<string, Bindings>, previous?: ProjectSpec, selected?: string) {
+  const provider = nativeDatabaseProvider(cloud);
+  let dedicated: string | undefined;
+  let implicit: string | undefined;
+  for (const name of new Set([...Object.keys(spec.environments), ...Object.keys(bindings)])) {
+    const env = spec.environments[name];
+    const binding = bindings[name]?.[cloud] as Bindings | undefined;
+    const actual = boundDatabasePlacement(cloud, binding);
+    const database = env?.hosting.provider === cloud && env.database?.provider === provider ? env.database : undefined;
+    if (!actual && !database) continue;
+    const placement = actual ?? requestedDatabasePlacement(database);
+    const earlier = previous?.environments[name];
+    if (placement === 'app' || (!placement && earlier?.hosting.provider === cloud && earlier.database?.provider === provider
+      && effectiveDatabasePlacement(earlier) === 'app')) return;
+    if (placement === 'dedicated') dedicated ??= name;
+    else if (!selected || name === selected) implicit ??= name;
+  }
+  if (dedicated && implicit) {
+    return `${dedicated} has a dedicated PostgreSQL server. Hypervibe cannot put ${implicit}'s database on that server. To provision a separate billable server, set environments.${implicit}.database.placement to "app" for a server future environments can share, or "dedicated" for its own server.`;
+  }
+}
+
 /** Check the actual server before interpreting a changed declaration as a new database. */
 export function reviewSharedDatabasePlacements(ctx: CommandContext, { spec, project, environmentName }: EnginePlanParams) {
   const blocked: string[] = [], warnings: string[] = [];
   const selected = spec.environments[environmentName];
   const cloud = selected?.hosting.provider;
   if (cloud !== 'azure' && (cloud !== 'aws' || !selected?.database)) return { blocked, warnings };
+  // A spec edited directly in Git can reach the planner without the first-write defaults.
+  if (Object.values(spec.environments).some(env => env.hosting.provider === cloud && env.database && !env.database.placement && !env.database.server)) {
+    const bindings = Object.fromEntries(ctx.repos.environments.findByProjectId(project.id).map(env => [env.name, env.platformBindings]));
+    const problem = separateServerProblem(cloud, spec, bindings, undefined, cloud === 'aws' ? environmentName : undefined);
+    if (problem) blocked.push(problem);
+  }
   const selectedBinding = ctx.repos.environments.findByProjectAndName(project.id, environmentName)?.platformBindings[cloud] as Bindings | undefined;
   const plansShared = cloud === 'azure' || effectiveDatabasePlacement(selected!, selectedBinding) === 'app';
   for (const [name, env] of Object.entries(spec.environments)) {
-    const requested = env.database?.placement;
+    const requested = requestedDatabasePlacement(env.database);
     if (env.hosting.provider !== cloud || !requested) continue;
     const binding = ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings[cloud] as Bindings | undefined;
     const actual = boundDatabasePlacement(cloud, binding);
     if (!actual || actual === requested || (name !== environmentName && (!plansShared || actual !== 'app'))) continue;
-    if (actual === 'app' && !binding?.databasePlacement) {
+    if (actual === 'app' && env.database?.server && !env.database.placement) {
+      warnings.push(`${name} uses the shared PostgreSQL server. Its per-environment database.server settings have no effect. To change shared capacity, set databaseServers.${cloud}.`);
+    } else if (actual === 'app' && !binding?.databasePlacement) {
       warnings.push(`${name} declares a dedicated server in Git. Its existing database stays on the shared server. Set environments.${name}.database.placement to "app" to match it.`);
     } else {
       blocked.push(`${name}'s existing database has placement "${actual}". Keep that placement until its data is moved to a different server.`);
@@ -41,12 +74,32 @@ function retainedDatabase(bindings: Bindings | undefined, provider: 'engine' | '
 }
 
 /** Write provisioning choices only when a database is first requested. Reading a spec never fills these in. */
-export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>) {
+export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>, gitRemoteUrl?: string) {
+  const owner = primaryCloudSqlHost(spec);
+  const newOwner = owner && !previous?.environments[owner.name]?.database && !retainedDatabase(bindings[owner.name], 'engine');
+  const ownerVersion = owner?.database.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
   const environments = Object.entries(spec.environments);
-  const primary = primaryEnvironment(spec);
   for (const [name, { hosting, database }] of environments) {
     if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql'
       || previous?.environments[name]?.database || retainedDatabase(bindings[name], 'engine')) continue;
+    if (database.hostEnvironment) continue;
+    if (owner && owner.name !== name && spec.environments[name]!.production === false
+      && (!hosting.region || hosting.region === (owner.hosting.region ?? 'us-central1'))
+      && (!database.version || !ownerVersion || database.version === ownerVersion)
+      && !database.placement && !database.size && !database.server && !database.restoreCopy
+      && !database.allowWorkerQueries && database.deletionProtection === undefined && !database.appAccess) {
+      const boundOwner = bindings[owner.name]?.projectId;
+      const ownerProject = owner.hosting.gcpProjectId ?? (typeof boundOwner === 'string' ? boundOwner : undefined);
+      const scope = ownerProject ?? normalizeGitRemoteIdentity(spec.gitRemoteUrl ?? gitRemoteUrl);
+      if (!hosting.gcpProjectId && scope && !previous?.environments[name] && !bindings[name]) {
+        hosting.gcpProjectId = proposedGcpProjectId(`${spec.project}-${name}`, JSON.stringify([scope, name]));
+      }
+      database.hostEnvironment = owner.name;
+      database.placement = 'app';
+      hosting.region ??= owner.hosting.region;
+      database.version ??= ownerVersion;
+      continue;
+    }
     database.placement ??= newCloudSqlSettings.placement;
     database.version ??= database.placement === 'app' ? sharedCloudSqlMajor : newCloudSqlSettings.version;
     if (database.placement === 'dedicated') {
@@ -57,14 +110,15 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
   }
 
   for (const cloud of ['aws', 'azure'] as const) {
-    const provider = cloud === 'aws' ? 'rds' : 'azure-postgres';
+    const problem = separateServerProblem(cloud, spec, bindings, previous);
+    if (problem) throw new HvError('VALIDATION', problem);
+    const provider = nativeDatabaseProvider(cloud);
     const databases = environments.filter(([, env]) => env.hosting.provider === cloud && env.database?.provider === provider);
     const isNew = (name: string) => !previous?.environments[name]?.database && !retainedDatabase(bindings[name], cloud);
     for (const [name, env] of databases) {
       if (!isNew(name)) continue;
       const db = env.database!;
-      const live = env.production ?? name === primary;
-      db.placement ??= live || db.server ? 'dedicated' : 'app';
+      db.placement = effectiveDatabasePlacement(env);
       if (db.placement === 'dedicated') {
         db.version ??= sharedPostgresMajor;
         db.server = cloud === 'aws' ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(env) }

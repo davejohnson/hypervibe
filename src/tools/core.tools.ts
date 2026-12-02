@@ -27,7 +27,7 @@ import { z } from 'zod';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { canonicalizeLegacyGitHubSpec, deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import {
-  currentProjectSpecSchema, effectiveBranchCiAutoDeploy,
+  currentProjectSpecSchema, effectiveBranchCiAutoDeploy, projectSpecFieldsSchema,
   type EnvironmentSpec,
   type ProjectSpec,
 } from '../domain/spec/spec.schema.js';
@@ -545,6 +545,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let coverageReport: EnvironmentVariableCoverageReport = { complete: true, issues: [] };
       try {
         const projectName = project?.name ?? newProject!.name;
+        const previousRevision = project ? specStore.latestRevision(project.id) : 0;
         const previousSpec = project ? specStore.preview(project, spec) : null;
         const baseSpec = previousSpec ?? { version: 1 as const, project: projectName, environments: {} };
         const mergedInput = replace
@@ -576,15 +577,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? careCheckout : null;
         const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
         const existingEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
-        const candidateSpec = currentProjectSpecSchema.parse(initialInput);
+        const candidateSpec = projectSpecFieldsSchema.parse(initialInput);
         recordEnvironmentPurpose(candidateSpec, previousSpec ?? existingRepositorySpec?.spec);
         for (const [name, env] of Object.entries(candidateSpec.environments)) {
           if (!existingEnvironments[name] && env.deploy?.strategy === 'branch') {
             env.deploy.autoDeploy ??= effectiveBranchCiAutoDeploy(undefined, env.production);
           }
         }
+        const patches = asRecord(spec.environments);
         if (!replace && previousSpec) {
-          const patches = asRecord(spec.environments);
           for (const gap of environmentVariableCoverage(candidateSpec).issues) {
             if (gap.reason !== 'missing_environment' || !gap.environment) continue;
             const envPatch = asRecord(patches?.[gap.environment]);
@@ -604,18 +605,24 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             }
           }
         }
+        const retained = project ? ctx.repos.environments.findByProjectId(project.id)
+          : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
+            .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
-          const retained = project ? ctx.repos.environments.findByProjectId(project.id)
-            : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
-              .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
           recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
-            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])));
+            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
           if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
         }
-        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec, repository => projectDefaultBranch(repository, careRoot));
+        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec ?? existingRepositorySpec?.spec ?? null,
+          repository => projectDefaultBranch(repository, careRoot), {
+            recordedRemote: project?.gitRemoteUrl ?? undefined,
+            installedEnvironments: new Set(retained.map(env => env.name)),
+            clearedDeploy: name => asRecord(patches?.[name])?.deploy === null,
+          });
+        currentProjectSpecSchema.parse(candidateSpec);
         const before = asRecord(previousSpec) ?? {};
         const beforeEnvironments = previousSpec?.environments ?? {};
         const changedKeys = (old: Record<string, unknown>, next: Record<string, unknown>) =>
@@ -647,7 +654,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ...(initialHostingProvider ? { defaultPlatform: initialHostingProvider } : {}),
           });
         }
-        result = specStore.replace(project, candidateSpec);
+        result = specStore.replacePreview(project, candidateSpec, {
+          revision: previousRevision, spec: previousSpec ?? existingRepositorySpec?.spec ?? null,
+        }, spec);
       } catch (error) {
         if (error instanceof z.ZodError) {
           throw new HvError('VALIDATION', 'Spec failed validation.', {

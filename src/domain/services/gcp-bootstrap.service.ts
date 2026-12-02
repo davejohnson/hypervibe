@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
 import { hasGcpProjectSetup, runGcpProjectSetup } from './gcp-project-setup.service.js';
@@ -883,9 +883,7 @@ export function existingRepositoryGcpProjectId(scope: string): ReturnType<typeof
 function defaultGcpProjectId(project: Project, scope: string): ReturnType<typeof resolveGcpProjectId> {
   const existing = existingRepositoryGcpProjectId(scope);
   if (existing) return existing;
-  const name = project.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 17) || 'app';
-  const suffix = createHash('sha256').update(scope.toLowerCase()).digest('hex').slice(0, 8);
-  return resolveGcpProjectId(`hv-${name}-${suffix}`);
+  return resolveGcpProjectId(proposedGcpProjectId(project.name, scope.toLowerCase()));
 }
 
 function resolveGcpProjectId(

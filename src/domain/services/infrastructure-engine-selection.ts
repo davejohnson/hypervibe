@@ -72,7 +72,7 @@ function googleOnlyProblems(environment: EnvironmentSpec): string[] {
 
 export function declaresSharedCloudSql(environment: EnvironmentSpec | undefined): boolean {
   return environment?.hosting.provider === 'cloudrun' && environment.database?.provider === 'cloudsql'
-    && environment.database.placement === 'app';
+    && (environment.database.placement === 'app' || Boolean(environment.database.hostEnvironment));
 }
 
 /**
@@ -89,11 +89,11 @@ export function sharedDatabaseSpecProblems(spec: ProjectSpec, environmentName: s
     problems.push(`dataMigration copies the database of ${from}, which is ${onServer}. That is not available yet.`);
   }
   if (!database || !declaresSharedCloudSql(environment)) return problems;
-  if (Object.values(environment!.services).some((service) => service.workloadKind === 'worker' && service.onDemand)) {
+  if (!database.hostEnvironment && Object.values(environment!.services).some((service) => service.workloadKind === 'worker' && service.onDemand)) {
     problems.push(`${environmentName} has an on-demand worker that counts pending work in the database. That is not available yet ${onServer}; give ${environmentName} its own database (remove "placement") or run the worker all the time.`);
   }
   if (database.size !== undefined) problems.push(`database.size cannot be set for ${environmentName}: its database is ${onServer}, whose size is not chosen by one environment. Remove "size", or remove "placement" to give ${environmentName} its own database.`);
-  if (database.version !== undefined && database.version !== sharedCloudSqlMajor) problems.push(`database.version cannot be set to ${database.version} for ${environmentName}. The shared Cloud SQL server runs PostgreSQL ${sharedCloudSqlMajor}. Choose that version, or give this environment its own database server.`);
+  if (!database.hostEnvironment && database.version !== undefined && database.version !== sharedCloudSqlMajor) problems.push(`database.version cannot be set to ${database.version} for ${environmentName}. The shared Cloud SQL server runs PostgreSQL ${sharedCloudSqlMajor}. Choose that version, or give this environment its own database server.`);
   if (database.deletionProtection === true) problems.push(`database.deletionProtection cannot be turned on for ${environmentName}: ${onServer} only the server is protected, and removing ${environmentName}'s database always asks for confirmation. Remove "deletionProtection", or remove "placement" to give ${environmentName} a protected database of its own.`);
   if (environment!.dataMigration) problems.push(`dataMigration is not available yet for ${environmentName}, whose database is ${onServer}.`);
   return problems;

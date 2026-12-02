@@ -4,7 +4,8 @@ import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
 import pg from 'pg';
-import { Connector, GoogleAuth, IpAddressTypes } from '@google-cloud/cloud-sql-connector';
+import { cloudSqlSessionAuth } from '../adapters/providers/gcp/gcp-sql-session-auth.js';
+import { Connector, IpAddressTypes } from '@google-cloud/cloud-sql-connector';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { isNetworkError } from '../utils/fetch-retry.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
@@ -121,8 +122,8 @@ export function parseConnectionUrl(url: string): { login: string; password: stri
 }
 
 /** Runs statements in one session through the Cloud SQL connector as the deployment identity. */
-export async function withCloudSqlSession<T>(serviceAccount: Record<string, unknown>, connectionName: string, user: string, secret: string, database: string, work: (client: pg.Client) => Promise<T>): Promise<T> {
-  const connector = new Connector({ auth: new GoogleAuth({ credentials: serviceAccount as never, scopes: ['https://www.googleapis.com/auth/sqlservice.admin'] }) });
+export async function withCloudSqlSession<T>(serviceAccount: Record<string, unknown>, connectionName: string, user: string, secret: string, database: string, work: (client: pg.Client) => Promise<T>, operatorToken?: string): Promise<T> {
+  const connector = new Connector({ auth: cloudSqlSessionAuth(serviceAccount, operatorToken) });
   const directory = await mkdtemp(path.join(tmpdir(), 'hv-sql-'));
   try {
     await connector.startLocalProxy({ instanceConnectionName: connectionName, ipType: IpAddressTypes.PUBLIC, listenOptions: { path: path.join(directory, '.s.PGSQL.5432') } });

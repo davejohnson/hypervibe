@@ -1,3 +1,7 @@
+import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
+import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
+import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
+import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
 import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval, withDomainReadiness } from './cloud-domain.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
@@ -173,6 +177,7 @@ export interface MigrationCopyEvidence {
 }
 
 export interface EngineBinding {
+  databaseHost?: HostReceipt;
   kind?: 'opentofu';
   /**
    * Read through gcpDatabaseLocation, never directly. `gcpProjectId` and `databaseName` are recorded only when
@@ -1104,6 +1109,7 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
   if (secrets.state === 'present') left.push(...secrets.value);
   if (left.length) return { success: false, message: `These resources still exist: ${left.join(', ')}. Run the teardown plan again.` };
   const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+  if ((current.platformBindings.engine as EngineBinding | undefined)?.databaseHost) return { success: false, status: 'blocked', message: 'Finish the reviewed database host removal before forgetting this environment.' };
   const { services: _services, engine: _engine, ...rest } = current.platformBindings as Record<string, unknown>;
   ctx.repos.environments.updatePlatformBindings(current.id, { ...rest, services: {}, engine: {}, gcp: { tornDownAt: new Date().toISOString() } });
   // The environment is gone; removing it from the spec keeps the next plan from recreating it.
@@ -1129,7 +1135,10 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   const handoff = domainHandoffBlocker(params.spec, name, ctx.repos.environments.findByProjectAndName(params.project.id, name), true);
   if (handoff) return { blocked: [handoff] };
   if (!declared) return { blocked: [`Environment ${name} is not in the spec.`] };
-  const receipt = ctx.repos.environments.findByProjectAndName(params.project.id, name)?.platformBindings;
+  const owner = ctx.repos.environments.findByProjectAndName(params.project.id, name);
+  const dependants = owner ? hostDependants(ctx, params.project, params.spec, owner) : [];
+  if (dependants.length) return { blocked: [`Release the databases of ${dependants.join(', ')} before tearing down their host ${name}.`] };
+  const receipt = owner?.platformBindings;
   if (monitorsEnvironment(declared) || gcpObserverNeedsRevocation(params.project.id, name, receipt)) return {
     blocked: [`Remove runtimeObservation from ${name} and apply its saved Google monitoring removal with hv_plan and hv_apply before tearing down the environment.`],
   };
@@ -1224,9 +1233,46 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Database: OpenTofu owns the instance; Hypervibe owns the login and the URL secret.
   const databaseSpec = environmentSpec!.database;
   const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
+  const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
+  const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   // Reuse a recorded identity before inventing one: an interrupted create may have succeeded on Google.
+  const dependants = hostDependants(ctx, project, spec, context.environment);
+  const protectedHost = dependants.length > 0;
+  if (protectedHost && (!databaseSpec || databaseSpec.appAccess !== 'database-only' || databaseSpec.hostEnvironment)) {
+    return { blocked: [`${dependants.join(', ')} still use this environment as their database host. Release their databases before removing or changing the owner database.`] };
+  }
+  const removingHost = Boolean(options.teardown || !databaseSpec);
+  const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost);
+  if (host && 'blocked' in host) return { blocked: [host.blocked!] };
+  if (host) {
+    if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
+      return { blocked: ['The consumer already owns a Cloud SQL database, or its state could not be verified. Choose a fresh environment to use the existing host.'] };
+    }
+    const step = await hostPrerequisite(host, token, removingHost, Boolean(engineBinding.database));
+    if (step && 'blocked' in step) return { blocked: [step.blocked] };
+    const forget: PlanAction | undefined = removingHost && !engineBinding.database && engineBinding.databaseHost ? {
+      id: 'database-host:forget', type: 'update', verified: true, resource: { kind: 'environment', provider: 'gcp', name: environmentName },
+      reason: 'Finish detaching this environment after confirming its database logins and host permissions are gone.',
+      metadata: { operation: 'gcpDatabaseHostForget', gcpProjectId: context.gcpProjectId }
+    } : undefined;
+    if (step || forget) {
+      const action = step ?? forget!;
+      action.metadata = { ...action.metadata, gcpProjectId: context.gcpProjectId };
+      return recordEnginePlan({
+        projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
+        lockEnvironmentIds: [host.receipt.identity.id], actions: [action], warnings: ['Run hv_plan again after this step to continue the database attachment or removal.'],
+        engine: {
+          planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+          ...(options.teardown && { teardown: true }), databaseHost: host.receipt,
+          ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
+        }
+      });
+    }
+  }
   const databaseBlocker = gcpDatabasePlanBlocker(context.gcpProjectId, engineBinding, context.environment.id);
   if (databaseBlocker) return { blocked: [databaseBlocker] };
+  const workerSettings = databaseSpec?.allowWorkerQueries ? await hostWorkerSettings(project, context, environmentSpec!) : undefined;
+  if (databaseSpec?.allowWorkerQueries && !workerSettings) return { blocked: ['Verify the existing dedicated Cloud SQL host and its current database flags before enabling worker queries.'] };
   const restorePoint = databaseSpec?.restoreCopy;
   const recoverySource = restorePoint && gcpDatabaseRecoverySource({ projectId: project.id, cloudProject: context.gcpProjectId,
     region: context.region, environmentId: context.environment.id }, engineBinding);
@@ -1236,8 +1282,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const databaseSecretId = engineSecretId(environmentName, ENGINE_DATABASE_URL_KEY);
   // A database on the app's shared server belongs to its own module. This planner places what the module returns
   // (actions, the connection for workloads, the secret version) and plans no instance, login or removal of its own.
+  const sharedTarget = sharedDatabaseTarget(context, project, token);
   const outcome = await sharedDatabase.plan({
-    ...sharedDatabaseTarget(context, project, token), binding: engineBinding, desired: databaseSpec, ...(options.teardown ? { teardown: true } : {}),
+    ...sharedTarget, ...(host && { host: host.attachment, cloud: host.cloud(sharedTarget.cloud) }), binding: engineBinding, desired: databaseSpec, ...(options.teardown ? { teardown: true } : {}),
   });
   if (outcome && 'blocked' in outcome) return { blocked: [outcome.blocked] };
   // A database that is leaving that server: the environment's own instance is planned below like any other, and `move`
@@ -1265,6 +1312,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const name = boundDatabase.instanceName;
     const blocker = await databaseRemovalBlocker(name, () => sqlAdmin(token, context.gcpProjectId, `instances/${name}`));
     if (blocker) return { blocked: [blocker] };
+    const hostBlocker = await hostDeletionBlocker(token, context.gcpProjectId, name);
+    if (hostBlocker) return { blocked: [hostBlocker] };
   }
   let databaseCredential: DatabaseCredentialObservation = { ready: false, generation: 0 };
   if (databaseSpec && !placed) {
@@ -1305,8 +1354,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Outside values arrive only after the engine creates their reviewed containers.
   // Migration imports keep their private transfer stage instead of opening a collection page.
   // A teardown keeps nothing, imported values included.
-  const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
-  const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   const pendingImportedSecrets = options.teardown ? [] : importBinding.pendingImportedSecrets ?? [];
   const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets)
     .filter((key) => !pendingImportedSecrets.includes(key));
@@ -1494,6 +1541,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(move?.workloads?.connection ? { workloadDatabase: { connection: move.workloads.connection, credential: { secretId: databaseSecretId, version: move.workloads.secretVersion }, databaseSecretIds: [databaseSecretId] } } : {}),
     ...(databaseSpec && databaseShape && !placed && move?.ownServer !== 'remove' ? { database: { instanceName, databaseName: database.databaseName, wireServices: databaseCredentialReady,
       ...(setupLogin ? { setupLogin: true } : {}),
+      ...(workerSettings && { workerQueryFlags: workerSettings.desired }),
       // ignore_changes applies only after creation, including when the old instance is rediscovered by import.
       preserveTier: databaseShape.preserveTier || Boolean(move?.ownServer),
       preserveProtection: move?.ownServer === 'keep' || (move?.ownServer !== 'unprotect' && databaseShape.preserveProtection),
@@ -1536,6 +1584,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const result = await engine.plan({ backend: gcpEngineBackend, configuration: configure(adopt), auth: context.auth,
       state: context.state, planId, verifyPlannedChanges: shown => {
         grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail);
+        if (workerSettings?.changed && !reviewHostWorkerSettings(shown, { ...setupScope, projectId: context.gcpProjectId }, workerSettings.desired)) {
+          databaseBlocker = 'The saved engine plan does not preserve the verified host and its other database flags.';
+          return false;
+        }
         if (setupLogin) {
           reviewedSetupLogin = reviewDedicatedSetupLogin(shown, setupScope);
           if (!reviewedSetupLogin || (reviewedSetupLogin === 'create' && !needsInitialSetup)) {
@@ -1605,6 +1657,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   }
   if (planned.blockers.length) return { blocked: planned.blockers };
+  if ((host || protectedHost) && (planned.unmanagedDeletes.some(a => a.startsWith('google_sql_')) || planned.actions.some(action =>
+    action.id === 'database:postgres' && (host ? action.type !== 'noop' : ['replace', 'destroy'].includes(action.type))))) {
+    return { blocked: ['This plan would remove or replace a database that must stay on its existing instance. Release the hosted databases before changing that server.'] };
+  }
   if (setupLogin && !reviewedSetupLogin) return { blocked: ['The engine could not verify the dedicated database setup login in the reviewed plan.'] };
   if (restorePoint && 'backupRunId' in restorePoint && recoverySource &&
       planned.actions.some(action => action.id === 'database:restore-copy' && ['create', 'replace'].includes(action.type))) {
@@ -1688,6 +1744,22 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (dedicatedAutomatedBackups && databaseAction?.diff?.some(change => change.field === 'google_sql_database_instance.settings.0.backup_configuration.0.enabled')) {
     databaseAction.reason += ` Enable automated Cloud SQL backups on ${instanceName}. Google bills for backup storage.`;
   }
+  if (protectedHost && !databaseSpec?.allowWorkerQueries && !workerWakeNames(environmentSpec!).length
+    && databaseAction?.diff?.some(entry => /\.(data_api_access|database_flags)(\.|$)/.test(entry.field))
+    && dependants.some(name => {
+      const saved = ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings.engine as EngineBinding | undefined;
+      return saved?.databaseHost?.onDemand || Object.values(spec.environments[name]?.services ?? {}).some(s => s.onDemand);
+    })) {
+    return { blocked: ['A worker in a dependent environment needs the Data API and IAM authentication. Keep database.allowWorkerQueries enabled on its host.'] };
+  }
+  if (workerSettings?.changed) {
+    const unrelated = databaseAction?.diff?.some(entry => !/^google_sql_database_instance\.settings\.0\.(data_api_access|database_flags)(\.|$)/.test(entry.field));
+    if (!databaseAction || databaseAction.type !== 'update' || unrelated || serviceActions.some(action => action !== databaseAction && action.type !== 'noop')) {
+      return { blocked: ['Review the database host worker settings on their own. Resolve other infrastructure differences before enabling the Data API.'] };
+    }
+    databaseAction.requiresConfirm = true;
+    databaseAction.reason = `Enable the Cloud SQL Data API and IAM database authentication on ${instanceName} for workers in dependent environments. Google may restart the instance, briefly interrupting its applications.`;
+  }
   const placedActions = placed?.actions ?? [];
   // The step that copies the database comes before anything the engine changes; the one that deletes the old copy comes last.
   const moveFirst = move?.before ?? [];
@@ -1768,6 +1840,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // A database placed elsewhere is not an instance of this environment's to find gone: its own removal step, which the
   // cleanup waits for like every other change, is the proof.
   let actions = options.teardown ? gcpTeardownActions(ordinary, context, environmentName, placed ? { ...engineBinding, database: undefined } : engineBinding) : ordinary;
+  if (host && engineBinding.database && options.teardown) actions = actions.filter(action => action.id !== 'cleanup:leftovers');
   describeFixedWorkerCountChanges(serviceActions, environmentSpec!, 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count');
   describeStorageAutoTieringChanges(serviceActions, environmentSpec!, 'gcp');
   const warnings = [
@@ -1806,12 +1879,15 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const observedGenerations = await serviceGenerations(token, context, environmentName);
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };
   return withDomainReadiness(recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
+    ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
     engine: {
+      ...(host && { databaseHost: host.receipt }),
       planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
       ...(options.teardown ? { teardown: true } : {}),
       ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
       ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
       ...(scopeWorkloads ? { scopeWorkloads } : {}),
+      ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
       ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
       ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
       observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
@@ -1983,7 +2059,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
+    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2017,6 +2093,25 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
   const token = await context.adapter.engineAccessToken();
 
+  const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
+  const host = await resolveDatabaseHost(ctx, params.project, params.spec, context, removingHost);
+  if (host && 'blocked' in host) return { kind: 'blocked', reason: host.blocked! };
+  if (!isDeepStrictEqual(host?.receipt, reviewed.databaseHost) || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], host ? [host.receipt.identity.id] : [])) {
+    return { kind: 'blocked', reason: 'The owner or consumer of the reviewed database changed. Run hv_plan again.' };
+  }
+  const hostTokens = { hostToken: host?.ownerToken ?? '', consumerToken: token };
+  const stageAction = document.actions.find(action => ['gcpDatabaseHostAccess', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
+  if (host && !stageAction && !removingHost && document.actions.some(a => a.type !== 'noop')) {
+    try { await verifyDatabaseHostAccess(host.accessTarget, hostTokens); }
+    catch { return { kind: 'blocked', reason: 'The reviewed connection permissions to the database host could not be verified. Run hv_plan again.' }; }
+  }
+  const ownerThreat = () => {
+    const dependencies = hostDependants(ctx, params.project, params.spec, context.environment);
+    return dependencies.length > 0 && (reviewed.teardown || document.actions.some(a => a.id === 'database:postgres' && ['replace', 'destroy'].includes(a.type)))
+      ? `Release the databases of ${dependencies.join(', ')} before removing this host.` : undefined;
+  };
+  const threatened = ownerThreat();
+  if (threatened) return { kind: 'blocked', reason: threatened };
   if (document.actions.some(action => action.type !== 'noop' && action.metadata?.operation === ENGINE_STORAGE_S3_KEY_OPERATION)) {
     const access = await checkHmacCreateAccess(token, context.gcpProjectId);
     if (access.state !== 'granted') return { kind: 'blocked', reason: access.state === 'missing' ? storageS3AccessMessage(access.message, environmentName) : access.message };
@@ -2025,6 +2120,16 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const applyToTarget = (change: () => Promise<ActionResult> | ActionResult): Promise<ActionResult> | ActionResult => {
     const conflict = claimTarget();
     return conflict ? { success: false, status: 'blocked', message: conflict } : change();
+  };
+  const recheckHost = async (): Promise<string | undefined> => {
+    if (!host) return;
+    const current = ctx.repos.environments.findById(context.environment.id);
+    if (!current) return 'The database consumer no longer exists.';
+    const seen = await resolveDatabaseHost(ctx, params.project, params.spec, { ...context, environment: current }, removingHost);
+    if (!seen || 'blocked' in seen || !isDeepStrictEqual(seen.receipt, host.receipt)) return 'The owner, consumer or database permissions changed during apply. Run hv_plan again.';
+    if (!removingHost && !await freshHostConsumer(context, sharedDatabaseTarget(context, params.project, token).cloud)) {
+      return 'The consumer now owns a database or its native scope could not be verified. Run hv_plan again.';
+    }
   };
   const matchesDedicatedDatabase = (meta: { databaseName: string; instanceName: string; region?: string; labels?: Record<string, string> }): boolean => {
     const binding = ctx.repos.environments.findById(context.environment.id)?.platformBindings.engine as EngineBinding | undefined;
@@ -2042,6 +2147,40 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const operation = action.metadata?.operation;
       const metadata = action.metadata as { gcpProjectId?: string } | undefined;
       if (metadata?.gcpProjectId !== context.gcpProjectId) return { success: false, status: 'blocked', message: 'Secret target changed; re-run hv_plan.' };
+      if (host && (stageAction || sharedDatabase.handles(action))) {
+        const changed = await recheckHost();
+        if (changed) return { success: false, status: 'blocked', message: changed };
+      }
+      if (stageAction) {
+        if (!host || stageAction !== action && stageAction.id !== action.id || document.actions.length !== 1) return { success: false, status: 'blocked', message: 'Review the database host operation separately.' };
+        return applyToTarget(async () => {
+          const current = ctx.repos.environments.findById(context.environment.id)!;
+          const binding = current.platformBindings.engine as EngineBinding | undefined;
+          if (removingHost && binding?.database) return { success: false, status: 'blocked', message: 'Release the hosted database before removing its setup or access.' };
+          if (operation === 'gcpDatabaseHostForget') {
+            if (action.id !== 'database-host:forget' || !removingHost || !binding?.databaseHost || await hostPrerequisite(host, token, true, false) !== undefined) {
+              return { success: false, status: 'blocked', message: "The host still has the consumer's logins or permissions, or their removal could not be verified." };
+            }
+            const { databaseHost: _host, ...rest } = binding;
+            ctx.repos.environments.updatePlatformBindings(current.id, { engine: rest });
+            return { success: true, message: 'The database host is detached.' };
+          }
+          const prerequisite = await hostPrerequisite(host, token, removingHost, Boolean(binding?.database));
+          // A fresh IAM preview has a new plan id. Compare the operation and observed scope;
+          // the controller applies only the originally approved, fingerprinted saved plan below.
+          if (!prerequisite || 'blocked' in prerequisite || prerequisite.metadata?.operation !== operation
+            || prerequisite.type !== action.type || !isDeepStrictEqual(prerequisite.resource, action.resource)
+            || prerequisite.metadata?.fingerprint !== action.metadata?.fingerprint) {
+            return { success: false, status: 'blocked', message: 'The next database host operation changed since review. Run hv_plan again.' };
+          }
+          if (!binding?.databaseHost && !await claimDatabaseHostReceipt(ctx, current.id, host.receipt, hostTokens)) {
+            return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
+          }
+          if (operation === 'gcpDatabaseHostAccess') return applyDatabaseHostAccess(host.accessTarget, hostTokens, action, params.confirmActions, removingHost);
+          if (action.id === hostLoginActionId) return applyHostLogins(host.loginTarget, host.ownerToken, host.engine, action, params.confirmActions, removingHost);
+          return { success: false, status: 'blocked', message: 'The database host action changed. Run hv_plan again.' };
+        });
+      }
       if (operation === 'gcpRuntimeObserverSetup') return applyToTarget(() => applyGcpRuntimeObserver(ctx,
         { project: params.project, spec: params.spec, environmentName }, action, params.confirmActions));
       if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() => {
@@ -2170,7 +2309,12 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       if (sharedDatabase.handles(action)) return applyToTarget(async () => {
         // Read each time: the step records secret details on the same binding as it goes.
         const bindingNow = () => (ctx.repos.environments.findById(context.environment.id) ?? context.environment).platformBindings as { engine?: EngineBinding };
-        return sharedDatabase.apply({ ...sharedDatabaseTarget(context, params.project, token), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
+        const target = sharedDatabaseTarget(context, params.project, token);
+        if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
+          return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
+        }
+        return sharedDatabase.apply({
+          ...target, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
           others: ctx.repos.environments.findByProjectId(params.project.id).filter((other) => other.id !== context.environment.id)
             .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
           record: (database) => ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...bindingNow().engine, kind: 'opentofu', database: database ?? undefined } }) });
@@ -2190,6 +2334,30 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           planId: reviewed.imageRepository.planId, segment: { ...segment, addresses }, approvedAddresses: addresses });
         return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
       }
+      const workerSettings = reviewed.workerSettingsFingerprint && members.some(member => member.id === 'database:postgres')
+        ? await hostWorkerSettings(params.project, context, params.spec.environments[environmentName]!) : undefined;
+      if (reviewed.workerSettingsFingerprint && (!workerSettings || workerSettings.fingerprint !== reviewed.workerSettingsFingerprint
+        || !params.spec.environments[environmentName]?.database?.allowWorkerQueries || !params.confirmActions.includes('database:postgres'))) {
+        return stop('The owner database or its flags changed after review. Review the owner plan again before enabling worker queries.');
+      }
+      if (members.some(member => member.id === 'database:postgres' && ['replace', 'destroy'].includes(member.type))) {
+        const binding = ctx.repos.environments.findById(context.environment.id)?.platformBindings.engine as EngineBinding | undefined;
+        const instance = reviewedDatabase?.instanceName ?? gcpDatabaseLocation(context.gcpProjectId, binding)?.instanceName;
+        if (instance) {
+          const hostBlocker = await hostDeletionBlocker(token, context.gcpProjectId, instance);
+          if (hostBlocker) return stop(hostBlocker);
+        }
+      }
+      if (host) {
+        const changed = await recheckHost();
+        if (changed) return stop(changed);
+        if (!removingHost) {
+          try { await verifyDatabaseHostAccess(host.accessTarget, hostTokens); }
+          catch { return stop('The Cloud SQL permissions changed. Review the database host connection again.'); }
+        }
+      }
+      const ownerBlocked = ownerThreat();
+      if (ownerBlocked) return stop(ownerBlocked);
       const current = await serviceGenerations(token, context, environmentName);
       if ('blocked' in current || JSON.stringify(current.generations) !== JSON.stringify(reviewed.observedGenerations ?? {})) {
         return {
@@ -2279,8 +2447,12 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const outcome = await engine.apply({
         backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses,
-        ...(reviewSetup || retireSetup || recordWorkloads ? {
+        ...(reviewSetup || retireSetup || recordWorkloads || workerSettings ? {
           verifySavedPlan: (shown: unknown) => {
+            if (workerSettings && (!reviewedDatabase || !reviewHostWorkerSettings(shown, {
+              projectId: context.gcpProjectId, region: context.region,
+              instanceName: reviewedDatabase.instanceName, environmentId: context.environment.id
+            }, workerSettings.desired))) return false;
             if (recordWorkloads) changes = releaseWorkloadChanges(shown);
             if (retireSetup) return Boolean(reviewed.retiredSetupLoginInstance && members.some(member => member.id === 'database:postgres' && member.type === 'destroy')
               && retainedDatabaseSetupLogin(shown, { projectId: context.gcpProjectId, instanceName: reviewed.retiredSetupLoginInstance }));

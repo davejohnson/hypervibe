@@ -55,8 +55,8 @@ describe('native backups for a database on the app’s existing Cloud SQL server
     expect(result.actions[0]!.metadata).not.toHaveProperty('connectionLimit');
   });
 
-  it('refuses to claim backups for a server also labelled as an individual environment’s instance', async () => {
-    const { result } = await plan({ enabled: true, backupTier: 'STANDARD' }, true, { 'hv-environment': 'another-environment' });
+  it.each([true, undefined] as const)('preserves a server claimed by both an app and another environment with backup intent %s', async intent => {
+    const { result } = await plan({ enabled: true, backupTier: 'STANDARD' }, intent, { 'hv-environment': 'another-environment' });
     expect(result).toEqual({ blocked: expect.stringMatching(/could not confirm.*our-server/i) });
   });
 });

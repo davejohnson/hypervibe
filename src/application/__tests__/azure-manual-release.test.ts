@@ -1,3 +1,4 @@
+import { declareAppDatabases } from './app-database-default.fixture.js';
 import { retainLocalEngineState, switchedProductionCheckout } from './production-archive.fixture.js';
 import { releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
@@ -142,6 +143,50 @@ function fixture(withJob = false, environmentName = 'testing') {
   };
   return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan, connect };
 }
+
+it('plans both newly declared databases on one private Flexible Server and retires only the staging tenant', async () => {
+  const f = fixture(false, 'production');
+  f.connect();
+  const spec = await declareAppDatabases(f.ctx, f.project, 'azure');
+  const plan = vi.fn(async (_request: { configuration: EngineConfiguration; state: EngineStateIdentity; destroy?: boolean }) => ({ ok: true, blockers: [], actions: [] }));
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  for (const environmentName of ['production', 'staging']) {
+    const result = await azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 2, environmentName });
+    if ('blocked' in result) throw new Error(result.blocked.join(' '));
+    expect(result.actions.find(action => action.id === 'database-login:postgres')?.metadata?.host).toBe(f.layout.shared.databaseHost);
+    const server = plan.mock.calls.map(([request]) => request.configuration.files['database.tf.json']).filter(Boolean);
+    expect(server).toHaveLength(1);
+    expect(server[0]).toMatchObject({ resource: { azurerm_postgresql_flexible_server: { postgres: { name: f.layout.shared.serverName, public_network_access_enabled: false } } } });
+    plan.mockClear();
+  }
+  const removal = await azure.planAzureTeardown(f.ctx, { project: f.project, spec, specRevision: 2, environmentName: 'staging' });
+  if ('blocked' in removal) throw new Error(removal.blocked.join(' '));
+  expect(removal.actions.find(action => action.id === 'database-drop:postgres')).toMatchObject({
+    resource: { name: 'staging database' }, metadata: { host: f.layout.shared.databaseHost },
+  });
+  expect(removal.actions.find(action => action.id === 'cleanup:leftovers')?.metadata?.sharedRemoved).toBe(false);
+  expect(plan.mock.calls.some(([request]) => request.state.partition === 'project-shared')).toBe(false);
+});
+
+it.each(['server ID', 'environment scope', 'missing scope'])('checks the production shared server %s before provisioning staging in another Azure subscription', async evidence => {
+  const f = fixture(false, 'production');
+  f.connect();
+  const spec = await declareAppDatabases(f.ctx, f.project, 'azure');
+  const previousSubscription = 'dddddddd-aaaa-bbbb-cccc-eeeeeeeeeeee';
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, evidence === 'server ID' ? {
+    azure: { kind: 'opentofu', databasePlacement: 'app', database: { serverId: f.layout.shared.serverId.replace(uuid, previousSubscription) } },
+  } : { ...(evidence === 'environment scope' && { provider: 'azure', projectId: previousSubscription, environmentId: 'hv-example' }),
+    azure: { kind: 'opentofu', databaseLoginAt: '2026-10-01' } });
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], actions: [] }));
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  const result = await azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 2, environmentName: 'staging' });
+  expect(result).toEqual({ blocked: [expect.stringContaining('production')] });
+  expect(plan).not.toHaveBeenCalled();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { provider: 'azure', projectId: uuid, environmentId: 'hv-example',
+    azure: { kind: 'opentofu', databasePlacement: 'app', database: { serverId: f.layout.shared.serverId } } });
+  const ready = await azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 2, environmentName: 'staging' });
+  expect(ready).toHaveProperty('actions');
+});
 
 it.each([false, true])('rechecks Azure ownership before both plan and apply when a retained declaration is incomplete (missing database: %s)', async missingDatabase => {
   const f = fixture(false, 'staging');

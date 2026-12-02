@@ -1,3 +1,4 @@
+import { declareAppDatabases } from './app-database-default.fixture.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -54,6 +55,28 @@ it.each([
   expect(cluster).toHaveProperty('resource.aws_rds_cluster.postgres.deletion_protection', false);
 });
 
+it('plans both newly declared databases on one Aurora cluster and retires only the staging tenant', async () => {
+  const { ctx, project } = awsProject();
+  const spec = await declareAppDatabases(ctx, project, 'aws');
+  const plan = vi.fn(async (_request: { state: { environmentId: string; partition?: string }; destroy?: boolean }) => ({ ok: true, blockers: [], actions: [] }));
+  vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  const logins = [];
+  for (const environmentName of ['production', 'staging']) {
+    const result = await planAwsInfrastructureEngine(ctx, { project, spec, specRevision: 2, environmentName });
+    if ('blocked' in result) throw new Error(result.blocked.join(' '));
+    logins.push(result.actions.find(action => action.id === 'database-login:postgres')!.metadata!);
+  }
+  const [production, staging] = logins;
+  expect(staging!.clusterIdentifier).toBe(production!.clusterIdentifier);
+  expect(staging!.database).not.toEqual(production!.database);
+  expect(staging!.parameter).not.toBe(production!.parameter);
+  const removal = await planAwsTeardown(ctx, { project, spec, specRevision: 2, environmentName: 'staging' });
+  if ('blocked' in removal) throw new Error(removal.blocked.join(' '));
+  expect(removal.actions.find(action => action.metadata?.operation === 'awsDatabaseDrop')!.metadata)
+    .toMatchObject({ database: staging!.database, clusterIdentifier: staging!.clusterIdentifier });
+  expect(plan.mock.calls.some(([request]) => request.destroy && request.state.partition === 'project-shared')).toBe(false);
+});
+
 it.each(['production', 'staging', 'product-demo', 'green'])('plans and retires only its tenant on the app Aurora cluster for %s', async name => {
   const { ctx, project } = awsProject();
   const plan = vi.fn(async (_request: { state: { environmentId: string }; destroy?: boolean }) => ({ ok: true, blockers: [], actions: [] }));
@@ -86,7 +109,7 @@ it.each([
   vi.spyOn(native, 'clusterSnapshotState').mockResolvedValue({state: 'absent'});
   vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ plan } as never);
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    blue: { hosting: { provider: 'aws' }, database: { placement: 'dedicated', version: 17, server } },
+    blue: { hosting: { provider: 'aws' }, database: { ...(server ? { server } : { placement: 'dedicated' }), version: 17 } },
     production: { hosting: { provider: 'aws', region: 'us-east-1' }, database: { placement: 'app', version: 16 } },
   } });
   const params = { project, spec, specRevision: 1, environmentName: env.name };

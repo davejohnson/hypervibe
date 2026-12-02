@@ -5,12 +5,12 @@ import { azureProjectStateNames } from '../adapters/providers/azure/tofu/azure-s
 import { azureEngineBackend, azureStateAccess } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
 import { azureProjectStoreConfiguration, azureProjectStoreFromState, inspectAzureStateNames } from '../adapters/providers/azure/tofu/azure-project-state.js';
 import { azureDomainPartitions } from './azure-domain.js';
-import { resolveAzureEngineContext } from './infrastructure-engine-azure.js';
+import { resolveAzureInfrastructureContext } from './infrastructure-engine-azure.js';
 import { ARM_SCOPE, azureTokenFor, signInToAzure } from './azure-sign-in.js';
 import type { PrepareProjectState } from './project-management-state.js';
 
 export const prepareAzureProjectState: PrepareProjectState = async (ctx, params, repository) => {
-  const context = await resolveAzureEngineContext(ctx, params.project, params.environmentName);
+  const context = await resolveAzureInfrastructureContext(ctx, params.project, params.environmentName);
   if ('blocked' in context) return context;
   const { subscriptionId: subscription, tenantId: tenant, resourceGroup, location } = context.connection;
   const { account, vault, group } = azureProjectStateNames(repository, params.project.name, subscription, tenant, resourceGroup);

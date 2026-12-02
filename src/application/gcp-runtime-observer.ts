@@ -29,7 +29,7 @@ function appliedGcpMetricTargets(env: EnvironmentSpec, name: string, scope: Reco
     if (!native || !/^[a-zA-Z0-9_.-]+$/.test(native)) throw new Error('Apply the native identity for ' + field + ' before planning its monitoring.');
     return native;
   };
-  if (env.database) {
+  if (env.database && !env.database.hostEnvironment && !engine?.database?.hostEnvironment) {
     const db = gcpDatabaseLocation(project, engine);
     if (!db) throw new Error('Apply the Cloud SQL database before planning its monitoring.');
     const blocked = gcpDatabasePlanBlocker(project, engine, environmentId);

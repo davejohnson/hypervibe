@@ -14,6 +14,8 @@ export interface SeenServer {
   region: string;
   /** Accepting connections now. */
   runnable: boolean;
+  nativeConnectionName?: string;
+  createdAt?: string;
   /** Google itself refuses to delete it while this is on. */
   deletionProtection: boolean;
   /** The PostgreSQL major version Google reports for it, when it reports one. */

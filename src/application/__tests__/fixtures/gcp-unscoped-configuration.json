@@ -506,6 +506,14 @@
          }
         ]
        }
+      ],
+      "paused": true,
+      "lifecycle": [
+       {
+        "ignore_changes": [
+         "paused"
+        ]
+       }
       ]
      },
      "reports_schedule": {
@@ -528,6 +536,14 @@
           "service_account_email": "hypervibe-runtime@demo-project.iam.gserviceaccount.com",
           "scope": "https://www.googleapis.com/auth/cloud-platform"
          }
+        ]
+       }
+      ],
+      "paused": true,
+      "lifecycle": [
+       {
+        "ignore_changes": [
+         "paused"
         ]
        }
       ]

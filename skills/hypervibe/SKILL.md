@@ -51,7 +51,12 @@ permission to transfer an existing domain or create billable resources.
 
 Choose the settings on the user's behalf. For example, an interactive site
 may need always-on web capacity. A short-lived preview can scale down.
-Set the branch and automatic deploy behavior from the requested release workflow.
+For a new preview app on Google Cloud, AWS or Azure, `hv_spec` selects
+deploy-on-push from the verified GitHub default branch when GitHub Actions
+supports its workloads. Honor an explicit release choice. If the default branch
+is unavailable, follow the warning from `hv_spec` and set the verified branch
+explicitly once GitHub is connected. Review and approve the planned access
+before applying it, then publish the release workflow to activate it.
 Do not require staging for a site that only needs a live environment. If several
 existing sites could be the target, use the request and route evidence to
 resolve which one before paying for resources or changing traffic.
@@ -237,11 +242,17 @@ Resources reported as unsupported stay blocked; do not work around them.
 
 When adding PostgreSQL, let `hv_spec` record the defaults. A new standalone
 Cloud SQL instance starts at PostgreSQL 16 with micro capacity and deletion
-protection on. A new live AWS or Azure database gets its own PostgreSQL server.
-Previews can use separate databases on a project server, initially PostgreSQL 17. Change capacity once
+protection on.
+
+On AWS and Azure, new production and staging databases share one app-owned
+server, initially running PostgreSQL 17. Each environment gets its own database,
+login and workload credential. Change shared capacity once
 in `databaseServers.aws` (Aurora capacity units and idle delay) or
 `databaseServers.azure` (server SKU and storage in MiB). The next infrastructure
-plan shows the shared change. Existing declarations keep their previous settings.
+plan shows the shared change. To give an environment its own server, set
+`database.placement` to `dedicated`. Existing declarations keep their previous
+settings. If production already owns a dedicated server, staging cannot join
+it. Ask the owner before selecting a separate billable server for staging.
 
 New dedicated Cloud SQL databases record `database.appAccess: "database-only"`.
 The app can migrate its schema and its logins have no server administration

@@ -523,6 +523,11 @@ function addScheduledJob(
       body: Buffer.from('{}').toString('base64'),
       oauth_token: [{ service_account_email: service.runtimeServiceAccountEmail, scope: 'https://www.googleapis.com/auth/cloud-platform' }],
     }],
+    // A job is created before its first release, on an image that cannot run its command, and every scheduled run
+    // until that release failed (observed live on 2026-12-01). The schedule is created paused and the first
+    // release switches it on. After creation the release owns that switch, so it is never reported as drift.
+    paused: true,
+    lifecycle: [{ ignore_changes: ['paused'] }],
   };
   jobIam[`${key}_invoker`] = {
     project: input.projectId,
@@ -549,6 +554,14 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   if (warning && !input.environmentId) throw new Error('The monthly warning requires an environment identity.');
   const seen = new Set<string>();
   const connection = input.workloadDatabase?.connection ?? dedicatedDatabaseConnection(input.projectId, input.database) ?? input.databaseConnection;
+  if (connection?.hostEnvironment) {
+    const { gcpProjectId, instanceName, region } = connection.hostEnvironment;
+    if (gcpProjectId === input.projectId || region !== input.region || connection.connectionName !== [gcpProjectId, region, instanceName].join(':')
+      || connection.workerQuery.projectId !== gcpProjectId || connection.workerQuery.instanceName !== instanceName
+      || connection.workerQuery.databaseName === 'app' || connection.workerQuery.databaseName === 'postgres') {
+      throw new Error('The workload socket and the worker query must target the same reviewed cross-project instance and the consumer database.');
+    }
+  }
   const onDemand = input.services.some((service) => service.workload === 'worker' && service.pendingWorkQuery);
   const jobs: Record<string, unknown> = {};
   const schedules: Record<string, unknown> = {};
