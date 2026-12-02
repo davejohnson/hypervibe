@@ -102,6 +102,11 @@ export const planReportBrowser = localTimeScript + `
       if (event.key === 'Escape' && activeGroup !== null) { event.preventDefault(); back.click(); }
     });
     synchronize(Boolean(location.hash));
+  } else {
+    // A short plan has no filters; a link to one of its actions still opens that action.
+    const reveal = () => { const row = rows.find(item => item.id === location.hash.slice(1)); if (row) row.querySelector('details').open = true; };
+    window.addEventListener('hashchange', reveal);
+    reveal();
   }
   if (canvas) {
     if ('ResizeObserver' in window) new ResizeObserver(drawWires).observe(canvas);

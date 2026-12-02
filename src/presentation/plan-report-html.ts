@@ -206,7 +206,7 @@ ${paths ? `<details><summary>Show workflow file paths</summary><ul>${paths}</ul>
   }).join('');
 }
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean) {
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, open = false) {
   const type = reviewType(action);
   const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone);
   const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
@@ -220,7 +220,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
-    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
+    <details${open ? ' open' : ''}><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
     ${copy.effect ? `<span class="action-effect">${escape(copy.effect)}</span>` : ''}</span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
     ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${escape(action.reason)}</p>` : ''}<dl>
@@ -241,8 +241,10 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
   const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
   const titles = actions.map(actionTitle);
   const lightTone = !accessCheck && lightToneFor(report);
+  // A plan this short is read whole in the list. A map of it, and tools to search it, only repeat it.
+  const brief = !accessCheck && actions.length <= 3;
   const rows = actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone)).join('');
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, brief && actions.length === 1)).join('');
   const { warnings, costs, next, detail, background } = groupPlanNotices(report);
   const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
@@ -270,9 +272,9 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
   return `${options.overviewInHeading ? '' : renderPlanOverview(report)}${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}
 ${options.overviewInHeading ? '' : repositoryPullRequestReview(report)}
 ${notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : ''}
-${mapSection(map, accessCheck)}
-<section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2><span class="muted">${quantity(actions.length, 'action')}</span></div>
-${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
+${brief ? '' : mapSection(map, accessCheck)}
+<section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2>${brief ? '' : `<span class="muted">${quantity(actions.length, 'action')}</span>`}</div>
+${rows && brief ? `<ol class="action-list">${rows}</ol>` : rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
 <div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
 <label>Action type<select id="action-type"><option value="">All types</option>${visibleTypes.map(([type, label]) => `<option value="${type}">${label}</option>`).join('')}</select></label>
 <button class="button" id="reset" type="button">Clear filters</button></div>

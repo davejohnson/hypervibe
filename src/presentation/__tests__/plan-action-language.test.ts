@@ -33,6 +33,18 @@ describe('explaining plan actions to an app builder', () => {
     expect(local).toContain('<h3>Warnings</h3><ul><li>' + warning.replace(/"/g, '&quot;') + '</li>');
     expect(text(local)).toContain('Your agent carries out the plan after you approve.');
   });
+  it('leaves the map and the filters off a plan short enough to read at a glance', () => {
+    const steps = ['web', 'worker', 'jobs', 'cron'].map(name => step('create', 'service', name));
+    const short = decision(report(steps.slice(0, 1)));
+    for (const marker of ['id="resource-map"', 'id="search"', 'id="action-type"', 'class="result-count"']) expect(short).not.toContain(marker);
+    // The one action is already open under the link that points at it.
+    expect(short).toMatch(/id="action-0"[^>]*>\s*(?:<span[^>]*><\/span>)?\s*<details open>/);
+    expect(decision(report(steps.slice(0, 3)))).not.toContain('id="resource-map"');
+    const long = decision(report(steps));
+    for (const marker of ['id="resource-map"', 'id="search"', 'id="action-type"']) expect(long).toContain(marker);
+    expect(long).not.toContain('<details open>');
+    expect(renderPlanReportHtml(report(steps.slice(0, 1)))).not.toContain('id="resource-map"');
+  });
   it('ends a recorded reason with a full stop before the next sentence', () => {
     const local = decision(report([step('create', 'service', 'web', { reason: 'Create the service for this app', billable: true })]));
     expect(beforeApproval(local)).toContain('Create the service for this app. This can incur charges.');
