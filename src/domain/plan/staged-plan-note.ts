@@ -19,8 +19,11 @@ function describe(actions: readonly PlanAction[]): string[] {
   const counted = new Map<string, number>();
   for (const { resource } of actions) {
     // A long run of secrets or settings says less than their number.
-    if (kindNames[resource.kind] && resource.kind !== 'secret') named.push(`the ${kindNames[resource.kind]![0]} "${resource.name}"`);
-    else counted.set(resource.kind, (counted.get(resource.kind) ?? 0) + 1);
+    // Several actions can belong to one resource, which is still one thing to the reader.
+    if (kindNames[resource.kind] && resource.kind !== 'secret') {
+      const name = `the ${kindNames[resource.kind]![0]} "${resource.name}"`;
+      if (!named.includes(name)) named.push(name);
+    } else counted.set(resource.kind, (counted.get(resource.kind) ?? 0) + 1);
   }
   for (const [kind, count] of counted) {
     const [one, many] = kindNames[kind] ?? [`${kind} change`, `${kind} changes`];
@@ -45,6 +48,6 @@ export function stagedPlanNote(input: {
   const now = describe(input.inThisPlan.filter(action => action.type !== 'noop'));
   const inputs = [...new Set(input.laterSecretInputs)].sort();
   return `${STAGED_PLAN_NOTE_PREFIX}this plan only sets up ${listed(now) || 'the hosting identity'}. `
-    + `The rest of "${input.environmentName}" cannot be planned until that exists. After this plan is applied, a second plan covers ${listed(later)}; it is shown for approval before anything in it is created.`
-    + (inputs.length ? ` That second plan needs values for ${listed(inputs)}. This one does not.` : '');
+    + `A second plan then covers ${listed(later)}, for you to approve separately.`
+    + (inputs.length ? ` It needs values for ${listed(inputs)}; this one does not.` : '');
 }

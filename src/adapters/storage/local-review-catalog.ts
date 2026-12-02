@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { DEFAULT_MAX_PLAN_AGE_MS, planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
-import type { PlanReport } from '../../domain/plan/plan-report.js';
+import { planReviewTitle, type PlanReport } from '../../domain/plan/plan-report.js';
 import { getDataDir } from './paths.js';
 import { savedRunReport } from './plan-report-files.js';
 import { savedWorkflowReviewActions } from './saved-workflow-review.js';
@@ -60,7 +60,7 @@ function runReviews(root: string, wanted?: string): NativeReviewArtifact[] {
           && plan.specRevision === row.revision && plan.environmentName === row.environment;
         const status = apply ? (applyStatuses[apply.status] ?? 'Unknown outcome') : !fresh ? 'Historical plan'
           : report.blocked.length ? 'Blocked' : !report.actions.some(action => action.type !== 'noop') ? 'No changes' : 'Review only';
-        const item: NativeReviewArtifact = {ownerId:row.project_id,originalDigest:reviewDigest('run',row.project_id,row.environment_id,row.id,plan),id:row.id,planId:row.id,kind:'plan',title:report.scope==='full' ? 'Deployment plan' : report.scope,
+        const item: NativeReviewArtifact = {ownerId:row.project_id,originalDigest:reviewDigest('run',row.project_id,row.environment_id,row.id,plan),id:row.id,planId:row.id,kind:'plan',title:planReviewTitle(report.scope),
           project:report.project,createdAt:report.createdAt,report,aliases:[],status,details:[]};
         if (apply?.status === 'succeeded' && report.actions.some(action => action.type !== 'noop')) item.previouslyApproved = true;
         if (apply) item.details.push(apply.status === 'succeeded' && report.actions.some(action => action.type !== 'noop')

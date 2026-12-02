@@ -74,9 +74,13 @@ function actionLabel(action: PlanReportAction): string {
 function recordedReason(action: PlanReportAction): string | undefined {
   // The provider operation list stays in the disclosure. Keep any accompanying
   // cost, migration, cutover or data warning in the explanation.
-  const reason = action.reason?.replace(/OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/, '').trim();
+  const reason = action.reason?.replace(/OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/, '')
+    // The exact record, with the provider's ID, stays in the action's details.
+    .replace(/^Create only this environment's empty .+? instance under accepted service \S+; preserve other environments\.?/, 'Starts empty, in this environment only.')
+    .trim();
   if (!reason || /^(?:In sync|OpenTofu reports no changes|Service configuration differs|Configuration differs)[.!]?$/i.test(reason)) return;
-  return reason;
+  // Other sentences follow this one.
+  return /[.!?]$/.test(reason) ? reason : reason + '.';
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */

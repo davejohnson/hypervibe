@@ -17,6 +17,26 @@ const beforeApproval = (html: string) => text(html.slice(0, html.indexOf('id="ap
 const row = (html: string, id: string) => text(html.split('data-action="' + id + '"')[1]!.split('<summary>')[1]!.split('</summary>')[0]!);
 
 describe('explaining plan actions to an app builder', () => {
+  it('shows one first-step service as a plain change, then the approve button, with no counts or provider IDs', () => {
+    const reason = "Create only this environment's empty web instance under accepted service bd3d9221-aefa-4668-871c-e3fd029a6a01; preserve other environments";
+    const warning = 'Using API_KEY from the shared .env. Check it is right for "staging".';
+    const local = decision(report([step('create', 'service', 'web', { reason, billable: true, requiresConfirm: true })], { warnings: [warning] }));
+    const explanation = beforeApproval(local);
+    expect(explanation).toContain('Create the “web” app service · Railway Starts empty, in this environment only. This can incur charges.');
+    // The one listed action already says all of this.
+    expect(explanation).not.toMatch(/1 proposed action|flagged for confirmation|1 may incur charges/);
+    // The provider's own ID stays with the action's details, not in the sentence the reader decides on.
+    expect(explanation).not.toContain('bd3d9221');
+    expect(text(local.slice(local.indexOf('id="review"')))).toContain('bd3d9221-aefa-4668-871c-e3fd029a6a01');
+    // The button comes straight after what changes; notices follow it and carry no tally.
+    expect(explanation).not.toContain(warning);
+    expect(local).toContain('<h3>Warnings</h3><ul><li>' + warning.replace(/"/g, '&quot;') + '</li>');
+    expect(text(local)).toContain('Your agent carries out the plan after you approve.');
+  });
+  it('ends a recorded reason with a full stop before the next sentence', () => {
+    const local = decision(report([step('create', 'service', 'web', { reason: 'Create the service for this app', billable: true })]));
+    expect(beforeApproval(local)).toContain('Create the service for this app. This can incur charges.');
+  });
   it('names the empty migration secret beside approval and in the exported setup plan', () => {
     const suffix = '0123456789abcdef0123';
     const name = 'Empty migration secret container · hv-transfer-' + suffix;

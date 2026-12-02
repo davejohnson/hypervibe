@@ -156,7 +156,7 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const report = item.report ? `<section class="plan-details" aria-label="Plan details">${renderPlanReportContent(item.report, { localReview: true, overviewInHeading: true })}</section>` : '';
   const approval = csrf && item.approval ? `<div class="decision"><form hidden id="approval" method="post" action="${path}/approve">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button>${item.report?.actions.length ? '<a href="#review">View action details</a>' : ''}</form>
-<p id="approval-note">Approval records your consent to this plan. Your agent can then carry it out.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
+<p id="approval-note">Your agent carries out the plan after you approve.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
     : item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}.</p></div>` : '';
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
   const heading = `<div class="review-heading"><div><p class="kind">${kind(item)}</p><h1>${escape(item.title)}</h1><dl class="review-meta">${meta}</dl><div class="current-state">${state(item)}</div></div>${overview ? '' : approval}</div>`;

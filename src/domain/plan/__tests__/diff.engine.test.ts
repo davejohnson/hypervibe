@@ -274,9 +274,9 @@ describe('diffEnvironment — creates', () => {
     expect(byId.get('service:web')?.type).toBe('create');
     expect(byId.get('service:web')?.dependsOn).toEqual(['project:railway', 'database:railway']);
     expect(byId.get('database:railway')?.type).toBe('create');
-    expect(result.warnings).toContainEqual(expect.stringContaining(
-      'cannot prove application code consumes it'
-    ));
+    expect(result.warnings).toContain(
+      'The new service "web" gets its database address as DATABASE_URL. If the app reads a different name, add it to databaseEnvAliases for this service.'
+    );
   });
 
   it('orders a same-cloud database behind a differently named hosting project', () => {
