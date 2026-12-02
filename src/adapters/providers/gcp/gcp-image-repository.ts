@@ -30,7 +30,9 @@ export async function observeImageRepository(token: string, gcpProjectId: string
     return { state: 'unknown', reason: `Google could not be reached to check the image repository in ${region}. Nothing was planned; try again.` };
   }
   if (response.status === 404) return { state: 'absent' };
-  if (!response.ok) return { state: 'unknown', reason: `Google did not confirm whether the image repository in ${region} exists (HTTP ${response.status}). Nothing was planned.` };
+  // Seen live on 2026-12-01: for a minute or two after project setup Google answers 403 while the new access takes effect.
+  if (!response.ok) return { state: 'unknown', reason: `Google did not confirm whether the image repository in ${region} exists (HTTP ${response.status}). Nothing was planned.`
+    + (response.status === 403 ? ' If this Google project was set up in the last few minutes, its new access may still be taking effect: try again in a minute or two.' : '') };
   const body = await response.json().catch(() => undefined) as { name?: string; format?: string } | undefined;
   if (body?.name !== name || body.format !== 'DOCKER') {
     return { state: 'unknown', reason: `The image repository in ${region} exists but is not a Docker repository Hypervibe can release to.` };

@@ -106,13 +106,18 @@ export async function azureAlarms({ project, environment, spec }: SpendContext):
     || access.connection.resourceGroup !== environment.platformBindings.environmentId) return unknownAlarms('The Azure connection for this environment could not be verified.');
   const { readAzureAlarms } = await import('../adapters/providers/azure/azure-alarms.js');
   const { AzureTokens } = await import('../adapters/providers/azure/azure-ops.client.js');
-  const read = await readAzureAlarms(new AzureTokens(access.connection), { subscriptionId: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup, environmentId: environment.id });
-  // One alarm per service, one for storage and one for errors in the logs. Fewer than that means some are not created yet.
+  // An environment whose database is on the project's shared server also depends on that server's storage alarm.
   const desired = spec.environments[environment.name]!;
+  const { azureBinding, azureEngineLayout } = await import('./infrastructure-engine-azure.js');
+  const sharesServer = Boolean(desired.database) && azureBinding(environment).databasePlacement !== 'dedicated';
+  const { own: read, shared } = await readAzureAlarms(new AzureTokens(access.connection), { subscriptionId: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup, environmentId: environment.id,
+    ...(sharesServer ? { sharedLabel: azureEngineLayout(project, environment.name, environment.id, access.connection).shared.label } : {}) });
+  // One alarm per service, one for storage and one for errors in the logs. Fewer than that means some are not created yet.
   const services = Object.keys(desired.services).length;
   const expected = services + (services ? 1 : 0) + (Object.keys(desired.storage ?? {}).length ? 1 : 0);
   if (read.length < expected) return unknownAlarms(`Azure has ${read.length} of this environment's ${expected} alarms. Run hv_plan and hv_apply to create the rest.`);
-  return alarmReport(read.map(alarm => alarm.name), read);
+  const all = [...read, ...shared];
+  return alarmReport(all.map(alarm => alarm.name), all);
 }
 
 export async function gcpAlarms({ ctx, project, environment, spec }: SpendContext): Promise<AlarmReport> {

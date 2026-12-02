@@ -143,6 +143,12 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
     }
     return services;
   };
+  // hv_status reads alarm state as the deployment identity, which otherwise cannot see Cloud Monitoring.
+  const prepared = monitored && project.policies ? getCloudPreparation(project, 'cloudrun', gcpProject) ?? getCloudPreparation(project, 'cloudrun') : undefined;
+  const reader = prepared?.gcpProjectId === gcpProject ? prepared.deployServiceAccountEmail : undefined;
+  const prepare = (deploy: string, grantRoles: string[]) => buildGcpPreparationConfiguration({
+    gcpProjectId: gcpProject, deployServiceAccountEmail: deploy, enableApis: ['monitoring.googleapis.com'], grantRoles, runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
+  const readerAccess = reader ? [`Grant ${reader} ${GCP_ALARM_READER_ROLE}, read-only, so hv_status can read the state of these alert policies.`] : [];
   if (intent) {
     const services = appliedServices();
     const github = getGitHubAdapter(intent.repository);
@@ -158,8 +164,9 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
     if (!target || target.projectId !== gcpProject || target.state !== 'ACTIVE' || !/^projects\/[1-9]\d*$/.test(target.name ?? '')) throw new Error('Google could not verify the exact active project for the observer.');
     binding = googleObserverBinding({ key, project: gcpProject, number: target.name!.slice(9), intent, environmentId: environment.id, services });
     runtimeObserverSchema.parse(binding);
-    config = buildGcpObserverConfiguration(binding, key, String(repository.id), targets);
+    config = withResources(buildGcpObserverConfiguration(binding, key, String(repository.id), targets), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
     access = [
+      ...readerAccess,
       `Only ${intent.repository}/.github/workflows/hypervibe-observe-${environmentName}.yml on refs/heads/${intent.branch} in GitHub repository ${repository.id} can mint ${binding.gcp.serviceAccount}, on a hosted first-attempt schedule or manual run.`,
       `Grant logging.logEntries.list across ${gcpProject}. Google grants this read at project scope. The collector queries only the bound workloads and can read non-private project logs.`,
       ...Object.values(services).filter(s => s.workloadKind === 'cron').map(s => 'Grant run.executions.list on ' + s.serviceId + '.'),
@@ -167,18 +174,13 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
       ...(env.runtimeObservation?.hostedReview ? ['Send redacted findings and terminal job results to the hosted daily review for this repository and environment.'] : []),
     ];
   } else if (monitored && (targets.length || alarmServices)) {
-    // hv_status reads alarm state as the deployment identity, which otherwise cannot see Cloud Monitoring.
-    const prepared = env.alarms && project.policies ? getCloudPreparation(project, 'cloudrun', gcpProject) ?? getCloudPreparation(project, 'cloudrun') : undefined;
-    const reader = prepared?.gcpProjectId === gcpProject ? prepared.deployServiceAccountEmail : undefined;
-    const prepare = (deploy: string, grantRoles: string[]) => buildGcpPreparationConfiguration({
-      gcpProjectId: gcpProject, deployServiceAccountEmail: deploy, enableApis: ['monitoring.googleapis.com'], grantRoles, runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
     // An earlier observer is switched off exactly as before; the read grant is added beside whatever that leaves.
     const base = withResources(previous ? disableGcpObserverConfiguration(previous, key) : prepare('', []), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
     const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: alarmServices ? appliedServices() : {}, gcp: { projectId: gcpProject } }, key, targets);
     config = { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } };
     access = [alarmServices ? 'Create the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. They notify nobody; hv_status reads their state. No GitHub repository is used.'
       : 'Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
-      ...(reader ? [`Grant ${reader} ${GCP_ALARM_READER_ROLE}, read-only, so hv_status can read the state of these alert policies.`] : []),
+      ...readerAccess,
       ...(scope.runtimeObserver ? ['Revoke all workload collector access, disable its identity and stop the generated workflow.'] : [])];
   } else {
     if (!previous) return disappeared;
