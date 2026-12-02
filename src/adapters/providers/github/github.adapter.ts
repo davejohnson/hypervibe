@@ -106,6 +106,13 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     return readGitHubSourceArchive(this.credentials.apiToken, repository, revision);
   }
 
+  /** This month's Actions usage for the account that owns the repository. Read-only; never throws. */
+  async readActionsUsage(owner: string, repo: string, now = new Date()): Promise<import('./github-actions-usage.js').ActionsUsageReport> {
+    if (!this.credentials) return { state: 'unknown', reason: 'The GitHub repository connection is unavailable.' };
+    const { readGitHubActionsUsage } = await import('./github-actions-usage.js');
+    return readGitHubActionsUsage({ token: this.credentials.apiToken, owner, repo, now });
+  }
+
   async inspectRepositoryVariables(scope: string, name: string | undefined, limit: number): Promise<Record<string, unknown>> {
     const resource = 'repository-variable';
     try {

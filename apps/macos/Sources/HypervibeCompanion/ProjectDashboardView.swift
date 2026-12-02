@@ -8,6 +8,7 @@ struct ProjectDashboardView: View {
     /// Opens by itself when something still needs connecting.
     @State private var connectionsExpanded: Bool?
     @State private var githubExpanded = false
+    @State private var costsExpanded = false
     @State private var copiedPromptID: String?
 
     let project: CompanionProject
@@ -15,6 +16,7 @@ struct ProjectDashboardView: View {
     let snapshot: ProjectSnapshot?
     /// nil until Hypervibe has answered; an empty list means nothing is needed.
     let connections: [ConnectionNeed]?
+    var actionsUsage: ActionsUsage?
     let refreshError: String?
     @Binding var selectedEnvironment: String?
 
@@ -529,6 +531,10 @@ struct ProjectDashboardView: View {
                 recentRunsSection(runs)
                 Divider()
             }
+            if let actionsUsage {
+                costsSection(actionsUsage)
+                Divider()
+            }
             connectionsSection(needs)
             Divider()
             githubSection(snapshot.github)
@@ -570,6 +576,49 @@ struct ProjectDashboardView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Usage-priced services. GitHub Actions is the first; others join as Hypervibe learns to read them.
+    private func costsSection(_ usage: ActionsUsage) -> some View {
+        FoldingSection(title: "Costs", isExpanded: $costsExpanded) {
+            if !costsExpanded {
+                Text(usage.headline)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    ProviderLogo(provider: "github", size: 16)
+                    Text("GitHub Actions")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    if let caption = usage.caption {
+                        Text(caption)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                if case .unknown(let reason) = usage {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(usage.lines) { line in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(line.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(line.value)
+                            .font(.caption.monospacedDigit())
                     }
                 }
             }

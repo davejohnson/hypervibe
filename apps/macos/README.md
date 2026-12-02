@@ -38,6 +38,12 @@ The current v0 slice contains:
 - the accounts this project needs and whether this Mac has each, from
   `hv_connections view="requirements"`; credentials saved for other projects
   appear only in the connections window, folded under their own heading;
+- a memory-only Costs section with this month's GitHub Actions usage for the
+  account that owns the repository, from `hv_ci_status include=["usage"]`:
+  the value used, what is billed after the free allowance, a whole-month
+  estimate and this project's share. Hypervibe makes the GitHub call; the app
+  never does. GitHub offers no budget or remaining allowance to read, so the
+  app shows neither, and an unreadable report shows its reason, never zero;
 - memory-only provider form metadata from `hv_connections`;
 - project-scoped provider add, verify, and remove through the existing
   `hv_connections` MCP tool;

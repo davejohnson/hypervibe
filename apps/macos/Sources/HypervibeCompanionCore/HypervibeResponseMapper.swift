@@ -287,6 +287,33 @@ enum HypervibeResponseMapper {
         }
     }
 
+    /// Nil when the answer carries no usage section.
+    static func decodeActionsUsage(_ data: Data) throws -> ActionsUsage? {
+        let envelope: ToolEnvelope<ActionsUsageToolData> = try decodeEnvelope(data)
+        guard let usage = envelope.data?.usage else { return nil }
+        guard usage.state == "reported",
+              let account = usage.account,
+              let currency = usage.currency,
+              let through = usage.through,
+              let accountTotals = usage.accountTotals,
+              let projectTotals = usage.repositoryTotals
+        else {
+            // Anything that is not a complete report is unknown, never zero.
+            return .unknown(reason: String((usage.reason ?? "GitHub Actions usage is not available.").prefix(300)))
+        }
+        return .reported(
+            ActionsUsage.Report(
+                account: account,
+                currency: currency,
+                through: through,
+                accountTotals: accountTotals.totals,
+                projectTotals: projectTotals.totals,
+                projectedUsage: usage.projectedUsage?.amount,
+                projectedBillable: usage.projectedBillable?.amount
+            )
+        )
+    }
+
     static func decodeConnectionCatalog(_ data: Data) throws -> ConnectionCatalog {
         let envelope: ToolEnvelope<ConnectionsToolData> = try decodeEnvelope(data)
         guard let payload = envelope.data else {
@@ -1185,5 +1212,40 @@ private struct DiscardedValue: Decodable {
             in: container,
             debugDescription: "Unsupported JSON value."
         )
+    }
+}
+
+private struct ActionsUsageToolData: Decodable {
+    let usage: Usage?
+
+    struct Usage: Decodable {
+        let state: String
+        let reason: String?
+        let account: String?
+        let currency: String?
+        let through: String?
+        let accountTotals: Totals?
+        let repositoryTotals: Totals?
+        let projectedUsage: Estimate?
+        let projectedBillable: Estimate?
+    }
+
+    struct Totals: Decodable {
+        let minutes: Double
+        let usage: Double
+        let billable: Double
+
+        var totals: ActionsUsage.Totals {
+            ActionsUsage.Totals(minutes: Int(minutes.rounded()), usage: usage, billable: billable)
+        }
+    }
+
+    /// A number, or the word "unknown" early in the month.
+    struct Estimate: Decodable {
+        let amount: Double?
+
+        init(from decoder: Decoder) throws {
+            amount = try? decoder.singleValueContainer().decode(Double.self)
+        }
     }
 }

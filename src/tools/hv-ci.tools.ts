@@ -1,4 +1,5 @@
 import { checkedProductionSource } from '../application/production-checkout.js';
+import type { ActionsUsageReport } from '../adapters/providers/github/github-actions-usage.js';
 import { productionSource } from '../lib/production-source.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
@@ -154,6 +155,15 @@ function resolveRepoOrThrow(project: Project, repoOverride: string | undefined) 
   return { project: project.name, owner: parts[0], repo: parts[1] };
 }
 
+/** Usage is read-only and optional: a missing connection or permission is an answer, not a failure. */
+async function actionsUsage(slug: string): Promise<ActionsUsageReport> {
+  const [owner, repo] = slug.split('/');
+  if (!owner || !repo || slug.split('/').length !== 2) return { state: 'unknown', reason: 'The GitHub repository could not be determined.' };
+  const result = getGitHubAdapter(slug);
+  if ('error' in result) return { state: 'unknown', reason: 'No verified GitHub connection covers this repository.' };
+  return result.adapter.readActionsUsage(owner, repo);
+}
+
 function githubAdapterOrThrow({ project, owner, repo }: RepoRef): ConnectedGitHubAdapter {
   const result = getGitHubAdapter(`${owner}/${repo}`);
   if ('error' in result) {
@@ -307,7 +317,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       repo: repoField,
-      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'jobs', 'logs', 'artifacts', 'branch-protection'])).optional().describe('Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
+      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage'])).optional().describe('usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
       definition: z.string().optional().describe('Provider-native definition id or path (required when include contains "runs"). Prefer this portable field; do not pass a different workflow alias.'),
       workflow: z.string().optional().describe('Deprecated alias for definition; retained for GitHub compatibility. Omit when definition is supplied.'),
       runId: opaqueIdField.optional().describe('Opaque provider-native run id, required for jobs/logs and optional as an artifacts filter.'),
@@ -382,6 +392,9 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
               if (diagnostics.length > 0) data.diagnostics = diagnostics;
             } else if (section === 'artifacts') {
               data.artifacts = await canonical.ci.listArtifacts(canonical.repository, runId, 100);
+            } else if (section === 'usage') {
+              data.usage = canonical.ciProvider === 'github' ? await actionsUsage(canonical.repository.path)
+                : { state: 'unknown', reason: 'Usage is reported for GitHub Actions only.' };
             }
           } catch (error) {
             if (error instanceof HvError) throw error;
@@ -409,6 +422,10 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       for (const section of sections) {
         try {
           switch (section) {
+            case 'usage': {
+              data.usage = await adapter.readActionsUsage(owner, repo);
+              break;
+            }
             case 'definitions':
             case 'workflows': {
               const workflows = await adapter.listWorkflows(owner, repo);
