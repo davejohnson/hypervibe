@@ -1,13 +1,7 @@
-import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
-import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { getProjectScopeHints } from './project-scope.js';
 import { parseGitHubRepoFromRemote, normalizeGitRemoteForBuild } from '../../lib/git-remote.js';
 import type { Project } from '../entities/project.entity.js';
 import type { BuildConfig, WorkloadKind } from '../entities/service.entity.js';
-import { isDeploySourceCredentialAdapter } from '../ports/deploy-source.port.js';
 import { resolveLegacyDeployBranch, type DesiredState } from './spec.service.js';
-
-const connectionRepo = new ConnectionRepository();
 
 export interface GitDeploySource {
   repo: string;
@@ -45,39 +39,13 @@ export function resolveGitDeploySource(
   };
 }
 
-export function buildDeploySourceEnvVars(
-  project: Project,
-  adapter: unknown,
-  sourceRevision = 'main'
-): Record<string, string> {
+/**
+ * Where a deploy's source comes from. Never a GitHub credential: saved GitHub access stays inside Hypervibe
+ * and is not copied into the deployed app.
+ */
+export function buildDeploySourceEnvVars(project: Project, sourceRevision = 'main'): Record<string, string> {
   const sourceRepoUrl = normalizeGitRemoteForBuild(project.gitRemoteUrl);
-  if (!sourceRepoUrl) {
-    return {};
-  }
-
-  const sourceEnvVars: Record<string, string> = {
-    HYPERVIBE_SOURCE_REPO_URL: sourceRepoUrl,
-    HYPERVIBE_SOURCE_REVISION: sourceRevision,
-  };
-
-  if (!isDeploySourceCredentialAdapter(adapter)) {
-    return sourceEnvVars;
-  }
-
-  const projection = adapter.deploySourceCredentialProjection;
-  const connection = connectionRepo.findBestMatchFromHints(
-    projection.connectionProvider,
-    getProjectScopeHints(project)
-  );
-  if (connection) {
-    const credentials = getSecretStore().decryptObject(connection.credentialsEncrypted);
-    Object.assign(sourceEnvVars, projection.projectEnvironmentVariables({
-      credentials,
-      sourceRepoUrl,
-    }));
-  }
-
-  return sourceEnvVars;
+  return sourceRepoUrl ? { HYPERVIBE_SOURCE_REPO_URL: sourceRepoUrl, HYPERVIBE_SOURCE_REVISION: sourceRevision } : {};
 }
 
 export function definedBuildConfigUpdates(updates: {

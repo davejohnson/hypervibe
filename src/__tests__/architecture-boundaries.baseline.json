@@ -76,8 +76,6 @@
     "src/domain/services/database-restore-drill.service.ts -> src/adapters/db/repositories/component.repository",
     "src/domain/services/database-restore-drill.service.ts -> src/adapters/db/repositories/environment.repository",
     "src/domain/services/delegated-secret.service.ts -> src/adapters/db/repositories/environment.repository",
-    "src/domain/services/deploy-source.ts -> src/adapters/db/repositories/connection.repository",
-    "src/domain/services/deploy-source.ts -> src/adapters/secrets/secret-store",
     "src/domain/services/deploy.orchestrator.ts -> src/adapters/db/repositories/audit.repository",
     "src/domain/services/deploy.orchestrator.ts -> src/adapters/db/repositories/environment.repository",
     "src/domain/services/deploy.orchestrator.ts -> src/adapters/db/repositories/run.repository",
