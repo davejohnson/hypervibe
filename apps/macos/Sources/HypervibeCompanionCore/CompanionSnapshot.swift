@@ -466,13 +466,17 @@ public struct ConnectionNeed: Equatable, Identifiable, Sendable {
 public struct CompanionRefresh: Equatable, Sendable {
     public let snapshot: ProjectSnapshot
     public let connections: [ConnectionNeed]
+    /// Nil when the project has no GitHub repository or this copy of Hypervibe cannot report usage.
+    public let actionsUsage: ActionsUsage?
 
     public init(
         snapshot: ProjectSnapshot,
-        connections: [ConnectionNeed]
+        connections: [ConnectionNeed],
+        actionsUsage: ActionsUsage? = nil
     ) {
         self.snapshot = snapshot
         self.connections = connections
+        self.actionsUsage = actionsUsage
     }
 }
 

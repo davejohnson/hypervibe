@@ -221,6 +221,16 @@ public actor HypervibeMCPClient {
                 arguments: Self.connectionNeedsArguments(projectName: topology.projectName)
             )
             let connections = try HypervibeResponseMapper.decodeConnectionNeeds(connectionsData)
+            // Usage is an extra: a copy of Hypervibe that cannot report it must not fail the whole check.
+            var actionsUsage: ActionsUsage?
+            if topology.github?.repository != nil,
+               let usageData = try? await self.call(
+                   client: client,
+                   tool: "hv_ci_status",
+                   arguments: Self.actionsUsageArguments(projectName: topology.projectName)
+               ) {
+                actionsUsage = try? HypervibeResponseMapper.decodeActionsUsage(usageData)
+            }
             return CompanionRefresh(
                 snapshot: ProjectSnapshot(
                     projectID: project.id,
@@ -230,7 +240,8 @@ public actor HypervibeMCPClient {
                     recentRuns: runs,
                     github: topology.github
                 ),
-                connections: connections
+                connections: connections,
+                actionsUsage: actionsUsage
             )
         }
     }
@@ -244,6 +255,10 @@ public actor HypervibeMCPClient {
             )
             return try HypervibeResponseMapper.decodeConnectionCatalog(data)
         }
+    }
+
+    static func actionsUsageArguments(projectName: String) -> [String: Value] {
+        ["project": .string(projectName), "include": .array([.string("usage")])]
     }
 
     static func connectionNeedsArguments(projectName: String) -> [String: Value] {

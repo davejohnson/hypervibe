@@ -26,6 +26,7 @@ struct CompanionMenuView: View {
                         status: model.status(for: project),
                         snapshot: model.selectedSnapshot,
                         connections: model.selectedConnections,
+                        actionsUsage: model.selectedActionsUsage,
                         refreshError: model.refreshErrors[project.id],
                         selectedEnvironment: Binding(
                             get: { model.selectedEnvironments[project.id.uuidString] },

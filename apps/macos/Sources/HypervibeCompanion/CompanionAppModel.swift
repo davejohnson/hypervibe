@@ -25,6 +25,8 @@ final class CompanionAppModel: ObservableObject {
     @Published private(set) var projects: [CompanionProject] = []
     @Published private(set) var snapshots: [UUID: ProjectSnapshot] = [:]
     @Published private(set) var connections: [UUID: [ConnectionNeed]] = [:]
+    /// Memory only, like connections: read fresh on each check.
+    @Published private(set) var actionsUsage: [UUID: ActionsUsage] = [:]
     @Published private(set) var connectionCatalogs: [UUID: ConnectionCatalog] = [:]
     @Published private(set) var loadingConnectionCatalogIDs: Set<UUID> = []
     @Published private(set) var connectionCatalogErrors: [UUID: String] = [:]
@@ -77,6 +79,10 @@ final class CompanionAppModel: ObservableObject {
     /// nil until Hypervibe has answered for this project.
     var selectedConnections: [ConnectionNeed]? {
         selectedProject.flatMap { connections[$0.id] }
+    }
+
+    var selectedActionsUsage: ActionsUsage? {
+        selectedProject.flatMap { actionsUsage[$0.id] }
     }
 
     /// Any environment in any project is drifted, blocked, or failed to refresh.
@@ -231,6 +237,7 @@ final class CompanionAppModel: ObservableObject {
             )
             snapshots[projectID] = refresh.snapshot
             connections[projectID] = refresh.connections
+            actionsUsage[projectID] = refresh.actionsUsage
             try await cache.replace(refresh.snapshot)
             refreshErrors.removeValue(forKey: projectID)
             if CompanionPreferences.notificationsEnabled {
