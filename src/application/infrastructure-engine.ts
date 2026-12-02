@@ -1,3 +1,4 @@
+import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
@@ -39,7 +40,7 @@ import { requiresPublishedSource } from '../domain/spec/production-environment.j
 import { productionSource } from '../lib/production-source.js';
 import { cloudEngineFor, cloudEngineForPlan, type EnginePlanOutcome, type EngineReleaseParams } from './cloud-engines.js';
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
-import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
+import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
   cloudRunGet, latestWakerExecution, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
@@ -588,6 +589,20 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
   }
   return {
     name: 'Google Secret Manager', observe,
+    nativeSecretId: key => `projects/${context.gcpProjectId}/secrets/${engineSecretId(environmentName, key)}`,
+    inspectValueHash: async key => {
+      const token = await context.adapter.engineAccessToken();
+      const id = engineSecretId(environmentName, key);
+      const container = await readSecretContainer(token, context.gcpProjectId, id);
+      if (container.state !== 'present' || container.value.labels['managed-by'] !== 'hypervibe'
+        || container.value.labels['hv-environment'] !== labels['hv-environment']
+        || !container.value.resourceName.endsWith('/secrets/' + id)) return undefined;
+      if (!container.value.hasVersion) return null;
+      if (!container.value.hasEnabledVersion || !container.value.latestVersionName) return undefined;
+      const current = await readSecretVersionValue(token, context.gcpProjectId, id, container.value.latestVersionName,
+        container.value.resourceName + '/versions/' + container.value.latestVersionName);
+      return current.state === 'present' ? hashEnvValue(current.value) : undefined;
+    },
     write: async (key, value) => (await writeSecretVersion(await context.adapter.engineAccessToken(), context.gcpProjectId, engineSecretId(environmentName, key), labels, value))?.message,
     read: async (key) => {
       const response = await accessLatestSecretVersion(await context.adapter.engineAccessToken(), context.gcpProjectId, engineSecretId(environmentName, key));
@@ -1380,7 +1395,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     secretVersions[key] = observed.value.latestVersion;
   }
   if (missingKeys.length && !outsideContainersMissing) {
-    return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys)], missingOutsideKeys: missingKeys };
+    return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha)], missingOutsideKeys: missingKeys };
   }
   const credentials = await observeStorageS3Access(token, context, environmentName, environmentSpec!);
   if (credentials.state !== 'ready') return { blocked: [credentials.message] };
@@ -1846,7 +1861,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const warnings = [
     ...secretScope.warnings,
     gcpInfrastructureNotes.release,
-    ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys)] : []),
+    ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha)] : []),
     ...(!anyService ? ['This environment declares no services; any previously created services will be deleted.'] : []),
     ...(databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt) ? [boundDatabase && !move && (databaseSpec?.size === undefined || databaseSpec.deletionProtection === undefined)
         ? 'The existing Cloud SQL instance keeps its current size and deletion protection wherever those settings are omitted.' : databaseShape.summary] : []),

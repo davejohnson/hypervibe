@@ -231,6 +231,16 @@ an integration as a side effect, and ordinary env deletion cannot retire its key
 Observe exact account, mode, endpoint and consumer identities before action.
 Unmanaged matches are explicit adoption candidates; ambiguous matches block.
 
+Google reCAPTCHA website SCORE keys use a separate encrypted local OpenTofu
+partition per app environment. The exact Google project, immutable key ID and
+ownership label bind changes independently of hosting. A name match blocks
+creation and never authorizes adoption. Import an explicitly selected key in
+place before reviewing ownership and allowed-domain changes. Disallow destroy
+and replacement. Private legacy-secret retrieval and installation into the two
+declared runtime slots have separate approvals. Verify actual Google settings
+and both runtime values before reporting convergence. See the
+[customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#google-recaptcha-for-a-website).
+
 Stripe price replacement must move declared consumers to the new price before
 confirmed archival of the old one. Customers, subscriptions and test fixtures
 remain application data. Webhook creation must durably account for its one-time

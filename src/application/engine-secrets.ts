@@ -1,4 +1,6 @@
+import { recaptchaInputGuidance } from '../domain/spec/recaptcha.js';
 import fs from 'fs';
+import { hashEnvValue } from '../domain/ports/observe.port.js';
 import path from 'path';
 import type { Project } from '../domain/entities/project.entity.js';
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
@@ -16,7 +18,8 @@ import { requestingAgent } from './requesting-agent.js';
 /**
  * Where an OpenTofu-managed environment keeps its runtime settings: Google
  * Secret Manager on GCP, Parameter Store on AWS, Key Vault on Azure. Observation
- * reports presence; only the owner's local reveal page may read a value.
+ * reports presence. Private comparison exposes only a fingerprint, and only
+ * the owner’s local reveal page may show a value.
  */
 export interface EngineSecretStore {
   /** "Google Secret Manager", "AWS Parameter Store", "Azure Key Vault" */
@@ -25,11 +28,25 @@ export interface EngineSecretStore {
   /** Saves a value; returns a displayable error on failure. */
   write(key: string, value: string): Promise<string | undefined>;
   /**
-   * Reads one value for the owner's local page (revealGeneratedSecret) and for
-   * nothing else. Callers must never log it or put it in a command result.
+   * Reads one value for the owner’s local page or the store’s private hash comparison. Callers must never log it or put it in a command result.
    * Optional for stores that do not support owner reveal.
    */
   read?(key: string): Promise<{ value: string } | { error: string }>;
+  /** Exact native destination for a delegated runtime setting, including its cloud scope. */
+  nativeSecretId?(key: string): string;
+  /** Private comparison. null means verified absent. undefined means unknown. */
+  inspectValueHash?(key: string): Promise<string | null | undefined>;
+}
+
+/** Compare selected runtime settings inside the secret-store boundary without exposing their values. */
+export function withRuntimeInspection<T extends EngineSecretStore>(store: T, nativeSecretId: (key: string) => string): T & EngineSecretStore {
+  return { ...store, nativeSecretId, inspectValueHash: async key => {
+    const exists = await store.observe(key);
+    if (exists === 'absent') return null;
+    if (exists !== 'present' || !store.read) return undefined;
+    const current = await store.read(key);
+    return 'value' in current ? hashEnvValue(current.value) : undefined;
+  } };
 }
 
 export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
@@ -147,6 +164,8 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   if (!keys.length) return { status: 'collected', keys: [] };
 
   const environmentSpec = params.spec.environments[params.environmentName]!;
+  const googleKeys = recaptchaInputGuidance(environmentSpec.recaptcha, keys, params.environmentName);
+  if (googleKeys) return { status: 'needs_secrets', keys, message: googleKeys };
   const forwardedFrom = Object.values(params.spec.environments)
     .find((other) => (other as { domainTarget?: { environment?: string } }).domainTarget?.environment === params.environmentName)?.domain;
   const domain = (forwardedFrom ?? environmentSpec.domain)?.trim().toLowerCase() ?? params.project.name;

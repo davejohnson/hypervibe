@@ -15,6 +15,7 @@ const heavyTests = [
   'src/adapters/engine/opentofu/__tests__/build-token-config.test.ts',
   'src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts',
   'src/adapters/engine/opentofu/__tests__/database-backup-preservation.test.ts',
+  'src/adapters/engine/opentofu/__tests__/recaptcha-key.test.ts',
   'src/adapters/engine/opentofu/__tests__/engine-ci-config.test.ts',
   'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.test.ts',
   'src/adapters/engine/opentofu/__tests__/project-store-providers.test.ts',

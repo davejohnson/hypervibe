@@ -1,3 +1,5 @@
+import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
+import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { connectionRoles } from '../domain/services/connection-roles.js';
 import { requiredConnectionChecklist } from '../application/spec-connections.js';
@@ -219,7 +221,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         credentialsRef,
         credentialsKey,
         credentialsMap,
-        scope,
+        scope: requestedScope,
         project: projectRef,
         repositoryContext,
         gcpProjectId,
@@ -250,6 +252,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         previewId,
         confirm: explicitConfirmation,
       } = input;
+      let scope = requestedScope;
       if (gcpProjectDisplayName !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
         return commandError('VALIDATION', 'Use gcpProjectDisplayName with action="bootstrap" and provider="cloudrun".');
       }
@@ -589,6 +592,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const project = projectRef
         ? ctx.resolveProjectOrThrow({ project: projectRef })
         : null;
+      if (provider === recaptchaProvider && ['add', 'verify', 'remove'].includes(requestedAction)) {
+        const selected = recaptchaConnectionScope(project, environment, scope);
+        if ('error' in selected) return commandError('VALIDATION', selected.error);
+        scope = selected.scope;
+      }
       const guidanceContext = { scope, project: project?.name, repositoryUrl: project?.gitRemoteUrl };
       const projectContext = project
         ? { project: { id: project.id, name: project.name } }
@@ -824,6 +832,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           });
         }
 
+        if (provider === recaptchaProvider) {
+          const problem = recaptchaCredentialScopeProblem(credentialsToSave, scope);
+          if (problem) return commandError('VALIDATION', problem);
+        }
         const credentialsSource = credentialsRef
           ? refKind(credentialsRef)
           : !credentials && nativeCliAuth

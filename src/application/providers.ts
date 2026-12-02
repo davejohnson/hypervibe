@@ -7,6 +7,7 @@ import '../adapters/providers/credential-validation.js';
 // Hosting platforms
 import '../adapters/providers/railway/railway.adapter.js';
 import '../adapters/providers/gcp/cloudrun.adapter.js';
+import '../adapters/providers/gcp/recaptcha-connection.js';
 import '../adapters/providers/azure/azure-postgres.adapter.js';
 
 import '../adapters/providers/aws/aws-engine.adapter.js';

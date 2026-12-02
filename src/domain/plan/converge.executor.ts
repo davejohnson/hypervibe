@@ -1,3 +1,4 @@
+import { recaptchaAction } from './recaptcha.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
@@ -279,6 +280,8 @@ export const planRunDocumentSchema = z.object({
     'database-bootstrap',
     'migration-source-version',
     'spend',
+    'recaptcha',
+    'recaptcha-install',
     'backup-policy',
     'backup-provisioning',
     'backup-readiness',
@@ -321,8 +324,16 @@ export const planRunDocumentSchema = z.object({
     databaseBootstrapEncrypted: z.string().min(1).optional(),
     delegatedSecretKeys: z.array(z.string()).optional(),
     delegatedSecretVarsEncrypted: z.string().optional(),
+    recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  const recaptchaRuntime = document.overrides?.recaptchaRuntimePairEncrypted;
+  const markedPair = document.actions.filter(action => action.metadata?.privatePairSource === 'recaptcha');
+  if ((recaptchaRuntime || markedPair.length) && (document.scope !== 'secrets' || !recaptchaRuntime || document.overrides?.delegatedSecretVarsEncrypted
+    || markedPair.length !== 2 || document.actions.length !== 2)) {
+    ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires its two reviewed Railway secret actions and an encrypted pair.' });
+  }
+
   if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {
     const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'warnings', 'reviewBlockers', 'productionSource'];
     const actionIds = new Set(document.actions.map(action => action.id));
@@ -350,6 +361,22 @@ export const planRunDocumentSchema = z.object({
     if (invalidAction || Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null) {
       ctx.addIssue({ code: 'custom', message: 'A repository plan may contain only GitHub file publication and native repository settings.' });
     }
+  }
+  if (document.scope === 'recaptcha' || document.scope === 'recaptcha-install') {
+    const action = recaptchaAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'recaptchaEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.recaptchaEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || action.data.resource.name !== document.environmentName || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)
+      || (document.scope === 'recaptcha-install') !== ['prepare', 'install'].includes(action.data.metadata.decision)) {
+      ctx.addIssue({ code: 'custom', message: 'A reCAPTCHA plan requires one exact environment operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('recaptcha:') || action.metadata?.operation === 'googleRecaptcha') || document.recaptchaEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped reCAPTCHA plan can manage a Google website key.' });
   }
   if (document.scope === 'spend') {
     const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
@@ -587,8 +614,8 @@ export const planRunDocumentSchema = z.object({
     if (!keys.length || new Set(keys).size !== keys.length || document.actions.length !== keys.length
       || new Set(document.actions.map(action => action.resource.name)).size !== keys.length
       || document.actions.some(action => !isScopedSecretAction(action) || !keys.includes(action.resource.name))
-      || !document.observedFingerprint || !document.overrides?.delegatedSecretVarsEncrypted
-      || Object.keys(document.overrides).some(key => !['delegatedSecretKeys', 'delegatedSecretVarsEncrypted'].includes(key))
+      || !document.observedFingerprint || !document.overrides || !(document.overrides.delegatedSecretVarsEncrypted || recaptchaRuntime)
+      || Object.keys(document.overrides).some(key => !['delegatedSecretKeys', 'delegatedSecretVarsEncrypted', 'recaptchaRuntimePairEncrypted'].includes(key))
       || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.inputRequired?.length) {
       ctx.addIssue({ code: 'custom', message: 'Secret-only plans require exact selected delegated keys, encrypted input, verified bound targets and no other actions or deployment inputs.' });
     }

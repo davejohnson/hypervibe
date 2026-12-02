@@ -13,7 +13,7 @@ import { planCredentialLifecycle, pendingCredentialUpdate } from '../services/cr
 import { planDatabaseCredentialAliases } from '../services/database-credential-aliases.service.js';
 import { planDatabaseFreshInitialization } from '../services/database-fresh-initialization.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
-import { scopedSecretObservation } from './scoped-secrets.js';
+import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
 import { planApiPolicy } from '../services/api-policy.js';
 import path from 'path';
 import { observeServiceVolumes, planServiceVolumes, retainedVolumeHostingBlock, wireServiceVolumeActions } from '../services/service-volume.service.js';
@@ -69,11 +69,9 @@ import {
   orderActions,
   type PlanRunDocument,
 } from './converge.executor.js';
-import {
-  buildManagedDatabaseEnvVars,
-  DATABASE_ENV_KEYS,
-} from '../services/database-env.js';
-import { buildCacheEnvVarsFromComponent, CACHE_ENV_KEYS } from '../services/cache-env.js';
+import { buildManagedDatabaseEnvVars } from '../services/database-env.js';
+import { declaredInfrastructureKeys } from '../services/infrastructure-env-keys.js';
+import { buildCacheEnvVarsFromComponent } from '../services/cache-env.js';
 import { CACHE_OPERATIONS, planCache } from '../services/cache-plan.service.js';
 import { planDatabaseResilience, DATABASE_RESILIENCE_OPERATIONS } from '../services/database-resilience-plan.service.js';
 import { supportsDatabaseCheckpoint } from '../ports/database-checkpoint.port.js';
@@ -94,12 +92,11 @@ import { environmentUsesManagedCi, resolveDevOpsSelection } from '../spec/devops
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
 import { planIos } from '../services/appstore-plan.service.js';
 import { planQueues } from '../services/queue-plan.service.js';
-import { queueEnvVarSuffix, resolveQueueEnvVars } from '../services/queue-env.js';
+import { resolveQueueEnvVars } from '../services/queue-env.js';
 import {
   parseStorageBindings,
   parseStorageProviderContexts,
   planStorage,
-  storageEnvKeys,
 } from '../services/storage-plan.service.js';
 import { credentialFieldsFromSchema, formatConnectionGuidance } from '../services/connection-guidance.js';
 import { defaultDeployEnvFilePath, loadDeployEnvFile } from '../services/deploy-env-file.js';
@@ -1680,10 +1677,22 @@ export class PlanService {
     };
   }
 
-  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions): Promise<EnvironmentPlan | { error: string }> {
+  /** Private provider-issued inputs enter the same scoped writer as explicit secretRefs. */
+  async planRecaptchaSecrets(project: Project, environmentName: string, revision: number,
+    slots: { siteKeySlot: string; legacySecretSlot: string }, pair: { siteKey: string; legacySecret: string }): Promise<EnvironmentPlan | { error: string }> {
+    const current = this.specStore.get(project);
+    const env = current?.spec.environments[environmentName];
+    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !env.recaptcha
+      || env.recaptcha.siteKeySlot !== slots.siteKeySlot || env.recaptcha.legacySecretSlot !== slots.legacySecretSlot
+      || slots.siteKeySlot === slots.legacySecretSlot || !pair.siteKey || !pair.legacySecret) return { error: 'Re-plan the current reCAPTCHA runtime slots.' };
+    return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {},
+      { [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret });
+  }
+
+  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string }> {
     const spec = specResult.spec;
     const environmentSpec = spec.environments[environmentName];
-    const keys = Object.keys(options.secretRefs ?? {}).sort();
+    const keys = Object.keys(privatePair ?? options.secretRefs ?? {}).sort();
     if (!keys.length || options.serviceFilter !== undefined || options.envVarOverrides !== undefined
       || options.envFile !== undefined || options.includeEnvFile === true) {
       return { error: 'scope="secrets" requires nonempty secretRefs and accepts no services, envVars, envFile or bulk env-file input.' };
@@ -1709,7 +1718,7 @@ export class PlanService {
     const values: Record<string, string> = {};
     try {
       for (const key of keys) {
-        const value = await resolveSecretValueRef(options.secretRefs![key], { projectId: project.id, environmentName });
+        const value = privatePair?.[key] ?? await resolveSecretValueRef(options.secretRefs![key], { projectId: project.id, environmentName });
         if (!value) return { error: `secretRefs["${key}"] resolved to an empty value.` };
         values[key] = value;
       }
@@ -1720,11 +1729,18 @@ export class PlanService {
     const planned = planDelegatedSecrets({ spec: selectedSpec, environmentName, environment,
       hostingProvider: environmentSpec.hosting.provider, observed, suppliedValues: values });
     const actions = planned.actions.map(action => ({ ...action,
-      metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint } }));
+      ...(privatePair && action.type !== 'noop' ? { requiresConfirm: true } : {}),
+      metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint,
+        ...(privatePair && { privatePairSource: 'recaptcha' }) } }));
+    if (privatePair && (planned.blockers.length || actions.length !== 2 || !actions.every(isScopedSecretAction))) {
+      return { error: 'Both declared reCAPTCHA runtime slots must be eligible for private installation.' };
+    }
     warnings.push('This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.');
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,
       observedFingerprint: evidence.fingerprint, actions, warnings,
-      overrides: { delegatedSecretKeys: keys, delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) } };
+      overrides: { delegatedSecretKeys: keys, ...(privatePair
+        ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values }) }
+        : { delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) }) } };
     const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: document as unknown as Record<string, unknown> });
     this.runRepo.updateStatus(run.id, 'succeeded');
     return { planRunId: run.id, scope: 'secrets', specRevision: specResult.revision,
@@ -2086,30 +2102,7 @@ export class PlanService {
         };
       }
     }
-    const declaredInfrastructureManagedEnvKeys = new Set([
-      ...Object.values(environmentSpec.services)
-        .flatMap((service) => Object.keys(service.databaseEnvAliases ?? {})),
-      ...stripeManagedEnvKeys(environmentSpec),
-      ...(environmentSpec.email.enabled ? EMAIL_MANAGED_ENV_KEYS : []),
-      ...(environmentSpec.database ? DATABASE_ENV_KEYS : []),
-      ...(environmentSpec.cache ? CACHE_ENV_KEYS : []),
-      ...(environmentSpec.queues && Object.keys(environmentSpec.queues).length > 0
-        ? [
-          'QUEUE_BACKEND',
-          'QUEUE_NAMES',
-          ...Object.keys(environmentSpec.queues).flatMap((name) => {
-            const suffix = queueEnvVarSuffix(name);
-            return [`QUEUE_TOPIC_${suffix}`, `QUEUE_SUBSCRIPTION_${suffix}`];
-          }),
-        ]
-        : []),
-      ...(environmentSpec.storage && Object.keys(environmentSpec.storage).length > 0
-        ? storageEnvKeys(Object.keys(environmentSpec.storage)[0])
-        : []),
-      ...(projectForPlan.gitRemoteUrl
-        ? ['HYPERVIBE_SOURCE_REPO_URL', 'HYPERVIBE_SOURCE_REVISION', 'HYPERVIBE_GITHUB_TOKEN']
-        : []),
-    ]);
+    const declaredInfrastructureManagedEnvKeys = declaredInfrastructureKeys(environmentSpec, projectForPlan.gitRemoteUrl);
     let envFile: ReturnType<typeof loadDeployEnvFile> = null;
     try {
       const envFilePolicy = environmentSpec.envFile;

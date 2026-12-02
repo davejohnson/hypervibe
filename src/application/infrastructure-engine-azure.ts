@@ -50,13 +50,12 @@ import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
   AzureTokens, azureDatabaseNames, azureKeyVaultSecretStore, deleteFailedAppEnvironment, emptyContainer, environmentDatabaseDrop, environmentDatabaseSetup, observeFailedAppEnvironment, purgeVaultSecrets, runAzureSetupSql, taggedResources,
-  type AzureKeyVaultSecretStore,
 } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureCiSetupReady, azureMonitoringSetupReady, azureDeployAppName } from '../adapters/providers/azure/azure-setup.client.js';
 import type { CommandContext } from './context.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import type { EngineSecretStore } from './engine-secrets.js';
-import { engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys } from './engine-secrets.js';
+import { withRuntimeInspection, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys } from './engine-secrets.js';
 import { ENGINE_DATABASE_URL_KEY, engineSecretKeys, type InfrastructurePlanResult } from './infrastructure-engine.js';
 import { localRepositoryFor } from './local-repository.js';
 
@@ -350,8 +349,10 @@ export async function resolveAzureInfrastructureContext(ctx: CommandContext, pro
 }
 
 /** The environment's slice of the project Key Vault, as the shared secret flows (collect, needs_secrets) see it. */
-export function azureEnvironmentSecretStore(context: Pick<AzureEngineContext, 'tokens' | 'vault' | 'environmentName'>): AzureKeyVaultSecretStore {
-  return azureKeyVaultSecretStore(context.tokens, context.vault.uri, (key) => azureVaultSecretName(context.environmentName, key));
+export function azureEnvironmentSecretStore(context: Pick<AzureEngineContext, 'tokens' | 'vault' | 'environmentName'>) {
+  const name = (key: string) => azureVaultSecretName(context.environmentName, key);
+  return withRuntimeInspection(azureKeyVaultSecretStore(context.tokens, context.vault.uri, name),
+    key => context.vault.id + '/secrets/' + name(key));
 }
 
 export async function azureSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
@@ -732,6 +733,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const store = azureEnvironmentSecretStore(context);
   const keys = azureEnvironmentSecretKeys(spec, environmentName, importedOf(context.environment));
   const secrets = await planEngineSecrets({
+    recaptcha: spec.environments[environmentName]?.recaptcha,
     environmentName, generated: keys.generated, outside: keys.outside, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => store.observe(key),
     action: (key, stored) => ({

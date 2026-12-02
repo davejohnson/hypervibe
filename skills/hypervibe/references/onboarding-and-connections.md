@@ -119,10 +119,76 @@ If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
 
+## Google reCAPTCHA for a website
+
+Use this flow when the app needs a website SCORE key and the legacy secret for
+an existing third-party integration. Google owns the key even if another cloud
+hosts the app. Keep its control-plane identity out of runtime. Ask which Google
+project and environment should own the key if the repository does not identify
+them. An existing verified Cloud Run connection for this repository and the
+same Google project can also supply access.
+
+1. In `hv_spec`, declare both runtime slots under project `secrets` with
+   `ownership: "delegated"`, their principal and the selected environment.
+   Choose names dedicated to reCAPTCHA. Database, cache and Azure worker login
+   names stay reserved even after the corresponding resource leaves the spec.
+   Set that environment’s `recaptcha` declaration, for example:
+
+   ```json
+   {
+     "googleProjectId": "my-app-staging",
+     "allowedDomains": ["staging.example.com"],
+     "siteKeySlot": "RECAPTCHA_SITE_KEY",
+     "legacySecretSlot": "RECAPTCHA_SECRET_KEY"
+   }
+   ```
+
+   If the app already uses a Google key, include its exact public resource name
+   as `existingKey` in the form `projects/PROJECT_ID/keys/SITE_KEY`. The numeric
+   project number from Google’s canonical resource name also works. Use a
+   separate key per app environment. Google allows all subdomains of each named
+   hostname. A hostname change replaces the complete allowlist.
+2. To connect Google for key management, run
+   `hv_connections action="add" provider="google-recaptcha" project="<app>" environment="<environment>"`.
+   It uses the Google Application Default Credentials already available on this
+   computer. To select an existing service account from the declared Google
+   project, include `credentialsRef="file:/absolute/private/service-account.json"`.
+   Hypervibe binds this connection to the repository and declared Google
+   project. Verification reads the active project and lists its keys. Give the
+   operator `resourcemanager.projects.get` and `recaptchaenterprise.keys.list`
+   for verification, then the key permissions for the requested operations
+   (get, create, update, or retrieve the legacy secret). Using local ADC also
+   requires `serviceusage.services.use` on the selected quota project. The app
+   can run on any supported host. [Google key permissions](https://docs.cloud.google.com/recaptcha/docs/access-control)
+3. Run `hv_plan scope="recaptcha"` for the selected environment. Review the
+   Google project and action. Apply only after approval. Adoption first records
+   the existing key in private state. Plan again to review its ownership label
+   and domain changes. Continue until the plan verifies the key with no changes.
+4. Run `hv_plan scope="recaptcha-install"`. Approval permits the private read
+   of this exact key and its legacy secret to prepare installation. The apply
+   receipt either confirms matching values or identifies a destination plan.
+   Review that plan and approve its slot changes separately with `hv_apply`.
+   Activate the values through the app’s normal release workflow.
+5. The private installation path uses environment-wide delegated runtime
+   slots. Railway requires an existing managed-CI environment. Google Cloud,
+   AWS and Azure require a verifiable native runtime secret store. Missing
+   access or uncertain writes block. Re-plan the private installation after
+   resolving access to check which slots still differ. Keep the original
+   private Hypervibe state for subsequent key updates. Removing the declaration
+   retains the Google key. Deletion and rotation are outside this workflow.
+
+The existing Google project must have the reCAPTCHA Enterprise API enabled.
+Its connected identity needs project read, key read, and permission for each
+requested operation: key listing/creation for a new key, update for domain and
+owner-label changes, and `recaptchaenterprise.keys.retrievelegacysecretkey` for
+private installation. This workflow does not grant IAM roles or enable billing.
+Google can charge for assessment usage. [Google website keys](https://docs.cloud.google.com/recaptcha/docs/create-key-website)
+and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys/retrieveLegacySecretKey).
+
 ## API key and webhook services
 
 Most third-party services (for example Twilio, Slack, OpenAI, Anthropic,
-reCAPTCHA or an auth vendor) need no Hypervibe connection. Use this template:
+or an auth vendor) need no Hypervibe connection. Use this template:
 
 1. Declare each key the app reads under project `secrets` as a delegated secret
    with the environments that need it, and `githubActions` only when a workflow

@@ -58,7 +58,7 @@ import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
 import { ENGINE_DATABASE_URL_KEY, engineSecretKeys, type InfrastructurePlanResult } from './infrastructure-engine.js';
-import { engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, presentBuildTokenKey, type EngineSecretStore } from './engine-secrets.js';
+import { withRuntimeInspection, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, presentBuildTokenKey, type EngineSecretStore } from './engine-secrets.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 
 /**
@@ -427,7 +427,7 @@ export async function awsSecretStore(ctx: CommandContext, project: Project, envi
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return context;
   const access = awsAccess(context);
-  return {
+  return withRuntimeInspection({
     name: 'AWS Parameter Store',
     observe: async (key) => parameterExists(access, `${context.parameterPath}${key}`),
     read: async (key) => readParameter(access, `${context.parameterPath}${key}`),
@@ -439,7 +439,7 @@ export async function awsSecretStore(ctx: CommandContext, project: Project, envi
         return `Parameter Store did not accept ${key} (${error instanceof Error ? error.name : 'error'}).`;
       }
     },
-  };
+  }, key => `arn:aws:ssm:${context.connection.region}:${context.connection.accountId}:parameter${context.parameterPath}${key}`);
 }
 
 /** A saved tenant remains a member even if its database declaration was removed from Git. */
@@ -688,6 +688,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   // Outside keys (declared in the spec or copied by a migration) must have a value; Hypervibe never invents them.
   const imported = engineOutsideKeys(spec, environmentName, (context.environment.platformBindings as { engine?: { importedSecrets?: string[] } }).engine?.importedSecrets);
   const secrets = await planEngineSecrets({
+    recaptcha: spec.environments[environmentName]?.recaptcha,
     environmentName, generated, outside: imported, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => parameterExists(access, `${context.parameterPath}${key}`),
     action: (key, stored) => {

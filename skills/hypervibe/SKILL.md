@@ -121,6 +121,11 @@ such keys in the spec's `secrets` (ownership not `hypervibe`); never ask for
 their values in chat. `hv_secrets action="collect" env=<env>` opens the same page
 for any missing key, on GCP or AWS. Call `hv_launch` again after `pending`.
 
+For a declared website reCAPTCHA key, use the private Google issuer flow.
+Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
+with `hv_plan scope="recaptcha-install"`. The approved private read returns the
+destination plan for separate approval. See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
+
 When the user needs a secret Hypervibe generated (for example to give another
 app access), use `hv_secrets action="reveal" env=<env> key=<KEY>`. It opens a
 local page where they copy it; the value is never returned to you, so do not
