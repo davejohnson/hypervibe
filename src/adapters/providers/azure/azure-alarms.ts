@@ -1,7 +1,7 @@
 import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from './azure-ops.client.js';
 import type { AlarmReading } from '../../../domain/services/alarm-report.js';
 
-type Rule = { id: string; name: string; description?: string; kind: 'metric' | 'query' };
+type Rule = { id: string; name: string; description?: string; kind: 'metric' | 'query'; shared: boolean };
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /**
@@ -9,8 +9,10 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
  * puts on them, so another environment's rules in the same resource group are never read as this one's.
  * A metric alarm reports its own state. A log alarm has no state of its own: it is firing while Azure holds an
  * alert it raised that has not resolved (shapes observed live on 2026-12-01).
+ * With `sharedLabel`, the project's shared alarms (the shared database server's storage) are returned as well, apart
+ * from the environment's own: they carry the shared tag and no environment tag.
  */
-export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subscriptionId: string; resourceGroup: string; environmentId: string }): Promise<AlarmReading[]> {
+export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subscriptionId: string; resourceGroup: string; environmentId: string; sharedLabel?: string }): Promise<{ own: AlarmReading[]; shared: AlarmReading[] }> {
   const group = `/subscriptions/${scope.subscriptionId}/resourceGroups/${scope.resourceGroup}`;
   const get = async (path: string) => {
     const response = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', ARM + path);
@@ -24,8 +26,11 @@ export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subsc
       for (const item of Array.isArray(body.value) ? body.value : []) {
         const rule = record(item), tags = record(rule.tags), properties = record(rule.properties);
         if (typeof rule.id !== 'string' || typeof rule.name !== 'string' || !rule.id.toLowerCase().startsWith(group.toLowerCase() + '/')) continue;
-        if (tags['managed-by'] !== 'hypervibe' || String(tags['hv-environment']).toLowerCase() !== scope.environmentId.toLowerCase() || properties.enabled !== true) continue;
-        rules.push({ id: rule.id, name: rule.name, kind, ...(typeof properties.description === 'string' ? { description: properties.description } : {}) });
+        if (tags['managed-by'] !== 'hypervibe' || properties.enabled !== true) continue;
+        const own = String(tags['hv-environment']).toLowerCase() === scope.environmentId.toLowerCase();
+        const shared = !own && scope.sharedLabel !== undefined && tags['hv-environment'] === undefined && tags['hv-shared'] === scope.sharedLabel;
+        if (!own && !shared) continue;
+        rules.push({ id: rule.id, name: rule.name, kind, shared, ...(typeof properties.description === 'string' ? { description: properties.description } : {}) });
       }
       next = typeof body.nextLink === 'string' && body.nextLink.startsWith(ARM + '/') ? body.nextLink.slice(ARM.length) : undefined;
     }
@@ -44,7 +49,7 @@ export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subsc
     const key = essentials.alertRule.toLowerCase(), started = typeof essentials.startDateTime === 'string' ? essentials.startDateTime : undefined;
     if (!open.has(key) || (started && (!open.get(key) || started < open.get(key)!))) open.set(key, started);
   }
-  return Promise.all(rules.map(async (rule): Promise<AlarmReading> => {
+  const readings = await Promise.all(rules.map(async (rule): Promise<AlarmReading> => {
     const about = rule.description ? { about: rule.description } : {};
     if (rule.kind === 'query') {
       const since = open.get(rule.id.toLowerCase());
@@ -57,4 +62,5 @@ export async function readAzureAlarms(tokens: AzureTokenProvider, scope: { subsc
     const state = unhealthy.length ? 'firing' : statuses.length && statuses.every(status => status.status === 'Healthy') ? 'ok' : 'no-data';
     return { name: rule.name, state, ...(since ? { since } : {}), ...about };
   }));
+  return { own: readings.filter((_, index) => !rules[index]!.shared), shared: readings.filter((_, index) => rules[index]!.shared) };
 }

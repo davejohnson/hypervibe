@@ -142,6 +142,25 @@ it('creates service alarms from the alarms setting alone, with no GitHub identit
   expect(getGitHubAdapter).not.toHaveBeenCalled();
 });
 
+// Seen live on 2026-12-01: an environment watched by the GitHub observer had alert policies, but hv_status could not
+// read their state because only the alarms-only path gave the deployment identity read access.
+it('lets the deployment identity read alarms when the GitHub observer is used, and takes that access away on opt-out', async () => {
+  const owner = { ...project, policies: { cloudPreparation: { cloudrun: { provider: 'cloudrun', version: 'gcp-cloudrun-v2', preparedAt: '2026-12-01T00:00:00.000Z',
+    gcpProjectId: 'hv-test-project', deployServiceAccountEmail: 'hypervibe-deploy@hv-test-project.iam.gserviceaccount.com' } } } } as typeof project;
+  const go = (enabled: boolean) => ensureGcpRuntimeObserver(context, { project: owner, spec: spec(enabled), environmentName: 'dev', approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' });
+  await go(true);
+  const input = setup.mock.lastCall![0];
+  const graph = JSON.stringify(input.contribution.configuration.files);
+  expect(graph).toContain('google_iam_workload_identity_pool');
+  expect(graph).toContain('"role":"roles/monitoring.viewer"');
+  expect(graph).toContain('serviceAccount:hypervibe-deploy@hv-test-project.iam.gserviceaccount.com');
+  expect(input.runtimeObservationAccess!.join(' ')).toContain('roles/monitoring.viewer, read-only');
+  await go(false);
+  const removed = setup.mock.lastCall![0];
+  expect(JSON.stringify(removed.contribution.configuration.files)).not.toContain('roles/monitoring.viewer');
+  expect(removed.runtimeObservationAccess!.join(' ')).toContain('Remove the read-only Cloud Monitoring access');
+});
+
 it('retires only its former alert and grant addresses, updates replacement filters, and disables the collector after the last workload', async () => {
   await run(true, true);
   const former = scope.runtimeObserver as GoogleObserver;

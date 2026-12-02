@@ -33,7 +33,7 @@ it('reads each of the environment\'s alarms and says which are firing', async ()
       { properties: { essentials: { alertRule: `${group}/providers/Microsoft.Insights/scheduledQueryRules/another`, monitorCondition: 'Fired' } } }] },
   };
   const calls: string[] = [];
-  const read = await readAzureAlarms(tokens(routes, calls), { subscriptionId, resourceGroup, environmentId });
+  const read = (await readAzureAlarms(tokens(routes, calls), { subscriptionId, resourceGroup, environmentId })).own;
   expect(read).toEqual([
     { name: 'hv-app-live-web-request-timeouts', state: 'ok', about: 'About hv-app-live-web-request-timeouts' },
     { name: 'hv-app-live-worker-restarts', state: 'firing', since: '2026-12-01T18:43:34.6942509Z', about: 'About hv-app-live-worker-restarts' },
@@ -47,10 +47,27 @@ it('reads each of the environment\'s alarms and says which are firing', async ()
 it('reports a log alarm as quiet only when Azure holds no unresolved alert for it', async () => {
   const read = await readAzureAlarms(tokens({ [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [] }, [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [queryRule] },
     [`${group}/providers/Microsoft.AlertsManagement/alerts`]: { value: [{ properties: { essentials: { alertRule: queryRule.id, monitorCondition: 'Resolved' } } }] } }), { subscriptionId, resourceGroup, environmentId });
-  expect(read).toEqual([{ name: 'hv-app-live-application-errors', state: 'ok' }]);
+  expect(read).toEqual({ own: [{ name: 'hv-app-live-application-errors', state: 'ok' }], shared: [] });
 });
 
 it('fails the read, and never reports quiet, when Azure does not answer', async () => {
   await expect(readAzureAlarms(tokens({ [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [metric('hv-app-live-web-request-timeouts')] },
     [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [] } }), { subscriptionId, resourceGroup, environmentId })).rejects.toThrow('Azure alarm read failed');
+});
+
+// Seen live on 2026-12-01: the storage alarm of the project's shared database server carries the shared tag and no
+// environment tag, so hv_status left it out for every environment that depends on that server.
+it('reads the shared database server\'s alarm only when asked for the project\'s shared label', async () => {
+  const shared = metric('hv-app-shared-postgres-storage', { tags: { 'managed-by': 'hypervibe', 'hv-shared': 'testing' } });
+  const routes = {
+    [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [metric('hv-app-live-web-request-timeouts'), shared, metric('other-project', { tags: { 'managed-by': 'hypervibe', 'hv-shared': 'other' } })] },
+    [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [] },
+    [`${group}/providers/Microsoft.Insights/metricAlerts/hv-app-live-web-request-timeouts/status`]: status('Healthy'),
+    [`${group}/providers/Microsoft.Insights/metricAlerts/hv-app-shared-postgres-storage/status`]: status('Unhealthy'),
+  };
+  expect(await readAzureAlarms(tokens(routes), { subscriptionId, resourceGroup, environmentId, sharedLabel: 'testing' })).toEqual({
+    own: [{ name: 'hv-app-live-web-request-timeouts', state: 'ok', about: 'About hv-app-live-web-request-timeouts' }],
+    shared: [{ name: 'hv-app-shared-postgres-storage', state: 'firing', since: '2026-12-01T18:43:34.6942509Z', about: 'About hv-app-shared-postgres-storage' }],
+  });
+  expect((await readAzureAlarms(tokens(routes), { subscriptionId, resourceGroup, environmentId })).shared).toEqual([]);
 });
