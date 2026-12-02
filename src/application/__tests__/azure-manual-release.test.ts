@@ -18,6 +18,7 @@ import { registerHvDeployTools } from '../../tools/hv-deploy.tools.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { createCommandContext } from '../context.js';
 import * as azure from '../infrastructure-engine-azure.js';
+import * as localRepository from '../local-repository.js';
 import { prepareAzureRollback, releaseAzureEngineServices } from '../infrastructure-engine-azure-release.js';
 
 let directory: string;
@@ -494,4 +495,42 @@ it('does not advance the environment image after releasing only the desired serv
   commit('new web version');
   expect(await f.run()).toMatchObject({ status: 'released' });
   expect(f.binding()).toMatchObject({ image: a, verifiedWebReleases: { web: { image: b } } });
+});
+
+// Same gap as the one observed live on AWS on 2026-12-01: a service added by a plan was created from the image of
+// the last release, so it could not start when its code was newer than that release.
+it('builds the checked-out commit for a service the plan creates, and leaves the release record alone', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { azure: { kind: 'opentofu', image: a, imageCommit: f.original, imageEvidence: 'release' } });
+  const checkout = vi.spyOn(localRepository, 'localRepositoryFor').mockReturnValue(directory);
+
+  // The checkout is the released commit: nothing to build.
+  const same = await f.plan();
+  if ('blocked' in same.result) throw new Error(same.result.blocked.join(' '));
+  expect(same.initialImage).toBe(a);
+  expect(same.result.actions.some(action => action.id === 'build:image')).toBe(false);
+
+  const head = commit('adds the service');
+  const planned = await f.plan();
+  if ('blocked' in planned.result) throw new Error(planned.result.blocked.join(' '));
+  expect(planned.initialImage).toMatch(new RegExp('\\.azurecr\\.io/app:' + head + '$'));
+  const build = planned.result.actions.find(action => action.id === 'build:image')!;
+  expect(build).toMatchObject({ reason: expect.stringContaining('web'), metadata: { commitSha: head, newWorkloads: ['web'] } });
+  expect(planned.result.actions.find(action => action.id === 'service:web')!.dependsOn).toContain('build:image');
+  expect(planned.result.warnings.join(' ')).not.toMatch(/image already released/);
+
+  const context = await azure.resolveAzureEngineContext(f.ctx, f.project, 'testing');
+  if ('blocked' in context) throw new Error(context.blocked);
+  const built = await azure.runAzureAction(f.ctx, context, build, { project: f.project, spec: f.spec }, { buildImage: async () => ({ image: b }) });
+  expect(built).toMatchObject({ success: true, data: { imageUri: b } });
+  expect(f.binding()).toMatchObject({ image: a, imageCommit: f.original, imageEvidence: 'release' });
+
+  // A service that already exists is not rebuilt, and without a checkout the plan says what the new one starts from.
+  expect((await f.plan('noop')).result).not.toHaveProperty('blocked');
+  expect(((await f.plan('noop')).result as { actions: Array<{ id: string }> }).actions.some(action => action.id === 'build:image')).toBe(false);
+  checkout.mockReturnValue(undefined);
+  const noCheckout = await f.plan();
+  if ('blocked' in noCheckout.result) throw new Error(noCheckout.result.blocked.join(' '));
+  expect(noCheckout.initialImage).toBe(a);
+  expect(noCheckout.result.warnings.join(' ')).toMatch(/web is new and starts from the image already released/);
 });
