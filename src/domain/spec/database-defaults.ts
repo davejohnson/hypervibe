@@ -21,9 +21,13 @@ export function boundDatabasePlacement(cloud: string, binding?: DatabaseBinding)
   return undefined;
 }
 
+export function requestedDatabasePlacement(database?: EnvironmentSpec['database']) {
+  return database?.placement ?? (database?.server ? 'dedicated' : undefined);
+}
+
 /** Bindings identify the resource we own across retries, including projects created before placement was recorded. */
 export function effectiveDatabasePlacement(env: Pick<EnvironmentSpec, 'hosting' | 'database'>, binding?: DatabaseBinding) {
-  return boundDatabasePlacement(env.hosting.provider, binding) ?? env.database?.placement ?? 'app';
+  return boundDatabasePlacement(env.hosting.provider, binding) ?? requestedDatabasePlacement(env.database) ?? 'app';
 }
 
 type Servers = NonNullable<ProjectSpec['databaseServers']>;

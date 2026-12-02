@@ -322,26 +322,35 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
-  it.each([true, false])('records the first shared Aurora server alongside a retained dedicated cluster (legacy database declared: %s)', async declared => {
+  it.each([
+    { cloud: 'aws', declared: true }, { cloud: 'aws', declared: false }, { cloud: 'azure', declared: true },
+  ] as const)('requires an explicit second server beside a retained $cloud dedicated database (declared: $declared)', async ({ cloud, declared }) => {
     const t = await makeClient();
-    const name = 'first-shared-aurora';
-    const hosting = { provider: 'aws' };
+    const name = 'retained-dedicated-database';
+    const hosting = { provider: cloud };
+    const server = cloud === 'aws' ? { minCapacity: 1, maxCapacity: 8 } : { skuName: 'B_Standard_B2ms', storageMb: 65536 };
     try {
-      const project = new ProjectRepository().create({ name, defaultPlatform: 'aws' });
+      const project = new ProjectRepository().create({ name, defaultPlatform: cloud });
       new SpecStore().replace(project, { version: 1, project: name, environments: {
-        legacy: { hosting, ...(declared ? { database: { version: 16 } } : {}) },
+        production: { hosting, ...(declared ? { database: { version: 16 } } : {}) },
       } });
-      new EnvironmentRepository().create({ projectId: project.id, name: 'legacy', platformBindings: {
-        aws: { kind: 'opentofu', databaseLoginAt: '2026-10-01T00:00:00Z' },
+      new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: {
+        [cloud]: { kind: 'opentofu', databaseLoginAt: '2026-10-01T00:00:00Z', ...(cloud === 'azure' && { databasePlacement: 'dedicated' }) },
       } });
-      const write = await t.call('hv_spec', { project: name, spec: { environments: {
-        preview: { hosting, database: {} },
-      } } });
-      expect(write.ok, JSON.stringify(write)).toBe(true);
-      const saved = (await t.call('hv_spec', { project: name })).data.spec;
-      expect(saved.databaseServers?.aws).toEqual({ minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false });
-      expect(saved.environments.preview.database).toMatchObject({ placement: 'app', version: 17 });
-      if (declared) expect(saved.environments.legacy.database).toEqual({ provider: 'rds', engine: 'postgres', version: 16 });
+      const saved = async () => (await t.call('hv_spec', { project: name })).data.spec;
+      const original = await saved();
+      const add = (database: Record<string, unknown>) => t.call('hv_spec', { project: name, spec: { environments: { staging: { hosting, database } } } });
+      const implicit = await add({});
+      expect(implicit.ok).toBe(false);
+      expect(implicit.error.message).toContain('production has a dedicated PostgreSQL server');
+      expect(await saved()).toEqual(original);
+      const separate = await add({ placement: 'app' });
+      expect(separate.ok, JSON.stringify(separate)).toBe(true);
+      expect((await saved()).environments.staging.database).toMatchObject({ placement: 'app', version: 17 });
+      const extra = await t.call('hv_spec', { project: name, spec: { environments: { isolated: { hosting, database: { server } } } } });
+      expect(extra.ok, JSON.stringify(extra)).toBe(true);
+      expect((await saved()).environments.isolated.database).toMatchObject({ placement: 'dedicated', server });
+      expect((await saved()).environments.production).toEqual(original.environments.production);
     } finally { await t.close(); }
   });
 
@@ -573,10 +582,10 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
-  it('records the first site as primary and keeps a later test environment separate', async () => {
+  it.each(['aws', 'azure'])('records the first %s site as primary and shares its server with a later environment', async cloud => {
     const t = await makeClient();
     const project = 'purpose-defaults';
-    const app = { hosting: { provider: 'aws' }, database: {}, services: { web: {} } };
+    const app = { hosting: { provider: cloud }, database: {}, services: { web: {} } };
     try {
       const site = await t.call('hv_spec', { project, spec: { environments: { sandbox: app } } });
       expect(site.ok, JSON.stringify(site)).toBe(true);
@@ -584,7 +593,7 @@ describe('hv_spec', () => {
       expect(extra.ok, JSON.stringify(extra)).toBe(true);
       const saved = (await t.call('hv_spec', { project })).data.spec;
       expect(saved.primaryEnvironment).toBe('sandbox');
-      expect(saved.environments.sandbox).toMatchObject({ production: true, database: { placement: 'dedicated', server: { minCapacity: 0.5 } } });
+      expect(saved.environments.sandbox).toMatchObject({ production: true, database: { placement: 'app', version: 17 } });
       expect(saved.environments.production).toMatchObject({ production: false, database: { placement: 'app' } });
     } finally { await t.close(); }
   });

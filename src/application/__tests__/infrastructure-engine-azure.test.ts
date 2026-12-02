@@ -53,7 +53,7 @@ describe('Azure engine planning', () => {
   });
 
   it('gives each dedicated database its own private server while keeping one project DNS zone', () => {
-    const desired = spec({ live: testing({ database: { placement: 'dedicated', version: 16, server: { skuName: 'GP_Standard_D2s_v3', storageMb: 65536 } } }), mirror: testing({ database: { placement: 'dedicated', version: 17 } }) });
+    const desired = spec({ live: testing({ database: { version: 16, server: { skuName: 'GP_Standard_D2s_v3', storageMb: 65536 } } }), mirror: testing({ database: { placement: 'dedicated', version: 17 } }) });
     const servers = new Set<string>();
     for (const name of ['live', 'mirror']) {
       const layout = azureEngineLayout(project, name, name, connection);
