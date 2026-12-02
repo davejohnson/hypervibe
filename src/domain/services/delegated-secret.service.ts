@@ -41,6 +41,15 @@ export interface DelegatedSecretInputRequirement {
   reason: string;
 }
 
+/**
+ * True when the secret is asked for because nothing is live for it. False when a value is live that
+ * Hypervibe did not put there (set on the provider directly, or changed since it was accepted): that
+ * value belongs to whoever set it and must not be overwritten from a local file.
+ */
+export function delegatedSecretHasNoLiveValue(requirement: DelegatedSecretInputRequirement): boolean {
+  return / has not been supplied by | is missing from one or more services$/.test(requirement.reason);
+}
+
 export interface ManagedSecretBlocker {
   key: string;
   reason: string;

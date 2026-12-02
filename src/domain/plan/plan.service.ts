@@ -108,6 +108,7 @@ import {
   delegatedSecretInputsForEnvironment,
   managedSecretsForEnvironment,
   planDelegatedSecrets,
+  delegatedSecretHasNoLiveValue,
   type DelegatedSecretInputRequirement,
 } from '../services/delegated-secret.service.js';
 import { deriveHypervibeSecretValues } from '../services/hypervibe-secret-value.js';
@@ -2260,8 +2261,11 @@ export class PlanService {
     // A delegated secret nobody supplied inherits from the local env files: the environment's own file
     // first, then the shared .env. Only keys the plan would otherwise ask for are read, so a value that is
     // already live is never replaced by a local one.
-    if (!serviceFilter && options?.localSecretFiles?.length && delegatedSecrets.inputRequired.length > 0) {
-      const found = localSecretRefs(delegatedSecrets.inputRequired.map(({ key }) => key), options.localSecretFiles);
+    // A value someone put on the provider directly, or changed there since it was accepted, is theirs: a
+    // local file must not overwrite it. Only a secret with nothing live is filled from the files.
+    const nothingLive = delegatedSecrets.inputRequired.filter(delegatedSecretHasNoLiveValue);
+    if (!serviceFilter && options?.localSecretFiles?.length && nothingLive.length > 0) {
+      const found = localSecretRefs(nothingLive.map(({ key }) => key), options.localSecretFiles);
       try {
         for (const [key, ref] of Object.entries(found.refs)) {
           const value = await resolveSecretValueRef(ref, { projectId: project.id, environmentName });
