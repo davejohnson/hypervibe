@@ -71,3 +71,13 @@ it('reads the shared database server\'s alarm only when asked for the project\'s
   });
   expect((await readAzureAlarms(tokens(routes), { subscriptionId, resourceGroup, environmentId })).shared).toEqual([]);
 });
+
+// Seen live on 2026-12-02: an environment torn down the day before left an unresolved alert behind. Launched again,
+// its error alarm has the same ID and was reported as firing since before it existed.
+it('does not count an alert raised before the rule was created', async () => {
+  const reborn = { ...queryRule, systemData: { createdAt: '2026-12-02T05:50:00Z' } };
+  const routes = (startDateTime: string) => ({ [`${group}/providers/Microsoft.Insights/metricAlerts`]: { value: [] }, [`${group}/providers/Microsoft.Insights/scheduledQueryRules`]: { value: [reborn] },
+    [`${group}/providers/Microsoft.AlertsManagement/alerts`]: { value: [{ properties: { essentials: { alertRule: queryRule.id, monitorCondition: 'Fired', startDateTime } } }] } });
+  expect((await readAzureAlarms(tokens(routes('2026-12-01T18:49:18.265431Z')), { subscriptionId, resourceGroup, environmentId })).own).toEqual([{ name: queryRule.name, state: 'ok' }]);
+  expect((await readAzureAlarms(tokens(routes('2026-12-02T06:10:00Z')), { subscriptionId, resourceGroup, environmentId })).own).toEqual([{ name: queryRule.name, state: 'firing', since: '2026-12-02T06:10:00Z' }]);
+});

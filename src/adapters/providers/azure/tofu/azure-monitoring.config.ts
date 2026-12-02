@@ -126,6 +126,8 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
   // The error alert reads the environment's own log workspace. It does not need the scheduled observer.
   const workspace = input.observation?.workspaceResourceId ?? input.monitoring?.workspaceResourceId;
   if (!workspace || !workloads.length) return;
+  // Seen live on 2026-12-01: on a first launch the shared app environment does not exist yet, and a plan that reads it fails.
+  if (input.monitoring?.logsEnvironmentPending) return;
   // The workspace is shared. Both environment and exact workload are required.
   const names = (kind: string) => workloads.filter(w => w.type === kind).map(w => "'" + w.resourceName + "'").join(', ');
   const apps = names('azurerm_container_app');

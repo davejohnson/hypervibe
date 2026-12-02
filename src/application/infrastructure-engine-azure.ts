@@ -422,7 +422,7 @@ function azureDatabaseTarget(environment: EnvironmentSpec, context: Pick<AzureEn
  * `images` names a different one for single services. Azure ignores it for a workload that already exists.
  */
 export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<AzureEngineContext, 'observerRepository' | 'connection' | 'prefix' | 'shared' | 'vault'> & Partial<Pick<AzureEngineContext, 'legacyNames'>> & { environment: Pick<Environment, 'id'> & Partial<Pick<Environment, 'platformBindings'>> },
-  extra: { secretKeys: string[]; image?: string; images?: Record<string, string> }): AzureEngineInput {
+  extra: { secretKeys: string[]; image?: string; images?: Record<string, string>; logsEnvironmentPending?: boolean }): AzureEngineInput {
   const environmentSpec = spec.environments[environmentName]!;
   const storageAccount = azureStorageAccountName({ subscriptionId: context.connection.subscriptionId, environmentId: context.environment.id, prefix: context.prefix });
   const services = extra.image ? Object.entries(environmentSpec.services).sort(([a], [b]) => a.localeCompare(b)) : [];
@@ -460,7 +460,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
-    ...(monitorsEnvironment(environmentSpec) ? { monitoring: { project: observation?.repository ?? spec.project, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}) } } : {}),
+    ...(monitorsEnvironment(environmentSpec) ? { monitoring: { project: observation?.repository ?? spec.project, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}), ...(extra.logsEnvironmentPending ? { logsEnvironmentPending: true } : {}) } } : {}),
     ...(observation && Object.keys(environmentSpec.services).length && context.observerRepository ? { observation: { ...observation, ...context.observerRepository, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs` } } : {}),
     ...(previousObserverServices ? { previousObserverServices } : {}),
     location: azureLocationFor(spec, environmentName, context.connection), prefix: context.prefix, environmentId: context.environment.id, environmentName,
@@ -805,7 +805,9 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
 
   // 4. Everything else, in the environment's own state.
   // An optional key without a value is left out, so no workload references a Key Vault secret that does not exist.
-  let input = buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all.filter((key) => !secrets.unset?.includes(key)), ...(image ? { image } : {}) });
+  // The error alarm reads the shared app environment, which a first launch only creates in this same apply.
+  const logsEnvironmentPending = monitorsEnvironment(environmentSpec) && workloads > 0 && sharedActions.some(action => action.id === 'shared:apps' && action.type === 'create');
+  let input = buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all.filter((key) => !secrets.unset?.includes(key)), ...(image ? { image } : {}), logsEnvironmentPending });
   input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'azure');
   const retirementScope = { provider: 'azure' as const, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix };
   let planId = crypto.randomUUID();
@@ -831,7 +833,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const fresh = checkout && binding.imageCommit !== checkout.commitSha ? checkout : undefined;
   if (fresh) {
     const freshImage = `${buildRegistry.loginServer}/${AZURE_IMAGE_REPOSITORY}:${fresh.commitSha}`;
-    input = { ...buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all.filter((key) => !secrets.unset?.includes(key)), image: binding.image!,
+    input = { ...buildAzureEngineInput(spec, environmentName, context, { secretKeys: keys.all.filter((key) => !secrets.unset?.includes(key)), image: binding.image!, logsEnvironmentPending,
       images: Object.fromEntries(starting.map(name => [name, freshImage])) }), retireSpendWarning: input.retireSpendWarning, ...(input.adoptRoleAssignments ? { adoptRoleAssignments: input.adoptRoleAssignments } : {}) };
     planId = crypto.randomUUID();
     planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, retirementScope });
@@ -870,6 +872,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(Object.keys(input.secretServices ?? {}).length ? [`Limited secrets (${Object.entries(input.secretServices!).map(([key, services]) => `${key}: ${services.join(', ') || 'no service'}`).join('; ')}): each named service runs as its own identity, and the shared runtime identity is given no role on them. Hypervibe checked the shared identity's built-in role assignments in Azure and found none that reaches them; custom roles and roles held through a group are not checked. A value that other services held before this apply stays known to them; rotate it afterwards.`] : []),
     ...newWorkloadImageNote(actions, Object.keys(environmentSpec.services), { released: Boolean(binding.image),
       fromThisCommit: Boolean(fresh) || (binding.imageCommit !== undefined && binding.imageCommit === (await localCommit(project))?.commitSha) }),
+    ...(logsEnvironmentPending ? ['The alarm for errors in the logs is created by the next plan: it reads the shared app environment, which this apply creates. Run hv_plan and hv_apply once more after this apply.'] : []),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   const recorded = recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
