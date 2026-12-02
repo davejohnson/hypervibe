@@ -44,6 +44,10 @@ export const GitHubCredentialsSchema = z.object({
   login: z.string().min(1).optional(),
   username: z.string().min(1).optional(),
   packageReadToken: z.string().min(1).optional(),
+  // Set by the browser sign-in (src/application/github-sign-in.ts); apiToken is then renewed access, not a pasted key.
+  refreshToken: z.string().min(1).optional(),
+  accessExpiresAt: z.iso.datetime().optional(),
+  refreshExpiresAt: z.iso.datetime().optional(),
 }).strict();
 
 export type GitHubCredentials = z.infer<typeof GitHubCredentialsSchema>;
@@ -1357,6 +1361,8 @@ providerRegistry.register({
     credentials: {
       defaultScalarKey: 'apiToken',
       localEnvInputs: localConnectionRoleInputs('github'),
+      // Written only by the browser sign-in; never asked for or accepted in a form.
+      agentManagedKeys: ['refreshToken', 'accessExpiresAt', 'refreshExpiresAt'],
     },
   },
   factory: (credentials) => {

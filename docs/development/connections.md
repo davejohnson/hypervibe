@@ -191,6 +191,29 @@ switch environments, mutate services or rotate credentials; the operator perform
 those actions explicitly and then renews the verified Hypervibe connection.
 
 
+## GitHub browser sign-in
+
+`hv_connections provider="github" action="connect"` signs in through Hypervibe's GitHub App
+([hypervibe-auth](https://github.com/apps/hypervibe-auth)) with GitHub's device flow. The person enters a short code
+on github.com and chooses which repositories the app may use; nothing is created or pasted. Hypervibe holds no app
+secret.
+
+- One sign-in per computer, saved as the unscoped GitHub connection, so every project uses it. A pasted key saved
+  for one repository still takes precedence for that repository until it is removed.
+- GitHub's access lasts eight hours. Hypervibe renews it before a command when under an hour is left. Each renewal
+  token works once, so only the holder of the renewal lock (`github-renewal.lock` in the data directory) calls
+  GitHub, and the result is saved only if the stored access is still the one that was read.
+- A renewal GitHub rejects marks the connection failed, and the next `connect` starts a new sign-in. An unreachable
+  GitHub leaves the saved access unchanged. A process that dies between GitHub's answer and the save loses the
+  renewal token; the person signs in again.
+- A repository the person has not included answers as absent. `connect` reports that as "choose repositories" with
+  the app's install link, and keeps "could not check" separate.
+- The sign-in cannot read GitHub Packages; GitHub accepts only classic personal access tokens there.
+
+Verified live on 2026-12-01 with a test app: sign-in, renewal without a secret, repository selection, reading
+workflows, secret names and the billing usage report. Not yet verified: writes, organization-owned repositories.
+Tracking: [#991](https://github.com/davejohnson/hypervibe/issues/991).
+
 ## Credential roles during setup
 
 A GitHub management connection uses the explicitly selected repository PAT. Private image pulls use the separately assigned package-read role. Hypervibe suggests `HYPERVIBE_GITHUB_TOKEN` and `HYPERVIBE_GITHUB_PACKAGES_TOKEN` as reference names. Existing private references and explicitly mapped names still work, including an intentionally shared source mapped to both fields. A token with package permissions is assigned to the package role only when configured for that role. A build may receive a package credential as `NODE_AUTH_TOKEN`. GitHub itself issues the per-job `GITHUB_TOKEN`.

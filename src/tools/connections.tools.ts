@@ -172,7 +172,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       view: z.enum(['catalog', 'requirements']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter.'),
       role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken.'),
       provider: z.string().optional().describe(`Omit to list. Otherwise select a provider (available: ${providerNames.join(', ')}). action="remove" also accepts unregistered providers so stale connections can be deleted.`),
-      action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
+      action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For GitHub, "connect" is the recommended setup: it signs in through the browser with a short code (no token to create or paste), and the user chooses which repositories Hypervibe may use; call it again to wait for the approval. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
       credentials: z.record(z.string(), z.unknown()).optional().describe('action="add": provider-specific credentials object. Omit for providers supporting native CLI/default authentication. credentialsRef is recommended for explicit credentials, but raw credentials are accepted when intentional.'),
       credentialsRef: z.string().optional().describe('action="add": recommended credential reference resolved by Hypervibe. Supports env:NAME, dotenv:/absolute/path/.env#KEY, file:/absolute/path for token/JSON files, secret-manager refs like aws-secrets://name#key, or an already-pulled active Stripe Projects environment with stripe-projects://<environment>/<provider>/<service>. The resolved value may be a JSON credentials object or a scalar.'),
       credentialsKey: z.string().optional().describe('action="add": wraps a scalar credentialsRef value under this provider credential key, e.g. apiToken or accessToken. GitHub packageReadToken alone updates an existing verified exact-scope connection while preserving its primary API credential. Optional for common single-token providers.'),
@@ -399,9 +399,29 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandSuccess(step.result, { ...(step.hint ? { hint: step.hint } : {}),
           ...(step.ask ? { agentInstruction: { action: 'ask_user', message: step.ask } } : {}), next: ['hv_connections'] });
       }
+      if (requestedAction === 'connect' && provider === 'github') {
+        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const repository = scope?.trim() || (contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined) || undefined;
+        const { connectGitHub } = await import('../application/github-sign-in.js');
+        const result = await connectGitHub({ ...(repository ? { repository } : {}) });
+        if (result.status === 'failed') return commandError('PROVIDER_ERROR', result.message, { next: ['hv_connections'] });
+        if (result.status === 'waiting') return commandSuccess(result, {
+          hint: `Show the user the code ${result.userCode} and the link ${result.verificationUrl} (it should have opened in their browser). They enter the code and click Authorize. Then call action="connect" provider="github" again; it waits for the approval.`,
+          agentInstruction: { action: 'ask_user', message: `Ask the user to open ${result.verificationUrl}, enter the code ${result.userCode} and click Authorize.` },
+          next: ['hv_connections'],
+        });
+        const access = result.repositoryAccess;
+        if (access?.state === 'choose') return commandSuccess(result, {
+          hint: `GitHub is connected as ${result.login}, but Hypervibe has not been let into ${access.repository}. Give the user this link to choose repositories: ${access.chooseUrl} . Then call action="connect" provider="github" again to check.`,
+          agentInstruction: { action: 'ask_user', message: `Ask the user to open ${access.chooseUrl}, choose the account that owns ${access.repository}, and include that repository.` },
+          next: ['hv_connections'],
+        });
+        return commandSuccess(result, { ...(access?.state === 'unknown' ? { warnings: [`GitHub is connected, but access to ${access.repository} could not be checked just now.`] } : {}),
+          next: ['hv_launch', 'hv_plan'] });
+      }
       if (requestedAction === 'connect') {
         if (provider !== 'cloudflare' || !scope?.trim()) {
-          return commandError('VALIDATION', 'action="connect" currently supports provider="cloudflare" with scope set to the domain to manage.', { next: ['hv_connections'] });
+          return commandError('VALIDATION', 'action="connect" supports provider="github", or provider="cloudflare" with scope set to the domain to manage.', { next: ['hv_connections'] });
         }
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
