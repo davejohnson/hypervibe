@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { localSecretRefs } from '../domain/services/local-secret-refs.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
@@ -1055,11 +1056,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       } else if (result.inputRequired.length > 0) {
         hint = `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. If values are already available here, re-run hv_plan with secretRefs mapping each key to env:, dotenv:, file:, or a secret-manager reference. Otherwise confirm who supplies these inputs. Do not paste raw values into chat.`;
         if (envRoot) {
-          const existing = path.join(envRoot, `.env.${plannedEnvironment}`);
-          if (existsSync(existing)) {
-            const refs = Object.fromEntries(result.inputRequired.map(({ key }) => [key, `dotenv:${existing}#${key}`]));
-            hint += ` For values already in ${existing}, use secretRefs=${JSON.stringify(refs)}.`;
-          }
+          // Say which keys are ready to use and which slots are still empty. Every key used to be offered as
+          // ready whenever the environment's file existed, and an empty slot then failed the next plan.
+          const own = path.join(envRoot, `.env.${plannedEnvironment}`);
+          const keys = result.inputRequired.map(({ key }) => key);
+          const found = localSecretRefs(keys, [own, path.join(envRoot, '.env')]);
+          const refsFor = (wanted: string[], file?: string) => JSON.stringify(Object.fromEntries(
+            wanted.map((key) => [key, file ? `dotenv:${file}#${key}` : found.refs[key]])));
+          const ready = keys.filter((key) => found.refs[key] && !found.shared.includes(key));
+          const empty = keys.filter((key) => !ready.includes(key));
+          if (ready.length) hint += ` Values are already in ${own} for ${ready.join(', ')}: use secretRefs=${refsFor(ready)}.`;
+          if (empty.length && existsSync(own)) hint += ` ${own} has no value yet for ${empty.join(', ')}: once added there, use secretRefs=${refsFor(empty, own)}.`;
+          if (found.shared.length) hint += ` The shared .env does hold ${found.shared.join(', ')} (secretRefs=${refsFor(found.shared)}), but it may be a local-development value: ask the user whether it is right for "${plannedEnvironment}" before using it.`;
         }
         hint += hostedCredentialHint;
       } else if (pending.length === 0) {

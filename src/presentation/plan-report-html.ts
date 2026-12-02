@@ -55,6 +55,9 @@ function notice(label: string, messages: string[], className: string, detail?: {
   const link = detail ? ` <a href="#action-${detail.index}">${escape(detail.label)}</a>` : '';
   return messages.length ? `<div class="notice ${className}"><h3>${heading}</h3><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul>${link}</div>` : '';
 }
+function folded(label: string, messages: string[]) {
+  return messages.length ? `<details class="notice info"><summary>${escape(label)} (${messages.length})</summary><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul></details>` : '';
+}
 function node(group: MapGroup, accessCheck: boolean) {
   const provider = providerName(group.provider);
   const first = group.actions[0];
@@ -235,11 +238,11 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
   const lightTone = !accessCheck && lightToneFor(report);
   const rows = actions.map((action, index) =>
     actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone)).join('');
-  const { warnings, costs, next, detail } = groupPlanNotices(report);
+  const { warnings, costs, next, detail, background } = groupPlanNotices(report);
   const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
-    + notice('Database cost and protection', costs, 'info') + notice('What happens next', next, 'info', detail);
+    + notice('Database cost and protection', costs, 'info') + notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []);
   // One small line says where the plan acts, each place a link to its own console. On the local review page the heading
   // above already names the plan and when it was saved, so neither is repeated here; a saved report file has no such
   // heading and keeps both, in this same line.

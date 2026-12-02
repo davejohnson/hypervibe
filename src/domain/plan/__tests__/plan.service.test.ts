@@ -3067,6 +3067,10 @@ describe('PlanService.plan', () => {
     expect(plan.warnings).toContain(
       'Managed CI reconciliation is deferred until provider identity changes converge. Apply this binding stage, then re-run hv_plan.'
     );
+    // A reader of this step is told it is only the first one, and what the next plan holds.
+    expect(plan.warnings[0]).toBe('First step only: this plan only sets up the service "worker", the service "jobs" and the database "postgres". '
+      + 'The rest of "staging" cannot be planned until that exists. After this plan is applied, a second plan covers the service "web"; '
+      + 'it is shown for approval before anything in it is created.');
 
     const handler = vi.fn();
     const apply = await new ConvergeExecutor().execute({
