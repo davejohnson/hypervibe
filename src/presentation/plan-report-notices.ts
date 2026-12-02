@@ -1,14 +1,29 @@
 import { gcpInfrastructureNotes, railwayTransferIsolationNote, railwayTransferSetupNote } from '../domain/plan/gcp-infrastructure-notes.js';
+import { STAGED_PLAN_NOTE_PREFIX } from '../domain/plan/staged-plan-note.js';
 import { transferAccessCheckScope, transferFileAccessCheckScope, type PlanReport } from '../domain/plan/plan-report.js';
 
 // Recognize only the complete database summary recorded by the planner. If it
 // gains a new qualification, keep the full message visible as a warning.
 const databaseSummary = /^Database: (?:shared CPU|\d+ vCPU), \d+(?:\.\d+)? GB, about US\$\d+ a month plus storage\. New databases start with \d+ daily backups and \d+ days of point-in-time recovery; existing backup and recovery settings are preserved\. Deletion protection is (?:on|off)\.$/;
+// What a first-step plan reports only because the rest of the environment has not been created yet.
+const notYetCreated = [
+  /^Reusing \w+ project binding /,
+  /^Could not resolve \w+ environment for "/,
+  /^Database observation failed: /,
+  /^Database consumer [^:]+: Exact consumer identity and provider scope could not be verified\./,
+  /^Storage observation unavailable \(/,
+  /^Service-volume attachment observation is incomplete/,
+  /^Observation was partial; some diffs may be incomplete\.$/,
+  /^Managed CI reconciliation is deferred until provider identity changes converge\./,
+  /^(?:Child infrastructure|Volume creation) and application deployment are deferred until /,
+  /^Applied deployment-contract sync is deferred until /,
+];
 const setupKinds = new Set(['database', 'cache', 'service', 'secret', 'storage']);
 // Archived setup reports saved this exact explanation as a warning.
 const legacyTransferWarning = 'Hypervibe will leave this secret empty. Before adding credentials, verify that the app cannot read them through a project-wide or inherited grant. The data copy is a separate step.';
 
-export function groupPlanNotices(report: PlanReport) {
+export function groupPlanNotices(report: PlanReport): { warnings: string[]; costs: string[]; next: string[];
+  detail?: { index: number; label: string }; background?: string[] } {
   const warnings: string[] = [];
   const costs: string[] = [];
   const next: string[] = [];
@@ -36,7 +51,14 @@ export function groupPlanNotices(report: PlanReport) {
     return { warnings: report.warnings.filter(message => message !== legacyTransferWarning), costs, next: [railwayTransferSetupNote], detail };
   }
   if (report.scope !== 'infrastructure-engine' || !report.warnings.includes(gcpInfrastructureNotes.release)) {
-    return { warnings: report.warnings, costs, next };
+    const staged = report.warnings.find(message => message.startsWith(STAGED_PLAN_NOTE_PREFIX));
+    if (!staged) return { warnings: report.warnings, costs, next };
+    // The later parts do not exist yet, so Hypervibe could not look at them. In a first step that is
+    // expected, not a risk: those lines are kept, folded away. Anything unrecognised stays in view.
+    const rest = report.warnings.filter(message => message !== staged);
+    const background = rest.filter(message => notYetCreated.some(pattern => pattern.test(message)));
+    return { warnings: rest.filter(message => !background.includes(message)), costs,
+      next: [staged.slice(STAGED_PLAN_NOTE_PREFIX.length).replace(/^./, first => first.toUpperCase())], background };
   }
 
   const prerequisites: string[] = [];

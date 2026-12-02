@@ -1,4 +1,5 @@
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
+import { stagedPlanNote } from './staged-plan-note.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { planServiceInstances } from '../services/service-instance.service.js';
@@ -3045,6 +3046,7 @@ export class PlanService {
     let backupProvisioningStageActive = false;
     let backupReadinessStageActive = false;
     let ciCredentialsStageActive = false;
+    let stagedLaterActions: PlanAction[] = [];
     if (checkpointStageActive) {
       // A recovery checkpoint acts only on an already-bound database. It must
       // precede workflow publication and unrelated reconciliation, and must
@@ -3065,6 +3067,7 @@ export class PlanService {
       const retained = new Set(
         closure.filter(isManagedCiBindingAction).map((action) => action.id)
       );
+      stagedLaterActions = actions.filter((action) => !retained.has(action.id));
       actions = closure
         .filter((action) => retained.has(action.id))
         .map((action) => ({
@@ -3309,6 +3312,20 @@ export class PlanService {
       ...(planInputRequired.length > 0 ? { inputRequired: planInputRequired } : {}),
       ...(planOverrides ? { overrides: planOverrides } : {}),
     };
+    if (ciBindingStageActive) {
+      // This step asks for none of the later plan's secret values, so it must not say they are needed before apply.
+      const neededNow = new Set(planInputRequired.map((requirement) => requirement.key));
+      const laterInputs = delegatedSecrets.inputRequired.filter((requirement) => !neededNow.has(requirement.key));
+      const laterWarnings = new Set(delegatedSecrets.warnings.filter((warning) =>
+        laterInputs.some((requirement) => warning.startsWith(`${requirement.reason}.`))));
+      const note = stagedPlanNote({
+        environmentName,
+        inThisPlan: actions,
+        later: stagedLaterActions,
+        laterSecretInputs: laterInputs.map((requirement) => requirement.key),
+      });
+      if (note) document.warnings = [note, ...(document.warnings ?? []).filter((warning) => !laterWarnings.has(warning))];
+    }
     document.warnings = [...(document.warnings ?? []), ...(backupPolicy?.warnings ?? []), ...databaseScopeBinding.warnings];
 
     // Plans for untracked environments can't reference an environment row;

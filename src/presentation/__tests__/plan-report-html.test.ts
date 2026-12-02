@@ -7,6 +7,7 @@ import { reviewDetail } from '../local-review.js';
 import { renderPlanReportHtml } from '../plan-report-html.js';
 import { gcpInfrastructureNotes } from '../../domain/plan/gcp-infrastructure-notes.js';
 import { buildReportMap } from '../plan-report-map.js';
+import { stagedPlanNote } from '../../domain/plan/staged-plan-note.js';
 
 const action = (id: string, name: string, extra: Partial<PlanReportAction> = {}): PlanReportAction => ({
   id, name, kind: 'project', provider: 'gcp', type: 'create', verified: true,
@@ -152,6 +153,25 @@ describe('standalone infrastructure plan report', () => {
     expect(html).toContain('title="1 step touches something that stores your data."');
     expect(html).not.toMatch(/class="(counts|stat|review-flags)[" ]/);
     expect(renderPlanReportHtml(report([action('key', 'key')]))).not.toContain('class="badge"');
+  });
+
+  it('explains a first-step plan and folds away what could not be checked only because the rest does not exist yet', () => {
+    const note = stagedPlanNote({ environmentName: 'staging', inThisPlan: [],
+      later: [{ id: 'service:web', type: 'create', resource: { kind: 'service', name: 'web', provider: 'railway' }, verified: true, reason: 'Create the service' }],
+      laterSecretInputs: ['API_KEY'] })!;
+    const risk = 'This environment declares no services; any previously created services will be deleted.';
+    const expected = ['Could not resolve Railway environment for "staging"', 'Observation was partial; some diffs may be incomplete.',
+      'Database observation failed: Railway database observation is unknown: Could not resolve Railway environment for "staging"'];
+    const html = renderPlanReportHtml(report([action('environment:staging', 'staging', { kind: 'environment', provider: 'railway' })], {
+      scope: 'managed-ci-bindings', warnings: [note, ...expected, risk],
+    }));
+    expect(html).toContain('<h3>What happens next</h3><ul><li>This plan only sets up the hosting identity.');
+    expect(html).toContain('a second plan covers the service &quot;web&quot;');
+    expect(html).toContain('Warnings (1)</h3><ul><li>' + risk + '</li>');
+    expect(html).toContain('<details class="notice info"><summary>Not checked yet, because this is the first step (3)</summary>');
+    expect(html).not.toContain('First step only');
+    // Without the note the same lines are ordinary warnings: an existing environment that cannot be read is a real problem.
+    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('Warnings (3)</h3>');
   });
 
   it('keeps real risks visible and leaves traffic changes in the scope of their plan', () => {
