@@ -8,6 +8,7 @@ import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { getDb, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import * as legacyApply from '../../adapters/db/legacy-apply-owner.js';
 import { probeActions, storeProbe, type ProbePlan } from '../../adapters/storage/transfer-access-probe.js';
 import { runPlanReportPath } from '../../adapters/storage/plan-report-files.js';
 import { engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
@@ -321,6 +322,46 @@ describe('hv_runs', () => {
     expect(noId.ok).toBe(false);
     expect(noId.error.code).toBe('VALIDATION');
     await t.close();
+  });
+
+  it('can close one confirmed interrupted legacy apply without replaying it or erasing its results', async () => {
+    const { project, environment } = await seedRuns();
+    const completedStep = { step: 'first', status: 'success', timestamp: '2020-01-01T00:00:00.000Z' };
+    const old = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000001';
+    getDb().prepare(`INSERT INTO runs (id,project_id,environment_id,type,status,plan,receipts,started_at,created_at)
+      VALUES (?, ?, ?, 'apply', 'running', ?, ?, ?, ?)`).run(old, project.id, environment.id, JSON.stringify({ planRunId: 'previous-plan' }),
+      JSON.stringify([completedStep]), completedStep.timestamp, completedStep.timestamp);
+    const client = await makeClient();
+    try {
+      const args = { action: 'mark-interrupted', runId: old, project: project.name, env: environment.name, confirmStopped: true };
+      for (const change of [{ confirmStopped: false }, { env: 'other' }, { project: undefined }]) {
+        expect((await client.call('hv_runs', { ...args, ...change })).ok).toBe(false);
+      }
+      const repository = new RunRepository();
+      expect(repository.findById(old)?.status).toBe('running');
+      // A process holding this same database now predates a newly started ownerless run.
+      getDb().prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(new Date().toISOString(), old);
+      expect((await client.call('hv_runs', args)).ok).toBe(false);
+      expect(repository.findById(old)?.status).toBe('running');
+      getDb().prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(completedStep.timestamp, old);
+      if (process.platform !== 'darwin') {
+        expect((await client.call('hv_runs', args)).ok).toBe(false);
+        vi.spyOn(legacyApply, 'legacyApplyOwnerIsGone').mockReturnValue(true);
+      }
+      const result = await client.call('hv_runs', args);
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, data: { run: { id: old, status: 'failed' } } });
+      const stopped = repository.findById(old)!;
+      expect(stopped.error).toContain('outcome is unknown');
+      expect(stopped.receipts).toEqual([completedStep]);
+      expect((await client.call('hv_runs', args)).ok).toBe(true);
+      expect(repository.findById(old)).toEqual(stopped);
+      const next = repository.reserveApply({ projectId: project.id, environmentId: environment.id, environmentName: environment.name,
+        planRunId: 'fresh-plan', specRevision: 2 });
+      expect(next.reserved).toBe(true);
+      if (!next.reserved) throw new Error('The legacy reservation was not released');
+      expect((await client.call('hv_runs', { ...args, runId: next.run.id })).ok).toBe(false);
+      expect(repository.findById(next.run.id)?.status).toBe('running');
+    } finally { await client.close(); }
   });
 
   it('warns instead of rejecting a harmless limit on one run lookup', async () => {

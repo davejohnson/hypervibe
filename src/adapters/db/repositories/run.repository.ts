@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { legacyApplyOwnerIsGone } from '../legacy-apply-owner.js';
 import { productionSource } from '../../../lib/production-source.js';
 import { randomUUID } from 'crypto';
 import { lstatSync } from 'node:fs';
@@ -270,6 +271,20 @@ export class RunRepository {
     const db = getDb();
     const row = db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     return row ? this.mapRow(row) : null;
+  }
+
+  /** Preserve receipts and the unknown outcome. Current and foreign owner records follow the normal reservation path. */
+  markLegacyApplyInterrupted(run: Run): Run | undefined {
+    if (run.type !== 'apply' || 'owner' in run.plan || !('planRunId' in run.plan) || typeof run.plan.planRunId !== 'string') return;
+    if (run.status === 'failed' && run.error === INTERRUPTED_APPLY) return run;
+    const db = getDb();
+    if (run.status !== 'running' || !run.startedAt || !legacyApplyOwnerIsGone(db.name, run.startedAt)) return;
+    db.prepare(`UPDATE runs SET status = 'failed', error = ?, completed_at = ?
+      WHERE id = ? AND project_id = ? AND environment_id = ? AND type = 'apply' AND status = 'running'
+      AND started_at = ? AND json_type(plan, '$.owner') IS NULL AND json_extract(plan, '$.planRunId') = ?`)
+      .run(INTERRUPTED_APPLY, new Date().toISOString(), run.id, run.projectId, run.environmentId, run.startedAt.toISOString(), run.plan.planRunId);
+    const current = this.findById(run.id);
+    if (current?.status === 'failed' && current.error === INTERRUPTED_APPLY) return current;
   }
 
   findByProjectId(projectId: string, limit = 50): Run[] {
