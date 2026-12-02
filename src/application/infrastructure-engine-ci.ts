@@ -38,6 +38,7 @@ export function previewCiReleaseAccess(gcpProjectId: string, repository: string,
     grants: [
       ...releases.map(scope => `${repository}/.github/workflows/hypervibe-release-${scope.environmentName}.yml on ${scope.branch}, environment ${scope.environmentName} (${scope.autoDeploy ? 'push or manual' : 'manual only'}), may use ${ciReleaseIdentity(gcpProjectId)}`),
       ...CI_RELEASE_PROJECT_ROLES.map((role) => `${ciReleaseIdentity(gcpProjectId)}: ${role}`),
+      `${ciReleaseIdentity(gcpProjectId)} may read a scheduled job's schedule and switch it on after releasing the job`,
       `${ciReleaseIdentity(gcpProjectId)} may deploy revisions that run as ${runtimeServiceAccountEmail}`,
     ],
   };
