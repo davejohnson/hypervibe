@@ -289,6 +289,33 @@ public extension EnvironmentSnapshot {
     }
 }
 
+public extension EnvironmentSnapshot {
+    /// What people look for first comes first: the app they open, then the
+    /// work behind it, then its data, then the plumbing.
+    var resourcesByImportance: [ResourceSummary] {
+        func rank(_ resource: ResourceSummary) -> Int {
+            switch resource.kind {
+            case .service:
+                switch resource.workloadKind {
+                case "worker": return 2
+                case "cron": return 3
+                // A private service still serves requests; it follows the public ones.
+                default: return resource.isPublic == false ? 1 : 0
+                }
+            case .ios: return 4
+            case .database: return 5
+            case .storage: return 6
+            case .queue: return 7
+            case .domain: return 8
+            case .ci: return 9
+            }
+        }
+        return resources.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .map(\.element)
+    }
+}
+
 /// Everything Hypervibe wants to do to one resource, said once.
 public struct WaitingChange: Equatable, Sendable {
     public let title: String

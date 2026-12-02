@@ -4,7 +4,6 @@ import SwiftUI
 
 struct ProjectDashboardView: View {
     @Environment(\.openWindow) private var openWindow
-    @State private var checkDetailsExpanded = false
     @State private var recentRunsExpanded = false
     /// Opens by itself when something still needs connecting.
     @State private var connectionsExpanded: Bool?
@@ -148,6 +147,14 @@ struct ProjectDashboardView: View {
                 }
             }
 
+            ForEach(honestyNotes(environment), id: \.self) { note in
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+
             if let refreshError {
                 Label(
                     "Couldn't refresh, so this is the last known status. \(refreshError)",
@@ -197,6 +204,23 @@ struct ProjectDashboardView: View {
             facts.append("Deployed \(when.formatted(.relative(presentation: .named)))")
         }
         return facts
+    }
+
+    /// Limits on what was checked. Shown only when they apply, so the headline
+    /// is never read as saying more than Hypervibe saw.
+    private func honestyNotes(_ environment: EnvironmentSnapshot) -> [String] {
+        guard let observation = environment.observation else { return [] }
+        var notes: [String] = []
+        if observation.engine == "opentofu" {
+            notes.append("Cloud settings aren't compared from here. Ask chat to check for pending changes.")
+        }
+        if let facts = observation.partialEvidence, !facts.isEmpty {
+            notes.append("Partly checked: " + facts.joined(separator: " "))
+        }
+        if observation.unmanagedCount > 0 {
+            notes.append("\(observation.unmanagedCount) found in your cloud account that Hypervibe didn't set up.")
+        }
+        return notes
     }
 
     /// The app could not reach Hypervibe, so nothing on screen is current.
@@ -383,7 +407,7 @@ struct ProjectDashboardView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            ForEach(environment.resources) { resource in
+            ForEach(environment.resourcesByImportance) { resource in
                 resourceRow(resource, environment: environment)
             }
             if !workers.isEmpty {
@@ -506,10 +530,6 @@ struct ProjectDashboardView: View {
                 Divider()
             }
             connectionsSection(needs)
-            if let environment, let observation = environment.observation {
-                Divider()
-                checkDetailsSection(environment, observation: observation)
-            }
             Divider()
             githubSection(snapshot.github)
         }
@@ -517,72 +537,6 @@ struct ProjectDashboardView: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .companionCardSurface(cornerRadius: 12)
-    }
-
-    /// The evidence behind the headline, for when someone wants to know how
-    /// Hypervibe knows.
-    private func checkDetailsSection(
-        _ environment: EnvironmentSnapshot,
-        observation: ObservationSummary
-    ) -> some View {
-        FoldingSection(title: "How it was checked", isExpanded: $checkDetailsExpanded) {
-            EmptyView()
-        } content: {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(environment.publicEndpointHealth ?? []) { check in
-                    Label(
-                        endpointHealthSummary(check),
-                        systemImage: check.ok ? "heart.fill" : "heart.slash.fill"
-                    )
-                    .foregroundStyle(check.ok ? CompanionColor.success : Color.red)
-                }
-                if let checkedAt = observation.latestSuccessfulAt {
-                    Label(
-                        "Cloud settings compared \(checkedAt.formatted(.relative(presentation: .named)))",
-                        systemImage: "clock"
-                    )
-                }
-                if !observation.blockedProviders.isEmpty {
-                    Label(
-                        "Needs access: \(observation.blockedProviders.joined(separator: ", "))",
-                        systemImage: "lock"
-                    )
-                    .foregroundStyle(CompanionColor.warning)
-                }
-                if observation.unmanagedCount > 0 {
-                    Label(
-                        "\(observation.unmanagedCount) found in your cloud account that Hypervibe didn't set up",
-                        systemImage: "questionmark.diamond"
-                    )
-                }
-                if let infrastructureStatus = observation.infrastructureStatus {
-                    Label(infrastructureStatus, systemImage: "server.rack")
-                    if observation.workers == nil {
-                        Text("Worker status not observed on this cloud.")
-                    } else if observation.workers?.isEmpty == true {
-                        Text("No background workers configured.")
-                    }
-                }
-                if let facts = observation.partialEvidence {
-                    Label("Partly checked", systemImage: "exclamationmark.magnifyingglass")
-                    ForEach(facts, id: \.self) { fact in
-                        Text(fact)
-                    }
-                }
-                Text("Spec revision \(environment.specRevision)")
-                    .foregroundStyle(.tertiary)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func endpointHealthSummary(_ check: PublicEndpointHealth) -> String {
-        let status = check.status.map { "HTTP \($0)" } ?? (check.ok ? "responded" : "no response")
-        let checked = check.checkedAt.formatted(.relative(presentation: .named))
-        return "\(check.url.host() ?? check.service): \(status) in \(check.latencyMs) ms, \(checked)"
     }
 
     private func recentRunsSection(

@@ -238,6 +238,25 @@ struct ProjectStatusTests {
         #expect(hosting.mayUse(saved("railway", "any-workspace")))
     }
 
+    @Test
+    func resourcesAreListedWithTheAppFirstAndPlumbingLast() {
+        func resource(_ kind: ResourceKind, _ name: String, workload: String? = nil) -> ResourceSummary {
+            ResourceSummary(id: "\(kind.rawValue):\(name)", kind: kind, name: name, desiredProvider: "railway", workloadKind: workload)
+        }
+        let environment = EnvironmentSnapshot(name: "production", specRevision: 1, resources: [
+            resource(.service, "cron", workload: "cron"),
+            resource(.service, "web", workload: "web"),
+            resource(.service, "worker", workload: "worker"),
+            resource(.database, "database"),
+            resource(.storage, "documents"),
+            resource(.domain, "example.com"),
+            resource(.ci, "deploy"),
+            resource(.service, "api", workload: "web"),
+        ], observation: nil)
+        #expect(environment.resourcesByImportance.map(\.name)
+            == ["web", "api", "worker", "cron", "database", "documents", "example.com", "deploy"])
+    }
+
     private func evaluate(_ environments: [EnvironmentSnapshot]) -> ProjectStatus {
         ProjectStatus.evaluate(
             snapshot: snapshot(environments),
