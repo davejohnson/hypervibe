@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs';
-import { localSecretRefs } from '../domain/services/local-secret-refs.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
@@ -968,6 +966,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ...(envFile !== undefined && (scope === 'secrets' || envFile) ? { envFile } : {}),
         ...(includeEnvFile !== undefined ? { includeEnvFile } : {}),
         ...(secretRefs && Object.keys(secretRefs).length > 0 ? { secretRefs } : {}),
+        // A delegated secret nobody supplied is read from the environment's own file, then the shared .env.
+        ...(envRoot && scope !== 'retained-cleanup' && includeEnvFile !== false ? { localSecretFiles: [path.join(envRoot, `.env.${plannedEnvironment}`), path.join(envRoot, '.env')] } : {}),
       });
       if ('error' in result) {
         return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
@@ -1056,18 +1056,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       } else if (result.inputRequired.length > 0) {
         hint = `Delegated secret input required: ${result.inputRequired.map((entry) => `${entry.key} (${entry.principal})`).join(', ')}. If values are already available here, re-run hv_plan with secretRefs mapping each key to env:, dotenv:, file:, or a secret-manager reference. Otherwise confirm who supplies these inputs. Do not paste raw values into chat.`;
         if (envRoot) {
-          // Say which keys are ready to use and which slots are still empty. Every key used to be offered as
-          // ready whenever the environment's file existed, and an empty slot then failed the next plan.
+          // Anything still asked for here had no value in either local file: the plan already looked.
           const own = path.join(envRoot, `.env.${plannedEnvironment}`);
           const keys = result.inputRequired.map(({ key }) => key);
-          const found = localSecretRefs(keys, [own, path.join(envRoot, '.env')]);
-          const refsFor = (wanted: string[], file?: string) => JSON.stringify(Object.fromEntries(
-            wanted.map((key) => [key, file ? `dotenv:${file}#${key}` : found.refs[key]])));
-          const ready = keys.filter((key) => found.refs[key] && !found.shared.includes(key));
-          const empty = keys.filter((key) => !ready.includes(key));
-          if (ready.length) hint += ` Values are already in ${own} for ${ready.join(', ')}: use secretRefs=${refsFor(ready)}.`;
-          if (empty.length && existsSync(own)) hint += ` ${own} has no value yet for ${empty.join(', ')}: once added there, use secretRefs=${refsFor(empty, own)}.`;
-          if (found.shared.length) hint += ` The shared .env does hold ${found.shared.join(', ')} (secretRefs=${refsFor(found.shared)}), but it may be a local-development value: ask the user whether it is right for "${plannedEnvironment}" before using it.`;
+          hint += includeEnvFile === false
+            ? ` Local env files were not read (includeEnvFile=false). For values in ${own}, use secretRefs=${JSON.stringify(Object.fromEntries(keys.map((key) => [key, `dotenv:${own}#${key}`])))}.`
+            : ` Neither ${own} nor the shared .env holds a value for ${keys.join(', ')}. Once added to either file, re-run hv_plan and it is picked up; the environment's own file wins.`;
         }
         hint += hostedCredentialHint;
       } else if (pending.length === 0) {
