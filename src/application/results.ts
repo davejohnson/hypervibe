@@ -951,6 +951,8 @@ export function wrapCommandHandler<Args>(
 ): (args: Args) => Promise<CommandEnvelope> {
   return async (args: Args) => {
     try {
+      // GitHub sign-in access lasts hours; renew it before work that reads it. Never blocks or fails a command.
+      await import('./github-sign-in.js').then(signIn => signIn.renewGitHubSignInIfDue()).catch(() => undefined);
       return await fn(args);
     } catch (error) {
       return commandErrorFromUnknown(error);
