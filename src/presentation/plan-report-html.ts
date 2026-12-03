@@ -89,7 +89,7 @@ function mapSection(map: ReturnType<typeof buildReportMap>, accessCheck: boolean
     <svg class="map-wires" aria-hidden="true"><defs><marker id="arrow" markerWidth="5" markerHeight="5" refX="5" refY="2.5" orient="auto"><path d="M0 0L5 2.5L0 5" fill="#728b97"/></marker></defs>
     ${map.edges.map(edge => `<path class="map-wire" marker-end="url(#arrow)" data-from="${edge.from}" data-to="${edge.to}"/>`).join('')}</svg>
     <div class="map-grid">${zones}</div></div>
-    <p class="map-note">${map.edges.length ? 'Arrows point from a prerequisite to a group that depends on it.' : 'The plan records no dependencies between these groups.'}</p></div></section>`;
+    ${map.edges.length ? '<p class="map-note">Arrows point from a prerequisite to a group that depends on it.</p>' : ''}</div></section>`;
 }
 
 const listed = (parts: string[]) => parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
@@ -179,7 +179,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   for (const action of sorted) {
     if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified) continue;
     // Only changes that would be told in the same words are told together.
-    const told = describePlanAction(action, lightTone, report.setupPurpose);
+    const told = describePlanAction(action, lightTone, report);
     const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
     alike.set(key, [...(alike.get(key) ?? []), action]);
   }
@@ -191,18 +191,18 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
     const group = [...alike.values()].find(members => members.length >= 3 && members.includes(action));
     if (group) {
       group.forEach(member => told.add(member));
-      const shared = inBrief(describePlanAction(action, lightTone, report.setupPurpose).effect);
+      const shared = inBrief(describePlanAction(action, lightTone, report).effect);
       const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
       const many = group.length + ' ' + manyOf(action.kind);
       // The line says what the actions' own titles say, so the list and the details agree.
-      const title = describePlanAction(action, lightTone, report.setupPurpose).title;
+      const title = describePlanAction(action, lightTone, report).title;
       const label = /^Bring .* under Hypervibe management$/.test(title) ? `Bring ${many} under Hypervibe management`
         : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
       lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a> <span class="muted">· ${escape(where)}</span><p>${escape(names)}${shared ? '. ' + escape(shared) : ''}</p></li>`);
       continue;
     }
     told.add(action);
-    const { title, effect } = describePlanAction(action, lightTone, report.setupPurpose);
+    const { title, effect } = describePlanAction(action, lightTone, report);
     const rest = inBrief(effect);
     lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(where)}</span>${rest ? `<p>${escape(rest)}</p>` : ''}</li>`);
   }
@@ -252,9 +252,9 @@ ${paths ? `<details><summary>Show workflow file paths</summary><ul>${paths}</ul>
   }).join('');
 }
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, purpose?: PlanReport['setupPurpose'], open = false) {
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, report: PlanReport) {
   const type = reviewType(action);
-  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, purpose);
+  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, report);
   const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
   const flags = [
     action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
@@ -266,7 +266,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
-    <details${open ? ' open' : ''}><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
+    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
     ${copy.effect ? `<span class="action-effect">${escape(copy.effect)}</span>` : ''}</span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
     ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${escape(action.reason)}</p>` : ''}<dl>
@@ -287,18 +287,18 @@ export function renderPlanActions(report: PlanReport): string {
   const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
   const titles = actions.map(actionTitle);
   const lightTone = !accessCheck && lightToneFor(report);
-  // A plan this short is read whole in the list. A map of it, and tools to search it, only repeat it.
+  // Short plans can be scanned without search controls.
   const brief = !accessCheck && actions.length <= 3;
   const rows = actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report.setupPurpose, brief && actions.length === 1)).join('');
-  return `${brief ? '' : mapSection(map, accessCheck)}
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report)).join('');
+  return `${mapSection(map, accessCheck)}
 <section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2>${brief ? '' : `<span class="muted">${quantity(actions.length, 'action')}</span>`}</div>
-${rows && brief ? `<ol class="action-list">${rows}</ol>` : rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
-<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
+${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
+${brief ? '' : `<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
 <label>Action type<select id="action-type"><option value="">All types</option>${visibleTypes.map(([type, label]) => `<option value="${type}">${label}</option>`).join('')}</select></label>
 <button class="button" id="reset" type="button">Clear filters</button></div>
 <p class="result-count" role="status" aria-live="polite" id="result-count"></p>
-<p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p><ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
+<p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p>`}<ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
 </section>`;
 }
 

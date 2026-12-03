@@ -126,7 +126,7 @@ function page(title: string, home: string, body: string, script?: string, withRe
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escape(title)} · Hypervibe</title>${LOCAL_PAGE_ICON_LINK}${withReport ? `<style>${planReportStyle}</style>` : ''}<style>${style}</style></head><body>
 ${withReport ? '<a class="skip" href="#review">Skip to plan actions</a>' : ''}<header><div class="bar"><a class="brand" href="${home}"><svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m3 18 5-12m1 12 5-12m1 12 5-12"/></svg>Hypervibe</a>
-<nav aria-label="Review navigation"><a href="${home}">Saved reviews</a></nav></div></header>
+<nav aria-label="Review navigation"><a href="${home}">${withReport ? 'Back to saved reviews' : 'Saved reviews'}</a></nav></div></header>
 <main>${body}</main>${withReport ? `<script>${planReportBrowser}</script>` : `<script>${localTimeScript}</script>`}${script ? `<script>${script}</script>` : ''}</body></html>`;
 }
 function state(item: ReviewArtifact) {
@@ -155,8 +155,9 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const report = item.report;
   const pending = report ? proposedActions(report) : [];
   const sole = pending.length === 1 ? pending[0] : undefined;
-  const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length && report.scope !== transferFileAccessCheckScope && report.scope !== transferAccessCheckScope
-    ? describePlanAction(sole, lightToneFor(report), report.setupPurpose) : undefined;
+  const accessCheck = report?.scope === transferFileAccessCheckScope || report?.scope === transferAccessCheckScope;
+  const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length && !accessCheck
+    ? describePlanAction(sole, lightToneFor(report), report) : undefined;
   const rename = report?.setupPurpose === 'google-project-rename' && single && sole?.type === 'update';
   const title = single?.title ?? item.title;
   const time = timeTag(item.createdAt);
@@ -182,6 +183,7 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const notices = report && renderPlanNotices(report);
   // Where the plan acts and what the local record says about it are for looking up, not for deciding.
   const record = report && item.kind === 'plan';
-  const disclosure = report ? `<details class="plan-details"><summary>Plan details</summary>${saved}${facts}${record ? details : ''}${renderPlanActions(report)}</details>` : '';
+  const hasMap = accessCheck ? Boolean(report?.actions.length) : pending.length > 0;
+  const disclosure = report ? `<details class="plan-details"><summary>${hasMap ? 'Resource map and plan details' : 'Plan details'}</summary>${renderPlanActions(report)}${saved}${facts}${record ? details : ''}</details>` : '';
   return page(title, home, `<div class="review-decision">${heading}${report ? '' : saved}${summary}${notices?.decision ?? ''}${record ? '' : details}${approval}${notices?.followUp ?? ''}${disclosure}${links}</div>`, canApprove ? approvalScript : undefined, Boolean(report));
 }

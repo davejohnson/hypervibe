@@ -44,17 +44,56 @@ describe('explaining plan actions to an app builder', () => {
       expect(html).not.toMatch(/1 proposed action|1 flagged for confirmation|1 may incur charges/);
     }
   });
-  it('leaves the map and the filters off a plan short enough to read at a glance', () => {
-    const steps = ['web', 'worker', 'jobs', 'cron'].map(name => step('create', 'service', name));
-    const short = decision(report(steps.slice(0, 1)));
-    for (const marker of ['id="resource-map"', 'id="search"', 'id="action-type"', 'class="result-count"']) expect(short).not.toContain(marker);
-    // The one action is already open under the link that points at it.
-    expect(short).toMatch(/id="action-0"[^>]*>\s*(?:<span[^>]*><\/span>)?\s*<details open>/);
-    expect(decision(report(steps.slice(0, 3)))).not.toContain('id="resource-map"');
-    const long = decision(report(steps));
-    for (const marker of ['id="resource-map"', 'id="search"', 'id="action-type"']) expect(long).toContain(marker);
-    expect(long).not.toContain('<details open>');
-    expect(renderPlanReportHtml(report(steps.slice(0, 1)))).not.toContain('id="resource-map"');
+  it.each(['gcp', 'aws', 'azure'])('keeps the resource map reachable on short %s plans without extra filters', provider => {
+    const steps = ['web', 'worker', 'jobs', 'cron'].map(name => step('create', 'service', name, { resource: { kind: 'service', name, provider } }));
+    for (const length of [1, 3, 4]) {
+      const input = report(steps.slice(0, length));
+      const local = decision(input);
+      expect(local.indexOf('id="approval"')).toBeLessThan(local.indexOf('<summary>Resource map and plan details</summary>'));
+      expect(local).toContain('<summary>Resource map and plan details</summary>');
+      for (const page of [local, renderPlanReportHtml(input)]) {
+        expect(page).toContain('id="resource-map"');
+        expect(page).toContain('href="#group-0"');
+        expect(page).toContain('id="group-0"');
+        expect(page).toContain('href="#resource-map"');
+        expect(page.includes('id="search"')).toBe(length > 3);
+      }
+    }
+    expect(decision(report([step('noop', 'service', 'web')]))).not.toContain('id="resource-map"');
+  });
+
+  it.each(['update', 'destroy'])('explains a saved shared database login %s without asking the reader to decode identifiers', type => {
+    const reason = (type === 'destroy' ? 'Remove ' : 'Create ') + 'hv_tenant_aaaaaaaaaa and worker@app.iam for this tenant on live (hv-db-01234). The owner application keeps its existing logins. Other connections may be interrupted.';
+    const input = report([step(type, 'environment', 'live', { id: 'database-host:logins', resource: { kind: 'environment', name: 'live', provider: 'gcp' }, reason, requiresConfirm: true })]);
+    const local = decision(input);
+    for (const summary of [beforeApproval(local), text(renderPlanReportHtml(input)).split('Resource map')[0]!, row(local, 'database-host:logins')]) {
+      expect(summary).toContain('database logins for “staging”');
+      expect(summary).toContain('server shared with “live”');
+      expect(summary).not.toMatch(/hv_tenant|worker@app|hv-db-|for this tenant/);
+      expect(summary).toContain('Other connections may be interrupted.');
+      if (type === 'destroy') expect(summary).toContain('lose access');
+    }
+    expect(local).toContain('Database access');
+    expect(local).toContain(reason);
+    expect(local.slice(local.indexOf('id="action-0"'))).not.toMatch(/^.*?<details open>/s);
+  });
+  it.each([
+    ['aws', "Hypervibe will create preview's database hv_db_1122 on Aurora cluster hv_cluster_1122 with the app's login and store that login in Parameter Store, before any service starts.", 'Parameter Store'],
+    ['azure', "Hypervibe will create preview's database and login on hv-server-1122, and store DATABASE_URL in Key Vault. The server stays closed to the internet: the step runs as a short job inside the project's private network.", 'Key Vault'],
+    ['azure', "Hypervibe will create preview's database and login on hv-server-1122, and a read-only login for the worker's scale rule, and store DATABASE_URL in Key Vault. The server stays closed to the internet: the step runs as a short job inside the project's private network.", 'read-only'],
+  ])('explains the %s database and app login using its saved settings', (provider, recorded, detail) => {
+    const warning = 'Allow a maintenance window for this change.';
+    const reason = recorded + ' ' + warning;
+    const input = makePlanReport({ planId: 'access', project: 'Example', environment: 'preview', scope: 'full', actions: [
+      step('create', 'secret', 'DATABASE_URL', { id: 'database-login:postgres', resource: { provider, kind: 'secret', name: 'DATABASE_URL' }, reason }),
+    ] });
+    for (const summary of [beforeApproval(decision(input)), text(renderPlanReportHtml(input)).split('Resource map')[0]!]) {
+      expect(summary).toContain('database and app login for “preview”');
+      expect(summary).toContain(detail);
+      expect(summary).toContain(warning);
+      expect(summary).not.toMatch(/hv_db|hv_cluster|hv-server|DATABASE_URL/);
+    }
+    expect(decision(input)).toContain('Database access');
   });
   it('lists every change of a plan beside the approve button instead of counting them', () => {
     const names = ['web', 'worker', 'jobs', 'cron', 'mail', 'search'];
@@ -122,7 +161,7 @@ describe('explaining plan actions to an app builder', () => {
     expect(beforeApproval(firstScreen)).toContain('field-notes-app');
     expect(firstScreen).toContain('>Approve rename</button>');
     expect(firstScreen).not.toMatch(/48 other|1 proposed action|changed settings individually|Billing account|View action details|Resource map/);
-    expect(html).toContain('<summary>Plan details</summary>');
+    expect(html).toContain('<summary>Resource map and plan details</summary>');
     expect(html).toContain('ABCDEF-123456-ABCDEF');
   });
 
@@ -159,7 +198,7 @@ describe('explaining plan actions to an app builder', () => {
     expect(explanation).not.toMatch(/take a number|take a nap|changes \d+ things?/i);
     expect(explanation).toMatch(/background jobs.*worker/i);
     expect(local).toContain('>Approve all 3 actions</button>');
-    expect(local).toContain('<summary>Plan details</summary>');
+    expect(local).toContain('<summary>Resource map and plan details</summary>');
   });
 
   it('gives ordinary work a little personality and keeps an uncertain or blocked plan literal', () => {
@@ -206,7 +245,7 @@ describe('explaining plan actions to an app builder', () => {
     const preview = beforeApproval(html);
     expect(preview).toContain('2 more setting changes');
     expect(preview).not.toContain('the E environment variable');
-    expect(html.split('<summary>Plan details</summary>')[1]).toContain('the E environment variable');
+    expect(html.split('<summary>Resource map and plan details</summary>')[1]).toContain('the E environment variable');
   });
 
   it.each([['create', 'create', /add/i], ['destroy', 'delete', /remove/i], ['replace', 'replace', /replace/i]] as const)(
