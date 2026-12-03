@@ -115,6 +115,42 @@ describe('recovery after a protected Google project was created before billing w
     expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: plan.planId })).success).toBe(true);
   });
 
+  it.each(['current', 'november'] as const)('can choose a new payer after retrying the rejected one on a %s project', async generation => {
+    const f = await partialApply(generation);
+    const { token } = (await f.preview()).projectRecovery!;
+    const retry = await f.preview({ recoverProjectState: token });
+    expect(retry.success).toBe(true);
+    f.engine.apply.mockResolvedValueOnce({ outcomes: { [address]: 'failed' }, diagnostics: ['Billing account refused'] });
+    expect((await f.preview({ confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    // Early installations kept the recovery identity only in the saved preview.
+    if (generation === 'november') fs.unlinkSync(path.join(f.paths.root, 'bootstrap-billing-recovery.json'));
+
+    const payer = '222222-333333-444444';
+    const contribution = { id: 'bootstrap', configuration: bootstrap(payer) };
+    f.rawChange.after.billing_account = payer;
+    const linked = { ...f.observedUnlinkedProject, billingAccountName: 'billingAccounts/' + payer };
+    for (const override of [
+      { observedUnlinkedProject: undefined }, { observedUnlinkedProject: undefined, observedLinkedProject: linked },
+      { observedUnlinkedProject: { ...f.observedUnlinkedProject, projectNumber: '999' } },
+      { contribution: { ...contribution, configuration: bootstrap(payer, 'Another project name') } },
+      { recoverProjectState: token }, { confirm: true, gcpSetupPlanId: retry.planId },
+    ]) {
+      expect((await f.preview({ contribution, ...override })).success).toBe(false);
+    }
+    const next = await f.preview({ contribution });
+    expect(next).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'update', billable: true }] });
+    expect((await f.preview({ confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    expect(f.engine.apply).toHaveBeenCalledTimes(2);
+    expect(f.engine.recoverTaintedResource).toHaveBeenCalledTimes(1);
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: next.planId })).success).toBe(true);
+
+    // A later ordinary setup must not rediscover the superseded payer.
+    f.rawChange.before.billing_account = payer;
+    f.setNextAction('noop');
+    expect((await f.preview({ contribution, observedUnlinkedProject: undefined, observedLinkedProject: linked })).success).toBe(true);
+  });
+
   it('offers no payer replacement when a lost first response leaves billing linked or unreadable', async () => {
     const f = await partialApply();
     const contribution = { id: 'bootstrap', configuration: bootstrap('222222-333333-444444') };

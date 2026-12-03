@@ -183,6 +183,12 @@ function recoveryBinding(paths: EngineStatePaths, marker: string, projectId: str
   return binding;
 }
 
+function withBootstrapPayer(configuration: EngineConfiguration, account: string): EngineConfiguration {
+  const copy = structuredClone(configuration);
+  configuredBootstrapProject(copy).billing_account = account;
+  return copy;
+}
+
 /** A preview alone leaves no manifest. The failed initial confirmation wrote the
  * approved manifest and retained the original create preview and encrypted plan. */
 function previousBootstrapCreate(
@@ -223,13 +229,8 @@ async function reviewFailedProjectPreview(
   if (!originalAccount) return;
   // Prove the original create under its original payer. Only the billing field
   // may differ in the new request. The recovery token below still binds the new payer.
-  const withOriginalPayer = (configuration: EngineConfiguration) => {
-    const copy = structuredClone(configuration);
-    configuredBootstrapProject(copy).billing_account = originalAccount;
-    return copy;
-  };
-  const createIntent = intentForBootstrap(withOriginalPayer(params.contribution.configuration));
-  const prior = previousBootstrapCreate(paths, createIntent, existing, withOriginalPayer(planInput.configuration));
+  const createIntent = intentForBootstrap(withBootstrapPayer(params.contribution.configuration, originalAccount));
+  const prior = previousBootstrapCreate(paths, createIntent, existing, withBootstrapPayer(planInput.configuration, originalAccount));
   if (!prior || !hardenPrivateFile(paths.statePath)) return;
   const stateDigest = fileDigest(paths.statePath);
   const verifyResource = (document: unknown, tainted: boolean) => matchesProjectInstance(document, observed, tainted);
@@ -445,10 +446,15 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const previewFile = path.join(paths.plans, `setup-${intent}.json`);
     const selectedAccount = bootstrap ? selectedProjectBilling(configuration, params.gcpProjectId) : undefined;
     const linked = binding ? params.observedLinkedProject : undefined;
-    if (binding && (binding.intent !== intent || binding.selectedAccount !== selectedAccount
-      || !matchesRecoveryObservation(binding, observed ?? linked)
-      || (linked && (observed || linked.billingAccountName !== 'billingAccounts/' + selectedAccount)))) {
-      return fail('Continue with the Google project and billing account selected for this recovery. Hypervibe needs to verify their current billing link.');
+    const changingPayer = binding && binding.selectedAccount !== selectedAccount;
+    if (binding) {
+      const expectedIntent = changingPayer
+        ? intentFor(bucketReview, withBootstrapPayer(params.contribution.configuration, binding.selectedAccount)) : intent;
+      if (binding.intent !== expectedIntent || !matchesRecoveryObservation(binding, observed ?? linked)
+        || (linked && (observed || linked.billingAccountName !== 'billingAccounts/' + selectedAccount))
+        || (changingPayer && (!selectedAccount || !observed || params.confirm))) {
+        return fail('Preview the same Google project again. Choosing a different billing account requires Google to verify the project still has no billing account.');
+      }
     }
     let saved: SetupPreview;
     let originalReviewDigest: string | undefined;
@@ -604,7 +610,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         if (review.offer.token !== params.recoverProjectState || !engine.recoverTaintedResource) return fail(staleRecovery);
         // Persist recovery across a process exit between normalization and publication,
         // or a later partial apply that links billing before another setup action fails.
-        writeJson(marker, { ...observed!, selectedAccount, intent });
+        if (!binding) writeJson(marker, { ...observed!, selectedAccount, intent });
         const repaired = await engine.recoverTaintedResource(review.command);
         if (!repaired.ok) return fail(repaired.error);
         planned = await engine.plan(planInput);
@@ -677,7 +683,16 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         preserveSetupReport(params, { ...prior, createdAt: prior.createdAt ?? fs.statSync(previewFile).mtime.toISOString() }, params.auth.redact);
       }
       const report = saveSetupReport(params, saved, params.auth.redact);
-      if (saved.requiresPlanId && !hardenPrivateFile(marker)) {
+      if (saved.requiresPlanId && (changingPayer || !hardenPrivateFile(marker))) {
+        if (changingPayer) {
+          // Retire the old confirmable preview before publishing its replacement.
+          // Older clients stored the binding only in that preview. Keep it through a crash.
+          const oldFile = path.join(paths.plans, `setup-${binding.intent}.json`);
+          if (readJson<SetupPreview | undefined>(oldFile, undefined)?.requiresPlanId) {
+            if (!hardenPrivateFile(marker)) writeJson(marker, binding);
+            fs.unlinkSync(oldFile);
+          }
+        }
         const identity = observed ?? linked!;
         writeJson(marker, { projectId: identity.projectId, projectNumber: identity.projectNumber, scope: identity.scope, selectedAccount, intent });
       }
