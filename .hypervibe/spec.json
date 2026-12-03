@@ -29,7 +29,9 @@
         "statusChecks": [
           "Hypervibe / acceptance",
           "Hypervibe / acceptance-2",
+          "Hypervibe / acceptance-3",
           "Hypervibe / acceptance-heavy",
+          "Hypervibe / acceptance-heavy-2",
           "Hypervibe / macos-contract"
         ],
         "strictStatusChecks": false,
