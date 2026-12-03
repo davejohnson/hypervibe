@@ -15,7 +15,7 @@ import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
 import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
 import {
-  bootstrapProjectAddress, bootstrappedProjectNumber, configuredBootstrapProject, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
+  billingRetryConfiguration, bootstrapProjectAddress, bootstrappedProjectNumber, configuredBootstrapProject, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
   type GcpProjectRecovery, type ObservedLinkedProject, type ObservedUnlinkedProject, type RecoveryBinding,
 } from './project-state-recovery.js';
 
@@ -209,6 +209,7 @@ function previousBootstrapCreate(
 async function reviewFailedProjectPreview(
   failure: EngineStepFailure, engine: GcpProjectSetupDependencies['engine'], params: GcpProjectSetupParams,
   planInput: Parameters<OpenTofuEngine['plan']>[0], paths: EngineStatePaths, intent: string, existing: SetupManifest,
+  intentForBootstrap: (configuration: EngineConfiguration) => string,
 ) {
   // prevent_destroy can also indicate an unrelated configuration mistake. Only
   // a checked live identity and the retained, previously approved create prove ownership.
@@ -217,7 +218,18 @@ async function reviewFailedProjectPreview(
     || !observed || observed.projectId !== params.gcpProjectId || typeof observed.projectNumber !== 'string' || !/^[1-9]\d*$/.test(observed.projectNumber)
     || typeof observed.scope !== 'string' || !observed.scope.trim() || params.contribution.id !== 'bootstrap'
     || !selectedProjectBilling(planInput.configuration, params.gcpProjectId) || !engine.inspectState || !engine.recoverTaintedResource) return;
-  const prior = previousBootstrapCreate(paths, intent, existing, planInput.configuration);
+  const original = existing.contributions.bootstrap;
+  const originalAccount = original && selectedProjectBilling(original, observed.projectId);
+  if (!originalAccount) return;
+  // Prove the original create under its original payer. Only the billing field
+  // may differ in the new request. The recovery token below still binds the new payer.
+  const withOriginalPayer = (configuration: EngineConfiguration) => {
+    const copy = structuredClone(configuration);
+    configuredBootstrapProject(copy).billing_account = originalAccount;
+    return copy;
+  };
+  const createIntent = intentForBootstrap(withOriginalPayer(params.contribution.configuration));
+  const prior = previousBootstrapCreate(paths, createIntent, existing, withOriginalPayer(planInput.configuration));
   if (!prior || !hardenPrivateFile(paths.statePath)) return;
   const stateDigest = fileDigest(paths.statePath);
   const verifyResource = (document: unknown, tainted: boolean) => matchesProjectInstance(document, observed, tainted);
@@ -367,6 +379,28 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       }
       if (params.confirm && !params.gcpSetupPlanId) return fail('Supply the exact saved plan ID for this empty migration slot.');
     }
+    const rename = params.projectRename;
+    const intentFor = (jobReview?: TransferBucketJobReview, configuration = params.contribution.configuration) => digest({
+      gcpProjectId: params.gcpProjectId, contribution: { ...params.contribution, configuration },
+      ...(rename && { projectRename: rename }),
+      ...(review ? { transferSlotReview: review } : {}),
+      ...(jobReview ? { transferBucketJobReview: jobReview } : {}),
+      ...(isolation ? { transferIsolationReview: isolation } : {}),
+      ...(backupAccess ? { backupAccess } : {}),
+      authenticationScope: params.authenticationScope ?? 'google-project-admin',
+      destroy: params.allowDestroyAddresses ?? [], imports: params.allowImportAddresses ?? [], existing: params.existingResourceAddresses ?? [],
+      ...(params.allowReplaceAddresses?.length ? { replace: params.allowReplaceAddresses } : {}) });
+    const bootstrap = params.contribution.id === 'bootstrap';
+    const observed = bootstrap ? params.observedUnlinkedProject : undefined;
+    const marker = path.join(paths.root, 'bootstrap-billing-recovery.json');
+    const binding = bootstrap ? recoveryBinding(paths, marker, params.gcpProjectId) : undefined;
+    const recorded = existing.contributions.bootstrap;
+    // Keep a previously published plan confirmable under its original template.
+    // A new billing recovery can retain the old create exactly, including its labels.
+    if (recorded && (binding ? binding.intent !== intentFor(bucketReview) : observed && !params.confirm)) {
+      const configuration = billingRetryConfiguration(params.contribution.configuration, recorded, params.gcpProjectId);
+      params = { ...params, contribution: { ...params.contribution, configuration } };
+    }
     const ciRelease = params.contribution.id === 'ci-release';
     const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration },
       ...(!ciRelease && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }) };
@@ -397,7 +431,6 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         configuration.resources[grant.address] = { ...configuration.resources[grant.address]!, name: grant.name, requiresConfirm: true };
       }
     }
-    const rename = params.projectRename;
     if (rename) {
       const retained = existing.contributions.bootstrap;
       if (params.contribution.id !== 'bootstrap' || !retained || rename.projectId !== params.gcpProjectId || (params.confirm && !params.gcpSetupPlanId)) {
@@ -406,29 +439,16 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const expected = withGcpProjectDisplayName(retained, rename.projectId, rename.billingAccountName, rename.after);
       if (!expected || digest(expected) !== digest(params.contribution.configuration)) return fail('The saved project setup changed. Preview the Google project name again.');
     }
-    const intentFor = (jobReview?: TransferBucketJobReview) => digest({ gcpProjectId: params.gcpProjectId, contribution: params.contribution,
-      ...(rename && { projectRename: rename }),
-      ...(review ? { transferSlotReview: review } : {}),
-      ...(jobReview ? { transferBucketJobReview: jobReview } : {}),
-      ...(isolation ? { transferIsolationReview: isolation } : {}),
-      ...(backupAccess ? { backupAccess } : {}),
-      authenticationScope: params.authenticationScope ?? 'google-project-admin',
-      destroy: params.allowDestroyAddresses ?? [], imports: params.allowImportAddresses ?? [], existing: params.existingResourceAddresses ?? [],
-      ...(params.allowReplaceAddresses?.length ? { replace: params.allowReplaceAddresses } : {}) });
     const intent = intentFor(bucketReview);
     const verification = params.confirm && bucketReview && bucketJob
       ? bucketJobRecovery(params, dataDir, paths, existing, configuration, bucketJob, bucketReview, intentFor) : undefined;
     const previewFile = path.join(paths.plans, `setup-${intent}.json`);
-    const bootstrap = params.contribution.id === 'bootstrap';
-    const observed = bootstrap ? params.observedUnlinkedProject : undefined;
     const selectedAccount = bootstrap ? selectedProjectBilling(configuration, params.gcpProjectId) : undefined;
-    const marker = path.join(paths.root, 'bootstrap-billing-recovery.json');
-    const binding = bootstrap ? recoveryBinding(paths, marker, params.gcpProjectId) : undefined;
     const linked = binding ? params.observedLinkedProject : undefined;
     if (binding && (binding.intent !== intent || binding.selectedAccount !== selectedAccount
       || !matchesRecoveryObservation(binding, observed ?? linked)
       || (linked && (observed || linked.billingAccountName !== 'billingAccounts/' + selectedAccount)))) {
-      return fail('Preview the same active project with the original billing account. Its current identity and billing status must match the saved recovery.');
+      return fail('Continue with the Google project and billing account selected for this recovery. Hypervibe needs to verify their current billing link.');
     }
     let saved: SetupPreview;
     let originalReviewDigest: string | undefined;
@@ -576,7 +596,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (!planned.ok) {
         if (rename && planned.stage === 'plan review') return fail('The Google plan differs from the reviewed project name change. Check the existing project, payer and other setup changes before retrying.');
         if (backupMismatch && planned.stage === 'plan review') return fail(backupMismatch);
-        const review = await reviewFailedProjectPreview(planned, engine, params, planInput, paths, intent, existing);
+        const review = await reviewFailedProjectPreview(planned, engine, params, planInput, paths, intent, existing,
+          config => intentFor(bucketReview, config));
         if (!review) return fail(recoveryRequested ? staleRecovery : planned.error);
         if (!recoveryRequested) return { ...fail('The existing Google project can be retained. Review the local state recovery before previewing billing setup.'),
           projectRecovery: review.offer };
