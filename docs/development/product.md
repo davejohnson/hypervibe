@@ -78,6 +78,11 @@ CLI/MCP explanations, approvals and errors:
   uncertainty and material consequences. Reuse unchanged approvals within scope;
   neither friendly copy nor a hidden engine step authorizes additional spending.
 
+Hypercloud’s `assets/styles/app.css` is the visual reference for local browser
+pages. Approvals and credential forms share the [local page theme](../../src/presentation/local-page-theme.ts)
+for the header, action panel, labeled project details and supporting information.
+Keep the approval panel up to 800px wide. Both embed the styles so they work offline.
+
 Before shipping a substantial flow, sketch the user's task, choices and next
 action, inspect the real mobile and desktop screens, and get one bounded,
 separate clarity review. Re-review only changed behavior or unresolved findings.

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { makePlanReport, planIdInSavedReport, type PlanReport, type PlanReportAction } from '../../domain/plan/plan-report.js';
 import { reviewDetail } from '../local-review.js';
+import { pageShell } from '../../application/local-paste-page.js';
 import { renderPlanReportHtml } from '../plan-report-html.js';
 import { gcpInfrastructureNotes } from '../../domain/plan/gcp-infrastructure-notes.js';
 import { buildReportMap } from '../plan-report-map.js';
@@ -177,7 +178,7 @@ describe('standalone infrastructure plan report', () => {
     }));
     expect(html).toContain('<h3>What happens next</h3><ul><li>This plan only sets up the hosting identity.');
     expect(html).toContain('A second plan then covers the service &quot;web&quot;');
-    expect(html).toContain('Check before you approve</h3><ul><li>' + risk + '</li>');
+    expect(html).toContain('Websites served here will go offline');
     expect(html).toContain('<details class="notice info"><summary>Not checked yet, because this is the first step</summary>');
     expect(html).not.toContain('First step only');
     // Without the note the same lines are ordinary warnings: an existing environment that cannot be read is a real problem.
@@ -189,7 +190,8 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release, destructive, 'A new provider warning.'],
     }));
-    expect(html).toContain('Check before you approve</h3><ul><li>' + destructive + '</li><li>A new provider warning.</li>');
+    expect(html).toContain('Websites served here will go offline');
+    expect(html).toContain('A new provider warning.</li>');
     expect(html).toContain('Releasing the app is a separate step.');
     const trafficPlan = report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release],
@@ -304,6 +306,53 @@ describe('the review page states each fact once', () => {
   const local = (input: PlanReport) => reviewDetail({ id: input.planId, planId: input.planId, kind: 'plan', title: input.scope, project: input.project, createdAt, report: input, details: [], aliases: [],
     status: 'Awaiting approval', approval: { digest: 'a'.repeat(64) } }, '/v/token/', '/v/token/r/saved-id', [], 'csrf-token');
   const count = (html: string, text: string) => html.split(text).length - 1;
+
+  it('uses the secret collection wordmark and primary action palette on the approval and exported report', () => {
+    const secret = pageShell({ tabTitle: 'Supply an email key', body: '', agent: 'your agent', storedWhere: 'Saved in staging' });
+    const mark = secret.match(/<\w+ class="wordmark"[^>]*>hyper<span>vibe<\/span><\/\w+>/)![0];
+    for (const html of [local(engine), renderPlanReportHtml(engine)]) {
+      expect(html).toContain(mark);
+      expect(html).toMatch(/--signal-300:\s*#79d98b/);
+    }
+  });
+
+  it('identifies the app, environment, site and cloud together on the approval and saved report', () => {
+    const input = { ...engine, project: 'Field Notes', environment: 'preview', siteHostname: 'preview.example.com',
+      cloudTarget: { provider: 'gcp' as const, projectId: 'field-notes-preview' } };
+    for (const page of [local(input), renderPlanReportHtml(input)]) {
+      const target = page.match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
+      expect(target).toContain('<dt>Project</dt><dd>Field Notes</dd>');
+      expect(target).toContain('<dt>Environment</dt><dd>preview</dd>');
+      expect(target).toContain('<dt>Website</dt>');
+      expect(target).toContain('<dt>Cloud</dt>');
+      expect(target).toContain('Google Cloud');
+      expect(target).toContain('href="https://preview.example.com" target="_blank" rel="noopener noreferrer"');
+      expect(target).not.toContain(input.cloudTarget.projectId);
+    }
+    expect(local({ ...input, siteHostname: 'bad.example/avatar?token=value' })).not.toContain('href="https://bad.example');
+    expect(local({ ...input, siteHostname: undefined })).not.toContain('href="https://preview.example.com');
+  });
+
+  it('keeps the action, its target and approval together, with reference material in its own panel', () => {
+    const html = local(engine);
+    const panel = html.split('<div class="task-panel">')[1]?.split('<div class="support-panel">')[0] ?? '';
+    expect(panel).toMatch(/<h1>[^<]+<\/h1>[\s\S]*?<dl class="context plan-target"[\s\S]*?id="approval"/);
+    expect(panel).not.toContain('class="plan-details"');
+    expect(html.split('<div class="support-panel">')[1]).toContain('Resource map and plan details');
+  });
+
+  it('shows a different, self-contained cloud logo beside each accessible provider name', () => {
+    for (const render of [local, renderPlanReportHtml]) {
+      const logos = (['aws', 'azure', 'cloudrun'] as const).map((hostingProvider, index) => {
+        const page = render({ ...engine, hostingProvider, cloudTarget: undefined });
+        const badge = page.match(/<span class="target-cloud">([\s\S]*?)<\/svg>([\s\S]*?)<\/span>/);
+        expect(badge?.[1]).toContain('aria-hidden="true"');
+        expect(badge?.[2]).toContain(['AWS', 'Azure', 'Google Cloud'][index]);
+        return badge![1];
+      });
+      expect(new Set(logos).size).toBe(3);
+    }
+  });
 
   it('names the plan and when it was saved in the heading only, and keeps the cloud project as one small link', () => {
     for (const input of [engine, setup]) {

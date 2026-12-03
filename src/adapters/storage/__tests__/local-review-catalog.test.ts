@@ -26,13 +26,54 @@ describe('local review catalog', () => {
     db = new Database(path.join(dir, 'hypervibe.db'));
     db.exec(`CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT);
       CREATE TABLE environments(id TEXT PRIMARY KEY,project_id TEXT,name TEXT);
-      CREATE TABLE project_specs(project_id TEXT,revision INTEGER);
+      CREATE TABLE project_specs(project_id TEXT,revision INTEGER,document TEXT DEFAULT '{}');
       CREATE TABLE runs(id TEXT PRIMARY KEY, project_id TEXT, environment_id TEXT, type TEXT, status TEXT, plan TEXT, created_at TEXT, receipts TEXT DEFAULT '[]');
       INSERT INTO projects VALUES ('p','Example'); INSERT INTO environments VALUES ('e','p','prod');
-      INSERT INTO project_specs VALUES ('p',2);`);
+      INSERT INTO project_specs(project_id,revision) VALUES ('p',2);`);
     db.prepare("INSERT INTO runs VALUES (?,'p','e','plan','succeeded',?,?,'[]')").run(id, JSON.stringify(document), new Date().toISOString());
   });
   afterEach(() => { db.close(); fs.rmSync(dir, {recursive:true,force:true}); });
+
+  it('identifies a non-DNS plan using the hosting and site configured in its own environment and revision', () => {
+    const environment = { hosting: { provider: 'azure' }, domain: 'PREVIEW.Example.com.',
+      domains: [{ domain: 'api.example.com' }] };
+    const spec = { environments: { prod: environment, staging: { domain: 'other.example.com' } } };
+    db.prepare('UPDATE project_specs SET document=?').run(JSON.stringify(spec));
+    db.prepare('INSERT INTO project_specs VALUES (?,?,?)').run('p', 3, JSON.stringify({
+      environments: { prod: { hosting: { provider: 'aws' }, domain: 'new.example.com' } },
+    }));
+    const catalog = new LocalReviewCatalog(dir);
+    expect(catalog.get(id)).toMatchObject({ status: 'Historical plan', report: {
+      project: 'Example', environment: 'prod', hostingProvider: 'azure', siteHostname: 'preview.example.com',
+    } });
+    db.prepare('DELETE FROM project_specs WHERE revision=2').run();
+    expect(catalog.get(id)?.report).not.toHaveProperty('siteHostname');
+    expect(catalog.get(id)?.report).not.toHaveProperty('hostingProvider');
+  });
+
+  it('links only a unique configured hostname when there is no primary domain', () => {
+    const catalog = new LocalReviewCatalog(dir);
+    const environment = (routes: object) => db.prepare('UPDATE project_specs SET document=?').run(JSON.stringify({
+      environments: { prod: { hosting: { provider: 'cloudrun' }, ...routes } },
+    }));
+    environment({ domains: [{ domain: 'one.example.com' }] });
+    expect(catalog.get(id)?.report).toHaveProperty('siteHostname', 'one.example.com');
+    environment({ edgeDomain: { hostname: 'edge.example.com' } });
+    expect(catalog.get(id)?.report).toHaveProperty('siteHostname', 'edge.example.com');
+    environment({ domains: [{ domain: 'one.example.com' }], edgeDomain: { hostname: 'two.example.com' } });
+    expect(catalog.get(id)?.report).not.toHaveProperty('siteHostname');
+    environment({ domain: 'private-user:private-value@invalid.com', domains: [{ domain: 'one.example.com' }] });
+    expect(catalog.get(id)?.report).not.toHaveProperty('siteHostname');
+    expect(JSON.stringify(catalog.get(id))).not.toContain('private-value');
+  });
+
+  it('still opens a saved plan in an old catalog without a spec document', () => {
+    const catalog = new LocalReviewCatalog(dir);
+    db.exec('ALTER TABLE project_specs DROP COLUMN document');
+    const plan = catalog.get(id);
+    expect(plan).toMatchObject({ status: 'Awaiting approval', report: { project: 'Example', environment: 'prod' } });
+    expect(plan?.report).not.toHaveProperty('siteHostname');
+  });
 
   it('records exact native consent once without creating an apply run and rejects a changed private payload', () => {
     const catalog = new LocalReviewCatalog(dir);
@@ -55,7 +96,7 @@ describe('local review catalog', () => {
     const catalog = new LocalReviewCatalog(dir);
     const digest = catalog.get(id)!.approval!.digest;
     const approvedAt = catalog.approve(id,digest).approval!.approvedAt!;
-    db.exec("INSERT INTO project_specs VALUES ('p',3)");
+    db.exec("INSERT INTO project_specs(project_id,revision) VALUES ('p',3)");
     expect(catalog.get(id)?.approval).toBeUndefined();
     expect(catalog.get(id)?.details.join(' ')).toContain(approvedAt);
     expect(() => catalog.approve(id, digest)).toThrow();
