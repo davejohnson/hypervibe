@@ -69,11 +69,15 @@ function removeStaleSlots(lines: string[], declared: Set<string>): string[] {
   for (let index = lines.length - 1; index > 0; index -= 1) {
     const parsed = assignment(lines[index]);
     if (!parsed || !parsed.empty || declared.has(parsed.key) || !SPEC_SLOT_COMMENT.test(lines[index - 1])) continue;
-    lines.splice(index - 1, 2);
+    const commentIndex = index - 1;
+    lines.splice(commentIndex, 2);
     // The slot was written with a blank line before it; do not leave two in a row.
-    const at = index - 1;
-    if ((lines[at] ?? '').trim() === '' && (at === 0 || lines[at - 1].trim() === '') && at < lines.length) lines.splice(at, 1);
+    if (commentIndex < lines.length && lines[commentIndex].trim() === '' && (commentIndex === 0 || lines[commentIndex - 1].trim() === '')) {
+      lines.splice(commentIndex, 1);
+    }
     removed.push(parsed.key);
+    // Resume above the removed comment, even when the slot ended the file.
+    index = commentIndex;
   }
   if (removed.length > 0) while (lines.length > 0 && lines.at(-1)!.trim() === '') lines.pop();
   return [...new Set(removed)].sort();

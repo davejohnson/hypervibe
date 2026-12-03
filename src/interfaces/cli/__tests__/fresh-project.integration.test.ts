@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
+import { SecretStore } from '../../../adapters/secrets/secret-store.js';
 import { createCommandRegistry } from '../../../application/commands.js';
 import { createCommandContext } from '../../../application/context.js';
+import { runWithWorkspaceDirectories } from '../../../lib/workspace-context.js';
 import type { CliIo } from '../io.js';
 import { runCli } from '../run.js';
 
@@ -14,12 +17,17 @@ let tempDir: string;
 
 beforeEach(() => {
   SqliteAdapter.resetInstance();
+  SecretStore.resetInstance();
   tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-fresh-cli-'));
-  SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  vi.stubEnv('HYPERVIBE_DATA_DIR', path.join(tempDir, 'profile'));
+  vi.stubEnv('HYPERVIBE_SECRET_KEY', randomBytes(32).toString('hex'));
+  SqliteAdapter.getInstance().migrate();
 });
 
 afterEach(() => {
   SqliteAdapter.resetInstance();
+  SecretStore.resetInstance();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -45,6 +53,41 @@ function captureIo(stdin = '') {
 }
 
 describe('fresh-project CLI workflow', () => {
+  it.each([
+    ['blank line between slots, final newline', '\n\n', '\n'],
+    ['blank line between slots, no final newline', '\n\n', ''],
+    ['adjacent slots, final newline', '\n', '\n'],
+    ['adjacent slots, no final newline', '\n', ''],
+  ])('saves an unchanged cloud spec with obsolete slots at the end of the template (%s)', async (_label, separator, ending) => {
+    vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+    const project = 'dotenv-upgrade';
+    const repo = path.join(tempDir, project);
+    mkdirSync(path.join(repo, '.hypervibe'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const spec = { version: 1, project, environments: { staging: {
+      hosting: { provider: 'cloudrun' },
+      envVars: { APP_MODE: 'test', LOG_LEVEL: 'info' },
+    } } };
+    const specPath = path.join(repo, '.hypervibe', 'spec.json');
+    const template = path.join(repo, '.env.example');
+    writeFileSync(specPath, JSON.stringify(spec));
+    const ownerSlot = '# Set by the project owner\nOWNER_SETTING=\n';
+    // Older versions wrote these documentation slots for cloud environments.
+    const comment = '# Hypervibe: Runtime value declared in the spec for staging; keep this entry empty to use the reviewed spec value.';
+    const slots = ['APP_MODE', 'LOG_LEVEL'].map(key => `${comment}\n# ${key}=`);
+    writeFileSync(template, ownerSlot + '\n' + slots.join(separator) + ending);
+    execFileSync('git', ['add', '.hypervibe/spec.json', '.env.example'], { cwd: repo });
+
+    const write = captureIo(JSON.stringify({ project, spec }));
+    const code = await runWithWorkspaceDirectories([repo], () =>
+      runCli(['spec', '--input', '-', '--json'], { io: write.io }));
+    const result = JSON.parse(write.stdout());
+    expect(code, result.error?.message).toBe(0);
+    expect(result).toMatchObject({ ok: true, data: { envTemplate: { removedKeys: ['APP_MODE', 'LOG_LEVEL'] } } });
+    expect(readFileSync(template, 'utf8')).toBe(ownerSlot);
+    expect(JSON.parse(readFileSync(specPath, 'utf8'))).toMatchObject(spec);
+  });
+
   it('exposes the shared resource note in JSON and human output without blocking a divergent spec', async () => {
     const registry = createCommandRegistry(createCommandContext());
     const write = captureIo(JSON.stringify({
