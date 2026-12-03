@@ -9,6 +9,11 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { registerConnectionsTools } from '../../tools/connections.tools.js';
 import * as awsConnect from '../aws-connect.js';
 import * as azureConnect from '../azure-connect.js';
+import * as awsLogin from '../aws-sign-in.js';
+import * as azureLogin from '../azure-sign-in.js';
+import * as awsSetup from '../../adapters/providers/aws/aws-setup.client.js';
+import * as azureSetup from '../../adapters/providers/azure/azure-setup.client.js';
+import * as connections from '../../domain/services/connection-ops.service.js';
 import { cloudEngineForConnection } from '../cloud-engines.js';
 import { CommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
@@ -18,11 +23,12 @@ import { migrateEnvironment } from '../migrate.js';
 let directory: string;
 beforeEach(() => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-engine-connect-migrate-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Network forbidden'); }));
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 // Contract: generic code selects a cloud's behavior from the engine registry
 // (ARCHITECTURE.md, Enforced Boundaries); the tool only renders the step it gets back.
@@ -34,6 +40,47 @@ describe('guided connection through the engine registry', () => {
     registerConnectionsTools(commands, ctx);
     return { project, commands };
   }
+
+  it.each(['aws', 'azure'] as const)('requires fresh chat approval when %s permissions change within the same target', async provider => {
+    const { commands, project } = fixture();
+    const accountId = '123456789012', subscriptionId = '22222222-2222-4222-8222-222222222222';
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const change = { id: 'permissions', change: 'Deploy the app', state: 'update' as const };
+    const awsPlan = { accountId, region: 'us-east-1', signedInAs: 'operator', deployRole: 'deploy', githubOwners: [],
+      retiringRoles: [], changes: [change], ready: false };
+    const azurePlan = { tenantId, subscriptionId, subscriptionName: 'Example', location: 'westus2', signedInAs: 'operator',
+      resourceGroup: 'app', appName: 'deploy', vaultName: 'vault', environments: [], changes: [change], ready: false };
+    vi.spyOn(awsLogin, 'signInToAws').mockResolvedValue({ status: 'signed_in', session: { accountId } } as never);
+    vi.spyOn(azureLogin, 'signInToAzure').mockResolvedValue({ status: 'signed_in', session: { tenantId } } as never);
+    vi.spyOn(awsSetup, 'planAwsSetup').mockResolvedValue(awsPlan);
+    vi.spyOn(azureSetup, 'listAzureSubscriptions').mockResolvedValue({ subscriptions: [{ subscriptionId, tenantId, displayName: 'Example' }], unreachable: [] });
+    vi.spyOn(azureSetup, 'planAzureSetup').mockResolvedValue(azurePlan);
+    const awsApply = vi.spyOn(awsSetup, 'applyAwsSetup').mockResolvedValue({ roleArn: 'deploy', key: { accessKeyId: 'local', secretAccessKey: 'fixture' } });
+    const azureApply = vi.spyOn(azureSetup, 'applyAzureSetup').mockResolvedValue({ resourceGroup: 'app', clientId: 'deploy', servicePrincipalId: 'principal',
+      secret: { value: 'fixture', expiresAt: '2030-01-01T00:00:00Z' } });
+    vi.spyOn(connections, 'saveConnection').mockResolvedValue({ success: true } as never);
+    vi.spyOn(connections, 'verifyConnection').mockResolvedValue({ kind: 'verified' } as never);
+
+    const run = (input: Record<string, unknown> = {}) => commands.execute('hv_connections', { action: 'connect', provider, project: project.name, ...input });
+    const target = provider === 'aws' ? { awsAccountId: accountId } : { azureSubscriptionId: subscriptionId, azureApproved: true };
+    const apply = provider === 'aws' ? awsApply : azureApply;
+    const preview = await run();
+    const first = preview.data as { setupPreviewId?: string };
+    expect(preview.data).toMatchObject({ status: 'needs_approval', changes: [{ change: 'Deploy the app' }] });
+    // The permission changes while the provider account, change ID and number of changes all stay the same.
+    change.change = 'Deploy the app and read application logs';
+    const stale = await run({ ...target, setupPreviewId: first.setupPreviewId });
+    expect(apply).not.toHaveBeenCalled();
+    expect(stale.data).toMatchObject({ status: 'needs_approval', changes: [{ change: change.change }] });
+    const current = (stale.data as { setupPreviewId: string }).setupPreviewId;
+    expect(current).toBeTruthy();
+    expect(current).not.toBe(first.setupPreviewId);
+    expect((await run(target)).data).toMatchObject({ status: 'needs_approval' });
+    expect(apply).not.toHaveBeenCalled();
+    const approvals = await Promise.all([run({ ...target, setupPreviewId: current }), run({ ...target, setupPreviewId: current })]);
+    expect(approvals.map(result => (result.data as { status: string }).status).sort()).toEqual(['connected', 'needs_approval']);
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
 
   it('offers a guided connection for AWS and Azure only', () => {
     expect(['aws', 'azure', 'cloudrun', 'railway'].map((provider) => Boolean(cloudEngineForConnection(provider)))).toEqual([true, true, false, false]);

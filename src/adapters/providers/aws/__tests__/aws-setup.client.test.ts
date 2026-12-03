@@ -1,5 +1,8 @@
 import { GetPolicyCommand, GetPolicyVersionCommand, GetRoleCommand, GetUserCommand, IAMClient, ListAttachedRolePoliciesCommand, ListRolesCommand, NoSuchEntityException } from '@aws-sdk/client-iam';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { awsConnectionScope, chooseAwsRegion, connectAws } from '../../../../application/aws-connect.js';
 import { ACCOUNT_DEPLOY_ROLE, appBoundaryDocument, awsAccessCurrent, BOUNDARY, deployPolicyDocument, planAwsSetup, trustedGitHubOwners, WEB_INFRASTRUCTURE_POLICY } from '../aws-setup.client.js';
 
@@ -135,6 +138,9 @@ describe('saved AWS access', () => {
   });
 
   it.each([true, false])('shows existing resource authority in both connection approvals even when the policy is already current (custom HTTPS %s)', async customDomains => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'hv-aws-setup-'));
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    onTestFinished(() => { vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }); });
     const login = await import('../../../../application/aws-sign-in.js');
     const store = await import('../../../secrets/secret-store.js');
     const { ConnectionRepository } = await import('../../../db/repositories/connection.repository.js');
@@ -155,7 +161,7 @@ describe('saved AWS access', () => {
       page = [review?.leadHtml, ...(review?.items ?? [])].join(' ');
       return { status: 'signed_in', session };
     });
-    const result = await connectAws({ project: { name: 'demo' } as never });
+    const result = await connectAws({ project: { id: 'demo', name: 'demo' } as never });
     expect(result.status).toBe('needs_approval');
     if (result.status !== 'needs_approval') throw new Error('Missing connection review');
     for (const approval of [page, result.message]) {

@@ -53,7 +53,8 @@ Each hostname gets its own CloudFront distribution. After CloudFront reports it 
   `aws login` (same-device client, PKCE, DPoP). The admin session stays in memory
   and is used once for setup. Nothing to install.
 - **One sign-in, one click.** After signing in, the local page lists the exact
-  setup changes and the person approves them there.
+  setup changes and the person approves them there. To approve in chat, pass the
+  preview’s account ID as `awsAccountId` together with its `setupPreviewId`.
 - **Expired-session 400.** AWS returns `400 Bad Request` with no redirect when
   the browser holds cookies from an expired AWS session
   ([aws/aws-cli#10186](https://github.com/aws/aws-cli/issues/10186)). The page

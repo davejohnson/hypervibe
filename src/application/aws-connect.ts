@@ -8,6 +8,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAws, type AwsSignInSession } from './aws-sign-in.js';
+import { reviewChatSetup } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
 import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
@@ -27,7 +28,7 @@ export function chooseAwsRegion(spec?: ProjectSpec): string {
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
-  | { status: 'needs_approval'; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
 /**
@@ -40,6 +41,7 @@ export async function connectAws(params: {
   spec?: ProjectSpec;
   /** The exact account from a chat preview; present only after the person approves there. */
   approveAccountId?: string;
+  setupPreviewId?: string;
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<AwsConnectResult> {
@@ -80,11 +82,12 @@ export async function connectAws(params: {
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
   const plan = await planFor(signedIn.session);
-  if (params.approveAccountId === plan.accountId) return finishSetup(params.project, signedIn.session, plan, repo);
+  const approval = reviewChatSetup(params.project, 'aws', plan, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
+  if (approval.approved) return finishSetup(params.project, signedIn.session, plan, repo);
   return {
-    status: 'needs_approval', accountId: plan.accountId, region, signedInAs: plan.signedInAs,
+    status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: plan.accountId, region, signedInAs: plan.signedInAs,
     changes: plan.changes.map(({ id, change, state }) => ({ id, change, state })),
-    message: `Signed in to AWS account ${plan.accountId}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${awsCertificateAccessReview(plan.customDomains)}`,
+    message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to AWS account ${plan.accountId}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${awsCertificateAccessReview(plan.customDomains)}`,
   };
 }
 
@@ -160,10 +163,11 @@ async function finishSetup(project: Project, session: AwsSignInSession, plan: Aw
 /** AWS's guided connection as one engine step; `input.awsAccountId` approves the previewed account. */
 export async function connectAwsStep(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep> {
   const accountId = typeof params.input.awsAccountId === 'string' ? params.input.awsAccountId : undefined;
-  const result = await connectAws({ project: params.project, ...(params.spec ? { spec: params.spec } : {}), ...(accountId ? { approveAccountId: accountId } : {}) });
+  const setupPreviewId = typeof params.input.setupPreviewId === 'string' ? params.input.setupPreviewId : undefined;
+  const result = await connectAws({ project: params.project, ...(setupPreviewId && { setupPreviewId }), ...(params.spec ? { spec: params.spec } : {}), ...(accountId ? { approveAccountId: accountId } : {}) });
   if (result.status === 'needs_approval') {
     return { status: 'needs_approval', result,
-      hint: 'Show the account, region, what the role can do to existing resources, and each change before asking for approval. On approval call again with awsAccountId set to this accountId.',
+      hint: 'Show the account, region, what the role can do to existing resources, and each change before asking for approval. On approval call again with awsAccountId and setupPreviewId from this preview.',
       ask: `Ask the user to approve setting up Hypervibe in AWS account ${result.accountId}.` };
   }
   if (result.status === 'waiting') {

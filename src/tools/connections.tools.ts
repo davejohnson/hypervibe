@@ -211,6 +211,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       migrationSourceEnvironment: z.string().min(1).optional().describe('Existing source environment in the selected project for migration access preparation.'),
       purpose: z.string().max(160).optional().describe('action="connect": what Hypervibe will do with this access, as a short phrase that follows "so it can", for example "move staging.example.com to Google Cloud". Shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements" by environment or select the environment for setup guidance. For GCP bootstrap and prepare, this selects the declared hosting.gcpProjectId and default region. For connect, the environment appears on the connect page.'),
+      setupPreviewId: z.string().uuid().optional().describe('The exact AWS or Azure setup preview the user approved in chat. Pass it with the same account or subscription.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('provider="aws" action="connect": the exact accountId from the preview, passed only after the user approves its changes. action="remove-project": the exact account to remove Hypervibe\'s setup from.'),
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
@@ -258,6 +259,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         awsAccountId,
         azureSubscriptionId,
         azureApproved,
+        setupPreviewId,
         adminAuth,
         adminCredentialsJson,
         adminCredentialsJsonRef,
@@ -267,6 +269,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         confirm: explicitConfirmation,
       } = input;
       let scope = requestedScope;
+      if (setupPreviewId && (action !== 'connect' || (provider !== 'aws' && provider !== 'azure'))) {
+        return commandError('VALIDATION', 'Use setupPreviewId with action="connect" for the AWS or Azure setup you reviewed.');
+      }
       if (gcpProjectDisplayName !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
         return commandError('VALIDATION', 'Use gcpProjectDisplayName with action="bootstrap" and provider="cloudrun".');
       }
@@ -418,7 +423,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if (!connectProject) return commandError('VALIDATION', `provider="${provider}" action="connect" needs the project (run it from the app repository or pass project).`, { next: ['hv_connections'] });
         const specResult = new SpecStore().preview(connectProject);
         const step = await connecting.connect({ project: connectProject, ...(specResult ? { spec: specResult } : {}),
-          input: { awsAccountId, azureSubscriptionId, azureApproved } });
+          input: { awsAccountId, azureSubscriptionId, azureApproved, setupPreviewId } });
         if (step.status === 'invalid') return commandError('VALIDATION', step.message ?? 'The connection input is invalid.', { next: ['hv_connections'] });
         if (step.status === 'failed') return commandError('PROVIDER_ERROR', step.message ?? 'The connection did not complete.', { next: ['hv_connections'] });
         if (step.status === 'connected') return commandSuccess(step.result, { ...(step.next ? { next: step.next } : {}) });

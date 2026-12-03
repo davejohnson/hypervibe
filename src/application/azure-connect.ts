@@ -7,6 +7,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAzure, type AzureSignInSession } from './azure-sign-in.js';
+import { reviewChatSetup } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyAzureSetup, listAzureSubscriptions, planAzureSetup, type AzureSetupChange, type AzureSetupPlan, type AzureSubscription } from '../adapters/providers/azure/azure-setup.client.js';
@@ -38,7 +39,7 @@ export type AzureConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
   | { status: 'needs_subscription'; subscriptions: AzureSubscription[]; message: string }
-  | { status: 'needs_approval'; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; subscriptionId: string; location: string; resourceGroup: string; message: string };
 
 /**
@@ -53,6 +54,7 @@ export async function connectAzure(params: {
   subscriptionId?: string;
   /** True only after the person approved the preview in chat. */
   approved?: boolean;
+  setupPreviewId?: string;
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<AzureConnectResult> {
@@ -111,11 +113,12 @@ export async function connectAzure(params: {
   const subscription = early ?? await choose(signedIn.session);
   if ('status' in subscription) return subscription;
   const plan = await planFor(signedIn.session, subscription);
-  if (params.approved && params.subscriptionId === subscription.subscriptionId) return finishSetup(params.project, signedIn.session, plan);
+  const approval = reviewChatSetup(params.project, 'azure', plan, params.approved && params.subscriptionId === subscription.subscriptionId ? params.setupPreviewId : undefined);
+  if (approval.approved) return finishSetup(params.project, signedIn.session, plan);
   return {
-    status: 'needs_approval', subscriptionId: subscription.subscriptionId, subscriptionName: subscription.displayName, location, signedInAs: plan.signedInAs,
+    status: 'needs_approval', setupPreviewId: approval.setupPreviewId, subscriptionId: subscription.subscriptionId, subscriptionName: subscription.displayName, location, signedInAs: plan.signedInAs,
     changes: plan.changes.map(({ id, change, state }) => ({ id, change, state })),
-    message: `Signed in to Azure as ${plan.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${subscription.displayName} to set up Hypervibe's access (they cost nothing).`,
+    message: (params.approved ? 'Please review the current setup before approving it. ' : '') + `Signed in to Azure as ${plan.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${subscription.displayName} to set up Hypervibe's access (they cost nothing).`,
   };
 }
 
@@ -174,7 +177,8 @@ export async function connectAzureStep(params: { project: Project; spec?: Projec
   const subscriptionId = typeof params.input.azureSubscriptionId === 'string' ? params.input.azureSubscriptionId : undefined;
   const approved = params.input.azureApproved === true;
   if (approved && !subscriptionId) return { status: 'invalid', result: {}, message: 'azureApproved needs the azureSubscriptionId from the preview.' };
-  const result = await connectAzure({ project: params.project, ...(params.spec ? { spec: params.spec } : {}),
+  const setupPreviewId = typeof params.input.setupPreviewId === 'string' ? params.input.setupPreviewId : undefined;
+  const result = await connectAzure({ project: params.project, ...(setupPreviewId && { setupPreviewId }), ...(params.spec ? { spec: params.spec } : {}),
     ...(subscriptionId ? { subscriptionId } : {}), ...(approved ? { approved: true } : {}) });
   if (result.status === 'needs_subscription') {
     return { status: 'needs_choice', result,
@@ -183,7 +187,7 @@ export async function connectAzureStep(params: { project: Project; spec?: Projec
   }
   if (result.status === 'needs_approval') {
     return { status: 'needs_approval', result,
-      hint: 'Show the user the subscription, region and each change in one short list, then ask them to approve. On approval call again with azureSubscriptionId set to this subscriptionId and azureApproved=true.',
+      hint: 'Show the user the subscription, region and each change in one short list, then ask them to approve. On approval call again with azureApproved=true and the azureSubscriptionId and setupPreviewId from this preview.',
       ask: `Ask the user to approve setting up Hypervibe in Azure subscription ${result.subscriptionName}.` };
   }
   if (result.status === 'waiting') {
