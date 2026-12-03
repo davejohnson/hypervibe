@@ -88,8 +88,8 @@ function fixture() {
 }
 
 describe('legacy engine regional setup adoption', () => {
-  it('previews explicit imports for exact proven existing build resources', async () => {
-    const f = fixture(); const result = await runCloudPrepare(f.params);
+  it.each([undefined, gcpProjectId])('previews imports for the exact repository and bucket used by a release (project selection: %s)', async environmentProjectId => {
+    const f = fixture(); const result = await runCloudPrepare({ ...f.params, environmentProjectId });
     expect(result.success, String(result.error)).toBe(true);
     expect(f.configurations[0]?.imports).toMatchObject({ 'google_storage_bucket.build_source': bucket, [repositoryAddress]: repository });
     expect(JSON.stringify(f.configurations[0])).toContain('prevent_destroy');
