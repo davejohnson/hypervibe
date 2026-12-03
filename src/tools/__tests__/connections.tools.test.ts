@@ -101,7 +101,7 @@ async function makeClient() {
 }
 
 describe('hv_connections', () => {
-  it.each(['catalog', 'describe'])('%s uses a fresh repository Git remote only for form labels, without creating project or credential scope', async mode => {
+  it.each(['catalog', 'describe'])('%s offers the GitHub sign-in from a fresh repository, without creating project or credential scope', async mode => {
     const previousCwd = process.cwd();
     process.chdir(tempDir);
     execFileSync('git', ['init', '--quiet'], { cwd: tempDir });
@@ -112,11 +112,10 @@ describe('hv_connections', () => {
       const result = await t.call('hv_connections', { repositoryContext: true, ...(mode === 'describe' ? { provider: 'github', action: 'describe' } : {}) });
       expect(result.ok).toBe(true);
       const provider = mode === 'describe' ? result.data.provider : result.data.availableProviders.deployment.find((entry: { name: string }) => entry.name === 'github');
-      const link = provider.setupHelpUrls.find((entry: { url: string }) => entry.url.includes('/personal-access-tokens/new'));
-      const url = new URL(link.url);
-      expect(url.searchParams.get('target_name')).toBe('acme');
-      expect(url.searchParams.get('name')).toBe('Hypervibe repository: acme/storefront');
-      expect(url.searchParams.get('description')).toBe('Hypervibe repository management for acme/storefront');
+      expect(provider.credentialExample).toBe('hv_connections provider="github" action="connect"');
+      expect(provider.setupHelpUrl).toBeUndefined();
+      expect(provider.setupHelpUrls).toBeUndefined();
+      expect(JSON.stringify(provider)).not.toMatch(/github\.com\/settings\/|HYPERVIBE_GITHUB_TOKEN|read:packages/);
       if (mode === 'describe') {
         expect(result.data.connectionSetup.scope).toBeUndefined();
         expect(result.data.connectionSetup.project).toBeUndefined();
@@ -290,10 +289,8 @@ describe('hv_connections', () => {
       const result = await t.call('hv_connections', { action: 'describe', provider: 'github', project: project.name, scope: 'acme/checkout' });
       expect(result.ok).toBe(true);
       expect(result.data.provider.name).toBe('github');
-      const url = new URL(result.data.connectionSetup.recommendedSetupUrl);
-      expect(url.searchParams.get('description')).toBe('Hypervibe GitHub API for acme/checkout');
-      const fine = result.data.provider.setupHelpUrls.find((link: { url: string }) => link.url.includes('/personal-access-tokens/new'));
-      expect(new URL(fine.url).searchParams.get('target_name')).toBe('acme');
+      expect(result.data.connectionSetup.credentialExample).toBe('hv_connections project="storefront" provider="github" scope="acme/checkout" action="connect"');
+      expect(result.data.connectionSetup.recommendedSetupUrl).toBeUndefined();
       expect(result.data.connectionSetup.agentSetup).toBeUndefined();
       expect(new ConnectionRepository().findAll()).toEqual([]);
       expect(db.prepare('select total_changes() as count').get()).toEqual(before);
@@ -1104,7 +1101,6 @@ describe('hv_connections', () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.configuredRoles).toEqual([
-      { issuer: 'GitHub', sourceField: 'HYPERVIBE_GITHUB_TOKEN', destinationRole: 'provider-management', connectionField: 'apiToken', scope: 'global' },
       { issuer: 'GitHub', sourceField: 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', destinationRole: 'package-read', connectionField: 'packageReadToken', scope: 'global' },
     ]);
     expect(JSON.stringify(result)).not.toContain('gh-api-token');
@@ -1265,7 +1261,7 @@ describe('hv_connections', () => {
     await t.close();
   });
 
-  it('warns when a verified GitHub token only has package-read scope', async () => {
+  it('points an older pasted key that only reads packages to the sign-in', async () => {
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
       login: 'davejohnson',
@@ -1281,8 +1277,8 @@ describe('hv_connections', () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.status).toBe('verified');
-    expect(result.warnings).toContainEqual(expect.stringContaining('missing classic PAT scope(s): repo, workflow'));
-    expect(result.warnings).toContainEqual(expect.stringContaining('read:packages-only token is only enough for GHCR image pulls'));
+    expect(result.warnings).toContainEqual(expect.stringContaining('cannot set up deploys (it lacks repo, workflow)'));
+    expect(result.warnings).toContainEqual(expect.stringContaining('Sign in instead with hv_connections provider="github" action="connect".'));
     await t.close();
   });
 

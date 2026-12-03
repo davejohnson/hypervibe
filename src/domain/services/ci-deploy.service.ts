@@ -5,7 +5,7 @@ import { prepareGitHubCredentialRollout, observeGitHubCredentialRollout } from '
 import { acceptedCredentialCiInputs } from './accepted-credential-inputs.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
-import { githubPackagePullSetupKeys, githubPackagePullSource } from '../../adapters/providers/github/package-pull.js';
+import { githubPackagePullSetup, githubPackagePullSource } from '../../adapters/providers/github/package-pull.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
@@ -33,7 +33,7 @@ import {
 } from './ios-release-workflow.service.js';
 import { getVerifiedAppStoreConnectCredentials } from './appstore-ops.service.js';
 import { proposeGitHubInfrastructureFiles } from './github-infrastructure.service.js';
-import { connectionSetupDetails, connectionSetupUrl, formatConnectionGuidance, GITHUB_TOKEN_URLS } from './connection-guidance.js';
+import { connectionSetupDetails, formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import { resolveExternalDatabaseUrl } from './database-ops.service.js';
 import {
   APPLIED_SPEC_HASH_OPERATION,
@@ -78,12 +78,13 @@ export function missingProviderSecretsMessage(provider: string, missingProviderS
   }
   if (missingImageRegistrySecrets) {
     const displayName = providerRegistry.getMetadata(provider)?.displayName ?? provider;
-    const keys = githubPackagePullSetupKeys(options.scope);
-    const setup = connectionSetupDetails('github', { ...options, requiredCredentialKeys: keys });
-    const form = keys.includes('apiToken')
-      ? `Use separate credentials (create the package token at ${connectionSetupUrl(GITHUB_TOKEN_URLS.packageRead, options)}) or assign one combined classic token to both roles (create the combined token at ${setup.recommendedSetupUrl}).`
-      : `Add the package-read role to your existing connection (${setup.recommendedSetupUrl}).`;
-    parts.push(`For ${displayName} GHCR image pulls, packageReadToken needs read:packages. ${form} Connect with ${setup.credentialExample}`);
+    const pull = githubPackagePullSetup(options.scope);
+    const signedIn = !pull.requiredCredentialKeys.includes('apiToken');
+    const setup = connectionSetupDetails('github', { project: options.project, scope: signedIn ? pull.scope : options.scope,
+      requiredCredentialKeys: pull.requiredCredentialKeys });
+    parts.push(signedIn
+      ? `${displayName} needs one pasted GitHub key (read:packages) to pull the app's private image. Create it at ${setup.recommendedSetupUrl} and add it with ${setup.credentialExample}`
+      : `Sign in to GitHub with ${setup.credentialExample}. ${displayName} then needs one pasted GitHub key (read:packages) to pull the app's private image; run hv_plan again after signing in and Hypervibe shows how to add it.`);
   }
   return parts.join(' ');
 }
@@ -92,8 +93,7 @@ export function githubCiDeployPermissionProblem(
   verification: { scopes?: string[] },
   options: { repo?: string } = {}
 ): { missingScopes: string[]; hint: string } | null {
-  // GitHub exposes x-oauth-scopes for classic PATs. Fine-grained PATs may not
-  // report classic scopes here, so only enforce when the scope header exists.
+  // Only an older pasted classic key reports scopes; the browser sign-in reports none and is not checked here.
   if (!verification.scopes?.length) {
     return null;
   }
@@ -104,14 +104,7 @@ export function githubCiDeployPermissionProblem(
   }
   return {
     missingScopes,
-    hint: [
-      `The GitHub apiToken is verified but missing classic PAT scope(s): ${missingScopes.join(', ')}.`,
-      'A read:packages-only token is only enough for GHCR image pulls; it cannot create/update deploy workflows or repository secrets.',
-      formatConnectionGuidance('github', {
-        scope: options.repo,
-        intro: 'Reconnect GitHub with CI deploy permissions.',
-      }),
-    ].join(' '),
+    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'set up deploys', options.repo),
   };
 }
 

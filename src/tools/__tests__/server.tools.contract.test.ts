@@ -122,7 +122,7 @@ describe('server tool surface', () => {
     await server.close();
   });
 
-  it('preserves GitHub form fields and the link policy through a real connection response', async () => {
+  it('answers a missing GitHub connection with the browser sign-in and no key to create', async () => {
     const { client, server } = await makeClient(tempDir);
     try {
       const response = await client.callTool({
@@ -135,23 +135,11 @@ describe('server tool surface', () => {
         (body.error?.details as { connectionSetup: unknown }).connectionSetup,
         { provider: 'github', scope: 'acme/storefront' }
       );
-      const recommended = new URL(setup.recommendedSetupUrl);
-      expect(recommended.pathname).toBe('/settings/tokens/new');
-      expect(recommended.searchParams.get('description')).toBe('Hypervibe GitHub API for acme/storefront');
-      expect(recommended.searchParams.get('scopes')).toBe('repo,workflow');
-
-      // GitHub documents these form parameters independently of Hypervibe:
-      // https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#pre-filling-fine-grained-personal-access-token-details-using-url-parameters
-      // This checks emitted guidance, not the authenticated GitHub browser form.
-      const fineGrainedLink = (setup.setupUrls as string[]).find(link => link.includes('/personal-access-tokens/new'))!;
-      const fineGrained = new URL(fineGrainedLink.slice(fineGrainedLink.indexOf('https://')));
-      expect(fineGrained.searchParams.get('name')).toBe('Hypervibe repository: acme/storefront');
-      expect(fineGrained.searchParams.get('description')).toBe('Hypervibe repository management for acme/storefront');
-      expect(fineGrained.searchParams.get('target_name')).toBe('acme');
-      expect(fineGrained.searchParams.get('expires_in')).toBe('90');
-      expect(fineGrained.searchParams.get('contents')).toBe('write');
-      expect(fineGrained.searchParams.get('workflows')).toBe('write');
-      expect(JSON.stringify(response.content)).toContain(fineGrained.href);
+      expect(setup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(setup.roles).toBeUndefined();
+      const text = JSON.stringify(response.content);
+      expect(text).not.toContain('github.com/settings/');
+      expect(text).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|read:packages|packageReadToken/);
       expect(body.agentInstruction?.action).toBe('ask_user');
       expect(body.agentInstruction?.message).toContain('Preserve the complete query string');
       expect(body.agentInstruction?.message).toContain('name and description');

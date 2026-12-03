@@ -29,6 +29,8 @@ export interface GitHubSignInCredentials {
   refreshToken: string;
   accessExpiresAt: string;
   refreshExpiresAt: string;
+  /** Pasted separately, only for a host that pulls the app's private image (Railway). */
+  packageReadToken?: string;
 }
 
 export type GitHubRepositoryAccess =
@@ -80,8 +82,19 @@ export function savedGitHubSignIn(): { connection: Connection; credentials: GitH
   return { connection, credentials: credentials as GitHubSignInCredentials };
 }
 
-const encrypt = (login: string, access: GitHubAccess): string => getSecretStore().encryptObject({ apiToken: access.accessToken, login,
-  refreshToken: access.refreshToken, accessExpiresAt: access.accessExpiresAt, refreshExpiresAt: access.refreshExpiresAt } satisfies GitHubSignInCredentials);
+/** The read:packages key Railway needs is pasted separately onto this connection; it stays with the account it was verified for. */
+const encrypt = (login: string, access: GitHubAccess, packageReadToken?: string): string => getSecretStore().encryptObject({ apiToken: access.accessToken, login,
+  refreshToken: access.refreshToken, accessExpiresAt: access.accessExpiresAt, refreshExpiresAt: access.refreshExpiresAt,
+  ...(packageReadToken ? { packageReadToken } : {}) } satisfies GitHubSignInCredentials);
+
+function savedPackageKey(login: string): string | undefined {
+  const connection = new ConnectionRepository().findByProviderAndScope('github', null);
+  if (!connection) return undefined;
+  try {
+    const saved = getSecretStore().decryptObject<{ login?: unknown; packageReadToken?: unknown }>(connection.credentialsEncrypted);
+    return saved.login === login && typeof saved.packageReadToken === 'string' ? saved.packageReadToken : undefined;
+  } catch { return undefined; }
+}
 
 async function connected(accessToken: string, reach: GitHubAppReach, repository: string | undefined, deps: GitHubSignInDeps): Promise<GitHubConnectResult> {
   const base = { status: 'connected' as const, login: reach.login, accounts: reach.installations.map(entry => entry.account), chooseUrl: GITHUB_APP_INSTALL_URL };
@@ -131,7 +144,7 @@ export async function connectGitHub(params: { repository?: string; waitMs?: numb
         waiting = undefined;
         return { status: 'failed', message: 'GitHub approved the sign-in but the account could not be read. Start the connection again.' };
       }
-      new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: encrypt(reach.login, result.access) }]);
+      new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: encrypt(reach.login, result.access, savedPackageKey(reach.login)) }]);
       waiting = undefined;
       return connected(result.access.accessToken, reach, params.repository, deps);
     }
@@ -196,7 +209,7 @@ export async function renewGitHubSignInIfDue(overrides: Partial<GitHubSignInDeps
       const result: GitHubAccessAnswer = Date.parse(saved.credentials.refreshExpiresAt) <= deps.now().getTime()
         ? { state: 'ended', reason: 'expired' } : await deps.renew(saved.credentials.refreshToken, deps.now());
       if (result.state === 'granted') {
-        repository.recordVerificationIfUnchanged(saved.connection, 'verified', encrypt(saved.credentials.login, result.access));
+        repository.recordVerificationIfUnchanged(saved.connection, 'verified', encrypt(saved.credentials.login, result.access, saved.credentials.packageReadToken));
         return 'renewed';
       }
       if (result.state === 'ended') {

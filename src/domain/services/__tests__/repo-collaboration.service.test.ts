@@ -107,14 +107,13 @@ describe('repo-collaboration.service', () => {
     expect(protect).toHaveBeenCalledOnce();
   });
 
-  it('reports a GitHub connection block with token URL and permissions guidance', () => {
+  it('reports a GitHub connection block that points to the browser sign-in', () => {
     const { project, spec } = seedProjectAndSpec();
     const block = githubCollaborationConnectionBlock({ project, spec, environmentName: 'production' });
     expect(block).toMatchObject({ provider: 'github', scope: REPO });
-    expect(block?.reason).toContain('https://github.com/settings/tokens');
     expect(block?.reason).toContain('issue templates, labels, pull request templates, and branch protection');
-    expect(block?.reason).toContain('Issues read/write');
-    expect(block?.reason).toContain('Administration read/write');
+    expect(block?.reason).toContain(`hv_connections provider="github" scope="${REPO}" action="connect"`);
+    expect(block?.reason).not.toContain('github.com/settings/');
   });
 
   it('plans templates, labels, and branch protection drift', async () => {
@@ -209,10 +208,11 @@ describe('repo-collaboration.service', () => {
     });
   });
 
-  it('rejects classic PATs that cannot manage repository collaboration', () => {
+  it('sends an older pasted key that cannot manage collaboration to the sign-in', () => {
     const problem = githubCollaborationPermissionProblem({ scopes: ['read:packages'] }, { repo: REPO });
     expect(problem?.missingScopes).toEqual(['repo']);
-    expect(problem?.hint).toContain('missing classic PAT scope(s): repo');
-    expect(problem?.hint).toContain('https://github.com/settings/tokens');
+    expect(problem?.hint).toContain('it lacks repo');
+    expect(problem?.hint).toContain('Sign in instead with hv_connections provider="github" action="connect".');
+    expect(problem?.hint).not.toContain('github.com/settings/');
   });
 });

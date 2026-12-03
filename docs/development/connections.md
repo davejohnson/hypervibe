@@ -208,18 +208,26 @@ secret.
   renewal token; the person signs in again.
 - A repository the person has not included answers as absent. `connect` reports that as "choose repositories" with
   the app's install link, and keeps "could not check" separate.
-- The sign-in cannot read GitHub Packages; GitHub accepts only classic personal access tokens there.
+- The sign-in cannot read GitHub Packages; GitHub accepts only classic keys there. One pasted `read:packages` key
+  (`packageReadToken`) therefore remains, and only for a host that pulls the app's private image from GitHub
+  (`requiresGitHubPackagePull`, today Railway). It is saved on the verified GitHub connection Hypervibe uses for the
+  repository: the sign-in (no scope), or a key saved earlier for that repository or its owner. Renewals and a new sign-in by
+  the same account keep it; a different account does not inherit it.
+- Setup guidance for GitHub is the sign-in. It contains no key-creation link, and asks for the package key only when
+  the caller names it for such a host. Keys pasted before the sign-in existed keep working; nothing tells a person
+  to create another.
 - Saved GitHub access never leaves Hypervibe. A deploy passes the repository address and revision only, never the
   access itself, which GitHub cancels at each renewal.
 
 Verified live on 2026-12-02 with `hypervibe-auth`: sign-in, renewal without a secret, an included repository,
 reading workflows, secret names and the billing usage report, and that GitHub rejects the previous access straight
-after a renewal. Not yet verified: writes, organization-owned repositories.
+after a renewal. Not yet verified: writes, organization-owned repositories, and adding the package key to a
+signed-in connection against live GitHub (covered by local tests only).
 Tracking: [#991](https://github.com/davejohnson/hypervibe/issues/991).
 
 ## Credential roles during setup
 
-A GitHub management connection uses the explicitly selected repository PAT. Private image pulls use the separately assigned package-read role. Hypervibe suggests `HYPERVIBE_GITHUB_TOKEN` and `HYPERVIBE_GITHUB_PACKAGES_TOKEN` as reference names. Existing private references and explicitly mapped names still work, including an intentionally shared source mapped to both fields. A token with package permissions is assigned to the package role only when configured for that role. A build may receive a package credential as `NODE_AUTH_TOKEN`. GitHub itself issues the per-job `GITHUB_TOKEN`.
+GitHub repository access comes from the [browser sign-in](#github-browser-sign-in). The package key above is the only GitHub value a person supplies; Hypervibe suggests `HYPERVIBE_GITHUB_PACKAGES_TOKEN` as its reference name. GitHub itself issues the per-job `GITHUB_TOKEN`.
 
 For SendGrid, use a scoped private reference for the management connection and a separate `SENDGRID_API_KEY` runtime secret with `mail.send`. The suggested management reference name is `HYPERVIBE_SENDGRID_API_KEY`. Environments and repository secrets with the same destination name are separate consumers. Record the scope when reviewing their inventory. [GitHub package authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [SendGrid key permissions](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys).
 

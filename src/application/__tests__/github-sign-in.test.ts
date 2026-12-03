@@ -206,6 +206,35 @@ describe('keeping the GitHub sign-in renewed', () => {
     expect(savedGitHubSignIn()).toMatchObject({ connection: { status: 'verified' }, credentials: { apiToken: 'access-signed-in-again' } });
   });
 
+  it('keeps the pasted Railway image key through renewals and a new sign-in by the same account', async () => {
+    const stored = () => getSecretStore().decryptObject<Record<string, unknown>>(savedGitHubSignIn()!.connection.credentialsEncrypted);
+    const first = access('first');
+    const row = new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: getSecretStore().encryptObject({
+      apiToken: first.accessToken, login: 'dave', refreshToken: first.refreshToken, accessExpiresAt: first.accessExpiresAt,
+      refreshExpiresAt: first.refreshExpiresAt, packageReadToken: 'package-key' }) }])[0]!;
+
+    clock += 7.5 * 3600_000;
+    expect(await renewGitHubSignInIfDue(deps())).toBe('renewed');
+    expect(stored()).toMatchObject({ apiToken: 'access-second', packageReadToken: 'package-key' });
+
+    // Renewal ended: the same person signs in again and does not have to paste the key again.
+    new ConnectionRepository().updateStatus(row.id, 'failed');
+    const again = deps({ exchange: vi.fn(async (): Promise<GitHubAccessAnswer> => ({ state: 'granted', access: access('third') })) });
+    await connectGitHub({ deps: again });
+    expect(await connectGitHub({ deps: again })).toMatchObject({ status: 'connected' });
+    expect(stored()).toMatchObject({ apiToken: 'access-third', packageReadToken: 'package-key' });
+
+    // A different account must not inherit a key that belongs to someone else.
+    new ConnectionRepository().updateStatus(row.id, 'failed');
+    resetGitHubSignIn();
+    const other = deps({ exchange: vi.fn(async (): Promise<GitHubAccessAnswer> => ({ state: 'granted', access: access('fourth') })),
+      reach: vi.fn(async () => ({ login: 'erin', installations: [] })) });
+    await connectGitHub({ deps: other });
+    await connectGitHub({ deps: other });
+    expect(stored()).toMatchObject({ apiToken: 'access-fourth', login: 'erin' });
+    expect(stored()).not.toHaveProperty('packageReadToken');
+  });
+
   it('ignores a pasted key, which has nothing to renew', async () => {
     new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'ghp_pasted' }) }]);
     const d = deps();

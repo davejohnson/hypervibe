@@ -491,18 +491,19 @@ describe('ci-deploy.service', () => {
       expect(message).not.toContain('GHCR');
     });
 
-    it('includes GHCR reconnect guidance when IMAGE_REGISTRY_* secrets are missing', () => {
-      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN']);
+    it('asks a Railway app to sign in to GitHub first, then for the one pasted image key', () => {
+      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'], { scope: 'acme/storefront' });
       expect(message).toContain('Missing provider secrets: IMAGE_REGISTRY_USERNAME, IMAGE_REGISTRY_TOKEN.');
-      expect(message).toContain('For Railway GHCR image pulls, packageReadToken');
-      expect(message).toContain('packageReadToken needs read:packages');
+      expect(message).toContain('Sign in to GitHub with hv_connections provider="github" scope="acme/storefront" action="connect".');
+      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages) to pull the app\'s private image');
+      expect(message).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo|combined/);
       expect(message).not.toContain('Connect and verify railway');
     });
 
     it('includes both guidance blocks when API and registry secrets are missing', () => {
       const message = missingProviderSecretsMessage('railway', ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_TOKEN']);
       expect(message).toContain('Connect and verify railway');
-      expect(message).toContain('For Railway GHCR image pulls, packageReadToken');
+      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages)');
     });
 
   });
@@ -513,16 +514,17 @@ describe('ci-deploy.service', () => {
       expect(githubCiDeployPermissionProblem({ scopes: [] })).toBeNull();
     });
 
-    it('reports missing classic scopes with a reconnect hint', () => {
+    it('sends an older pasted key that lacks access to the sign-in instead of asking for another key', () => {
       const problem = githubCiDeployPermissionProblem(
         { scopes: ['read:packages'] },
         { repo: 'davejohnson/billforge' }
       );
       expect(problem).not.toBeNull();
       expect(problem!.missingScopes).toEqual(['repo', 'workflow']);
-      expect(problem!.hint).toContain('missing classic PAT scope(s): repo, workflow');
-      expect(problem!.hint).toContain('Reconnect GitHub with CI deploy permissions.');
-      expect(problem!.hint).toContain('scope="davejohnson/billforge"');
+      expect(problem!.hint).toContain('cannot set up deploys (it lacks repo, workflow)');
+      expect(problem!.hint).toContain('Sign in instead with hv_connections provider="github" action="connect".');
+      expect(problem!.hint).toContain('hv_connections provider="github" scope="davejohnson/billforge" action="remove"');
+      expect(problem!.hint).not.toContain('github.com/settings/');
     });
 
     it('returns null when repo and workflow scopes are both present', () => {

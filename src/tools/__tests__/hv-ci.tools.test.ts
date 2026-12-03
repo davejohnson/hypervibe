@@ -407,7 +407,8 @@ describe('hv_ci_status', () => {
       jobName: 'deploy',
     }));
     expect(res.data.diagnostics[0].summary).toContain('Railway will show no new deploy attempt');
-    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('hv_plan with secretRefs'));
+    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('https://github.com/settings/tokens/new?scopes=read:packages'));
+    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('credentialsKey="packageReadToken"'));
     await t.close();
   });
 

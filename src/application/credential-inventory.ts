@@ -455,7 +455,10 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
       try { credentials = ctx.secretStore.decryptObject(connection.credentialsEncrypted); }
       catch { gaps.add('A saved connection could not be read; credential source evidence is incomplete.'); continue; }
       const inputs = providerRegistry.getMetadata(metadata.name)?.credentials?.localEnvInputs ?? [];
-      const roles = inputs.length ? inputs : [{ envKey: '', credentialKeys: [metadata.credentials?.defaultScalarKey ?? 'credential'], comment: `${metadata.displayName} provider access` }];
+      // A provider's main credential is listed even when no local slot is suggested for it (GitHub's comes from the browser sign-in).
+      const mainKey = metadata.credentials?.defaultScalarKey ?? 'credential';
+      const roles = inputs.some(input => input.credentialKeys.includes(mainKey)) ? inputs
+        : [{ envKey: '', credentialKeys: [mainKey], comment: `${metadata.displayName} provider access` }, ...inputs];
       for (const input of roles) {
         for (const key of input.credentialKeys.filter(key => typeof credentials[key] === 'string')) {
           exactValues.push(credentials[key] as string);
