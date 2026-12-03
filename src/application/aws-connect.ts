@@ -1,14 +1,18 @@
 import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import type { EngineConnectStep } from './cloud-engines.js';
 import { AwsEngineCredentialsSchema, type AwsEngineCredentials } from '../adapters/providers/aws/aws-engine.adapter.js';
+import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
+import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
-import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
+import { type Connection, normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { signInToAws, type AwsSignInSession } from './aws-sign-in.js';
+import { discardAwsSignInSession, signInToAws, type AwsSignInSession } from './aws-sign-in.js';
 import { reviewChatSetup } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
 import { ACCOUNT_DEPLOY_ROLE, AwsSetupReviewError, applyAwsSetup, awsAccessCurrent, awsDeploymentKeyUserId, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
@@ -56,24 +60,56 @@ export async function connectAws(params: AwsConnectParams): Promise<AwsConnectRe
   return connectAccount(params).catch(setupFailure);
 }
 
+function savedCredentials(connection: Connection): AwsEngineCredentials | undefined {
+  try { return AwsEngineCredentialsSchema.parse(getSecretStore().decryptObject(connection.credentialsEncrypted)); }
+  catch { return undefined; }
+}
+
+/** The connection can be shared by a GitHub owner's projects. Keep their deployed account on reconnect. */
+function boundAwsTargets(scope: string | null, currentProjectId: string) {
+  const environments = new EnvironmentRepository();
+  const targets: Array<{ account: unknown; region: unknown }> = [];
+  for (const project of new ProjectRepository().findAll()) {
+    const repo = parseGitHubRepoFromRemote(project.gitRemoteUrl);
+    if (project.id !== currentProjectId && normalizeConnectionScope(awsConnectionScope(project, repo ?? undefined)) !== scope) continue;
+    for (const { platformBindings: binding } of environments.findByProjectId(project.id)) {
+      if (binding.provider === 'aws') targets.push({ account: binding.projectId, region: binding.environmentId });
+      if (binding.projectState !== undefined) {
+        const state = projectStateBindingSchema.parse(binding.projectState);
+        if (state.store.provider === 'aws') targets.push(state.store);
+      }
+    }
+  }
+  return targets;
+}
+
+type ConnectionPlan = AwsSetupPlan & { replacingLocalConnection?: string };
+
 async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResult> {
   const repo = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
-  const installed = new ConnectionRepository().findAllByProvider('aws').find(row => row.scope === normalizeConnectionScope(awsConnectionScope(params.project, repo)));
-  let region = chooseAwsRegion(params.spec);
-  if (installed) {
-    try { region = AwsEngineCredentialsSchema.parse(getSecretStore().decryptObject(installed.credentialsEncrypted)).region; }
-    catch { throw new AwsSetupReviewError('The existing AWS deployment connection could not be read. Recover its saved credentials before reconnecting.'); }
-  }
+  const scope = normalizeConnectionScope(awsConnectionScope(params.project, repo));
+  const installed = new ConnectionRepository().findAllByProvider('aws').find(row => row.scope === scope);
+  const access = installed && savedCredentials(installed);
+  const regions = installed && !access ? [...new Set(boundAwsTargets(scope, params.project.id).map(target => target.region))] : [];
+  const boundRegion = regions.length === 1 ? AwsEngineCredentialsSchema.shape.region.safeParse(regions[0]).data : undefined;
+  const region = access?.region ?? boundRegion ?? chooseAwsRegion(params.spec);
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
   const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && environmentDomains(env).length > 0);
   const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
   if (reused) return reused;
-  const planFor = (session: AwsSignInSession) => planAwsSetup(session, {
-    project: params.project.name, region, savedKeys: savedAccountKeys(params.project, repo, session.accountId), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}),
-    ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}),
-  });
+  const planFor = async (session: AwsSignInSession): Promise<ConnectionPlan> => {
+    const saved = savedAccountKeys(scope, session, params.project.id);
+    const plan = await planAwsSetup(session, { project: params.project.name, region, savedKeys: saved.keys,
+      ...(saved.unreadable && { recoverUnreadableConnection: true }),
+      ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }), ...(runtimeObservation && { runtimeObservation }),
+      ...(repo && { repository: repo }) });
+    if (!saved.unreadable) return plan;
+    plan.changes.push({ id: 'recover-local-connection', state: 'update',
+      change: `Replace the unreadable AWS connection for ${scope} on this computer with access to account ${session.accountId}.` });
+    return { ...plan, ready: false, replacingLocalConnection: saved.unreadable };
+  };
   let finished: AwsConnectResult | undefined;
   const signedIn = await signInToAws({
     region, ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}), ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
@@ -119,10 +155,10 @@ export function awsConnectionScope(project: Pick<Project, 'name'>, repo?: string
  * picks by signing in to it) and its access is current for this Hypervibe.
  */
 async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false, customDomains = false): Promise<AwsConnectResult | undefined> {
-  const secretStore = getSecretStore();
   const repository = new ConnectionRepository();
-  const saved = repository.findAllByProvider('aws').filter((entry) => entry.status === 'verified').flatMap((connection) => {
-    try { return [{ connection, credentials: AwsEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)) }]; } catch { return []; }
+  const saved = repository.findAllByProvider('aws').filter(entry => entry.status === 'verified').flatMap(connection => {
+    const credentials = savedCredentials(connection);
+    return credentials ? [{ connection, credentials }] : [];
   });
   const accounts = [...new Set(saved.map((entry) => entry.credentials.accountId))];
   if (accounts.length !== 1) return undefined;
@@ -152,30 +188,42 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
     message: `Hypervibe already has access to AWS account ${accountId} (${credentials.region}) and uses it for ${project.name}; no sign-in needed.` };
 }
 
-function savedAccountKeys(project: Project, repo: string | undefined, accountId: string): AwsEngineCredentials[] {
-  const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
-  const stored: AwsEngineCredentials[] = [];
+function savedAccountKeys(scope: string | null, session: AwsSignInSession, projectId: string) {
+  const { accountId } = session;
+  const keys: AwsEngineCredentials[] = [];
+  let unreadable: string | undefined;
   for (const connection of new ConnectionRepository().findAllByProvider('aws')) {
-    let credentials;
-    try { credentials = AwsEngineCredentialsSchema.parse(getSecretStore().decryptObject(connection.credentialsEncrypted)); }
-    catch {
-      if (connection.scope === scope) throw new AwsSetupReviewError('The existing AWS deployment connection could not be read. Recover its saved credentials before reconnecting.');
+    const credentials = savedCredentials(connection);
+    if (!credentials) {
+      if (connection.scope === scope) {
+        if (boundAwsTargets(scope, projectId).some(target => target.account !== accountId)) {
+          discardAwsSignInSession(session);
+          throw new AwsSetupReviewError('Sign in to the AWS account recorded for the deployed environments that use this connection.');
+        }
+        unreadable = canonicalJsonSha256([connection.id, connection.credentialsEncrypted]);
+      }
       continue;
     }
-    if (connection.scope === scope && credentials.accountId !== accountId) throw new AwsSetupReviewError(`This connection belongs to AWS account ${credentials.accountId}. Sign in to that account to reconnect it.`);
+    if (connection.scope === scope && credentials.accountId !== accountId) {
+      discardAwsSignInSession(session);
+      throw new AwsSetupReviewError(`This connection belongs to AWS account ${credentials.accountId}. Sign in to that account to reconnect it.`);
+    }
     if (credentials.accountId !== accountId) continue;
     if (!credentials.roleArn.startsWith(`arn:aws:iam::${accountId}:role/`)) throw new AwsSetupReviewError('The saved deployment role and account disagree. Verify the existing connection before reconnecting.');
-    if (connection.scope === scope) stored.unshift(credentials); else stored.push(credentials);
+    if (connection.scope === scope) keys.unshift(credentials); else keys.push(credentials);
   }
-  return stored;
+  return { keys, unreadable };
 }
 
-async function finishSetup(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, repo?: string): Promise<AwsConnectResult> {
+async function finishSetup(project: Project, session: AwsSignInSession, plan: ConnectionPlan, repo?: string): Promise<AwsConnectResult> {
   // Re-read the saved account keys for the approved review, including other projects on the same IAM user.
-  const secretStore = getSecretStore();
   const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
   const snapshot = new ConnectionRepository().findAllByProvider('aws');
-  const applied = await applyAwsSetup(session, plan, { savedKeys: () => savedAccountKeys(project, repo, plan.accountId) }).catch(setupFailure);
+  const applied = await applyAwsSetup(session, plan, { savedKeys: () => {
+    const saved = savedAccountKeys(scope, session, project.id);
+    if (saved.unreadable !== plan.replacingLocalConnection) throw new AwsSetupReviewError('The local AWS connection changed. Preview setup again.');
+    return saved.keys;
+  } }).catch(setupFailure);
   if ('status' in applied) return applied;
   const key = applied.key;
   const saved = await saveConnection('aws', { ...key, roleArn: applied.roleArn, accountId: plan.accountId, region: plan.region }, scope ?? undefined,
@@ -186,9 +234,8 @@ async function finishSetup(project: Project, session: AwsSignInSession, plan: Aw
   // Every other project on this account moves to the account role, then the per-project roles go.
   for (const connection of snapshot) {
     if (connection.scope === scope) continue;
-    let credentials: AwsEngineCredentials;
-    try { credentials = AwsEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)); } catch { continue; }
-    if (credentials.accountId !== plan.accountId) continue;
+    const credentials = savedCredentials(connection);
+    if (credentials?.accountId !== plan.accountId) continue;
     const replaceKey = applied.revoked?.includes(credentials.accessKeyId);
     if (credentials.roleArn === applied.roleArn && !replaceKey) continue;
     const moved = await saveConnection('aws', { ...credentials, ...(replaceKey && key), roleArn: applied.roleArn }, connection.scope ?? undefined,

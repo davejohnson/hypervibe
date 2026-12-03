@@ -22,13 +22,17 @@ function iam() {
     AssumeRolePolicyDocument: encodeURIComponent(JSON.stringify({ Version: '2012-10-17', Statement: [{ Sid: 'AllowAccessInfrastructureForECSExpressServices',
       Effect: 'Allow', Principal: { Service: 'ecs.amazonaws.com' }, Action: 'sts:AssumeRole' }] })),
     PermissionsBoundary: undefined as { PermissionsBoundaryArn: string } | undefined };
-  const aws = { role, present: true, attached: [managed], moreAttached: [] as string[], moreInline: [] as string[], incomplete: false, replaceAfterCreate: false, replaceDuringList: false,
+  const aws = { role, present: true, attached: [managed], moreAttached: [] as string[], moreInline: [] as string[], incomplete: false, hiddenAfterCreate: false, replaceAfterCreate: false, replaceDuringList: false,
     writes: [] as Array<{ operation: string; target?: string }> };
   vi.spyOn(IAMClient.prototype, 'send').mockImplementation(async (command: any) => {
     const operation = command.constructor.name.replace(/Command$/, '');
     const { RoleName, Marker } = command.input;
     if (operation === 'GetRole') {
       if (RoleName !== name || !aws.present) throw missing();
+      if (aws.hiddenAfterCreate && aws.writes.some(write => write.operation === 'CreateRole' && write.target === name)) {
+        aws.hiddenAfterCreate = false;
+        throw missing();
+      }
       return { Role: role };
     }
     if (operation === 'GetPolicy' || operation === 'GetUser') throw missing();
@@ -98,6 +102,15 @@ it('creates a missing role after approval, and stops if a different role wins it
   await expect(applyAwsSetup(session, next, { savedKeys: () => [] })).rejects.toThrow(/changed since/i);
   await expect(applyAwsSetup({ ...session, accountId: '111122223333' }, next, { savedKeys: () => [] })).rejects.toThrow(/different account/);
   expect(aws.writes).toEqual([]);
+});
+
+it('finishes the approved setup when IAM briefly cannot see the role it just created', async () => {
+  const aws = iam();
+  aws.present = false;
+  aws.attached = [];
+  aws.hiddenAfterCreate = true;
+  await applyAwsSetup(session, await preview(), { savedKeys: () => [] });
+  expect(aws.writes.filter(write => write.target === name).map(write => write.operation)).toEqual(['CreateRole', 'AttachRolePolicy']);
 });
 
 it('withholds the attachment when the new role is replaced before it can be verified', async () => {

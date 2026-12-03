@@ -60,7 +60,11 @@ Each hostname gets its own CloudFront distribution. After CloudFront reports it 
   reuses a working key saved on this computer, or asks to create a replacement
   after AWS confirms revocation. Incomplete reads leave the saved access in
   place. If both IAM key slots are occupied, setup asks the account
-  administrator to review them.
+  administrator to review them. If the user itself was deleted, the same approval
+  can create it again. If this computer cannot read its saved key, sign in to
+  AWS. Setup checks the recorded accounts of apps sharing that connection and
+  shows which local connection it will replace. With no deployed account on
+  record, review the AWS account number shown before approving.
 - **Expired-session 400.** AWS returns `400 Bad Request` with no redirect when
   the browser holds cookies from an expired AWS session
   ([aws/aws-cli#10186](https://github.com/aws/aws-cli/issues/10186)). The page

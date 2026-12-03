@@ -6,6 +6,7 @@ import { STSClient } from '@aws-sdk/client-sts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
 import { connectAws } from '../aws-connect.js';
 import * as login from '../aws-sign-in.js';
@@ -40,7 +41,7 @@ function fixture() {
   const session = { accessKeyId: 'personal-test-session', secretAccessKey: 'personal-sign-in', sessionToken: 'session-only',
     accountId: account, identityArn: 'arn:aws:iam::' + account + ':root', expiresAt: new Date(Date.now() + 300_000).toISOString() };
   vi.spyOn(login, 'signInToAws').mockResolvedValue({ status: 'signed_in', session });
-  const evidence = { created: () => {}, arn: user, assumedArn: `arn:aws:sts::${account}:assumed-role/hypervibe-deploy/hypervibe-verify`, list: (_marker?: string) => ({ AccessKeyMetadata: [] } as object), caller: (_keyId: string): { Arn: string; Account: string; UserId: string } => {
+  const evidence = { userPresent: true, created: () => {}, arn: user, assumedArn: `arn:aws:sts::${account}:assumed-role/hypervibe-deploy/hypervibe-verify`, list: (_marker?: string) => ({ AccessKeyMetadata: [] } as object), caller: (_keyId: string): { Arn: string; Account: string; UserId: string } => {
     throw Object.assign(new Error('private-error'), { name: 'InvalidClientTokenId', $metadata: { httpStatusCode: 403 } });
   } };
   const writes: string[] = [];
@@ -56,7 +57,13 @@ function fixture() {
       case 'ListRolePoliciesCommand': return { PolicyNames: [] };
       case 'GetPolicyCommand': throw new NoSuchEntityException({ $metadata: {}, message: 'Missing' });
       case 'ListRolesCommand': return { Roles: [] };
-      case 'GetUserCommand': return { User: { UserName: LOCAL_USER, Arn: evidence.arn, UserId: 'stable-user' } };
+      case 'GetUserCommand':
+        if (!evidence.userPresent) throw new NoSuchEntityException({ $metadata: {}, message: 'Missing user' });
+        return { User: { UserName: LOCAL_USER, Arn: evidence.arn, UserId: 'stable-user' } };
+      case 'CreateUserCommand':
+        writes.push(command.constructor.name);
+        evidence.userPresent = true;
+        return { User: { UserName: LOCAL_USER, Arn: evidence.arn, UserId: 'stable-user' } };
       case 'ListAccessKeysCommand': return evidence.list((command as ListAccessKeysCommand).input.Marker);
       case 'CreateAccessKeyCommand':
         writes.push(command.constructor.name);
@@ -100,6 +107,65 @@ it.each(['deleted', 'inactive'])('recovers a %s saved deployment key through nor
   expect(f.ctx.repos.connections.findByProviderAndScope('aws', f.project.name)?.status).toBe('verified');
   expect(f.read('different-account')).toEqual(elsewhere);
   for (const value of [...Object.values(oldKey), ...Object.values(newKey)]) expect(JSON.stringify([preview, result])).not.toContain(value);
+});
+
+it('recreates a missing deployment user and its key in the original account on approval', async () => {
+  const f = fixture();
+  f.evidence.userPresent = false;
+  const preview = await f.run();
+  expect(preview).toMatchObject({ status: 'needs_approval', changes: expect.arrayContaining([{ id: 'local-user', state: 'create', change: expect.any(String) }]) });
+  if (preview.status !== 'needs_approval') throw new Error('Expected a setup review');
+  expect(f.writes).toEqual([]);
+  expect(await f.run(preview.setupPreviewId)).toMatchObject({ status: 'connected' });
+  expect(f.writes.filter(name => ['CreateUserCommand', 'CreateAccessKeyCommand'].includes(name))).toEqual(['CreateUserCommand', 'CreateAccessKeyCommand']);
+  expect(f.read()).toMatchObject(newKey);
+});
+
+it('reconnects an unreadable local key only to the account that hosts the app', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.create({ projectId: f.project.id, name: 'live', platformBindings: {
+    provider: 'aws', projectId: account, environmentId: 'us-west-2',
+  } });
+  f.ctx.repos.connections.upsert({ provider: 'aws', scope: f.project.name, credentialsEncrypted: 'unreadable-test-value' });
+  const wrongSession = { ...f.session, accountId: '987654321012' };
+  let heldSession = wrongSession;
+  vi.mocked(login.signInToAws).mockImplementation(async () => ({ status: 'signed_in', session: heldSession }));
+  vi.spyOn(login, 'discardAwsSignInSession').mockImplementation(rejected => {
+    if (rejected === heldSession) heldSession = f.session;
+  });
+  expect(await f.run()).toMatchObject({ status: 'failed' });
+  const preview = await f.run();
+  expect(preview).toMatchObject({ status: 'needs_approval', accountId: account });
+  if (preview.status !== 'needs_approval') throw new Error('Expected a setup review');
+  expect(f.writes).toEqual([]);
+  expect(await f.run(preview.setupPreviewId)).toMatchObject({ status: 'connected' });
+  expect(f.read()).toMatchObject({ ...newKey, accountId: account, region: 'us-west-2' });
+});
+
+it('honors the deployed account when only the settings name the repository sharing the unreadable key', async () => {
+  const f = fixture();
+  f.ctx.repos.environments.create({ projectId: f.project.id, name: 'live', platformBindings: {
+    provider: 'aws', projectId: account, environmentId: 'us-west-2',
+  } });
+  f.ctx.repos.connections.upsert({ provider: 'aws', scope: 'example/*', credentialsEncrypted: 'unreadable-test-value' });
+  f.session.accountId = '987654321012';
+  const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, gitRemoteUrl: 'https://github.com/example/app.git',
+    environments: { live: { hosting: { provider: 'aws' }, services: { web: {} } } } });
+  expect(await connectAws({ project: f.project, spec })).toMatchObject({ status: 'failed', message: expect.stringContaining('account recorded') });
+  expect(f.writes).toEqual([]);
+});
+
+it('checks the deployment user and available key slots when the only local key is unreadable', async () => {
+  const f = fixture();
+  f.ctx.repos.connections.upsert({ provider: 'aws', scope: f.project.name, credentialsEncrypted: 'unreadable-test-value' });
+  f.evidence.arn = user.replace('/hypervibe/', '/other/');
+  expect(await f.run()).toMatchObject({ status: 'failed' });
+  f.evidence.arn = user;
+  const review = await f.run();
+  if (review.status !== 'needs_approval') throw new Error('Expected a setup review');
+  f.evidence.list = () => ({ AccessKeyMetadata: ['first', 'second'].map(AccessKeyId => ({ UserName: LOCAL_USER, AccessKeyId, Status: 'Active' })) });
+  expect(await f.run(review.setupPreviewId)).toMatchObject({ status: 'failed', message: expect.stringContaining('slots') });
+  expect(f.writes).toEqual([]);
 });
 
 it.each(['denied', 'truncated', 'different user'])('preserves the saved key when IAM evidence is %s', async reason => {
