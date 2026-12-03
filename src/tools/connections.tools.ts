@@ -138,6 +138,8 @@ type ProviderDiscoveryEntry = {
   notes?: string[];
   credentialFields?: CredentialFieldDescriptor[];
   defaultScalarKey?: string;
+  /** Setup the agent runs for the person (a browser sign-in); clients show guided setup instead of credential fields. */
+  localSetup?: { cloud: string; connectionAction: string };
   environmentVariableAliases?: string[][];
   maturity?: ProviderMetadata['maturity'];
   lifecycle?: ProviderMetadata['lifecycle'];
@@ -158,6 +160,7 @@ function providerDiscoveryEntry(metadata: Pick<
     ...(metadata.lifecycle ? { lifecycle: metadata.lifecycle } : {}),
     ...(credentialFields !== undefined ? { credentialFields } : {}),
     ...(metadata.credentials?.defaultScalarKey ? { defaultScalarKey: metadata.credentials.defaultScalarKey } : {}),
+    ...(metadata.credentials?.guidedSetupAction ? { localSetup: { cloud: metadata.name, connectionAction: metadata.credentials.guidedSetupAction } } : {}),
     ...(metadata.credentials?.environmentVariableAliases?.length
       ? { environmentVariableAliases: metadata.credentials.environmentVariableAliases }
       : {}),
@@ -183,14 +186,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
     [CONTEXTUAL_SETUP_HINT, '{} lists every connection/provider. {project} lists the same saved connections and provider catalog with contextual setup links. Use repositoryContext to select the current repository. Use view="requirements" to see the connections a project needs, optionally filtered by environment. Pass provider to manage a connection. With provider, action="add" is the default. Use action="bootstrap" with provider="cloudrun" for the short, opinionated GCP setup; "verify", "remove", and "prepare" remain explicit advanced operations. Project context alone never changes provider scope. For GCP bootstrap and prepare, select the environment to use its declared project. Credentials are encrypted at rest and never returned; credentialsRef is preferred. Providers and credential sources that declare native CLI authentication may omit credentials to use the active local/default credential chain.'].join(' '),
     {
       view: z.enum(['catalog', 'requirements']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter.'),
-      role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken.'),
+      role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken (the pasted key some hosts need to pull the app\'s private image).'),
       provider: z.string().optional().describe(`Omit to list. Otherwise select a provider (available: ${providerNames.join(', ')}). action="remove" also accepts unregistered providers so stale connections can be deleted.`),
       action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For GitHub, "connect" is the recommended setup: it signs in through the browser with a short code (no token to create or paste), and the user chooses which repositories Hypervibe may use; call it again to wait for the approval. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
       credentials: z.record(z.string(), z.unknown()).optional().describe('action="add": provider-specific credentials object. Omit for providers supporting native CLI/default authentication. credentialsRef is recommended for explicit credentials, but raw credentials are accepted when intentional.'),
       credentialsRef: z.string().optional().describe('action="add": recommended credential reference resolved by Hypervibe. Supports env:NAME, dotenv:/absolute/path/.env#KEY, file:/absolute/path for token/JSON files, secret-manager refs like aws-secrets://name#key, or an already-pulled active Stripe Projects environment with stripe-projects://<environment>/<provider>/<service>. The resolved value may be a JSON credentials object or a scalar.'),
-      credentialsKey: z.string().optional().describe('action="add": wraps a scalar credentialsRef value under this provider credential key, e.g. apiToken or accessToken. GitHub packageReadToken alone updates an existing verified exact-scope connection while preserving its primary API credential. Optional for common single-token providers.'),
+      credentialsKey: z.string().optional().describe('action="add": wraps a scalar credentialsRef value under this provider credential key, e.g. apiToken or accessToken. GitHub packageReadToken adds the key some hosts need to pull the app\'s private image to the saved GitHub connection at the same scope (no scope for the browser sign-in) and keeps its GitHub access. Optional for common single-token providers.'),
       credentialsMap: z.record(z.string(), z.string()).optional().describe('action="add": for dotenv or structured secret-manager references, maps provider credential keys to source fields, e.g. {"apiToken":"CLOUDFLARE_API_TOKEN","accountId":"CLOUDFLARE_ACCOUNT_ID"}.'),
-      scope: z.string().optional().describe('Optional scope for fine-grained tokens (e.g., "owner/repo" for GitHub, "example.com" for Cloudflare). Use "org/*" for wildcard matching. Leave empty for global except action="bootstrap", which derives an exact repository scope from the selected project when omitted and never creates global GCP access.'),
+      scope: z.string().optional().describe('Optional scope (e.g., "example.com" for Cloudflare; "owner/repo" for GitHub names the repository to check with action="connect", or a key saved earlier for one repository). Use "org/*" for wildcard matching. Leave empty for global except action="bootstrap", which derives an exact repository scope from the selected project when omitted and never creates global GCP access.'),
       project: projectField.describe('Hypervibe project name/id for validated context. Required explicitly for action="bootstrap". With no provider, project-only still lists. Omit for an unscoped list. For GCP bootstrap or prepare, specify environment to select its declared GCP project.'),
       repositoryContext: z.boolean().optional().describe('Read-only discovery/describe only: resolve the current client repository without importing its spec or bindings. Do not combine with project. A fresh repository may supply Git-remote context for form labels and owner prefill, but remains unscoped. Ambiguous or unrecorded committed identities remain blocked.'),
       gcpProjectId: z.string().optional().describe('Exact GCP project ID. An environment with hosting.gcpProjectId uses its declared project. Otherwise bootstrap preview reuses repository-scoped access or derives a stable name, and prepare defaults to the Cloud Run connection projectId. Confirm bootstrap using the exact ID returned by preview.'),
@@ -328,7 +331,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (view && provider) return commandError('VALIDATION', 'view is only available when listing connections. Omit provider.');
       const selectedRoles = role === undefined ? undefined : [...new Set(Array.isArray(role) ? role : [role])];
-      if (selectedRoles && (!provider || action !== 'describe' || connectionRoles(provider, selectedRoles).length !== selectedRoles.length)) {
+      // A provider's main credential is a valid selection even when nothing is pasted for it (GitHub's is the browser
+      // sign-in): earlier setup actions named it, and the answer is then the sign-in guidance.
+      const mainCredential = provider ? providerRegistry.getMetadata(provider)?.credentials?.defaultScalarKey : undefined;
+      const knownRoles = selectedRoles?.filter(name => name !== mainCredential) ?? [];
+      if (selectedRoles && (!provider || action !== 'describe' || connectionRoles(provider, knownRoles).length !== knownRoles.length)) {
         return commandError('VALIDATION', 'Use role with a registered credential field and action="describe".');
       }
       if (repositoryContext && projectRef !== undefined) {

@@ -7,9 +7,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { createServer } from '../../server.js';
-import { connectionSetupUrl, GITHUB_TOKEN_URLS, CLOUDFLARE_TOKEN_URLS } from '../../domain/services/connection-guidance.js';
+import { connectionSetupUrl, CLOUDFLARE_TOKEN_URLS } from '../../domain/services/connection-guidance.js';
 import { parseToolEnvelope } from './tool-result.js';
-import { buildRailwayGitHubRepoAccessHelp, buildRailwaySetupHelpInstructions } from '../../domain/services/railway-help.js';
+import { buildRailwayGitHubRepoAccessHelp } from '../../domain/services/railway-help.js';
 import { missingProviderSecretsMessage } from '../../domain/services/ci-deploy.service.js';
 import { splitActionScopedConnectionBlocks } from '../../application/apply-plan.js';
 import { cloudflareRegistrarCredentialRequirement } from '../../domain/services/domain-registration.service.js';
@@ -36,10 +36,6 @@ async function withClient(run: (client: Client) => Promise<void>) {
   finally { await client.close(); await server.close(); }
 }
 
-function urls(setup: { setupUrls: string[] }): URL[] {
-  return setup.setupUrls.map(link => new URL(link.slice(link.indexOf('https://'))));
-}
-
 // Expected browser parameters come from the official provider sources reviewed
 // in docs/connection-form-links.md, not request-derived API response fixtures.
 // No credential creation or authenticated provider browser is exercised here.
@@ -59,142 +55,76 @@ describe('contextual credential forms through MCP', () => {
       expect(hint).toContain('Provider-owned bootstrap takes precedence');
       expect((await client.callTool({ name: 'hv_connections', arguments: {
         provider: 'github', scope: 'acme/storefront',
-      } })).structuredContent).toHaveProperty('error.details.connectionSetup.recommendedSetupUrl');
+      } })).structuredContent).toHaveProperty('error.details.connectionSetup.credentialExample');
     });
   });
 
-  it.each(['add', 'verify'])('fills GitHub owner and meaningful labels for %s, preserving permissions', async action => {
+  it.each(['add', 'verify'])('answers a GitHub %s without a connection with the browser sign-in, never a key form', async action => {
     await withClient(async client => {
       const response = await client.callTool({
         name: 'hv_connections', arguments: { provider: 'github', action, scope: 'acme/storefront' },
       });
       const body = parseToolEnvelope(response);
-      const setup = (body.error?.details as { connectionSetup: { setupUrls: string[]; recommendedSetupUrl: string; notes: string[] } }).connectionSetup;
-      const fine = urls(setup).find(url => url.pathname === '/settings/personal-access-tokens/new')!;
-      expect(fine.searchParams.get('target_name')).toBe('acme');
-      expect(fine.searchParams.get('description')).toBe('Hypervibe repository management for acme/storefront');
-      expect(fine.searchParams.get('name')).toBe('Hypervibe repository: acme/storefront');
-      expect(fine.searchParams.get('expires_in')).toBe('90');
-      expect(fine.searchParams.get('contents')).toBe('write');
-      expect(fine.searchParams.get('workflows')).toBe('write');
-      expect(fine.searchParams.has('repository')).toBe(false);
-      const api = new URL(setup.recommendedSetupUrl);
-      expect(api.searchParams.get('description')).toBe('Hypervibe GitHub API for acme/storefront');
-      expect(api.searchParams.get('scopes')).toBe('repo,workflow');
-      expect(api.searchParams.has('target_name')).toBe(false);
-      expect(body.hint).toContain(fine.href);
-      expect(JSON.stringify(response.content)).toContain(fine.href);
-      expect(setup.notes.join(' ')).toContain('select the repositories manually');
+      const setup = (body.error?.details as { connectionSetup: { setupUrls: string[]; recommendedSetupUrl?: string; credentialExample: string } }).connectionSetup;
+      expect(setup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(setup.setupUrls).toEqual([]);
+      expect(setup.recommendedSetupUrl).toBeUndefined();
+      expect(body.hint).toContain(setup.credentialExample);
+      const text = JSON.stringify(response.content);
+      expect(text).not.toContain('github.com/settings/');
+      expect(text).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|read:packages/);
     });
   });
 
-  it('names Cloudflare forms for the domain without pretending a domain is an account or zone id', async () => {
-    await withClient(async client => {
-      const response = await client.callTool({ name: 'hv_connections', arguments: {
-        provider: 'cloudflare', action: 'verify', scope: 'storefront.example',
-      } });
-      const setup = (parseToolEnvelope(response).error?.details as { connectionSetup: { setupUrls: string[] } }).connectionSetup;
-      const forms = urls(setup).filter(url => url.hostname === 'dash.cloudflare.com');
-      expect(forms).toHaveLength(2);
-      for (const form of forms) {
-        expect(form.searchParams.get('name')).toBe('Hypervibe DNS and domains: storefront.example');
-        expect(form.searchParams.has('description')).toBe(false);
-        expect(form.searchParams.has('expires_in')).toBe(false);
-      }
-      const user = forms.find(url => url.pathname === '/profile/api-tokens')!;
-      expect(user.searchParams.get('accountId')).toBe('*');
-      expect(user.searchParams.get('zoneId')).toBe('all');
-      const account = forms.find(url => url.pathname === '/')!;
-      expect(account.searchParams.has('accountId')).toBe(false);
-      expect(account.searchParams.has('zoneId')).toBe(false);
-    });
-  });
-
-  it('uses selected-project context in provider guidance without changing credential scope', async () => {
+  it('uses selected-project context in the GitHub sign-in command without changing credential scope', async () => {
     const project = new ProjectRepository().create({
       name: 'storefront', defaultPlatform: 'railway', gitRemoteUrl: 'git@github.com:acme/storefront.git',
     });
     await withClient(async client => {
-      const response = await client.callTool({ name: 'hv_connections', arguments: { project: project.name, provider: 'github', action: 'describe' } });
-      const { provider: github } = parseToolEnvelope(response).data as { provider: { setupHelpUrls: Array<{ url: string }> } };
-      const fine = new URL(github.setupHelpUrls.find(link => link.url.includes('/personal-access-tokens/new'))!.url);
-      expect(fine.searchParams.get('target_name')).toBe('acme');
-      expect(fine.searchParams.get('description')).toContain('acme/storefront');
+      for (const action of ['describe', 'verify']) {
+        const body = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { project: project.name, provider: 'github', action } }));
+        const setup = ((action === 'describe' ? body.data : body.error?.details) as { connectionSetup: { scope?: string; credentialExample: string } }).connectionSetup;
+        expect(setup.credentialExample).toBe('hv_connections project="storefront" provider="github" action="connect"');
+        expect(setup.scope).toBeUndefined();
+        expect(JSON.stringify(body)).not.toContain('github.com/settings/');
+      }
     });
   });
 
-  it('uses repository context consistently for setup and hints without inventing a stored scope', async () => {
-    const project = new ProjectRepository().create({
-      name: 'storefront', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/acme/storefront.git',
-    });
-    await withClient(async client => {
-      const response = await client.callTool({ name: 'hv_connections', arguments: {
-        project: project.name, provider: 'github', action: 'verify',
-      } });
-      const body = parseToolEnvelope(response);
-      const setup = (body.error?.details as { connectionSetup: { scope?: string; setupUrls: string[] } }).connectionSetup;
-      const fine = urls(setup).find(url => url.pathname === '/settings/personal-access-tokens/new')!;
-      expect(fine.searchParams.get('target_name')).toBe('acme');
-      expect(body.hint).toContain(fine.href);
-      expect(setup.scope).toBeUndefined();
-    });
-  });
-
-  it('bounds names and encodes labels without adding parameters or guessing ownership', () => {
-    const project = 'shop & café / staging?admin=true';
-    const fine = new URL(connectionSetupUrl(GITHUB_TOKEN_URLS.fineGrained, { project }));
-    expect(fine.searchParams.get('description')).toBe(`Hypervibe repository management for ${project}`);
-    expect(fine.searchParams.has('admin')).toBe(false);
-    expect(fine.searchParams.has('target_name')).toBe(false);
-    expect(Array.from(fine.searchParams.get('name')!)).toHaveLength(40);
-    const longestScope = `acme/${'x'.repeat(100)}`;
-    const long = new URL(connectionSetupUrl(GITHUB_TOKEN_URLS.fineGrained, { scope: longestScope }));
-    expect(long.searchParams.get('target_name')).toBe('acme');
-    expect(long.searchParams.get('description')).toContain(longestScope);
-    expect(long.searchParams.get('name')!.length).toBe(40);
+  it('bounds names and keeps credential-shaped labels and unreviewed URLs out of prefill', () => {
     const cloudflare = new URL(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { project: 'x'.repeat(1500) }));
     expect(cloudflare.searchParams.get('name')!.length).toBe(120);
-  });
-
-  it('keeps unknown scopes, credential-shaped labels, and unreviewed URLs out of prefill', () => {
-    for (const scope of ['*', 'acme/storefront?admin=true', 'github_pat_secretshouldnotbeemitted', 'https://github.com/acme/storefront']) {
-      expect(connectionSetupUrl(GITHUB_TOKEN_URLS.fineGrained, { scope })).toBe(GITHUB_TOKEN_URLS.fineGrained);
-    }
-    expect(connectionSetupUrl(GITHUB_TOKEN_URLS.api, { project: 'github_pat_secretshouldnotbeemitted' })).toBe(GITHUB_TOKEN_URLS.api);
+    expect(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { project: 'github_pat_secretshouldnotbeemitted' })).toBe(CLOUDFLARE_TOKEN_URLS.user);
     expect(connectionSetupUrl('https://example.test/form?existing=true', { project: 'storefront' })).toBe('https://example.test/form?existing=true');
-    const wildcard = new URL(connectionSetupUrl(GITHUB_TOKEN_URLS.fineGrained, { scope: 'acme/*' }));
-    expect(wildcard.searchParams.get('target_name')).toBe('acme');
-    expect(wildcard.searchParams.get('description')).toContain('acme/*');
   });
 
-  it('keeps the optional Railway app-scope role contextual in both help surfaces', () => {
-    const messages = [
-      buildRailwayGitHubRepoAccessHelp('acme/storefront').nextSteps.join(' '),
-      buildRailwaySetupHelpInstructions('acme/storefront'),
-    ];
-    for (const message of messages) {
-      const link = message.match(/https:\/\/github\.com\/settings\/tokens\/new\?[^\s)]+/)![0];
-      const form = new URL(link);
-      expect(form.searchParams.get('description')).toBe('Hypervibe Railway app scope for acme/storefront');
-      expect(form.searchParams.get('scopes')).toBe('repo');
-    }
+  it('does not ask for a GitHub key when Railway cannot see the repository', () => {
+    const help = JSON.stringify(buildRailwayGitHubRepoAccessHelp('acme/storefront'));
+    expect(help).toContain('https://github.com/apps/railway-app/installations/new');
+    expect(help).not.toMatch(/settings\/tokens|HYPERVIBE_GITHUB_TOKEN|classic/);
   });
 
-  it('keeps package-read links contextual in CI setup and apply blockers', () => {
+  it('gives a signed-in Railway app a labelled read:packages link in CI setup and apply blockers', () => {
+    new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null,
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'synthetic-access', login: 'acme' }) }]);
     const context = { project: 'storefront', scope: 'acme/storefront' };
     const messages = [
       missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_TOKEN'], context),
       ...splitActionScopedConnectionBlocks([], [{
         id: 'ci:deploy', type: 'update', verified: true,
         resource: { kind: 'ci', name: 'deploy', provider: 'github' }, reason: 'Missing package-read role',
-        metadata: { operation: 'githubActionsDeployBranch', missingProviderSecrets: ['IMAGE_REGISTRY_TOKEN'] },
+        metadata: { operation: 'githubActionsDeployBranch', provider: 'railway', missingProviderSecrets: ['IMAGE_REGISTRY_TOKEN'] },
       }], context).actionScopedBlocked.map(block => block.reason ?? ''),
     ];
+    expect(messages).toHaveLength(2);
     for (const message of messages) {
       const link = message.match(/https:\/\/github\.com\/settings\/tokens\/new\?[^\s)]+/)![0];
       const form = new URL(link);
-      expect(form.searchParams.get('description')).toBe('Hypervibe GHCR pull for acme/storefront');
+      expect(form.searchParams.get('description')).toBe('storefront: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
       expect(form.searchParams.get('scopes')).toBe('read:packages');
+      expect(message).toContain('Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
+      // The key goes on the sign-in, which has no scope.
+      expect(message).toContain('hv_connections project="storefront" provider="github" credentialsKey="packageReadToken"');
     }
   });
 

@@ -93,10 +93,10 @@ still needs input or consent. Never invent URL parameters or put secrets in URLs
 
 ## DG-002
 
-Prefer provider-owned browser authentication and automated setup. When a GitHub
-PAT is required, provide a role-specific pre-filled creation link and regression
-coverage for that role. For other credential-template links, use only documented
-fields and identify permissions the template cannot express.
+Prefer provider-owned browser authentication and automated setup. GitHub access
+is the browser sign-in; never tell a person to create a GitHub key for it. For
+credential-template links, use only documented fields and identify permissions
+the template cannot express.
 
 ## DG-003
 
@@ -219,9 +219,11 @@ never widen a sending key to satisfy management or diagnostic checks.
 
 ## DG-132
 
-Every required GitHub PAT role needs a pre-filled creation URL with its known name,
-description and permissions, plus regression coverage. A generic token-settings
-page is not sufficient guidance.
+The one GitHub key a person still creates is the `read:packages` key an app
+hosted on Railway needs to pull its private image. Offer it only for such a
+host, with a pre-filled creation URL carrying its known description and
+permission, plus regression coverage. A generic token-settings page is not
+sufficient guidance.
 
 ## DG-133
 

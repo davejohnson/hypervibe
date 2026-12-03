@@ -11,7 +11,7 @@ returned direct `verificationUrl` and offer to open it. After the user approves,
 check `action="status"`. Follow pending or expired outcomes honestly.
 
 The repository spec and selected code-host installation establish the project
-context. Do not ask for a GitHub PAT, repository ID, or environment name when
+context. Do not ask for a GitHub token, repository ID, or environment name when
 this pairing flow supplies them. Pairing grants only its stated hosted access;
 it does not authorize private secret retrieval, deployment access, or adoption.
 

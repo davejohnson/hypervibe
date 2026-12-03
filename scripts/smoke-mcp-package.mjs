@@ -91,28 +91,27 @@ try {
         assert.equal(initial.structuredContent?.ok, true);
         assert.equal(initial.structuredContent?.data?.initialized, false);
 
-        const response = await client.callTool({ name: 'hv_connections', arguments: {
+        // GitHub is a browser sign-in: no key-creation link may reach the client.
+        const github = await client.callTool({ name: 'hv_connections', arguments: {
           provider: 'github', action: 'verify', scope: 'acme/storefront',
+        } });
+        assert.equal(github.structuredContent?.ok, false);
+        assert.equal(github.structuredContent?.error?.details?.connectionSetup?.credentialExample,
+          'hv_connections provider="github" scope="acme/storefront" action="connect"');
+        assert(!JSON.stringify(github).includes('github.com/settings/'), 'GitHub setup must not offer a key form');
+
+        // A prepared form link must arrive complete, in both structured and human output.
+        const response = await client.callTool({ name: 'hv_connections', arguments: {
+          provider: 'cloudflare', action: 'verify', scope: 'example.com',
         } });
         assert.equal(response.structuredContent?.ok, false);
         const setup = response.structuredContent?.error?.details?.connectionSetup;
         assert(setup, 'Missing connection setup details');
-        const classic = new URL(setup.recommendedSetupUrl);
-        assert.equal(classic.pathname, '/settings/tokens/new');
-        assert.equal(classic.searchParams.get('description'), 'Hypervibe GitHub API for acme/storefront');
-        assert.equal(classic.searchParams.get('scopes'), 'repo,workflow');
-        const fineLink = setup.setupUrls.find(link => link.includes('/personal-access-tokens/new'));
-        const fine = new URL(fineLink.slice(fineLink.indexOf('https://')));
-        assert.equal(fine.searchParams.get('target_name'), 'acme');
-        assert.equal(fine.searchParams.get('name'), 'Hypervibe repository: acme/storefront');
-        assert.equal(fine.searchParams.get('description'), 'Hypervibe repository management for acme/storefront');
-        assert.equal(fine.searchParams.get('expires_in'), '90');
-        assert.equal(fine.searchParams.get('contents'), 'write');
-        assert.equal(fine.searchParams.get('workflows'), 'write');
-        assert(!fine.searchParams.has('repository'));
-        assert(JSON.stringify(response.content).includes(classic.href));
-        assert(JSON.stringify(response.content).includes(fine.href));
-        assert.match(setup.notes.join(' '), /select the repositories manually/);
+        const form = new URL(setup.recommendedSetupUrl);
+        assert.equal(form.origin, 'https://dash.cloudflare.com');
+        assert.equal(form.searchParams.get('name'), 'Hypervibe DNS and domains: example.com');
+        assert(form.searchParams.get('permissionGroupKeys'));
+        assert(JSON.stringify(response.content).includes(form.href));
         assert.deepEqual(protocolErrors, [], 'The stdio channel must contain only valid MCP messages');
         results.push({ client: profile.name, version: profile.version, instructionsLength: instructions.length });
       })(), timeout]);

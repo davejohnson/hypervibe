@@ -56,7 +56,7 @@ for(let i=0;i<raw.length;i++) {if(raw[i]==='--project-root')process.chdir(raw[++
 if(fault==='false-current-check'&&args.includes('--check')) {console.log(JSON.stringify({schema:1,client:'codex',state:'current',packageVersion:${JSON.stringify(version)}}));process.exit(0);}
 const child=cp.spawn(${JSON.stringify(process.execPath)},[${JSON.stringify(path.join(server, 'dist/index.js'))},...args],{stdio:['pipe','pipe','inherit']});
 process.stdin.pipe(child.stdin);let pending='';
-child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\\n'))>=0){let line=pending.slice(0,end);pending=pending.slice(end+1);try{const message=JSON.parse(line),result=message.result;if(result?.serverInfo&&fault==='wrong-server-version')result.serverInfo.version='0.0.1';if(result?.resources&&fault==='missing-guidance')result.resources=[];const setup=result?.structuredContent?.data?.connectionSetup??result?.structuredContent?.error?.details?.connectionSetup;if(setup&&fault==='missing-description'){const url=new URL(setup.recommendedSetupUrl);url.searchParams.delete('description');setup.recommendedSetupUrl=url.href;}line=JSON.stringify(message);}catch{}process.stdout.write(line+'\\n');}});
+child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\\n'))>=0){let line=pending.slice(0,end);pending=pending.slice(end+1);try{const message=JSON.parse(line),result=message.result;if(result?.serverInfo&&fault==='wrong-server-version')result.serverInfo.version='0.0.1';if(result?.resources&&fault==='missing-guidance')result.resources=[];const setup=result?.structuredContent?.data?.connectionSetup??result?.structuredContent?.error?.details?.connectionSetup;if(setup?.recommendedSetupUrl&&fault==='missing-form-label'){const url=new URL(setup.recommendedSetupUrl);url.searchParams.delete('name');setup.recommendedSetupUrl=url.href;}line=JSON.stringify(message);}catch{}process.stdout.write(line+'\\n');}});
 for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>child.kill(signal));
 child.on('error',()=>process.exit(1));child.on('exit',code=>process.exit(code??1));
 `, { mode: 0o700 });
@@ -74,7 +74,7 @@ child.on('error',()=>process.exit(1));child.on('exit',code=>process.exit(code??1
 
 describe('macOS packaged launcher smoke', () => {
   it.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version',
-    'missing-guidance', 'missing-description', 'false-current-check'])(
+    'missing-guidance', 'missing-form-label', 'false-current-check'])(
     'rejects %s despite a valid MCP handshake and core tools', fault => {
       const result = bundle(fault).run();
       expect(result.error?.message).toBeUndefined();
