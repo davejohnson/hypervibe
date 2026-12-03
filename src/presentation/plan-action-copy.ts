@@ -1,6 +1,7 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
 import { actionTitle, isSecretReadPermission, providerName } from './plan-report-map.js';
 import { cloudChangeEffects } from './plan-cloud-changes.js';
+import { plainReason } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
   project: 'project', environment: 'environment', service: 'app service', volume: 'storage volume',
@@ -49,6 +50,15 @@ function actionLabel(action: PlanReportAction): string {
     return isCloudGroup(action) && type !== 'noop' ? 'Change the app’s account or its permissions' : verbs[type] + ' the account the app runs as';
   }
   if (kind === 'service' && id === 'service:' + name + ':env-remove' && type === 'update') return 'Remove retired settings from the “' + name + '” service';
+  // The planner's own names for a deploy pipeline and a DNS record are identifiers, not descriptions.
+  const branch = kind === 'ci' ? /^deploy-branch:(.+)$/.exec(name) : null;
+  if (branch && type !== 'noop') {
+    return ({ create: 'Set up', update: 'Update', replace: 'Replace', destroy: 'Remove' } as const)[type] + ' automatic deploys for “' + branch[1] + '”';
+  }
+  const record = kind === 'domain' ? /^(\S+?)\.? (TXT|CNAME|A|AAAA|MX|NS|CAA)$/.exec(name) : null;
+  if (record && type !== 'noop') {
+    return ({ create: 'Add', update: 'Update', replace: 'Replace', destroy: 'Delete' } as const)[type] + ' the ' + record[2] + ' DNS record for ' + record[1];
+  }
   const title = actionTitle(action);
   if (kind === 'project' && /^Enable [a-z0-9-]+\.googleapis\.com$/i.test(name)) {
     return (type === 'create' ? 'Enable' : type === 'destroy' ? 'Disable' : verbs[type]) + ' the ' + title;
@@ -72,15 +82,9 @@ function actionLabel(action: PlanReportAction): string {
 }
 
 function recordedReason(action: PlanReportAction): string | undefined {
-  // The provider operation list stays in the disclosure. Keep any accompanying
-  // cost, migration, cutover or data warning in the explanation.
-  const reason = action.reason?.replace(/OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/, '')
-    // The exact record, with the provider's ID, stays in the action's details.
-    .replace(/^Create only this environment's empty .+? instance under accepted service \S+; preserve other environments\.?/, 'Starts empty, in this environment only.')
-    .trim();
-  if (!reason || /^(?:In sync|OpenTofu reports no changes|Service configuration differs|Configuration differs)[.!]?$/i.test(reason)) return;
-  // Other sentences follow this one.
-  return /[.!?]$/.test(reason) ? reason : reason + '.';
+  // The provider operation list and the exact record stay in the disclosure. Any cost, migration,
+  // cutover or data warning the record carries is kept, in the reader's words where they are known.
+  return plainReason(action.reason);
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */

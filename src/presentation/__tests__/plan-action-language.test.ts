@@ -31,7 +31,7 @@ describe('explaining plan actions to an app builder', () => {
     expect(explanation).not.toContain('bd3d9221');
     expect(text(local.slice(local.indexOf('id="review"')))).toContain('bd3d9221-aefa-4668-871c-e3fd029a6a01');
     expect(explanation).toContain(warning.replace(/"/g, '&quot;'));
-    expect(local).toContain('<h3>Warnings</h3>');
+    expect(local).toContain('<h3>Check before you approve</h3>');
     expect(explanation).not.toContain('A second plan then covers');
     expect(local.slice(local.indexOf('id="approval"'))).toContain('A second plan then covers the bucket &quot;media&quot;');
     expect(text(local)).toContain('return to your agent');
@@ -61,7 +61,8 @@ describe('explaining plan actions to an app builder', () => {
     const steps = [...names.map(name => step('create', 'service', name, { billable: name === 'web', requiresConfirm: true })),
       step('destroy', 'cache', 'old', { dataBearing: true, requiresConfirm: true })];
     const explanation = beforeApproval(decision(report(steps)));
-    for (const name of [...names, 'old']) expect(explanation).toContain('“' + name + '”');
+    // Like changes are told in one line that names each of them.
+    expect(explanation).toContain('Add 5 app services · Railway worker, jobs, cron, mail, search');
     // The removal leads, with what it risks. The charge sits on its own line, said once and briefly.
     expect(explanation.indexOf('“old”')).toBeLessThan(explanation.indexOf('“web”'));
     expect(explanation).toMatch(/erase/);
@@ -70,13 +71,38 @@ describe('explaining plan actions to an app builder', () => {
     expect(explanation).not.toMatch(/This can incur charges|proposed action|flagged for confirmation|\d+ may incur charges|Review all/);
 
     // Past a dozen, the page lists the first dozen and says how many changes there are and what they involve.
-    const many = Array.from({ length: 14 }, (_, index) => step('create', 'service', 'app' + index, { billable: true }));
+    const many = Array.from({ length: 14 }, (_, index) => step('create', 'service', 'app' + index, { billable: true, verified: false }));
     const long = beforeApproval(decision(report(many)));
     expect(long).toContain('14 proposed actions.');
     expect(long).toContain('14 may incur charges');
     expect(long).toContain('See all 14 changes');
     expect(long).toContain('“app11”');
     expect(long).not.toContain('“app12”');
+  });
+  it('tells the reader the outcome in everyday words and keeps the planner’s record for the details', () => {
+    const sha = 'b76ba9048dad725f939481e445b87983d3920133';
+    const told = (reason: string, kind = 'service', name = 'web') => beforeApproval(decision(report([step('update', kind, name, { reason })])));
+    expect(told('Converge delegated secret API_KEY from an explicit plan input owned by github:example', 'secret', 'API_KEY')).toContain('Uses the value you supplied.');
+    expect(told(`Build ${sha} (${sha}) and release it to web; only the running image changes.`)).toContain('Releases new code (b76ba90). Settings stay the same.');
+    expect(told('Service configuration differs.')).not.toContain('differs');
+    expect(told('Deploy the reviewed commit ' + sha)).toContain('Deploy the reviewed commit b76ba90.');
+    expect(told('x', 'ci', 'deploy-branch:staging')).toContain('Update automatic deploys for “staging”');
+    expect(beforeApproval(decision(report([step('create', 'domain', 'example.com. TXT')])))).toContain('Add the TXT DNS record for example.com');
+    const raw = 'Converge delegated secret API_KEY from an explicit plan input owned by github:example';
+    const page = decision(report([step('update', 'secret', 'API_KEY', { reason: raw })]));
+    expect(text(page.slice(page.indexOf('class="plan-details"')))).toContain(raw);
+  });
+  it('keeps the planner’s working notes and reference facts out of the decision, and anything unfamiliar in it', () => {
+    const note = 'Applied deployment-contract sync is deferred until the reviewed CI configuration is merged and re-observed.';
+    const unfamiliar = 'A new provider warning.';
+    const input = { ...report([step('create', 'service', 'web')], { warnings: [note, 'Loaded 4 deploy env var(s) from /app/.env.', unfamiliar] }),
+      cloudTarget: { provider: 'gcp' as const, projectId: 'example-project-123456' } };
+    const page = decision(input);
+    expect(page).toContain('<h3>Check before you approve</h3><ul><li>' + unfamiliar + '</li></ul>');
+    expect(page).toContain('<summary>Technical notes</summary><ul><li>' + note + '</li>');
+    const decided = page.slice(0, page.indexOf('class="plan-details"'));
+    expect(decided).not.toContain('example-project-123456');
+    expect(page.slice(page.indexOf('class="plan-details"'))).toContain('example-project-123456');
   });
   it('ends a recorded reason with a full stop before the next sentence', () => {
     const local = decision(report([step('create', 'service', 'web', { reason: 'Create the service for this app', billable: true })]));
@@ -170,7 +196,7 @@ describe('explaining plan actions to an app builder', () => {
     const html = decision(report([...creates, step('replace', 'volume', 'uploads', { dataBearing: true })]));
     expect(beforeApproval(html)).toMatch(/uploads/);
     // Six changes fit beside approval, so each is named there and none is left to a count.
-    for (const name of ['web', 'worker', 'jobs', 'metrics', 'images']) expect(beforeApproval(html)).toContain('“' + name + '”');
+    expect(beforeApproval(html)).toContain('web, worker, jobs, metrics, images');
     expect(beforeApproval(html)).toMatch(/uploads.*(erase|data)/i);
   });
 

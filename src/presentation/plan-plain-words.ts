@@ -1,0 +1,74 @@
+// The planner records why each action exists in its own exact terms, for an engineer reading the record.
+// The person approving a plan needs the outcome in everyday words. This module turns the commonest records
+// into such words, drops the ones that only restate the action, and decides which warnings ask something
+// of the reader. The exact record always stays in the action's details.
+
+/** A record that says no more than the action's own title does. */
+const restatesTheTitle = [
+  /^(?:In sync|OpenTofu reports no changes|Service configuration differs|Configuration differs)[.!]?$/i,
+  /^Service "[^"]+" is not deployed on [\w-]+\.?$/,
+  /^No [\w-]+ (?:database|project|cache) exists(?: for this environment)?\.?$/,
+  /^Object storage bucket "[^"]+" is not deployed\.?$/,
+  /^TestFlight group "[^"]+" does not exist\.?$/,
+  /^GitHub Actions deploy workflow \S+ is missing\.?$/,
+  /^On projects\/\S+, (?:grant|remove) Secret Accessor (?:to|from) serviceAccount:\S+$/,
+  /^Delegated secret \S+ has not been supplied by .+$/,
+];
+
+const rewrites: Array<[RegExp, string]> = [
+  [/^Create only this environment's empty .+? instance under accepted service \S+; preserve other environments\.?/, 'Starts empty, in this environment only.'],
+  [/^(?:Converge delegated secret \S+ from an explicit plan input owned by .+|Sync GitHub Actions secret \S+ from explicit plan input)$/, 'Uses the value you supplied.'],
+  [/^Generate and sync Hypervibe-managed \S+$/, 'Hypervibe generates this value.'],
+  [/^Record the reconciled [\w-]+ deployment contract in GitHub Actions$/, 'Saves the current deploy settings so automatic deploys use them.'],
+  [/^GitHub Actions deploy workflow \S+ differs from desired content$/, 'Updates the workflow file that deploys this environment.'],
+  [/^GitHub Actions deploy workflow inputs changed for \S+$/, 'Updates the settings the deploy workflow uses.'],
+  [/^GitHub Actions deploy workflow \S+ exists but provider secrets need syncing$/, 'Updates the secrets the deploy workflow uses.'],
+  [/^Service "[^"]+" has no image deployed yet — expected until the first CI deploy succeeds[^;]*(?:; .*)?$/, 'No code is deployed yet. That is expected until the first deploy.'],
+  [/^Service "[^"]+" exists on [\w-]+ but has no code deployed \(no source connected\)(?:; .*)?$/, 'No code is deployed yet.'],
+  [/^Service "[^"]+" is still running on ([\w-]+) \(abandoned by the switch to [\w-]+\)\. Confirm to delete it there\.$/, 'It is still running, and billed, on $1 from before the move.'],
+  [/^Wire storage "([^"]+)" to service "([^"]+)"$/, 'Gives “$2” access to the “$1” file storage.'],
+  [/^(?:Build|Release commit) (\S+)(?: \(\S+\))? (?:and release it )?to \S+; only the running image changes\.$/, 'Releases new code ($1). Settings stay the same.'],
+  [/^Redeploy the verified [\w-]+ release (\S+) that is already running\.?$/, 'Restarts the app on the code it is already running ($1).'],
+];
+
+/** The reason to show beside an action, or nothing when it adds nothing. */
+export function plainReason(recorded: string | undefined): string | undefined {
+  let reason = recorded?.replace(/OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/, '').replace(/;? ?(?:Service c|C)onfiguration differs\.?$/, '').trim();
+  if (!reason || restatesTheTitle.some(pattern => pattern.test(reason!))) return;
+  for (const [pattern, words] of rewrites) {
+    if (pattern.test(reason)) { reason = reason.replace(pattern, words); break; }
+  }
+  // A full commit ID is no easier to recognise than its first characters.
+  reason = reason.replace(/\b([0-9a-f]{7})[0-9a-f]{5,}\b/g, '$1');
+  // Other sentences follow this one.
+  return /[.!?]$/.test(reason) ? reason : reason + '.';
+}
+
+// The planner's working notes: what it loaded, what it left for a later step, what it could not look at
+// for reasons that ask nothing of the reader. They are the most frequent lines on saved plans.
+const workingNotes = [
+  /^(?:Loaded|Skipped|Ignored|Excluded) \d+ /,
+  /^Applied deployment-contract sync is deferred until /,
+  /^Managed CI reconciliation is deferred until /,
+  /^This plan is limited to managed CI workflow publication\./,
+  /^This plan repairs database variable references only\./,
+  /^Database consumer [^:]+: .*remain unchecked\.$/,
+  /^Delegated secret \S+ has not been supplied by .+ Hypervibe preserved the live value/,
+  /^Could not verify delegated secret .+ Hypervibe preserved it/,
+  /^Sender verification needs the application’s exact SendGrid credential/,
+  /^Hypervibe requires both From and Reply-To to match /,
+  /^SPF\/\w+ checks cover /,
+  /^\S+ iOS builds use secrets and protection rules from the GitHub environment /,
+  /^Maintenance transition for "[^"]+" must complete before unrelated reconciliation\.$/,
+  /^The existing Cloud SQL instance keeps its current size and deletion protection /,
+  /^AWS [\w-]+, \w+ profile\.$/,
+];
+
+/**
+ * Whether a warning belongs beside the decision. Only a line recognised as one of the planner's working notes
+ * is folded away; it is kept, under its own heading. Anything else stays in view, so a new or unfamiliar
+ * warning is never hidden by default.
+ */
+export function needsAttention(warning: string): boolean {
+  return !workingNotes.some(pattern => pattern.test(warning));
+}

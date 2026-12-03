@@ -16,6 +16,8 @@ describe('browser review projection', () => {
     expect(planReviewTitle('managed-ci-bindings')).toBe('Hosting setup, first step');
     expect(planReviewTitle('hosting-bindings')).toBe('Hosting setup, first step');
     expect(planReviewTitle('service-volumes')).toBe('Service volumes');
+    expect(planReviewTitle('infrastructure-engine')).toBe('Deployment plan');
+    expect(planReviewTitle('secrets')).toBe('Secret updates');
     expect(planReviewTitle('Google Cloud project setup')).toBe('Google Cloud project setup');
   });
 

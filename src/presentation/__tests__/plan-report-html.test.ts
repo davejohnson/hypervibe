@@ -109,7 +109,8 @@ describe('standalone infrastructure plan report', () => {
     const sentence = (actions: PlanReportAction[]) => /<p class="headline"><span>([^<]*)<\/span>/.exec(renderPlanReportHtml(report(actions)))?.[1];
     // A short plan lists every change, so a bare count of them is left out.
     expect(sentence([action('a', 'A'), action('b', 'B'), action('c', 'C', { type: 'update' })])).toBeUndefined();
-    const dozen = Array.from({ length: 12 }, (_, index) => action('a' + index, 'A' + index));
+    // Unconfirmed changes are never told together, so thirteen of them is more than the page lists.
+    const dozen = Array.from({ length: 12 }, (_, index) => action('a' + index, 'A' + index, { verified: false }));
     expect(sentence([...dozen, action('z', 'Z')])).toBe('13 proposed actions.');
     expect(sentence([...dozen, action('d', 'D', { type: 'destroy' })])).toBe('13 proposed actions, including 1 removal.');
     expect(sentence([...dozen, action('r', 'R', { type: 'replace' })])).toBe('13 proposed actions, including 1 replacement.');
@@ -154,7 +155,7 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([
       action('db', 'Catalog', { requiresConfirm: true, billable: true, dataBearing: true }), action('web', 'web', { billable: true }), action('key', 'key'),
       // Badges summarize a plan too long to list whole.
-      ...Array.from({ length: 10 }, (_, index) => action('more' + index, 'more' + index)),
+      ...Array.from({ length: 10 }, (_, index) => action('more' + index, 'more' + index, { verified: false })),
     ]));
     expect(html).toContain('<span class="badge" data-badge="confirm" title="1 step requires explicit confirmation." aria-label="1 step requires explicit confirmation.">1 flagged for confirmation</span>');
     expect(html).toContain('title="2 steps may incur provider charges."');
@@ -176,11 +177,11 @@ describe('standalone infrastructure plan report', () => {
     }));
     expect(html).toContain('<h3>What happens next</h3><ul><li>This plan only sets up the hosting identity.');
     expect(html).toContain('A second plan then covers the service &quot;web&quot;');
-    expect(html).toContain('Warnings</h3><ul><li>' + risk + '</li>');
+    expect(html).toContain('Check before you approve</h3><ul><li>' + risk + '</li>');
     expect(html).toContain('<details class="notice info"><summary>Not checked yet, because this is the first step</summary>');
     expect(html).not.toContain('First step only');
     // Without the note the same lines are ordinary warnings: an existing environment that cannot be read is a real problem.
-    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('Warnings</h3>');
+    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('Check before you approve</h3>');
   });
 
   it('keeps real risks visible and leaves traffic changes in the scope of their plan', () => {
@@ -188,7 +189,7 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release, destructive, 'A new provider warning.'],
     }));
-    expect(html).toContain('Warnings</h3><ul><li>' + destructive + '</li><li>A new provider warning.</li>');
+    expect(html).toContain('Check before you approve</h3><ul><li>' + destructive + '</li><li>A new provider warning.</li>');
     expect(html).toContain('Releasing the app is a separate step.');
     const trafficPlan = report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release],
@@ -203,7 +204,7 @@ describe('standalone infrastructure plan report', () => {
     }));
     expect(html).toContain('creates the database login and makes the Redis address available');
     expect(html).toContain('connect your app to the database and Redis');
-    expect(html).toContain('Warnings</h3><ul><li>' + qualifiedCost + '</li>');
+    expect(html).toContain('Check before you approve</h3><ul><li>' + qualifiedCost + '</li>');
     expect(html).not.toContain('Database cost and protection');
   });
 

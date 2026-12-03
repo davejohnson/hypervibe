@@ -139,7 +139,7 @@ describe('hv_runs', () => {
       expect(html).toContain('your coding agent prepares');
       expect(html).toContain('need your approval');
       expect(html).toContain('Releasing the app, copying production data and switching live traffic are separate steps.');
-      expect(html).not.toContain('Warnings</h3>');
+      expect(html).not.toContain('Check before you approve</h3>');
       expect(html).not.toContain('Run hv_plan');
       expect(html).not.toContain('run hv_deploy');
       expect(repo.findById(saved.id)?.plan).toEqual(plan);
