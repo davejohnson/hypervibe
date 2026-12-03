@@ -1,12 +1,15 @@
 import { CloudflareAdapter } from '../adapters/providers/cloudflare/cloudflare.adapter.js';
 import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
-import { CLOUDFLARE_TOKEN_URLS } from '../domain/services/connection-guidance.js';
+import { CLOUDFLARE_TOKEN_URLS, connectionSetupDetails } from '../domain/services/connection-guidance.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
+import { connectionRoles, type CredentialRole } from '../domain/services/connection-roles.js';
+import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
+import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { escapeHtml, servePastePage, type LocalPasteResult } from './local-paste-page.js';
 import { requestingAgent } from './requesting-agent.js';
 
-/** The Cloudflare token flow on Hypervibe's local paste page. */
+/** A provider key pasted on Hypervibe's local page: Cloudflare's token, or one of the keys in connection-roles. */
 export type LocalConnectResult = LocalPasteResult;
 
 /** Who asked and why, so the person knows exactly what they are approving. */
@@ -102,6 +105,111 @@ export async function connectCloudflareInBrowser(params: {
       details: { summary: 'What this token can do', items: CLOUDFLARE_PERMISSIONS, note: 'Revoke it any time under My Profile → API Tokens.' },
       done: { title: 'Cloudflare is connected', note: 'The token is stored encrypted on this computer.' },
       agent: context.agent, checkedAgainst: scope, storedWhere: 'Saved encrypted on this computer',
+    },
+  });
+}
+
+// ---------------------------------------------------------------- Keys for Hypervibe's own connections
+
+/** What each pasted key lets Hypervibe do, as a phrase after "to", and anything to watch for when creating it. */
+const KEY_PAGE_WORDS: Record<string, { purpose: string; hint?: string }> = {
+  'github:packageReadToken': { purpose: "let Railway pull your app's private image from GitHub" },
+  'sendgrid:apiKey': { purpose: 'set up email sending for your app in SendGrid',
+    hint: 'Give it the permissions your agent listed for this setup. This is not the key your app sends email with.' },
+  'railway:apiToken': { purpose: 'deploy and manage your app on Railway',
+    hint: 'Select "No workspace" so it is an account token.' },
+};
+
+/** Providers whose connect page takes their main key, in the order shown to people. */
+export function keyPageProviders(): Array<{ provider: string; issuer: string }> {
+  return Object.keys(KEY_PAGE_WORDS).flatMap((entry) => {
+    const [provider, credentialKey] = entry.split(':');
+    const role = connectionRoles(provider, [credentialKey])[0];
+    return role && role.destinationRole === 'provider-management' ? [{ provider, issuer: role.issuer }] : [];
+  });
+}
+
+/** The key a provider's connect page takes: the one named, or the provider's only management key. */
+export function pastedKeyRole(provider: string, credentialKey?: string): CredentialRole | undefined {
+  return connectionRoles(provider).find((role) => role.credentialKey && Object.hasOwn(KEY_PAGE_WORDS, `${provider}:${role.credentialKey}`)
+    && (!credentialKey || role.credentialKey === credentialKey));
+}
+
+/**
+ * Checks a pasted key with its provider, then saves and verifies the connection.
+ * A key the provider rejects is never saved, so a working connection stays as it was.
+ */
+async function saveProviderKey(role: CredentialRole, provider: string, value: string, scope?: string): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  const credentials = { [role.credentialKey!]: value };
+  const registered = providerRegistry.get(provider);
+  const source = { credentialsSource: 'local-connect-page' };
+  // A key added to an existing connection (GitHub's package key) is checked by the save itself, which writes nothing on failure.
+  if (registered?.credentialUpdate?.matches(credentials)) {
+    const saved = await saveConnection(provider, credentials, scope, source);
+    return saved.success && saved.verification?.kind === 'verified'
+      ? { ok: true, message: `${role.issuer} accepted the key.` }
+      : { ok: false, error: saved.error ?? `${role.issuer} did not accept that key. Copy it again and paste the whole value.` };
+  }
+  const rejected = { ok: false as const, error: `${role.issuer} did not accept that key. Copy it again from ${role.issuer} and paste the whole value.` };
+  const valid = providerRegistry.validateCredentials(provider, credentials);
+  if (!registered || !valid.success) return rejected;
+  try {
+    const adapter = await registered.factory(valid.data) as { verify?: (scope?: string) => Promise<{ success: boolean }> };
+    if (typeof adapter.verify === 'function' && !(await adapter.verify(scope)).success) return rejected;
+  } catch {
+    return rejected;
+  }
+  const saved = await saveConnection(provider, credentials, scope, source);
+  if (!saved.success) return { ok: false, error: 'Hypervibe could not save the connection. Try again.' };
+  const verified = await verifyConnection(provider, scope);
+  if (verified.kind !== 'verified') return { ok: false, error: `${role.issuer} accepted the key, but Hypervibe could not verify it. Try again.` };
+  const warning = typeof verified.data.warning === 'string' ? ` ${verified.data.warning}` : '';
+  return { ok: true, message: `Hypervibe can now use ${role.issuer} for you.${warning}` };
+}
+
+/**
+ * Opens (or reuses) the page that takes one key for a Hypervibe connection
+ * (SendGrid, Railway, or GitHub's package key) and waits for the person to
+ * finish; see servePastePage. The key is stored encrypted, never in the app's files.
+ */
+export async function connectProviderKeyInBrowser(params: {
+  provider: string;
+  /** Which key to ask for; defaults to the provider's management key. */
+  credentialKey?: string;
+  scope?: string;
+  context?: Partial<ConnectContext>;
+  waitMs?: number;
+  openBrowser?: (url: string) => void;
+}): Promise<LocalConnectResult> {
+  const role = pastedKeyRole(params.provider, params.credentialKey);
+  if (!role) throw new Error(`Hypervibe has no connect page for ${params.provider}${params.credentialKey ? ` ${params.credentialKey}` : ''}.`);
+  const scope = normalizeConnectionScope(params.scope) ?? undefined;
+  const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
+  const words = KEY_PAGE_WORDS[`${params.provider}:${role.credentialKey}`];
+  // The same pre-filled provider link and key name that action="describe" returns.
+  const described = connectionSetupDetails(params.provider, { requiredCredentialKeys: [role.credentialKey!],
+    ...(scope ? { scope } : {}), ...(context.project ? { project: context.project } : {}), ...(context.environment ? { environment: context.environment } : {}),
+  }).roles?.find((entry) => entry.credentialKey === role.credentialKey);
+  const url = described?.creationUrl ?? role.creationUrl;
+  const permissions = role.permissions.length ? ` It needs <strong>${escapeHtml(role.permissions.join(', '))}</strong>.` : '';
+  return servePastePage({
+    key: `${params.provider}:${role.credentialKey}:${scope ?? 'global'}`, provider: params.provider, scope: scope ?? 'global',
+    accept: (value) => saveProviderKey(role, params.provider, value, scope),
+    ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
+    ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
+    spec: {
+      tabTitle: `Connect ${role.issuer}`,
+      eyebrow: `Connect ${role.issuer}`,
+      titleHtml: `Give Hypervibe a ${escapeHtml(role.issuer)} key`,
+      leadHtml: `${escapeHtml(context.agent)} needs a ${escapeHtml(role.issuer)} key to ${escapeHtml(context.purpose ?? words.purpose)}.`,
+      rows: [...contextRows(context), ...(scope ? [['Used for', scope] as [string, string]] : [])],
+      link: { url, label: `Open ${role.issuer}'s key page`,
+        hintHtml: `Create a key there, then copy it.${permissions}${words.hint ? ` ${escapeHtml(words.hint)}` : ''}`,
+        // GitHub's form is pre-filled with the name; the others get it to copy.
+        ...(described?.tokenLabel && !url.includes('description=') ? { copy: { label: 'Name it', value: described.tokenLabel } } : {}) },
+      input: { label: `${role.issuer} key`, placeholder: `Paste your ${role.issuer} key`, button: 'Connect', missing: `Paste the key ${role.issuer} showed you.` },
+      done: { title: `${role.issuer} is connected`, note: 'The key is stored encrypted on this computer, not in your app\'s files.' },
+      agent: context.agent, checkedAgainst: role.issuer, storedWhere: 'Saved encrypted on this computer',
     },
   });
 }

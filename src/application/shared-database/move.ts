@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import type { MigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
@@ -5,7 +7,7 @@ import { POSTGRES_DATABASE_IDENTITY_SQL, parsePostgresDatabaseIdentity } from '.
 import { DATABASE_MOVE_FACTS, DATABASE_MOVE_PRIVILEGES, databaseMoveCopyJob, databaseMoveCopyVerified, databaseMoveFactsProblem, type DatabaseMoveCopyResult } from '../database-move-copy.js';
 import type { GcpDatabaseBinding } from '../gcp-database-location.js';
 import { databaseCopySecretId, parseConnectionUrl } from '../infrastructure-engine-database.js';
-import { blocked } from './administrator.js';
+import { blocked, refusedLogin } from './administrator.js';
 import { pauseDatabase, resumeDatabase, type PauseContext } from './pause.js';
 import type { SharedDatabaseCloud } from './ports.js';
 import { SHARED_SERVER_MAJOR_VERSION, findSharedServer, type SharedServerScope } from './server.js';
@@ -21,16 +23,15 @@ import { SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, tenantF
  *    server, while its workloads stay on the shared database.
  * 2. `switch`: all of that exists. One step shuts the app out of the shared
  *    database, copies it, checks the copy and only then changes the record to
- *    "own server"; the caller's workload changes follow it. A failure before
- *    the record changes lets the app back in. After it, the environment simply
+ *    "own server"; the caller's workload changes follow it. Once the copy
+ *    starts, the source stays paused across retries. After the switch the environment
  *    is one with its own server, and any later plan finishes what is left.
  * 3. `cleanup`: the record says "own server, moved from the shared one". Once
  *    every workload runs the new connection, the old database is deleted with
  *    the same step that deletes any database on the shared server.
  *
- * Nothing is kept about the move but two notes on the environment's database
- * record: `move` (the own server chosen for it) and `movedFrom` (the shared
- * record, until clean-up).
+ * The environment records the chosen server under `move` and the old database
+ * under `movedFrom` until cleanup. The local copy journal survives an interrupted switch.
  */
 export interface DatabaseMove {
   stage: 'prepare' | 'switch' | 'cleanup';
@@ -68,6 +69,8 @@ export interface MovePlanRequest {
 const LARGEST_DATABASE_BYTES = 2 * 1024 ** 3;
 const resource = { kind: 'database' as const, name: 'postgres', provider: 'gcp' };
 const shown = (bytes: number): string => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`);
+const outage = 'How long depends on the size of the database and has not been measured';
+const switchOutage = `The app returns database errors until its services switch to the checked copy. ${outage}. If the copy is interrupted, the app stays paused. Run hv_plan and hv_apply again to continue.`;
 const withoutMove = (record: SharedDatabaseRecord): SharedDatabaseRecord => { const { move: _move, ...rest } = record; return rest; };
 
 /**
@@ -198,8 +201,7 @@ export async function planMove(request: MovePlanRequest): Promise<DatabaseMove> 
   // Something of step 1 is still missing: plan it again, with the workloads where they are.
   if (copySecret.state === 'absent') return prepare(pinnedVersion, true);
 
-  const outage = 'How long depends on the size of the database and has not been measured';
-  const metadata: StepMetadata = { operation: SHARED_DATABASE_OPERATION, step: 'switch', gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName: record.instanceName,
+  const metadata: StepMetadata = { operation: SHARED_DATABASE_OPERATION, step: 'switch', pauseOnCopyFailure: true, gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName: record.instanceName,
     databaseName: identity.names.database, tenantId: identity.tenantId, secretId: secret.id, labels: secret.labels, secretVersion: pinnedVersion,
     own: { instanceName: own, secretVersion: seen.value.latestVersion, majorVersion: SHARED_SERVER_MAJOR_VERSION } };
   return {
@@ -207,7 +209,7 @@ export async function planMove(request: MovePlanRequest): Promise<DatabaseMove> 
     warnings: [`${steps} This plan is step 2. While it runs, ${name}'s app cannot reach its database and will return database errors until the copy is checked and its services have restarted. ${outage}. Run hv_plan again afterwards for step 3.`],
     after: [],
     before: [{ id: 'shared-database:switch', type: 'update', resource, verified: true, requiresConfirm: true,
-      reason: `Move ${name}'s database to its own server ${own}: shut the app out of the database on the shared server, copy it, check the copy against the original, then point every service at the new one. The app returns database errors meanwhile. ${outage}. If the copy or its check fails, the app is let back into the shared database and nothing has moved.`,
+      reason: `Move ${name}'s database to its own server ${own}: shut the app out of the database on the shared server, copy it, check the copy against the original, then point every service at the new one. ${switchOutage}`,
       metadata: metadata as unknown as Record<string, unknown> }],
   };
 }
@@ -251,6 +253,7 @@ export async function planCleanup(request: MovePlanRequest & { desired: MovePlan
 
 export interface MoveStepContext extends Pick<MovePlanRequest, 'environment' | 'binding' | 'scope' | 'secret' | 'runningSecretVersions' | 'cloud'> {
   metadata: StepMetadata;
+  copyLease?: MigrationTargetLease;
   record(database: SharedDatabaseRecord | null): void;
 }
 
@@ -314,36 +317,106 @@ interface Switch {
   done(counted: string): string;
 }
 
-/** Shut the app out, copy, check, and only then let the caller record the move. Anything short of a checked copy lets the app back in. */
+/** A verified terminal copy may switch. An unfinished copy keeps the source paused and the destination unused. */
 async function switchOver(context: MoveStepContext, move: Switch): Promise<ActionResult> {
-  const { cloud, scope } = context;
+  const { cloud, scope, copyLease: lease } = context;
   const name = context.environment.name;
+  if (!lease || !cloud.runCopyJob || !cloud.recoverCopyJob) return { success: false, status: 'blocked', message: 'The copy could not be safely recorded for recovery. The move did not start.' };
+  const earlier = lease.pending();
+  const secretId = databaseCopySecretId(context.secret.id);
+  const copyJob = async (version: string) => databaseMoveCopyJob({ majorVersion: move.majorVersion, target: move.target,
+    source: { identity: await identityOf(cloud, scope.gcpProjectId, secretId, version, move.sourceConnection),
+      secret: { secretId, version }, connectionName: move.sourceConnection }, blockExtensions: move.blockExtensions });
+  const fingerprint = (job: Awaited<ReturnType<typeof copyJob>>) =>
+    createHash('sha256').update(JSON.stringify([context.metadata.secretVersion, job])).digest('hex');
+  type CopyCounts = { tables: number; rows: string };
+  const finish = (counts: CopyCounts): ActionResult => {
+    move.arrived();
+    lease.record(null);
+    return { success: true, message: move.done(`${counts.tables} tables, ${counts.rows} rows`) };
+  };
+  const waiting = (pauseKnown: boolean): ActionResult => ({ success: false, status: 'pending',
+    message: `${pauseKnown ? `${name}'s app is still paused on its original database.` : `${name}'s app may still be unable to use its database.`} Hypervibe is waiting for Google to finish the copy or remove the temporary job. Run hv_plan and hv_apply again to continue the move.` });
+
+  let confirmedCopy = earlier?.confirmedCopy;
+  if (earlier && !confirmedCopy) {
+    let checked: CopyCounts | undefined;
+    const captureResult = (result: DatabaseMoveCopyResult) => {
+      if (databaseMoveCopyVerified(result)) checked = { tables: result.source.tables, rows: result.source.rows };
+    };
+    if (!await cloud.recoverCopyJob(scope.gcpProjectId, earlier, earlier.databaseMoveFingerprint ? captureResult : undefined)) {
+      return waiting(!!earlier.databaseMoveFingerprint);
+    }
+    confirmedCopy = checked;
+    lease.record(confirmedCopy ? { ...earlier, confirmedCopy } : null);
+  }
+  const copyLogin = await cloud.observeConnectionSecret(scope.gcpProjectId, secretId);
+  if (copyLogin.state !== 'present') return { success: false, status: 'blocked', message: `Hypervibe could not read the copy login for ${name}. The app may still be unable to use its database. Run hv_plan and hv_apply again.` };
+  const retrying = !!(earlier || copyLogin.value.latestVersion || copyLogin.value.hasEnabledVersion);
+  if (retrying) {
+    // A previous installation may have submitted a copy without leaving a local receipt.
+    const previous = await cloud.earlierCopyJobs?.(scope.gcpProjectId, { connectionName: move.sourceConnection, secretId },
+      { connectionName: move.target.connectionName, ...move.target.secret }).catch(() => undefined);
+    if (!previous) return { success: false, status: 'blocked', message: `Hypervibe could not identify all earlier copy jobs for ${name} in ${scope.gcpProjectId}/${scope.region}. The app may still be unable to use its database. Check the Google Cloud connection used for the original move, then run hv_plan and hv_apply again.` };
+    for (const job of previous) {
+      // Another job could have written the destination after the recorded one.
+      if (confirmedCopy) lease.record(null);
+      confirmedCopy = undefined;
+      lease.record(job);
+      if (!await cloud.recoverCopyJob(scope.gcpProjectId, job)) return waiting(false);
+      lease.record(null);
+    }
+  }
+  if (confirmedCopy) {
+    if (copyLogin.value.latestVersion && !copyLogin.value.unrecorded) {
+      // Both undo paths invalidate this exact password before restoring app writes.
+      let currentFingerprint: string | undefined;
+      try {
+        currentFingerprint = fingerprint(await copyJob(copyLogin.value.latestVersion));
+      } catch (error) {
+        // An invalidated login needs a fresh pause and copy. A connection outage can be retried.
+        if (!refusedLogin(error)) return { success: false, status: 'pending',
+          message: `The copy was checked. Hypervibe could not confirm that ${name}'s original database is still paused. Run hv_plan and hv_apply again to continue.` };
+      }
+      if (currentFingerprint && currentFingerprint === earlier?.databaseMoveFingerprint) return finish(confirmedCopy);
+    }
+    lease.record(null);
+  }
+
   const paused = await move.pause();
-  if (!paused.success && paused.status === 'blocked') return paused;
-  const backOut = async (why: string): Promise<ActionResult> => {
+  if (!paused.success && paused.status === 'blocked') {
+    return retrying ? { ...paused, message: `${paused.message} The app may still be paused from the earlier copy.` } : paused;
+  }
+  const beforeCopyFailed = async (why: string): Promise<ActionResult> => {
+    if (retrying) {
+      return { success: false, status: 'pending', message: `${why} The move has not switched databases. The app may still be paused. Run hv_plan and hv_apply again to continue.` };
+    }
     const undone = await move.undo();
     return undone.success
       ? { success: false, message: `${name}'s database was not moved: ${why} The app's login to its database ${move.from} works again, and nothing it uses has changed. The app itself may take a few minutes to come back: its instances lost their connections and are restarting.` }
-      : { success: false, status: 'pending', message: `${name}'s database was not moved: ${why} Letting the app back into its database ${move.from} did not finish either, so it may still be shut out. Run hv_plan and hv_apply again: that either completes the move or lets the app back in.` };
+      : { success: false, status: 'pending', message: `${name}'s database was not moved: ${why} Letting the app back into its database ${move.from} did not finish either, so it may still be shut out. Run hv_plan and hv_apply again.` };
   };
-  if (!paused.success) return backOut('shutting the app out of its database did not finish.');
-  let result: DatabaseMoveCopyResult | undefined;
-  try {
-    const copy = paused.data as { copySecretId: string; copySecretVersion: string };
-    const source = { identity: await identityOf(cloud, scope.gcpProjectId, copy.copySecretId, copy.copySecretVersion, move.sourceConnection),
-      secret: { secretId: copy.copySecretId, version: copy.copySecretVersion }, connectionName: move.sourceConnection };
-    if (!cloud.runCopyJob) return await backOut('this installation cannot run the copy.');
-    result = await cloud.runCopyJob(scope.gcpProjectId, databaseMoveCopyJob({ majorVersion: move.majorVersion, source, target: move.target, ...(move.blockExtensions ? { blockExtensions: true } : {}) })) as DatabaseMoveCopyResult | undefined;
-  } catch {
-    return backOut('the copy could not be run.');
+  if (!paused.success) return beforeCopyFailed('shutting the app out of its database did not finish.');
+  const copy = paused.data as { copySecretId: string; copySecretVersion: string };
+  const job = copy.copySecretId === secretId ? await copyJob(copy.copySecretVersion).catch(() => undefined) : undefined;
+  if (!job) return beforeCopyFailed('the source database could not be identified before copying.');
+  const databaseMoveFingerprint = fingerprint(job);
+  let cleaned = false;
+  const result = await cloud.runCopyJob(scope.gcpProjectId, job, resources => {
+    if (resources) lease.record({ ...resources, databaseMoveFingerprint });
+    else cleaned = true;
+  }).catch(() => undefined);
+  const submitted = lease.pending();
+  if (submitted && !cleaned) return waiting(true);
+  if (databaseMoveCopyVerified(result)) {
+    const counts = { tables: result.source.tables, rows: result.source.rows };
+    if (submitted) lease.record({ ...submitted, confirmedCopy: counts });
+    return finish(counts);
   }
-  if (!databaseMoveCopyVerified(result)) {
-    const said = typeof result?.error === 'string' && /^[\x20-\x7e]{1,900}$/.test(result.error) ? result.error
-      : result?.ok ? `the copy differs from the original (${(result.different ?? []).join(', ') || 'unknown parts'}).` : 'the copy job gave no result.';
-    return backOut(said);
-  }
-  move.arrived();
-  return { success: true, message: move.done(`${result!.source!.tables} tables, ${result!.source!.rows} rows`) };
+  if (cleaned) lease.record(null);
+  const why = typeof result?.error === 'string' && /^[\x20-\x7e]{1,900}$/.test(result.error) ? result.error
+    : result?.ok ? 'The copied data did not match the original.' : 'The copy did not return a verified result.';
+  return { success: false, status: 'pending', message: `${why} ${name}'s app is still paused on its original database. Run hv_plan and hv_apply again to retry the copy.` };
 }
 
 // ---------------------------------------------------------------- The other way: from a server of its own onto the shared server
@@ -409,14 +482,13 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
   if (prepared.actions.length || !prepared.credential.ready || !prepared.credential.version || !prepared.connection || copySecret.state === 'absent') return prepare(pinnedVersion);
 
   const identity = tenantFor(environment, onShared(binding));
-  const outage = 'How long depends on the size of the database and has not been measured';
-  const metadata: StepMetadata = { operation: SHARED_DATABASE_OPERATION, step: 'switch', gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName: String(prepared.reviewed.instanceName),
+  const metadata: StepMetadata = { operation: SHARED_DATABASE_OPERATION, step: 'switch', pauseOnCopyFailure: true, gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName: String(prepared.reviewed.instanceName),
     databaseName: identity.names.database, tenantId: identity.tenantId, secretId: secret.id, labels: secret.labels, secretVersion: pinnedVersion,
     own: { instanceName: own, secretVersion: prepared.credential.version, majorVersion: sharedVersion } };
   return { ...base, stage: 'switch', workloads: { connection: prepared.connection, secretVersion: prepared.credential.version },
     warnings: [`${TO_SHARED(name)} This plan is step 2. While it runs, ${name}'s app cannot reach its database and will return database errors until the copy is checked and its services have restarted. ${outage}. Run hv_plan again afterwards for step 3.`],
     before: [{ id: 'shared-database:switch', type: 'update', resource, verified: true, requiresConfirm: true,
-      reason: `Move ${name}'s database from its own server ${own} onto the app's shared database server: shut the app out of its own server, copy the database, check the copy against the original, then point every service at the new one. The app returns database errors meanwhile. ${outage}. If the copy or its check fails, the app is let back into its own server and nothing has moved.`,
+      reason: `Move ${name}'s database from its own server ${own} onto the app's shared database server: shut the app out of its own server, copy the database, check the copy against the original, then point every service at the new one. ${switchOutage}`,
       metadata: metadata as unknown as Record<string, unknown> }] };
 }
 

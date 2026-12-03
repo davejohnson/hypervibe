@@ -1,5 +1,7 @@
+import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
+import { acquireMigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
@@ -145,16 +147,19 @@ const DEFAULT_REGION = 'us-central1';
 
 
 // Traffic handoffs (domainTarget) to an engine-managed environment verify its exact live web service.
-registerEngineWebServiceResolver(async ({ project, environment, environmentName, service }) => {
+registerEngineWebServiceResolver(async ({ project, environment, environmentName, service, requireRetainedOwner }) => {
   const spec = new SpecStore().getForInspection(project)?.spec;
   if (!spec) return { unknown: 'The project has no spec.' };
   const context = await resolveEngineContext(createCommandContext(), project, spec, environmentName);
   if ('blocked' in context) return { unknown: context.blocked };
-  const binding = ((environment.platformBindings as { services?: Record<string, { serviceId?: string }> }).services ?? {})[service];
+  const binding = ((environment.platformBindings as { services?: Record<string, { serviceId?: string; resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean }> }).services ?? {})[service];
   if (!binding?.serviceId) return { unknown: `The target service ${service} has not been created yet.` };
   const observed = await cloudRunGet(await context.adapter.engineAccessToken(), context.gcpProjectId, context.region, binding.serviceId);
   if (observed.state !== 'present') return { unknown: `The target service ${service} could not be read from Cloud Run.` };
   const value = observed.value;
+  if (requireRetainedOwner && !retainedGoogleCallbackOwner(binding, value, `projects/${context.gcpProjectId}/locations/${context.region}/services/${binding.serviceId}`, service)) {
+    return { unknown: 'The native Google service no longer matches the retained UID, environment and ownership labels.' };
+  }
   if (!value.uri || !value.uid) return { unknown: `Cloud Run could not verify the native identity and HTTPS endpoint for ${service}.` };
   const latestRevisionReady = value.terminalCondition?.state === 'CONDITION_SUCCEEDED'
     && Boolean(value.latestReadyRevision) && value.latestReadyRevision === value.latestCreatedRevision;
@@ -2342,11 +2347,18 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
           return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
         }
-        return sharedDatabase.apply({
-          ...target, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
-          others: ctx.repos.environments.findByProjectId(params.project.id).filter((other) => other.id !== context.environment.id)
-            .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
-          record: (database) => ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...bindingNow().engine, kind: 'opentofu', database: database ?? undefined } }) });
+        const switching = action.metadata?.step === 'switch';
+        const copyLease = switching ? acquireMigrationTargetLease(params.project.id, `database-move:${context.environment.id}`) : undefined;
+        if (switching && !copyLease) return { success: false, status: 'pending', message: 'Another database move is running for this environment. Run hv_plan again when it finishes.' };
+        try {
+          return await sharedDatabase.apply({
+            ...target, copyLease, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
+            others: ctx.repos.environments.findByProjectId(params.project.id).filter((other) => other.id !== context.environment.id)
+              .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
+            record: (database) => ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...bindingNow().engine, kind: 'opentofu', database: database ?? undefined } }) });
+        } finally {
+          copyLease?.close();
+        }
       });
       return { success: false, status: 'blocked', message: `No engine-stage authority exists for ${action.id}.` };
     },

@@ -38,6 +38,8 @@ export interface StepMetadata {
   connectionLimit?: number;
   /** retire: the secret version every service had moved to when this was reviewed. */
   secretVersion?: string;
+  /** The reviewed switch keeps the source paused if a submitted copy fails. */
+  pauseOnCopyFailure?: true;
   /**
    * A move's steps: the environment's own server, both servers' PostgreSQL version, and the secret version holding the
    * connection the workloads are switched to (`secretVersion` above is the one they run now).

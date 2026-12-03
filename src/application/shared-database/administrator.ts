@@ -23,7 +23,7 @@ export const LOCK_WAIT_MS = 30_000;
 export const newPassword = (): string => crypto.randomBytes(32).toString('base64url');
 
 /** PostgreSQL turned the login away: wrong password, or the role may not log in. */
-const refusedLogin = (error: unknown): boolean => ['28P01', '28000'].includes(String((error as { code?: unknown } | null)?.code));
+export const refusedLogin = (error: unknown): boolean => ['28P01', '28000'].includes(String((error as { code?: unknown } | null)?.code));
 
 export interface ServerAddress { instanceName: string; connectionName: string }
 
