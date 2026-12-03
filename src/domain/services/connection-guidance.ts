@@ -29,7 +29,7 @@ function onlyGitHubPackageKey(keys?: string[]): boolean {
 }
 
 function githubPackageKeyCommand(scope?: string): string {
-  return `hv_connections provider="github"${scope ? ` scope="${scope}"` : ''} credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"`;
+  return `hv_connections provider="github"${scope ? ` scope="${scope}"` : ''} action="connect" role="packageReadToken"`;
 }
 
 export interface ConnectionGuidance {
@@ -583,11 +583,12 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     permissions: [
       'Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace.',
     ],
-    credentialExample: 'hv_connections provider="railway" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN"',
+    credentialExample: 'hv_connections provider="railway" action="connect"',
     notes: [
+      'action="connect" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app\'s .env. A token already kept in a private file still works: credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN".',
       'Create the token at https://railway.com/account/tokens and select "No workspace" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.',
       'Do NOT use a Project token (from a project\'s settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs.',
-      'If multiple workspaces are visible, include workspaceId: credentialsMap={"apiToken":"HYPERVIBE_RAILWAY_TOKEN","workspaceId":"RAILWAY_WORKSPACE_ID"} so projects are created in the right workspace.',
+      'If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_RAILWAY_TOKEN","workspaceId":"RAILWAY_WORKSPACE_ID"} so projects are created in the right workspace.',
     ],
   },
   sendgrid: {
@@ -601,9 +602,9 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
       'For event webhook setup: user.webhooks.event.settings.read and user.webhooks.event.settings.update.',
       'For SendGrid Inbound Parse: user.webhooks.parse.settings read/create/delete.',
     ],
-    credentialExample: 'hv_connections provider="sendgrid" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_SENDGRID_API_KEY"',
+    credentialExample: 'hv_connections provider="sendgrid" action="connect"',
     notes: [
-      'Save the management credential as HYPERVIBE_SENDGRID_API_KEY. Setup needs either domain authentication or sender verification; it does not need Mail Send.',
+      'action="connect" opens a local page that takes the management key and stores it encrypted; it is never pasted in chat or kept in the app\'s .env. A key already kept in a private file still works: credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_SENDGRID_API_KEY". Setup needs either domain authentication or sender verification; it does not need Mail Send.',
       'Save a separate application key as SENDGRID_API_KEY and declare it as a delegated runtime secret. Use Restricted/Custom Access, Mail Send > Mail Send > Full Access (mail.send), and every other permission No Access. Use separate keys per project/environment.',
       'Never install the management credential into application runtime or widen the sending key for setup or readiness checks. Note some restricted keys cannot call GET /v3/scopes, which fails connection verification even for usable keys.',
     ],
@@ -727,7 +728,8 @@ function credentialExample(
       } else if (options.requiredCredentialKeys && required.has('accountId')) {
         example = 'hv_connections provider="cloudflare" scope="example.com" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"CLOUDFLARE_API_TOKEN","accountId":"CLOUDFLARE_ACCOUNT_ID"}';
       } else if (options.requiredCredentialKeys) {
-        example = 'hv_connections provider="cloudflare" scope="example.com" credentialsRef="dotenv:/absolute/path/.env#CLOUDFLARE_API_TOKEN"';
+        // Only the token is missing: the local page takes it.
+        example = 'hv_connections provider="cloudflare" scope="example.com" action="connect"';
       }
       if (options.scope) example = example.replaceAll('scope="example.com"', `scope="${options.scope}"`);
       break;
@@ -799,7 +801,7 @@ export function connectionSetupDetails(
   const keyUrl = githubKey ? roles[0]?.creationUrl : undefined;
   const recommendedSetupUrl = onlyPackage ? keyUrl : guidance.setupUrl ?? guidance.setupUrls?.[0]?.url;
   const notes = onlyPackage ? [`${roles[0]!.description}.`]
-    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, create it at ${keyUrl} and add it with: ${githubPackageKeyCommand()}`] : [])];
+    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, open the local page that takes it: ${githubPackageKeyCommand()}`] : [])];
 
   return {
     provider,
