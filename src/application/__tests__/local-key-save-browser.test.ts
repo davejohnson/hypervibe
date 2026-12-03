@@ -9,7 +9,10 @@ import { serveMultiPastePage, servePastePage } from '../local-paste-page.js';
 // Use the installed Chrome (also supplied on the normal Ubuntu CI runner).
 describe('saving on the local setup pages', () => {
   let browser: Browser;
-  beforeAll(async () => { browser = await chromium.launch(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' }); });
+  beforeAll(async () => {
+    const location = process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' };
+    browser = await chromium.launch({ ...location, timeout: 30_000 });
+  }, 35_000);
   afterAll(async () => { await browser?.close(); });
 
   it('shows each file before the bulk action, submits once, and keeps unfinished input through a partial failure', async () => {
