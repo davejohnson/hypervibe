@@ -79,6 +79,7 @@ export interface GcpProjectSetupParams {
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
+  ciReleaseAdoptionDigest?: string;
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
 }
 export interface GcpProjectSetupResult {
@@ -407,6 +408,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (!expected || digest(expected) !== digest(params.contribution.configuration)) return fail('The saved project setup changed. Preview the Google project name again.');
     }
     const intentFor = (jobReview?: TransferBucketJobReview) => digest({ gcpProjectId: params.gcpProjectId, contribution: params.contribution,
+      ...(params.ciReleaseAdoptionDigest && { ciReleaseAdoptionDigest: params.ciReleaseAdoptionDigest }),
       ...(rename && { projectRename: rename }),
       ...(review ? { transferSlotReview: review } : {}),
       ...(jobReview ? { transferBucketJobReview: jobReview } : {}),

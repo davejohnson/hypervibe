@@ -177,6 +177,19 @@ On a new installation or upgrade without a confirmation, the Google setup
 identity previews the current access. A verified no-change plan records it
 without an approval. Subsequent matching launches use that record locally.
 
+If an earlier installation created keyless release access outside the current
+project state, the preview verifies its published app binding, Google's account,
+sole GitHub provider, trust condition, and existing grants. It imports matching
+resources through the saved plan. The old repository-name grant can be replaced
+with a grant to the numeric GitHub repository ID. An extra provider, user-managed
+key, unknown grant or unverifiable identity stops the review.
+
+Before narrowing repository-wide trust, launch checks the previously bound
+release workflows on GitHub. If a published workflow uses a different branch
+or lacks its declared GitHub environment, reconcile that workflow and the
+project's release declaration first. Launch keeps the current access in place
+until the published and declared release scopes agree.
+
 For an upgraded multi-project installation, run `hv_launch` for a branch
 environment in each Google project with existing grants and review the revised
 workflow list. Grant changes take effect on approval. If a project no longer

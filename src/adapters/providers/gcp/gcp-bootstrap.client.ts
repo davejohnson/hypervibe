@@ -286,6 +286,14 @@ export class GcpBootstrapClient {
       : this.parseServiceAccount(payload, projectId, accountId);
   }
 
+  async getProjectIamPolicy(projectNumber: string): Promise<GcpIamPolicy> {
+    if (!/^[1-9][0-9]*$/.test(projectNumber)) throw new Error('The Google project number is invalid.');
+    const payload = await this.requestJson(CLOUD_RESOURCE_MANAGER_BASE + '/projects/' + projectNumber + ':getIamPolicy', {
+      method: 'POST', body: JSON.stringify({ options: { requestedPolicyVersion: 3 } }),
+    }, 'project IAM policy lookup');
+    return this.parseIamPolicy(payload, 'lookup');
+  }
+
   async getServiceAccountIamPolicy(
     projectId: string,
     serviceAccountUniqueId: string

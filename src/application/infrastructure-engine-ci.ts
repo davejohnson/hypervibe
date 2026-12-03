@@ -21,8 +21,9 @@ import path from 'path';
  * each other.
  */
 import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import { reviewCiIdentityAdoption, type RecordedCiIdentity } from '../adapters/providers/gcp/gcp-ci-identity-adoption.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
-import { getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { getGcpProjectSetupContribution, getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 export interface CiReleaseAccessPreview {
@@ -72,6 +73,8 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   confirm?: boolean;
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
+  recordedIdentities?: RecordedCiIdentity[];
+  verifyLegacyWorkflows?: () => Promise<string>;
 }) {
   const response = await readGcpProject(params.adminToken, params.gcpProjectId);
   if (!response.ok) throw new Error(`Could not read the GCP project (HTTP ${response.status}).`);
@@ -81,12 +84,23 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   }
   const projectNumber = body.name!.slice('projects/'.length);
   const configuration = buildCiReleaseConfiguration({ ...params, projectId: params.gcpProjectId, projectNumber });
+  const previous = getGcpProjectSetupContribution(params.projectId, params.gcpProjectId, 'ci-release');
+  const adoption = await reviewCiIdentityAdoption({
+    ...params, project: params.gcpProjectId, number: projectNumber, token: params.adminToken, configuration,
+    recordedIdentities: params.recordedIdentities ?? [], previouslySubmitted: !!previous,
+  });
+  if (adoption.legacy) {
+    if (!params.verifyLegacyWorkflows) throw new Error('Verify the published workflows using this Google identity before changing their release access.');
+    const published = await params.verifyLegacyWorkflows();
+    adoption.ciReleaseAdoptionDigest = configurationDigest({ resources: {}, files: { native: adoption.ciReleaseAdoptionDigest, published } });
+  }
   const result = await runGcpProjectSetup({
     projectId: params.projectId, projectName: params.projectName, gcpProjectId: params.gcpProjectId,
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: params.adminToken }, redact: [params.adminToken] },
-    contribution: { id: 'ci-release', configuration }, confirm: params.confirm,
+    contribution: { id: 'ci-release', configuration }, confirm: params.confirm, ...adoption,
     ciReleaseAccess: [
       `GitHub repository ${params.repository} (ID ${params.repositoryId}).`,
+      ...(adoption.legacy ? ['Google currently trusts workflows by repository name. Approval restricts that trust to this numeric repository ID and the listed release workflows.'] : []),
       ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases).grants,
     ],
     ...(params.gcpSetupPlanId && { gcpSetupPlanId: params.gcpSetupPlanId, requireBrowserApproval: params.requireBrowserApproval }),
