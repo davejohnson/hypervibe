@@ -24,8 +24,9 @@ function stateAfterAttempt(paths: EngineStatePaths, attempt: SetupExecution, app
       (status === 'running' && stamp < updatedAt.replace(/[:.]/g, '-')) ||
       (status === 'failed' && stamp > updatedAt.replace(/[:.]/g, '-'))) throw new Error(unverifiable);
   const stat = fs.lstatSync(paths.statePath, { throwIfNoEntry: false });
-  if (!stat?.isFile() || stat.mtime.toISOString().replace(/[:.]/g, '-') < stamp ||
-      (status === 'failed' && Math.floor(stat.mtimeMs) > Date.parse(updatedAt))) throw new Error(unverifiable);
+  if (!stat?.isFile() || (status === 'failed' && Math.floor(stat.mtimeMs) > Date.parse(updatedAt))) throw new Error(unverifiable);
+  // The latest reviewed writer sampled the prior bytes under the setup lock. A changed
+  // digest establishes the transition even if the filesystem rounded its mtime down.
   const hash = fileDigest(paths.statePath);
   if (hash === prior.digest) throw new Error(unverifiable);
   return hash;

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { composeGcpProjectConfiguration, runGcpProjectSetup, type GcpProjectSetupParams } from '../gcp-project-setup.service.js';
 import { buildGcpBootstrapConfiguration, buildGcpPreparationConfiguration, defaultGcpPreparationInput } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { transferBucketJob } from '../../../adapters/providers/gcp/tofu/transfer-bucket-job.js';
@@ -107,6 +107,12 @@ describe('one saved project setup plan', () => {
     expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
   });
   it.each(['normal', 'failed', 'running', 'interrupted terminal write', 'legacy failed'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
+    const coarseClock = status === 'interrupted terminal write' || status === 'legacy failed';
+    if (coarseClock) {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-07-01T12:00:00.001Z'));
+      onTestFinished(() => { vi.useRealTimers(); });
+    }
     const target = { projectId: 'example-project', targetRegion: 'us-central1', sourceEnvironmentId: 'source',
       sourceRailwayEnvironmentId: 'rail-env', sourceRailwayProjectId: 'rail-project', targetEnvironmentId: 'dest' };
     const scope = { target, storageName: 'documents', sourceBucketId: 'native-source', sourceBucketName: 'source-documents',
@@ -201,8 +207,8 @@ describe('one saved project setup plan', () => {
           recordStateWrite(paths, planId);
         }
         fs.writeFileSync(paths.statePath, 'resulting encrypted state');
-        // The simulated native write finishes between its receipt and terminal journal entry.
-        const writtenAt = new Date();
+        // A filesystem with 10 ms precision records this write 1 ms before its own receipt.
+        const writtenAt = new Date(coarseClock ? Math.floor(Date.now() / 10) * 10 : Date.now());
         fs.utimesSync(paths.statePath, writtenAt, writtenAt);
         return apply(input);
       });
@@ -229,9 +235,6 @@ describe('one saved project setup plan', () => {
       }
       expect((await runGcpProjectSetup(confirm, deps)).success).toBe(false);
       expect(managed.apply).toHaveBeenCalledOnce();
-      const missingGrant = rows.pop()!;
-      expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
-      rows.push(missingGrant);
       // A damaged review, incomplete native artifact or later project apply cannot finish this approval.
       for (const artifact of [path.join(paths.plans, file), path.join(paths.plans, planId + '.report.json'),
         path.join(paths.plans, planId + '.config.json'), path.join(paths.plans, planId + '.tfplan'), path.join(paths.root, 'setup-manifest.json')]) {
@@ -254,9 +257,17 @@ describe('one saved project setup plan', () => {
         const mtime = fs.statSync(currentState).mtime;
         fs.utimesSync(paths.statePath, mtime, mtime);
         expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
-        fs.writeFileSync(paths.statePath, 'resulting encrypted state');
+        fs.writeFileSync(paths.statePath, 'older encrypted state without the required grant');
         fs.utimesSync(paths.statePath, 1, 1);
+        const missingGrant = rows.pop()!;
         expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        rows.push(missingGrant);
+        if (original!.status === 'failed') {
+          fs.writeFileSync(paths.statePath, 'state written after the terminal record');
+          const later = new Date(Date.parse(original!.updatedAt) + 1000);
+          fs.utimesSync(paths.statePath, later, later);
+          expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        }
       } finally {
         fs.renameSync(currentState, paths.statePath);
       }
