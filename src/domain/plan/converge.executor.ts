@@ -1,3 +1,4 @@
+import { inboundCreateAction, testInboundReview } from './test-inbound-email.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
@@ -293,6 +294,7 @@ export const planRunDocumentSchema = z.object({
     'infrastructure-engine',
     'project-engine-state',
     'domain-handoff',
+    'test-inbound-email',
     'dns-engine',
     'domain-adoption',
     'domain-registration',
@@ -446,6 +448,22 @@ export const planRunDocumentSchema = z.object({
       && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
       && isDeepStrictEqual(descriptor.zone, handoff.data.zone) && document.environmentName === handoff.data.sourceEnvironment
       && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]);
+    const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundReview.safeParse(document.dns.source.review) : undefined;
+    const mx = document.actions[0];
+    const mxSegment = mx && engineSegmentOf(mx);
+    const recovery = document.dns?.source?.recoverId;
+    if ((descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
+      || descriptor.domain !== inbox.data.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.zone)
+      || descriptor.state.environmentId !== inbox.data.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.projectId
+      || document.environmentName !== inbox.data.environment || descriptor.connectionId !== inbox.data.dnsId
+      || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.provider !== 'dns-cloudflare' || mx.resource.kind !== 'domain'
+      || !isDeepStrictEqual(document.lockEnvironmentIds, [inbox.data.sourceId])
+      || (recovery === undefined ? mx.type !== 'create' || mx.metadata?.operation !== 'dnsEngine' || !mxSegment || mxSegment.addresses.length !== 1
+        || mx.id !== 'dns:' + mxSegment.addresses[0] || !/^cloudflare_dns_record\.record_[a-f0-9]+$/.test(mxSegment.addresses[0]!)
+        || mx.resource.name !== inbox.data.hostname + '. MX'
+        : typeof recovery !== 'string' || mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment))) {
+      ctx.addIssue({ code: 'custom', message: 'A dedicated test inbox requires its exact confirmed MX creation or local recovery, and both environment identities.' });
+    }
     const reconciliation = descriptor && document.actions.length === 1
       && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
       && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
@@ -453,7 +471,7 @@ export const planRunDocumentSchema = z.object({
       && document.actions[0]?.resource.name === descriptor.domain
       && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
     if (!descriptor || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || (handoff ? !handoffLocks : document.lockEnvironmentIds?.length)
+      || document.integrationFingerprints || (handoff ? !handoffLocks : !inbox && document.lockEnvironmentIds?.length)
       || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
       || descriptor.state.partition !== 'environment'
       || !reconciliation && document.actions.some(action => {
@@ -464,6 +482,16 @@ export const planRunDocumentSchema = z.object({
         const { addresses: _addresses, ...reviewed } = member;
         return !isDeepStrictEqual(reviewed, descriptor.segment);
       })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+    return;
+  }
+  if (document.scope === 'test-inbound-email' || document.actions.some(action => action.metadata?.operation === 'testInboundCreate')) {
+    const review = testInboundReview.safeParse(document.actions[0]?.metadata?.review);
+    if (document.scope !== 'test-inbound-email' || !review.success ||
+      !isDeepStrictEqual(document.actions, [inboundCreateAction(review.data)]) || document.environmentName !== review.data.environment
+      || !isDeepStrictEqual(document.lockEnvironmentIds, [review.data.sourceId]) || document.engine || document.dns
+      || document.overrides || document.inputRequired?.length) {
+      ctx.addIssue({ code: 'custom', message: 'A test inbox must contain one confirmed creation for the reviewed hostname, destination and domain owner.' });
+    }
     return;
   }
   if (document.scope === 'domain-handoff') {
@@ -1040,6 +1068,7 @@ function dnsZoneLockKey(zone: z.infer<typeof dnsPlanDescriptorSchema>['zone']): 
 
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
+  if (document.scope === 'test-inbound-email') return [dnsZoneLockKey(testInboundReview.parse(document.actions[0]?.metadata?.review).zone)];
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
   if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];
   if (document.scope !== 'infrastructure-engine') return undefined;
