@@ -10,10 +10,11 @@ import { parseEnvFile } from '../utils/env-parser.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import { contextRows } from './local-connect-page.js';
-import { serveMultiPastePage, type PasteField } from './local-paste-page.js';
+import { escapeHtml, serveMultiPastePage, type PasteField } from './local-paste-page.js';
 import { checkKnownSecret, keyHintHtml, KNOWN_SECRETS } from './local-secret-page.js';
 import { serveRevealPage } from './local-reveal-page.js';
 import { requestingAgent } from './requesting-agent.js';
+import { declaredDotenvCollection } from './declared-dotenv-collection.js';
 
 /**
  * Where an OpenTofu-managed environment keeps its runtime settings: Google
@@ -147,6 +148,8 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   store?: EngineSecretStore;
   /** The local repository: keys already in its .env files are offered there (one click each, value never shown). */
   sourceDirectory?: string;
+  /** Launch only fills missing slots, even when its planner has already named them. */
+  missingOnly?: boolean;
 }): Promise<CollectResult> {
   const store = params.store ?? await engineSecretStore(ctx, params.project, params.spec, params.environmentName);
   if ('blocked' in store) return { status: 'blocked', message: store.blocked };
@@ -155,9 +158,11 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   if (unknown.length) {
     return { status: 'blocked', message: `${unknown.join(', ')} ${unknown.length === 1 ? 'is' : 'are'} not a runtime setting of ${params.environmentName}. Declare ${unknown.length === 1 ? 'it' : 'them'} in the spec's secrets first.` };
   }
-  let keys = params.keys;
-  if (!keys?.length) {
-    const missing = await missingOutsideKeys(store, outside);
+  const named = params.keys?.length ? params.keys : undefined;
+  let keys = named ?? outside;
+  const missingOnly = !named || params.missingOnly === true;
+  if (missingOnly) {
+    const missing = await missingOutsideKeys(store, keys);
     if ('blocked' in missing) return { status: 'blocked', message: missing.blocked };
     keys = missing.missing;
   }
@@ -170,7 +175,26 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
     .find((other) => (other as { domainTarget?: { environment?: string } }).domainTarget?.environment === params.environmentName)?.domain;
   const domain = (forwardedFrom ?? environmentSpec.domain)?.trim().toLowerCase() ?? params.project.name;
   // Settings issued with a key (a reCAPTCHA site key) go on the same page, right after it.
-  const local = localKeyValues(params.sourceDirectory, params.environmentName, keys);
+  const declaredKeys = keys.filter(key => params.spec.secrets?.[key]?.credential?.source?.startsWith('dotenv:'));
+  const defaults = keys.filter(key => !declaredKeys.includes(key));
+  const local: Record<string, { file: string; value: string }> = defaults.length ? localKeyValues(params.sourceDirectory, params.environmentName, defaults) : {};
+  const destinations = new Map<string, string>();
+  const sourceRows: Array<[string, string]> = [];
+  const declaredSource = (key: string) => declaredDotenvCollection(params.spec, params.environmentName, key, params.sourceDirectory, store, params.importedSecrets);
+  for (const key of declaredKeys) {
+    const selected = declaredSource(key)!;
+    if ('blocked' in selected && (!selected.destination || !missingOnly && keys.length === 1)) {
+      return { status: 'blocked', message: selected.blocked };
+    }
+    const destination = selected.destination!;
+    destinations.set(key, destination);
+    sourceRows.push([key + ' destination', destination]);
+    if ('blocked' in selected) {
+      sourceRows.push([key + ' source', selected.blocked]);
+      continue;
+    }
+    local[key] = selected;
+  }
   const companionOf = (key: string) => Object.entries(KNOWN_SECRETS).find(([, known]) => known.companions?.some((companion) => companion.key === key));
   const optional = (key: string) => { const declared = params.spec.secrets?.[key]; return Boolean(declared && 'required' in declared && declared.required === false); };
   const fields: PasteField[] = keys.map((key) => {
@@ -186,15 +210,26 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   });
   const agent = requestingAgent();
   const collected = await serveMultiPastePage({
-    key: `collect:${params.project.id}:${params.environmentName}:${keys.join(',')}`, provider: 'secret', scope: params.environmentName,
+    key: JSON.stringify(['collect', params.project.id, params.environmentName, missingOnly, keys,
+      [...destinations].map(([key, destination]) => [key, local[key]?.file, destination])]), provider: 'secret', scope: params.environmentName,
     ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}), ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
     accept: async (key, value) => {
-      const fromFile = typeof value === 'object' && 'fromFile' in value ? local[key] : undefined;
+      let fromFile = typeof value === 'object' && 'fromFile' in value ? local[key] : undefined;
+      if (fromFile && destinations.has(key)) {
+        const current = declaredSource(key);
+        if (!current || 'blocked' in current || current.file !== fromFile.file || current.value !== fromFile.value || current.destination !== destinations.get(key)) {
+          return { ok: false, error: 'The declared source or destination changed. Reopen collection to review the current selection.' };
+        }
+        fromFile = current;
+      }
       if (typeof value !== 'string' && !fromFile) return { ok: false, error: 'Paste the value from the service that issued it.' };
       const secret = fromFile ? fromFile.value : value as string;
       const known = KNOWN_SECRETS[key];
       const rejected = known ? await checkKnownSecret(known, secret) : undefined;
       if (rejected) return { ok: false, error: fromFile ? `The value in ${fromFile.file} was rejected: ${rejected}` : rejected };
+      if (missingOnly && await store.observe(key) !== 'absent') {
+        return { ok: false, error: `Could not confirm that ${key} is still empty. Reopen collection. To replace an existing value, request that key by name.` };
+      }
       const failure = await store.write(key, secret);
       if (failure) return { ok: false, error: `Hypervibe could not save it to ${store.name}. Try saving the same value again. A value that is already stored is not saved twice.` };
       const how = fromFile ? `saved from ${fromFile.file}` : 'saved';
@@ -202,9 +237,9 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
     },
     spec: {
       tabTitle: `Keys for ${params.environmentName}`, eyebrow: 'Add keys',
-      titleHtml: `Add ${keys.length} key${keys.length === 1 ? '' : 's'} for ${params.environmentName}`,
-      leadHtml: `${agent} needs ${keys.length === 1 ? 'this key' : 'these keys'} from the services ${params.project.name} uses${params.purpose ? ` to ${params.purpose}` : ''}. ${Object.keys(local).length ? 'Use a value your .env files already have, or create' : 'Create'} each one, paste it, and save.`,
-      rows: [...contextRows({ agent, project: params.project.name, environment: params.environmentName }), ['Domain', domain]],
+      titleHtml: `Add ${keys.length} key${keys.length === 1 ? '' : 's'} for ${escapeHtml(params.environmentName)}`,
+      leadHtml: `${escapeHtml(agent)} needs ${keys.length === 1 ? 'this key' : 'these keys'} from the services ${escapeHtml(params.project.name)} uses${params.purpose ? ` to ${escapeHtml(params.purpose)}` : ''}. ${Object.keys(local).length ? 'Use a value your .env files already have, or create' : 'Create'} each one, paste it, and save.`,
+      rows: [...contextRows({ agent, project: params.project.name, environment: params.environmentName }), ['Domain', domain], ...sourceRows],
       fields, agent, storedWhere: `Saved to ${store.name} for ${params.environmentName}`, doneTitle: 'All keys are saved',
     },
   });
