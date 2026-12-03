@@ -1,5 +1,5 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
-import { actionTitle, isSecretReadPermission, providerName } from './plan-report-map.js';
+import { actionTitle, isSecretReadPermission, databaseLoginScope, providerName } from './plan-report-map.js';
 import { cloudChangeEffects } from './plan-cloud-changes.js';
 import { plainChange, plainReason } from './plan-plain-words.js';
 
@@ -88,12 +88,16 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false, purpose?: PlanReport['setupPurpose']): { title: string; effect?: string; more?: string[] } {
+export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment'>): { title: string; effect?: string; more?: string[] } {
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
-  const rename = purpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
+  const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'
     && action.type === 'update' && action.name.match(/^Rename Google project [1-9][0-9]* from (“[^”]+”) to (“[^”]+”)$/);
-  const title = rename ? `Rename ${rename[1]} to ${rename[2]}` : actionLabel(action);
+  const login = databaseLoginScope(action);
+  const consumer = report?.environment ? '“' + report.environment + '”' : 'this environment';
+  const title = login === 'database' ? 'Set up the database and app login for ' + consumer
+    : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
+    : rename ? `Rename ${rename[1]} to ${rename[2]}` : actionLabel(action);
   const facts: string[] = [];
   const components = cloudChangeEffects(action);
   // An abandoned cloud login leaves management. A generic engine access diff describes
