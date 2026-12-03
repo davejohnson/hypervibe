@@ -1,3 +1,5 @@
+import { nativeId } from '../adapters/storage/local-review-files.js';
+import { waitForReview } from '../application/wait-for-review.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import type { CommandContext } from '../application/context.js';
@@ -40,6 +42,16 @@ function redactRunPlan(plan: unknown): unknown {
 }
 
 export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandContext): void {
+  commands.register(
+    'hv_review_wait',
+    'Wait for a decision on the exact local plan in waitForApproval. Reads the saved browser approval only. On pending, repeat the wait. On approved, resume the original command with its browser-approved inputs.',
+    {
+      planId: z.string().regex(nativeId).describe('Exact saved plan ID from waitForApproval.'),
+      reviewDigest: z.string().regex(/^[a-f0-9]{64}$/).describe('Exact project, target and plan digest from waitForApproval.'),
+      waitSeconds: z.number().int().min(0).max(45).optional().describe('Maximum seconds for this wait (default 25). Use 0 to check once.'),
+    },
+    ({ planId, reviewDigest, waitSeconds = 25 }) => waitForReview(planId, reviewDigest, waitSeconds)
+  );
   commands.register(
     'hv_runs',
     'Inspect run history. action="list" (default) shows recent runs, "get" returns a run and receipts, "report" writes a local plan review with its URL and export path, and "audit" lists audit events. Use "mark-interrupted" only for an older local apply with no process ID after the operator confirms it stopped. It preserves receipts and leaves the cloud outcome unknown.',

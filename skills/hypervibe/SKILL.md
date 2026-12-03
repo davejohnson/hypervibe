@@ -77,6 +77,11 @@ lands after preview, update the checkout and preview production again.
    Also show the plan in chat in plain words. The user may approve in chat or in
    the browser; either way, use the returned continuation. Google Cloud setup and
    access checks are approved in the browser only.
+   After sharing the link, call `hv_review_wait` with the returned
+   `waitForApproval` fields. Repeat while pending. When approved, use the
+   original command’s browser continuation immediately, without asking the user
+   to reply in chat. If the user declines, stop. If the exact review becomes
+   unavailable, check its outcome before preparing a replacement.
    Reopening the review checks its status without running it.
    `hypervibe reviews` prints a link to the local library. When the server is unavailable,
    `htmlPath` identifies the saved export. To reopen an older plan, use

@@ -76,7 +76,7 @@ export async function runCli(
 
   // Help, version, and parse failures must not create or migrate local state.
   // Initialize only once we know a real command is going to execute.
-  if (options.initialize !== false) {
+  if (options.initialize !== false && invocation.command.id !== 'hv_review_wait') {
     initializeDatabase();
   }
 

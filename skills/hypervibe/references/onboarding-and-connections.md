@@ -83,8 +83,11 @@ with the same project, region and selected billing account. When Hypervibe
 returns `projectRecovery`, explain which existing project the local repair
 will retain. After approval, use its exact `retryCall` to repair the local
 record and obtain a fresh plan. Review the plan and its billing changes
-separately. When the preview returns `requiresPlanId`, use its exact
-`confirmCall`, which includes the new `gcpSetupPlanId`, after approval.
+separately. When the preview includes `waitForApproval`, share its review
+link and call `hv_review_wait` until the decision is recorded or the review
+is unavailable. On approval, repeat the original bootstrap call with its
+`gcpSetupPlanId`, omitting `confirm` and `recoverProjectState`. Otherwise
+follow the preview’s own instructions for the exact saved setup plan.
 
 If the current tool schema and result explicitly offer a local authentication
 recipe, follow its bounded continuation. Reuse valid login, verify the shell

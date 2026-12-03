@@ -34,7 +34,7 @@ describe('explaining plan actions to an app builder', () => {
     expect(local).toContain('<h3>Check before you approve</h3>');
     expect(explanation).not.toContain('A second plan then covers');
     expect(local.slice(local.indexOf('id="approval"'))).toContain('A second plan then covers the bucket &quot;media&quot;');
-    expect(text(local)).toContain('return to your agent');
+    expect(text(local)).toContain('Your approval lets your agent carry out this plan.');
   });
   it('keeps a data warning for one proposed action on both the approval and export', () => {
     const input = report([step('update', 'database', 'archive', { dataBearing: true, billable: true, requiresConfirm: true })]);

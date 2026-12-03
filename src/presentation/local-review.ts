@@ -184,8 +184,8 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision"><form hidden id="approval" method="post" action="${path}/approve">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button></form>
-<p id="approval-note">After you approve, return to your agent to carry out the plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
-    : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Return to your agent to apply the plan.</p></div>` : '';
+<p id="approval-note">Your approval lets your agent carry out this plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
+    : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Your agent can now apply this plan. You can close this page.</p></div>` : '';
   const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
     ? '' : `<div class="current-state">${state(item)}</div>`;
   const heading = `${context ? `<p class="review-context">${context}</p>` : ''}<h1>${escape(title)}</h1>${status}`;
