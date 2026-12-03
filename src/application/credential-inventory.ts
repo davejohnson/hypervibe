@@ -17,7 +17,7 @@ import { parseGitHubDelegatedBindings } from '../domain/services/github-infrastr
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { managedCiCredentialSources } from '../domain/services/ci-deploy.service.js';
 import { isProviderOnlyDeployEnvKey, loadDeployEnvFile } from '../domain/services/deploy-env-file.js';
-import { gcpConnectionScope } from '../domain/services/gcp-environment-target.js';
+import { findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { githubActionsCanonicalEnvironment, resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -438,7 +438,7 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
     const metadata = definition.metadata;
     const gcpTarget = usesGcpEnvironmentConnection(metadata.name) ? desired?.hosting.gcpProjectId : undefined;
     const best = gcpTarget
-      ? (repository ? ctx.repos.connections.findByProviderAndScope(metadata.name, gcpConnectionScope(repository, gcpTarget)) : null)
+      ? (repository ? findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, [metadata.name], project.gitRemoteUrl, gcpTarget) : null)
       : ctx.repos.connections.findBestMatchFromHints(metadata.name, getProjectScopeHints(project));
     const selectedIds = new Set([best?.id, ...ciTargets.flatMap(target => target.sources.map(source => source.connectionId))]);
     for (const connection of ctx.repos.connections.findAllByProvider(metadata.name).filter(connection => selectedIds.has(connection.id))) {

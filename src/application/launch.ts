@@ -413,8 +413,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     ?? gcpUnboundStateConflict(environment, environmentProjectId);
   if (boundConflict) return { status: 'blocked', message: boundConflict };
   const bootstrapTarget = environmentProjectId ? { environment: params.environmentName, environmentProjectId } : {};
-  const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId } : {};
-  const adapter = await engineGcpAdapter(params.project, environmentProjectId);
+  const adapter = await engineGcpAdapter(params.project, environmentSpec.hosting, environmentProjectId ? environment : undefined);
+  const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId,
+    ...(adapter?.usesProjectOperator && { allowRepositoryDefault: false }),
+  } : {};
   if (binding?.projectId && adapter && !environmentProjectId) {
     const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region);
     if (conflict) return { status: 'blocked', message: conflict };

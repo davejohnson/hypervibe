@@ -1,3 +1,4 @@
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
 import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
@@ -44,8 +45,8 @@ const MIGRATION_ACCESS_OPTIONS = new Set(['action', 'provider', 'project', 'envi
 /** Resolve an environment's declared GCP target before admin secrets or provider operations. */
 function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   environment?: string; gcpProjectId?: string; scope?: string; region?: string; planningOrConfirming?: boolean;
-  migrationSourceEnvironment?: string; transferSourceProvider?: string;
-}): { environmentProjectId?: string; region?: string } {
+  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean;
+}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean } {
   const { environment, gcpProjectId, planningOrConfirming } = input;
   if (environment === undefined && !(planningOrConfirming && gcpProjectId !== undefined)) {
     return input.region ? { region: input.region } : {};
@@ -73,9 +74,19 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
     if (gcpProjectId !== undefined && gcpProjectId !== environmentProjectId) {
       throw new HvError('VALIDATION', 'The requested gcpProjectId differs from hosting.gcpProjectId for the selected environment.');
     }
-    const bindings = ctx.repos.environments.findByProjectAndName(project.id, environment)?.platformBindings;
-    const conflict = gcpEnvironmentBindingConflict(bindings, environmentProjectId, region ?? 'us-central1');
+    const selected = ctx.repos.environments.findByProjectAndName(project.id, environment);
+    const conflict = gcpEnvironmentBindingConflict(selected?.platformBindings, environmentProjectId, region ?? 'us-central1');
     if (conflict) throw new HvError('VALIDATION', conflict);
+    if (input.prepare) {
+      const members = selected ? [selected] : ctx.repos.environments.findByProjectId(project.id);
+      const operatorOrUnknown = members.some(member => {
+        if (member.platformBindings.projectState === undefined) return false;
+        const state = projectStateBindingSchema.safeParse(member.platformBindings.projectState);
+        return !state.success || state.data.stage === 'active' && state.data.store.provider === 'gcp'
+          && state.data.store.project === environmentProjectId && state.data.googleOperator;
+      });
+      if (operatorOrUnknown) return { environmentProjectId, ...placement, allowRepositoryDefault: false };
+    }
     return { environmentProjectId, ...placement };
   }
 
@@ -688,7 +699,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
       if (requestedAction === 'prepare') {
         const targetProject = project ?? ctx.resolveProjectOrThrow();
-        const selection = gcpSetupSelection(ctx, targetProject, { environment, gcpProjectId, region, planningOrConfirming: true, migrationSourceEnvironment,
+        const selection = gcpSetupSelection(ctx, targetProject, { environment, gcpProjectId, region, planningOrConfirming: true, prepare: true, migrationSourceEnvironment,
           transferSourceProvider: transferAccess?.sourceProvider });
         const resolvedAdminCredentialsJson = adminCredentialsJsonRef
           ? resolveLocalSecretRef(adminCredentialsJsonRef)

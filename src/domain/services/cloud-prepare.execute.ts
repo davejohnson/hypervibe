@@ -11,8 +11,7 @@ import { defaultGcpPreparationInput, buildGcpPreparationConfiguration, projectIa
 import { getGcpProjectSetupContribution, getGcpRuntimeIsolation, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION } from './gcp-secret-scope.js';
 import type { Project } from '../entities/project.entity.js';
-import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
-import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
+import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection } from './gcp-environment-target.js';
 import { getProjectScopeHints } from './project-scope.js';
 import {
   BUDGET_APIS, BUDGET_PERMISSIONS, environmentBudgetRole,
@@ -122,6 +121,7 @@ export async function runCloudPrepare(params: {
   provider: string;
   gcpProjectId?: string;
   environmentProjectId?: string;
+  allowRepositoryDefault?: boolean;
   environmentName?: string;
   region?: string;
   deployServiceAccountEmail?: string;
@@ -167,6 +167,7 @@ export async function runCloudPrepare(params: {
 
   const resolved = resolveGcpBootstrapTarget({
     environmentProjectId: params.environmentProjectId,
+    allowRepositoryDefault: params.allowRepositoryDefault,
     project,
     gcpProjectId,
     deployServiceAccountEmail,
@@ -557,6 +558,7 @@ function resolveGcpBootstrapTarget(params: {
   project: Project;
   gcpProjectId?: string;
   environmentProjectId?: string;
+  allowRepositoryDefault?: boolean;
   deployServiceAccountEmail?: string;
   runtimeServiceAccountEmail?: string;
 }): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
@@ -567,10 +569,9 @@ function resolveGcpBootstrapTarget(params: {
   if (environmentProjectId !== undefined && params.gcpProjectId !== undefined && params.gcpProjectId !== environmentProjectId) {
     return { success: false, error: 'The requested GCP project differs from the project selected for this environment.' };
   }
-  const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl);
   const cloudRunConnection = environmentProjectId === undefined
     ? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
-    : repository ? connectionRepo.findByProviderAndScope('cloudrun', gcpConnectionScope(repository, environmentProjectId)) : null;
+    : findPinnedGcpConnection(connectionRepo, getSecretStore(), ['cloudrun'], params.project.gitRemoteUrl, environmentProjectId, params.allowRepositoryDefault);
   if (environmentProjectId !== undefined && cloudRunConnection && cloudRunConnection.status !== 'verified') {
     return { success: false, error: 'Verify the Cloud Run connection for the selected environment project before preparing it.' };
   }

@@ -8,6 +8,7 @@ import { registerHvMigrateTools } from '../../tools/hv-migrate.tools.js';
 import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { CommandRegistry } from '../commands.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import * as prepare from '../../domain/services/cloud-prepare.execute.js';
 import * as bootstrap from '../../domain/services/gcp-bootstrap.service.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
@@ -18,6 +19,7 @@ let directory: string;
 const repository = 'example/app';
 const production = 'example-app-production';
 const staging = 'example-app-staging';
+const pinnedHosting = { provider: 'cloudrun' as const, gcpProjectId: production };
 const projectInput = { name: 'app', gitRemoteUrl: 'https://github.com/example/app.git' };
 
 beforeEach(() => {
@@ -61,11 +63,11 @@ it('only accepts a valid project ID on Google Cloud hosting', () => {
 it('isolates the default and dedicated connections and checks their native target', async () => {
   connect(repository, staging);
   expect((await engineGcpAdapter(projectInput))?.engineConnection().projectId).toBe(staging);
-  expect(await engineGcpAdapter(projectInput, production)).toBeUndefined();
+  expect(await engineGcpAdapter(projectInput, pinnedHosting)).toBeUndefined();
   connect(repository + '#gcp:' + production, staging);
-  expect(await engineGcpAdapter(projectInput, production)).toBeUndefined();
+  await expect(engineGcpAdapter(projectInput, pinnedHosting)).rejects.toThrow(/does not identify/);
   connect(repository + '#gcp:' + production, production);
-  expect((await engineGcpAdapter(projectInput, production))?.engineConnection().projectId).toBe(production);
+  expect((await engineGcpAdapter(projectInput, pinnedHosting))?.engineConnection().projectId).toBe(production);
   expect((await engineGcpAdapter(projectInput))?.engineConnection().projectId).toBe(staging);
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -76,7 +78,33 @@ it.each([
   ['missing identity fields', '{}'],
   ['malformed JSON', '{'],
 ])('declines a production-labeled connection with %s before contacting Google', async (_detail, credentials) => {
+  connect(repository, production);
   connect(repository + '#gcp:' + production, production, credentials);
+  await expect(engineGcpAdapter(projectInput, pinnedHosting)).rejects.toThrow(/does not identify/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('respects failed and verified project overrides ahead of a valid repository default', async () => {
+  const ctx = createCommandContext();
+  connect(repository, production);
+  const credentials = JSON.stringify({ type: 'service_account', project_id: production, client_email: `override@${production}.iam.gserviceaccount.com` });
+  const scope = repository + '#gcp:' + production;
+  connect(scope, production, credentials);
+  expect((await engineGcpAdapter(projectInput, pinnedHosting))?.engineConnection().credentials).toBe(credentials);
+  ctx.repos.connections.updateStatus(ctx.repos.connections.findByProviderAndScope('cloudrun', scope)!.id, 'failed');
+  await expect(engineGcpAdapter(projectInput, pinnedHosting)).rejects.toThrow(/Verify the saved Cloud Run connection/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('rejects a global, wildcard, foreign repository or unproven service-account identity for a pinned project', async () => {
+  for (const scope of ['global', 'example/*', 'other/app']) connect(scope, production);
+  expect(await engineGcpAdapter(projectInput, pinnedHosting)).toBeUndefined();
+  connect(repository, production, JSON.stringify({ type: 'service_account', project_id: production, client_email: `deployer@${staging}.iam.gserviceaccount.com` }));
+  expect(await engineGcpAdapter(projectInput, pinnedHosting)).toBeUndefined();
+  connect(repository, production);
+  expect(await engineGcpAdapter({ gitRemoteUrl: 'https://github.com/other/app/tree/example/app' }, pinnedHosting)).toBeUndefined();
+  expect(await engineGcpAdapter({ gitRemoteUrl: 'file://github.com/example/app' }, pinnedHosting)).toBeUndefined();
+  // A project ID from an operation alone cannot opt into repository-key reuse.
   expect(await engineGcpAdapter(projectInput, production)).toBeUndefined();
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -91,6 +119,38 @@ it('previews billing for the dedicated target even when the repository already h
   const result = await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
   expect(result).toMatchObject({ status: 'needs_billing_choice', gcpProjectId: production });
   expect(preview).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: production, environment: 'production' }));
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('launches a pinned project using the same repository’s verified Google identity without choosing billing again', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  ctx.repos.environments.create({ projectId: project.id, name: 'existing',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  connect(repository, production);
+  connect(repository + '#gcp:' + staging, staging);
+  new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse(specFor()));
+  const commands = new CommandRegistry();
+  registerHvLaunchTools(commands, ctx);
+  const bootstrapPreview = vi.spyOn(bootstrap, 'runGcpBootstrap').mockResolvedValue({ success: true, mode: 'preview',
+    target: { projectId: production }, openBillingAccounts: [{ name: 'billingAccounts/EXAMPLE' }] });
+  const regionReview = vi.spyOn(prepare, 'runCloudPrepare').mockResolvedValue({ success: true, requiresConfirmation: true });
+  const result = await commands.execute('hv_launch', { project: project.name, env: 'production' });
+  expect(result).toMatchObject({ ok: true, data: { status: 'needs_access', accessId: 'gcp-region' } });
+  expect(regionReview).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: production, gcpProjectId: production, confirm: false }));
+  expect(bootstrapPreview).not.toHaveBeenCalled();
+  expect(ctx.repos.connections.findAllByProvider('cloudrun')).toHaveLength(2);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('prepares the pinned project using the deployment identity saved for that repository', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production);
+  // Stop at the administrator boundary after the actual preparation plan has selected its member.
+  const preview = await prepare.runCloudPrepare({ project, provider: 'cloudrun', environmentProjectId: production, confirm: true });
+  expect(preview).toMatchObject({ success: false, plan: { gcpProjectId: production,
+    member: 'serviceAccount:deployer@' + production + '.iam.gserviceaccount.com' } });
   expect(fetch).not.toHaveBeenCalled();
 });
 

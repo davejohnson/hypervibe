@@ -147,7 +147,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
       if (!env) throw new GoogleBucketBackupError('Apply the Google Cloud environment and its data bucket before setting up daily backup copies.');
       const declared = spec.environments[environmentName]!;
       const selected = selectedTarget(project, env, declared, storageName);
-      const connected = await engineGcpAdapter(project, declared.hosting.gcpProjectId, env);
+      const connected = await engineGcpAdapter(project, declared.hosting, env);
       if (!connected || connected.engineConnection().projectId !== selected.projectId) {
         return { blocked: 'Reconnect the original Google Cloud project for this environment before reviewing its bucket backups.' };
       }
@@ -272,7 +272,7 @@ export async function applyGcpBucketBackups(ctx: CommandContext, params: EngineA
 export async function observeGcpBucketBackups(project: Project, env: Environment, spec: EnvironmentSpec, storageName: string) {
   try {
     const selected = selectedTarget(project, env, spec, storageName);
-    const adapter = await engineGcpAdapter(project, spec.hosting.gcpProjectId, env);
+    const adapter = await engineGcpAdapter(project, spec.hosting, env);
     if (!adapter || adapter.engineConnection().projectId !== selected.projectId) return;
     const engine = await openTofuEngine();
     if ('blocked' in engine) return;

@@ -413,6 +413,10 @@ export class CloudRunAdapter implements
   private tokenExpiry: Date | null = null;
   private operatorToken?: (scope: string) => Promise<{token: string; expiresAt: number}>;
 
+  get usesProjectOperator(): boolean {
+    return this.operatorToken !== undefined;
+  }
+
   async connectProjectOperator(projectId: string, region: string, deployment: string, runtime: string,
     token: (scope: string) => Promise<{token: string; expiresAt: number}>): Promise<void> {
     const credentials = JSON.stringify({ type: 'service_account', project_id: projectId, client_email: deployment });

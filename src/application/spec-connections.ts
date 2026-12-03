@@ -7,7 +7,7 @@ import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
-import { gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
+import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 
 type ConnectionUse = { environment: string | undefined; reason: string; packagePull: boolean };
@@ -88,25 +88,22 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
     .sort((a, b) => a.provider.localeCompare(b.provider))
     .flatMap((entry): ChecklistItem[] => {
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);
-      const candidates = connectionProviders.flatMap((connectionProvider) =>
-        ctx.repos.connections.findAllByProvider(connectionProvider)
-      );
       const { gcpProjectId, scopeHints } = entry;
       if (gcpProjectId) {
         const scope = repository ? gcpConnectionScope(repository, gcpProjectId) : undefined;
-        const scoped = scope ? candidates.filter(connection => connection.scope === scope) : [];
-        const verified = scoped.some(connection => {
-          if (connection.status !== 'verified') return false;
+        const connection = repository ? findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, connectionProviders, options.gitRemoteUrl ?? spec.gitRemoteUrl, gcpProjectId) : null;
+        let status = connection ? 'unverified' : 'missing';
+        if (connection && connection.status === 'verified') {
           try {
             const credentials = ctx.secretStore.decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
-            return gcpCredentialsMatchProject(credentials, gcpProjectId);
-          } catch {
-            return false;
-          }
-        });
-        const status = verified ? 'verified' : scoped.length ? 'unverified' : 'missing';
-        return [{ provider: entry.provider, status, ...(scope ? { scope } : {}), ...summarizeUses(entry.uses) }];
+            if (gcpCredentialsMatchProject(credentials, gcpProjectId)) status = 'verified';
+          } catch { /* Report an unreadable project connection as unverified. */ }
+        }
+        return [{ provider: entry.provider, status, ...(scope ? { scope: connection?.scope ?? scope } : {}), ...summarizeUses(entry.uses) }];
       }
+      const candidates = connectionProviders.flatMap((connectionProvider) =>
+        ctx.repos.connections.findAllByProvider(connectionProvider)
+      );
       const connections = usesGcpEnvironmentConnection(entry.provider)
         ? candidates.filter(connection => !connection.scope?.includes('#gcp:'))
         : candidates;

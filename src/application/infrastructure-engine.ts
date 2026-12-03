@@ -21,6 +21,7 @@ import { statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
+import { HvError } from './results.js';
 import { googleOperatorToken } from '../adapters/providers/gcp/gcp-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { readGoogleProjectManagementAccess } from '../adapters/providers/gcp/gcp-project-management-access.js';
@@ -96,7 +97,7 @@ import type { Service } from '../domain/entities/service.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import { projectSpecSchema, type EnvironmentSpec, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, gcpConnectionScope } from '../domain/services/gcp-environment-target.js';
+import { gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import {
@@ -261,13 +262,20 @@ export interface EngineContext {
   state: EngineStateIdentity;
 }
 
-export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & Partial<Pick<Project, 'id' | 'name'>>, environmentProjectId?: string, selectedEnvironment?: Environment | null): Promise<CloudRunAdapter | undefined> {
+export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & Partial<Pick<Project, 'id' | 'name'>>, target?: string | EnvironmentSpec['hosting'], selectedEnvironment?: Environment | null): Promise<CloudRunAdapter | undefined> {
+  const environmentProjectId = typeof target === 'string' ? target : target?.gcpProjectId;
+  const hostingPin = typeof target === 'object' && target.provider === 'cloudrun' && Boolean(environmentProjectId);
   const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl);
   if (!repository) return undefined;
-  const scope = gcpConnectionScope(repository, environmentProjectId);
-  const connection = new ConnectionRepository().findByProviderAndScope('cloudrun', scope);
-  if (!connection || connection.status !== 'verified') {
-    if (!project.id || !project.name) return undefined;
+  const connections = new ConnectionRepository();
+  const connection = environmentProjectId
+    ? findPinnedGcpConnection(connections, getSecretStore(), ['cloudrun'], project.gitRemoteUrl, environmentProjectId, hostingPin)
+    : connections.findByProviderAndScope('cloudrun', repository);
+  if (hostingPin && connection && connection.status !== 'verified') {
+    throw new HvError('VALIDATION', 'Verify the saved Cloud Run connection for the selected Google project before continuing.');
+  }
+  // Preserve portable operator access when no explicit project key was saved.
+  if (project.id && project.name && (!connection || connection.status !== 'verified' || environmentProjectId && connection.scope === repository)) {
     const projectName = project.name;
     const environments = selectedEnvironment ? [selectedEnvironment] : new EnvironmentRepository().findByProjectId(project.id);
     const eligible = environments.flatMap(environment => {
@@ -281,15 +289,21 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
       return [{store, googleOperator}];
     });
     const target = eligible[0];
-    if (!target || eligible.some(e => e.store.project !== target.store.project || e.googleOperator.deployment.id !== target.googleOperator.deployment.id ||
-      e.googleOperator.runtime.id !== target.googleOperator.runtime.id)) return undefined;
-    const adapter = new CloudRunAdapter();
-    await adapter.connectProjectOperator(target.store.project, target.store.region, target.googleOperator.deployment.email, target.googleOperator.runtime.email,
-      async scope => googleOperatorToken(target.googleOperator, await getDefaultAdminAccessToken(), scope));
-    return adapter;
+    if (target) {
+      if (eligible.some(e => e.store.project !== target.store.project || e.googleOperator.deployment.id !== target.googleOperator.deployment.id ||
+        e.googleOperator.runtime.id !== target.googleOperator.runtime.id)) return undefined;
+      const adapter = new CloudRunAdapter();
+      await adapter.connectProjectOperator(target.store.project, target.store.region, target.googleOperator.deployment.email, target.googleOperator.runtime.email,
+        async scope => googleOperatorToken(target.googleOperator, await getDefaultAdminAccessToken(), scope));
+      return adapter;
+    }
   }
+  if (connection?.status !== 'verified') return undefined;
   const credentials = getSecretStore().decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
-  if (environmentProjectId && !gcpCredentialsMatchProject(credentials, environmentProjectId)) return undefined;
+  if (environmentProjectId && !gcpCredentialsMatchProject(credentials, environmentProjectId)) {
+    if (!hostingPin) return undefined;
+    throw new HvError('VALIDATION', 'The saved Cloud Run connection does not identify the selected Google project. Verify its deployment identity before continuing.');
+  }
   const adapter = new CloudRunAdapter();
   await adapter.connect(credentials);
   return adapter;
@@ -342,7 +356,7 @@ export async function resolveEngineContext(
     if (conflict) return { blocked: conflict };
   }
   let adapter;
-  try { adapter = await engineGcpAdapter(project, environmentProjectId, existing); }
+  try { adapter = await engineGcpAdapter(project, environmentSpec.hosting, existing); }
   catch (error) { return { blocked: error instanceof Error ? error.message : 'Google project sign-in could not be verified.' }; }
   if (!adapter) {
     if (environmentProjectId) return { blocked: `Run hv_launch for ${environmentName} to connect its selected Google Cloud project ${environmentProjectId}.` };
