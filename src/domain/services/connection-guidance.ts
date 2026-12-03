@@ -2,6 +2,9 @@ import { connectionRoles, type CredentialRole } from './connection-roles.js';
 import { z } from 'zod';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
+import { recaptchaProvider, scopedRecaptchaProject } from '../spec/recaptcha.js';
+
+const connectRecaptcha = `hv_connections provider="${recaptchaProvider}" action="add"`;
 
 const CLOUDFLARE_DNS_TOKEN_PERMISSIONS = [
   { key: 'zone', type: 'read' },
@@ -184,6 +187,17 @@ export function credentialFieldsFromSchema(
 }
 
 const GUIDANCE: Record<string, ConnectionGuidance> = {
+  [recaptchaProvider]: {
+    provider: recaptchaProvider, displayName: 'Google reCAPTCHA',
+    tokenType: 'Google Application Default Credentials or a private reference to a service account in the selected Google project',
+    setupUrl: 'https://docs.cloud.google.com/recaptcha/docs/access-control',
+    permissions: [
+      'Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).',
+      'Allow recaptchaenterprise.keys.get to inspect a key, recaptchaenterprise.keys.create to create one, and recaptchaenterprise.keys.update to change its domains. Private runtime installation also needs recaptchaenterprise.keys.retrievelegacysecretkey.',
+    ],
+    credentialExample: `${connectRecaptcha} scope="owner/repository#gcp:google-project-id"`,
+    notes: ['Enable the reCAPTCHA Enterprise API in the Google project that owns the keys.'],
+  },
   'gcp-dns': {
     provider: 'gcp-dns', displayName: 'Google Cloud DNS', tokenType: 'A verified Google connection or application default credentials for the exact DNS project',
     setupUrl: 'https://docs.cloud.google.com/dns/docs/access-control',
@@ -734,10 +748,16 @@ export function getConnectionGuidance(
 
 function credentialExample(
   guidance: ConnectionGuidance,
-  options: { scope?: string; project?: string; requiredCredentialKeys?: string[] } = {}
+  options: ConnectionGuidanceContext & { requiredCredentialKeys?: string[] } = {}
 ): string {
   let example = guidance.credentialExample;
   switch (guidance.provider) {
+    case recaptchaProvider: {
+      const project = options.project ? ` project="${options.project}"` : '';
+      if (scopedRecaptchaProject(options.scope)) return `${connectRecaptcha}${project} scope="${options.scope}"`;
+      if (project) return `${connectRecaptcha}${project} environment="${options.environment ?? '<environment>'}"`;
+      return example;
+    }
     case 'cloudflare': {
       const required = new Set(options.requiredCredentialKeys ?? []);
       if (options.requiredCredentialKeys && required.has('registrarApiToken')) {
@@ -877,7 +897,7 @@ export function formatConnectionGuidance(
       : guidance.setupUrl ? `Create or review it here: ${guidance.setupUrl}.` : undefined,
     `Required permissions: ${guidance.permissions.join(' ')}`,
     guidance.notes?.length ? `Notes: ${guidance.notes.join(' ')}` : undefined,
-    `Connect with: ${credentialExample(guidance, { scope: options.scope, project: options.project })}.`,
+    `Connect with: ${credentialExample(guidance, options)}.`,
   ].filter(Boolean);
   return parts.join(' ');
 }

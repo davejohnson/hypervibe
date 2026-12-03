@@ -47,7 +47,7 @@ export const accessClasses: Record<string, AccessClass> = {
     aws_iam_role_policy_attachments_exclusive aws_iam_role_policies_exclusive aws_s3_bucket_cors_configuration
     aws_s3_bucket_ownership_controls`),
   ...classed('ask', `aws_cloudfront_distribution azurerm_container_app_custom_domain azapi_resource_action
-    google_iam_deny_policy google_iam_workload_identity_pool google_iam_workload_identity_pool_provider
+    google_iam_deny_policy google_iam_workload_identity_pool google_iam_workload_identity_pool_provider google_recaptcha_enterprise_key
     google_project_iam_custom_role aws_s3_bucket_policy aws_lambda_permission azurerm_postgresql_flexible_server_firewall_rule
     azurerm_federated_identity_credential azurerm_postgresql_flexible_server_active_directory_administrator`),
   aws_security_group: { ask: ['ingress', 'egress'] },

@@ -744,6 +744,31 @@
             "setupHelpUrl": "https://railway.com/account/tokens"
           }
         ],
+        "security": [
+          {
+            "name": "google-recaptcha",
+            "displayName": "Google reCAPTCHA",
+            "maturity": {
+              "integration": {
+                "connection": {
+                  "status": "live-unverified",
+                  "access": "read",
+                  "summary": "Checks the selected Google project and its reCAPTCHA key inventory."
+                }
+              }
+            },
+            "setupHelpUrl": "https://docs.cloud.google.com/recaptcha/docs/access-control",
+            "tokenType": "Google Application Default Credentials or a private reference to a service account in the selected Google project",
+            "requiredPermissions": [
+              "Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).",
+              "Allow recaptchaenterprise.keys.get to inspect a key, recaptchaenterprise.keys.create to create one, and recaptchaenterprise.keys.update to change its domains. Private runtime installation also needs recaptchaenterprise.keys.retrievelegacysecretkey."
+            ],
+            "credentialExample": "hv_connections provider=\"google-recaptcha\" action=\"add\" scope=\"owner/repository#gcp:google-project-id\"",
+            "notes": [
+              "Enable the reCAPTCHA Enterprise API in the Google project that owns the keys."
+            ]
+          }
+        ],
         "database": [
           {
             "name": "azure-postgres",
@@ -2489,6 +2514,31 @@
             ],
             "defaultScalarKey": "apiToken",
             "setupHelpUrl": "https://railway.com/account/tokens"
+          }
+        ],
+        "security": [
+          {
+            "name": "google-recaptcha",
+            "displayName": "Google reCAPTCHA",
+            "maturity": {
+              "integration": {
+                "connection": {
+                  "status": "live-unverified",
+                  "access": "read",
+                  "summary": "Checks the selected Google project and its reCAPTCHA key inventory."
+                }
+              }
+            },
+            "setupHelpUrl": "https://docs.cloud.google.com/recaptcha/docs/access-control",
+            "tokenType": "Google Application Default Credentials or a private reference to a service account in the selected Google project",
+            "requiredPermissions": [
+              "Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).",
+              "Allow recaptchaenterprise.keys.get to inspect a key, recaptchaenterprise.keys.create to create one, and recaptchaenterprise.keys.update to change its domains. Private runtime installation also needs recaptchaenterprise.keys.retrievelegacysecretkey."
+            ],
+            "credentialExample": "hv_connections provider=\"google-recaptcha\" action=\"add\" scope=\"owner/repository#gcp:google-project-id\"",
+            "notes": [
+              "Enable the reCAPTCHA Enterprise API in the Google project that owns the keys."
+            ]
           }
         ],
         "database": [

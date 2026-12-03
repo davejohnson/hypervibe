@@ -597,7 +597,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if ('error' in selected) return commandError('VALIDATION', selected.error);
         scope = selected.scope;
       }
-      const guidanceContext = { scope, project: project?.name, repositoryUrl: project?.gitRemoteUrl };
+      const guidanceContext = { scope, environment, project: project?.name, repositoryUrl: project?.gitRemoteUrl };
       const projectContext = project
         ? { project: { id: project.id, name: project.name } }
         : {};
