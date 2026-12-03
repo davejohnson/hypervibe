@@ -207,6 +207,21 @@ describe('Cloud SQL wiring', () => {
 });
 
 describe('adopting interrupted creates', () => {
+  it.each(['no-op', 'update'])('distinguishes ownership from an additional Google IAM update during import (%s)', operation => {
+    const type = 'google_project_iam_member', address = type + '.deployer';
+    const before = { role: 'roles/run.admin', member: 'serviceAccount:deployer@demo-project.iam.gserviceaccount.com' };
+    const after = operation === 'no-op' ? before : { ...before, member: 'serviceAccount:replacement@demo-project.iam.gserviceaccount.com' };
+    const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{ address, type,
+      change: { actions: [operation], before, after, importing: { id: 'demo-project roles/run.admin ' + before.member } } }] }));
+    const { actions } = translateEnginePlan({ provider: 'gcp', parsed, segment,
+      configuration: { files: {}, resources: { [address]: { actionId: 'grant', name: 'deployment account', kind: 'project' } } } });
+    expect(actions[0]).toMatchObject({ requiresConfirm: true, metadata: { engineAdopt: true } });
+    if (operation === 'no-op') expect(actions[0]?.diff ?? []).toEqual([]);
+    else {
+      expect(actions[0]?.reason).toContain('update');
+      expect(actions[0]?.diff).toContainEqual({ field: type + '.member' });
+    }
+  });
   it('turns an engine import into a confirm-gated adoption action', () => {
     const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{
       address: 'google_sql_database_instance.db', type: 'google_sql_database_instance', mode: 'managed',

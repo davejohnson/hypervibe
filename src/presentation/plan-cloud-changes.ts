@@ -104,14 +104,16 @@ export function cloudChangeEffects(action: PlanReportAction): string[] {
   const operations = new Set<Operation>();
   const effects: string[] = [];
   for (const [index, clause] of clauses.entries()) {
-    const match = /^(create|update|delete|replace|adopt the explicitly selected existing) ([a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*)$/.exec(clause);
-    if (!match) return [];
+    const match = /^(create|update|delete|replace|adopt the explicitly selected existing) ([a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*)( and update its settings)?$/.exec(clause);
+    if (!match || (match[3] && match[1] !== adopt)) return [];
     const operation = match[1] as Operation;
     const address = match[2];
     if (addresses.has(address) || (action.addresses.length && action.addresses[index] !== address)) return [];
     addresses.add(address);
     operations.add(operation);
-    if (Object.hasOwn(subjects, address)) effects.push(componentEffect(address, subjects[address], operation));
+    if (Object.hasOwn(subjects, address)) effects.push(match[3]
+      ? 'Bring ' + subjects[address] + ' under Hypervibe management and update its settings.'
+      : componentEffect(address, subjects[address], operation));
   }
 
   // translateEnginePlan ranks the whole group. A delete plus a create is a replacement

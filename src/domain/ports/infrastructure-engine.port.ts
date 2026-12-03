@@ -61,6 +61,8 @@ export interface EngineResourceChange {
   /** Engine resource type, e.g. `google_cloud_run_v2_service`. */
   type: string;
   action: EngineChangeAction;
+  /** OpenTofu will update the live resource along with importing it into state. */
+  updateOnImport?: true;
   /** Validated generated PostgreSQL copy name for a reviewed removal. */
   previousRecoveryCopy?: string;
   /** Top-level attribute paths whose planned values differ (never values). */
