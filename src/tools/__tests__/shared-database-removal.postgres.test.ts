@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
+import { TENANT_WRITER_LOCK } from '../../adapters/providers/database/tenant-database.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
@@ -42,7 +43,7 @@ const GCP = 'demo-project';
 const REGION = 'us-central1';
 
 /** Reached by the mocked session helpers below, which are hoisted above everything else in this file. */
-const local = vi.hoisted(() => ({ socket: '', boot: undefined as unknown as import('pg').Client }));
+const local = vi.hoisted(() => ({ socket: '', boot: undefined as unknown as import('pg').Client, beforeNextAdminLogin: undefined as (() => Promise<void>) | undefined }));
 
 vi.mock('../../application/infrastructure-engine-database.js', async (original) => {
   const { default: postgres } = await import('pg');
@@ -50,6 +51,9 @@ vi.mock('../../application/infrastructure-engine-database.js', async (original) 
     ...await original<typeof import('../../application/infrastructure-engine-database.js')>(),
     // Google's API makes a login that may create roles and databases but is no superuser.
     setCloudSqlLoginPassword: async (_token: string, _project: string, _instance: string, login: string, password: string) => {
+      const before = local.beforeNextAdminLogin;
+      local.beforeNextAdminLogin = undefined;
+      await before?.();
       const exists = (await local.boot.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [login])).rows.length === 1;
       await local.boot.query(`${exists ? 'ALTER' : 'CREATE'} ROLE ${login} LOGIN CREATEROLE CREATEDB PASSWORD '${password}'`);
       return 'done';
@@ -65,7 +69,7 @@ vi.mock('../../application/infrastructure-engine-database.js', async (original) 
 
 /** Google, as far as these commands look at it. */
 const google = {
-  servers: [] as Array<{ name: string; region: string; state: string; settings: { userLabels: Record<string, string>; deletionProtectionEnabled: boolean } }>,
+  servers: [] as Array<{ name: string; region: string; state: string; settings: { userLabels: Record<string, string>; deletionProtectionEnabled?: boolean } }>,
   listWarning: false,
   /** The server name OpenTofu's saved state holds; set when the stand-in creates one. */
   stateServerName: undefined as string | undefined,
@@ -77,9 +81,9 @@ const google = {
 };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
-async function answer(input: string | URL, init?: RequestInit): Promise<Response> {
-  const url = new URL(String(input));
-  const method = init?.method ?? 'GET';
+async function answer(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
   const secret = /^\/v1\/projects\/demo-project\/secrets\/([^/:]+)(.*)$/.exec(url.pathname);
   if (url.hostname === 'secretmanager.googleapis.com' && secret) {
     const held = google.secrets.get(secret[1]!);
@@ -375,12 +379,38 @@ describe.runIf(major >= 15)('removing the app\'s shared database server with hv_
     ctx.repos.environments.updatePlatformBindings(staging, { engine: kept });
   });
 
-  it('turns protection off, then deletes the server, each from its own confirmed plan', async () => {
+  it('blocks a new tenant between the separately confirmed unprotect and delete steps', async () => {
+    const settings = google.servers[0]!.settings;
+    delete settings.deletionProtectionEnabled;
+    await expect(plan(both(), 'staging')).rejects.toThrow(/did not report whether deletion protection is enabled/);
+    settings.deletionProtectionEnabled = true;
+    const allocation = await plan(both(), 'staging');
+    expect(allocation.saved.actions.some((action) => action.id === 'shared-database:allocate')).toBe(true);
     const unprotect = await removal();
-    const first = await applyPlan(unprotect.data!.planId, unprotect.data!.confirmActions);
-    expect(first.data!.applied).toBe(true);
-    expect(receipt(first, 'shared-database:unprotect-server').message).toMatch(/Plan its removal again to delete it/);
-    expect(google.servers[0]!.settings.deletionProtectionEnabled).toBe(false);
+    // Let removal finish after allocation saw a protected server, but before allocation takes its writer lock.
+    let first: Awaited<ReturnType<typeof applyPlan>> | undefined;
+    let checkedUnderLock = false;
+    local.beforeNextAdminLogin = async () => {
+      first = await applyPlan(unprotect.data!.planId, unprotect.data!.confirmActions);
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        if (String(input).endsWith('/instances')) {
+          const held = await local.boot.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted AND classid = $1 AND objid = $2", [...TENANT_WRITER_LOCK]);
+          checkedUnderLock ||= held.rows.length === 1;
+        }
+        return answer(input, init);
+      });
+    };
+    const stale = await apply(allocation);
+    vi.mocked(fetch).mockImplementation(answer);
+    expect(first?.data?.applied).toBe(true);
+    expect(receipt(first!, 'shared-database:unprotect-server').message).toMatch(/Plan its removal again to delete it/);
+    expect(settings.deletionProtectionEnabled).toBe(false);
+    expect(checkedUnderLock).toBe(true);
+    expect(await databases()).toEqual([]);
+    expect((await local.boot.query("SELECT rolname FROM pg_roles WHERE starts_with(rolname, 'app_')")).rows).toEqual([]);
+    expect(stale.receipts.find((entry) => entry.actionId === 'shared-database:allocate'))
+      .toMatchObject({ status: 'blocked', message: expect.stringMatching(/deletion protection/i) });
+    await expect(plan(both(), 'staging')).rejects.toThrow(/Deletion protection is off.*scope="shared-database".*intent="remove"/);
 
     const remove = await removal();
     expect(remove.data!.actions.map((action) => [action.id, action.type, action.dataBearing, action.requiresConfirm])).toEqual([['shared-database:remove-server', 'destroy', true, true]]);

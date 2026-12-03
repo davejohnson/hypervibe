@@ -39,7 +39,7 @@ type Json = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 
 /** Google, as far as these commands look at it. Reached by the mocks below, which are hoisted above everything else in this file. */
 const google = vi.hoisted(() => ({
-  servers: [] as Array<{ name: string; region: string; state: string; connectionName: string; databaseVersion?: string; settings: { userLabels: Record<string, string>; deletionProtectionEnabled: boolean } }>,
+  servers: [] as Array<{ name: string; region: string; state: string; connectionName: string; databaseVersion?: string; settings: { userLabels: Record<string, string>; deletionProtectionEnabled?: boolean } }>,
   secrets: new Map<string, { labels: Record<string, string>; versions: string[] }>(),
   /** Cloud Run service name -> "the DATABASE_URL secret version it runs|the server its socket is on". */
   services: new Map<string, string>(),
@@ -574,9 +574,19 @@ describe.runIf(major >= 15)('and back: moving that database from its own server 
     const prepared = await plan(shared());
     expect(changes(prepared).sort()).toEqual(['create secret-container:hv-production-database-url-copy', 'create shared-database:allocate']);
     expect(prepared.warnings.join(' ')).toContain('This plan is step 1');
+    sharedServer.settings.deletionProtectionEnabled = false;
+    const refused = await apply(prepared);
+    expect(refused.receipts.find((entry) => entry.actionId === 'shared-database:allocate'))
+      .toMatchObject({ status: 'blocked', message: expect.stringContaining('Deletion protection is off') });
+    expect(await blockedBy(shared())).toContain('Deletion protection is off');
+    expect(await tenants()).toEqual([]);
+    expect(record()).toEqual({ instanceName: ownServer });
+    expect(web()).toBe(before.web);
+    sharedServer.settings.deletionProtectionEnabled = true;
+    const protectedPlan = await plan(shared());
     // Hypervibe is stopped between Google storing the shared database's login and Hypervibe recording it. Running again carries on.
     google.stoppedAfterStoring = 'hv-production-database-url';
-    expect((await apply(prepared)).success).toBe(false);
+    expect((await apply(protectedPlan)).success).toBe(false);
     google.stoppedAfterStoring = '';
     expect(urls()).toHaveLength(before.urls + 1);
     expect(web()).toBe(before.web);
@@ -644,6 +654,10 @@ describe.runIf(major >= 15)('and back: moving that database from its own server 
     expect(changes(unsettled)).toEqual([]);
     expect(unsettled.warnings.join(' ')).toContain('web is not serving its newest revision');
 
+    const ownSettings = google.servers.find((server) => server.name === ownServer)!.settings;
+    delete ownSettings.deletionProtectionEnabled;
+    expect(changes(await plan(shared()))).toEqual(['update database:postgres']);
+    ownSettings.deletionProtectionEnabled = true;
     const unprotect = await plan(shared());
     expect(changes(unprotect)).toEqual(['update database:postgres']);
     expect(unprotect.warnings.join(' ')).toContain('this one only turns the protection off');

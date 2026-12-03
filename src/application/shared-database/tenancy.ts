@@ -10,7 +10,7 @@ import { gcpDatabaseOnSharedServer, type GcpDatabaseHost, type GcpDatabaseBindin
 import { connectionUrl } from '../infrastructure-engine-database.js';
 import { SERVER_BUSY, Stop, blocked, newPassword, pending, withAdministrator, type ServerAddress } from './administrator.js';
 import type { Seen, SeenConnectionSecret, SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
-import { MAINTENANCE_DATABASE, findSharedServer, serverPlanReview, sharedServerState, type SharedServerScope } from './server.js';
+import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, serverPlanReview, sharedServerState, type SharedServerScope } from './server.js';
 
 /**
  * One environment's database on the shared server: allocation, its login and
@@ -142,7 +142,7 @@ export interface StepContext {
 }
 
 /** The server, found by its label in Google's own list and accepting connections. Not finding it never means "removed". */
-export async function runningServer(cloud: SharedDatabaseCloud, scope: SharedServerScope, instanceName: string): Promise<ServerAddress> {
+export async function runningServer(cloud: SharedDatabaseCloud, scope: SharedServerScope, instanceName: string, forAllocation = false): Promise<ServerAddress> {
   const listed = await cloud.listServers(scope.gcpProjectId);
   if (listed.state === 'unknown') throw blocked(listed.reason);
   const found = findSharedServer(listed.servers, scope);
@@ -151,6 +151,10 @@ export async function runningServer(cloud: SharedDatabaseCloud, scope: SharedSer
     throw blocked(`The app's shared database server (${instanceName}) was not found in ${scope.gcpProjectId}. Nothing was changed, and nothing on it is treated as removed.`);
   }
   if (!found.server.runnable) throw pending(`The app's shared database server (${instanceName}) is not ready yet. Run the same command again.`);
+  if (forAllocation) {
+    const problem = allocationProtectionProblem(found.server, scope);
+    if (problem) throw blocked(problem);
+  }
   return { instanceName, connectionName: `${scope.gcpProjectId}:${scope.region}:${instanceName}` };
 }
 
@@ -242,12 +246,11 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
   }
   const recorded = recordedAllocation(context.binding, identity);
   const active = recorded === 'finished' ? context.binding!.database!.activeLogin! : undefined;
-  const server = await runningServer(cloud, scope, metadata.instanceName);
+  const allocating = metadata.step === 'allocate' && recorded !== 'finished';
+  const server = await runningServer(cloud, scope, metadata.instanceName, allocating);
   const name = context.environment.name;
   const credential = async () => credentialState(await cloud.observeConnectionSecret(metadata.gcpProjectId, metadata.secretId!),
     { secretId: metadata.secretId!, environmentLabel: metadata.labels?.['hv-environment'] ?? '', instanceName: server.instanceName, names: identity.names });
-  // Written down before anything exists, so whatever an interrupted apply leaves behind can always be found and removed.
-  if (metadata.step === 'allocate' && recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
 
   return withAdministrator(cloud, scope, server, async (tenants): Promise<ActionResult> => {
     if (metadata.step === 'release') {
@@ -269,7 +272,11 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
       }
       // A new database is made only when the server itself says none exists and none was ever finished for this environment.
       await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? DEFAULT_CONNECTION_LIMIT,
-        preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' });
+        preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' }, async () => {
+        // Removal can turn protection off after the first observation. It uses this same writer lock.
+        if (allocating && !scope.host) await runningServer(cloud, scope, metadata.instanceName, true);
+        if (recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
+      });
       if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
       const current = await credential();
       if (current.ready) {

@@ -11,7 +11,7 @@ import { applySwitch, applySwitchToShared, cleanupTarget, confirmMoved, planArri
 import { pauseDatabase, resumeDatabase } from './pause.js';
 import type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 import {
-  SERVER_ENGINE_ACTION, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
+  SERVER_ENGINE_ACTION, allocationProtectionProblem, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
 } from './server.js';
 import {
   DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, runStep, settled, tenantFor,
@@ -260,6 +260,10 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
     if (scope.host && (found.state !== 'present' || (desired.version && found.server.majorVersion !== desired.version))) {
       return { blocked: `The requested PostgreSQL version differs from the verified instance in ${scope.host.name}. Select the host's version.` };
     }
+    if (recorded !== 'finished' && found.state === 'present') {
+      const problem = allocationProtectionProblem(found.server, scope);
+      if (problem) return { blocked: problem };
+    }
     if (desired.automatedBackups && found.state === 'present' && found.server.automatedBackups !== true) {
       const target = `the app's shared database server ${found.server.instanceName}`;
       return { blocked: found.server.automatedBackups === false
@@ -340,7 +344,7 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
       action: { id: `shared-database:${name}`, type, resource, verified: true, requiresConfirm: true, ...(type === 'destroy' ? { dataBearing: true } : {}), reason, metadata: serverMetadata(scope, name, instanceName) },
     });
     // Google refuses to delete a protected server, so removal is two reviewed steps: protection off, then delete.
-    if (!found.server.deletionProtection) {
+    if (found.server.deletionProtection === false) {
       const removal = await planServerChange(request, scope, instanceName, 'delete');
       if (removal) return step('remove-server', removal, 'destroy', `Delete ${request.project.name}'s shared database server (${instanceName}) and its backups. ${only} This cannot be undone.`);
     }

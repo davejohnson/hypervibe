@@ -50,6 +50,15 @@ export function newSharedServerName(projectName: string): string {
 
 export type FoundServer = { state: 'absent' } | { state: 'present'; server: SeenServer } | { state: 'unclear'; reason: string };
 
+/** Only the project-shared server has the two-step removal that leaves an empty, unprotected instance. */
+export function allocationProtectionProblem(server: SeenServer, scope: SharedServerScope): string | undefined {
+  if (scope.host || server.deletionProtection === true) return;
+  if (server.deletionProtection === false) {
+    return `Deletion protection is off on the app's shared database server (${server.instanceName}). Adding a database requires protection. If you intend to finish removing the server, run hv_plan for this project with scope="shared-database" and intent="remove" to review the deletion. After removal, run hv_plan for this environment to create a protected server.`;
+  }
+  return `Google did not report whether deletion protection is enabled on the app's shared database server (${server.instanceName}). Run hv_plan again when Cloud SQL reports that protection is on.`;
+}
+
 /**
  * Google's own list is the register of shared servers: the one carrying this
  * app's label in this region. A name alone proves nothing.
