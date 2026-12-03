@@ -209,10 +209,31 @@ describe('repo-collaboration.service', () => {
   });
 
   it('sends an older pasted key that cannot manage collaboration to the sign-in', () => {
-    const problem = githubCollaborationPermissionProblem({ scopes: ['read:packages'] }, { repo: REPO });
+    const problem = githubCollaborationPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: REPO });
     expect(problem?.missingScopes).toEqual(['repo']);
     expect(problem?.hint).toContain('it lacks repo');
     expect(problem?.hint).toContain('Sign in instead with hv_connections provider="github" action="connect".');
     expect(problem?.hint).not.toContain('github.com/settings/');
+  });
+
+  it('tells the person to remove the owner-wide key that matched, not a repository key that does not exist', async () => {
+    // Only an owner-wide key is saved; it is the one Hypervibe uses for this repository.
+    const connections = new ConnectionRepository();
+    connections.updateStatus(connections.create({ provider: 'github', scope: 'davejohnson/*',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'gh-owner-token' }) }).id, 'verified');
+    const { project, spec } = seedProjectAndSpec();
+    const verify = vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'davejohnson', scopes: ['repo'] });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    vi.spyOn(GitHubAdapter.prototype, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(GitHubAdapter.prototype, 'getBranchProtection').mockResolvedValue(null);
+    const action = (await planGitHubCollaboration({ project, spec, environmentName: 'production' })).action!;
+    verify.mockResolvedValue({ success: true, login: 'davejohnson', scopes: ['read:packages'] });
+
+    const result = await applyGitHubCollaboration({ project, spec, environmentName: 'production', action });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('hv_connections provider="github" scope="davejohnson/*" action="remove"');
+    expect(result.error).not.toContain(`scope="${REPO}"`);
+    expect(result.error).toContain('every davejohnson repository that has no key of its own');
   });
 });

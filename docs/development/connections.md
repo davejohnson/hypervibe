@@ -198,11 +198,14 @@ those actions explicitly and then renews the verified Hypervibe connection.
 on github.com and chooses which repositories the app may use; nothing is created or pasted. Hypervibe holds no app
 secret.
 
+- A code waiting for approval is kept encrypted in the data directory (`github-sign-in.pending`), so a second CLI
+  run continues the same sign-in at GitHub's pace. It is removed on approval, decline or expiry.
 - One sign-in per computer, saved as the unscoped GitHub connection, so every project uses it. A pasted key saved
   for one repository still takes precedence for that repository until it is removed.
 - GitHub's access lasts eight hours. Hypervibe renews it before a command when under an hour is left. Each renewal
   token works once, so only the holder of the renewal lock (`github-renewal.lock` in the data directory) calls
-  GitHub, and the result is saved only if the stored access is still the one that was read.
+  GitHub. Its answer is always saved onto the sign-in it renewed, keeping anything another write added to that row
+  meanwhile (a package key); a different sign-in or pasted key that replaced it is left alone.
 - A renewal GitHub rejects marks the connection failed, and the next `connect` starts a new sign-in. An unreachable
   GitHub leaves the saved access unchanged. A process that dies between GitHub's answer and the save loses the
   renewal token; the person signs in again.
@@ -211,8 +214,11 @@ secret.
 - The sign-in cannot read GitHub Packages; GitHub accepts only classic keys there. One pasted `read:packages` key
   (`packageReadToken`) therefore remains, and only for a host that pulls the app's private image from GitHub
   (`requiresGitHubPackagePull`, today Railway). It is saved on the verified GitHub connection Hypervibe uses for the
-  repository: the sign-in (no scope), or a key saved earlier for that repository or its owner. Renewals and a new sign-in by
-  the same account keep it; a different account does not inherit it.
+  repository: the sign-in (no scope), or a key saved earlier for that repository or its owner. The key on the sign-in
+  is shared by every Railway app on this computer; replacing it changes what all of them use on their next apply.
+  Renewals keep it. A new sign-in keeps it only for the same account, judged by GitHub's number for the account
+  (a name can be renamed and claimed by someone else); a sign-in saved before that number was recorded does not
+  carry it over.
 - Setup guidance for GitHub is the sign-in. It contains no key-creation link, and asks for the package key only when
   the caller names it for such a host. Keys pasted before the sign-in existed keep working; nothing tells a person
   to create another.

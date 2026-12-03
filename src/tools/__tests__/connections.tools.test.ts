@@ -113,6 +113,8 @@ describe('hv_connections', () => {
       expect(result.ok).toBe(true);
       const provider = mode === 'describe' ? result.data.provider : result.data.availableProviders.deployment.find((entry: { name: string }) => entry.name === 'github');
       expect(provider.credentialExample).toBe('hv_connections provider="github" action="connect"');
+      // The Mac app shows its guided setup for this, instead of asking for a token.
+      expect(provider.localSetup).toEqual({ cloud: 'github', connectionAction: 'connect' });
       expect(provider.setupHelpUrl).toBeUndefined();
       expect(provider.setupHelpUrls).toBeUndefined();
       expect(JSON.stringify(provider)).not.toMatch(/github\.com\/settings\/|HYPERVIBE_GITHUB_TOKEN|read:packages/);
@@ -267,6 +269,24 @@ describe('hv_connections', () => {
     expect(new URL(setup.recommendedSetupUrl).searchParams.get('scopes')).toBe('read:packages');
     expect((await t.call('hv_connections', input)).data.connectionSetup).toEqual(setup);
     await t.close();
+  });
+
+  it('still answers setup requests that name GitHub\'s old roles, with the sign-in', async () => {
+    const t = await makeClient();
+    try {
+      const single = await t.call('hv_connections', { provider: 'github', action: 'describe', role: 'apiToken', scope: 'acme/storefront' });
+      expect(single.ok, JSON.stringify(single)).toBe(true);
+      expect(single.data.connectionSetup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(JSON.stringify(single)).not.toMatch(/github\.com\/settings\/|read:packages/);
+
+      // An action returned before the sign-in existed asked for both roles.
+      const both = await t.call('hv_connections', { provider: 'github', action: 'describe', role: ['apiToken', 'packageReadToken'], scope: 'acme/storefront' });
+      expect(both.ok, JSON.stringify(both)).toBe(true);
+      expect(both.data.connectionSetup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(both.data.connectionSetup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(['packageReadToken']);
+
+      expect((await t.call('hv_connections', { provider: 'github', action: 'describe', role: 'notAField' })).ok).toBe(false);
+    } finally { await t.close(); }
   });
 
   it('labels SendGrid management and send-only runtime roles in the public setup prompt', async () => {

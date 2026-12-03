@@ -818,12 +818,21 @@ export function connectionSetupDetails(
   };
 }
 
-/** A GitHub key pasted before the browser sign-in existed lacks access; the sign-in replaces it. */
-export function savedGitHubKeyTooNarrowHint(missingScopes: string[], task: string, repository?: string): string {
+/**
+ * A GitHub key pasted before the browser sign-in existed lacks access; the sign-in replaces it.
+ * `connectionScope` is where that key is saved (null: no scope). A key saved for a repository or owner is used
+ * ahead of the sign-in, so the hint names that exact connection and what removing it affects.
+ */
+export function savedGitHubKeyTooNarrowHint(missingScopes: string[], task: string, connectionScope: string | null): string {
+  const affected = connectionScope?.endsWith('/*')
+    ? `every ${connectionScope.slice(0, -2)} repository that has no key of its own`
+    : connectionScope;
   return [
     `The GitHub key saved earlier cannot ${task} (it lacks ${missingScopes.join(', ')}).`,
     `Sign in instead with ${GITHUB_SIGN_IN_COMMAND}.`,
-    `If that key was saved for ${repository ?? 'one repository'}, it is still used there until removed: hv_connections provider="github" scope="${repository ?? 'owner/repository'}" action="remove".`,
+    connectionScope
+      ? `That key is saved for ${connectionScope} and is used ahead of the sign-in until it is removed: hv_connections provider="github" scope="${connectionScope}" action="remove". Removing it moves ${affected} to the sign-in.`
+      : 'Signing in replaces it.',
   ].join(' ');
 }
 

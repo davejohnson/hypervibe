@@ -140,9 +140,15 @@ describe('server tool surface', () => {
       const text = JSON.stringify(response.content);
       expect(text).not.toContain('github.com/settings/');
       expect(text).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|read:packages|packageReadToken/);
+      // The instruction must match the setup it travels with: a sign-in to start, not a page to open or a key to save.
       expect(body.agentInstruction?.action).toBe('ask_user');
-      expect(body.agentInstruction?.message).toContain('Preserve the complete query string');
-      expect(body.agentInstruction?.message).toContain('name and description');
+      expect(body.agentInstruction?.message).toContain('browser sign-in');
+      expect(body.agentInstruction?.message).toContain('credentialExample');
+      expect(body.agentInstruction?.message).not.toMatch(/recommendedSetupUrl|where to save|query string/);
+
+      const form = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { action: 'add', provider: 'cloudflare', scope: 'example.com' } }));
+      expect(form.agentInstruction?.message).toContain('Preserve the complete query string');
+      expect(form.agentInstruction?.message).toContain('name and description');
     } finally {
       await client.close();
       await server.close();

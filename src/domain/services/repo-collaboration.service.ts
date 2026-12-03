@@ -268,7 +268,7 @@ export function isGitHubCollaborationAction(action: PlanAction): boolean {
 
 export function githubCollaborationPermissionProblem(
   verification: { scopes?: string[] },
-  options: { repo?: string } = {}
+  options: { connectionScope: string | null }
 ): { missingScopes: string[]; hint: string } | null {
   if (!verification.scopes?.length) return null;
   const scopes = new Set(verification.scopes);
@@ -276,7 +276,7 @@ export function githubCollaborationPermissionProblem(
   if (missingScopes.length === 0) return null;
   return {
     missingScopes,
-    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'write issue templates, labels, pull request templates and branch protection', options.repo),
+    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'write issue templates, labels, pull request templates and branch protection', options.connectionScope),
   };
 }
 
@@ -439,7 +439,7 @@ export async function applyGitHubCollaboration(params: {
       error: verification.error ?? 'GitHub connection verification failed',
     };
   }
-  const permissionProblem = githubCollaborationPermissionProblem(verification, { repo });
+  const permissionProblem = githubCollaborationPermissionProblem(verification, { connectionScope: adapterResult.connectionScope });
   if (permissionProblem) {
     return {
       success: false,

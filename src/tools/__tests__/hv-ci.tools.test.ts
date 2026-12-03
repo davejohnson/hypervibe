@@ -85,7 +85,9 @@ describe('hv_ci_status', () => {
         project: 'billforge',
         scope: 'davejohnson/billforge',
       });
-      expect(result.agentInstruction.message).toContain('offer to open');
+      // GitHub is a sign-in to run, not a page to open.
+      expect(result.agentInstruction.message).toContain('browser sign-in');
+      expect(result.agentInstruction.message).not.toContain('offer to open');
     }
     await t.close();
   });

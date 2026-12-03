@@ -182,6 +182,11 @@ export interface ProviderMetadata {
      */
     environmentVariableAliases?: string[][];
     /**
+     * The hv_connections action that sets this provider up for the person, such as a browser sign-in.
+     * Clients then offer guided setup instead of asking for the credential fields.
+     */
+    guidedSetupAction?: 'connect';
+    /**
      * Preferred local dotenv slots Hypervibe can prepare when this exact
      * provider connection is required. These are distinct credential roles,
      * not same-value aliases, and never carry values.

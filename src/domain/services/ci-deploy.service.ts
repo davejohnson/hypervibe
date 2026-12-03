@@ -91,7 +91,7 @@ export function missingProviderSecretsMessage(provider: string, missingProviderS
 
 export function githubCiDeployPermissionProblem(
   verification: { scopes?: string[] },
-  options: { repo?: string } = {}
+  options: { connectionScope: string | null }
 ): { missingScopes: string[]; hint: string } | null {
   // Only an older pasted classic key reports scopes; the browser sign-in reports none and is not checked here.
   if (!verification.scopes?.length) {
@@ -104,7 +104,7 @@ export function githubCiDeployPermissionProblem(
   }
   return {
     missingScopes,
-    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'set up deploys', options.repo),
+    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'set up deploys', options.connectionScope),
   };
 }
 
@@ -735,7 +735,7 @@ async function verifiedGitHubCiWriter(project: Project): Promise<
       },
     };
   }
-  const permissionProblem = githubCiDeployPermissionProblem(verification, { repo: repository });
+  const permissionProblem = githubCiDeployPermissionProblem(verification, { connectionScope: adapterResult.connectionScope });
   if (permissionProblem) {
     return {
       result: {

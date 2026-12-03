@@ -127,6 +127,8 @@ type ProviderDiscoveryEntry = {
   notes?: string[];
   credentialFields?: CredentialFieldDescriptor[];
   defaultScalarKey?: string;
+  /** Setup the agent runs for the person (a browser sign-in); clients show guided setup instead of credential fields. */
+  localSetup?: { cloud: string; connectionAction: string };
   environmentVariableAliases?: string[][];
   maturity?: ProviderMetadata['maturity'];
   lifecycle?: ProviderMetadata['lifecycle'];
@@ -147,6 +149,7 @@ function providerDiscoveryEntry(metadata: Pick<
     ...(metadata.lifecycle ? { lifecycle: metadata.lifecycle } : {}),
     ...(credentialFields !== undefined ? { credentialFields } : {}),
     ...(metadata.credentials?.defaultScalarKey ? { defaultScalarKey: metadata.credentials.defaultScalarKey } : {}),
+    ...(metadata.credentials?.guidedSetupAction ? { localSetup: { cloud: metadata.name, connectionAction: metadata.credentials.guidedSetupAction } } : {}),
     ...(metadata.credentials?.environmentVariableAliases?.length
       ? { environmentVariableAliases: metadata.credentials.environmentVariableAliases }
       : {}),
@@ -317,7 +320,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (view && provider) return commandError('VALIDATION', 'view is only available when listing connections. Omit provider.');
       const selectedRoles = role === undefined ? undefined : [...new Set(Array.isArray(role) ? role : [role])];
-      if (selectedRoles && (!provider || action !== 'describe' || connectionRoles(provider, selectedRoles).length !== selectedRoles.length)) {
+      // A provider's main credential is a valid selection even when nothing is pasted for it (GitHub's is the browser
+      // sign-in): earlier setup actions named it, and the answer is then the sign-in guidance.
+      const mainCredential = provider ? providerRegistry.getMetadata(provider)?.credentials?.defaultScalarKey : undefined;
+      const knownRoles = selectedRoles?.filter(name => name !== mainCredential) ?? [];
+      if (selectedRoles && (!provider || action !== 'describe' || connectionRoles(provider, knownRoles).length !== knownRoles.length)) {
         return commandError('VALIDATION', 'Use role with a registered credential field and action="describe".');
       }
       if (repositoryContext && projectRef !== undefined) {

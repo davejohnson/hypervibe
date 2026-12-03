@@ -1368,6 +1368,7 @@ providerRegistry.register({
     credentialsSchema: GitHubCredentialsSchema,
     credentials: {
       defaultScalarKey: 'apiToken',
+      guidedSetupAction: 'connect',
       localEnvInputs: localConnectionRoleInputs('github'),
       // Written only by the browser sign-in; never asked for or accepted in a form.
       agentManagedKeys: ['refreshToken', 'userId', 'accessExpiresAt', 'refreshExpiresAt'],

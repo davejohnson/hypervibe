@@ -558,6 +558,10 @@
               }
             ],
             "defaultScalarKey": "apiToken",
+            "localSetup": {
+              "cloud": "github",
+              "connectionAction": "connect"
+            },
             "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
             "requiredPermissions": [
               "On GitHub's page, choose the repositories Hypervibe may use. Hypervibe manages those repositories' workflows, settings and secrets."
@@ -2298,6 +2302,10 @@
               }
             ],
             "defaultScalarKey": "apiToken",
+            "localSetup": {
+              "cloud": "github",
+              "connectionAction": "connect"
+            },
             "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
             "requiredPermissions": [
               "On GitHub's page, choose the repositories Hypervibe may use. Hypervibe manages those repositories' workflows, settings and secrets."
@@ -3625,6 +3633,10 @@
           }
         ],
         "defaultScalarKey": "apiToken",
+        "localSetup": {
+          "cloud": "github",
+          "connectionAction": "connect"
+        },
         "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
         "requiredPermissions": [
           "On GitHub's page, choose the repositories Hypervibe may use. Hypervibe manages those repositories' workflows, settings and secrets."

@@ -15,6 +15,10 @@ unchanged. With no `scope` that is the sign-in; when a key saved earlier covers
 the repository, the returned command names that connection's `scope` instead. This is the same command
 in MCP and CLI.
 
+The key on the sign-in is shared by every Railway app on this computer. Replacing
+it changes what all of them use the next time each is applied. A key saved for
+one repository is still used ahead of it for that repository.
+
 For a Railway app, `hv_spec` and `hv_connections view="requirements"` return the
 GitHub connection action for the repository. Pass its arguments to
 `hv_connections`; the answer carries the pre-filled creation link and the exact

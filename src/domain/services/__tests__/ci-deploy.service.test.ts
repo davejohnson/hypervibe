@@ -510,14 +510,14 @@ describe('ci-deploy.service', () => {
 
   describe('githubCiDeployPermissionProblem', () => {
     it('returns null when no scopes are reported', () => {
-      expect(githubCiDeployPermissionProblem({})).toBeNull();
-      expect(githubCiDeployPermissionProblem({ scopes: [] })).toBeNull();
+      expect(githubCiDeployPermissionProblem({}, { connectionScope: null })).toBeNull();
+      expect(githubCiDeployPermissionProblem({ scopes: [] }, { connectionScope: null })).toBeNull();
     });
 
     it('sends an older pasted key that lacks access to the sign-in instead of asking for another key', () => {
       const problem = githubCiDeployPermissionProblem(
         { scopes: ['read:packages'] },
-        { repo: 'davejohnson/billforge' }
+        { connectionScope: 'davejohnson/billforge' }
       );
       expect(problem).not.toBeNull();
       expect(problem!.missingScopes).toEqual(['repo', 'workflow']);
@@ -527,8 +527,20 @@ describe('ci-deploy.service', () => {
       expect(problem!.hint).not.toContain('github.com/settings/');
     });
 
+    it('names the saved key that actually matched, and what removing it affects', () => {
+      // An owner-wide key is the one in use for acme/shop; nothing is saved under acme/shop itself.
+      const ownerWide = githubCiDeployPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: 'acme/*' })!.hint;
+      expect(ownerWide).toContain('hv_connections provider="github" scope="acme/*" action="remove"');
+      expect(ownerWide).not.toContain('scope="acme/shop"');
+      expect(ownerWide).toContain('every acme repository');
+
+      const unscoped = githubCiDeployPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: null })!.hint;
+      expect(unscoped).toContain('Signing in replaces it');
+      expect(unscoped).not.toContain('action="remove"');
+    });
+
     it('returns null when repo and workflow scopes are both present', () => {
-      expect(githubCiDeployPermissionProblem({ scopes: ['repo', 'workflow', 'read:packages'] })).toBeNull();
+      expect(githubCiDeployPermissionProblem({ scopes: ['repo', 'workflow', 'read:packages'] }, { connectionScope: null })).toBeNull();
     });
   });
 
