@@ -369,6 +369,11 @@ export async function resolveEngineContext(
   }
   adapter.configureTarget({ region });
   const connection = adapter.engineConnection();
+  if (!environmentProjectId) {
+    const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, connection.projectId, region,
+      { project: project.name, environment: environmentName });
+    if (conflict) return { blocked: conflict };
+  }
   if (!connection.runtimeServiceAccountEmail) {
     return { blocked: 'The GCP connection has no separate runtime identity. Re-run the GCP bootstrap so services never run as the deployment identity.' };
   }

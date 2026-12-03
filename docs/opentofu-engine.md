@@ -529,7 +529,10 @@ Hypervibe checks the selected project's own connection first. If none is saved,
 it can use a verified Cloud Run or Cloud SQL connection for the exact repository
 when the service-account key identifies the selected project. Project setup,
 access reviews and environment resource ownership keep their existing scopes.
-Environments that omit the field keep using the repository connection.
+Environments that omit the field keep using the repository connection. If its
+project changes, use `hv_spec` to set `hosting.gcpProjectId` to the project's
+ID recorded in the environment binding. When migration proposes missing setup
+for an already bound Google environment, the proposal retains its project and region.
 Moving a deployed environment requires a separate migration target.
 
 Environment resources use environment-owned engine state. Operational helpers
