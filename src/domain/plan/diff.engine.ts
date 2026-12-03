@@ -1440,8 +1440,13 @@ export function diffEnvironment(input: {
       if (!observedDb && destroyDbProvider === 'railway') {
         const volumeId = currentBindingsForDestroy.volumeId;
         const serviceStatus = dbVerified ? 'The Railway database service is already absent.' : 'The Railway database service has not been verified.';
-        const disk = typeof volumeId === 'string' && volumeId.trim() ? `disk ${volumeId}` : 'database disk';
-        destroyReason = `${serviceStatus} Confirmation authorizes Hypervibe to verify and permanently delete the recorded ${disk} if it still exists.`;
+        if (typeof volumeId === 'string' && volumeId.trim()) {
+          destroyReason = `${serviceStatus} Confirmation authorizes Hypervibe to verify and permanently delete disk ${volumeId} if it still exists.`;
+        } else if (currentBindingsForDestroy.volumeTarget !== undefined || currentBindingsForDestroy.retainedCleanup === true || volumeId !== undefined) {
+          destroyReason = `${serviceStatus} Cleanup requires the original disk ID. Hypervibe will preserve the cleanup record until it can verify that disk.`;
+        } else {
+          destroyReason = `${serviceStatus} No disk is recorded. Confirm service teardown to clear the local service record after verifying the service is gone.`;
+        }
       }
 
       actions.push({

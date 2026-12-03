@@ -1010,9 +1010,13 @@ describe('diffEnvironment — provider switches', () => {
     ]);
   });
 
-  it.each(['reviewed-disk-1', undefined])('warns about permanent Railway disk deletion when the service is absent (volume %s)', volumeId => {
+  it.each([
+    { bindings: { volumeId: 'reviewed-disk-1' }, reason: /permanently delete.*reviewed-disk-1/i },
+    { bindings: { volumeTarget: { projectId: 'rail-proj-1', environmentId: 'rail-env-1', serviceId: 'db-1', mountPath: '/var/lib/postgresql/data' } }, reason: /cleanup requires the original disk ID/i },
+    { bindings: {}, reason: /no disk is recorded.*clear the local service record/i },
+  ])('describes the actual Railway cleanup when the service is absent and its binding is $bindings', ({ bindings, reason }) => {
     const component = localComponent({
-      provider: 'railway', resourceKind: 'service', ...(volumeId ? { volumeId } : {}),
+      provider: 'railway', resourceKind: 'service', ...bindings,
       providerScope: { projectId: 'rail-proj-1', environmentId: 'rail-env-1' },
     });
     const result = diffEnvironment({
@@ -1021,8 +1025,7 @@ describe('diffEnvironment — provider switches', () => {
     });
     const action = result.actions.find(action => action.id === 'database:railway:destroy');
     expect(action?.reason).toMatch(/service.*absent/i);
-    expect(action?.reason).toMatch(/permanently delete/i);
-    if (volumeId) expect(action?.reason).toContain(volumeId);
+    expect(action?.reason).toMatch(reason);
     expect(action).toMatchObject({ type: 'destroy', dataBearing: true, requiresConfirm: true });
   });
 
