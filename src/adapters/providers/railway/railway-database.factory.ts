@@ -64,6 +64,7 @@ interface RailwayHostingOps {
     target: RailwayVolumeTarget,
     expectedVolumeId?: string
   ) => Promise<RailwayVolumeResolution>;
+  datastoreVolumeCleanup?: Pick<RailwayHostingOps, 'resolveServiceVolume' | 'deleteVolume'>;
   deleteVolume?: (
     volumeId: string,
     target: RailwayVolumeTarget
@@ -188,7 +189,9 @@ export function createRailwayDatabaseAdapter(params: {
     const environmentId = environment
       ? (environment.platformBindings as Record<string, unknown>).environmentId
       : undefined;
+    const scopedEnvironmentId = componentEnvironmentId(component);
     if (typeof environmentId !== 'string' || environmentId.trim().length === 0
+      || (scopedEnvironmentId !== undefined && scopedEnvironmentId !== environmentId)
       || !component.externalId) {
       return {
         error: 'The legacy Railway database volume binding cannot be scoped to an exact environment and service; re-import or repair the volume target before deletion.',
@@ -875,17 +878,19 @@ export function createRailwayDatabaseAdapter(params: {
           error: volumeTargetResult.error,
         };
       }
+      // Detached retries require an id from the durable binding, never one discovered by mount.
+      const volumeCleanup = recordedVolumeId && railway.datastoreVolumeCleanup ? railway.datastoreVolumeCleanup : railway;
       let volumeId = recordedVolumeId;
       const volumeTarget = volumeTargetResult.target;
       if (volumeTarget) {
-        if (typeof railway.resolveServiceVolume !== 'function') {
+        if (typeof volumeCleanup.resolveServiceVolume !== 'function') {
           return {
             success: false,
             message: `Refusing to destroy Railway database component ${component.externalId ?? component.id}`,
             error: 'Railway volume observation is unavailable, so the persistent-volume identity is unknown.',
           };
         }
-        const resolved = await railway.resolveServiceVolume(volumeTarget, recordedVolumeId);
+        const resolved = await volumeCleanup.resolveServiceVolume(volumeTarget, recordedVolumeId);
         if (!resolved.success) {
           return {
             success: false,
@@ -895,7 +900,7 @@ export function createRailwayDatabaseAdapter(params: {
         }
         volumeId = resolved.state === 'present' ? resolved.volumeId : undefined;
       }
-      if (volumeId && (!volumeTarget || typeof railway.deleteVolume !== 'function')) {
+      if (volumeId && (!volumeTarget || typeof volumeCleanup.deleteVolume !== 'function')) {
         return {
           success: false,
           message: `Refusing to destroy Railway database component ${component.externalId ?? component.id}`,
@@ -935,8 +940,8 @@ export function createRailwayDatabaseAdapter(params: {
             error: `service ${component.externalId}: ${deletedService.error ?? 'unknown error'}`,
           };
         }
-        if (volumeId && volumeTarget && typeof railway.deleteVolume === 'function') {
-          const deletedVolume = await railway.deleteVolume(volumeId, volumeTarget);
+        if (volumeId && volumeTarget && typeof volumeCleanup.deleteVolume === 'function') {
+          const deletedVolume = await volumeCleanup.deleteVolume(volumeId, volumeTarget);
           if (!deletedVolume.success) {
             return {
               success: false,

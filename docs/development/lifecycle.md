@@ -216,6 +216,13 @@ repair. Explicit fresh initialization remains confined to the eligibility and
 confirmation boundaries in [database provisioning recovery](../database-provision-recovery.md)
 and [initialization/bootstrap](../database-initialization-bootstrap.md).
 
+Railway can detach a datastore volume when its service is deleted. A reviewed
+PostgreSQL or Redis teardown can resume using the bound volume ID after verifying
+service absence, the original project, environment and mount, and an explicit
+null service ID. Check every project environment for other active instances
+before deleting that disk. Verify the project no longer lists the exact disk
+before reporting completion.
+
 Keep database issuer references intact and reconcile missing legacy identity
 metadata through the isolated reviewed repair, preserving every recorded field.
 Service filesystem mounts remain retain-only: omission preserves their data and

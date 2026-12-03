@@ -187,6 +187,14 @@ type RailwayDeploymentInstanceSelection =
   | { recognized: false }
   | { recognized: true; instance: RailwayDeploymentInstance | null };
 
+const projectResourceInventory = z.object({ project: z.object({
+  id: z.string(),
+  inventory: z.object({
+    edges: z.array(z.object({ node: z.object({ id: z.string().regex(/\S/) }) })),
+    pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
+  }),
+}) });
+
 export interface RailwayVolumeTarget {
   projectId: string;
   environmentId: string;
@@ -1815,6 +1823,23 @@ export class RailwayAdapter implements
     expectedVolumeId?: string,
     options: { singleServiceVolume?: boolean } = {}
   ): Promise<RailwayVolumeResolution> {
+    return this.resolveVolume(target, expectedVolumeId, options);
+  }
+
+  /** Only a bound datastore disk can be followed through service deletion. */
+  readonly datastoreVolumeCleanup = {
+    resolveServiceVolume: (target: RailwayVolumeTarget, volumeId?: string) =>
+      this.resolveVolume(target, volumeId, { datastoreTeardown: 'preflight' }),
+    deleteVolume: (volumeId: string, target: RailwayVolumeTarget) =>
+      this.deleteResolvedVolume(volumeId, () =>
+        this.resolveVolume(target, volumeId, { datastoreTeardown: 'service-absent' })),
+  };
+
+  private async resolveVolume(
+    target: RailwayVolumeTarget,
+    expectedVolumeId: string | undefined,
+    options: { singleServiceVolume?: boolean; datastoreTeardown?: 'preflight' | 'service-absent' }
+  ): Promise<RailwayVolumeResolution> {
     const invalidTargetField = (Object.entries(target) as Array<[
       keyof RailwayVolumeTarget,
       string,
@@ -1831,8 +1856,30 @@ export class RailwayAdapter implements
     }
 
     try {
+      if (options.datastoreTeardown) {
+        if (!expectedVolumeId) throw new Error('Datastore teardown requires the bound Railway volume id.');
+        // volumeDelete takes a project-global id. Inspect sibling environments
+        // before relying on the attachment (or absence) in the reviewed one.
+        const environments = await this.listProjectResourceIds(target.projectId, 'environments');
+        if (!environments.has(target.environmentId)) throw new Error('The reviewed Railway environment is missing from its project.');
+        for (const environmentId of environments) {
+          if (environmentId === target.environmentId) continue;
+          const siblings = await this.listEnvironmentVolumeInstances({ projectId: target.projectId, environmentId });
+          if (siblings.some(volume => volume.volumeId === expectedVolumeId && volume.deletedAt === null)) {
+            throw new Error(`Railway volume ${expectedVolumeId} also has an active instance in environment ${environmentId}.`);
+          }
+        }
+      }
       const volumes = await this.listEnvironmentVolumeInstances(target);
       const live = volumes.filter((volume) => volume.deletedAt === null);
+      const detached = options.datastoreTeardown && live.find(volume =>
+        volume.volumeId === expectedVolumeId && volume.serviceId === null && volume.mountPath === target.mountPath);
+      if (detached || options.datastoreTeardown === 'service-absent') {
+        const service = await this.serviceEnvironmentInstanceExists(target.serviceId, target.environmentId);
+        if (service.state !== 'absent') {
+          throw new Error(`Railway service ${target.serviceId} absence is unverified: ${service.state === 'unknown' ? service.error : 'service is present'}.`);
+        }
+      }
       if (options.singleServiceVolume) {
         const attached = live.filter((volume) => volume.serviceId === target.serviceId);
         if (attached.length > 1 || attached.some((volume) => volume.mountPath !== target.mountPath)) {
@@ -1843,7 +1890,7 @@ export class RailwayAdapter implements
       const targetMatches = live.filter((volume) => (
         volume.projectId === target.projectId
         && volume.environmentId === target.environmentId
-        && volume.serviceId === target.serviceId
+        && (volume.serviceId === target.serviceId || volume === detached)
         && volume.mountPath === target.mountPath
       ));
       if (targetMatches.length > 1) {
@@ -1878,7 +1925,13 @@ export class RailwayAdapter implements
       }
 
       const match = targetMatches[0];
-      if (!match) return { success: true, state: 'absent' };
+      if (!match) {
+        if (options.datastoreTeardown && expectedVolumeId
+          && (await this.listProjectResourceIds(target.projectId, 'volumes')).has(expectedVolumeId)) {
+          throw new Error(`Railway volume ${expectedVolumeId} still exists without the recorded attachment; deletion is unverified.`);
+        }
+        return { success: true, state: 'absent' };
+      }
       return {
         success: true,
         state: 'present',
@@ -1889,6 +1942,51 @@ export class RailwayAdapter implements
     } catch (error) {
       return { success: false, error: this.describeError(error) };
     }
+  }
+
+  private async listProjectResourceIds(projectId: string, collection: 'environments' | 'volumes'): Promise<Set<string>> {
+    if (!this.client) throw new Error('Not connected. Call connect() first.');
+    const query = collection === 'environments' ? gql`
+      query DatastoreVolumeEnvironments($projectId: String!, $after: String) {
+        project(id: $projectId) {
+          id
+          inventory: environments(first: 100, after: $after) {
+            edges { node { id } }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    ` : gql`
+      query DatastoreProjectVolumes($projectId: String!, $after: String) {
+        project(id: $projectId) {
+          id
+          inventory: volumes(first: 100, after: $after) {
+            edges { node { id } }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    `;
+    const ids = new Set<string>();
+    const cursors = new Set<string>();
+    let after: string | null = null;
+    for (let page = 0; page < 100; page++) {
+      const result: unknown = await this.client.request(query, { projectId, after });
+      const parsed = projectResourceInventory.safeParse(result);
+      if (!parsed.success || parsed.data.project.id !== projectId) {
+        throw new Error(`Railway returned an incomplete or mismatched project ${collection} inventory.`);
+      }
+      const { edges, pageInfo } = parsed.data.project.inventory;
+      for (const { node } of edges) {
+        if (ids.has(node.id)) throw new Error(`Railway returned a duplicate id in project ${collection}.`);
+        ids.add(node.id);
+      }
+      if (!pageInfo.hasNextPage) return ids;
+      if (!pageInfo.endCursor || cursors.has(pageInfo.endCursor)) break;
+      after = pageInfo.endCursor;
+      cursors.add(after);
+    }
+    throw new Error(`Railway project ${collection} pagination is incomplete.`);
   }
 
   private async listEnvironmentVolumeInstances(
@@ -2354,6 +2452,13 @@ export class RailwayAdapter implements
     volumeId: string,
     target: RailwayVolumeTarget
   ): Promise<{ success: boolean; error?: string; alreadyAbsent?: boolean }> {
+    return this.deleteResolvedVolume(volumeId, () => this.resolveServiceVolume(target, volumeId));
+  }
+
+  private async deleteResolvedVolume(
+    volumeId: string,
+    resolve: () => Promise<RailwayVolumeResolution>
+  ): Promise<{ success: boolean; error?: string; alreadyAbsent?: boolean }> {
     if (!this.client) {
       return { success: false, error: 'Not connected. Call connect() first.' };
     }
@@ -2361,7 +2466,7 @@ export class RailwayAdapter implements
       return { success: false, error: 'Railway volume id must be a non-empty string.' };
     }
 
-    const existing = await this.resolveServiceVolume(target, volumeId);
+    const existing = await resolve();
     if (!existing.success) {
       return {
         success: false,
@@ -2397,7 +2502,7 @@ export class RailwayAdapter implements
       }
     }
 
-    const verification = await this.waitUntilVolumeDeleted(volumeId, target);
+    const verification = await this.waitUntilVolumeDeleted(volumeId, resolve);
     if (verification.deleted) return { success: true };
     return {
       success: false,
@@ -2410,7 +2515,7 @@ export class RailwayAdapter implements
 
   private async waitUntilVolumeDeleted(
     volumeId: string,
-    target: RailwayVolumeTarget
+    resolve: () => Promise<RailwayVolumeResolution>
   ): Promise<DeletionVerification> {
     const configuredAttempts = Number(process.env.HYPERVIBE_RAILWAY_DELETE_ATTEMPTS ?? 40);
     const configuredDelayMs = Number(process.env.HYPERVIBE_RAILWAY_DELETE_DELAY_MS ?? 500);
@@ -2421,7 +2526,7 @@ export class RailwayAdapter implements
       ? configuredDelayMs
       : 500;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const resolution = await this.resolveServiceVolume(target, volumeId);
+      const resolution = await resolve();
       if (!resolution.success) {
         return { deleted: false, error: resolution.error };
       }
