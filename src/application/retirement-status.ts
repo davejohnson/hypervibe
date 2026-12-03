@@ -1,6 +1,6 @@
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { providerIdSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
@@ -9,6 +9,7 @@ import { parseEnvironmentMaintenanceBinding } from '../domain/services/environme
 import { publicEdgeStatus, verifyRoute } from './domain-handoff.js';
 import { verifiedFinalCopy } from './migration-cutover-readiness.js';
 import { configuredWebhookDestinations } from '../domain/services/webhook-readiness.service.js';
+import { parseStorageBindings } from '../domain/services/storage-plan.service.js';
 import { gcpDatabaseLocation } from './gcp-database-location.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 
@@ -116,6 +117,14 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   const copy = domain && migration?.finalCopy && handoff.success && migration.finalCopy.targetService === handoff.data.targetService
     ? verifiedFinalCopy(source, target, domain, handoff.data.targetService, migration.finalCopy.pauseFingerprint) : undefined;
   const buckets = Object.keys(old.storage ?? {}).filter(name => old.storage?.[name]?.purpose !== 'backup');
+  const storedBuckets = parseStorageBindings(source);
+  const archiveBuckets = [...new Set([...Object.keys(old.storage ?? {}), ...Object.keys(storedBuckets)])].flatMap(name => {
+    const declared = old.storage?.[name];
+    const recorded = storedBuckets[name];
+    if (declared?.purpose !== 'backup' && recorded?.purpose !== 'backup') return [];
+    return [{ name, ...(declared?.purpose === 'backup' && { declaredProvider: declared.provider }),
+      ...(recorded?.purpose === 'backup' && { recordedProvider: providerIdSchema.safeParse(recorded.provider).data ?? 'unknown' }) }];
+  });
   if (old.database && (!copy || !migration?.database?.match) || buckets.some(name => !copy || !migration?.storage?.some(item => item.name === name && item.match))) {
     unknown.push('Verify the final copy of each source database and application bucket.');
   }
@@ -126,6 +135,9 @@ export async function retirementStatus(ctx: CommandContext, project: Project, fr
   const retained = [...Object.keys(old.storage ?? {}), ...(old.database ? ['PostgreSQL'] : []), ...(old.cache ? ['cache'] : [])];
   return { from, to, decision: blockers.length ? 'keep_source' : unknown.length ? 'unverified' : 'review_external_dependencies',
     routing, workloads, callbacks, blockers, unknown, data: { declaredTargets, finalCopyAt: copy?.copiedAt ?? null,
+      ...(archiveBuckets.length > 0 && { sourceBackupArchives: { environment: from, buckets: archiveBuckets,
+        retention: 'The guided copy skips backup history. Disabling the source backup schedule stops future scheduled copies and keeps existing archives.',
+        verification: 'This report does not verify whether these buckets exist, what they contain or whether a backup can be restored. Confirm how you will access any history you need after retiring the source.' } }),
       targetDatabase: gcpDatabaseLocation(typeof target.platformBindings.projectId === 'string' ? target.platformBindings.projectId : '', engine), targetBuckets: engine?.storage ?? [], currentWriters: 'unverified' },
     remainingCosts: { amount: null, declaredSourceResources: retained, sourceServices: scoped?.services.map(s => s.name),
       guidance: 'Check Railway billing for retained services, volumes, buckets and shared resources before shutdown.' },

@@ -361,7 +361,12 @@ forwarding has not been run against live Cloudflare.
 Before shutting down Railway, run `hv_migrate retirementStatus=true` with the project,
 `from` and `to`. It reads the public route, source workload inventory and
 recorded copy, then lists callback, write, shared-resource and billing checks
-that still need evidence. A shutdown requires its own reviewed plan.
+that still need evidence. If the source configuration or saved storage records
+identify backup archives, the report lists their logical bucket names and
+providers under the source environment. The guided copy skips backup history.
+Disabling the source backup schedule preserves any existing archives. The
+report leaves bucket existence, contents and recovery points unverified.
+A shutdown requires its own reviewed plan.
 
 ### Resume the source
 

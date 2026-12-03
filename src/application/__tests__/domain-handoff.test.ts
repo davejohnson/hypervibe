@@ -236,6 +236,38 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(JSON.stringify(result.data)).not.toContain('/webhooks/sendgrid');
   });
 
+  it('locates source backup archives outside the guided copy, including history recorded only in bindings', async () => {
+    const f = fixture();
+    const store = new SpecStore();
+    const bucket = { provider: 'railway', type: 'bucket', region: 'sjc', injectInto: [] };
+    const archive = { ...bucket, purpose: 'backup' };
+    store.replace(f.params.project, { ...project, environments: {
+      production: { ...source, backups: { mode: 'disabled', reason: 'Stop creating new copies.' },
+        storage: { documents: bucket, receipts: archive, history: archive } },
+      next: { ...target, storage: { destination: { ...archive, provider: 'gcs', region: 'us-central1' } } },
+    } });
+    const recorded = { provider: 'railway', purpose: 'backup', externalId: 'private-native-bucket-id' };
+    f.ctx.repos.environments.updatePlatformBindings(f.sourceEnv.id, {
+      storage: { history: recorded, previous: { ...recorded, provider: 's3' } },
+    });
+    const before = store.get(f.params.project);
+    const storageAdapter = vi.spyOn(f.ctx.adapterFactory, 'getStorageAdapter');
+    const result = await f.report();
+    expect(result).toMatchObject({ ok: true, data: { data: { sourceBackupArchives: {
+      environment: 'production', buckets: [
+        { name: 'receipts', declaredProvider: 'railway' },
+        { name: 'history', declaredProvider: 'railway', recordedProvider: 'railway' },
+        { name: 'previous', recordedProvider: 's3' },
+      ],
+      retention: expect.stringMatching(/guided copy.*skips.*backup history.*[Dd]isabling.*schedule.*keeps.*existing archives/i),
+      verification: expect.stringMatching(/does not verify.*buckets exist.*contain.*restored/i),
+    } } } });
+    expect(JSON.stringify(result)).not.toContain(recorded.externalId);
+    expect(storageAdapter).not.toHaveBeenCalled();
+    expect(store.get(f.params.project)).toEqual(before);
+    expect(f.writes).toEqual([]);
+  });
+
   it('keeps the source for a configured SendGrid callback until its destination has moved', async () => {
     const f = await retirementAfterHandoff();
     const production = { hosting: source.hosting, services: source.services };
@@ -252,7 +284,9 @@ describe('retaining a live hostname when retiring its old hosting environment', 
   it('assesses retirement separately from forwarding, running workloads and external writers', async () => {
     const f = fixture();
     const report = f.report;
-    expect(await report()).toMatchObject({ ok: true, data: { decision: 'keep_source', routing: { owner: 'source' } } });
+    const initial = await report();
+    expect(initial).toMatchObject({ ok: true, data: { decision: 'keep_source', routing: { owner: 'source' } } });
+    expect(initial.data).not.toHaveProperty('data.sourceBackupArchives');
     expect(f.writes).toEqual([]);
     for (let i = 0; i < 4; i++) expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
     const priorWrites = [...f.writes];
