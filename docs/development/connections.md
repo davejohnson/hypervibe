@@ -225,6 +225,12 @@ secret.
 - Saved GitHub access never leaves Hypervibe. A deploy passes the repository address and revision only, never the
   access itself, which GitHub cancels at each renewal.
 
+When GitHub rejects a saved access token with HTTP 401 and `Bad credentials`
+during an ordinary API request, the matching connection shows failed verification.
+Replace the failed token in Connections. Hypervibe checks that the same credential
+is still saved before recording the failure. Browser sign-ins use the renewal flow
+above. [GitHub REST authentication](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api#failed-login-limit)
+
 Verified live on 2026-12-02 with `hypervibe-auth`: sign-in, renewal without a secret, an included repository,
 reading workflows, secret names and the billing usage report, and that GitHub rejects the previous access straight
 after a renewal. Not yet verified: writes, organization-owned repositories, and adding the package key to a

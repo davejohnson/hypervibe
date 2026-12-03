@@ -1,3 +1,4 @@
+import { RejectedGitHubToken } from './github-api-fetch.js';
 /**
  * This month's GitHub Actions usage for the account that owns a repository.
  *
@@ -90,7 +91,8 @@ export async function readGitHubActionsUsage(input: {
     return { state: 'reported', account, repository: `${owner}/${repo}`, currency: 'USD', through,
       accountTotals: round(accountTotals), repositoryTotals: round(repositoryTotals),
       projectedUsage: project(accountTotals.usage), projectedBillable: project(accountTotals.billable), projectionBasis: ACTIONS_USAGE_PROJECTION_BASIS };
-  } catch {
+  } catch (error) {
+    if (error instanceof RejectedGitHubToken) return unknown(error.message);
     return unknown('GitHub billing usage could not be read. Check the GitHub connection and try again.');
   }
 }
