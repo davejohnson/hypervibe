@@ -129,7 +129,7 @@
         "changeScope": "all",
         "commands": [
           "npm run typecheck",
-          "npm run test:fast -- --shard=1/2"
+          "npm run test:fast -- --shard=1/3"
         ],
         "failureArtifacts": []
       },
@@ -172,7 +172,7 @@
         },
         "changeScope": "all",
         "commands": [
-          "npm run test:fast -- --shard=2/2"
+          "npm run test:fast -- --shard=2/3"
         ],
         "failureArtifacts": []
       },
@@ -192,7 +192,47 @@
         },
         "changeScope": "all",
         "commands": [
-          "npm run test:heavy"
+          "npm run test:heavy:1"
+        ],
+        "failureArtifacts": []
+      },
+      "acceptance-3": {
+        "kind": "check",
+        "enabled": true,
+        "category": "test",
+        "triggers": {
+          "pullRequest": true,
+          "push": [
+            "main"
+          ],
+          "manual": true
+        },
+        "runtime": {
+          "kind": "node"
+        },
+        "changeScope": "all",
+        "commands": [
+          "npm run test:fast -- --shard=3/3"
+        ],
+        "failureArtifacts": []
+      },
+      "acceptance-heavy-2": {
+        "kind": "check",
+        "enabled": true,
+        "category": "test",
+        "triggers": {
+          "pullRequest": true,
+          "push": [
+            "main"
+          ],
+          "manual": true
+        },
+        "runtime": {
+          "kind": "node"
+        },
+        "changeScope": "all",
+        "commands": [
+          "npm run test:heavy:2"
         ],
         "failureArtifacts": []
       }
