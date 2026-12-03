@@ -52,7 +52,7 @@ export function workloadNameProblems(services: EnvironmentSpec['services'], targ
     for (const target of targets(name, service)) {
       const owner = owners.get(target);
       if (owner !== undefined && owner !== name) {
-        return [`Workloads "${owner}" and "${name}" both select ${target}. Rename one in hv_spec before planning again. Keep the name of any workload already deployed.`];
+        return [`Workloads "${owner}" and "${name}" would use the same ${target}. Rename one before applying. If one is already deployed, keep its name.`];
       }
       owners.set(target, name);
     }

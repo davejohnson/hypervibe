@@ -1,4 +1,3 @@
-import { workloadNameProblems } from '../domain/services/resource-names.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
 import { cloudDomainRemovalPending } from './cloud-domain.js';
@@ -7,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
+import { workloadNameProblems } from '../domain/services/resource-names.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
@@ -318,20 +318,6 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
   prefix = awsPrefix(spec.project, environmentName)): string[] {
   const environment = spec.environments[environmentName]!;
   const problems: string[] = [...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName)];
-  problems.push(...workloadNameProblems(environment.services, (name, service) => {
-    const key = awsKey(name);
-    const native = awsResourceName(prefix, name);
-    if ((service.workloadKind ?? 'web') === 'web' && service.public !== false) {
-      return [`aws_ecs_express_gateway_service.${key}`, `ECS service "${native}"`];
-    }
-    const targets = [`aws_ecs_task_definition.${key}`, `ECS task family "${native}"`];
-    const schedule = (suffix: string) => [`aws_scheduler_schedule.${key}${suffix.replaceAll('-', '_')}`, `AWS schedule "${native}${suffix}"`];
-    if (service.workloadKind === 'cron') return [...targets, ...schedule('')];
-    targets.push(`ECS service "${native}"`);
-    if (service.onDemand) targets.push(...schedule('-waker'));
-    if (service.onDemand?.nextWorkAtQuery) targets.push(...schedule('-waker-next'));
-    return targets;
-  }));
   if (!environment.database && previous && (previous.databasePlacement || previous.sharedDatabase || previous.databaseLoginAt || previous.database)) {
     const placement = boundDatabasePlacement('aws', previous) === 'app' ? 'shared' : 'dedicated';
     problems.push(`This environment still owns a database on its ${placement} Aurora cluster. Restore the database declaration to preserve it. To retire the environment, review hv_plan with scope="teardown" including its database removal action.`);
@@ -345,6 +331,20 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     const domain = awsDomainIntent(routeEnvironment(environment, route.domain));
     if ('blocked' in domain) problems.push(domain.blocked);
   }
+  problems.push(...workloadNameProblems(environment.services, (name, service) => {
+    const key = awsKey(name);
+    const native = awsResourceName(prefix, name);
+    if ((service.workloadKind ?? 'web') === 'web' && service.public !== false) {
+      return [`AWS web service definition for "${key}"`, `ECS service "${native}"`];
+    }
+    const targets = [`AWS task definition for "${key}"`, `ECS task family "${native}"`];
+    const schedule = (suffix: string) => [`AWS schedule definition for "${key}${suffix.replaceAll('-', '_')}"`, `AWS schedule "${native}${suffix}"`];
+    if (service.workloadKind === 'cron') return [...targets, ...schedule('')];
+    targets.push(`ECS service "${native}"`);
+    if (service.onDemand) targets.push(...schedule('-waker'));
+    if (service.onDemand?.nextWorkAtQuery) targets.push(...schedule('-waker-next'));
+    return targets;
+  }));
   for (const [name, service] of Object.entries(environment.services)) {
     if (environment.database && service.onDemand && !service.onDemand.nextWorkAtQuery) {
       problems.push(`Add onDemand.nextWorkAtQuery to ${name} so AWS can wake the worker when its next job is due. Use one SELECT returning the earliest time queued work becomes due.`);

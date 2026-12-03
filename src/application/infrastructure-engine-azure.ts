@@ -1,4 +1,3 @@
-import { workloadNameProblems } from '../domain/services/resource-names.js';
 import { cloudDomainProblem } from './cloud-domain.js';
 import { applyAzureDomain, azureDomainBindings, planAzureDomain, type AzureDomainBinding, type AzureDomainReview } from './azure-domain.js';
 import type { CloudDomainObservation } from './cloud-domain.js';
@@ -6,6 +5,7 @@ export { observeAzureEngineDomain } from './azure-domain.js';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
+import { workloadNameProblems } from '../domain/services/resource-names.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
@@ -713,11 +713,11 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const prefix = azurePrefix(project.name, environmentName, legacy);
   const namedIdentities = new Set(Object.values(azureSecretServices(spec, environmentName)).flat());
   problems.push(...workloadNameProblems(environmentSpec.services, (name, service) => {
-    const resource = service.workloadKind === 'cron' ? 'azurerm_container_app_job' : 'azurerm_container_app';
+    const resource = service.workloadKind === 'cron' ? 'Azure Container Apps job' : 'Azure Container App';
     const key = azureKey(name);
     const native = azureResourceName(prefix, name, legacy);
-    const targets = [`${resource}.${key}`, `${resource} "${native}"`];
-    if (namedIdentities.has(name)) targets.push(`azurerm_user_assigned_identity.app_${key}`, `Azure identity "${native}-id"`);
+    const targets = [`${resource} definition for "${key}"`, `${resource} "${native}"`];
+    if (namedIdentities.has(name)) targets.push(`Azure identity definition for "${key}"`, `Azure identity "${native}-id"`);
     return targets;
   }));
   if (problems.length) return { blocked: problems };
