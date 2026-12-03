@@ -1,3 +1,4 @@
+import { CI_ROLLBACK_NOTE } from '../plan/plan-notes.js';
 import { releaseSource, rollbackArtifactsForAttempt, rollbackHistory } from './github-release-source.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
@@ -24,8 +25,7 @@ const FULL_SHA = /^[0-9a-f]{40}$/i;
 
 type WorkflowRun = Awaited<ReturnType<GitHubAdapter['listWorkflowRuns']>>['workflow_runs'][number];
 
-export const CI_ROLLBACK_NOTE =
-  'Managed CI rollback restores application code from a previously verified exact Git SHA. It does not reverse database migrations or provider-side manual configuration; startup and release-command migrations must remain backward-compatible.';
+export { CI_ROLLBACK_NOTE } from '../plan/plan-notes.js';
 
 export type CiRollbackFailureReason =
   | 'already_current'

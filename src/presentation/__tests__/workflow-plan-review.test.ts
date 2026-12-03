@@ -26,8 +26,8 @@ const secret = (name: string, type: string, dependsOn: string[]) => ({
   metadata: { operation: 'githubDelegatedSecretSync', targetScope: 'repository' }, dependsOn,
 });
 
-function pages(actions: unknown[], scope: string) {
-  const report = makePlanReport({ planId: 'saved-plan', project: 'care', environment: 'repository', scope, actions });
+function pages(actions: unknown[], scope: string, warnings: string[] = []) {
+  const report = makePlanReport({ planId: 'saved-plan', project: 'care', environment: 'repository', scope, actions, warnings });
   const local = reviewDetail({ id: report.planId, kind: 'plan', title: 'Repository plan', project: 'care', report,
     details: [], aliases: [], status: 'Awaiting approval', approval: { digest: 'a'.repeat(64) } },
   '/v/local/', '/v/local/r/saved-plan', [], 'test-csrf');
@@ -73,7 +73,51 @@ describe('reviewing a workflow pull request', () => {
 
   it('describes unverified repository changes as a proposal', () => {
     const { standalone } = pages([{ ...publication, verified: false }], 'repository');
-    expect(text(standalone)).toContain('Hypervibe proposes opening or updating a pull request');
+    expect(text(standalone)).toContain('The pull request will pin workflow dependencies');
+  });
+
+  it('explains a comments-only workflow change without a caution', () => {
+    const file = '.github/workflows/tests.yml';
+    const diff = [reviewGitHubFile(file, oldAction, oldAction + '# Explain the test step.\n')];
+    const { local, standalone } = pages([{...publication, diff}], 'repository');
+    for (const html of [local, standalone]) {
+      expect(text(html)).toContain('Only comments or formatting will change. The workflow will run exactly as it does today.');
+      expect(html).not.toContain('class="notice warning"');
+    }
+  });
+
+  it('keeps the decision short and opens current repository files separately from the approval', () => {
+    const file = '.github/workflows/hypervibe-deploy.yml';
+    const created = '.github/workflows/new.yml';
+    const action = {...publication, diff: [reviewGitHubFile(file, oldAction, newAction), reviewGitHubFile(created, null, newAction)]};
+    const warnings = [`Publication requires ownership of ${file}. Review the existing file before adopting it into the managed repository manifest.`];
+    const { local, standalone } = pages([action], 'repository', warnings);
+    for (const html of [local, standalone]) {
+      const section = html.split('aria-label="Proposed repository changes"')[1]!.split('</section>')[0]!;
+      expect(section.split('<details>')[0]).toContain('pin workflow dependencies to specific versions and add 1 file');
+      expect(section.split('<details>')[0]).not.toMatch(/\.github\/|revision [0-9a-f]|<li>/);
+      expect(section).toContain('<details><summary>Review 2 files</summary>');
+      expect(section).toContain(`href="https://github.com/example/care/blob/HEAD/${file}" target="_blank" rel="noopener noreferrer"`);
+      expect(section).not.toContain('/blob/HEAD/' + created);
+      expect(section).toContain('New file');
+      expect(text(html)).toContain('Hypervibe doesn’t manage');
+      expect(text(html)).not.toMatch(/ask your agent|custom changes will be preserved/i);
+      expect(html).not.toContain('adopting it into the managed repository manifest');
+    }
+    expect(local).not.toContain('class="review-columns"');
+    const invalid = pages([{ ...action, resource: {...action.resource, name: '../other'} }], 'repository', warnings);
+    expect(invalid.local).not.toContain('href="https://github.com/');
+  });
+
+  it('gives a decision for known warnings and keeps unfamiliar warnings visible with a next step', () => {
+    const saved = 'Something unexpected was reported about access.';
+    const { local } = pages([publication], 'repository', [
+      'Observation was partial; some diffs may be incomplete.', saved,
+    ]);
+    const before = text(local.slice(0, local.indexOf('id="approval"')));
+    expect(before).toContain('Some changes may be missing');
+    expect(before).toContain(saved);
+    expect(before).not.toMatch(/ask your agent|if you are unsure/i);
   });
 
   it('shows generated repository paths and withholds malformed file labels', () => {
