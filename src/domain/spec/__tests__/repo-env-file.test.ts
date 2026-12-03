@@ -252,6 +252,48 @@ describe('repo local env file', () => {
     }
   });
 
+  it('writes no fill-in slots for a cloud environment, clears its old ones and keeps Railway slots and saved values', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-cloud-env-slot-'));
+    initRepo(root);
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:tests/cloud-env-slot.git'], { cwd: root });
+    vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+    const owner = (environments: string[]) => ({ principal: 'owner', environments, required: true });
+    const spec = projectSpecSchema.parse({
+      version: 1,
+      project: 'cloud-env-slot',
+      environments: {
+        production: { hosting: { provider: 'cloudrun' }, services: { web: {} }, envVars: { CLOUD_SETTING: 'on' } },
+        preview: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+        staging: { hosting: { provider: 'railway' }, services: { web: {} } },
+      },
+      secrets: {
+        CLOUD_ONLY: owner(['production']),
+        SHARED: owner(['production', 'staging']),
+        CLOUD_GENERATED: { ownership: 'hypervibe', generator: 'random-base64url-32-v1', environments: ['production'] },
+      },
+    });
+    const slot = '# Hypervibe: Required delegated secret for production runtime; add the value locally, then pass this key to hv_plan through secretRefs.';
+    writeFileSync(path.join(root, '.env.production'), `${slot}\nCLOUD_ONLY=\n\n${slot}\nSHARED=saved-value\n`);
+    writeFileSync(path.join(root, '.env.preview'), `${slot}\nCLOUD_ONLY=\n`);
+
+    try {
+      expect(specLocalEnvRequirements(spec).map((entry) => entry.key)).toEqual(['SHARED']);
+      expect(specLocalEnvRequirements(spec, 'production')).toEqual([]);
+      expect(specLocalEnvRequirements(spec, 'staging').map((entry) => entry.key)).toContain('SHARED');
+
+      writeRepoSpecFile(spec, root);
+
+      expect(readFileSync(path.join(root, '.env.production'), 'utf8')).toBe(`${slot}\nSHARED=saved-value\n`);
+      expect(existsSync(path.join(root, '.env.preview'))).toBe(false);
+      expect(readFileSync(path.join(root, '.env.staging'), 'utf8')).toContain('\nSHARED=\n');
+      expect(readFileSync(path.join(root, '.env'), 'utf8')).not.toContain('CLOUD_');
+      expect(isIgnored(root, '.env.production')).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('documents Hypervibe-owned keys with no values or requests for user input', () => {
     const spec = projectSpecSchema.parse({
       version: 1,
@@ -298,7 +340,7 @@ describe('repo local env file', () => {
     }
   });
 
-  it.each(['railway', 'cloudrun', 'ecs', 'azure-container-apps'])(
+  it.each(['railway', 'ecs', 'azure-container-apps'])(
     'prepares value-free runtime documentation in every environment on %s without adopting production values', (provider) => {
       const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-runtime-docs-'));
       initRepo(root);

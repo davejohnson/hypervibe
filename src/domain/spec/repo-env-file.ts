@@ -4,6 +4,7 @@ import { spawnSync } from 'child_process';
 import type { ProjectSpec } from './spec.schema.js';
 import { githubActionsCanonicalEnvironment } from './devops-selection.js';
 import { environmentVariableCoverage } from '../services/environment-variable-coverage.service.js';
+import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 
 export interface LocalEnvRequirement {
   key: string;
@@ -377,11 +378,19 @@ export function specLocalEnvRequirements(
   selectedEnvironmentName?: string
 ): LocalEnvRequirement[] {
   const requirements: LocalEnvRequirement[] = [];
+  // Google Cloud, AWS and Azure collect outside keys on a local page and keep
+  // them in the cloud's secret store, so those environments get no fill-in
+  // slots. Railway still reads its values from these files.
+  const readsLocalFiles = (name: string): boolean => !isEngineManaged(spec.environments[name]);
+  if (selectedEnvironmentName && !readsLocalFiles(selectedEnvironmentName)) return requirements;
   const canonicalActionsEnvironment = selectedEnvironmentName
     ? githubActionsCanonicalEnvironment(spec)
     : undefined;
 
   for (const [key, secret] of Object.entries(spec.secrets)) {
+    const actionsSecret = secret.ownership !== 'hypervibe'
+      && Boolean(secret.githubActions?.repository || secret.githubActions?.environments?.length);
+    if (!actionsSecret && secret.environments.length > 0 && !secret.environments.some(readsLocalFiles)) continue;
     if (secret.ownership === 'hypervibe') {
       if (selectedEnvironmentName && !secret.environments.includes(selectedEnvironmentName)) continue;
       const destinations = joinDestinations(selectedEnvironmentName ? [selectedEnvironmentName] : secret.environments);
@@ -422,6 +431,7 @@ export function specLocalEnvRequirements(
   const ordinaryDestinations = new Map<string, string[]>();
   for (const [name, environment] of Object.entries(spec.environments)) {
     if (selectedEnvironmentName && name !== selectedEnvironmentName) continue;
+    if (!readsLocalFiles(name)) continue;
     for (const key of Object.keys(environment.envVars)) {
       ordinaryDestinations.set(key, [...(ordinaryDestinations.get(key) ?? []), name]);
     }
@@ -485,18 +495,21 @@ export function ensureRepoLocalEnv(
 export function ensureRepoEnvironmentLocalEnv(
   root: string,
   environmentName: string,
-  requirements: LocalEnvRequirement[]
+  requirements: LocalEnvRequirement[],
+  /** `fillInFile: false` for an environment that does not read this file: none is created, and one left with nothing in it is removed. */
+  options: { fillInFile?: boolean } = {}
 ): RepoEnvFileWrite {
   const fileName = `.env.${environmentName}`;
   const gitignore = ensureRepoEnvFilesIgnored(root, ['.env', fileName]);
   const filePath = path.join(root, fileName);
-  const write = ensureCommentedEnvFile(filePath, requirements, {
-    activateEmptyCommentedAssignments: true,
-    createMode: 0o600,
-  });
-  if (!regularFileExists(filePath)) {
+  const fillIn = options.fillInFile !== false;
+  const write = fillIn || regularFileExists(filePath)
+    ? ensureCommentedEnvFile(filePath, requirements, { activateEmptyCommentedAssignments: true, createMode: 0o600 })
+    : { path: filePath, addedKeys: [], commentedKeys: [] };
+  if (fillIn && !regularFileExists(filePath)) {
     writeFileSync(filePath, '', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   }
+  if (!fillIn && regularFileExists(filePath) && readFileSync(filePath, 'utf8').trim() === '') rmSync(filePath);
   return {
     ...write,
     gitignorePath: gitignore.path,
