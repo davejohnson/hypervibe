@@ -17,6 +17,9 @@ const report = (actions: PlanReportAction[], extra: Partial<PlanReport> = {}): P
   planId: 'saved-id', project: 'Example', scope: 'Project setup', blocked: [], warnings: [], actions, ...extra,
 });
 
+/** Enough further actions that the report shows its map and filters, which a plan of three or fewer leaves out. */
+const filler = ['one', 'two', 'three'].map(name => action('filler:' + name, 'filler ' + name, { type: 'update' }));
+
 /** How many action rows of one type the page lists. */
 const rowsOf = (html: string, type: string) => (html.match(new RegExp(`class="action-row" data-action="[^"]*" data-type="${type}"`, 'g')) ?? []).length;
 
@@ -36,7 +39,7 @@ describe('standalone infrastructure plan report', () => {
     const key = 'hv-example-api-key';
     const stored = action('secret-container:' + key, key, { kind: 'secret', type: 'noop' });
     const grant = action('secret-runtime-access:' + key, key, { kind: 'secret', requiresConfirm: true });
-    const html = renderPlanReportHtml(report([stored, grant]));
+    const html = renderPlanReportHtml(report([stored, grant, ...filler]));
     expect(rowsOf(html, 'create')).toBe(0);
     expect(rowsOf(html, 'grant')).toBe(1);
     expect(html).toContain('<option value="grant">Grant access</option>');
@@ -58,7 +61,7 @@ describe('standalone infrastructure plan report', () => {
   it.each(['azure', 'aws'])('distinguishes the bundled %s app identity from a service named runtime', provider => {
     const appIdentity = action('identity:runtime', 'runtime', { kind: 'service', provider });
     const service = action('service:runtime', 'runtime', { kind: 'service', provider });
-    const html = renderPlanReportHtml(report([appIdentity, service]));
+    const html = renderPlanReportHtml(report([appIdentity, service, ...filler]));
     expect(html).toContain('<span class="node-title">App identity and permissions</span>');
     expect(html).toContain('<span class="node-title">runtime</span>');
     expect(html).toContain('<span class="action-name">Create the account the app runs as</span>');
@@ -205,7 +208,7 @@ describe('standalone infrastructure plan report', () => {
     const map = buildReportMap([worker, web, db]);
     expect(map.groups).toHaveLength(3);
     expect(map.edges).toEqual([{ from: 1, to: 0 }, { from: 2, to: 1 }]);
-    const html = renderPlanReportHtml(report([worker, web, db]));
+    const html = renderPlanReportHtml(report([worker, web, db, ...filler]));
     expect(html).toContain('<span class="node-title">worker</span>');
     expect(html.indexOf('<span class="action-name">Create the “worker” app service</span>')).toBeLessThan(html.indexOf('<span class="action-name">Create the “web” app service</span>'));
   });
