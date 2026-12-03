@@ -45,6 +45,7 @@ removal in a live cloud account remain unverified.
 | Capability | GCP | AWS | Azure |
 | --- | --- | --- | --- |
 | Manage existing infrastructure from a teammate’s clone | Project state in Cloud Storage, personal Google sign-in | Project state in S3, personal AWS sign-in | Project state in Blob Storage, individually issued Azure credentials |
+| Record of an address moved from another host, from a teammate’s clone | Shared in the project state bucket; fake-store tests only, not yet run against live Cloud Storage or Cloudflare | kept on one computer | kept on one computer |
 | Web services | yes | yes: always-on containers with an HTTPS address; built 2026-11-17, not yet run live | yes |
 | Background workers, on-demand workers | yes | yes | yes |
 | Pause one fixed-size worker (`workerPaused`) | yes, Cloud Run worker pool manual count | yes, ECS service desired count. Offline plan and CI release coverage | blocked ([#791](https://github.com/davejohnson/hypervibe/issues/791)) |
