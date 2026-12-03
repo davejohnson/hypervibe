@@ -587,6 +587,11 @@ engine provisions a temporary identity to copy a private database or files.
 1. `hv_spec` with `environments.<env>.hosting = { provider: "cloudrun" }`.
 2. `hv_connections action="bootstrap"`: preview, choose a billing account, confirm.
    Hypervibe creates the project, deployment and runtime identities and connections.
+   If Google creates the project but refuses its billing account, preview the
+   same project with another open account. Hypervibe verifies that the project
+   is still unbilled and offers to repair its local setup record if needed. If a retry
+   with the first account also fails, you can still choose another account.
+   Review and approve the billing plan for the account you want to use.
 3. `hv_plan scope="infrastructure"` → `hv_apply` (with confirmations for billable or
    destructive actions). Hypervibe generates its secrets into Secret Manager;
    OpenTofu creates the services from a placeholder image (`cloudrun/container/hello`, pinned).
