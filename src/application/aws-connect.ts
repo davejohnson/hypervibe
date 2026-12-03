@@ -8,7 +8,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAws, type AwsSignInSession } from './aws-sign-in.js';
-import { reviewChatSetup } from '../adapters/storage/review-authorization.js';
+import { browserAccessPreview, reviewChatSetup, runReviewedAccess } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
 import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
@@ -30,6 +30,11 @@ export type AwsConnectResult =
   | { status: 'failed'; message: string }
   | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
+
+function accessDisplay(plan: AwsSetupPlan, visible: AwsSetupChange[]) {
+  return { target: 'AWS account ' + plan.accountId, region: plan.region,
+    permissions: [awsCertificateAccessReview(plan.customDomains), ...visible.map(change => change.change)] };
+}
 
 /**
  * One-time AWS setup for a project: sign in once, preview the exact access
@@ -65,15 +70,17 @@ export async function connectAws(params: {
     review: async (session) => {
       const plan = await planFor(session);
       const pending = plan.changes.filter((change) => change.state !== 'ok');
+      const visible = pending.length ? pending : plan.changes;
+      const reviewId = browserAccessPreview(params.project, 'aws', accessDisplay(plan, visible));
       return {
         // The person knows their app, not AWS region codes: the app leads, the region is a small aside.
         titleHtml: `Set up Hypervibe for ${escapeHtml(params.project.name)}`,
         leadHtml: `Hypervibe creates its own limited access in AWS account ${escapeHtml(plan.accountId)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(awsCertificateAccessReview(plan.customDomains))} `
           + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(region)}</span>`,
-        items: (pending.length ? pending : plan.changes).map((change) => escapeHtml(change.change)),
+        items: visible.map((change) => escapeHtml(change.change)),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
-          finished = await finishSetup(params.project, session, plan, repo);
+          finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan, repo));
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -82,8 +89,8 @@ export async function connectAws(params: {
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
   const plan = await planFor(signedIn.session);
-  const approval = reviewChatSetup(params.project, 'aws', plan, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
-  if (approval.approved) return finishSetup(params.project, signedIn.session, plan, repo);
+  const approval = reviewChatSetup(params.project, 'aws', plan, accessDisplay(plan, plan.changes), params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
+  if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan, repo));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: plan.accountId, region, signedInAs: plan.signedInAs,
     changes: plan.changes.map(({ id, change, state }) => ({ id, change, state })),

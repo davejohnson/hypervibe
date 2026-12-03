@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import { getDataDir } from './paths.js';
 import { HYPERVIBE_VERSION } from '../../version.js';
 import type { Project } from '../../domain/entities/project.entity.js';
+import type { ReviewArtifact } from './local-review-files.js';
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -65,6 +66,10 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
       CREATE TABLE IF NOT EXISTS chat_setup_previews (
         projectId TEXT NOT NULL, provider TEXT NOT NULL, previewId TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (projectId, provider)
       );
+      CREATE TABLE IF NOT EXISTS access_reviews (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, project TEXT NOT NULL, target TEXT NOT NULL, region TEXT NOT NULL,
+        permissions TEXT NOT NULL, createdAt TEXT NOT NULL, stage TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS setup_history (
         projectId TEXT NOT NULL, targetId TEXT NOT NULL, planId TEXT NOT NULL, digest TEXT NOT NULL,
         status TEXT NOT NULL, updatedAt TEXT NOT NULL, PRIMARY KEY (projectId, targetId, planId, digest)
@@ -84,12 +89,80 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
   return db;
 }
 
+/** Only the text shown in the access review belongs in history. Sessions and native setup plans can contain credentials. */
+export interface AccessReviewDisplay { target: string; region: string; permissions: string[] }
+type AccessProvider = 'aws' | 'azure';
+
+// The public history link must not reveal the ID used to confirm a still-pending chat preview.
+function accessHistoryId(id: string) { return 'access-' + setupDataDigest(['access-history', id]); }
+
+function saveAccessPreview(db: Database.Database, id: string, project: Project, provider: AccessProvider, display: AccessReviewDisplay) {
+  db.prepare(`INSERT OR IGNORE INTO access_reviews (id,provider,project,target,region,permissions,createdAt,stage)
+    VALUES (?,?,?,?,?,?,?,'preview')`).run(accessHistoryId(id), provider, project.name, display.target, display.region, JSON.stringify(display.permissions), new Date().toISOString());
+}
+
+export function browserAccessPreview(project: Project, provider: AccessProvider, display: AccessReviewDisplay): string {
+  const db = journal(getDataDir(), true)!;
+  try {
+    const id = randomUUID();
+    saveAccessPreview(db, id, project, provider, display);
+    return id;
+  } finally { db.close(); }
+}
+
+function recordAccessStage(id: string, stage: 'approved' | 'completed' | 'failed') {
+  const db = journal(getDataDir(), true)!;
+  try {
+    const saved = db.prepare('UPDATE access_reviews SET stage=? WHERE id=? AND stage=?')
+      .run(stage, accessHistoryId(id), stage === 'approved' ? 'preview' : 'approved');
+    if (!saved.changes) throw new Error('The saved access review could not record the setup status.');
+  } finally { db.close(); }
+}
+
+/** Called only after browser or chat authorization. An interrupted setup keeps its approval without inventing an outcome. */
+export async function runReviewedAccess<T extends { status: string; message: string }>(via: 'browser' | 'chat', id: string, apply: () => Promise<T>): Promise<T> {
+  // Chat records approval atomically when it consumes the submitted preview.
+  if (via === 'browser') recordAccessStage(id, 'approved');
+  let result: T;
+  try { result = await apply(); }
+  catch (error) {
+    try { recordAccessStage(id, 'failed'); } catch { /* Preserve the original setup failure. */ }
+    throw error;
+  }
+  try { recordAccessStage(id, result.status === 'connected' ? 'completed' : 'failed'); }
+  catch { return { ...result, message: result.message + ' Saved reviews could not record this outcome.' }; }
+  return result;
+}
+
+export function savedAccessReviews(dataDir: string, wanted?: string): ReviewArtifact[] {
+  if (wanted && !wanted.startsWith('access-')) return [];
+  const db = journal(dataDir, false);
+  try {
+    if (!db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='access_reviews'").get()) return [];
+    const rows = db.prepare("SELECT * FROM access_reviews WHERE provider IN ('aws','azure') AND stage IN ('preview','approved','completed','failed') AND json_valid(permissions) AND json_type(permissions)='array'" +
+      (wanted ? ' AND id=?' : '')).all(...(wanted ? [wanted] : [])) as {
+      id: string; provider: AccessProvider; project: string; target: string; region: string; permissions: string; createdAt: string;
+      stage: 'preview' | 'approved' | 'completed' | 'failed';
+    }[];
+    const labels = { preview: 'Preview', approved: 'Approved · No completion recorded', completed: 'Setup completed', failed: 'Setup failed' };
+    return rows.flatMap(row => {
+      const permissions: unknown[] = JSON.parse(row.permissions);
+      if (!permissions.every((value): value is string => typeof value === 'string')) return [];
+      return [{ id: row.id, kind: 'access', title: (row.provider === 'aws' ? 'AWS' : 'Azure') + ' access setup',
+        project: row.project, accessScope: row.target + ' · ' + row.region, createdAt: row.createdAt, aliases: [], status: labels[row.stage],
+        ...(row.stage === 'completed' || row.stage === 'failed' ? { previouslyApproved: true as const } : {}),
+        details: permissions.length ? permissions : ['The review listed no permission changes.'],
+      }];
+    });
+  } finally { db?.close(); }
+}
+
 /**
  * Only the current preview can be approved. A different plan replaces it, and a
  * matching approval consumes it in the same transaction before provider setup starts.
  */
-export function reviewChatSetup(project: Project, provider: 'aws' | 'azure', plan: unknown, submittedId?: string):
-  { approved: true } | { approved: false; setupPreviewId: string } {
+export function reviewChatSetup(project: Project, provider: AccessProvider, plan: unknown, display: AccessReviewDisplay, submittedId?: string):
+  { approved: boolean; setupPreviewId: string } {
   const digest = setupDataDigest({ version: HYPERVIBE_VERSION, projectName: project.name, plan });
   const db = journal(getDataDir(), true)!;
   try {
@@ -97,11 +170,15 @@ export function reviewChatSetup(project: Project, provider: 'aws' | 'azure', pla
       const saved = db.prepare('SELECT previewId, digest FROM chat_setup_previews WHERE projectId=? AND provider=?')
         .get(project.id, provider) as { previewId: string; digest: string } | undefined;
       if (saved?.digest === digest) {
+        // A preview from before history was added can still be confirmed under its original authorization.
+        saveAccessPreview(db, saved.previewId, project, provider, display);
         if (submittedId !== saved.previewId) return { approved: false as const, setupPreviewId: saved.previewId };
         db.prepare('DELETE FROM chat_setup_previews WHERE projectId=? AND provider=?').run(project.id, provider);
-        return { approved: true as const };
+        db.prepare("UPDATE access_reviews SET stage='approved' WHERE id=? AND stage='preview'").run(accessHistoryId(saved.previewId));
+        return { approved: true, setupPreviewId: saved.previewId };
       }
       const setupPreviewId = randomUUID();
+      saveAccessPreview(db, setupPreviewId, project, provider, display);
       db.prepare('INSERT OR REPLACE INTO chat_setup_previews(projectId, provider, previewId, digest) VALUES (?, ?, ?, ?)')
         .run(project.id, provider, setupPreviewId, digest);
       return { approved: false as const, setupPreviewId };

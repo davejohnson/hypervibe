@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
@@ -14,6 +15,9 @@ import * as azureLogin from '../azure-sign-in.js';
 import * as awsSetup from '../../adapters/providers/aws/aws-setup.client.js';
 import * as azureSetup from '../../adapters/providers/azure/azure-setup.client.js';
 import * as connections from '../../domain/services/connection-ops.service.js';
+import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
+import { reviewDetail, reviewIndex } from '../../presentation/local-review.js';
+import type { BrowserSignInReview } from '../browser-sign-in.js';
 import { cloudEngineForConnection } from '../cloud-engines.js';
 import { CommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
@@ -41,7 +45,7 @@ describe('guided connection through the engine registry', () => {
     return { project, commands };
   }
 
-  it.each(['aws', 'azure'] as const)('requires fresh chat approval when %s permissions change within the same target', async provider => {
+  function accessFixture(provider: 'aws' | 'azure') {
     const { commands, project } = fixture();
     const accountId = '123456789012', subscriptionId = '22222222-2222-4222-8222-222222222222';
     const tenantId = '11111111-1111-4111-8111-111111111111';
@@ -50,23 +54,32 @@ describe('guided connection through the engine registry', () => {
       retiringRoles: [], changes: [change], ready: false };
     const azurePlan = { tenantId, subscriptionId, subscriptionName: 'Example', location: 'westus2', signedInAs: 'operator',
       resourceGroup: 'app', appName: 'deploy', vaultName: 'vault', environments: [], changes: [change], ready: false };
-    vi.spyOn(awsLogin, 'signInToAws').mockResolvedValue({ status: 'signed_in', session: { accountId } } as never);
-    vi.spyOn(azureLogin, 'signInToAzure').mockResolvedValue({ status: 'signed_in', session: { tenantId } } as never);
+    const awsSignIn = vi.spyOn(awsLogin, 'signInToAws').mockResolvedValue({ status: 'signed_in', session: { accountId } } as never);
+    const azureSignIn = vi.spyOn(azureLogin, 'signInToAzure').mockResolvedValue({ status: 'signed_in', session: { tenantId } } as never);
     vi.spyOn(awsSetup, 'planAwsSetup').mockResolvedValue(awsPlan);
     vi.spyOn(azureSetup, 'listAzureSubscriptions').mockResolvedValue({ subscriptions: [{ subscriptionId, tenantId, displayName: 'Example' }], unreachable: [] });
     vi.spyOn(azureSetup, 'planAzureSetup').mockResolvedValue(azurePlan);
-    const awsApply = vi.spyOn(awsSetup, 'applyAwsSetup').mockResolvedValue({ roleArn: 'deploy', key: { accessKeyId: 'local', secretAccessKey: 'fixture' } });
+    const awsApply = vi.spyOn(awsSetup, 'applyAwsSetup').mockResolvedValue({ roleArn: 'deploy', key: { accessKeyId: 'local', secretAccessKey: 'synthetic-credential-canary' } });
     const azureApply = vi.spyOn(azureSetup, 'applyAzureSetup').mockResolvedValue({ resourceGroup: 'app', clientId: 'deploy', servicePrincipalId: 'principal',
-      secret: { value: 'fixture', expiresAt: '2030-01-01T00:00:00Z' } });
+      secret: { value: 'synthetic-credential-canary', expiresAt: '2030-01-01T00:00:00Z' } });
     vi.spyOn(connections, 'saveConnection').mockResolvedValue({ success: true } as never);
     vi.spyOn(connections, 'verifyConnection').mockResolvedValue({ kind: 'verified' } as never);
 
     const run = (input: Record<string, unknown> = {}) => commands.execute('hv_connections', { action: 'connect', provider, project: project.name, ...input });
     const target = provider === 'aws' ? { awsAccountId: accountId } : { azureSubscriptionId: subscriptionId, azureApproved: true };
     const apply = provider === 'aws' ? awsApply : azureApply;
+    return { run, change, target, apply, awsSignIn, azureSignIn, accountId, subscriptionId, tenantId };
+  }
+
+  it.each(['aws', 'azure'] as const)('requires fresh chat approval when %s permissions change within the same target', async provider => {
+    const { run, change, target, apply } = accessFixture(provider);
+    const catalog = new LocalReviewCatalog(directory);
     const preview = await run();
     const first = preview.data as { setupPreviewId?: string };
     expect(preview.data).toMatchObject({ status: 'needs_approval', changes: [{ change: 'Deploy the app' }] });
+    const [original] = catalog.list();
+    expect(original).toMatchObject({ status: 'Preview', details: expect.arrayContaining(['Deploy the app']) });
+    expect(original!.id).not.toContain(first.setupPreviewId);
     // The permission changes while the provider account, change ID and number of changes all stay the same.
     change.change = 'Deploy the app and read application logs';
     const stale = await run({ ...target, setupPreviewId: first.setupPreviewId });
@@ -80,6 +93,65 @@ describe('guided connection through the engine registry', () => {
     const approvals = await Promise.all([run({ ...target, setupPreviewId: current }), run({ ...target, setupPreviewId: current })]);
     expect(approvals.map(result => (result.data as { status: string }).status).sort()).toEqual(['connected', 'needs_approval']);
     expect(apply).toHaveBeenCalledTimes(1);
+    expect(catalog.get(original!.id)).toEqual(original);
+    expect(catalog.list()).toContainEqual(expect.objectContaining({ status: 'Setup completed', previouslyApproved: true,
+      details: expect.arrayContaining([change.change]) }));
+  });
+
+  it.each(['aws', 'azure'] as const)('records unsuccessful %s setup without saving the provider error', async provider => {
+    const f = accessFixture(provider);
+    const preview = await f.run();
+    vi.mocked(connections.verifyConnection).mockRejectedValueOnce(new Error('synthetic-provider-error-canary'));
+    await f.run({ ...f.target, setupPreviewId: (preview.data as { setupPreviewId: string }).setupPreviewId }).catch(() => undefined);
+    expect(new LocalReviewCatalog(directory).list()).toContainEqual(expect.objectContaining({ status: 'Setup failed', previouslyApproved: true }));
+    expect(readFileSync(path.join(directory, 'local-reviews.sqlite')).includes(Buffer.from('synthetic-provider-error-canary'))).toBe(false);
+  });
+
+  it('keeps verified access when the last history write is interrupted', async () => {
+    const f = accessFixture('aws');
+    const preview = await f.run();
+    const db = new Database(path.join(directory, 'local-reviews.sqlite'));
+    try {
+      db.exec("CREATE TRIGGER interrupt_completion BEFORE UPDATE ON access_reviews WHEN NEW.stage='completed' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END");
+      const result = await f.run({ ...f.target, setupPreviewId: (preview.data as { setupPreviewId: string }).setupPreviewId });
+      expect(result.data).toMatchObject({ status: 'connected', message: expect.stringContaining('Saved reviews could not record this outcome') });
+      expect(new LocalReviewCatalog(directory).list()).toContainEqual(expect.objectContaining({ status: 'Approved · No completion recorded' }));
+      expect(f.apply).toHaveBeenCalledOnce();
+    } finally { db.close(); }
+  });
+
+  it.each(['aws', 'azure'] as const)('reopens the %s browser access review before, during and after setup', async provider => {
+    const f = accessFixture(provider);
+    const catalog = new LocalReviewCatalog(directory);
+    let shown: BrowserSignInReview | undefined;
+    const callback = async (params: { review?: (session: never) => Promise<BrowserSignInReview | undefined> }) => {
+      shown = await params.review!({ accountId: f.accountId, tenantId: f.tenantId, sessionToken: 'synthetic-session-canary' } as never);
+      return { status: 'waiting' as const, url: 'http://127.0.0.1', message: 'Review in browser' };
+    };
+    if (provider === 'aws') f.awsSignIn.mockImplementation(callback);
+    else f.azureSignIn.mockImplementation(callback);
+    await f.run();
+    const [preview] = catalog.list();
+    expect(preview).toMatchObject({ kind: 'access', status: 'Preview', project: 'connect-fixture' });
+    expect(preview!.details).toContain(shown!.items[0]);
+    expect(preview!.accessScope).toContain(provider === 'aws' ? f.accountId : f.subscriptionId);
+    expect(reviewIndex(catalog.list(), '/reviews/')).toContain('/reviews/r/' + preview!.id);
+    const render = () => reviewDetail(catalog.get(preview!.id)!, '/reviews/', '/reviews/r/' + preview!.id, [], 'unused-token');
+    expect(render()).not.toMatch(/<form|sign in again/i);
+    expect(() => catalog.approve(preview!.id, 'a'.repeat(64))).toThrow();
+    expect(f.apply).not.toHaveBeenCalled();
+    // A fresh reader sees only the approval if the process stops or loses its response at this boundary.
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    vi.mocked(connections.verifyConnection).mockImplementationOnce(async () => { await gate; return { kind: 'verified' } as never; });
+    const execution = shown!.apply();
+    expect(new LocalReviewCatalog(directory).get(preview!.id)?.status).toBe('Approved · No completion recorded');
+    resume();
+    expect(await execution).toMatchObject({ ok: true });
+    expect(render()).toContain('Setup completed');
+    expect(f.apply).toHaveBeenCalledOnce();
+    const recorded = readFileSync(path.join(directory, 'local-reviews.sqlite'));
+    for (const value of ['synthetic-session-canary', 'synthetic-credential-canary']) expect(recorded.includes(Buffer.from(value))).toBe(false);
   });
 
   it('offers a guided connection for AWS and Azure only', () => {
