@@ -1,3 +1,4 @@
+import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
@@ -145,16 +146,19 @@ const DEFAULT_REGION = 'us-central1';
 
 
 // Traffic handoffs (domainTarget) to an engine-managed environment verify its exact live web service.
-registerEngineWebServiceResolver(async ({ project, environment, environmentName, service }) => {
+registerEngineWebServiceResolver(async ({ project, environment, environmentName, service, requireRetainedOwner }) => {
   const spec = new SpecStore().getForInspection(project)?.spec;
   if (!spec) return { unknown: 'The project has no spec.' };
   const context = await resolveEngineContext(createCommandContext(), project, spec, environmentName);
   if ('blocked' in context) return { unknown: context.blocked };
-  const binding = ((environment.platformBindings as { services?: Record<string, { serviceId?: string }> }).services ?? {})[service];
+  const binding = ((environment.platformBindings as { services?: Record<string, { serviceId?: string; resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean }> }).services ?? {})[service];
   if (!binding?.serviceId) return { unknown: `The target service ${service} has not been created yet.` };
   const observed = await cloudRunGet(await context.adapter.engineAccessToken(), context.gcpProjectId, context.region, binding.serviceId);
   if (observed.state !== 'present') return { unknown: `The target service ${service} could not be read from Cloud Run.` };
   const value = observed.value;
+  if (requireRetainedOwner && !retainedGoogleCallbackOwner(binding, value, `projects/${context.gcpProjectId}/locations/${context.region}/services/${binding.serviceId}`, service)) {
+    return { unknown: 'The native Google service no longer matches the retained UID, environment and ownership labels.' };
+  }
   if (!value.uri || !value.uid) return { unknown: `Cloud Run could not verify the native identity and HTTPS endpoint for ${service}.` };
   const latestRevisionReady = value.terminalCondition?.state === 'CONDITION_SUCCEEDED'
     && Boolean(value.latestReadyRevision) && value.latestReadyRevision === value.latestCreatedRevision;
