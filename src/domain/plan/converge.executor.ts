@@ -920,6 +920,9 @@ export const DEFAULT_MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
  */
 export function fingerprintObservedState(observed: ObservedState): string {
   const essence = {
+    ...(observed.databaseTeardownVolume ? { databaseTeardownVolume: {
+      volumeId: observed.databaseTeardownVolume.volumeId, state: observed.databaseTeardownVolume.state,
+    } } : {}),
     ...(observed.serviceVolumes && Object.keys(observed.serviceVolumes).length > 0 ? {
       serviceVolumes: Object.fromEntries(Object.entries(observed.serviceVolumes).sort(([a], [b]) => a.localeCompare(b))),
     } : {}),

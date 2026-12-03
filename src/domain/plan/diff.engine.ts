@@ -66,6 +66,14 @@ function serviceDeleteMetadata(input: {
   };
 }
 
+function databaseDestroyBindingMetadata(provider: string | undefined, bindings: Record<string, unknown> | null | undefined) {
+  const volumeId = bindings?.volumeId;
+  return {
+    bindingsFingerprint: bindingIdentityFingerprint(bindings),
+    ...(provider === 'railway' && typeof volumeId === 'string' && volumeId.trim() ? { reviewedVolumeId: volumeId } : {}),
+  };
+}
+
 function runtimeDescription(runtime: ProjectRuntimeSpec | undefined): string {
   if (!runtime) return 'undeclared';
   return [
@@ -1061,7 +1069,7 @@ export function diffEnvironment(input: {
         metadata: {
           externalId: localDbExternalId,
           providerScope: localDbDestroyScope,
-          bindingsFingerprint: bindingIdentityFingerprint(localDbBindings),
+          ...databaseDestroyBindingMetadata(localDbProvider, localDbBindings),
           incompleteProvision: true,
         },
       });
@@ -1298,7 +1306,7 @@ export function diffEnvironment(input: {
             metadata: {
               externalId: previousDbExternalId,
               providerScope: previousDbDestroyScope,
-              bindingsFingerprint: bindingIdentityFingerprint(previousDbBindings),
+              ...databaseDestroyBindingMetadata(previousDbProvider, previousDbBindings),
             },
           });
         } else {
@@ -1411,7 +1419,7 @@ export function diffEnvironment(input: {
             metadata: {
               externalId: previousDbExternalId,
               providerScope: previousDbDestroyScope,
-              bindingsFingerprint: bindingIdentityFingerprint(previousDbBindings),
+              ...databaseDestroyBindingMetadata(previousDbProvider, previousDbBindings),
             },
           });
         } else {
@@ -1480,7 +1488,9 @@ export function diffEnvironment(input: {
           ...(disk?.state === 'absent' ? { verifyAbsentVolumeId: disk.volumeId } : {}),
           externalId: localDbExternalId,
           providerScope: localDbDestroyScope,
-          bindingsFingerprint: bindingIdentityFingerprint(currentBindingsForDestroy),
+          ...(diskBlocked || disk?.state === 'absent'
+            ? { bindingsFingerprint: bindingIdentityFingerprint(currentBindingsForDestroy) }
+            : databaseDestroyBindingMetadata(destroyDbProvider, currentBindingsForDestroy)),
         },
         dependsOn: [
           ...(retainedPreviousDestroyId ? [retainedPreviousDestroyId] : []),

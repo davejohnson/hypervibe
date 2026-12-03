@@ -168,7 +168,8 @@ describe('Railway datastore disk teardown', () => {
           expect(variables.id).toBe(f.volume.instance.id);
           if (scenario === 'unknown grace state') return Response.json({ errors: [{ message: 'No instance evidence' }] });
           return Response.json({ data: { volumeInstance: { ...f.volume.instance, serviceId: null,
-            state: scenario === 'deleted instance' ? 'DELETED' : 'DELETING',
+            state: scenario === 'deleted instance' ? null : 'DELETING',
+            deletedAt: scenario === 'deleted instance' ? '2026-12-03T23:20:00Z' : null,
             isPendingDeletion: scenario !== 'deleted instance',
             id: scenario === 'wrong instance' ? 'other-instance' : f.volume.instance.id } } });
         }
@@ -177,6 +178,7 @@ describe('Railway datastore disk teardown', () => {
       const observation = await f.database.observeTeardownVolume!(f.environment, f.component);
       const state = scenario === 'disk gone' ? 'absent' : scenario === 'pending instance' ? 'pending' : 'definition-only';
       expect(observation).toMatchObject({ volumeId: f.volume.id, state });
+      if (scenario === 'deleted instance') expect(observation.detail).toMatch(/original disk instance deleted/);
       expect(f.mutations).toEqual([]);
     });
 

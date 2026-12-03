@@ -4040,6 +4040,10 @@ async function destroyDatabase(
       return { success: false, status: 'blocked', message: 'The database service and disk are no longer verified absent. The local record was preserved.' };
     }
   } else {
+    if (action.resource.provider === 'railway' && typeof targetBindings.volumeId === 'string'
+      && actionMetadata?.reviewedVolumeId !== targetBindings.volumeId) {
+      return { success: false, status: 'blocked', message: 'This plan did not review deletion of the recorded Railway disk. Run hv_plan to review the disk before applying.' };
+    }
     const destroyed = await adapterResult.adapter.destroy(componentToDestroy);
     if (!destroyed.success) {
       return { success: false, message: destroyed.message, error: destroyed.error };

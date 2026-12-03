@@ -1010,6 +1010,15 @@ describe('diffEnvironment — provider switches', () => {
     ]);
   });
 
+  it('separates older disk-blind plan fingerprints from every observed disk state and identity', () => {
+    const primaryAbsent = observed({ databases: [] });
+    const diskStates = ['absent', 'present', 'pending', 'definition-only', 'unknown'] as const;
+    const diskHashes = diskStates.map(state =>
+      fingerprintObservedState({ ...primaryAbsent, databaseTeardownVolume: { volumeId: 'disk', state } }));
+    expect(new Set([fingerprintObservedState(primaryAbsent), ...diskHashes]).size).toBe(6);
+    expect(fingerprintObservedState({ ...primaryAbsent, databaseTeardownVolume: { volumeId: 'other', state: 'absent' } })).not.toBe(diskHashes[0]);
+  });
+
   it.each([
     { bindings: { volumeId: 'reviewed-disk-1' }, reason: /permanently delete.*reviewed-disk-1/i },
     { bindings: { volumeTarget: { projectId: 'rail-proj-1', environmentId: 'rail-env-1', serviceId: 'db-1', mountPath: '/var/lib/postgresql/data' } }, reason: /cleanup requires the original disk ID/i },
@@ -1026,6 +1035,7 @@ describe('diffEnvironment — provider switches', () => {
     const action = result.actions.find(action => action.id === 'database:railway:destroy');
     expect(action?.reason).toMatch(/service.*absent/i);
     expect(action?.reason).toMatch(reason);
+    if ('volumeId' in bindings) expect(action?.metadata?.reviewedVolumeId).toBe(bindings.volumeId);
     expect(action).toMatchObject({ type: 'destroy', dataBearing: true, requiresConfirm: true });
   });
 

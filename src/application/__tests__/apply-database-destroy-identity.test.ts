@@ -256,6 +256,21 @@ describe('database destroy apply identity', () => {
     expect(getDatabaseAdapter).not.toHaveBeenCalled();
   });
 
+  it('refuses to expand a persisted local-cleanup approval into Railway disk deletion after upgrade', async () => {
+    const providerScope = { projectId: 'rail-project', environmentId: 'rail-environment' };
+    const bindings = { provider: 'railway', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
+    const component = ctx.repos.components.create({ environmentId: environment.id, type: 'postgres', externalId: 'bound-service', bindings });
+    // Action metadata and wording produced by f36064c3 for an absent primary.
+    const action = destroyAction({ provider: 'railway', externalId: 'bound-service', providerScope, bindings });
+    action.reason = 'Database removed from spec and its exact bound provider identity is already absent. Confirm the idempotent teardown to clear the durable local binding.';
+    const destroy = vi.fn(async () => ({ success: true, message: 'unexpected disk deletion' }));
+    vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter: { destroy } as never });
+    const outcome = await applyAction({ ctx, project, environment, spec: projectSpec(), action });
+    expect(outcome).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(destroy).not.toHaveBeenCalled();
+    expect(ctx.repos.components.findById(component.id)).toBeTruthy();
+  });
+
   it.each(['absent', 'present', 'definition-only'] as const)('only clears the reviewed local binding if a read-only recheck returns %s', async state => {
     const providerScope = { projectId: 'rail-project', environmentId: 'rail-environment' };
     const bindings = { provider: 'railway', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
@@ -422,6 +437,7 @@ describe('database destroy apply identity', () => {
       bindings: currentBindingsAfterCleanup,
       dependsOn: [previousAction.id],
     });
+    currentAction.metadata!.reviewedVolumeId = currentBindingsAfterCleanup.volumeId;
     const destroy = vi.fn(async (_component: Component) => ({ success: true, message: 'destroyed' }));
     vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({
       success: true,

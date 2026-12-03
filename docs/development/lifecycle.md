@@ -233,6 +233,8 @@ of up to 48 hours. Neither the missing instance nor elapsed time proves the disk
 is gone or establishes its billing status. Once the project confirms disk
 absence and the service is gone, a new plan can clear the local record.
 Applying that plan rechecks both identities without another provider delete.
+An older plan that did not review disk deletion requires a fresh plan before
+a Railway database teardown can delete a recorded disk.
 [Railway volume deletion and restoration](https://docs.railway.com/volumes/reference#deletion-and-restoration)
 
 Keep database issuer references intact and reconcile missing legacy identity
