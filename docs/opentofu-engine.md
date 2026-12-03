@@ -404,14 +404,18 @@ After a confirmed setup Hypervibe reads, with the administrator sign-in:
 
 Ordinary plans for a Google project with limited secrets repeat these reads.
 Status and the apply result also check current access before reporting an
-enforced limit. Hypervibe uses the deployment connection first. If Google
-denies a read, Hypervibe retries that read with existing Google Application
-Default Credentials. This IAM check can use an existing administrator session
-without opening a sign-in page. A one-time browser sign-in for setup expires
-with that setup session.
+enforced limit. These checks use the deployment connection. The service identity
+setup approval gives it read access to the project's IAM policy and the
+policies on the service accounts in that setup. Its existing Secret Manager
+role covers the secret policies. If an older setup already allows these reads,
+planning continues. Otherwise preview and confirm the service identity setup
+once to add the missing grants.
 
 Planning stops when access has changed or any required policy is unreadable.
-The check covers the directly attached policies at the time of the read.
+The check covers directly attached policies at the time of the read, including
+grants to all service accounts in the project. A grant to service accounts in
+a folder or organization can include the app, so Hypervibe cannot confirm the
+limit from that policy alone.
 Custom roles and policies inherited from a folder or organisation are outside
 its scope.
 

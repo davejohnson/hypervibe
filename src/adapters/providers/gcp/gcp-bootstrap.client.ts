@@ -294,11 +294,8 @@ export class GcpBootstrapClient {
     this.assertServiceAccountUniqueId(serviceAccountUniqueId);
     const payload = await this.requestJson(
       `${IAM_BASE}/projects/${encodeURIComponent(projectId)}`
-        + `/serviceAccounts/${serviceAccountUniqueId}:getIamPolicy`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ options: { requestedPolicyVersion: 3 } }),
-      },
+        + `/serviceAccounts/${serviceAccountUniqueId}:getIamPolicy?options.requestedPolicyVersion=3`,
+      { method: 'POST' },
       'runtime service account IAM policy lookup'
     );
     return this.parseIamPolicy(payload, 'lookup');

@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { aborted } from 'node:util';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../engine/opentofu/workspace.js';
 import { hardenPrivateFile } from '../../storage/paths.js';
 import type { GcpAppliedWorkload } from '../../../domain/services/gcp-secret-scope.js';
@@ -69,24 +68,12 @@ export function recordVerifiedSecretScope(projectId: string, input: SecretScopeS
  * and each service identity (present, enabled, and not usable by another workload identity).
  * Anything that cannot be read is a problem: unknown is never "enforced".
  */
-export async function observeSecretScope(token: string, input: SecretScopeSetupInput, fetchImpl: typeof fetch = fetch,
-  existingAdminToken?: () => Promise<string>): Promise<string[]> {
-  let administrator: Promise<string> | undefined;
+export async function observeSecretScope(token: string, input: SecretScopeSetupInput, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   const readPolicyResource: typeof fetch = async (url, init) => {
     const timeout = AbortSignal.timeout(15_000);
     const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
     const options: RequestInit = { ...init, redirect: 'error', signal };
-    let response = await fetchImpl(url, options);
-    if (response.status === 403 && existingAdminToken) {
-      // The exact same read shares its deadline with the passive administrator fallback.
-      signal.throwIfAborted();
-      administrator ??= existingAdminToken();
-      const token = await Promise.race([administrator, aborted(signal, administrator).then(() => { throw signal.reason; })]);
-      signal.throwIfAborted();
-      const headers = new Headers(init?.headers);
-      headers.set('Authorization', 'Bearer ' + token);
-      response = await fetchImpl(url, { ...options, headers });
-    }
+    const response = await fetchImpl(url, options);
     if (response.ok && (response.status !== 200 || response.headers.has('content-range'))) {
       throw new Error('Google returned an incomplete response for the limited-secret access check.');
     }

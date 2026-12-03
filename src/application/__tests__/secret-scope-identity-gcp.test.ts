@@ -1,4 +1,6 @@
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import fs from 'node:fs';
+import { GoogleAuth } from 'google-auth-library';
 import { createCommandContext } from '../context.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
@@ -307,7 +309,7 @@ describe('who can read a limited secret through Secret Manager', () => {
     expect(secretScopePolicyProblems({ ...reviewed, bindings: [...reviewed.bindings, unconditional] }, input)).toEqual([expect.stringContaining(runtime)]);
     expect(secretScopePolicyProblems({ version: 3, bindings: [unconditional, reviewed.bindings[1]!] }, input)).toEqual([expect.stringContaining(runtime)]);
     expect(secretScopePolicyProblems({ ...reviewed, bindings: [...reviewed.bindings, { role: 'roles/secretmanager.admin', members: [`serviceAccount:${runtime}`] }] }, input))
-      .toEqual([expect.stringContaining('reaches every secret or every identity')]);
+      .toEqual([expect.stringContaining(`${runtime} holds roles/secretmanager.admin`)]);
   });
 });
 
@@ -325,7 +327,7 @@ function google(value: SecretScopeSetupInput, overrides: { account?: (email: str
     calls.push(target);
     if (target.includes('cloudresourcemanager.googleapis.com')) return json(projectPolicy(value));
     if (target.includes('secretmanager.googleapis.com')) return json(overrides.secretPolicy ?? { etag: 'e' }, overrides.secretStatus ?? 200);
-    if (target.endsWith(':getIamPolicy')) return json(overrides.accountPolicy ?? { etag: 'e', bindings: [] });
+    if (new URL(target).pathname.endsWith(':getIamPolicy')) return json(overrides.accountPolicy ?? { etag: 'e', bindings: [] });
     const email = decodeURIComponent(target.split('/serviceAccounts/')[1]!);
     return json(overrides.account ? overrides.account(email) : { name: `projects/${projectId}/serviceAccounts/${email}`, projectId, uniqueId: '1234567890', email });
   }) as typeof fetch;
@@ -374,6 +376,23 @@ describe('verifying the live project after setup', () => {
       expect(secretScopePolicyProblems({ ...policy, bindings: [...policy.bindings, { role, members: [`serviceAccount:${deploy}`] }] }, value)).toEqual([]);
     });
 
+  it.each(['projects/123456789', 'folders/789', 'organizations/456'])('refuses direct grants to a set that may include the app’s service accounts (%s)', (parent) => {
+    const value = input();
+    const grant = { role: accessor, members: [`principalSet://cloudresourcemanager.googleapis.com/${parent}/type/ServiceAccount`] };
+    const policy = projectPolicy(value);
+    expect(secretScopePolicyProblems({ ...policy, bindings: [...policy.bindings, grant] }, value)).toHaveLength(1);
+    expect(secretScopeDirectGrantProblems(value, { [SOURCE]: { bindings: [grant] } }, clean(value))).toHaveLength(1);
+    expect(secretScopeDirectGrantProblems(value, {}, { ...clean(value), [catchup]: { bindings: [{ ...grant, role: 'roles/iam.serviceAccountUser' }] } })).toHaveLength(1);
+  });
+
+  it('allows a grant to service accounts from a different project', () => {
+    const value = input();
+    const grant = { role: accessor, members: ['principalSet://cloudresourcemanager.googleapis.com/projects/999/type/ServiceAccount'] };
+    const policy = projectPolicy(value);
+    expect(secretScopePolicyProblems({ ...policy, bindings: [...policy.bindings, grant] }, value)).toEqual([]);
+    expect(secretScopeDirectGrantProblems(value, { [SOURCE]: { bindings: [grant] } }, clean(value))).toEqual([]);
+  });
+
   it('checks current Google IAM during ordinary planning and status after a verified setup', async () => {
     SqliteAdapter.resetInstance();
     SqliteAdapter.getInstance(path.join(directory, 'planner.db')).migrate();
@@ -396,17 +415,16 @@ describe('verifying the live project after setup', () => {
       vi.spyOn(imageRepository, 'observeImageRepository').mockResolvedValue({ state: 'present' });
       const engine = vi.spyOn(OpenTofuEngine.prototype, 'plan').mockResolvedValue({ ok: true, actions: [], blockers: [], unmanagedDeletes: [],
         segmentId: 'fixture', planFile: '/not-executed', segment: { id: 'fixture', providerVersions: {}, engine: 'opentofu', engineVersion: '1', configurationDigest: 'a'.repeat(64), planDigest: 'b'.repeat(64) } });
-      const administrator = vi.spyOn(googleAccess, 'getExistingAdminAccessToken').mockResolvedValue('administrator-fixture');
+      const administrator = vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('No local administrator'));
       const interactive = vi.spyOn(googleAccess, 'getDefaultAdminAccessToken').mockRejectedValue(new Error('Unexpected interactive sign-in'));
-      const administratorReads: string[] = [];
-      let readPolicy = (_authorization: string | null) => Response.json({});
+      let readPolicy = () => Response.json({});
       let secretPolicy: unknown = { etag: 'fixture' };
       const policyReads: string[] = [];
       vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
         const authorization = new Headers(init?.headers).get('Authorization');
-        if (authorization === 'Bearer administrator-fixture') administratorReads.push(url);
-        if (url.endsWith(':getIamPolicy') && url.includes('cloudresourcemanager.googleapis.com')) {
-          policyReads.push(url); return readPolicy(authorization);
+        expect(authorization).toBe('Bearer deployment-fixture');
+        if (new URL(url).pathname.endsWith(':getIamPolicy') && url.includes('cloudresourcemanager.googleapis.com')) {
+          policyReads.push(url); return readPolicy();
         }
         if (url.includes(':getIamPolicy') || url.includes('/serviceAccounts/')) {
           policyReads.push(url);
@@ -434,15 +452,9 @@ describe('verifying the live project after setup', () => {
       expect(allowed).toMatchObject({ actions: [expect.objectContaining({ id: 'secret:SIGNING_KEY', type: 'noop' })],
         warnings: expect.arrayContaining([expect.stringContaining('enforced in Google Cloud')]) });
       expect(administrator).not.toHaveBeenCalled();
-      readPolicy = authorization => authorization === 'Bearer administrator-fixture'
-        ? Response.json(projectPolicy(reviewed)) : new Response(null, { status: 403 });
-      expect(await plan()).toMatchObject({ warnings: expect.arrayContaining([expect.stringContaining('enforced in Google Cloud')]) });
-      expect(administrator).toHaveBeenCalledOnce();
-      expect(administratorReads).toEqual([`https://cloudresourcemanager.googleapis.com/v1/projects/${projectId}:getIamPolicy`]);
       engine.mockClear();
       const completeRead = globalThis.fetch;
       // Even a partial response that parses as a complete, apparently clean policy is unknown.
-      // The project response comes from the 403 fallback; the other reads use the deployment connection.
       for (const resource of new Set(policyReads)) {
         for (const partial of [{ status: 206 }, { status: 200, headers: { 'Content-Range': 'bytes 0-199/400' } }]) {
           vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -455,28 +467,6 @@ describe('verifying the live project after setup', () => {
         }
       }
       vi.stubGlobal('fetch', completeRead);
-      // A deployment-side 403 can outlive the read deadline while Google is locating an administrator credential.
-      const deadline = new AbortController();
-      const timer = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
-      let deliver!: (token: string) => void;
-      const lateToken = new Promise<string>(resolve => { deliver = resolve; });
-      const acquiring = new Promise<void>(started => {
-        administrator.mockImplementationOnce(() => { started(); return lateToken; });
-      });
-      const readsBefore = policyReads.length;
-      const pending = plan();
-      await acquiring;
-      deadline.abort(new Error('fixture deadline'));
-      const stopped = await Promise.race([pending, new Promise(resolve => setImmediate(resolve))]);
-      deliver('administrator-fixture');
-      await pending;
-      await new Promise(resolve => setImmediate(resolve));
-      timer.mockRestore();
-      expect({ stopped, reads: policyReads.slice(readsBefore) }).toMatchObject({
-        stopped: { blocked: [expect.stringContaining('Google')] },
-        reads: [`https://cloudresourcemanager.googleapis.com/v1/projects/${projectId}:getIamPolicy`],
-      });
-      administrator.mockClear();
       const policy = projectPolicy(reviewed);
       readPolicy = () => Response.json({ ...policy, bindings: [...policy.bindings, { role: accessor, members: ['serviceAccount:' + runtime] }] });
       for (const scenario of ['changed', 'unreadable', 'malformed-secret', 'no-read-access'] as const) {
@@ -498,8 +488,9 @@ describe('verifying the live project after setup', () => {
       }
       expect(engine).not.toHaveBeenCalled();
       expect(interactive).not.toHaveBeenCalled();
+      expect(administrator).not.toHaveBeenCalled();
       expect(policyReads.some(url => url.includes('secretmanager.googleapis.com'))).toBe(true);
-      expect(policyReads.some(url => url.includes('/serviceAccounts/') && url.endsWith(':getIamPolicy'))).toBe(true);
+      expect(policyReads.some(url => url.includes('/serviceAccounts/') && new URL(url).pathname.endsWith(':getIamPolicy'))).toBe(true);
     } finally {
       vi.unstubAllGlobals(); vi.restoreAllMocks(); SqliteAdapter.resetInstance();
     }
@@ -510,23 +501,22 @@ describe('verifying the live project after setup', () => {
     const { fetchImpl, calls } = google(value);
     expect(await observeSecretScope('token', value, fetchImpl)).toEqual([]);
     expect(calls.filter(url => url.includes('secretmanager.googleapis.com')).map(url => /secrets\/([^:]+):/.exec(url)![1]).sort()).toEqual([SIGNING, SOURCE]);
-    expect(calls.filter(url => url.endsWith(':getIamPolicy') && url.includes('/serviceAccounts/'))).toHaveLength(2);
+    expect(calls.filter(url => new URL(url).pathname.endsWith(':getIamPolicy') && url.includes('/serviceAccounts/'))).toHaveLength(2);
   });
 
-  it('bounds the deployment read and administrator fallback with the same deadline', async () => {
+  it('bounds each deployment policy read', async () => {
     const deadline = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
     const seen: Array<AbortSignal | null | undefined> = [];
     const read: typeof fetch = async (_url, init) => {
       seen.push(init?.signal);
-      if (new Headers(init?.headers).get('Authorization') === 'Bearer deployment') return new Response(null, { status: 403 });
       deadline.abort(new Error('fixture deadline'));
       init?.signal?.throwIfAborted();
       return Response.json(projectPolicy(input()));
     };
     try {
-      await expect(observeSecretScope('deployment', input(), read, async () => 'administrator')).rejects.toThrow('fixture deadline');
-      expect(seen).toEqual([deadline.signal, deadline.signal]);
+      await expect(observeSecretScope('deployment', input(), read)).rejects.toThrow('fixture deadline');
+      expect(seen).toEqual([deadline.signal]);
       expect(timeout.mock.calls).toEqual([[15_000]]);
     } finally { timeout.mockRestore(); }
   });
@@ -690,6 +680,45 @@ describe('setting up service identities', () => {
     dependencies: { projectNumber: async () => '123456789', observe, setup: params => runGcpProjectSetup(params, { engine: managed }) },
   });
 
+  it.each(['new', 'upgraded'])('uses the deployment connection alone for %s projects after approval of service-specific secrets', async (kind) => {
+    const spec = limited();
+    environment.platformBindings.engine.secrets = [SIGNING];
+    const input = setupInput(spec, {}, { trackedSecretIds: [SIGNING] });
+    const administrator = vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('No local administrator'));
+    try {
+      if (kind === 'upgraded') {
+        const previous = buildSecretScopeConfiguration(input);
+        // Fingerprint of the released setup with no policy-reading grants.
+        expect(canonicalJsonSha256(previous)).toBe('e56d1f9b9b0a5584400823e6d7aed600e6430e5fbdfc00e62a140d5e8c1ee03c');
+        saveContribution(previous);
+        recordVerifiedSecretScope(project.id, input);
+        vi.stubGlobal('fetch', async () => new Response(null, { status: 403 }));
+        expect((await gate(spec)).blocked).toContain('secretScopeAccess="lifecycle"');
+      }
+      const managed = engine();
+      expect(await prepare(spec, false, undefined, managed)).toMatchObject({ success: true, requiresConfirmation: true });
+      const config = managed.plan.mock.calls[0]![0].configuration;
+      const resources = files(config)['project-setup.tf.json']!.resource!;
+      const deployMember = 'serviceAccount:' + deploy;
+      const browsers = Object.values(resources.google_project_iam_member!).filter(grant => grant.role === 'roles/browser');
+      const readers = Object.values(resources.google_service_account_iam_member!).filter(grant => grant.role === 'roles/iam.serviceAccountViewer');
+      const account = Object.entries(resources.google_service_account!).find(([, value]) => value.account_id === catchup.split('@')[0])![0];
+      expect(browsers).toEqual([expect.objectContaining({ project: projectId, member: deployMember,
+        condition: [expect.objectContaining({ expression: 'resource.type == "cloudresourcemanager.googleapis.com/Project"' })] })]);
+      expect(readers).toEqual([{ member: deployMember, role: 'roles/iam.serviceAccountViewer', service_account_id: '${google_service_account.' + account + '.name}' }]);
+      expect(managed.apply).not.toHaveBeenCalled();
+      expect(await prepare(spec, true, undefined, managed)).toMatchObject({ success: true });
+      const cloud = google(input);
+      vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fixture');
+        return cloud.fetchImpl(url, init);
+      });
+      expect(await gate(spec)).toMatchObject({ identities: { catchup }, warnings: [expect.stringContaining('enforced in Google Cloud')] });
+      expect(cloud.calls).toHaveLength(4);
+      expect(administrator).not.toHaveBeenCalled();
+    } finally { administrator.mockRestore(); }
+  });
+
   it('does not record verified service-only access when Google reports a key administrator on the shared runtime identity', async () => {
     const spec = limited();
     expect((await prepare(spec, false)).success).toBe(true);
@@ -699,7 +728,7 @@ describe('setting up service identities', () => {
         ...[runtime, catchup].map(email => ({ role: 'roles/secretmanager.secretAccessor', members: ['serviceAccount:' + email] })),
         { role: 'roles/iam.serviceAccountKeyAdmin', members: ['serviceAccount:' + runtime] },
       ] });
-      if (target.endsWith(':getIamPolicy')) return Response.json({ etag: 'fixture', bindings: [] });
+      if (new URL(target).pathname.endsWith(':getIamPolicy')) return Response.json({ etag: 'fixture', bindings: [] });
       return Response.json({ name: `projects/${projectId}/serviceAccounts/${catchup}`, projectId, uniqueId: '1234567890', email: catchup });
     }));
     expect(result).toMatchObject({ success: false, error: expect.stringContaining('roles/iam.serviceAccountKeyAdmin') });

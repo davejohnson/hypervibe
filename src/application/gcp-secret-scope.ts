@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import { getExistingAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { getGcpProjectSetupContribution, getGcpRuntimeIsolation, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import {
@@ -62,6 +61,7 @@ export function expectedSecretScopeInput(ctx: Repos, project: Project, spec: Pro
   const runtimeRoles = getCloudPreparation(project, 'cloudrun', target.environmentProjectId)?.runtimeRequiredRoles ?? [];
   return {
     ...descriptor, projectNumber: target.projectNumber, deployServiceAccountEmail: target.deployServiceAccountEmail,
+    ...(descriptor.identities.length ? { deploymentPolicyReader: true as const } : {}),
     runtimeProjectRoles: SERVICE_IDENTITY_MIRRORED_ROLES.filter((role) => runtimeRoles.includes(role)),
     ...(getGcpProjectSetupContribution(project.id, target.gcpProjectId, 'ci-release') ? { ciReleaseServiceAccountEmail: ciReleaseIdentity(target.gcpProjectId) } : {}),
   };
@@ -129,7 +129,8 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   } catch (error) {
     return stop(error instanceof Error ? error.message : String(error));
   }
-  if (!isDeepStrictEqual(buildSecretScopeConfiguration(expected), buildSecretScopeConfiguration(verified))) {
+  // Earlier approvals omitted read access. They can still plan if the deployment connection can read the live policies.
+  if (!isDeepStrictEqual(buildSecretScopeConfiguration({ ...expected, deploymentPolicyReader: verified.deploymentPolicyReader }), saved)) {
     const missing = expected.identities.filter((identity) => !verified!.identities.some((known) => known.email === identity.email));
     const lock = expected.runtimeExcludedSecretIds.filter((id) => !verified!.runtimeExcludedSecretIds.includes(id));
     const reason = missing.length ? `${missing.map((identity) => `${identity.environment}/${identity.service}`).join(', ')} ${missing.length === 1 ? 'has' : 'have'} no service identity yet.`
@@ -139,10 +140,10 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   }
   if (anyLimited) {
     try {
-      const unverified = await observeSecretScope(await context.accessToken(), verified, fetch, getExistingAdminAccessToken);
-      if (unverified.length) return stop(`Hypervibe could not verify the current Google Cloud access for limited secrets in ${context.gcpProjectId}. ${unverified.join(' ')} If the grants changed, preview the access repair with ${secretScopePrepareCall(project, environmentName)}.`);
+      const unverified = await observeSecretScope(await context.accessToken(), verified);
+      if (unverified.length) return stop(`Hypervibe could not verify the current Google Cloud access for limited secrets in ${context.gcpProjectId}. ${unverified.join(' ')} To review the service identity permissions, run ${secretScopePrepareCall(project, environmentName)}.`);
     } catch {
-      return stop(`Hypervibe could not read the IAM policies for limited secrets in Google Cloud project ${context.gcpProjectId}. Check that the deployment connection or an available Google administrator sign-in can read the project, secret and service account policies, then retry.`);
+      return stop(`Hypervibe could not read the IAM policies for limited secrets in Google Cloud project ${context.gcpProjectId}. Retry the plan. If the deployment connection lacks read access, preview the missing permissions with ${secretScopePrepareCall(project, environmentName)}.`);
     }
   }
   const scoped = new Set(gcpScopedServices(spec, environmentName));

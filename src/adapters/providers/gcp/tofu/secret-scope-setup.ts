@@ -1,3 +1,4 @@
+import { mayIncludeAllProjectServiceAccounts } from '../gcp-iam-principals.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION, type GcpSecretScopeDescriptor } from '../../../../domain/services/gcp-secret-scope.js';
@@ -14,6 +15,8 @@ export interface SecretScopeSetupInput extends GcpSecretScopeDescriptor {
   /** Google's numeric project id; Secret Manager resource names in IAM conditions use it. */
   projectNumber: string;
   deployServiceAccountEmail: string;
+  /** Absent in earlier approved setups, which did not grant the deployment identity policy reads. */
+  deploymentPolicyReader?: true;
   /** Present when keyless CI releases are set up: CI must be able to release services that run as their own identity. */
   ciReleaseServiceAccountEmail?: string;
   /** Project roles the shared runtime identity holds; service identities mirror the listed subset. */
@@ -76,6 +79,13 @@ export function buildSecretScopeConfiguration(input: SecretScopeSetupInput): Eng
     }, { name: `${member} ${SECRET_ACCESSOR_ROLE}`, requiresConfirm: true });
   };
   const mirrored = SERVICE_IDENTITY_MIRRORED_ROLES.filter((role) => input.runtimeProjectRoles.includes(role));
+  const deployMember = `serviceAccount:${input.deployServiceAccountEmail}`;
+  if (input.deploymentPolicyReader && input.identities.length) {
+    add('google_project_iam_member', 'secret_scope_policy_reader', {
+      project, member: deployMember, role: 'roles/browser',
+      condition: [{ title: 'hv-secret-scope-project-policy', expression: 'resource.type == "cloudresourcemanager.googleapis.com/Project"' }],
+    }, { name: 'Let Hypervibe check who can access this project’s service-specific secrets', requiresConfirm: true });
+  }
   for (const identity of input.identities) {
     const key = gcpProjectResourceKey(identity.accountId);
     const account = `google_service_account.${key}`;
@@ -89,6 +99,11 @@ export function buildSecretScopeConfiguration(input: SecretScopeSetupInput): Eng
       add('google_service_account_iam_member', projectIamAddress(`${identity.email}:${actorMember}`, ACT_AS_ROLE).split('.')[1]!, {
         service_account_id: `\${${account}.name}`, member: actorMember, role: ACT_AS_ROLE,
       }, { name: `${actorMember} ${ACT_AS_ROLE} on ${identity.email}`, requiresConfirm: true });
+    }
+    if (input.deploymentPolicyReader) {
+      add('google_service_account_iam_member', `${key}_policy_reader`, {
+        service_account_id: `\${${account}.name}`, member: deployMember, role: 'roles/iam.serviceAccountViewer',
+      }, { name: `Let Hypervibe check who can use the identity for ${identity.environment}/${identity.service}`, requiresConfirm: true });
     }
     for (const role of mirrored) {
       add('google_project_iam_member', projectIamAddress(member, role).split('.')[1]!, { project, member, role, depends_on: [account] },
@@ -105,6 +120,7 @@ export function buildSecretScopeConfiguration(input: SecretScopeSetupInput): Eng
     files: {
       [DESCRIPTOR_FILE]: { locals: { [DESCRIPTOR_LOCAL]: { ...descriptor, projectNumber: input.projectNumber,
         deployServiceAccountEmail: input.deployServiceAccountEmail, runtimeProjectRoles: [...mirrored],
+        ...(input.deploymentPolicyReader ? { deploymentPolicyReader: true } : {}),
         ...(input.ciReleaseServiceAccountEmail ? { ciReleaseServiceAccountEmail: input.ciReleaseServiceAccountEmail } : {}) } } },
       'project-setup.tf.json': { resource },
     },
@@ -151,8 +167,13 @@ export function secretScopePolicyProblems(policy: IamPolicy, input: SecretScopeS
   // would bypass the conditions. Conditional bindings of these roles count too.
   const workloadMembers = runtimeMembers(input);
   for (const binding of policy.bindings ?? []) {
-    if (!BYPASS_PROJECT_ROLES.includes(binding.role ?? '')) continue;
-    for (const member of binding.members ?? []) if (workloadMembers.has(member)) problems.push(`${member} holds ${binding.role} on the project, which reaches every secret or every identity.`);
+    const bypass = BYPASS_PROJECT_ROLES.includes(binding.role ?? '');
+    if (!bypass && binding.role !== SECRET_ACCESSOR_ROLE) continue;
+    for (const member of binding.members ?? []) {
+      if ((bypass && workloadMembers.has(member)) || mayIncludeAllProjectServiceAccounts(member, input.gcpProjectId, input.projectNumber)) {
+        problems.push(`${member} holds ${binding.role} on the project, which may give app services access outside the reviewed limits.`);
+      }
+    }
   }
   return problems.sort();
 }
@@ -173,7 +194,6 @@ export const BYPASS_PROJECT_ROLES: readonly string[] = [
 function runtimeMembers(input: Pick<SecretScopeSetupInput, 'runtimeServiceAccountEmail' | 'identities'>): Set<string> {
   return new Set([input.runtimeServiceAccountEmail, ...input.identities.map((identity) => identity.email)].map((email) => `serviceAccount:${email}`));
 }
-const PUBLIC_MEMBERS = ['allUsers', 'allAuthenticatedUsers'];
 
 /** Every limited secret an identity is kept out of, with the identities kept out of it. */
 export function secretScopeExclusions(input: Pick<SecretScopeSetupInput, 'runtimeServiceAccountEmail' | 'identities' | 'runtimeExcludedSecretIds'>): Record<string, string[]> {
@@ -191,10 +211,11 @@ export function secretScopeExclusions(input: Pick<SecretScopeSetupInput, 'runtim
  */
 export function secretScopeDirectGrantProblems(input: SecretScopeSetupInput, secretPolicies: Record<string, IamPolicy>, accountPolicies: Record<string, IamPolicy>): string[] {
   const problems: string[] = [];
+  const broad = (member: string) => mayIncludeAllProjectServiceAccounts(member, input.gcpProjectId, input.projectNumber);
   for (const [secretId, emails] of Object.entries(secretScopeExclusions(input))) {
-    const forbidden = new Set([...emails.map((email) => `serviceAccount:${email}`), ...PUBLIC_MEMBERS]);
+    const forbidden = new Set(emails.map((email) => `serviceAccount:${email}`));
     for (const binding of secretPolicies[secretId]?.bindings ?? []) {
-      for (const member of binding.members ?? []) if (forbidden.has(member)) problems.push(`${member} holds ${binding.role} directly on ${secretId}.`);
+      for (const member of binding.members ?? []) if (forbidden.has(member) || broad(member)) problems.push(`${member} holds ${binding.role} directly on ${secretId}.`);
     }
   }
   const workloads = runtimeMembers(input);
@@ -203,7 +224,7 @@ export function secretScopeDirectGrantProblems(input: SecretScopeSetupInput, sec
     if (!policy) { problems.push(`The access policy of ${identity.email} was not read.`); continue; }
     for (const binding of policy.bindings ?? []) {
       for (const member of binding.members ?? []) {
-        if (member !== `serviceAccount:${identity.email}` && (workloads.has(member) || PUBLIC_MEMBERS.includes(member))) problems.push(`${member} holds ${binding.role} on ${identity.email} and could act as it.`);
+        if (member !== `serviceAccount:${identity.email}` && (workloads.has(member) || broad(member))) problems.push(`${member} holds ${binding.role} on ${identity.email} and could act as it.`);
       }
     }
   }

@@ -532,8 +532,7 @@ export async function runCloudPrepare(params: {
   }
 }
 
-/** Use existing Google credentials for passive observations. This path never opens a browser. */
-export async function getExistingAdminAccessToken(): Promise<string> {
+async function getExistingAdminAccessToken(): Promise<string> {
   const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
   const client = await auth.getClient();
   const result = await client.getAccessToken();
