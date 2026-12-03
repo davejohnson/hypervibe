@@ -10,7 +10,7 @@ import { OpenTofuEngine } from '../../../adapters/engine/opentofu/engine.js';
 import * as install from '../../../adapters/engine/opentofu/install.js';
 import { runCloudPrepare, verifyAndRecordBootstrapPreparation } from '../cloud-prepare.execute.js';
 import { getCloudPrepareProfile, getCloudPreparation, isCloudPreparedForRegion } from '../cloud-prepare.js';
-import { buildGcpBootstrapConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
+import { buildGcpBootstrapConfiguration, projectIamAddress } from '../../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
 
@@ -57,11 +57,14 @@ function fixture() {
   });
   const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async ({ approvedAddresses }) => ({ outcomes: Object.fromEntries(approvedAddresses.map((address) => [address, 'succeeded' as const])), diagnostics: [] }));
   let condition: 'owned' | 'foreign' | 'unknown' | 'malformed' | 'missing' | 'public' = 'owned';
+  let access: 'present' | 'partial' | 'unknown' | 'unsupported-version' = 'present';
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method && init.method !== 'GET' && !url.endsWith(':getIamPolicy')) throw new Error('Provider infrastructure mutation is forbidden in the admission probe.');
     if (url.includes('cloudresourcemanager.googleapis.com/v3/projects/')) return Response.json({ projectId: gcpProjectId, name: 'projects/123456789', state: 'ACTIVE' });
     if (url.includes('serviceusage.googleapis.com/')) {
-      const service = url.split('/').at(-1); return Response.json({ name: `projects/123456789/services/${service}`, parent: 'projects/123456789', config: { name: service }, state: 'ENABLED' });
+      const service = url.split('/').at(-1);
+      return Response.json({ name: `projects/123456789/services/${service}`, parent: 'projects/123456789', config: { name: service },
+        state: access === 'partial' && service === 'run.googleapis.com' ? 'DISABLED' : 'ENABLED' });
     }
     if (url.includes('/serviceAccounts/')) {
       const email = decodeURIComponent(url.split('/serviceAccounts/')[1]!.split(':getIamPolicy')[0]!);
@@ -71,6 +74,11 @@ function fixture() {
     // Both resources hold content, so adoption depends on release evidence, not on being empty.
     if (url.includes(`storage.googleapis.com/storage/v1/b/${bucket}/o?`)) return Response.json({ items: [{ name: 'source.tgz' }] });
     if (url.includes('artifactregistry.googleapis.com/v1/') && url.includes('/packages?')) return Response.json({ packages: [{ name: `${repository}/packages/web` }] });
+    if (url.includes(`storage.googleapis.com/storage/v1/b/${bucket}/iam?`)) {
+      if (access === 'unknown') return new Response('', { status: 403 });
+      return Response.json({ resourceId: 'projects/_/buckets/' + bucket, version: access === 'unsupported-version' ? 99 : 3, etag: 'bucket-etag',
+        bindings: [{ role: 'roles/storage.objectAdmin', members: ['serviceAccount:' + (access === 'partial' ? runtime : deploy)] }] });
+    }
     if (url.includes(`storage.googleapis.com/storage/v1/b/${bucket}`)) {
       if (condition === 'missing') return new Response('{}', { status: 404 });
       if (condition === 'unknown') return new Response('{}', { status: 403 });
@@ -78,16 +86,56 @@ function fixture() {
     }
     if (url.endsWith(':getIamPolicy')) {
       if (condition === 'public') return Response.json({ bindings: [{ role: 'roles/artifactregistry.reader', members: ['allUsers'] }] });
-      const resources = (configurations[0]?.files['project-setup.tf.json'] as { resource?: { google_project_iam_member?: Record<string, { role: string; member: string }> } } | undefined)?.resource?.google_project_iam_member ?? {};
-      return Response.json({ bindings: Object.values(resources).map((entry) => ({ role: entry.role, members: [entry.member] })) });
+      return Response.json({ etag: 'project-etag', version: 3, bindings: [
+        ...profile.requiredRoles.filter(role => !['roles/iam.serviceAccountUser', 'roles/cloudsql.client', 'roles/secretmanager.secretAccessor'].includes(role))
+          .map(role => ({ role, members: ['serviceAccount:' + deploy], ...(access === 'partial' && role === 'roles/run.admin' && { condition: { expression: 'false' } }) })),
+        { role: 'roles/logging.logWriter', members: ['serviceAccount:' + deploy] },
+        { role: 'roles/cloudsql.client', members: ['serviceAccount:' + runtime] },
+        { role: 'roles/secretmanager.secretAccessor', members: ['serviceAccount:' + runtime] },
+      ] });
     }
     if (url.includes('artifactregistry.googleapis.com/v1/')) return Response.json({ name: repository, format: 'DOCKER', mode: 'STANDARD_REPOSITORY', description: 'Container images built by Hypervibe' });
     return new Response('{}', { status: 404 });
   }));
-  return { project, environment, released, configurations, managed, plan, apply, setCondition: (value: typeof condition) => { condition = value; }, params: { project, provider: 'cloudrun', gcpProjectId, deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime, adminAccessToken: 'private-admin-token' } };
+  return { project, environment, released, configurations, managed, plan, apply, setAccess: (value: typeof access) => { access = value; }, setCondition: (value: typeof condition) => { condition = value; }, params: { project, provider: 'cloudrun', gcpProjectId, deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime, adminAccessToken: 'private-admin-token' } };
 }
 
 describe('legacy engine regional setup adoption', () => {
+  it('reviews existing project grants, scoped account grants, bucket access and enabled APIs as imports', async () => {
+    const f = fixture();
+    const result = await runCloudPrepare({ ...f.params, environmentProjectId: gcpProjectId });
+    expect(result.success, String(result.error)).toBe(true);
+    const imports = f.configurations[0]?.imports ?? {};
+    expect(imports).toMatchObject({
+      'google_project_service.run_googleapis_com': gcpProjectId + '/run.googleapis.com',
+      [projectIamAddress('serviceAccount:' + deploy, 'roles/run.admin')]: gcpProjectId + ' roles/run.admin serviceAccount:' + deploy,
+      'google_storage_bucket_iam_member.build_source': 'b/' + bucket + ' roles/storage.objectAdmin serviceAccount:' + deploy,
+    });
+    for (const account of [deploy, runtime]) expect(Object.values(imports)).toContain(
+      'projects/' + gcpProjectId + '/serviceAccounts/' + account + ' roles/iam.serviceAccountUser serviceAccount:' + deploy);
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+  it('leaves disabled APIs, conditional grants and another principal’s access for review, and refuses to apply a changed preview', async () => {
+    const f = fixture();
+    f.setAccess('partial');
+    const preview = await runCloudPrepare(f.params);
+    expect(preview.success, String(preview.error)).toBe(true);
+    const imports = f.configurations[0]!.imports!;
+    expect(imports['google_project_service.run_googleapis_com']).toBeUndefined();
+    expect(imports[projectIamAddress('serviceAccount:' + deploy, 'roles/run.admin')]).toBeUndefined();
+    expect(imports['google_storage_bucket_iam_member.build_source']).toBeUndefined();
+    expect(imports[projectIamAddress('serviceAccount:' + runtime, 'roles/cloudsql.client')]).toBeDefined();
+    f.setAccess('present');
+    expect(await runCloudPrepare({ ...f.params, confirm: true, gcpSetupPlanId: preview.planId as string })).toMatchObject({ success: false });
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+  it.each(['unknown', 'unsupported-version'] as const)('cannot propose new grants with %s bucket policy evidence', async access => {
+    const f = fixture();
+    f.setAccess(access);
+    expect(await runCloudPrepare(f.params)).toMatchObject({ success: false });
+    expect(f.plan).not.toHaveBeenCalled();
+    expect(f.apply).not.toHaveBeenCalled();
+  });
   it.each([undefined, gcpProjectId])('previews imports for the exact repository and bucket used by a release (project selection: %s)', async environmentProjectId => {
     const f = fixture(); const result = await runCloudPrepare({ ...f.params, environmentProjectId });
     expect(result.success, String(result.error)).toBe(true);
@@ -147,6 +195,22 @@ describe('legacy engine regional setup adoption', () => {
     expect(f.plan).toHaveBeenCalledOnce(); expect(f.apply).toHaveBeenCalledOnce();
     expect(f.apply.mock.calls[0]![0].planId).toBe(preview.planId);
     expect(f.apply.mock.calls[0]![0].approvedAddresses).toEqual(expect.arrayContaining(['google_storage_bucket.build_source', repositoryAddress]));
+  });
+  it('retains an approved import when an interrupted apply left a verified grant outside engine state', async () => {
+    const f = fixture();
+    const preview = await runCloudPrepare(f.params);
+    expect(preview.success, String(preview.error)).toBe(true);
+    const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: gcpProjectId, partition: 'project-shared' }, directory);
+    const configuration = f.configurations[0]!;
+    const pending = projectIamAddress('serviceAccount:' + deploy, 'roles/run.admin');
+    const saved = fs.readdirSync(paths.plans).find(name => /^setup-[0-9a-f]{64}\.json$/.test(name))!;
+    const receipt = JSON.parse(fs.readFileSync(path.join(paths.plans, saved), 'utf8'));
+    fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify(receipt.manifest), { mode: 0o600 });
+    Object.keys(configuration.resources).filter(address => address !== pending).forEach(address => f.managed.add(address));
+    const retry = await runCloudPrepare(f.params);
+    expect(retry.success, String(retry.error)).toBe(true);
+    expect(f.configurations[1]?.imports?.[pending]).toBe(configuration.imports?.[pending]);
+    expect(f.apply).not.toHaveBeenCalled();
   });
   it('does not adopt a matching name without durable release evidence', async () => {
     const f = fixture(); new RunRepository().updateStatus(f.released.id, 'failed');
