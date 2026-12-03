@@ -102,15 +102,13 @@ export function onlyPullRequestFiles(actions: PlanReportAction[]) {
   return pending.length === 1 ? pending[0]!.repositoryFiles : undefined;
 }
 
-export const proposedActionCount = (report: PlanReport) => report.actions.filter(action => !leftAlone(action)).length;
+export const proposedActions = (report: PlanReport) => report.actions.filter(action => !leftAlone(action));
 
 function headline(report: PlanReport, pending: PlanReportAction[], lightTone: boolean): string {
-  const alone = report.actions.filter(leftAlone).length;
-  const untouched = alone ? ` ${quantity(alone, 'other step')} ${alone === 1 ? 'needs' : 'need'} no action.` : '';
   const files = onlyPullRequestFiles(report.actions);
   if (files?.length) {
     const noun = files.every(file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file.path)) ? 'workflow file' : 'repository file';
-    return `One pull request covers ${quantity(files.length, noun)}.${untouched}`;
+    return `One pull request covers ${quantity(files.length, noun)}.`;
   }
   if (!report.actions.length) return 'This plan lists no actions.';
   if (!pending.length) {
@@ -121,7 +119,7 @@ function headline(report: PlanReport, pending: PlanReportAction[], lightTone: bo
     const count = pending.filter(action => reviewType(action) === type).length;
     return count ? [quantity(count, {destroy: 'removal', replace: 'replacement', revoke: 'permission removal'}[type])] : [];
   });
-  return quantity(pending.length, 'proposed action') + (removals.length ? ', including ' + listed(removals) : '') + '.' + untouched;
+  return quantity(pending.length, 'proposed action') + (removals.length ? ', including ' + listed(removals) : '') + '.';
 }
 
 function attentionBadges(actions: PlanReportAction[]): string {
@@ -134,7 +132,7 @@ function attentionBadges(actions: PlanReportAction[]): string {
     .map(([count, kind, label, tip]) => `<span class="badge" data-badge="${kind}" title="${escape(tip(count))}" aria-label="${escape(tip(count))}">${count} ${label(count)}</span>`).join('');
 }
 
-function lightToneFor(report: PlanReport): boolean {
+export function lightToneFor(report: PlanReport): boolean {
   return !report.blocked.length && !report.warnings.length && !report.setupPurpose && !report.approval
     && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
     && routinePlanActions(report.actions);
@@ -148,18 +146,22 @@ function reviewPriority(action: PlanReportAction): number {
 }
 
 /** The decision and the export share the same preview. The complete list stays in plan order. */
-export function renderPlanOverview(report: PlanReport): string {
-  const badges = attentionBadges(report.actions);
+export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeof describePlanAction>): string {
+  const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
+  const pending = proposedActions(report);
+  const badges = attentionBadges(accessCheck ? report.actions : pending);
   const flags = badges ? `<span class="badges">${badges}</span>` : '';
-  if (report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope) {
+  if (accessCheck) {
     return flags ? `<p class="headline">${flags}</p>` : '';
   }
-  const pending = report.actions.filter(action => !leftAlone(action));
+  if (single) {
+    return (single.effect ? `<p class="single-effect">${escape(single.effect)}</p>` : '') + flags;
+  }
   const lightTone = lightToneFor(report);
   const others = pending.filter(action => !action.repositoryFiles?.length);
   const preview = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b)).slice(0, 3);
   const items = preview.map(action => {
-    const { title, effect } = describePlanAction(action, lightTone);
+    const { title, effect } = describePlanAction(action, lightTone, report.setupPurpose);
     return `<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(providerName(action.provider))}</span>${effect ? `<p>${escape(effect)}</p>` : ''}</li>`;
   }).join('');
   const more = others.length > preview.length ? `<a href="#review">Review all ${pending.length} proposed actions ↓</a>` : '';
@@ -201,9 +203,9 @@ ${paths ? `<details><summary>Show workflow file paths</summary><ul>${paths}</ul>
   }).join('');
 }
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean) {
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, purpose?: PlanReport['setupPurpose']) {
   const type = reviewType(action);
-  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone);
+  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, purpose);
   const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
   const flags = [
     action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
@@ -225,9 +227,9 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}</dl></div></details></li>`;
 }
 
-export function renderPlanReportContent(report: PlanReport, options: { localReview?: boolean; overviewInHeading?: boolean } = {}): string {
+export function renderPlanActions(report: PlanReport): string {
   const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
-  // Things that already match are not listed: nothing happens to them, so they are only counted in the sentence.
+  // The action list omits resources that already match.
   // One that still needs the reader's OK stays. An access check is a list of checks, not changes, so it shows every one.
   const actions = accessCheck ? report.actions : report.actions.filter(action => !leftAlone(action));
   const map = buildReportMap(actions);
@@ -237,35 +239,8 @@ export function renderPlanReportContent(report: PlanReport, options: { localRevi
   const titles = actions.map(actionTitle);
   const lightTone = !accessCheck && lightToneFor(report);
   const rows = actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone)).join('');
-  const { warnings, costs, next, detail, background } = groupPlanNotices(report);
-  const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
-    + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
-    + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
-    + notice('Database cost and protection', costs, 'info') + notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []);
-  // One small line says where the plan acts, each place a link to its own console. On the local review page the heading
-  // above already names the plan and when it was saved, so neither is repeated here; a saved report file has no such
-  // heading and keeps both, in this same line.
-  const where = [
-    options.localReview ? '' : escape(humanize(report.scope)),
-    ...cloudFacts(report).map(({ label, value, href }) => typeof value === 'string' ? `${escape(label)} ${href
-      ? `<a href="${escape(href)}" ${options.localReview ? 'target="_blank" rel="noopener noreferrer"' : 'rel="noreferrer"'} aria-label="${escape(label + ' ' + value)}">${escape(value)}</a>`
-      : escape(value)}` : ''),
-    options.localReview ? '' : `Created ${timeTag(report.createdAt)}`,
-  ].filter(Boolean).map(item => `<span>${item}</span>`).join('');
-  // What a file copy moves between, and how a whole plan is approved, are part of what is being agreed to and stay as they were.
-  const metadata = [
-    ...(report.bucketCopy ? [
-      fact('Railway source bucket', escape(report.bucketCopy.sourceBucket)),
-      fact('Google Cloud destination bucket', `<a href="https://console.cloud.google.com/storage/browser/${encodeURIComponent(report.bucketCopy.targetBucket)}" target="_blank" rel="noopener noreferrer">${escape(report.bucketCopy.targetBucket)}</a>`),
-      fact('Copy job account', escape(report.bucketCopy.copyAccount)),
-    ] : []),
-    fact('Approval', !options.localReview && report.approval === 'whole-plan' ? 'Approve the whole plan in the chat or terminal where you requested it.' : undefined),
-  ].join('');
-  return `${options.overviewInHeading ? '' : renderPlanOverview(report)}${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}
-${options.overviewInHeading ? '' : repositoryPullRequestReview(report)}
-${notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : ''}
-${mapSection(map, accessCheck)}
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report.setupPurpose)).join('');
+  return `${mapSection(map, accessCheck)}
 <section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2><span class="muted">${quantity(actions.length, 'action')}</span></div>
 ${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
 <div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
@@ -274,6 +249,38 @@ ${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" 
 <p class="result-count" role="status" aria-live="polite" id="result-count"></p>
 <p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p><ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
 </section>`;
+}
+
+export function renderPlanNotices(report: PlanReport): string {
+  const { warnings, costs, next, detail, background } = groupPlanNotices(report);
+  const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
+    + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
+    + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
+    + notice('Database cost and protection', costs, 'info') + notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []);
+  return notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : '';
+}
+
+export function renderPlanFacts(report: PlanReport, localReview = false): string {
+  // One small line says where the plan acts, each place a link to its own console. On the local review page the heading
+  // above already names the plan and when it was saved, so neither is repeated here; a saved report file has no such
+  // heading and keeps both, in this same line.
+  const where = [
+    localReview ? '' : escape(humanize(report.scope)),
+    ...cloudFacts(report).map(({ label, value, href }) => typeof value === 'string' ? `${escape(label)} ${href
+      ? `<a href="${escape(href)}" ${localReview ? 'target="_blank" rel="noopener noreferrer"' : 'rel="noreferrer"'} aria-label="${escape(label + ' ' + value)}">${escape(value)}</a>`
+      : escape(value)}` : ''),
+    localReview ? '' : `Created ${timeTag(report.createdAt)}`,
+  ].filter(Boolean).map(item => `<span>${item}</span>`).join('');
+  // What a file copy moves between, and how a whole plan is approved, are part of what is being agreed to and stay as they were.
+  const metadata = [
+    ...(report.bucketCopy ? [
+      fact('Railway source bucket', escape(report.bucketCopy.sourceBucket)),
+      fact('Google Cloud destination bucket', `<a href="https://console.cloud.google.com/storage/browser/${encodeURIComponent(report.bucketCopy.targetBucket)}" target="_blank" rel="noopener noreferrer">${escape(report.bucketCopy.targetBucket)}</a>`),
+      fact('Copy job account', escape(report.bucketCopy.copyAccount)),
+    ] : []),
+    fact('Approval', !localReview && report.approval === 'whole-plan' ? 'Approve the whole plan in the chat or terminal where you requested it.' : undefined),
+  ].join('');
+  return `${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}`;
 }
 
 export function renderPlanReportHtml(report: PlanReport, options: { localReview?: boolean } = {}): string {
@@ -288,5 +295,5 @@ ${options.localReview ? '' : `<header class="mast"><div class="mast-inner"><div 
 <svg class="brand-mark" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m3 18 5-12m1 12 5-12m1 12 5-12"/></svg>
 Hypervibe <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
 <main><div class="title-row"><h1>${escape(report.project)}</h1>${report.environment ? `<span class="environment">Environment · ${escape(report.environment)}</span>` : ''}</div>
-${renderPlanReportContent(report, options)}</main><script>${planReportBrowser}</script></body></html>\n`;
+${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${renderPlanNotices(report)}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
 }

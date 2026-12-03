@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { ReviewArtifact } from '../adapters/storage/local-review-catalog.js';
-import { onlyPullRequestFiles, proposedActionCount, renderPlanOverview, renderPlanReportContent, repositoryPullRequestReview } from './plan-report-html.js';
+import { lightToneFor, onlyPullRequestFiles, proposedActions, renderPlanActions, renderPlanFacts, renderPlanNotices, renderPlanOverview, repositoryPullRequestReview } from './plan-report-html.js';
+import { describePlanAction } from './plan-action-copy.js';
+import { transferAccessCheckScope, transferFileAccessCheckScope } from '../domain/plan/plan-report.js';
 import { planReportBrowser } from './plan-report-browser.js';
 import { planReportStyle } from './plan-report-style.js';
 import { LOCAL_PAGE_ICON_LINK } from '../utils/local-page-icon.js';
@@ -25,7 +27,6 @@ nav { font-size: .9rem }
 main { padding: clamp(28px, 5vw, 58px) 0 64px }
 h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.12; letter-spacing: -.045em }
 h2 { font-size: 1.2rem; letter-spacing: -.02em }
-.kind { font-size: .87rem; color: #afc0c7; margin-bottom: 6px }
 main > section { margin-top: 28px }
 .review-meta { margin-top: 12px; color: #bac8cd; font-size: .9rem; gap: 8px 18px }
 .review-meta div { display: flex; gap: 6px }
@@ -44,9 +45,11 @@ main > section { margin-top: 28px }
 .sub { display: block; color: #afc0c7; font-size: .85rem; margin-top: 3px }
 .arrow { color: #8ce2bb; font-size: 1.3rem }
 .evidence { padding: 20px clamp(14px, 3vw, 26px); background: #131b1f; border: 1px solid #35444b; border-radius: 10px }
-.review-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px 28px }
-.review-heading > :first-child { flex: 1 1 26rem; min-width: 0 }
-.decision { max-width: 23rem; margin: 0 }
+.review-decision { max-width: 52rem; margin-inline: auto }
+.review-decision h1 { font-size: clamp(1.85rem, 3.4vw, 2.6rem); max-width: 32ch; text-wrap: balance }
+.review-context { color: #afc0c7; font-size: .95rem; margin-bottom: .75rem }
+.review-decision .single-effect { margin-top: 1rem; max-width: 65ch }
+.decision { margin: 1.6rem 0 }
 .decision p { margin-top: 6px; color: #bac8cd; font-size: .9rem }
 .decision p:empty { display: none }
 .decision form { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap }
@@ -54,7 +57,11 @@ main > section { margin-top: 28px }
 .decision button:hover { background: #a7efcd }
 .decision button:disabled { opacity: .65; cursor: wait }
 .evidence { margin-top: 28px }
-.plan-details { padding-top: 12px; border-top: 1px solid #35444b }
+.plan-details { margin-top: 28px; border-top: 1px solid #35444b }
+.plan-details > summary { cursor: pointer; padding: 16px 0; font-weight: 550; color: #bac8cd }
+.plan-details > summary:hover { color: #edf3f4 }
+.plan-details .review-meta { margin: 0 0 10px }
+.plan-details summary:focus-visible { outline: 2px solid #8ce2bb; outline-offset: 3px }
 .evidence ul { padding-left: 1.2rem; margin-top: 8px }
 .evidence li+li { margin-top: .4rem }
 a:focus-visible, button:focus-visible { outline: 2px solid #8ce2bb; outline-offset: 4px }
@@ -145,20 +152,33 @@ export function reviewIndex(items: ReviewArtifact[], home: string) {
     : '<p class="empty">Plans and results saved by Hypervibe will appear here.</p>'), items.length ? filterScript : undefined);
 }
 export function reviewDetail(item: ReviewArtifact, home: string, path: string, related: ReviewArtifact[], csrf?: string) {
-  const meta = [['Project', item.project && escape(item.project)], ['Environment', item.report?.environment && escape(item.report.environment)], ['Saved', timeTag(item.createdAt)]]
-    .filter(([, value]) => value).map(([key, value]) => `<div><dt>${key}</dt><dd>${value}</dd></div>`).join('');
+  const report = item.report;
+  const pending = report ? proposedActions(report) : [];
+  const sole = pending.length === 1 ? pending[0] : undefined;
+  const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length && report.scope !== transferFileAccessCheckScope && report.scope !== transferAccessCheckScope
+    ? describePlanAction(sole, lightToneFor(report), report.setupPurpose) : undefined;
+  const rename = report?.setupPurpose === 'google-project-rename' && single && sole?.type === 'update';
+  const title = single?.title ?? item.title;
+  const time = timeTag(item.createdAt);
+  const saved = time ? `<dl class="review-meta"><div><dt>Saved</dt><dd>${time}</dd></div></dl>` : '';
+  const context = rename && report.cloudTarget?.provider === 'gcp'
+    ? `Google Cloud project · ${escape(report.cloudTarget.projectId)}`
+    : [item.project, report?.environment].filter(Boolean).map(value => escape(value!)).join(' · ');
   const details = item.details.length ? `<section class="evidence"><h2>${item.kind === 'result' ? 'Recorded outcome' : 'Plan summary'}</h2>
 <ul>${item.details.map(detail => `<li>${escape(detail)}</li>`).join('')}</ul></section>` : '';
-  const overview = item.report ? renderPlanOverview(item.report) + repositoryPullRequestReview(item.report) : '';
-  const count = item.report ? proposedActionCount(item.report) : 0;
-  const approveLabel = item.report && onlyPullRequestFiles(item.report.actions)?.length ? 'Approve pull request plan'
-    : count > 1 && !item.report?.approval ? `Approve all ${count} actions` : 'Approve plan';
-  const report = item.report ? `<section class="plan-details" aria-label="Plan details">${renderPlanReportContent(item.report, { localReview: true, overviewInHeading: true })}</section>` : '';
+  const approveLabel = rename ? 'Approve rename' : report && onlyPullRequestFiles(report.actions)?.length ? 'Approve pull request plan'
+    : pending.length > 1 && !report?.approval ? `Approve all ${pending.length} actions` : 'Approve plan';
+  const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision"><form hidden id="approval" method="post" action="${path}/approve">
-<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button>${item.report?.actions.length ? '<a href="#review">View action details</a>' : ''}</form>
-<p id="approval-note">Approval records your consent to this plan. Your agent can then carry it out.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
-    : item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}.</p></div>` : '';
+<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button></form>
+<p id="approval-note">After approval, return to your agent to apply the plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
+    : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Return to your agent to apply the plan.</p></div>` : '';
+  const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
+    ? '' : `<div class="current-state">${state(item)}</div>`;
+  const heading = `${context ? `<p class="review-context">${context}</p>` : ''}<h1>${escape(title)}</h1>${status}`;
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
-  const heading = `<div class="review-heading"><div><p class="kind">${kind(item)}</p><h1>${escape(item.title)}</h1><dl class="review-meta">${meta}</dl><div class="current-state">${state(item)}</div></div>${overview ? '' : approval}</div>`;
-  return page(item.title, home, heading + overview + (overview ? approval : '') + details + report + links, csrf ? approvalScript : undefined, Boolean(item.report));
+  const facts = report ? renderPlanFacts(report, true) : '';
+  const summary = report ? renderPlanOverview(report, single) + repositoryPullRequestReview(report) + renderPlanNotices(report) : '';
+  const disclosure = report ? `<details class="plan-details"><summary>Plan details</summary>${saved}${rename ? facts : ''}${renderPlanActions(report)}</details>` : '';
+  return page(title, home, `<div class="review-decision">${heading}${report ? '' : saved}${summary}${rename ? '' : facts}${details}${approval}${disclosure}${links}</div>`, canApprove ? approvalScript : undefined, Boolean(report));
 }

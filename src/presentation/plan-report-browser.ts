@@ -37,6 +37,8 @@ export const planReportBrowser = localTimeScript + `
     const hash = location.hash.slice(1);
     const node = nodes.find(item => 'group-' + item.dataset.group === hash);
     const row = rows.find(item => item.id === hash);
+    const disclosure = review.closest('details.plan-details');
+    if (disclosure && (row || node || hash === 'review' || hash === 'resource-map')) disclosure.open = true;
     activeGroup = node ? node.dataset.group : null;
     for (const item of nodes) {
       if (item === node) item.setAttribute('aria-current', 'true');
@@ -111,7 +113,7 @@ export const planReportBrowser = localTimeScript + `
   document.getElementById('print')?.addEventListener('click', () => window.print());
   let closed = [];
   window.addEventListener('beforeprint', () => {
-    closed = rows.map(row => row.querySelector('details')).filter(detail => !detail.open);
+    closed = [...document.querySelectorAll('details.plan-details, .action-row > details')].filter(detail => !detail.open);
     closed.forEach(detail => { detail.open = true; });
   });
   window.addEventListener('afterprint', () => { closed.forEach(detail => { detail.open = false; }); });
