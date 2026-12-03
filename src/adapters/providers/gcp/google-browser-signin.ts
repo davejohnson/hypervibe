@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { LOCAL_PAGE_ICON_LINK } from '../../../utils/local-page-icon.js';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import packagedClient from './google-desktop-client.json' with { type: 'json' };
 
 /**
  * One-time Google sign-in for GCP setup without gcloud: the OAuth 2.0
@@ -22,7 +23,7 @@ export const GOOGLE_ADMIN_SCOPES = ['https://www.googleapis.com/auth/cloud-platf
 
 export function configuredGoogleOAuthClient(env: NodeJS.ProcessEnv = process.env): GoogleOAuthClient | undefined {
   const clientId = env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID?.trim();
-  if (!clientId) return undefined;
+  if (!clientId) return packagedClient.clientId ? packagedClient : undefined;
   const clientSecret = env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_SECRET?.trim();
   return { clientId, ...(clientSecret ? { clientSecret } : {}) };
 }
