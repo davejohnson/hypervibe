@@ -1466,7 +1466,7 @@ describe('hv_rollback', () => {
     await t.close();
   });
 
-  it.each(['missing', 'edited'] as const)('identifies a %s companion file while the main workflow still matches', async kind => {
+  it.each(['missing', 'edited', 'older review', 'retired companion'] as const)('explains companion file drift using the saved review (%s)', async kind => {
     const { project, environment } = seedManagedCiRollbackProject(`restart-companion-${kind}`);
     const store = new SpecStore();
     const spec = store.get(project)!.spec;
@@ -1480,20 +1480,30 @@ describe('hv_rollback', () => {
     const workflow = buildBranchDeployWorkflow('railway', targets[0]!, migration, ios);
     const files = [{ path: workflow.path, content: workflow.content }, ...workflow.companionFiles!];
     const companion = workflow.companionFiles![0]!.path;
+    const reviewedFiles = kind === 'older review' ? files.map(file => ({ ...file, content: file.content + '\n# older template\n' })) : files;
     new EnvironmentRepository().updatePlatformBindings(environment.id, { ci: { deployBranch: { [workflow.path]: {
-      contentHash: workflowFilesContentHash(files), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration, ios }),
+      contentHash: workflowFilesContentHash(reviewedFiles), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration, ios }),
       managedPaths: files.map(file => file.path),
     } } } });
+    if (kind === 'retired companion') store.replace(project, spec);
     const read = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, path) => {
-      if (path === companion) return kind === 'missing' ? null : 'edited companion';
-      return files.find(file => file.path === path)?.content ?? null;
+      if (path === companion && kind !== 'retired companion') return kind === 'missing' ? null : 'edited companion';
+      return reviewedFiles.find(file => file.path === path)?.content ?? null;
     });
     const trigger = mockPreviousSuccessfulRelease(workflow, 'c'.repeat(40), 'b'.repeat(40));
     const t = await makeClient();
     const result = await t.call('hv_deploy', { project: project.name, env: 'production', redeployCurrent: true, confirm: true });
     expect(result.ok).toBe(false);
-    expect(result.error.message).toContain(`Companion file ${companion} ${kind === 'missing' ? 'is missing' : 'differs from'}`);
-    expect(result.error.message).not.toContain(workflow.path);
+    if (kind === 'retired companion') {
+      expect(result.error.message).toContain(`Retired managed file ${companion}`);
+      expect(result.error.message).not.toContain('workflow files in GitHub differ');
+    } else if (kind === 'older review') {
+      expect(result.error.message).toContain('workflow files in GitHub differ from the set previously approved');
+      expect(result.error.message).not.toContain(companion);
+    } else {
+      expect(result.error.message).toContain(`Companion file ${companion} ${kind === 'missing' ? 'is missing' : 'differs from'}`);
+    }
+    if (kind !== 'retired companion') expect(result.error.message).not.toContain(workflow.path);
     expect(read).toHaveBeenCalledTimes(files.length);
     expect(trigger).not.toHaveBeenCalled();
     await t.close();
