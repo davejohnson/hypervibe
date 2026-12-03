@@ -1,3 +1,4 @@
+import { workloadNameProblems } from '../domain/services/resource-names.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
 import { cloudDomainRemovalPending } from './cloud-domain.js';
@@ -313,9 +314,24 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
 }
 
 /** Desired state the AWS engine cannot manage yet; listed problems block planning instead of being ignored. */
-export function awsEngineProblems(spec: ProjectSpec, environmentName: string, previous?: AwsEngineBinding): string[] {
+export function awsEngineProblems(spec: ProjectSpec, environmentName: string, previous?: AwsEngineBinding,
+  prefix = awsPrefix(spec.project, environmentName)): string[] {
   const environment = spec.environments[environmentName]!;
   const problems: string[] = [...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName)];
+  problems.push(...workloadNameProblems(environment.services, (name, service) => {
+    const key = awsKey(name);
+    const native = awsResourceName(prefix, name);
+    if ((service.workloadKind ?? 'web') === 'web' && service.public !== false) {
+      return [`aws_ecs_express_gateway_service.${key}`, `ECS service "${native}"`];
+    }
+    const targets = [`aws_ecs_task_definition.${key}`, `ECS task family "${native}"`];
+    const schedule = (suffix: string) => [`aws_scheduler_schedule.${key}${suffix.replaceAll('-', '_')}`, `AWS schedule "${native}${suffix}"`];
+    if (service.workloadKind === 'cron') return [...targets, ...schedule('')];
+    targets.push(`ECS service "${native}"`);
+    if (service.onDemand) targets.push(...schedule('-waker'));
+    if (service.onDemand?.nextWorkAtQuery) targets.push(...schedule('-waker-next'));
+    return targets;
+  }));
   if (!environment.database && previous && (previous.databasePlacement || previous.sharedDatabase || previous.databaseLoginAt || previous.database)) {
     const placement = boundDatabasePlacement('aws', previous) === 'app' ? 'shared' : 'dedicated';
     problems.push(`This environment still owns a database on its ${placement} Aurora cluster. Restore the database declaration to preserve it. To retire the environment, review hv_plan with scope="teardown" including its database removal action.`);
@@ -667,7 +683,9 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const environmentSpec = spec.environments[environmentName]!;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   const placement = reviewSharedDatabasePlacements(ctx, params);
-  const problems = [...awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined), ...placement.blocked];
+  const legacy = existing && awsLegacyNames(existing, awsStateExists(project.id, existing.id));
+  const prefix = awsPrefix(project.name, environmentName, Boolean(legacy));
+  const problems = [...awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined, prefix), ...placement.blocked];
   if (problems.length) return { blocked: problems };
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };
