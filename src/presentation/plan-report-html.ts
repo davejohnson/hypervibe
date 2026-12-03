@@ -159,15 +159,23 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   }
   const lightTone = lightToneFor(report);
   const others = pending.filter(action => !action.repositoryFiles?.length);
-  const preview = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b)).slice(0, 3);
+  // What changes is the list itself: every change, the riskiest first. Only a plan too long to list whole is summed up.
+  const preview = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b)).slice(0, 12);
+  const whole = preview.length > 0 && preview.length === pending.length;
   const items = preview.map(action => {
     const { title, effect } = describePlanAction(action, lightTone, report.setupPurpose);
-    return `<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(providerName(action.provider))}</span>${effect ? `<p>${escape(effect)}</p>` : ''}</li>`;
+    // Each line carries its own cost, once. A sentence saying there is nothing more to say stays with the action's details.
+    const rest = effect?.replace(/\s?This can incur charges\./, '').replace('The plan gives no further detail about this update.', '').trim();
+    const where = providerName(action.provider) + (action.billable ? ' · may incur charges' : '');
+    return `<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(where)}</span>${rest ? `<p>${escape(rest)}</p>` : ''}</li>`;
   }).join('');
-  const more = others.length > preview.length ? `<a href="#review">Review all ${pending.length} proposed actions ↓</a>` : '';
+  const more = others.length > preview.length ? `<a href="#review">See all ${pending.length} changes ↓</a>` : '';
   const counted = headline(report, pending, lightTone);
-  const sentence = oneListedAction && counted === '1 proposed action.' ? '' : `<span>${escape(counted)}</span>`;
-  return `<div class="plan-overview">${sentence || flags ? `<p class="headline">${sentence}${flags}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
+  const sentence = whole && /^\d+ proposed actions?[.,]/.test(counted) ? '' : `<span>${escape(counted)}</span>`;
+  // The data badge stays on any plan. The others repeat what each listed line already says.
+  const kept = whole ? attentionBadges(pending, true) : '';
+  const summed = whole ? (kept ? `<span class="badges">${kept}</span>` : '') : flags;
+  return `<div class="plan-overview">${sentence || summed ? `<p class="headline">${sentence}${summed}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
 }
 
 function repositoryFileLabel(path: string): string {

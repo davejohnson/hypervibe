@@ -40,7 +40,7 @@ describe('explaining plan actions to an app builder', () => {
     const input = report([step('update', 'database', 'archive', { dataBearing: true, billable: true, requiresConfirm: true })]);
     for (const html of [beforeApproval(decision(input)), text(renderPlanReportHtml(input)).split('Resource map')[0]!]) {
       expect(html).toContain('1 holds data');
-      expect(html).toContain('This can incur charges.');
+      expect(html).toMatch(/incur charges/);
       expect(html).not.toMatch(/1 proposed action|1 flagged for confirmation|1 may incur charges/);
     }
   });
@@ -55,6 +55,28 @@ describe('explaining plan actions to an app builder', () => {
     for (const marker of ['id="resource-map"', 'id="search"', 'id="action-type"']) expect(long).toContain(marker);
     expect(long).not.toContain('<details open>');
     expect(renderPlanReportHtml(report(steps.slice(0, 1)))).not.toContain('id="resource-map"');
+  });
+  it('lists every change of a plan beside the approve button instead of counting them', () => {
+    const names = ['web', 'worker', 'jobs', 'cron', 'mail', 'search'];
+    const steps = [...names.map(name => step('create', 'service', name, { billable: name === 'web', requiresConfirm: true })),
+      step('destroy', 'cache', 'old', { dataBearing: true, requiresConfirm: true })];
+    const explanation = beforeApproval(decision(report(steps)));
+    for (const name of [...names, 'old']) expect(explanation).toContain('“' + name + '”');
+    // The removal leads, with what it risks. The charge sits on its own line, said once and briefly.
+    expect(explanation.indexOf('“old”')).toBeLessThan(explanation.indexOf('“web”'));
+    expect(explanation).toMatch(/erase/);
+    expect(explanation).toContain('Create the “web” app service · Railway · may incur charges');
+    expect(beforeApproval(decision(report([...steps, step('update', 'secret', 'API_KEY')])))).not.toContain('no further detail');
+    expect(explanation).not.toMatch(/This can incur charges|proposed action|flagged for confirmation|\d+ may incur charges|Review all/);
+
+    // Past a dozen, the page lists the first dozen and says how many changes there are and what they involve.
+    const many = Array.from({ length: 14 }, (_, index) => step('create', 'service', 'app' + index, { billable: true }));
+    const long = beforeApproval(decision(report(many)));
+    expect(long).toContain('14 proposed actions.');
+    expect(long).toContain('14 may incur charges');
+    expect(long).toContain('See all 14 changes');
+    expect(long).toContain('“app11”');
+    expect(long).not.toContain('“app12”');
   });
   it('ends a recorded reason with a full stop before the next sentence', () => {
     const local = decision(report([step('create', 'service', 'web', { reason: 'Create the service for this app', billable: true })]));
@@ -147,8 +169,9 @@ describe('explaining plan actions to an app builder', () => {
     const creates = ['web', 'worker', 'jobs', 'metrics', 'images'].map(name => step('create', 'service', name));
     const html = decision(report([...creates, step('replace', 'volume', 'uploads', { dataBearing: true })]));
     expect(beforeApproval(html)).toMatch(/uploads/);
-    expect(beforeApproval(html)).toMatch(/6 (proposed )?actions/i);
-    expect(html).toContain('href="#review"');
+    // Six changes fit beside approval, so each is named there and none is left to a count.
+    for (const name of ['web', 'worker', 'jobs', 'metrics', 'images']) expect(beforeApproval(html)).toContain('“' + name + '”');
+    expect(beforeApproval(html)).toMatch(/uploads.*(erase|data)/i);
   });
 
   it('previews long lists of settings and links to the complete explanation', () => {

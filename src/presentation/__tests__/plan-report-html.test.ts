@@ -107,9 +107,13 @@ describe('standalone infrastructure plan report', () => {
 
   it('counts proposed actions and explicitly names deletions and replacements', () => {
     const sentence = (actions: PlanReportAction[]) => /<p class="headline"><span>([^<]*)<\/span>/.exec(renderPlanReportHtml(report(actions)))?.[1];
-    expect(sentence([action('a', 'A'), action('b', 'B'), action('c', 'C', { type: 'update' })])).toBe('3 proposed actions.');
-    expect(sentence([action('a', 'A'), action('d', 'D', { type: 'destroy' })])).toBe('2 proposed actions, including 1 removal.');
-    expect(sentence([action('r', 'R', { type: 'replace' })])).toBe('1 proposed action, including 1 replacement.');
+    // A short plan lists every change, so a bare count of them is left out.
+    expect(sentence([action('a', 'A'), action('b', 'B'), action('c', 'C', { type: 'update' })])).toBeUndefined();
+    const dozen = Array.from({ length: 12 }, (_, index) => action('a' + index, 'A' + index));
+    expect(sentence([...dozen, action('z', 'Z')])).toBe('13 proposed actions.');
+    expect(sentence([...dozen, action('d', 'D', { type: 'destroy' })])).toBe('13 proposed actions, including 1 removal.');
+    expect(sentence([...dozen, action('r', 'R', { type: 'replace' })])).toBe('13 proposed actions, including 1 replacement.');
+    expect(sentence([action('a', 'A'), action('d', 'D', { type: 'destroy' })])).toBeUndefined();
     expect(sentence([action('n', 'N', { type: 'noop' })])).toBe('No changes proposed. The to-do list can take a nap.');
     expect(sentence([])).toBe('This plan lists no actions.');
     expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBeUndefined();
@@ -149,6 +153,8 @@ describe('standalone infrastructure plan report', () => {
   it('puts what needs attention in small badges beside the sentence, explained in their tooltips', () => {
     const html = renderPlanReportHtml(report([
       action('db', 'Catalog', { requiresConfirm: true, billable: true, dataBearing: true }), action('web', 'web', { billable: true }), action('key', 'key'),
+      // Badges summarize a plan too long to list whole.
+      ...Array.from({ length: 10 }, (_, index) => action('more' + index, 'more' + index)),
     ]));
     expect(html).toContain('<span class="badge" data-badge="confirm" title="1 step requires explicit confirmation." aria-label="1 step requires explicit confirmation.">1 flagged for confirmation</span>');
     expect(html).toContain('title="2 steps may incur provider charges."');
