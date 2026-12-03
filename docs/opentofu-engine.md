@@ -464,7 +464,7 @@ identity keeps no role on a limited secret or on any scope that contains it.
 All of this is in the environment's own plan. Each plan with a limited secret
 also lists the shared identity's role assignments in Azure and is blocked if a
 built-in role that reads vault secrets, changes access or uses other
-identities (Key Vault Secrets User/Officer/Administrator, Owner, Contributor,
+identities (Key Vault Secrets User/Officer/Administrator, Key Vault Data Access Administrator, Owner, Contributor,
 User Access Administrator, RBAC Administrator, Managed Identity
 Operator/Contributor) sits at the secret, its vault, the resource group or the
 subscription. Custom roles, roles held through a group and management-group
