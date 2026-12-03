@@ -1,3 +1,4 @@
+import { GITHUB_PUSH_PAUSE, githubPushPauseAction } from './github-push-pause.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
@@ -334,6 +335,19 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires its two reviewed Railway secret actions and an encrypted pair.' });
   }
 
+  if (document.actions.some(action => action.metadata?.operation === GITHUB_PUSH_PAUSE)) {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'productionSource'];
+    const action = githubPushPauseAction.safeParse(document.actions[0]);
+    if (!action.success || document.scope !== 'pause-autodeploy' || document.actions.length !== 1
+      || action.data.resource.name !== document.environmentName || document.observedFingerprint !== null
+      || !Array.isArray(document.reviewConfirmActions) || (action.data.requiresConfirm
+        ? document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id
+        : document.reviewConfirmActions.length !== 0)
+      || Object.keys(document).some(key => !fields.includes(key))) {
+      ctx.addIssue({ code: 'custom', message: 'Pausing a managed workflow requires its isolated review and exact accepted file.' });
+    }
+    return;
+  }
   if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {
     const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'warnings', 'reviewBlockers', 'productionSource'];
     const actionIds = new Set(document.actions.map(action => action.id));

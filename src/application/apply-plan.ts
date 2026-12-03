@@ -1,3 +1,5 @@
+import { canonicalJsonSha256 } from '../lib/canonical-json.js';
+import { GITHUB_PUSH_PAUSE, githubPushPauseAction } from '../domain/plan/github-push-pause.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
@@ -830,6 +832,25 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
+  if (planScope === 'pause-autodeploy' && loaded.document.actions[0]?.metadata?.operation === GITHUB_PUSH_PAUSE) {
+    const action = githubPushPauseAction.safeParse(loaded.document.actions[0]);
+    const block = (reason: string): PlanApplyOutcome => ({kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github', reason }]});
+    if (!action.success || params.alwaysRunBootstrap || loaded.run.projectId !== project.id
+      || action.data.metadata.projectId !== project.id || action.data.metadata.environmentId !== loaded.run.environmentId) {
+      return block('The workflow pause review does not belong to the selected project and environment.');
+    }
+    const target = {project, spec, specRevision: params.specRevision, environmentName: envName};
+    const { reviewGitHubPushPause, publishGitHubPushPause } = await import('./github-push-pause.js');
+    if (action.data.type === 'noop') {
+      const fresh = await reviewGitHubPushPause(ctx, target);
+      if ('blocked' in fresh || canonicalJsonSha256(fresh.action) !== canonicalJsonSha256(action.data)) {
+        return block('The previously paused workflow changed. Review a new pause plan.');
+      }
+    }
+    const result = await executor.execute({planRunId: planId, confirmActions: params.confirmActions, currentSpecRevision: params.specRevision,
+      handler: reviewed => publishGitHubPushPause(ctx, target, reviewed)});
+    return {kind: 'executed', envName, result, actionScopedWarnings: []};
+  }
   if (planScope === 'native-commit-release') {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };

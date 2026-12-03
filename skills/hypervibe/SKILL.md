@@ -65,6 +65,16 @@ Use any branch to inspect the app or edit its setup. Before changing production,
 use the commit currently published on its configured branch. If another change
 lands after preview, update the checkout and preview production again.
 
+When a managed GitHub Actions deployment still runs on pushes after you publish
+`deploy.autoDeploy: false` on its default branch, use `hv_plan scope="pause-autodeploy"` with
+the project and environment. Applying that review opens a PR to remove the push
+event from the accepted workflow. The change takes effect when the PR merges.
+Run the same plan to verify manual dispatch is the only event. Release, rollback
+and credential checks still require their usual accepted contracts. Earlier
+runs can still finish. Use `hv_ci_status` to inspect them. During a source
+handoff, `hv_inspect` with the hosting provider, project and environment can
+verify each bound service's native source separately.
+
 1. Establish the requested application and exact repository/environment context.
    Inspect the relevant repository and existing desired state. For a fresh
    repository, `hv_spec` with no arguments may return `initialized: false`; use

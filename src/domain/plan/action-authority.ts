@@ -1,3 +1,4 @@
+import { githubPushPauseAction, GITHUB_PUSH_PAUSE } from './github-push-pause.js';
 import { isDatabasePasswordAction, DATABASE_PASSWORD_OPERATIONS } from './database-password-plan.contract.js';
 import { isServiceInstanceAction } from '../services/service-instance.service.js';
 import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
@@ -105,6 +106,7 @@ export type PlanMutationCapability =
   | 'stripe.webhook.mutate'
   | 'hosting.env.remove'
   | 'hosting.deploy-source.disconnect'
+  | 'github.ci.pause-push'
   | 'hosting.auto-deploy.set'
   | 'cache.provision'
   | 'cache.env.remove'
@@ -529,6 +531,7 @@ export function resolvePlanActionAuthority(
   if (action.metadata?.operation === API_POLICY_OPERATION && exactResource(action, 'ci', 'hypervibe')
     && action.type === 'update' && action.resource.name === `api-policy:${metadataString(action, 'environmentName')}`
     && metadataString(action, 'desiredHash') && metadataString(action, 'previousHash')) return authority(action, 'api.policy.accept');
+  if (action.metadata?.operation === GITHUB_PUSH_PAUSE && githubPushPauseAction.safeParse(action).success) return authority(action, 'github.ci.pause-push');
   if (
     isGitHubActionsDeployAction(action)
     && exactResource(action, 'ci', 'github')

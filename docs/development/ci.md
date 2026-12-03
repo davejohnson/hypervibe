@@ -74,6 +74,16 @@ If that workflow predates the production branch-head check, Hypervibe can still
 use it for verified immutable rollback when its live files and recorded inputs
 match. A new production release requires the reviewed workflow upgrade.
 
+During a handoff, a source can remain in application maintenance while its
+accepted GitHub release workflow still listens for pushes. For an explicit
+manual branch CI policy, `hv_plan scope="pause-autodeploy"` can propose
+removing that push trigger alone. Match the environment's single-file
+receipt, repository and owner IDs, default branch, published manual policy and
+observed workflow again at apply. Reuse a pending or interrupted proposal only
+while its original base remains in the default branch's history. Preserve dispatch inputs and jobs byte for byte, keep the applied
+contract marker untouched, and allow re-observation of the exact paused file
+after merge. This operation does not transfer repository-wide ownership.
+
 ## DG-103
 
 For a task that explicitly includes CI deployment or deployment verification,

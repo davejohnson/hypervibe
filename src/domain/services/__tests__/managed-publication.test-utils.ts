@@ -20,5 +20,5 @@ export function mockManagedPublication(number: number) {
     pulls.push(pull);
     return pull;
   });
-  return {write, createPull, pulls};
+  return {write, createPull, pulls, refs};
 }

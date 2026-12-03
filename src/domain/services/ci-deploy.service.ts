@@ -205,7 +205,7 @@ export async function databaseUrlSecretForGitHubActions(
   return url ? { name: 'DATABASE_URL', value: url } : null;
 }
 
-function ciBindings(environment: Environment | null): Record<string, ManagedWorkflowBinding> {
+export function ciBindings(environment: Environment | null): Record<string, ManagedWorkflowBinding> {
   const ci = asRecord(environment?.platformBindings?.ci);
   return asRecord(ci?.deployBranch) as Record<string, ManagedWorkflowBinding> | null ?? {};
 }

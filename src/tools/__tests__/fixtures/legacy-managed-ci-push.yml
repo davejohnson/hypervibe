@@ -1,0 +1,80 @@
+name: Deploy Railway (staging)
+
+run-name: Deploy staging ${{ inputs.commit_sha || github.sha }} ${{ inputs.rollback && '(rollback)' || '' }}
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Commit SHA to deploy. Defaults to the selected ref when omitted.'
+        required: false
+        type: string
+      credential_operations:
+        description: 'Non-secret accepted credential operation bindings supplied by Hypervibe.'
+        required: false
+        type: string
+      rollback:
+        description: 'Restore a previously verified release. Hypervibe sets this automatically.'
+        required: false
+        default: false
+        type: boolean
+      expected_latest_run_id:
+        description: 'Latest observed deploy run. Hypervibe uses it to reject stale rollback dispatches.'
+        required: false
+        type: string
+      source_artifact_id:
+        description: 'Verified release artifact selected by Hypervibe for rollback.'
+        required: false
+        type: string
+      source_workflow_run_id:
+        description: 'Successful workflow run that emitted the verified rollback artifact.'
+        required: false
+        type: string
+
+concurrency:
+  group: hypervibe-deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  reconciliation:
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions: {}
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+    steps:
+      - id: ready
+        env:
+          HYPERVIBE_APPLIED_SPEC_HASH: ${{ vars.HYPERVIBE_APPLIED_SPEC_HASH }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != push || -n "$HYPERVIBE_APPLIED_SPEC_HASH" ]]; then echo ready=true; else echo ready=false; fi >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: reconciliation
+    if: needs.reconciliation.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - name: Resolve deploy SHA
+        id: deploy
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const inputSha = ((context.payload.inputs || {}).commit_sha || '').trim();
+            const sha = (inputSha || process.env.GITHUB_SHA).toLowerCase();
+            if (!/^[0-9a-f]{40}$/i.test(sha)) {
+              throw new Error('commit_sha must be a full 40-character Git commit SHA, got: ' + JSON.stringify(inputSha || sha));
+            }
+            const rollbackInput = (context.payload.inputs || {}).rollback;
+            const operation = rollbackInput === true || rollbackInput === 'true' ? 'rollback' : 'deploy';
+            if (operation === 'rollback' && false) {
+              throw new Error('Rollback is unavailable because this provider workflow does not expose a verifiable immutable artifact');
+            }
+            core.setOutput('sha', sha);
+            core.setOutput('operation', operation);
+            core.info((operation === 'rollback' ? 'Restoring' : 'Deploying') + ' commit ' + sha);

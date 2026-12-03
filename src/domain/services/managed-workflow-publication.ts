@@ -8,6 +8,7 @@ type Change = {operation: 'updated' | 'added' | 'removed'; path: string; review?
 export async function publishManagedWorkflow(params: {
   adapter: GitHubWorkflowPublicationPort; audit: PublicationAuditPort; owner: string; repo: string; repository: string; baseBranch: string; baseSha: string;
   legacyBranch: string; desiredFiles: ManagedGitHubFile[]; retiredPaths: string[]; reviewedFileHashes?: Record<string, string | null>;
+  verifyPriorBase?: (sha: string) => Promise<boolean>;
   title: string; body: (changes: Change[]) => string;
 }) {
   const {adapter, audit, owner, repo, repository, baseBranch, baseSha, legacyBranch} = params;
@@ -41,6 +42,10 @@ export async function publishManagedWorkflow(params: {
       }
       const newestFirst = [...pulls].sort((a, b) => b.number - a.number);
       const pull = newestFirst.at(0);
+      if (params.verifyPriorBase && receipt && ref && pull?.state !== 'closed'
+        && (typeof receipt.baseSha !== 'string' || !await params.verifyPriorBase(receipt.baseSha))) {
+        return blocked('The original proposal base is no longer verified on the default branch. Review the existing proposal before publishing again.');
+      }
       if (pull) {
         if (ref && ref.object.sha !== pull.head.sha || receipt && (pull.head.sha !== receipt.head || receipt.pullNumber && receipt.pullNumber !== pull.number)) {
           return blocked('The publication head changed. Review the new commits on the existing branch before publishing.');

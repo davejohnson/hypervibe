@@ -264,7 +264,7 @@ const reviewTitles: Record<string, string> = {
   'managed-ci-publication': 'Automatic deploy setup', 'managed-ci-credentials': 'Automatic deploy access',
   secrets: 'Secret updates', credentials: 'Access key updates', 'dns-engine': 'Domain setup',
   'database-bindings': 'Database connection', 'database-credential-aliases': 'Database connection',
-  repository: 'Repository setup',
+  repository: 'Repository setup', 'pause-autodeploy': 'Pause automatic deployments',
 };
 /** The heading of a saved plan's review page. Internal scope names are identifiers, not words for the reader. */
 export function planReviewTitle(scope: string): string {

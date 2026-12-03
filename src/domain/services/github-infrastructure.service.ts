@@ -1,3 +1,4 @@
+import { releaseSource } from './github-release-source.js';
 import { repositoryEnvironment, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import type { GitHubPullRequestSummary, PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { publishManagedWorkflow } from './managed-workflow-publication.js';
@@ -2680,6 +2681,7 @@ export async function proposeGitHubInfrastructureFiles(params: {
   targetBranch?: string;
   proposalBranch?: string;
   requireDefaultTarget?: boolean;
+  reviewedRepository?: { id: number; ownerId: number };
   publicationAudit?: PublicationAuditPort;
   reconcileManifest?: boolean;
   reviewedFileHashes?: Record<string, string | null>;
@@ -2711,6 +2713,10 @@ export async function proposeGitHubInfrastructureFiles(params: {
   let baseRef: { ref: string; object: { sha: string } } | null;
   try {
     const repositoryInfo = await adapter.getRepository(parts.owner, parts.repo);
+    if (params.reviewedRepository && (repositoryInfo.id !== params.reviewedRepository.id
+      || repositoryInfo.owner?.id !== params.reviewedRepository.ownerId || repositoryInfo.full_name?.toLowerCase() !== repository.toLowerCase())) {
+      return { success: false, status: 'blocked', message: 'The reviewed GitHub repository or owner changed. Run hv_plan again.' };
+    }
     baseBranch = params.targetBranch ?? repositoryInfo.default_branch;
     if (params.requireDefaultTarget && baseBranch !== repositoryInfo.default_branch) {
       return {
@@ -2759,6 +2765,8 @@ export async function proposeGitHubInfrastructureFiles(params: {
     }
     return publishManagedWorkflow({adapter, audit: params.publicationAudit, owner: parts.owner, repo: parts.repo, repository, baseBranch,
       baseSha: baseRef.object.sha, legacyBranch: proposalBranch, desiredFiles, retiredPaths: params.retiredManagedPaths ?? [],
+      ...(params.reviewedRepository && { verifyPriorBase: (previous: string) =>
+        releaseSource.isCommitOnReleaseBranch(previous, baseRef.object.sha, (base, head) => adapter.compareCommits(parts.owner, parts.repo, base, head)) }),
       reviewedFileHashes: params.reviewedFileHashes, title: GITHUB_INFRASTRUCTURE_PR_TITLE,
       body: buildGitHubInfrastructurePullRequestBody});
   }
