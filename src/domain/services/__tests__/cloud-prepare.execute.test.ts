@@ -187,6 +187,21 @@ describe('runCloudPrepare', () => {
       if (!ready) expect(after.policies).toEqual(before.policies);
       expect(setup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ confirm: false }));
     });
+  it('inspects the same verified repository key as launch when both spelling variants exist', async () => {
+    const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL, '10000');
+    const connections = new ConnectionRepository();
+    const exact = connections.findByProviderAndScope('cloudrun', 'davejohnson/hls-property-care')!;
+    connections.updateStatus(exact.id, 'verified');
+    connections.upsertVerifiedBatch([{ provider: 'cloudrun', scope: 'github.com/davejohnson/hls-property-care',
+      credentialsEncrypted: getSecretStore().encryptObject({ projectId: project.name, runtimeServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL,
+        credentials: JSON.stringify({ type: 'service_account', project_id: project.name, client_email: 'former-deployer@hls-property-care.iam.gserviceaccount.com', client_id: '20000' }) }) }]);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
+    const result = await runCloudPrepare({ project, provider: 'cloudrun', workerAccess: 'check', adminAccessToken: 'test' });
+    expect(result).toMatchObject({ workerAccessObservation: { checks: expect.arrayContaining([
+      expect.objectContaining({ role: 'roles/workflows.editor', member: 'serviceAccount:' + DEPLOY_SERVICE_ACCOUNT_EMAIL }),
+    ]) } });
+    expect(setup).not.toHaveBeenCalled();
+  });
   it('keeps grants for a replacement runtime account unknown even when its email still has the roles', async () => {
     const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
     const runtime = 'serviceAccount:' + RUNTIME_SERVICE_ACCOUNT_EMAIL;

@@ -14,6 +14,7 @@ import { GCP_SECRET_SCOPE_CONTRIBUTION } from './gcp-secret-scope.js';
 import type { Project } from '../entities/project.entity.js';
 import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection } from './gcp-environment-target.js';
 import { getProjectScopeHints } from './project-scope.js';
+import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import {
   BUDGET_APIS, BUDGET_PERMISSIONS, environmentBudgetRole,
   GCS_PREPARE_ADDONS,
@@ -177,6 +178,7 @@ export async function runCloudPrepare(params: {
     environmentProjectId: params.environmentProjectId,
     allowRepositoryDefault: params.allowRepositoryDefault,
     workerOperator: operator,
+    workerAccess,
     project,
     gcpProjectId,
     deployServiceAccountEmail: operator?.deployment.email ?? deployServiceAccountEmail,
@@ -634,6 +636,7 @@ function resolveGcpBootstrapTarget(params: {
   environmentProjectId?: string;
   allowRepositoryDefault?: boolean;
   workerOperator?: GoogleProjectOperator;
+  workerAccess?: WorkerPrepareAccess;
   deployServiceAccountEmail?: string;
   runtimeServiceAccountEmail?: string;
 }): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; verifiedDeploymentConnection: boolean; deploymentClientId?: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
@@ -644,8 +647,10 @@ function resolveGcpBootstrapTarget(params: {
   if (environmentProjectId !== undefined && params.gcpProjectId !== undefined && params.gcpProjectId !== environmentProjectId) {
     return { success: false, error: 'The requested GCP project differs from the project selected for this environment.' };
   }
+  const workerRepository = params.workerAccess && environmentProjectId === undefined && parseGitHubRepoFromRemote(params.project.gitRemoteUrl);
+  const repositoryKey = workerRepository ? connectionRepo.findByProviderAndScope('cloudrun', workerRepository) : undefined;
   const cloudRunConnection = params.workerOperator ? undefined : environmentProjectId === undefined
-    ? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
+    ? repositoryKey ?? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
     : findPinnedGcpConnection(connectionRepo, getSecretStore(), ['cloudrun'], params.project.gitRemoteUrl, environmentProjectId, params.allowRepositoryDefault);
   if (environmentProjectId !== undefined && cloudRunConnection && cloudRunConnection.status !== 'verified') {
     return { success: false, error: 'Verify the Cloud Run connection for the selected environment project before preparing it.' };
@@ -709,7 +714,7 @@ function resolveGcpBootstrapTarget(params: {
     gcpProjectId,
     deployServiceAccountEmail,
     ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}),
-    verifiedDeploymentConnection: cloudRunConnection?.status === 'verified',
+    verifiedDeploymentConnection: cloudRunConnection?.status === 'verified' && (environmentProjectId !== undefined || cloudRunConnection.id === repositoryKey?.id),
     ...(deployCredentials?.client_email === deployServiceAccountEmail && { deploymentClientId: deployCredentials.client_id }),
   };
 }

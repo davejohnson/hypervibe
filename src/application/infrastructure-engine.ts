@@ -68,7 +68,7 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { getCloudPreparation, isCloudPreparedForBudgets, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
@@ -260,6 +260,14 @@ export interface EngineContext {
   runtimeServiceAccountEmail: string;
   auth: EngineAuthentication;
   state: EngineStateIdentity;
+}
+
+export function isEngineWorkerPrepared(project: Project, environmentProjectId: string | undefined, adapter: CloudRunAdapter | undefined): boolean {
+  if (!adapter || !isCloudPreparedForWorkerWake(project, environmentProjectId)) return false;
+  const prepared = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  const connection = adapter.engineConnection();
+  return prepared?.gcpProjectId === connection.projectId && prepared.deployServiceAccountEmail === adapter.engineDeploymentIdentity()
+    && prepared.runtimeServiceAccountEmail === connection.runtimeServiceAccountEmail;
 }
 
 export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & Partial<Pick<Project, 'id' | 'name'>>, target?: string | EnvironmentSpec['hosting'], selectedEnvironment?: Environment | null): Promise<CloudRunAdapter | undefined> {
@@ -1217,7 +1225,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (environmentSpec!.cache && !isCloudPreparedForCache(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_CACHE_ACCESS_BLOCKER] };
   }
-  if (Object.values(environmentSpec!.services).some((service) => service.onDemand) && !isCloudPreparedForWorkerWake(preparation, environmentProjectId)) {
+  if (Object.values(environmentSpec!.services).some((service) => service.onDemand) && !isEngineWorkerPrepared(preparation, environmentProjectId, context.adapter)) {
     return { blocked: [ENGINE_WORKER_ACCESS_BLOCKER] };
   }
   if (checkQueues && !sharedAccess?.queues) {

@@ -54,10 +54,11 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage } from '../domain/services/cloud-prepare.js';
 import {
   applyInfrastructureEngine,
   gcpUnboundStateConflict,
+  isEngineWorkerPrepared,
   observeStorageS3Access,
   ENGINE_PLAN_SCOPE,
   type InfrastructurePlanResult,
@@ -496,7 +497,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       ready: isCloudPreparedForCache, options: { memorystoreAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage a private Redis cache and connect the app to it.' },
     { id: 'workers' as const, needed: Object.values(environmentSpec.services).some((service) => service.onDemand),
-      ready: isCloudPreparedForWorkerWake, options: { workerAccess: 'lifecycle' as const },
+      ready: (project: Project, projectId?: string) => isEngineWorkerPrepared(project, projectId, adapter), options: { workerAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage the scheduled checks and permissions for workers that run only while they have work.' },
     { id: 'queues' as const, needed: Object.keys(environmentSpec.queues ?? {}).length > 0,
       ready: (project: Project, projectId?: string) => isCloudPreparedForQueues(project, 'cloudrun', projectId), options: { queueAccess: 'lifecycle' as const },
@@ -522,7 +523,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const result = await runCloudPrepare({ ...preparationTarget, region, project: params.project, provider: 'cloudrun',
       gcpProjectId: environmentProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', confirm, ...browser });
     if (!result.success) return { status: 'blocked', message: String(result.error ?? 'Google Cloud access setup failed.'), details: result };
-    if (request.id === 'workers' && result.mode === 'verified' && result.requiresConfirmation === false) continue;
+    if (request.id === 'workers' && result.mode === 'verified' && result.requiresConfirmation === false) {
+      if (request.ready(ctx.repos.projects.findById(params.project.id) ?? params.project, environmentProjectId)) continue;
+      return { status: 'blocked', message: 'The verified worker access differs from this deployment connection. Retry launch with the selected project and environment.' };
+    }
     if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result };
     if (request.id === 'storage-s3') {
       const verified = await storageS3Access();

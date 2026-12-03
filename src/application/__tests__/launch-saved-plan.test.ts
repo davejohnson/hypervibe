@@ -328,6 +328,7 @@ describe('launch exact saved-plan approval', () => {
       database: { provider: 'cloudsql' }, services: { worker: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } } } } });
     vi.spyOn(CloudRunAdapter.prototype, 'engineConnection').mockReturnValue({ projectId: 'fixture-project', credentials: '{}' });
     if (mode === 'portable operator') vi.spyOn(CloudRunAdapter.prototype, 'usesProjectOperator', 'get').mockReturnValue(true);
+    vi.spyOn(infrastructure, 'isEngineWorkerPrepared').mockReturnValueOnce(false).mockReturnValue(mode === 'verified');
     const prepare = vi.spyOn(preparation, 'runCloudPrepare').mockResolvedValue({ success: true, mode, requiresConfirmation: mode !== 'verified' });
     const result = await launchEnvironment(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'staging', stopAfter: 'prepare' });
     if (mode === 'portable operator') {
