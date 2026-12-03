@@ -11,7 +11,7 @@ import type { Environment } from '../entities/environment.entity.js';
 import { SpecStore } from '../spec/spec.store.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
-import { GCP_PROJECT_ID_PATTERN, gcpCredentialsMatchProject, gcpConnectionScope, gcpEnvironmentBindingConflict } from './gcp-environment-target.js';
+import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection, gcpCredentialsMatchProject, gcpConnectionScope, gcpEnvironmentBindingConflict } from './gcp-environment-target.js';
 import { getProjectScopeHints } from './project-scope.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 
@@ -298,13 +298,12 @@ export class AdapterFactory {
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Could not resolve the environment’s Google Cloud project.' };
     }
-    const connectionCandidates = providerRegistry.connectionProviders(providerName)
-      .map((connectionProvider) => target?.scope
-        ? this.connectionRepo.findByProviderAndScope(connectionProvider, target.scope)
-        : this.connectionRepo.findBestMatchFromHints(connectionProvider, scopeHints))
-      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null);
-    const connection = connectionCandidates.find((candidate) => candidate.status === 'verified')
-      ?? connectionCandidates[0];
+    const providers = providerRegistry.connectionProviders(providerName);
+    const connectionCandidates = target?.scope
+      ? [findPinnedGcpConnection(this.connectionRepo, this.secretStore, providers, project?.gitRemoteUrl, target.projectId, !selection?.requestedScope)]
+      : providers.map(provider => this.connectionRepo.findBestMatchFromHints(provider, scopeHints));
+    const connection = connectionCandidates.find(candidate => candidate?.status === 'verified')
+      ?? connectionCandidates.find(candidate => candidate !== null);
     if (!connection) {
       return {
         success: false,

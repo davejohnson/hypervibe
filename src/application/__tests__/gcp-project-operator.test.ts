@@ -8,6 +8,10 @@ import * as googleSignIn from '../../domain/services/cloud-prepare.execute.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { createCommandContext } from '../context.js';
+import { CommandRegistry } from '../commands.js';
+import { registerConnectionsTools } from '../../tools/connections.tools.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { launchEnvironment } from '../launch.js';
 import { resolveEngineContext } from '../infrastructure-engine.js';
 
 let directory: string;
@@ -43,10 +47,30 @@ it('opens the cloned Google environment with the teammate’s Google identity an
   expect(ready.auth.env).toEqual({GOOGLE_PROJECT:cloud,GOOGLE_OAUTH_ACCESS_TOKEN:'deployment-token'});
   expect(ready.auth.projectState?.(ready.state)?.backend).toMatchObject({gcs:{bucket}});
   expect(await ready.adapter.engineAccessToken()).toBe('deployment-token');
+  const key = ctx.repos.connections.create({ provider:'cloudrun',scope:repository,
+    credentialsEncrypted:ctx.secretStore.encryptObject({ projectId:cloud, credentials:JSON.stringify({ type:'service_account',
+      project_id:cloud,client_email:'other-deployer@site-project.iam.gserviceaccount.com' }) }) });
+  ctx.repos.connections.updateStatus(key.id,'verified');
+  // Exercise real preparation member selection, stopping before administrator access.
+  const prepare = googleSignIn.runCloudPrepare;
+  const regionPreparation = vi.spyOn(googleSignIn,'runCloudPrepare').mockImplementation(params =>
+    prepare({ ...params, confirm:true, adminAuth:undefined }));
+  const launched = await launchEnvironment(ctx,{project,spec,specRevision:1,environmentName:'staging'});
+  expect(launched).toMatchObject({status:'blocked',message:expect.stringContaining('deploy service account email')});
+  expect(launched).not.toHaveProperty('details.plan');
+  new ProjectSpecRepository().insert(project.id,1,spec);
+  const commands = new CommandRegistry();
+  registerConnectionsTools(commands,ctx);
+  const reviewed = await commands.execute('hv_connections',{project:project.name,environment:'staging',provider:'cloudrun',action:'prepare'});
+  expect(reviewed).toMatchObject({ok:false,error:{message:expect.stringContaining('deploy service account email')}});
   for (const identity of ['revoked-human', 'github-release-identity']) {
     signIn.mockResolvedValue(identity);
     expect(await open()).toMatchObject({blocked:expect.stringContaining('Service Account Token Creator')});
   }
-  expect(ctx.repos.connections.findAllByProvider('cloudrun')).toHaveLength(0);
-  expect(exchange).toHaveBeenCalledTimes(3);
+  ctx.repos.environments.updatePlatformBindings(environment.id,{projectState:{stage:'active'}});
+  const malformed = await commands.execute('hv_connections',{project:project.name,environment:'staging',provider:'cloudrun',action:'prepare'});
+  expect(malformed).toMatchObject({ok:false,error:{message:expect.stringContaining('deploy service account email')}});
+  regionPreparation.mockRestore();
+  expect(ctx.repos.connections.findAllByProvider('cloudrun')).toHaveLength(1);
+  expect(exchange).toHaveBeenCalledTimes(4);
 });

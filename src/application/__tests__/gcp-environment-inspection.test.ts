@@ -36,7 +36,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(scopedProject?: string, declareTarget = true) {
+function fixture(scopedProject?: string, declareTarget = true, repositoryProject = defaultId) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'inspect-app', defaultPlatform: 'cloudrun', gitRemoteUrl: remote });
   const spec = { version: 1, project: project.name, environments: {
@@ -57,7 +57,7 @@ function fixture(scopedProject?: string, declareTarget = true) {
       ctx.repos.connections.updateStatus(row.id, 'verified');
     }
   };
-  connect('acme/app', defaultId);
+  connect('acme/app', repositoryProject);
   if (scopedProject) connect('acme/app#gcp:' + selected, scopedProject);
   const read = vi.spyOn(CloudRunAdapter.prototype, 'observe').mockImplementation(async function(this: CloudRunAdapter) {
     return { provider: 'cloudrun', observedAt: new Date().toISOString(), projectExists: true,
@@ -95,6 +95,20 @@ it.each([undefined, defaultId])('stops before reading when the selected project 
   const { inspect, read } = fixture(projectId);
   expect(await inspect('production')).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION' } });
   expect(read).not.toHaveBeenCalled();
+});
+
+it('inspects and reports the matching repository connection for a pinned Google environment', async () => {
+  const { inspect, requirements, query, verify } = fixture(undefined, true, selected);
+  expect(await inspect('production')).toMatchObject({ ok: true, data: { observed: { projectId: selected } } });
+  expect(await requirements('production')).toMatchObject({ ok: true, data: { connections: [
+    { provider: 'cloudrun', scope: 'acme/app', status: 'verified' },
+  ] } });
+  const acquire = vi.spyOn(CloudSqlAdapter.prototype, 'acquireTemporaryDatabaseAccess')
+    .mockRejectedValue(new Error('Stopped at the SQL connector boundary.'));
+  expect(await query('production')).toMatchObject({ ok: false, error: { message: expect.stringContaining('SQL connector boundary') } });
+  expect(acquire).toHaveBeenCalledOnce();
+  // Explicit inspection of a connection row still requires that exact row.
+  expect(await verify('acme/app#gcp:' + selected)).toMatchObject({ ok: false });
 });
 
 it('reports missing production access independently of verified staging access', async () => {

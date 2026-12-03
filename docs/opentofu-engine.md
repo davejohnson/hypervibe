@@ -525,8 +525,11 @@ To put production in its own Google Cloud project, set
 With `hv_migrate`, pass `gcpProjectId` when proposing the new target environment.
 Subsequent calls use that saved selection. Run `hv_launch` for that environment,
 or select the same environment in `hv_connections` for bootstrap and preparation.
-The selected project has its own deployment credentials, setup state and access
-checks. Environments that omit the field keep using the repository connection.
+Hypervibe checks the selected project's own connection first. If none is saved,
+it can use a verified Cloud Run or Cloud SQL connection for the exact repository
+when the service-account key identifies the selected project. Project setup,
+access reviews and environment resource ownership keep their existing scopes.
+Environments that omit the field keep using the repository connection.
 Moving a deployed environment requires a separate migration target.
 
 Environment resources use environment-owned engine state. Operational helpers

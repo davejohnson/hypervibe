@@ -35,7 +35,7 @@ function dedicatedDestination(project: Project, destination: Environment, target
 export async function observeDedicatedCloudSql(project: Project, destination: Environment, target: EnvironmentSpec, selectedAdapter?: CloudRunAdapter) {
   const database = dedicatedDestination(project, destination, target);
   if (!database) return;
-  const adapter = selectedAdapter ?? await engineGcpAdapter(project, target.hosting.gcpProjectId, destination);
+  const adapter = selectedAdapter ?? await engineGcpAdapter(project, target.hosting, destination);
   if (!adapter || !gcpCredentialsMatchProject(adapter.engineConnection(), database.gcpProjectId, { allowLegacyKey: !target.hosting.gcpProjectId })) return;
   const token = await adapter.engineAccessToken();
   const options: RequestInit = { signal: AbortSignal.timeout(15_000), redirect: 'error' };

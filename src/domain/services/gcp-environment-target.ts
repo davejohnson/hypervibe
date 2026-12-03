@@ -1,3 +1,6 @@
+import type { Connection } from '../entities/connection.entity.js';
+import { normalizeGitRemoteIdentity } from '../../lib/git-remote.js';
+
 /** Keep repository-default Google credentials separate from an explicitly selected project. */
 export function gcpConnectionScope(repository: string, gcpProjectId?: string): string {
   return gcpProjectId ? `${repository}#gcp:${gcpProjectId}` : repository;
@@ -29,6 +32,37 @@ export function gcpCredentialsMatchProject(credentials: Record<string, unknown>,
   } catch {
     return false;
   }
+}
+
+/**
+ * An explicit project connection always wins, including one that needs repair.
+ * Only a verified deployment key for this exact repository and native project can fill an empty slot.
+ */
+export function findPinnedGcpConnection(
+  connections: { findByProviderAndScope(provider: string, scope: string): Connection | null },
+  secrets: { decryptObject<T>(encrypted: string): T }, providers: readonly string[], remote: string | undefined, projectId: string,
+  allowRepositoryDefault = true,
+) {
+  if (!remote || !/^(?:(?:https?|git|ssh):\/\/|(?:git@)?github\.com:)/i.test(remote.trim())) return null;
+  const repository = /^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(normalizeGitRemoteIdentity(remote) ?? '')?.[1];
+  if (!repository || !GCP_PROJECT_ID_PATTERN.test(projectId)) return null;
+  for (const provider of providers) {
+    const scoped = connections.findByProviderAndScope(provider, gcpConnectionScope(repository, projectId));
+    if (scoped) return scoped;
+  }
+  if (!allowRepositoryDefault) return null;
+  for (const provider of providers) {
+    if (provider !== 'cloudrun' && provider !== 'cloudsql') continue;
+    const connection = connections.findByProviderAndScope(provider, repository);
+    if (connection?.status !== 'verified') continue;
+    try {
+      const credentials = secrets.decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
+      if (typeof credentials?.credentials === 'string' && gcpCredentialsMatchProject(credentials, projectId)) return connection;
+    } catch {
+      // Unreadable credentials cannot establish the repository key's native identity.
+    }
+  }
+  return null;
 }
 
 /** A recorded provider, project, or region cannot move as part of Google project setup. */
