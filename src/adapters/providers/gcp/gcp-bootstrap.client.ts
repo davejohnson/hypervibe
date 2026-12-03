@@ -87,7 +87,8 @@ export class GcpBootstrapApiError extends Error {
     readonly status: number | undefined,
     operation: string,
     /** Plain-language explanation of a recognized provider condition, when one applies. */
-    readonly explanation?: string
+    readonly explanation?: string,
+    readonly retryAfterMs?: number,
   ) {
     super(status === undefined
       ? `GCP ${operation} request failed.`
@@ -289,7 +290,7 @@ export class GcpBootstrapClient {
   }
 
   getWorkerAccess(target: WorkerAccessTarget, pins: WorkerAccessPins) {
-    return observeWorkerAccess(this, target, pins);
+    return observeWorkerAccess(this, target, pins, this.sleep);
   }
 
   async getProjectIamPolicy(projectId: string): Promise<GcpIamPolicy> {
@@ -457,7 +458,10 @@ export class GcpBootstrapClient {
     if (!response.ok) {
       let body: unknown = null;
       try { body = await response.json(); } catch { /* non-JSON error body */ }
-      throw new GcpBootstrapApiError(response.status, operation, explainGcpBootstrapError(operation, body));
+      const hint = response.status === 429 ? response.headers.get('Retry-After')?.trim() : undefined;
+      const delay = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : undefined;
+      throw new GcpBootstrapApiError(response.status, operation, explainGcpBootstrapError(operation, body),
+        delay !== undefined && !Number.isNaN(delay) ? Math.max(0, delay) : undefined);
     }
     if (response.status === 204) return undefined;
     try {

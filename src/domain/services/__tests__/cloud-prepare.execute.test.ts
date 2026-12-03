@@ -162,7 +162,7 @@ describe('runCloudPrepare', () => {
             uniqueId: email === RUNTIME_SERVICE_ACCOUNT_EMAIL && scenario !== 'replaced runtime' ? '12345678' : '87654321' });
         }
         if (method === 'POST' && url.endsWith(':getIamPolicy') && JSON.parse(String(init?.body)).options.requestedPolicyVersion === 3) {
-          if (scenario === 'unknown') return new Response(null, { status: 429 });
+          if (scenario === 'unknown') return new Response(null, { status: 429, headers: { 'Retry-After': '120' } });
           return Response.json({ etag: 'etag', version: 3, bindings: url.includes('/serviceAccounts/')
             ? [{ role: 'roles/iam.serviceAccountUser', members: [runtime] }]
             : [{ role: 'roles/workflows.editor', members: ['serviceAccount:' + DEPLOY_SERVICE_ACCOUNT_EMAIL] },
