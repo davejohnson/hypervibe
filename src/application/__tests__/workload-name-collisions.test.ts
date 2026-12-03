@@ -24,19 +24,40 @@ const onDemandWorker = { ...worker, onDemand: { pendingWorkQuery: 'SELECT count(
 const cron = { workloadKind: 'cron', startCommand: 'node schedule.js', cronSchedule: '0 3 * * *' } as const;
 const longName = 'scheduled-reconciliation-worker-that-reports-the-following-operation';
 
-async function preview(provider: 'aws' | 'azure', services: Record<string, ServiceSpec>, installed = false, secrets = {}) {
+function planner(provider: 'aws' | 'azure', installed: boolean) {
   const ctx = createCommandContext();
-  const project = ctx.repos.projects.create({ name: 'example' });
+  const project = ctx.repos.projects.create({ name: 'example', gitRemoteUrl: 'https://github.com/example/app' });
   const binding = installed ? ctx.repos.environments.create({ projectId: project.id, name: 'stage',
     platformBindings: { provider, [provider]: { kind: 'opentofu' } } }) : null;
-  const needsDatabase = Object.values(services).some(service => service.onDemand);
-  const spec = projectSpecSchema.parse({ version: 1, project: project.name, secrets, environments: { stage: { hosting: { provider },
-    ...(needsDatabase && { database: { provider: provider === 'aws' ? 'rds' : 'azure-postgres', engine: 'postgres' } }), services } } });
-  new ProjectSpecRepository().insert(project.id, 1, spec);
-  const result = await createCommandRegistry(ctx).execute('hv_plan', { project: project.id, env: 'stage', scope: 'infrastructure' });
-  if (binding) expect(ctx.repos.environments.findById(binding.id)).toEqual(binding);
-  return result;
+  let revision = 0;
+  return async (services: Record<string, ServiceSpec>, secrets = {}, settings = {}) => {
+    const needsDatabase = Object.values(services).some(service => service.onDemand);
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl, secrets, environments: { stage: { hosting: { provider },
+      ...(needsDatabase && { database: { provider: provider === 'aws' ? 'rds' : 'azure-postgres', engine: 'postgres' } }), services, ...settings } } });
+    new ProjectSpecRepository().insert(project.id, ++revision, spec);
+    const result = await createCommandRegistry(ctx).execute('hv_plan', { project: project.id, env: 'stage', scope: 'infrastructure' });
+    if (binding) expect(ctx.repos.environments.findById(binding.id)).toEqual(binding);
+    return result;
+  };
 }
+
+function preview(provider: 'aws' | 'azure', services: Record<string, ServiceSpec>, installed = false, secrets = {}) {
+  return planner(provider, installed)(services, secrets);
+}
+
+it.each([
+  ['print-queue', 'print_queue', { alarms: true }, 'Azure workload alert'],
+  ['print-queue', 'print_queue', { runtimeObservation: { branch: 'main' } }, 'Azure workload alert'],
+  ['job-reports', 'reports', { deploy: { strategy: 'branch', branch: 'main' } }, 'Azure release permission'],
+  ['print--queue', 'print-queue', { alarms: true }, 'Azure metric alert'],
+] as const)('preserves both optional Azure resources for %s and %s after renaming the new job (%j)', async (app, job, settings, target) => {
+  const plan = planner('azure', true);
+  const services = { [app]: app === 'print--queue' ? worker : { workloadKind: 'web' as const, public: true } };
+  const blocked = await plan({ ...services, [job]: cron }, {}, settings);
+  expect(blocked).toMatchObject({ error: { details: { blocked: [expect.stringContaining(`"${app}" and "${job}" would use the same ${target}`)] } } });
+  const renamed = await plan({ ...services, reconcile: cron }, {}, settings);
+  expect(renamed).toMatchObject({ error: { details: { blocked: [expect.stringMatching(/no Azure access yet/)] } } });
+});
 
 it.each([
   ['aws', 'AWS task definition for "print_queue"', false],

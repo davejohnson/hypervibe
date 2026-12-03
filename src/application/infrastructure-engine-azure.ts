@@ -33,7 +33,7 @@ export { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-releas
 import { AzureEngineCredentialsSchema, type AzureEngineCredentials } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { azureEngineAuthentication, azureEngineBackend } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
 import {
-  WAKER_SECRET_KEY, azureAppsEnvironmentName, azureKey, azureProjectVaultName, azureSharedNames, azureStorageAccountName, azureVaultSecretName, buildAzureEnvironmentConfiguration,
+  WAKER_SECRET_KEY, azureAppsEnvironmentName, azureCiReleaseKey, azureWorkloadAlertName, azureKey, azureProjectVaultName, azureSharedNames, azureStorageAccountName, azureVaultSecretName, buildAzureEnvironmentConfiguration,
   buildAzureSharedConfiguration, buildAzureBuildConfiguration, type AzureEngineInput, type AzureSharedInput,
 } from '../adapters/providers/azure/tofu/azure-engine.config.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
@@ -725,6 +725,10 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     const key = azureKey(name);
     const native = azureResourceName(prefix, name, legacy);
     const targets = [`${resource} definition for "${key}"`, `${resource} "${native}"`];
+    if (monitorsEnvironment(environmentSpec)) {
+      targets.push(`Azure workload alert for "${key}"`, `Azure metric alert "${azureWorkloadAlertName(native, (service.workloadKind ?? 'web') === 'web')}"`);
+    }
+    if (environmentSpec.deploy?.strategy === 'branch') targets.push(`Azure release permission "${azureCiReleaseKey(name, service.workloadKind === 'cron')}"`);
     if (namedIdentities.has(name)) targets.push(`Azure identity definition for "${key}"`, `Azure identity "${native}-id"`);
     return targets;
   }));
