@@ -439,7 +439,23 @@ describe('verifying the live project after setup', () => {
       expect(await plan()).toMatchObject({ warnings: expect.arrayContaining([expect.stringContaining('enforced in Google Cloud')]) });
       expect(administrator).toHaveBeenCalledOnce();
       expect(administratorReads).toEqual([`https://cloudresourcemanager.googleapis.com/v1/projects/${projectId}:getIamPolicy`]);
-      engine.mockClear(); administrator.mockClear();
+      engine.mockClear();
+      const completeRead = globalThis.fetch;
+      // Even a partial response that parses as a complete, apparently clean policy is unknown.
+      // The project response comes from the 403 fallback; the other reads use the deployment connection.
+      for (const resource of new Set(policyReads)) {
+        for (const partial of [{ status: 206 }, { status: 200, headers: { 'Content-Range': 'bytes 0-199/400' } }]) {
+          vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+            const response = await completeRead(url, init);
+            return url === resource && response.status === 200 ? new Response(response.body, partial) : response;
+          });
+          const incomplete = await plan();
+          expect(incomplete, resource).toMatchObject({ blocked: [expect.stringContaining('Google')] });
+          expect(JSON.stringify(incomplete)).not.toContain('enforced in Google Cloud:');
+        }
+      }
+      vi.stubGlobal('fetch', completeRead);
+      administrator.mockClear();
       const policy = projectPolicy(reviewed);
       readPolicy = () => Response.json({ ...policy, bindings: [...policy.bindings, { role: accessor, members: ['serviceAccount:' + runtime] }] });
       for (const scenario of ['changed', 'unreadable', 'malformed-secret', 'no-read-access'] as const) {
@@ -474,6 +490,24 @@ describe('verifying the live project after setup', () => {
     expect(await observeSecretScope('token', value, fetchImpl)).toEqual([]);
     expect(calls.filter(url => url.includes('secretmanager.googleapis.com')).map(url => /secrets\/([^:]+):/.exec(url)![1]).sort()).toEqual([SIGNING, SOURCE]);
     expect(calls.filter(url => url.endsWith(':getIamPolicy') && url.includes('/serviceAccounts/'))).toHaveLength(2);
+  });
+
+  it('bounds the deployment read and administrator fallback with the same deadline', async () => {
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const seen: Array<AbortSignal | null | undefined> = [];
+    const read: typeof fetch = async (_url, init) => {
+      seen.push(init?.signal);
+      if (new Headers(init?.headers).get('Authorization') === 'Bearer deployment') return new Response(null, { status: 403 });
+      deadline.abort(new Error('fixture deadline'));
+      init?.signal?.throwIfAborted();
+      return Response.json(projectPolicy(input()));
+    };
+    try {
+      await expect(observeSecretScope('deployment', input(), read, async () => 'administrator')).rejects.toThrow('fixture deadline');
+      expect(seen).toEqual([deadline.signal, deadline.signal]);
+      expect(timeout.mock.calls).toEqual([[15_000]]);
+    } finally { timeout.mockRestore(); }
   });
 
   it('does not call the setup enforced when an identity is missing or disabled, or a policy cannot be read', async () => {

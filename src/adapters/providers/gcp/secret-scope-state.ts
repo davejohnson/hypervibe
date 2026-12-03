@@ -72,13 +72,20 @@ export async function observeSecretScope(token: string, input: SecretScopeSetupI
   existingAdminToken?: () => Promise<string>): Promise<string[]> {
   let administrator: Promise<string> | undefined;
   const readPolicyResource: typeof fetch = async (url, init) => {
-    const response = await fetchImpl(url, { ...init, redirect: 'error' });
-    if (response.status !== 403 || !existingAdminToken) return response;
-    // Only retry the same read on the selected project. Ordinary planning never starts a sign-in.
-    administrator ??= existingAdminToken();
-    const headers = new Headers(init?.headers);
-    headers.set('Authorization', 'Bearer ' + await administrator);
-    return fetchImpl(url, { ...init, headers, redirect: 'error' });
+    const timeout = AbortSignal.timeout(15_000);
+    const options: RequestInit = { ...init, redirect: 'error', signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout };
+    let response = await fetchImpl(url, options);
+    if (response.status === 403 && existingAdminToken) {
+      // The exact same read shares its deadline with the passive administrator fallback.
+      administrator ??= existingAdminToken();
+      const headers = new Headers(init?.headers);
+      headers.set('Authorization', 'Bearer ' + await administrator);
+      response = await fetchImpl(url, { ...options, headers });
+    }
+    if (response.ok && (response.status !== 200 || response.headers.has('content-range'))) {
+      throw new Error('Google returned an incomplete response for the limited-secret access check.');
+    }
+    return response;
   };
   const client = new GcpBootstrapClient({ accessToken: token, fetch: readPolicyResource, sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)) });
   const post = { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } };
