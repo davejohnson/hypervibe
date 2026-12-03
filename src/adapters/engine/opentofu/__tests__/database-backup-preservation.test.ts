@@ -290,7 +290,19 @@ run "ordinary_plan" {
           }
           workerOverride = {};
         }
-        if (step === 'create') expect(reviewHostLoginPlan(shown, target, false, new Map([[admin, 'BUILT_IN']]))).toBeUndefined();
+        if (step === 'create') {
+          expect(reviewHostLoginPlan(shown, target, false, new Map([[admin, 'BUILT_IN']]))).toBeUndefined();
+          const plan = vi.fn(async () => ({ ok: false as const, error: 'Reached the creation preview.' }));
+          const engine = { plan, apply: async () => { throw Error('A preview must not apply a login change.'); } };
+          for (const malformed of [[], { kind: 'sql#instance' }, { kind: 'sql#usersList', items: [null] }]) {
+            transport.mockResolvedValueOnce(Response.json(malformed));
+            await expect(planHostLogins(target, 'synthetic', engine, false)).resolves.toMatchObject({ blocked: expect.any(String) });
+            expect(plan).not.toHaveBeenCalled();
+          }
+          transport.mockResolvedValueOnce(Response.json({ kind: 'sql#usersList' }));
+          await planHostLogins(target, 'synthetic', engine, false);
+          expect(plan).toHaveBeenCalledOnce();
+        }
         expect(reviewHostLoginPlan(shown, { ...target, host: { ...target.host, gcpProjectId: 'different' } }, step === 'delete', native)).toBeUndefined();
         if (step !== 'refresh') {
           const applied = await runTofu({ kind: 'apply', planFile: file }, runtime);

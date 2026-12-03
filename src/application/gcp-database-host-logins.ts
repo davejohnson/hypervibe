@@ -73,12 +73,14 @@ const problem = 'The setup or worker login on the selected host does not match i
 async function nativeUsers(token: string, target: HostLoginTarget): Promise<Map<string, string> | undefined> {
   const response = await sqlAdmin(token, target.host.gcpProjectId, 'instances/' + target.host.instanceName + '/users');
   if (response.status !== 200) return;
-  const list = await response.json() as { items?: Values[]; nextPageToken?: unknown; warnings?: unknown[] };
-  if (list.nextPageToken || list.warnings?.length || list.items !== undefined && !Array.isArray(list.items)) return;
+  const list = await response.json().catch(() => null) as { kind?: unknown; items?: Values[]; nextPageToken?: unknown; warnings?: unknown } | null;
+  if (list?.kind !== 'sql#usersList' || (list.nextPageToken !== undefined && list.nextPageToken !== '')
+    || (list.warnings !== undefined && (!Array.isArray(list.warnings) || list.warnings.length))
+    || (list.items !== undefined && !Array.isArray(list.items))) return;
   const users = new Map<string, string>();
   const expected = definitions(target);
   for (const user of list.items ?? []) {
-    if (!user.name) return;
+    if (typeof user?.name !== 'string' || !user.name) return;
     const login = expected.find(u => u.name === user.name);
     if (!login) continue;
     // Cloud SQL omits the type for a built-in PostgreSQL user. IAM users have an explicit type.
