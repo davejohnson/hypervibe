@@ -118,7 +118,7 @@ function fixture() {
     if (!('planRunId' in result) || !result.planRunId) throw new Error('missing plan');
     return { ...params, planId: result.planRunId, confirmActions: result.confirmActions };
   }
-  return { ctx, params, target, google, commands, plan, first, tofu, writesBefore, setRoute: (value: typeof routeData) => { route = value; },
+  return { ctx, params, target, google, commands, plan, first, tofu, writesBefore, setRoute: (value: typeof routeData | null) => { route = value; },
     setResponse: (value: number) => { response = value; }, loseDnsReceipt: () => { loseDnsReceipt = true; }, dnsNotStarted: () => { dnsDidNotStart = true; },
     loseEngineState: () => { saved = false; },
     changeMxId: () => { records[0]!.id = 'd'.repeat(32); }, unknown: () => { exactFails = true; }, unverifyParent: () => { parentVerified = false; },
@@ -268,6 +268,23 @@ describe('create-only disposable inbox', () => {
     expect((await applyTestInbound(f.ctx, reviewed)).success).toBe(false);
     expect(await f.plan()).toMatchObject({ blocked: [expect.stringContaining('Ownership is unknown')] });
     expect(f.writesBefore()).toHaveLength(1); expect(f.tofu.plan).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['matching', routeData, 'matches the reviewed callback and mail settings'],
+    ['absent', null, 'does not currently list a route'],
+    ['changed', { ...routeData, url: 'https://unrelated.example.net/secret' }, 'different callback or mail settings'],
+  ] as const)('reports the %s account observation after unacknowledged creation without writing', async (_, remote, detail) => {
+    const f = fixture();
+    const reviewed = await f.first();
+    f.setResponse(0);
+    expect((await applyTestInbound(f.ctx, reviewed)).success).toBe(false);
+    f.setRoute(remote);
+    const status = await testInboundStatus(f.ctx, f.params);
+    expect(status).toMatchObject({ state: 'unverified', applicationDelivery: 'unverified', reason: expect.stringContaining(detail) });
+    expect(JSON.stringify(status)).not.toContain('unrelated.example.net');
+    expect(await f.plan()).toMatchObject({ blocked: [expect.stringContaining(detail)] });
+    expect(f.writesBefore()).toHaveLength(1);
+    expect(f.tofu.plan).not.toHaveBeenCalled();
   });
   it('allows a new review after a definite access rejection, retaining the prior inbox', async () => {
     const f = fixture(); const reviewed = await f.first(); f.setResponse(403);

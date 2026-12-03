@@ -24,7 +24,6 @@ const providerRecord = z.object({ id: z.string().min(1), name: z.string().min(1)
 function selectEmailOwner(ctx: CommandContext, p: TestInboundParams, target: Environment, hostname: string, sourceName: string) {
   const raw = target.platformBindings.testInboundEmail;
   const receipt = raw === undefined ? undefined : testInboundReceipt.parse(raw);
-  if (receipt?.state === 'submitted') return stopInbound('Creation was submitted without a saved positive SendGrid acknowledgement. Ownership is unknown. Preserve the route and MX; this plan cannot retry or adopt it.');
   const published = hasPublishedDomainDns(target, TEST_INBOUND_OWNER, hostname);
   if (receipt && published) {
     const previous = receipt.review;
@@ -89,8 +88,16 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     .filter(item => publicName(item.hostname) === review.hostname);
   const route = await adapter.readInboundParseForCreation(review.hostname);
   if (listed.length !== (route ? 1 : 0)) return stopInbound('The SendGrid account list and exact-hostname read disagree. Preserve the route.');
+  const matches = route?.url === callback && route.spam_check === true && route.send_raw === false;
+  if (receipt?.state === 'submitted') {
+    let observed = 'SendGrid does not currently list a route for this hostname.';
+    if (route) observed = matches
+      ? 'SendGrid lists a route that matches the reviewed callback and mail settings.'
+      : 'SendGrid lists a route with a different callback or mail settings.';
+    return stopInbound(`${observed} Ownership is unknown because the creation acknowledgement was not saved. The route and mail DNS have been left alone.`);
+  }
   if (!receipt && route) return stopInbound('A SendGrid route already exists at this hostname. Choose an unused test hostname.');
-  if (receipt && (!route || route.url !== callback || route.spam_check !== true || route.send_raw !== false)) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');
+  if (receipt && !matches) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');
   const cf = ctx.repos.connections.findById(connection.connectionId);
   if (!cf || cf.provider !== 'cloudflare' || cf.status !== 'verified') return stopInbound('The DNS connection changed.');
   const cloudflare = new CloudflareAdapter();
