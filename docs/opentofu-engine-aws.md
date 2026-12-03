@@ -270,6 +270,9 @@ the web service had requests in the last five minutes (the load balancer's
 fired. With nothing pending, it moves a one-time EventBridge Scheduler wake to
 `onDemand.nextWorkAtQuery`'s time. Failures keep one worker running.
 
+The scheduler can read the database logins for this environment's on-demand
+workers. Removing a worker removes its login from that permission.
+
 A web container is always running. If the app keeps idle database connections
 open in its pool, Aurora never pauses and bills its minimum capacity around the
 clock; an app that closes idle connections lets it pause. This is unmeasured on

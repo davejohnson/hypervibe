@@ -1,6 +1,6 @@
 import type { EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { AwsRuntimeIdentity } from './aws-engine.identity.js';
-import { AWS_WEB_PORT, awsKey, awsWebInfrastructureRoleArn, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
+import { AWS_WEB_PORT, awsKey, awsWebInfrastructureRoleArn, awsWorkerLoginArn, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
 
 /** Escapes `${` so OpenTofu leaves Step Functions/JSONPath text alone, keeping `${aws_...}` references. */
 const literal = (text: string) => text.replace(/\$\{(?!aws_)/g, () => '$${');
@@ -124,7 +124,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
       definition: literal(JSON.stringify(wakerDefinition({
         cluster: '${aws_ecs_cluster.main.arn}', service: worker.resourceName,
         databaseArn: input.database.clusterArn, databaseName: input.database.name, webServices: web.filter((service) => service.public).map((service) => service.resourceName),
-        secretArn: `\${aws_secretsmanager_secret.${key}_waker.arn}`, pendingWorkQuery: worker.pendingWorkQuery,
+        secretArn: awsWorkerLoginArn(worker.logicalName), pendingWorkQuery: worker.pendingWorkQuery,
         ...(worker.nextWorkAtQuery ? { nextWorkAtQuery: worker.nextWorkAtQuery,
           timer: { name: `${wakerName}-next`, roleArn: controlRoleArn, machineArn: `arn:aws:states:${input.region}:${input.accountId}:stateMachine:${wakerName}` } } : {}),
       }))),

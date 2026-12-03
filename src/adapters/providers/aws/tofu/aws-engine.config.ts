@@ -150,6 +150,7 @@ export interface AwsClusterInput {
 }
 
 export const awsKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+export const awsWorkerLoginArn = (worker: string) => `\${aws_secretsmanager_secret.${awsKey(worker)}_waker.arn}`;
 
 export function checkedProvider(input: Pick<AwsEngineInput, 'accountId' | 'region' | 'prefix' | 'environmentId'>): Record<string, unknown> {
   if (!/^\d{12}$/.test(input.accountId)) throw new Error('AWS account id is invalid.');
@@ -230,7 +231,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const onDemand = onDemandWorkers.length > 0;
   const wakerStatements = [
     ...(input.database ? [{ Sid: 'WakerCount', Effect: 'Allow', Action: 'rds-data:ExecuteStatement', Resource: input.database.clusterArn }] : []),
-    { Sid: 'WakerLogin', Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: `arn:aws:secretsmanager:${account}:secret:hypervibe/${input.prefix}/*` },
+    { Sid: 'WakerLogin', Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: onDemandWorkers.map(worker => awsWorkerLoginArn(worker.logicalName)) },
     { Sid: 'WakerScale', Effect: 'Allow', Action: ['ecs:UpdateService', 'ecs:DescribeServices'], Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
     { Sid: 'WakerWebRequests', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
     { Sid: 'WakerTimer', Effect: 'Allow', Action: 'scheduler:UpdateSchedule', Resource: `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*` },

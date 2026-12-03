@@ -50,7 +50,17 @@ function generate(spec: ProjectSpec) {
 // parameter, start a task that holds it, or hand its role to anything.
 
 // Generated from the code at 060dd723, before AWS could limit a secret. Never regenerate it from current code.
-const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/aws-unscoped-secrets.configuration.json', import.meta.url), 'utf8'));
+const historical = JSON.parse(fs.readFileSync(new URL('./fixtures/aws-unscoped-secrets.configuration.json', import.meta.url), 'utf8'));
+// The intended change from the original release is the scope of the worker-login read alone.
+const fixture = structuredClone(historical);
+for (const config of [fixture.ci, fixture.privateWeb]) {
+  const inline = config.environment.files['base.tf.json'].resource.aws_iam_role_policy.runtime;
+  const policy = JSON.parse(inline.policy);
+  const read = policy.Statement.find((s: { Sid: string }) => s.Sid === 'WakerLogin');
+  expect(read.Resource).toBe(`arn:aws:secretsmanager:${region}:${account}:secret:hypervibe/${prefix}/*`);
+  read.Resource = ['${aws_secretsmanager_secret.mailer_waker.arn}'];
+  inline.policy = JSON.stringify(policy);
+}
 const unscoped = { SOURCE_KEY: delegated, SIGNING_KEY: generated, PLAIN: delegated };
 const parameter = (key: string) => `arn:aws:ssm:${region}:${account}:parameter/hypervibe/env-123/${key}`;
 
@@ -192,7 +202,7 @@ function expectBoundary(configuration: Generated, scopes: Record<string, string[
 }
 
 describe('an AWS environment whose secrets name no services', () => {
-  it('generates exactly the configuration it did before secrets could name services', () => {
+  it('preserves the original resources and narrows only the worker-login permission', () => {
     expect(awsEngineProblems(parse(unscoped), 'preview')).toEqual([]);
     expect({ ci: generate(parse(unscoped)), privateWeb: generate(parse(unscoped, 'private-web')) }).toEqual(fixture);
   });
@@ -208,6 +218,24 @@ describe('an AWS environment whose secrets name no services', () => {
     expect(granting(roles.runtime!, 'iam:PassRole', roles.runtime!.arn)).toHaveLength(1);
     expect(() => expectBoundary(configuration, { SOURCE_KEY: ['catchup'] }, {})).toThrow();
   });
+});
+
+it.each([false, true])('reads exactly the logins for declared on-demand workers (separate service identities: %s)', limited => {
+  const spec = parse(limited ? { ...unscoped, SOURCE_KEY: { ...delegated, services: ['web'] } } : unscoped);
+  const services = spec.environments.preview!.services;
+  services.reminders = { ...services.mailer! };
+  const scheduler = () => {
+    const roles = rolesOf(generate(spec));
+    return limited ? roles.control! : roles.runtime!;
+  };
+  const allowed = () => scheduler().statements.find(s => s.Sid === 'WakerLogin')?.Resource;
+  const unrelated = `arn:aws:secretsmanager:${region}:${account}:secret:hypervibe/${prefix}/unrelated-a1b2c3`;
+  expect(granting(scheduler(), 'secretsmanager:GetSecretValue', unrelated)).toEqual([]);
+  expect(allowed()).toEqual(['${aws_secretsmanager_secret.mailer_waker.arn}', '${aws_secretsmanager_secret.reminders_waker.arn}']);
+  delete services.mailer;
+  expect(allowed()).toEqual(['${aws_secretsmanager_secret.reminders_waker.arn}']);
+  delete services.reminders;
+  expect(allowed()).toBeUndefined();
 });
 
 describe('a secret limited to named services on AWS', () => {
