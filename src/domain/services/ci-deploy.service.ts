@@ -1,5 +1,6 @@
 import type { PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { SpecStore } from '../spec/spec.store.js';
+import { removedPushDeployNotice } from './workflow-deploy-notice.js';
 import { pendingCredentialOperations } from './runtime-rollout.service.js';
 import { prepareGitHubCredentialRollout, observeGitHubCredentialRollout } from '../../adapters/providers/github/github-credential-activation.js';
 import { acceptedCredentialCiInputs } from './accepted-credential-inputs.js';
@@ -339,7 +340,7 @@ export async function observeManagedWorkflowFiles(params: {
   retiredPaths: string[];
   retiredFilePresent: boolean;
   acceptance: 'rendered' | 'pinned' | 'drift';
-  promotionChange?: string;
+  publicationChanges: string[];
 }> {
   const repository = await params.adapter.getRepository(params.owner, params.repo);
   if (repository.default_branch !== params.contract.workflow.branch) {
@@ -398,7 +399,10 @@ export async function observeManagedWorkflowFiles(params: {
     retiredPaths,
     retiredFilePresent,
     acceptance,
-    ...(previousSource ? { promotionChange: `Merging this change removes the successful ${previousSource} release requirement for ${params.contract.workflow.environment}.` } : {}),
+    publicationChanges: [
+      acceptance === 'drift' && removedPushDeployNotice(primary, params.contract.workflow.content, params.contract.workflow.environment),
+      previousSource && `Merging this change removes the successful ${previousSource} release requirement for ${params.contract.workflow.environment}.`,
+    ].filter((change): change is string => Boolean(change)),
   };
 }
 
@@ -862,7 +866,7 @@ export async function planGitHubActionsDeploy(params: {
         workflow,
         inputHash,
         iosBuildCredentialsSource,
-        reason: observation.promotionChange ? `${reason}. ${observation.promotionChange}` : reason,
+        reason: observation.publicationChanges.length ? observation.publicationChanges.join(' ') : reason,
         verified: true,
         workflowPublicationRequired: true,
         retiredPaths: observation.retiredPaths, observedHashes: observation.observedHashes,
@@ -1085,7 +1089,7 @@ export async function applyGitHubActionsDeploy(params: {
         review: isPrimaryDeployWorkflow
           ? {
               ...workflow.review,
-              details: observation.promotionChange ? [observation.promotionChange, ...workflow.review.details] : workflow.review.details,
+              details: [...observation.publicationChanges, ...workflow.review.details],
             }
           : {
               title: `${environmentName} iOS release`,

@@ -71,7 +71,7 @@ import {
   type DomainReadiness,
 } from './infrastructure-engine.js';
 
-type LaunchWorkflow = { path: string; changed: boolean; branch: string; filesToCommit?: string[] };
+type LaunchWorkflow = ReturnType<typeof writeReleaseWorkflow> & { branch: string; filesToCommit?: string[] };
 
 /**
  * One guided path from a desired spec to a working app on an OpenTofu-managed
