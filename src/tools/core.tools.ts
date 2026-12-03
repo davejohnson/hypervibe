@@ -57,7 +57,7 @@ import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../ap
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
 import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
-import { planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
+import { hostedDomainAdoptionStatus, planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
 import { planEmailDns } from '../application/dns-integrations.js';
 import { statusWithSpend } from '../application/environment-spend.js';
@@ -1185,8 +1185,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
   commands.register(
     'hv_status',
     'Show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
-    { project: projectField, env: envField },
-    wrapCommandHandler(async ({ project: projectRef, env }) => {
+    { project: projectField, env: envField, scope: z.literal('domain-adoption').optional().describe('Check the existing source hostname’s saved DNS adoption receipt and reverify a completed import.') },
+    wrapCommandHandler(async ({ project: projectRef, env, scope }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
@@ -1195,6 +1195,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const envName = commandEnvironment(specResult.spec, env);
       const envSpec = specResult.spec.environments[envName];
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+      if (scope === 'domain-adoption') {
+        if (!envSpec?.domain || !retainedEnvironment) return commandError('NOT_FOUND', 'Choose an existing source environment with a declared hostname.');
+        const observation = await hostedDomainAdoptionStatus(ctx, project, envSpec, retainedEnvironment, specResult.revision);
+        return commandSuccess({ environment: envName, scope, ...observation }, { hint: observation.reason, next: observation.status === 'verified' ? [] : ['hv_inspect', 'hv_plan'] });
+      }
       const access = () => ownerAccessReview(ctx, project.id, retainedEnvironment, specResult.spec, envName);
       const lifecycleFailure = envSpec ? firstProviderSpecValidationFailure(specResult.spec, envName) : undefined;
       const retainedDatabases = envSpec && (isEngineManaged(envSpec) || lifecycleFailure)

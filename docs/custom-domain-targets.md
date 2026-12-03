@@ -36,6 +36,13 @@ Use this review when Railway already serves the hostname on the public web
 service and the environment has no saved domain ownership. It also works when
 the full environment plan is waiting to publish an unrelated deploy workflow.
 
+Check `hv_status env="<source>" scope="domain-adoption"` for the saved source DNS
+receipt. A missing receipt calls for the import below, even if the source has a
+Railway attachment and a forwarding Worker. Keep the existing `domainTarget` and
+maintenance settings during adoption. A verified result checks the current hosting
+attachment, DNS provider record and private engine identity. An unknown result
+requires resolving the reported discrepancy before transferring the hostname.
+
 1. Inspect the source environment with `hv_inspect`. Confirm the verified
    Railway claim on the bound web service and its required traffic CNAME.
    Inspect Cloudflare with the same Hypervibe project, `resource="dns"`, the
