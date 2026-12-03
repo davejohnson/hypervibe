@@ -1,4 +1,4 @@
-import { inboundCreateAction, testInboundReview } from './test-inbound-email.js';
+import { externalRouteMxReason, inboundCreateAction, testInboundDnsSource, testInboundReview } from './test-inbound-email.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
@@ -454,19 +454,20 @@ export const planRunDocumentSchema = z.object({
       && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
         : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
           && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
-    const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundReview.safeParse(document.dns.source.review) : undefined;
+    const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundDnsSource.safeParse(document.dns.source) : undefined;
     const mx = document.actions[0];
     const mxSegment = mx && engineSegmentOf(mx);
     const recovery = document.dns?.source?.recoverId;
     if ((descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
-      || descriptor.domain !== inbox.data.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.zone)
-      || descriptor.state.environmentId !== inbox.data.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.projectId
-      || document.environmentName !== inbox.data.environment || descriptor.connectionId !== inbox.data.dnsId
+      || descriptor.domain !== inbox.data.review.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.review.zone)
+      || descriptor.state.environmentId !== inbox.data.review.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.review.projectId
+      || document.environmentName !== inbox.data.review.environment || descriptor.connectionId !== inbox.data.review.dnsId
       || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.provider !== 'dns-cloudflare' || mx.resource.kind !== 'domain'
-      || !isDeepStrictEqual(document.lockEnvironmentIds, [inbox.data.sourceId])
+      || inbox.data.routeProvenance === 'externally_observed' && mx.reason !== externalRouteMxReason(inbox.data.review, recovery !== undefined)
+      || !isDeepStrictEqual(document.lockEnvironmentIds, [inbox.data.review.sourceId])
       || (recovery === undefined ? mx.type !== 'create' || mx.metadata?.operation !== 'dnsEngine' || !mxSegment || mxSegment.addresses.length !== 1
         || mx.id !== 'dns:' + mxSegment.addresses[0] || !/^cloudflare_dns_record\.record_[a-f0-9]+$/.test(mxSegment.addresses[0]!)
-        || mx.resource.name !== inbox.data.hostname + '. MX'
+        || mx.resource.name !== inbox.data.review.hostname + '. MX'
         : typeof recovery !== 'string' || mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment))) {
       ctx.addIssue({ code: 'custom', message: 'A dedicated test inbox requires its exact confirmed MX creation or local recovery, and both environment identities.' });
     }

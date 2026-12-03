@@ -31,7 +31,7 @@ function selectEmailOwner(ctx: CommandContext, p: TestInboundParams, target: Env
     if (sourceName !== previous.source || !connection || connection.provider !== 'cloudflare' || connection.status !== 'verified') {
       return stopInbound('The completed test inbox needs its original owner reference and verified DNS connection.');
     }
-    // Both positive receipts now belong to the target. The original hosting environment can retire.
+    // The target retains the original attempt and its own MX ownership after the donor retires.
     return { receipt, published, parent: previous.parent, authorizationId: previous.authorizationId, sourceName, sourceId: previous.sourceId,
       sendgrid: ctx.repos.connections.findById(previous.sendgridId), dns: { provider: 'cloudflare' as const,
         zone: { id: previous.zone.zoneId, name: previous.zone.zoneName, accountId: previous.zone.scope.accountId },
@@ -84,17 +84,21 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     targetId: target.id, sourceId, projectId: p.project.id, service: intent.service, targetFingerprint: google.target.targetFingerprint,
     callback, sendgridId: sendgrid.id, authorizationId: authId, dnsId: connection.connectionId, zoneFingerprint: dnsZoneFingerprint(nativeZone.value), zone });
   if (receipt && !isDeepStrictEqual(receipt.review, review)) return stopInbound('An existing test-inbox receipt belongs to a different hostname, service or provider identity. Preserve it.');
-  const listed = z.array(z.object({ hostname: z.string().min(1) })).parse(await adapter.listInboundParseWebhooks())
+  const listed = z.array(z.looseObject({ hostname: z.string().min(1) })).parse(await adapter.listInboundParseWebhooks())
     .filter(item => publicName(item.hostname) === review.hostname);
   const route = await adapter.readInboundParseForCreation(review.hostname);
   if (listed.length !== (route ? 1 : 0)) return stopInbound('The SendGrid account list and exact-hostname read disagree. Preserve the route.');
   const matches = route?.url === callback && route.spam_check === true && route.send_raw === false;
   if (receipt?.state === 'submitted') {
-    let observed = 'SendGrid does not currently list a route for this hostname.';
-    if (route) observed = matches
-      ? 'SendGrid lists a route that matches the reviewed callback and mail settings.'
-      : 'SendGrid lists a route with a different callback or mail settings.';
-    return stopInbound(`${observed} Ownership is unknown because the creation acknowledgement was not saved. The route and mail DNS have been left alone.`);
+    if (!route) return stopInbound('SendGrid does not currently list a route for this hostname. Its original creation remains unconfirmed. Check the original account before planning again.');
+    const accountRoute = listed[0]!;
+    if (!matches || accountRoute.url !== callback || accountRoute.spam_check !== true || accountRoute.send_raw !== false) {
+      return stopInbound('SendGrid reports a different callback or mail settings in the account list or exact route. Check the original route before planning again.');
+    }
+    // The submitted create requested no security-policy attachment. Omission is not proof of unsigned delivery.
+    if (route.security_policy !== undefined || Object.hasOwn(accountRoute, 'security_policy')) {
+      return stopInbound('SendGrid reports a security policy outside the original test inbox request. Check its policy before using this route.');
+    }
   }
   if (!receipt && route) return stopInbound('A SendGrid route already exists at this hostname. Choose an unused test hostname.');
   if (receipt && !matches) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');

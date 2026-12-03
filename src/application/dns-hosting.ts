@@ -1,3 +1,4 @@
+import { browserApprovedRunActions } from './browser-approved-run.js';
 import { testInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -276,7 +277,7 @@ export async function verifyAdoptedHostingTraffic(ctx: CommandContext, project: 
 
 export async function applyDnsPlan(ctx: CommandContext, params: {
   project: Project; spec: ProjectSpec; specRevision: number; planId: string; confirmActions: string[];
-}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult } | { kind: 'blocked'; reason: string }> {
+}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult } | { kind: 'blocked'; reason: string; reviewPlanId?: string }> {
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
@@ -292,6 +293,10 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
   const source = loaded.document.dns?.source;
   if ((descriptor.owner === 'test-inbound-email') !== (source?.kind === 'test-inbound-email')) {
     return { kind: 'blocked', reason: 'A dedicated test inbox DNS plan requires its recorded create-only source.' };
+  }
+  if (source?.kind === 'test-inbound-email' && source.routeProvenance === 'externally_observed'
+    && !isDeepStrictEqual(browserApprovedRunActions(loaded.run, params.project.id), loaded.document.actions.map(action => action.id))) {
+    return { kind: 'blocked', reviewPlanId: loaded.run.id, reason: 'Open the saved MX review and approve using this externally managed SendGrid route.' };
   }
   if (source?.kind === 'hosting-domain') {
     const adapterResult = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, params.project);
@@ -341,7 +346,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     if (source.kind === 'test-inbound-email') {
       const { verifyTestInboundMx } = await import('./test-inbound-email.js');
       try { await verifyTestInboundMx(ctx, { ...params, environmentName }, source, descriptor); }
-      catch { throw new Error('The saved test inbox, fresh MX absence or Cloudflare identity could not be verified. Preserve existing DNS.'); }
+      catch { throw new Error('The SendGrid route, Google service or exact Cloudflare MX no longer matches this review or could not be verified. Run the test inbox plan again.'); }
     }
     if (source.kind === 'domain-handoff') {
       const { verifyHandoffDnsSource } = await import('./domain-handoff.js');
@@ -360,7 +365,11 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     },
     segmentHandler: async (segment, members) => {
       await checkSource();
-      return executeDnsEngineSegment({ ctx, project: params.project, environment, descriptor, segment, members });
+      const result = await executeDnsEngineSegment({ ctx, project: params.project, environment, descriptor, segment, members });
+      if (source.kind === 'test-inbound-email' && source.routeProvenance === 'externally_observed' && result.diagnostics.length) {
+        return { ...result, diagnostics: ['Run the test inbox plan again to check the exact MX and the saved DNS attempt.'] };
+      }
+      return result;
     },
   });
   const executed = result.success && loaded.document.actions.some(action => action.type !== 'noop');

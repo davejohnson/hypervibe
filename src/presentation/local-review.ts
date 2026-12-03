@@ -186,7 +186,9 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const saved = time ? `<dl class="review-meta"><div><dt>Saved</dt><dd>${time}</dd></div></dl>` : '';
   const details = item.details.length ? `<section class="evidence"><h2>${item.kind === 'result' ? 'Recorded outcome' : 'Plan summary'}</h2>
 <ul>${item.details.map(detail => `<li>${escape(detail)}</li>`).join('')}</ul></section>` : '';
-  const approveLabel = rename ? 'Approve rename' : report && onlyPullRequestFiles(report.actions)?.length ? 'Approve pull request plan'
+  const approveLabel = report?.externalInboxMx === 'publish' ? 'Approve MX publication'
+    : report?.externalInboxMx === 'recover' ? 'Approve saving the MX receipt'
+    : rename ? 'Approve rename' : report && onlyPullRequestFiles(report.actions)?.length ? 'Approve pull request plan'
     : pending.length > 1 && !report?.approval ? `Approve all ${pending.length} actions` : 'Approve plan';
   const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision${report ? ' review-approval' : ''}"><form hidden id="approval" class="primary-actions" method="post" action="${path}/approve">

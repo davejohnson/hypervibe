@@ -21,10 +21,11 @@ function reviewId(command: string, data: Fields) {
  * What the agent is told once a saved plan can be approved. A person may approve
  * where they are reading: in chat, by saying yes to the plan the agent showed
  * them, or on the review page. Both lead to the same saved plan and the same
- * checks. Google Cloud setup and access checks are the exception: they need an
- * administrator's approval on the review page, so only that route is offered.
+ * checks. Google Cloud setup, access checks and a test MX using an externally
+ * managed route require the saved review page.
  */
-export function approvalGuidance(command: string, id: string, data: Fields, input: Fields, approvedInBrowser: boolean, bootstrapConnection = false):
+export function approvalGuidance(command: string, id: string, data: Fields, input: Fields, approvedInBrowser: boolean,
+  options: { bootstrapConnection?: boolean; browserOnly?: boolean } = {}):
   { hint: string; agentInstruction: { action: 'continue' | 'ask_user'; message: string } } | undefined {
   let browser: string;
   let chat: string | undefined;
@@ -32,10 +33,10 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
   const exactly = confirmActions.length ? ' and confirmActions exactly ' + JSON.stringify(confirmActions) : '';
   if (id.startsWith('setup-') || id.startsWith('probe-')) {
     if ((command === 'hv_launch' || command === 'hv_migrate') && typeof data.accessId === 'string') {
-      if (data.accessId === 'gcp-setup' && !bootstrapConnection) return undefined;
+      if (data.accessId === 'gcp-setup' && !options.bootstrapConnection) return undefined;
       browser = 'Continue ' + command + ' with browserAccess=' + data.accessId + ' and gcpSetupPlanId ' + id + ', omitting approveAccess.';
     } else if (command === 'hv_connections') {
-      if (input.action === 'bootstrap' && !bootstrapConnection) return undefined;
+      if (input.action === 'bootstrap' && !options.bootstrapConnection) return undefined;
       browser = 'Continue the same hv_connections call with gcpSetupPlanId ' + id + ', omitting confirm and recoverProjectState.';
       if (input.action === 'prepare' && !input.migrationAccess) browser += ' Use adminAuth="default" to use the existing Google login.';
     } else {
@@ -50,7 +51,7 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
   }
   const lower = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
   if (approvedInBrowser) return { hint: browser, agentInstruction: { action: 'continue', message: 'The browser approval is recorded. ' + browser } };
-  if (!chat) {
+  if (!chat || options.browserOnly) {
     return { hint: 'After browser approval, ' + lower(browser),
       agentInstruction: { action: 'ask_user', message: 'Share the review link so the user can approve this plan in their browser. ' + browser } };
   }
@@ -89,7 +90,10 @@ export async function withCommandReview(command: string, input: Fields, result: 
     const response = { ...result, data: shown };
     if (!artifact.approval || data.status === 'pending' || command === 'hv_apply' || command === 'hv_deploy') return response;
 
-    const guidance = approvalGuidance(command, id, data, input, Boolean(artifact.approval.approvedAt), Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'));
+    const guidance = approvalGuidance(command, id, data, input, Boolean(artifact.approval.approvedAt), {
+      bootstrapConnection: Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'),
+      browserOnly: Boolean(artifact.report?.externalInboxMx),
+    });
     return guidance ? { ...response, ...guidance } : response;
   } catch {
     // A local viewer failure cannot invalidate the saved plan or hide its original command result.

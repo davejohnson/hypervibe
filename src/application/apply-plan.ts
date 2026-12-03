@@ -907,7 +907,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const outcome = await applyDnsPlan(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions ?? [] });
     return outcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
+      ? { kind: 'blocked', reviewPlanId: outcome.reviewPlanId, applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
       : { ...outcome, actionScopedWarnings: [] };
   }
   if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
