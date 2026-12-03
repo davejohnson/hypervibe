@@ -597,7 +597,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       const checkedSource = async (lookup: () => Promise<string | undefined>) => {
         const admitted = productionSource.getStore();
         if (!/^\d+$/.test(selectedDefinition)) return admitted;
-        return checkedProductionSource(ctx, 'hv_ci_trigger', { project: project.id, definition: selectedDefinition, ref, sha, inputs }, lookup);
+        return checkedProductionSource(ctx, 'hv_ci_trigger', { project: project.id, definition: selectedDefinition, ref, sha, inputs }, { resolveDefinition: lookup });
       };
       if (canonical) {
         const source = await checkedSource(async () =>
