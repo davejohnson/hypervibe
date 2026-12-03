@@ -1,4 +1,5 @@
-import type { TransferJob } from '../migration-transfer-gcp.js';
+import type { TransferContext, TransferJob, TransferResources } from '../migration-transfer-gcp.js';
+import type { DatabaseMoveCopyResult } from '../database-move-copy.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import type { EngineActionSegment, EngineConfiguration, EngineSegmentResult, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
@@ -58,8 +59,12 @@ export interface SharedDatabaseCloud {
   relabelConnectionSecret(gcpProjectId: string, secretId: string, version: string, labels: Record<string, string>): boolean;
   /** Opens one SQL session, runs `work`, and always closes it. */
   withSession<T>(target: SqlTarget, work: (session: SqlSession) => Promise<T>): Promise<T>;
+  /** Jobs an older move started with these exact connections, or undefined if they cannot be identified safely. */
+  earlierCopyJobs?(gcpProjectId: string, source: { connectionName: string; secretId: string }, target: { connectionName: string; secretId: string; version: string }): Promise<TransferResources[] | undefined>;
+  /** A result can be reused only after cleanup of its exact job succeeds and the original pause still holds. */
+  recoverCopyJob?(gcpProjectId: string, previous: TransferResources, onResult?: (result: DatabaseMoveCopyResult) => void): Promise<boolean>;
   /** Runs one copy job to its end and returns the single result line it printed, or nothing when it printed none. Only a move needs it. */
-  runCopyJob?(gcpProjectId: string, job: TransferJob): Promise<Record<string, unknown> | undefined>;
+  runCopyJob?(gcpProjectId: string, job: TransferJob, record: NonNullable<TransferContext['recordTransferResources']>): Promise<DatabaseMoveCopyResult | undefined>;
 }
 
 /** The lifecycle engine, already bound to the caller's credentials. The module supplies its own configuration and state. */

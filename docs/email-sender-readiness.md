@@ -63,8 +63,11 @@ requirements. It can also leave sender-readiness observation `unknown` because
 it cannot read sender/domain configuration; that is not proof that sending is
 unauthorized. Do not grant extra runtime permissions merely to clear that report.
 
-Save the management key as `HYPERVIBE_SENDGRID_API_KEY` and connect that exact
-private dotenv reference with `hv_connections provider="sendgrid"`. Setup needs
+Connect the management key with `hv_connections provider="sendgrid" action="connect"`:
+it opens a local page where the person pastes the key, and Hypervibe stores it
+encrypted instead of in the app's `.env`. A key already saved as
+`HYPERVIBE_SENDGRID_API_KEY` in a private file still works through its dotenv
+reference. Setup needs
 the permissions for the selected sender/domain operations; it does not require
 `mail.send`. Declare the separate application `SENDGRID_API_KEY` under delegated
 `secrets`, naming each intended runtime environment. Pass its private dotenv

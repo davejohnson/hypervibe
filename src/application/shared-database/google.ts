@@ -1,7 +1,8 @@
+import { cloudRunJobRequest } from '../../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { sqlAdmin } from '../../adapters/providers/gcp/gcp-data.client.js';
 import { readSecretVersionValue } from '../../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { setCloudSqlLoginPassword, withCloudSqlSession } from '../infrastructure-engine-database.js';
-import { runTransferJob } from '../migration-transfer-gcp.js';
+import { recoverTerminalTransferResources, runTransferJob, sameGcpProject, scopedCloudRunName, type TransferResources } from '../migration-transfer-gcp.js';
 import { observeRecordedSecret } from '../gcp-secret-recorded.js';
 import { recordSecretVersionMetadata, writeSecretVersion } from '../infrastructure-engine.js';
 import { SERVER_BUSY } from './administrator.js';
@@ -12,10 +13,16 @@ interface ListedInstance {
   settings?: { userLabels?: Record<string, string>; deletionProtectionEnabled?: boolean; backupConfiguration?: { enabled?: boolean; backupTier?: string } };
 }
 
+interface OlderJob {
+  name?: string; uid?: string; creator?: string; labels?: Record<string, string>;
+  template?: { template?: { serviceAccount?: string; containers?: Array<{ env?: Array<{ name?: string; valueSource?: { secretKeyRef?: { secret?: string; version?: string } } }> }>;
+    volumes?: Array<{ cloudSqlInstance?: { instances?: string[] } }> } };
+}
+
 /**
  * Google Cloud behind the module's ports: Cloud SQL's admin interface, Secret
  * Manager and the Cloud SQL connector, all as the app's deployment identity.
- * `credentials` is read only when a SQL session is opened.
+ * The deployment account also identifies jobs an older move did not journal.
  */
 export function googleSharedDatabaseCloud(access: { token: string; operatorToken?: string; credentials: () => Record<string, unknown>; jobs?: { region: string; runtimeServiceAccountEmail: string; environmentLabel: string } }): SharedDatabaseCloud {
   const { token } = access;
@@ -72,9 +79,66 @@ export function googleSharedDatabaseCloud(access: { token: string; operatorToken
     withSession: (target, work) => withCloudSqlSession(access.credentials(), target.connectionName, target.user, target.password, target.database,
       (client) => work({ query: (text, values) => client.query(text, values) }), access.operatorToken),
 
-    async runCopyJob(gcpProjectId, job) {
+    async earlierCopyJobs(gcpProjectId, source, target) {
       if (!access.jobs) return undefined;
-      return runTransferJob<{ ok: boolean }>({ token: async () => token, gcpProjectId, ...access.jobs }, job) as Promise<Record<string, unknown>>;
+      const scope = { gcpProjectId, region: access.jobs.region };
+      const context = { ...scope, token: async () => token };
+      const ownsRef = async (seen: string | undefined, id: string) => {
+        if (seen === id) return true;
+        const ref = /^projects\/([^/]+)\/secrets\/([^/]+)$/.exec(seen ?? '');
+        return !!ref && ref[2] === id && sameGcpProject(context, ref[1]!);
+      };
+      const found: TransferResources[] = [];
+      const pages = new Set<string>();
+      let pageToken = '';
+      // Older jobs have a random name and no environment label. Only ask for their identities and pinned
+      // secret references. Neither the script, secret values nor literal environment variables are read.
+      const fields = 'nextPageToken,jobs(name,uid,creator,labels,template(template(serviceAccount,containers(env(name,valueSource(secretKeyRef))),volumes(cloudSqlInstance(instances)))))';
+      for (let page = 0; page < 100; page++) {
+        const query = new URLSearchParams({ fields, pageSize: '100', ...(pageToken && { pageToken }) });
+        const response = await cloudRunJobRequest(token, scope, `?${query}`);
+        if (!response.ok) return undefined;
+        const inventory = await response.json() as { jobs?: OlderJob[]; nextPageToken?: string };
+        if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory) || Object.keys(inventory).some(key => key !== 'jobs' && key !== 'nextPageToken')
+          || (inventory.jobs !== undefined && !Array.isArray(inventory.jobs))) return undefined;
+        for (const job of inventory.jobs ?? []) {
+          if (typeof job?.name !== 'string') return undefined;
+          const jobId = job.name.split('/').pop()!;
+          if (!/^hv-migrate-database-[a-f0-9]{16}$/.test(jobId)) continue;
+          const task = job.template?.template;
+          const env = task?.containers?.[0]?.env;
+          if (task?.containers?.length !== 1 || !Array.isArray(env)) return undefined;
+          if (!env.some(entry => entry.name === 'MOVE_RESET_TARGET')) continue;
+          const ref = (name: string) => env.find(entry => entry.name === name)?.valueSource?.secretKeyRef;
+          const destination = ref('DATABASE_URL');
+          if (!destination?.secret) return undefined;
+          if (destination.secret.split('/').pop() !== target.secretId) continue;
+          const mounts = task?.volumes?.flatMap(volume => volume.cloudSqlInstance?.instances ?? []);
+          const ownershipToken = job.labels?.['hv-transfer'];
+          if (!await scopedCloudRunName(context, job.name, new RegExp(`^jobs/${jobId}$`))
+            || !/^[1-9][0-9]*$/.test(ref('SOURCE_DATABASE_URL')?.version ?? '') || mounts?.length !== 2
+            || !await ownsRef(destination.secret, target.secretId) || destination.version !== target.version || !await ownsRef(ref('SOURCE_DATABASE_URL')?.secret, source.secretId)
+            || !mounts.includes(source.connectionName) || !mounts.includes(target.connectionName) || !job.uid
+            || task?.serviceAccount !== access.jobs.runtimeServiceAccountEmail || !job.creator || job.creator !== access.credentials().client_email
+            || job.labels?.['managed-by'] !== 'hypervibe' || job.labels['hv-temporary'] !== 'true'
+            || !ownershipToken || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(ownershipToken)) return undefined;
+          found.push({ ...scope, jobId, jobUid: job.uid, ownershipToken, secretIds: [], recordedAt: Date.now() });
+        }
+        if (inventory.nextPageToken === undefined || inventory.nextPageToken === '') return found;
+        if (typeof inventory.nextPageToken !== 'string' || pages.has(inventory.nextPageToken)) return undefined;
+        pageToken = inventory.nextPageToken;
+        pages.add(pageToken);
+      }
+      return undefined;
+    },
+
+    async recoverCopyJob(gcpProjectId, previous, onResult) {
+      return !!access.jobs && recoverTerminalTransferResources({ token: async () => token, gcpProjectId, ...access.jobs }, previous, onResult);
+    },
+
+    async runCopyJob(gcpProjectId, job, recordTransferResources) {
+      if (!access.jobs) return undefined;
+      return runTransferJob({ token: async () => token, gcpProjectId, ...access.jobs, recordTransferResources }, job);
     },
   };
 }
