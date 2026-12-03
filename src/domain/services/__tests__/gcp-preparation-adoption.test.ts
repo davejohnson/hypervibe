@@ -51,9 +51,23 @@ describe('repairing an earlier Google preparation', () => {
   });
 
   it('keeps the selected project’s own preparation authoritative over earlier setup', async () => {
-    for (const preparation of [{ ...earlier, runtimeServiceAccountUniqueId: 'replaced' }, {}]) {
+    for (const preparation of [{ ...earlier, runtimeServiceAccountUniqueId: 'replaced' }, { ...earlier, runtimeServiceAccountUniqueId: null }, {}]) {
       const app = { ...project, policies: { ...project.policies, gcpProjectPreparations: { [target.gcpProjectId]: preparation } } };
       google({ repository });
+      await expect(review(target.gcpProjectId, app)).rejects.toThrow(/identity changed|could not be verified/);
+    }
+  });
+
+  it('checks the earlier runtime ID when a later permission record has only the account names', async () => {
+    const { runtimeServiceAccountUniqueId, ...permissions } = earlier;
+    const policies = { gcpProjectPreparations: { [target.gcpProjectId]: permissions } };
+    google({ repository });
+    await expect(review(target.gcpProjectId, { ...project, policies: { ...project.policies, ...policies } })).resolves.toMatchObject({
+      configuration: { imports: { 'google_artifact_registry_repository.release_images_us_central1': repositoryName } },
+    });
+    for (const identity of [{ runtimeServiceAccountUniqueId: runtimeServiceAccountUniqueId + '0' }, { gcpProjectId:'another-project' },
+      { deployServiceAccountEmail:'another-deployer' }, { runtimeServiceAccountEmail:'another-runtime' }, { preparedAt:'unknown' }]) {
+      const app = { ...project, policies: { ...policies, cloudPreparation: { cloudrun: { ...earlier, ...identity } } } };
       await expect(review(target.gcpProjectId, app)).rejects.toThrow(/identity changed|could not be verified/);
     }
   });
