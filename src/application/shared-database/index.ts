@@ -1,3 +1,4 @@
+import type { MigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
@@ -85,6 +86,7 @@ export const sharedServerRemovalCall = (projectName: string): string => `hv_plan
 export interface SharedDatabaseApplyRequest extends SharedDatabaseRequest {
   action: PlanAction;
   reviewed: unknown;
+  copyLease?: MigrationTargetLease;
   /** The app's other environments, so a release can say when it was the last database on the server. */
   others?: RecordedEnvironment[];
   /** Saves the database part of the environment's binding at once: a record, or null to forget it. */
@@ -358,7 +360,7 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
 }
 
 type Applying = Pick<SharedDatabaseApplyRequest, 'action' | 'reviewed' | 'project' | 'gcpProjectId' | 'region' | 'engine' | 'cloud'>
-  & Partial<Pick<SharedDatabaseApplyRequest, 'host' | 'environment' | 'binding' | 'record' | 'runningSecretVersions' | 'secret' | 'ownDatabasePause'>>;
+  & Partial<Pick<SharedDatabaseApplyRequest, 'host' | 'environment' | 'binding' | 'record' | 'runningSecretVersions' | 'secret' | 'ownDatabasePause' | 'copyLease'>>;
 
 async function run(request: Applying, serverSteps: boolean): Promise<ActionResult> {
   const metadata = request.action.metadata as unknown as StepMetadata | undefined;
@@ -383,10 +385,14 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
     metadata.labels = request.secret.labels;
   }
   const record = request.binding?.database;
-  const moveContext = (): MoveStepContext => ({ cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },
+  const moveContext = (): MoveStepContext => ({ copyLease: request.copyLease, cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },
     runningSecretVersions: request.runningSecretVersions ?? (async () => ({ blocked: 'No workloads to check.' })), metadata, record: request.record ?? (() => {}) });
   const onShared = gcpDatabaseOnSharedServer(request.binding);
-  if (metadata.step === 'switch') return settled(() => (onShared ? applySwitch(moveContext()) : applySwitchToShared({ ...moveContext(), ownPause: request.ownDatabasePause })));
+  if (metadata.step === 'switch') {
+    if (metadata.pauseOnCopyFailure !== true) return { success: false, status: 'blocked',
+      message: 'This saved plan predates a change to database moves. The app now stays paused if a submitted copy fails. Run hv_plan again to review and confirm the move.' };
+    return settled(() => (onShared ? applySwitch(moveContext()) : applySwitchToShared({ ...moveContext(), ownPause: request.ownDatabasePause })));
+  }
   if (record && !onShared && record.movedFrom === undefined) {
     // An environment with a server of its own: the only steps for it here make its database on the shared server, noted beside its own record.
     if (!['server', 'allocate'].includes(metadata.step) || metadata.ownInstance !== record.instanceName) {
