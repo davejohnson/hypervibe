@@ -537,7 +537,10 @@ Hypervibe checks the selected project's own connection first. If none is saved,
 it can use a verified Cloud Run or Cloud SQL connection for the exact repository
 when the service-account key identifies the selected project. Project setup,
 access reviews and environment resource ownership keep their existing scopes.
-Environments that omit the field keep using the repository connection.
+Environments that omit the field keep using the repository connection. If its
+project changes, use `hv_spec` to set `hosting.gcpProjectId` to the project's
+ID recorded in the environment binding. When migration proposes missing setup
+for an already bound Google environment, the proposal retains its project and region.
 Moving a deployed environment requires a separate migration target.
 
 Environment resources use environment-owned engine state. Operational helpers
@@ -595,6 +598,11 @@ engine provisions a temporary identity to copy a private database or files.
 1. `hv_spec` with `environments.<env>.hosting = { provider: "cloudrun" }`.
 2. `hv_connections action="bootstrap"`: preview, choose a billing account, confirm.
    Hypervibe creates the project, deployment and runtime identities and connections.
+   If Google creates the project but refuses its billing account, preview the
+   same project with another open account. Hypervibe verifies that the project
+   is still unbilled and offers to repair its local setup record if needed. If a retry
+   with the first account also fails, you can still choose another account.
+   Review and approve the billing plan for the account you want to use.
 3. `hv_plan scope="infrastructure"` → `hv_apply` (with confirmations for billable or
    destructive actions). Hypervibe generates its secrets into Secret Manager;
    OpenTofu creates the services from a placeholder image (`cloudrun/container/hello`, pinned).
@@ -784,7 +792,13 @@ second deletes the server and its backups. It is refused at plan while any
 environment's saved record still has a database on the server, and each step
 checks again at apply: it holds the lock every allocation needs, reads the
 server's own list and refuses while any database is on it, marked by Hypervibe
-or not. When the last environment's database is released, the result says the
+or not. If an environment needs a database on the existing server while
+protection is off, its normal plan offers to keep the server, turn protection
+on, and add the database with one approval. Hypervibe confirms the setting
+under the same lock before creating the database. A previous allocation plan
+that did not include the protection change needs a fresh review.
+
+When the last environment's database is released, the result says the
 server is still running and billed and names this call;
 `hv_connections action="remove-project"` does the same when a database is what
 is left in the project. Add `env` when the app has environments in more than
@@ -917,9 +931,9 @@ what exists, not from a saved stage:
    app out of the shared database, runs the copy-and-verify job, and only when
    the copy is proven equal records the environment as one with its own
    server. The services' change to the new socket and secret version waits for
-   that step. If the pause, the copy or its check fails, the pause is undone
-   and the app is back on the shared database with nothing moved. Once the
-   record has changed, the old database stays shut whatever happens; if a
+   that step. If setup fails before the copy, Hypervibe tries to restore app
+   access. During a copy or a retry, the original database stays paused.
+   Once the record has changed, the old database stays shut. If a
    service change then fails, the next `hv_plan` is an ordinary plan for an
    environment with its own server and finishes it.
 3. **Clean up** (confirmed, deletes data): offered only when workloads are
@@ -935,7 +949,18 @@ what exists, not from a saved stage:
    and its password exists only in the copy secret, which the first plan after
    the switch deletes.
 
-What is saved about a move is two notes on the environment's database record:
+For moves in either direction, Hypervibe records the temporary job before
+asking Google to run the copy. If the reply is lost, the app stays paused on
+its original database. Run `hv_plan` and `hv_apply` again to continue. If the
+job is still running, the retry leaves it running. When Google confirms it
+finished, Hypervibe can use its checked result if the same databases and
+logins are still in place and the source stayed paused. A failed copy, a
+missing result, or an older job without that evidence requires a fresh copy.
+Hypervibe checks for other jobs that could still write to the new database
+and confirms cleanup before starting another copy or switching the app.
+Run the move from one installation at a time. The execution lock is local.
+
+The environment's database record also keeps two notes about placement:
 `move` (the own server chosen, while the app is still on the shared one) and
 `movedFrom` (the shared record, from the switch until clean-up). There is no
 rehearsal and no way back built in: moving back is the opposite move, below.
@@ -957,8 +982,8 @@ rehearsal and no way back built in: moving back is the opposite move, below.
   subscriptions, grants to other roles, objects of another owner).
 - An interrupted switch can leave the app shut out, and the copy secret with a
   version Hypervibe never heard back about. The next `hv_plan` still plans the
-  switch, and applying it sets that version aside and either completes the
-  move or lets the app back in.
+  switch. Applying it can set that version aside and finish preparing the
+  copy login.
 - If Hypervibe is stopped in the first round between Google storing the own
   server's login and Hypervibe recording it, the next `hv_plan` plans that
   round again: the version nobody recorded is set aside by ownership alone
@@ -1030,9 +1055,9 @@ copy job. Again the next round is read from what exists:
    they run.
 2. **Switch** (confirmed): the app is shut out of its own server, the database
    is copied and checked, and only then is the environment recorded as one on
-   the shared server; the services' change waits for that. A failure before
-   the record changes undoes the pause. After it, the own server stays shut,
-   and the next plan finishes whatever is left.
+   the shared server. Its services wait for that switch. The same retry rules
+   apply in both directions. After the switch its own server stays shut, and
+   the next plan finishes any remaining service changes.
 3. **Clean up**: the own server is deleted only when workloads are positively
    seen on the shared database (the same rule as the other direction). A
    server with deletion protection on takes two plans:

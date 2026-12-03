@@ -7,9 +7,10 @@ import { afterAll, beforeAll, describe, it, expect } from 'vitest';
 import { serveMultiPastePage, servePastePage } from '../local-paste-page.js';
 
 // Use the installed Chrome (also supplied on the normal Ubuntu CI runner).
-describe('saving on the local setup pages', () => {
+// Chrome shares the runner with three busy test workers, so a page test can pass the 10s default.
+describe('saving on the local setup pages', { timeout: 60_000 }, () => {
   let browser: Browser;
-  beforeAll(async () => { browser = await chromium.launch(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' }); });
+  beforeAll(async () => { browser = await chromium.launch(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' }); }, 60_000); // Starting Chrome beside three busy test workers can take longer than the 10s default.
   afterAll(async () => { await browser?.close(); });
 
   it('shows each file before the bulk action, submits once, and keeps unfinished input through a partial failure', async () => {

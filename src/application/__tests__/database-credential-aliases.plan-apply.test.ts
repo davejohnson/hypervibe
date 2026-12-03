@@ -10,6 +10,9 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { PlanService, type PlanOptions } from '../../domain/plan/plan.service.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
+import { makePlanReport } from '../../domain/plan/plan-report.js';
+import { renderPlanReportHtml } from '../../presentation/plan-report-html.js';
+import { reviewDetail } from '../../presentation/local-review.js';
 import '../providers.js';
 
 // Shared lifecycle fixture, not Railway transport or live reference-resolution proof.
@@ -70,6 +73,14 @@ async function apply(planned: Awaited<ReturnType<typeof plan>>, confirmed = true
     confirmActions: confirmed ? planned.actions.map(action => action.id) : [] });
 }
 
+function reviewPages(planned: Awaited<ReturnType<typeof plan>>) {
+  const report = makePlanReport({ planId: planned.planRunId, project: project.name, environment: planned.environmentName,
+    scope: planned.scope!, actions: planned.actions, warnings: planned.warnings });
+  const page = reviewDetail({ id: report.planId, kind: 'plan', project: project.name, title: 'Database connection', status: 'Awaiting approval',
+    details: [], aliases: [], report, approval: { digest: 'fixture' } }, '/v/local/', '/v/local/r/plan', [], 'fixture-csrf');
+  return [page.split('id="approval"')[0], renderPlanReportHtml(report).split('<section id="resource-map"')[0]];
+}
+
 describe('database credential alias plan/apply', () => {
   it('isolates the database action and encrypts private evidence before provider writes', async () => {
     const planned = await plan();
@@ -77,6 +88,12 @@ describe('database credential alias plan/apply', () => {
     expect(planned.actions[0]).toMatchObject({ resource: { kind: 'database', provider: 'railway' }, requiresConfirm: true });
     expect(JSON.stringify(planned)).not.toContain(secret);
     expect(JSON.stringify(ctx.repos.runs.findById(planned.planRunId)!.plan)).not.toContain(secret);
+    for (const page of reviewPages(planned)) {
+      for (const name of names) expect(page).toContain(name);
+      expect(page).toMatch(/password saved on the database service/);
+      expect(page).toContain('app uses these settings to sign in');
+      expect(page).not.toContain(secret);
+    }
     expect(writes).toBe(0);
     const result = await apply(planned);
     expect(result).toMatchObject({ kind: 'executed', result: { success: true } }); expect(writes).toBe(1);
@@ -84,6 +101,13 @@ describe('database credential alias plan/apply', () => {
     expect(JSON.stringify(result)).toContain('unchecked');
     expect(ctx.repos.components.findById(component.id)!.bindings.credentialAliasRepair).toBeUndefined();
     expect(PlanService.prototype.observeEnvironment).not.toHaveBeenCalled();
+  });
+  it('names only the settings that will change in both review summaries', async () => {
+    inspect.mockResolvedValueOnce({ target, checkedNames: names, changeNames: ['PGPASSWORD'], privateState: { password: secret } });
+    for (const page of reviewPages(await plan())) {
+      expect(page).toContain('Link PGPASSWORD to the password');
+      expect(page).not.toContain('DATABASE_URL');
+    }
   });
   it('makes no writes without exact confirmation', async () => {
     await apply(await plan(), false); expect(writes).toBe(0); expect(repair).not.toHaveBeenCalled();
@@ -103,7 +127,12 @@ describe('database credential alias plan/apply', () => {
     repair.mockImplementationOnce(async ({ beforeWrite }) => { await beforeWrite(); writes++; converged = true; throw new Error(secret); });
     expect(await apply(await plan())).toMatchObject({ kind: 'executed', result: { success: false } });
     expect(ctx.repos.components.findById(component.id)!.bindings.credentialAliasRepair).toBeDefined();
-    expect(await apply(await plan())).toMatchObject({ kind: 'executed', result: { success: true } });
+    const retry = await plan();
+    for (const page of reviewPages(retry)) {
+      expect(page).toMatch(/earlier change/);
+      expect(page).toMatch(/only reads/);
+    }
+    expect(await apply(retry)).toMatchObject({ kind: 'executed', result: { success: true } });
     expect(repair.mock.calls[1][0].allowWrite).toBe(false); expect(writes).toBe(1);
   });
   it('verifies already-correct aliases without any provider mutations', async () => {

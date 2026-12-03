@@ -7,7 +7,7 @@ import { DomainHandoffBlocked, handoffReviewSchema, ownedEdgeEndpoint, handoffDn
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
-import { supportsEdgeTraffic, supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
+import { supportsEdgeMaintenance, supportsEdgeTraffic, supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
 import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 import { observedDomainService, supportsCustomDomainDetach, supportsScopedCustomDomainRead } from '../domain/services/domain-attach-policy.js';
 import { normalizeProviderDnsRecord } from '../domain/services/domain-dns-records.js';
@@ -15,7 +15,7 @@ import { observeEngineDomainIdentity, observeEngineTargetHealth, type EngineDoma
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import { observeEdgeDomainDns, prepareDnsEnginePlan, verifyHandoffDnsPayload, type DnsPlanDescriptor } from './dns-engine.js';
+import { edgeDomainDnsHoldings, observeEdgeDomainDns, prepareDnsEnginePlan, verifyHandoffDnsPayload, type DnsPlanDescriptor } from './dns-engine.js';
 import { persistDnsPlanRun, type SavedDnsPlan } from './dns-hosting.js';
 
 interface Params { project: Project; spec: ProjectSpec; environmentName: string; specRevision: number }
@@ -66,7 +66,7 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
   if (!target || !params.spec.environments[target.name] || target.projectId !== params.project.id) return stop('Select the declared target environment for the hostname transfer.');
   const incoming = target.platformBindings.domainHandoffIncoming ? handoffReviewSchema.parse(target.platformBindings.domainHandoffIncoming) : undefined;
   const completed = target.platformBindings.edgeDomain;
-  if (completed && !desired) return stop('The transfer is complete. Keep the target edgeDomain while it owns this hostname.');
+  if (completed && !desired) return stop('edgeDomain was removed from this environment while it still forwards the hostname. Run hv_plan scope="domain-handoff" again to review stopping the forwarding, or put edgeDomain back.');
   const cancelling = !desired && Boolean(incoming);
   const routeIntent = desired ?? (incoming && { hostname: incoming.hostname, service: incoming.targetService, fromEnvironment: incoming.sourceEnvironment });
   if (!routeIntent) return stop('Set edgeDomain on the destination environment after the source hostname is forwarding there.');
@@ -183,10 +183,21 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
   return { status: owners.length ? 'attached' as const : 'released' as const, review, target, source, sourceSpec, dns, adapter: active.adapter };
 }
 
+/** `worker` is the script's name in Cloudflare. `note` says in plain words what it does, so an owner who finds it there leaves it alone. */
 export type PublicEdgeStatus =
   | { state: 'awaiting_handoff'; hostname: string; service: string }
-  | { state: 'unverified'; owner?: 'target'; reason: string; publicUrl?: string; nativeOrigin?: string; service?: string }
-  | { state: 'serving'; publicUrl: string; nativeOrigin: string; service: string };
+  | { state: 'unverified'; owner?: 'target'; reason: string; publicUrl?: string; nativeOrigin?: string; service?: string; worker?: string; note?: string }
+  | { state: 'serving'; publicUrl: string; nativeOrigin: string; service: string; worker?: string; note?: string };
+
+function recordedEdge(target: Environment, confirmed: boolean) {
+  const endpoint = ownedEdgeEndpoint(target);
+  if (!endpoint) return undefined;
+  const { edge, hostname, targetEnvironment } = handoffReviewSchema.parse(target.platformBindings.edgeDomain);
+  const keep = 'Do not delete it in Cloudflare. To stop forwarding, remove edgeDomain from this environment and review hv_plan scope="domain-handoff".';
+  return { ...endpoint, worker: edge.scriptName, note: confirmed
+    ? `The Cloudflare Worker named ${edge.scriptName} forwards ${hostname} to ${targetEnvironment} and is in use. ${keep}`
+    : `Hypervibe recorded the Cloudflare Worker named ${edge.scriptName} as forwarding ${hostname} to ${targetEnvironment}. That could not be confirmed just now. ${keep}` };
+}
 
 /** Only live provider, DNS and HTTP reads for a recorded transfer. A desired route alone is reported as pending. */
 export async function publicEdgeStatus(ctx: CommandContext, params: Params): Promise<PublicEdgeStatus | undefined> {
@@ -196,8 +207,10 @@ export async function publicEdgeStatus(ctx: CommandContext, params: Params): Pro
     state: 'unverified', reason: 'A hostname transfer is still pending. Review the target domain-handoff plan.',
   };
   if (!target?.platformBindings.edgeDomain) return desired ? { state: 'awaiting_handoff', hostname: desired.hostname, service: desired.service } : undefined;
-  const endpoint = ownedEdgeEndpoint(target);
-  if (!endpoint || !desired) return { state: 'unverified', ...endpoint, reason: 'The recorded public route differs from current intent.' };
+  const endpoint = recordedEdge(target, false);
+  if (endpoint && !desired) return { state: 'unverified', ...endpoint,
+    reason: 'edgeDomain was removed from this environment, but forwarding has not been stopped yet. Review hv_plan scope="domain-handoff" to stop it, or put edgeDomain back to keep it.' };
+  if (!endpoint || !desired) return { state: 'unverified', reason: 'The recorded public route differs from current intent.' };
   try {
     const observed = await inspect(ctx, params, 'serving');
     if (observed.status === 'owned') {
@@ -206,18 +219,19 @@ export async function publicEdgeStatus(ctx: CommandContext, params: Params): Pro
         return { state: 'unverified', owner: 'target', ...endpoint, reason: error instanceof DomainHandoffBlocked
           ? error.message : 'The application health check did not complete.' };
       }
-      return { state: 'serving', ...endpoint };
+      return { state: 'serving', ...recordedEdge(target, true)! };
     }
   } catch (error) { return { state: 'unverified', ...endpoint, reason: blocked(error).blocked[0]! }; }
   return { state: 'unverified', ...endpoint, reason: 'The target has no fully verified public route.' };
 }
 
 function actionFor(review: HandoffReview, step: HandoffStep): PlanAction {
-  const type = step === 'detach' ? 'destroy' : step === 'verify' ? 'noop' : 'update';
+  const type = step === 'detach' || step === 'release' ? 'destroy' : step === 'verify' ? 'noop' : 'update';
   return { id: `domain-handoff:${step}:${review.hostname}`, type, verified: true,
     resource: { kind: 'domain', provider: step === 'detach' ? review.sourceProvider : 'cloudflare', name: review.hostname },
     ...(type !== 'noop' && { requiresConfirm: true }), metadata: { operation: 'domainHandoff', step },
-    reason: step === 'detach' ? `Release the exact ${review.sourceProvider} attachment ${review.attachmentId} for ${review.hostname}. The verified Worker and proxied DNS continue serving ${review.targetEnvironment}.`
+    reason: step === 'release' ? `Stop forwarding ${review.hostname}, step 2 of 2. Removes the Cloudflare Worker ${review.edge.scriptName} and the route that send its visitors to ${review.targetEnvironment}, then forgets the address here. Its DNS record is already gone, so visitors see no further change.`
+      : step === 'detach' ? `Release the exact ${review.sourceProvider} attachment ${review.attachmentId} for ${review.hostname}. The verified Worker and proxied DNS continue serving ${review.targetEnvironment}.`
       : step === 'cancel' ? `Cancel the ownership transfer for ${review.hostname}. ${review.sourceEnvironment} keeps the attachment, Worker and DNS. The Worker continues forwarding to ${review.targetEnvironment}.`
       : step === 'claim' ? `Transfer the existing Worker route and DNS ownership for ${review.hostname} to ${review.targetEnvironment}. The source workloads stay paused.`
       : `${review.targetEnvironment} owns and serves ${review.hostname} through its verified Worker and proxied CNAME.` };
@@ -244,8 +258,118 @@ function dnsStageFor(observed: Awaited<ReturnType<typeof inspect>>): HandoffDnsS
   }
 }
 
+/*
+ * Stopping the forwarding of a moved hostname.
+ *
+ * Asked for by removing edgeDomain from the target's spec while the target still records the hostname. Putting it back
+ * before the first apply returns to `forwarding`. States, read from the saved records and Cloudflare on every plan and apply:
+ *
+ *   forwarding  record kept, DNS record held   -> apply the DNS plan: the engine removes the one CNAME    -> dns-removed
+ *   dns-removed record kept, DNS state empty   -> apply `release`: remove route and Worker, verify, save -> released
+ *   released    no record on either environment; teardown and other plans are no longer held back
+ *
+ * DNS goes first. Once it is gone the address stops resolving, which is the outcome the owner approved. Removing the
+ * Worker first would leave a proxied record sending visitors to the app under a hostname it does not answer to.
+ * Every step is safe to repeat. An interrupted DNS apply still counts as held and is recovered by the next DNS plan.
+ * A route or Worker that is already gone is provider-confirmed absence, so `release` finishes. Anything unread or
+ * changed is unknown, not absent: the step stops and the record stays. The record is cleared last, in one transaction,
+ * so no failure can leave a Worker, route or DNS record that Hypervibe no longer remembers.
+ */
+async function observeReleaseEdge(edge: HandoffReview['edge']) {
+  const unknown = `Hypervibe cannot confirm that the Cloudflare Worker ${edge.scriptName} and its route for ${edge.hostname} are still the ones it recorded. Nothing was removed and the record is kept. Check that the Cloudflare connection can read and edit Workers and that the route was not changed, then plan again.`;
+  const connection = getCloudflareAdapter(edge.hostname);
+  if ('error' in connection || !supportsEdgeTraffic(connection.adapter) || !supportsEdgeMaintenance(connection.adapter)) return stop(unknown);
+  const { adapter } = connection;
+  // Reads only: the exact recorded route for this hostname, pointing at the recorded Worker, with nothing shadowing it.
+  if (await adapter.prepareTrafficEdge(edge.hostname, edge, edge).then(() => true, () => false)) return { adapter, state: 'present' as const };
+  const routes = await adapter.observeMaintenanceEdge(edge.hostname).catch(() => undefined);
+  return routes?.state === 'inactive' ? { adapter, state: 'gone' as const } : stop(unknown);
+}
+
+async function inspectRelease(ctx: CommandContext, params: Params) {
+  const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const saved = handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain);
+  if (!target || !saved.success || saved.data.projectId !== params.project.id || saved.data.targetId !== target.id
+    || saved.data.targetEnvironment !== target.name || saved.data.edge.hostname !== saved.data.hostname) {
+    return stop('The saved record of this forwarded address cannot be read or belongs to another environment. Nothing was removed.');
+  }
+  const review = saved.data;
+  const environmentSpec = params.spec.environments[target.name];
+  if (!environmentSpec) return stop(`Keep ${target.name} in the project spec until ${review.hostname} is no longer forwarded.`);
+  if (environmentSpec.edgeDomain) return stop('edgeDomain is declared on this environment again, so forwarding stays. Run hv_plan again.');
+  let dns: ReturnType<typeof edgeDomainDnsHoldings> = 'missing';
+  try { dns = edgeDomainDnsHoldings(target); } catch { /* an unreadable DNS record is treated like a missing one */ }
+  if (dns === 'missing') return stop(`The saved record of the DNS entry for ${review.hostname} is missing or unreadable, so Hypervibe cannot tell whether that entry still exists. Nothing was removed.`);
+  return { review, target, environmentSpec, dns, ...await observeReleaseEdge(review.edge) };
+}
+
+const releaseDnsFits = (review: HandoffReview, actions: PlanAction[]) => actions.every(action => {
+  if (action.type === 'noop') return true;
+  if (action.metadata?.operation === 'dnsOwnershipReconcile') return action.type === 'update' && actions.length === 1;
+  const addresses = engineSegmentOf(action)?.addresses;
+  return action.type === 'destroy' && action.requiresConfirm === true && Boolean(addresses?.length)
+    && addresses!.every(address => address === review.recordAddress || review.verification.some(old => old.address === address));
+});
+
+function saveStep(ctx: CommandContext, params: Params, target: Environment, review: HandoffReview, action: PlanAction, lock: boolean): SavedDnsPlan {
+  const document: PlanRunDocument = { kind: 'hv_plan', scope: 'domain-handoff', environmentName: target.name,
+    specRevision: params.specRevision, observedFingerprint: null, actions: [action], handoff: review,
+    ...(lock && { lockEnvironmentIds: [review.sourceId] }) };
+  const run = ctx.repos.runs.create({ projectId: params.project.id, environmentId: target.id, type: 'plan', plan: document });
+  ctx.repos.runs.updateStatus(run.id, 'succeeded');
+  return { planRunId: run.id, environmentName: target.name, specRevision: params.specRevision, actions: [action],
+    confirmActions: requiresActionConfirmation(action) ? [action.id] : [], warnings: [] };
+}
+
+async function planRelease(ctx: CommandContext, params: Params): Promise<SavedDnsPlan | { blocked: string[] }> {
+  const { review, target, environmentSpec, dns } = await inspectRelease(ctx, params);
+  if (dns === 'empty') return saveStep(ctx, params, target, review, actionFor(review, 'release'), false);
+  const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment: target, environmentSpec,
+    owner: 'edge-domain', domain: review.hostname, records: [], remove: true });
+  if (prepared.blocked?.length) return { blocked: prepared.blocked };
+  if (prepared.ready || !releaseDnsFits(review, prepared.actions)) return blocked(`The DNS plan does not remove exactly the one record Hypervibe manages for ${review.hostname}. Nothing was removed.`);
+  for (const action of prepared.actions) {
+    if (action.type === 'destroy') action.reason = `Stop forwarding ${review.hostname}, step 1 of 2. Removes the DNS record Hypervibe manages for it. The address stops working for visitors until you point it somewhere else. The Cloudflare Worker and route that forward it to ${review.targetEnvironment} are removed in the next step.`;
+  }
+  return persistDnsPlanRun(ctx, { project: params.project, environment: target, environmentName: target.name,
+    specRevision: params.specRevision, prepared, source: { kind: 'domain-handoff', stage: 'release', review } });
+}
+
+async function runRelease(ctx: CommandContext, params: Params, review: HandoffReview) {
+  const observed = await inspectRelease(ctx, params);
+  if (!isDeepStrictEqual(review, observed.review)) return stop('The record of this forwarded address changed since review. Run hv_plan again.');
+  if (observed.dns !== 'empty') return stop(`The DNS record for ${review.hostname} must be removed first. Run hv_plan again.`);
+  const unconfirmed = `Cloudflare did not confirm that the Worker and route for ${review.hostname} are gone. The record is kept. Run hv_plan again to finish.`;
+  // Also runs when the route is already gone, so a Worker left behind by an interrupted earlier try is removed.
+  const receipt = await observed.adapter.removeMaintenanceEdge(review.edge);
+  if (!receipt.success) return stop(unconfirmed);
+  const after = await observed.adapter.observeMaintenanceEdge(review.hostname).catch(() => undefined);
+  if (after?.state !== 'inactive') return stop(unconfirmed);
+  const { target } = observed;
+  const source = ctx.repos.environments.findById(review.sourceId);
+  const marker = source?.platformBindings.edgeDomainReleased as { hostname?: string; targetId?: string } | undefined;
+  // The marker also keeps DNS records the old environment started after the move in their own state. Leave it if there are any.
+  const donor = source && source.projectId === target.projectId && marker?.targetId === target.id && marker.hostname === review.hostname
+    && source.platformBindings.dnsEngine === undefined ? source : undefined;
+  getDb().transaction(() => {
+    if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, edgeDomain: undefined, 'dnsEngine_edge-domain': undefined })
+      || donor && !ctx.repos.environments.replacePlatformBindingsIfUnchanged(donor, { ...donor.platformBindings, edgeDomainReleased: undefined })) {
+      stop('An environment changed while saving. The record is kept. Run hv_plan again to finish.');
+    }
+  })();
+  ctx.repos.environments.syncRepoBindingsForId(target.id);
+  if (donor) ctx.repos.environments.syncRepoBindingsForId(donor.id);
+  return { success: true, message: `${review.hostname} is no longer forwarded to ${target.name}. Its Worker, route and DNS record are gone. Point the address somewhere else when you are ready.` };
+}
+
+function releasing(ctx: CommandContext, params: Params) {
+  const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  return Boolean(target?.platformBindings.edgeDomain) && !params.spec.environments[params.environmentName]?.edgeDomain;
+}
+
 export async function planDomainHandoff(ctx: CommandContext, params: Params): Promise<SavedDnsPlan | { blocked: string[] }> {
   try {
+    if (releasing(ctx, params)) return await planRelease(ctx, params);
     const observed = await inspect(ctx, params);
     const { review, target } = observed;
     if (observed.status === 'owned') await verifyApplication(params, target, params.spec.environments[target.name]!.edgeDomain!, observed.identity);
@@ -271,14 +395,7 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params): Pr
         specRevision: params.specRevision, prepared, source: { kind: 'domain-handoff', stage, review } });
     }
     const nextStep = { cancelling: 'cancel', owned: 'verify', attached: 'detach', released: 'claim' } as const;
-    const action = actionFor(review, nextStep[observed.status]);
-    const document: PlanRunDocument = { kind: 'hv_plan', scope: 'domain-handoff', environmentName: target.name,
-      specRevision: params.specRevision, observedFingerprint: null, actions: [action], handoff: review,
-      ...(observed.status !== 'owned' && { lockEnvironmentIds: [review.sourceId] }) };
-    const run = ctx.repos.runs.create({ projectId: params.project.id, environmentId: target.id, type: 'plan', plan: document });
-    ctx.repos.runs.updateStatus(run.id, 'succeeded');
-    return { planRunId: run.id, environmentName: target.name, specRevision: params.specRevision, actions: [action],
-      confirmActions: requiresActionConfirmation(action) ? [action.id] : [], warnings: [] };
+    return saveStep(ctx, params, target, review, actionFor(review, nextStep[observed.status]), observed.status !== 'owned');
   } catch (error) { return blocked(error); }
 }
 
@@ -301,6 +418,13 @@ export async function verifyHandoffDnsSource(ctx: CommandContext, params: Omit<P
   source: Record<string, unknown>, actions: PlanAction[], descriptor: DnsPlanDescriptor) {
   const reviewed = handoffReviewSchema.parse(source.review);
   if (reviewed.sourceId !== descriptor.state.environmentId) return stop('The saved DNS plan has a different handoff source.');
+  if (source.stage === 'release') {
+    const current = await inspectRelease(ctx, { ...params, environmentName: reviewed.targetEnvironment });
+    if (!isDeepStrictEqual(current.review, reviewed) || current.dns !== 'records' || !releaseDnsFits(reviewed, actions)) {
+      return stop('The record of this forwarded address or its DNS entry changed since review. Run hv_plan again.');
+    }
+    return;
+  }
   const observed = await inspect(ctx, { ...params, environmentName: reviewed.targetEnvironment });
   const dnsStage = dnsStageFor(observed);
   if (observed.status === 'owned' || !dnsStage || dnsStage.stage !== source.stage || !isDeepStrictEqual(observed.review, reviewed)
@@ -311,6 +435,7 @@ export async function verifyHandoffDnsSource(ctx: CommandContext, params: Omit<P
 }
 
 async function runStep(ctx: CommandContext, params: Params, step: HandoffStep, review: HandoffReview) {
+  if (step === 'release') return runRelease(ctx, params, review);
   const observed = await inspect(ctx, params);
   if (!isDeepStrictEqual(review, observed.review)) return stop('The reviewed hostname, route or native ownership changed. Run hv_plan again.');
   if (observed.status === 'cancelling') {

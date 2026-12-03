@@ -11,7 +11,7 @@ describe('native backups for a database on the app’s existing Cloud SQL server
     const response = { items: [
       { name: 'other-server', project: 'demo-project', region: 'us-east1', state: 'RUNNABLE', instanceType: 'CLOUD_SQL_INSTANCE', databaseVersion: 'POSTGRES_16',
         settings: { userLabels: labels, backupConfiguration: { enabled: true, backupTier: 'STANDARD' } } },
-      { name: 'our-server', project: 'demo-project', region: 'us-central1', state: 'RUNNABLE', instanceType: 'CLOUD_SQL_INSTANCE', databaseVersion: 'POSTGRES_16', settings: { userLabels: { ...labels, ...extraLabels }, backupConfiguration } },
+      { name: 'our-server', project: 'demo-project', region: 'us-central1', state: 'RUNNABLE', instanceType: 'CLOUD_SQL_INSTANCE', databaseVersion: 'POSTGRES_16', settings: { userLabels: { ...labels, ...extraLabels }, deletionProtectionEnabled: true, backupConfiguration } },
     ] };
     const list = vi.fn(async () => Response.json(response));
     vi.stubGlobal('fetch', list);

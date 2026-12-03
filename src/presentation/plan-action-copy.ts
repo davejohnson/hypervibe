@@ -66,6 +66,10 @@ function databaseHostPermissions(action: PlanReportAction, environment: string) 
 
 function actionLabel(action: PlanReportAction): string {
   const { id, kind, name, type } = action;
+  if (type === 'update' && kind === 'database' && action.verified) {
+    if (id.startsWith('database-credential-aliases:')) return 'Database connection settings';
+    if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
+  }
   if (changesSendGridSendingKey(action)) return 'Update the key the app uses to send email through SendGrid';
   // Transfer setup records the exact account, empty container or read grant as its label.
   if (type === 'create' && action.provider === 'gcp' && /^transfer-slot:(?:account|secret|read):/.test(id)) return name;
@@ -123,6 +127,15 @@ function actionLabel(action: PlanReportAction): string {
 function recordedReason(action: PlanReportAction): string | undefined {
   // The provider operation list and the exact record stay in the disclosure. Any cost, migration,
   // cutover or data warning the record carries is kept, in the reader's words where they are known.
+  // Older saved plans predate the planner naming the affected settings.
+  if (action.verified && action.kind === 'database' && action.type === 'update' && action.id.startsWith('database-credential-aliases:')) {
+    if (action.reason === 'Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.') {
+      return 'Use the password saved on the database service for the app’s database connection settings.';
+    }
+    if (action.reason === 'Verify the original database alias repair without repeating an uncertain write.') {
+      return 'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.';
+    }
+  }
   return plainReason(action.reason);
 }
 
