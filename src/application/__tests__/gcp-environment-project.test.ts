@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { registerCoreTools } from '../../tools/core.tools.js';
 import { registerHvMigrateTools } from '../../tools/hv-migrate.tools.js';
 import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { CommandRegistry } from '../commands.js';
@@ -194,6 +195,89 @@ it('saves the chosen project when migration proposes a target and refuses a diff
   const retry = await commands.execute('hv_migrate', { ...input, gcpProjectId: staging });
   expect(retry).toMatchObject({ ok: false, error: { message: expect.stringContaining(production) } });
   expect(preview).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+function boundMigration(declareTarget = true) {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  ctx.repos.environments.create({ projectId: project.id, name: 'source' });
+  const binding = { provider: 'cloudrun', projectId: production, environmentId: 'europe-west1' };
+  const target = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: binding });
+  const specs = new ProjectSpecRepository();
+  specs.insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name, environments: {
+    source: { hosting: { provider: 'railway' }, services: { web: {} } },
+    ...(declareTarget && { target: { hosting: { provider: 'cloudrun', region: binding.environmentId }, services: { web: {} } } }),
+  } }));
+  const commands = new CommandRegistry();
+  registerHvMigrateTools(commands, ctx);
+  registerCoreTools(commands, ctx);
+  const migrate = (extra: Record<string, unknown> = {}) => commands.execute('hv_migrate', { project: project.name, from: 'source', to: 'target', ...extra });
+  return { ctx, project, binding, target, specs, commands, migrate };
+}
+
+it.each([{}, { gcpProjectId: production }, { verifyOnly: true }])('gives the exact spec repair for the recorded Google project with %j', async options => {
+  const { ctx, project, target, binding, specs, commands, migrate } = boundMigration();
+  connect(repository, staging);
+  connect(repository + '#gcp:' + production, production);
+  const repair = { environments: { target: { hosting: { gcpProjectId: production } } } };
+  const refused = await migrate(options);
+  expect(refused).toMatchObject({ ok: false, error: { message: expect.stringContaining(
+    'hv_spec project="app" spec=' + JSON.stringify(repair)) } });
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
+  expect(ctx.repos.environments.findById(target.id)?.platformBindings).toEqual(binding);
+  expect(await commands.execute('hv_spec', { project: project.name, spec: repair })).toMatchObject({ ok: true });
+  const region = vi.spyOn(prepare, 'runCloudPrepare').mockResolvedValue({ success: true, requiresConfirmation: true });
+  expect(await migrate()).toMatchObject({ ok: true, data: { status: 'needs_access' } });
+  expect(region).toHaveBeenCalledWith(expect.objectContaining({ gcpProjectId: production, environmentProjectId: production, region: binding.environmentId }));
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('keeps a matching repository default and blocks a different requested project', async () => {
+  const { project, specs, migrate } = boundMigration();
+  connect(repository, production);
+  const region = vi.spyOn(prepare, 'runCloudPrepare').mockResolvedValue({ success: true, requiresConfirmation: true });
+  for (const args of [{}, { gcpProjectId: production }]) {
+    expect(await migrate(args)).toMatchObject({ ok: true, data: { status: 'needs_access' } });
+  }
+  expect(region).toHaveBeenCalledTimes(2);
+  expect(region).toHaveBeenCalledWith(expect.objectContaining({ gcpProjectId: production }));
+  expect(await migrate({ gcpProjectId: staging })).toMatchObject({ ok: false, error: { message: expect.stringContaining(production) } });
+  expect(region).toHaveBeenCalledTimes(2);
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('preserves a bound project and region when proposing missing target settings', async () => {
+  const { ctx, project, target, binding, specs, migrate } = boundMigration(false);
+  expect(await migrate({ gcpProjectId: staging })).toMatchObject({ ok: false });
+  expect(await migrate({ region: 'us-central1' })).toMatchObject({ ok: false });
+  const preview = await migrate();
+  expect(preview).toMatchObject({ ok: true, data: { status: 'needs_setup_approval', message: expect.stringContaining(production) } });
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
+  const { confirmSetup } = preview.data as { confirmSetup: string };
+  ctx.repos.environments.update(target.id, { platformBindings: { ...binding, projectId: staging } });
+  expect(await migrate({ confirmSetup })).toMatchObject({ ok: false });
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
+  ctx.repos.environments.update(target.id, { platformBindings: binding });
+  expect(await migrate({ confirmSetup })).toMatchObject({ ok: true, data: { status: 'setup_saved' } });
+  expect(specs.findLatest(project.id)?.document).toMatchObject({ environments: { target: { hosting: {
+    provider: 'cloudrun', gcpProjectId: production, region: binding.environmentId,
+  } } } });
+  expect(ctx.repos.environments.findById(target.id)?.platformBindings).toEqual(binding);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  { provider: 'aws', projectId: production },
+  { provider: 'azure', projectId: production },
+  { projectId: production },
+  { provider: 'cloudrun', projectId: 'invalid/project' },
+])('refuses to recreate Google target settings from an unproven binding %j', async bindings => {
+  const { ctx, target, project, specs, migrate } = boundMigration(false);
+  ctx.repos.environments.update(target.id, { platformBindings: bindings });
+  expect(await migrate()).toMatchObject({ ok: false });
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
   expect(fetch).not.toHaveBeenCalled();
 });
 

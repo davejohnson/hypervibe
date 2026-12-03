@@ -21,6 +21,7 @@ import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js
 import { deepMergeSpec, SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
+import { gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
 import { committedPrimaryDatabase } from '../domain/services/database-scope-binding.service.js';
@@ -403,8 +404,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if (sharedSide) {
     return { status: 'blocked', message: `Migration is not available yet for a database on the app's shared database server (${sharedSide}). Nothing was changed.` };
   }
-  if (params.gcpProjectId && declaredTarget && declaredTarget.hosting.gcpProjectId !== params.gcpProjectId) {
-    return { status: 'blocked', message: `Migration target ${params.to} already selects ${declaredTarget.hosting.gcpProjectId ?? 'the repository default'}. Choose a new target environment to migrate to ${params.gcpProjectId}.` };
+  const selectedProject = declaredTarget?.hosting.provider === 'cloudrun'
+    ? declaredTarget.hosting.gcpProjectId ?? recordedGcpProjectId(targetEnvironment?.platformBindings) : undefined;
+  if (params.gcpProjectId && declaredTarget && selectedProject !== params.gcpProjectId) {
+    return { status: 'blocked', message: `Migration target ${params.to} already selects ${selectedProject ?? 'the repository default'}. Choose a new target environment to migrate to ${params.gcpProjectId}.` };
   }
   if (params.verifyOnly && (!declaredTarget || !targetEnvironment)) {
     return { status: 'blocked', message: `Nothing has been copied from ${params.from} to ${params.to} yet; run hv_migrate first.` };
@@ -452,10 +455,20 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     }).immediate();
   };
   if (!declaredTarget) {
-    const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId,
+    const bindings = ctx.repos.environments.findByProjectAndName(params.project.id, params.to)?.platformBindings;
+    const boundProject = recordedGcpProjectId(bindings);
+    const gcpProjectId = params.gcpProjectId ?? boundProject;
+    const boundRegion = bindings?.region ?? bindings?.environmentId;
+    const region = params.region ?? (typeof boundRegion === 'string' && boundRegion.trim() ? boundRegion.trim() : 'us-central1');
+    const conflict = gcpEnvironmentBindingConflict(bindings, gcpProjectId, region);
+    if (conflict) return { status: 'blocked', message: conflict };
+    if (bindings?.projectId !== undefined && !boundProject) {
+      return { status: 'blocked', message: `Restore the hosting settings for ${params.to} with hv_spec before continuing. Its existing binding does not identify a Google Cloud project.` };
+    }
+    const proposed = proposeTargetEnvironment(sourceSpec, { region, domain: params.domain, gcpProjectId,
       existingDatabase: Boolean(targetBinding?.database) });
     return reviewSetup('target', proposed, `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
-      + (params.gcpProjectId ? ` in project ${params.gcpProjectId}` : ' using the repository connection')
+      + (gcpProjectId ? ` in project ${gcpProjectId}` : ' using the repository connection')
       + (params.domain ? ` with hostname ${params.domain}` : '')
       + `, using the workloads and settings derived from ${params.from}. This updates the saved setup and prepares its local dotenv files.`);
   }

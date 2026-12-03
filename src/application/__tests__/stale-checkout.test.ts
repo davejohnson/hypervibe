@@ -220,6 +220,36 @@ describe('production source', () => {
 
 
 describe('repository setup and recorded provider bindings', () => {
+  it('leaves an older checkout and the newer recorded setup and bindings alone during plan and migration preview', async () => {
+    const { current, stale } = repositories(0);
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'app' });
+    const store = new SpecStore();
+    const binding = { provider: 'cloudrun', projectId: 'example-bound-project', environmentId: 'us-central1' };
+    const latest = specOf(project.name, ['api', 'worker']);
+    const saved = store.replace(project, { ...latest, environments: { staging: { ...latest.environments.staging, production: false } } });
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings: binding });
+    git(current, 'add', '.hypervibe');
+    git(current, 'commit', '-qm', 'Publish target and updated source settings');
+    git(current, 'push', '-q');
+    process.chdir(stale);
+    const specFile = path.join(stale, '.hypervibe/spec.json');
+    const dotenv = path.join(stale, '.env.example');
+    writeFileSync(dotenv, '# Local template\n');
+    const original = readFileSync(specFile, 'utf8');
+    const commands = createCommandRegistry(ctx);
+    for (const [command, args] of [['hv_plan', { env: 'staging' }], ['hv_migrate', { from: 'staging', to: 'target' }]] as const) {
+      const result = await commands.execute(command, { project: project.name, ...args });
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('differs from its recorded revision') } });
+      expect(readFileSync(specFile, 'utf8')).toBe(original);
+      expect(readFileSync(dotenv, 'utf8')).toBe('# Local template\n');
+      expect(store.latestRevision(project.id)).toBe(saved.revision);
+      expect(ctx.repos.environments.findById(env.id)).toEqual(env);
+      expect(git(stale, 'status', '--porcelain')).toBe('?? .env.example');
+    }
+  });
+
   it('reads a committed Git revert as desired state and lets a teammate edit it normally', async () => {
     const { current } = repositories(0);
     process.chdir(current);
