@@ -90,7 +90,7 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
         items: (pending.length ? pending : plan.changes).map((change) => escapeHtml(change.change)),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
-          finished = await finishSetup(params.project, session, plan, repo).catch(setupFailure);
+          finished = await finishSetup(params.project, session, plan, repo);
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -175,7 +175,8 @@ async function finishSetup(project: Project, session: AwsSignInSession, plan: Aw
   const secretStore = getSecretStore();
   const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
   const snapshot = new ConnectionRepository().findAllByProvider('aws');
-  const applied = await applyAwsSetup(session, plan, { savedKeys: () => savedAccountKeys(project, repo, plan.accountId) });
+  const applied = await applyAwsSetup(session, plan, { savedKeys: () => savedAccountKeys(project, repo, plan.accountId) }).catch(setupFailure);
+  if ('status' in applied) return applied;
   const key = applied.key;
   const saved = await saveConnection('aws', { ...key, roleArn: applied.roleArn, accountId: plan.accountId, region: plan.region }, scope ?? undefined,
     { credentialsSource: 'aws-setup', expectedConnection: snapshot.find(row => row.scope === scope) ?? null });
