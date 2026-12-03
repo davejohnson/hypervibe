@@ -21,7 +21,9 @@ an already installed Hypervibe CLI can perform the same authorized workflow in
 the correct local project and credential context. Follow the installed client's
 setup guidance for a missing connection, or report what is missing. Never claim
 tools were installed, credentials verified, or infrastructure created without
-the corresponding result.
+the corresponding result. Use Hypervibe for routine diagnostics and permission checks
+on Google Cloud, AWS and Azure. If a needed check is missing, identify the gap
+and add it to Hypervibe before continuing the managed workflow.
 
 ## Select the relevant workflow
 
@@ -184,6 +186,12 @@ job code (for example claimed status, run-after time and remaining attempts).
 The worker then runs only while that count is above zero and starts within
 about a minute of new work. Keep a worker always on only when it must react
 instantly or does not use the app database.
+
+To check Google Cloud worker permissions, use `hv_connections` with
+`provider="cloudrun"`, `action="prepare"`, the project and environment, and
+`workerAccess="check"`. This reads Google's current API state and direct role grants
+without creating a review. A `workerAccess="lifecycle"` preview includes the same
+observations alongside its proposed changes.
 
 To move a Railway app's data to Google Cloud, use `hv_migrate`; it needs no
 separate preparation. Do not run the `hv_connections` `migrationAccess` modes

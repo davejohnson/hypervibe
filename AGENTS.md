@@ -69,7 +69,9 @@ changing customer-facing pages, emails, prompts or errors.
   cloud lifecycle operations belong in the chosen engine integration.
 - Use Hypervibe for infrastructure it manages. Do not bypass plans, state or
   blockers with direct provider writes, one-off scripts, credential edits or
-  resource recreation. Read-only diagnostics are allowed. A workaround needs the
+  resource recreation. Build routine diagnostics and permission checks into Hypervibe
+  for Google Cloud, AWS and Azure. Assume users have no provider CLI installed.
+  When a needed check is missing, implement and test it in Hypervibe. A workaround needs the
   user's explicit exception after explaining the missing capability and tradeoff.
 - Honor result stages and continuation contracts. Failed, blocked, pending or
   confirmation-required work stops dependent effects unless an explicit bounded

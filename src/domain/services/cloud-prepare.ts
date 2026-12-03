@@ -196,7 +196,7 @@ export const CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES = ['roles/workflows.invoker', '
 /** Changing a worker pool's instance count requires acting as the pool's identity: the runtime identity, on itself only. */
 export const CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES = ['roles/iam.serviceAccountUser'] as const;
 
-export type WorkerPrepareAccess = 'lifecycle';
+export type WorkerPrepareAccess = 'check' | 'lifecycle';
 
 /** Whether GCP setup granted on-demand worker access (the workerAccess="lifecycle" add-on). */
 export function isCloudPreparedForWorkerWake(project: Pick<Project, 'policies'> | null | undefined, environmentProjectId?: string): boolean {

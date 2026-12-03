@@ -1,3 +1,4 @@
+import { observeWorkerAccess, type WorkerAccessTarget, type WorkerAccessPins } from './gcp-worker-access.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
 
 const CLOUD_RESOURCE_MANAGER_BASE = 'https://cloudresourcemanager.googleapis.com/v3';
@@ -286,6 +287,20 @@ export class GcpBootstrapClient {
       : this.parseServiceAccount(payload, projectId, accountId);
   }
 
+  getWorkerAccess(target: WorkerAccessTarget, pins: WorkerAccessPins) {
+    return observeWorkerAccess(this, target, pins);
+  }
+
+  async getProjectIamPolicy(projectId: string): Promise<GcpIamPolicy> {
+    this.assertProjectId(projectId);
+    const payload = await this.requestJson(
+      `https://cloudresourcemanager.googleapis.com/v1/projects/${projectId}:getIamPolicy`,
+      { method: 'POST', body: JSON.stringify({ options: { requestedPolicyVersion: 3 } }) },
+      'project IAM policy lookup'
+    );
+    return this.parseIamPolicy(payload, 'project IAM policy lookup');
+  }
+
   async getServiceAccountIamPolicy(
     projectId: string,
     serviceAccountUniqueId: string
@@ -301,7 +316,7 @@ export class GcpBootstrapClient {
       },
       'runtime service account IAM policy lookup'
     );
-    return this.parseIamPolicy(payload, 'lookup');
+    return this.parseIamPolicy(payload, 'runtime service account IAM policy lookup');
   }
 
   async createServiceAccountKey(
@@ -559,7 +574,7 @@ export class GcpBootstrapClient {
   private parseIamPolicy(value: unknown, operation: string): GcpIamPolicy {
     const record = this.asRecord(
       value,
-      `GCP runtime service account IAM policy ${operation} returned an invalid response.`
+      `GCP ${operation} returned an invalid response.`
     );
     if (typeof record.etag !== 'string' || record.etag.length === 0
       || (record.version !== undefined
@@ -567,19 +582,19 @@ export class GcpBootstrapClient {
           || !Number.isSafeInteger(record.version)
           || ![0, 1, 3].includes(record.version)))) {
       throw new Error(
-        `GCP runtime service account IAM policy ${operation} returned an invalid response.`
+        `GCP ${operation} returned an invalid response.`
       );
     }
     const values = record.bindings === undefined ? [] : record.bindings;
     if (!Array.isArray(values)) {
       throw new Error(
-        `GCP runtime service account IAM policy ${operation} returned an invalid response.`
+        `GCP ${operation} returned an invalid response.`
       );
     }
     const bindings = values.map((value) => {
       const binding = this.asRecord(
         value,
-        `GCP runtime service account IAM policy ${operation} returned an invalid response.`
+        `GCP ${operation} returned an invalid response.`
       );
       if (typeof binding.role !== 'string' || binding.role.length === 0
         || !Array.isArray(binding.members)
@@ -589,7 +604,7 @@ export class GcpBootstrapClient {
             || binding.condition === null
             || Array.isArray(binding.condition)))) {
         throw new Error(
-          `GCP runtime service account IAM policy ${operation} returned an invalid response.`
+          `GCP ${operation} returned an invalid response.`
         );
       }
       return {
@@ -602,7 +617,7 @@ export class GcpBootstrapClient {
     });
     if (bindings.some((binding) => binding.condition) && record.version !== 3) {
       throw new Error(
-        `GCP runtime service account IAM policy ${operation} returned an invalid response.`
+        `GCP ${operation} returned an invalid response.`
       );
     }
     return {

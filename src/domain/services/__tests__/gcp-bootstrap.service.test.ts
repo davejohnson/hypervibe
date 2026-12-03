@@ -1,6 +1,9 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { GoogleAuth } from 'google-auth-library';
+import * as googleSignIn from '../../../adapters/providers/gcp/google-browser-signin.js';
+import { getDefaultAdminAccessToken } from '../cloud-prepare.execute.js';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
@@ -615,46 +618,23 @@ describe('runGcpBootstrap', () => {
     expect(JSON.stringify(result)).not.toContain(ADMIN_TOKEN);
   });
 
-  it('returns exact local ADC setup and Hypervibe preview recovery without credentials', async () => {
-    const unavailableDetail = 'local-adc-provider-detail';
-    const client = makeClient();
-    const dependencies = makeDependencies(client, {
-      getDefaultAdminAccessToken: vi.fn(async () => {
-        throw new Error(`Could not load the default credentials: ${unavailableDetail}`);
-      }),
-    });
-
+  it('returns a fresh bootstrap preview after a sign-in failure, even during confirmation', async () => {
+    vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('Could not load the default credentials: local-adc-provider-detail'));
+    vi.spyOn(googleSignIn, 'configuredGoogleOAuthClient').mockReturnValue(undefined);
+    const dependencies = makeDependencies(makeClient(), { getDefaultAdminAccessToken });
     const result = await runGcpBootstrap({
-      project: seedProject(),
-      gcpProjectId: GCP_PROJECT_ID,
+      project: seedProject(), gcpProjectId: GCP_PROJECT_ID, confirm: true, billingAccountName: BILLING_ACCOUNT,
     }, dependencies);
-
-    expect(result).toMatchObject({
-      success: false,
-      mode: 'preview',
-      error: expect.stringContaining(
-        'then rerun the read-only Hypervibe bootstrap preview'
-      ),
-      recovery: {
-        kind: 'application-default-credentials',
-        recommendedSetupUrl:
-          'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment',
-        commands: ['gcloud auth application-default login'],
-        retryCall: {
-          project: 'hypervibe-cli',
-          provider: 'cloudrun',
-          action: 'bootstrap',
-          gcpProjectId: GCP_PROJECT_ID,
-          adminAuth: 'default',
-        },
-        retryCommand: 'hv_connections project="hypervibe-cli" provider="cloudrun" '
-          + 'action="bootstrap" gcpProjectId="hypervibe" adminAuth="default"',
-      },
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Hypervibe.*Google sign-in client/i);
+    const recovery = result.recovery as Record<string, unknown>;
+    expect(recovery.retryCall).toEqual({
+      project: 'hypervibe-cli', provider: 'cloudrun', action: 'bootstrap', gcpProjectId: GCP_PROJECT_ID, adminAuth: 'default',
     });
+    expect(recovery.retryCommand).toContain('action="bootstrap"');
+    expect(JSON.stringify(recovery)).toContain('GOOGLE_APPLICATION_CREDENTIALS');
+    expect(JSON.stringify(result)).not.toMatch(/gcloud|cloud CLI|local-adc-provider-detail/i);
     expect(dependencies.createClient).not.toHaveBeenCalled();
-    expect(JSON.stringify(result)).not.toContain(unavailableDetail);
-    expect(JSON.stringify(result)).not.toContain(ADMIN_TOKEN);
-    expect(JSON.stringify(result)).not.toContain(PRIVATE_KEY);
   });
 
   it('does not query project-scoped resources before an absent project is created', async () => {

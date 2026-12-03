@@ -1,4 +1,5 @@
-import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { projectStateBindingSchema, type GoogleProjectOperator } from '../domain/spec/project-engine-state.js';
+import { selectedWorkerOperator } from '../application/project-management-state.js';
 import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
 import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
@@ -45,8 +46,8 @@ const MIGRATION_ACCESS_OPTIONS = new Set(['action', 'provider', 'project', 'envi
 /** Resolve an environment's declared GCP target before admin secrets or provider operations. */
 function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   environment?: string; gcpProjectId?: string; scope?: string; region?: string; planningOrConfirming?: boolean;
-  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean;
-}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean } {
+  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean; checkWorkerAccess?: boolean;
+}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean; workerOperator?: GoogleProjectOperator } {
   const { environment, gcpProjectId, planningOrConfirming } = input;
   if (environment === undefined && !(planningOrConfirming && gcpProjectId !== undefined)) {
     return input.region ? { region: input.region } : {};
@@ -69,14 +70,16 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   }
   const region = input.region ?? hosting?.region;
   const placement = region ? { region } : {};
-  const environmentProjectId = hosting?.gcpProjectId;
+  const selected = environment !== undefined ? ctx.repos.environments.findByProjectAndName(project.id, environment) : null;
+  const operator = input.checkWorkerAccess && selected ? selectedWorkerOperator(ctx, project, selected, hosting?.gcpProjectId, region ?? 'us-central1') : undefined;
+  const environmentProjectId = operator?.environmentProjectId ?? hosting?.gcpProjectId;
   if (environment !== undefined && environmentProjectId !== undefined) {
     if (gcpProjectId !== undefined && gcpProjectId !== environmentProjectId) {
       throw new HvError('VALIDATION', 'The requested gcpProjectId differs from hosting.gcpProjectId for the selected environment.');
     }
-    const selected = ctx.repos.environments.findByProjectAndName(project.id, environment);
     const conflict = gcpEnvironmentBindingConflict(selected?.platformBindings, environmentProjectId, region ?? 'us-central1');
     if (conflict) throw new HvError('VALIDATION', conflict);
+    if (operator) return { ...placement, ...operator };
     if (input.prepare) {
       const members = selected ? [selected] : ctx.repos.environments.findByProjectId(project.id);
       const operatorOrUnknown = members.some(member => {
@@ -212,9 +215,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
       budgetAccess: z.literal(true).optional().describe('Prepare project-scoped Google billing warning and notification channel access for the deploy identity.'),
-      workerAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly grant on-demand worker access: Google Workflows for the deployment identity, plus permission for the app runtime to run the worker waker and read pending work through the Cloud SQL Data API.'),
+      workerAccess: z.enum(['check', 'lifecycle']).optional().describe('For cloudrun preparation, check reads the current on-demand worker grants and API state without creating a plan. lifecycle previews or applies worker setup.'),
       secretScopeAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun, with environment: make secrets limited to named services (secret "services" in the spec) an access boundary. Creates one Google service identity per named service and narrows Secret Manager access so other identities cannot read those secrets. Needs a Google Cloud administrator sign-in (adminAuth="default" or adminAccessTokenRef). Preview, then confirm; hv_plan says when to run it again.'),
-      adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap or confirmed ordinary prepare. Migration access preparation uses these credentials automatically.'),
+      adminAuth: z.literal('default').optional().describe('Use Hypervibe’s Google sign-in for bootstrap or confirmed ordinary prepare. It uses existing Google credentials or opens browser sign-in when configured. Migration access preparation requires existing credentials.'),
       adminCredentialsJson: z.string().optional().describe('action="prepare": one-time admin service account JSON. Not stored.'),
       adminCredentialsJsonRef: z.string().optional().describe('action="prepare": env:NAME or file:/absolute/path resolving to one-time admin service account JSON. Not stored.'),
       adminAccessToken: z.string().optional().describe('action="prepare": one-time OAuth admin access token. Not stored.'),
@@ -548,8 +551,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || migrationAccess || secretScopeAccess)) {
         return commandError('VALIDATION', 'Review Google project billing warning access separately with action="prepare" and provider="cloudrun".');
       }
-      if (requestedAction === 'prepare' && workerAccess && provider !== 'cloudrun') {
+      if (workerAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun')) {
         return commandError('VALIDATION', 'workerAccess is supported only when preparing the shared cloudrun connection.');
+      }
+      if (workerAccess === 'check' && (confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
+        return commandError('VALIDATION', 'Run the worker permission check on its own, without confirmation or another preparation option.');
       }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
@@ -571,14 +577,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && [adminJsonSupplied, adminTokenSupplied, adminDefaultSupplied].filter(Boolean).length > 1) {
         return commandError('VALIDATION', 'Pass one admin authentication method for action="prepare": default Google credentials, service-account JSON, or an access token.');
       }
-      if (requestedAction === 'prepare' && !confirm && (adminJsonSupplied || adminTokenSupplied || adminDefaultSupplied)) {
-        return commandError('VALIDATION', 'Admin credentials are accepted only with confirm=true for action="prepare".', {
-          hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
+      if (requestedAction === 'prepare' && workerAccess !== 'check' && !confirm && (adminJsonSupplied || adminTokenSupplied || adminDefaultSupplied)) {
+        return commandError('VALIDATION', 'Supply administrator credentials when continuing an approved preparation plan.', {
+          hint: 'Omit the administrator credential options for the preview. After approval, use its gcpSetupPlanId and one administrator sign-in method.',
         });
       }
       if (requestedAction === 'prepare' && !migrationAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
         return commandError('VALIDATION', 'confirm=true requires one admin authentication method for action="prepare".', {
-          hint: 'Prefer adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.',
+          hint: 'Use adminAuth="default" for Hypervibe’s Google sign-in. To select an existing private credential, use adminCredentialsJsonRef or adminAccessTokenRef.',
         });
       }
       if (requestedAction === 'bootstrap' && provider !== 'cloudrun') {
@@ -592,7 +598,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (requestedAction === 'bootstrap' && adminAuth !== 'default') {
         return commandError('VALIDATION', 'adminAuth="default" is required for action="bootstrap".', {
-          hint: 'Hypervibe uses your current Google Application Default Credentials in memory for this one-time setup and never stores them.',
+          hint: 'Hypervibe uses existing Google credentials or opens browser sign-in when configured. The administrator access token stays in memory.',
         });
       }
       if (requestedAction === 'bootstrap' && confirm && gcpProjectDisplayName === undefined && !billingAccountName?.trim()) {
@@ -700,7 +706,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare') {
         const targetProject = project ?? ctx.resolveProjectOrThrow();
         const selection = gcpSetupSelection(ctx, targetProject, { environment, gcpProjectId, region, planningOrConfirming: true, prepare: true, migrationSourceEnvironment,
-          transferSourceProvider: transferAccess?.sourceProvider });
+          transferSourceProvider: transferAccess?.sourceProvider, checkWorkerAccess: workerAccess === 'check' });
+        if (selection.workerOperator && deployServiceAccountEmail && deployServiceAccountEmail !== selection.workerOperator.deployment.email) {
+          return commandError('VALIDATION', 'The requested deployment account differs from the operator for the selected environment.');
+        }
         const resolvedAdminCredentialsJson = adminCredentialsJsonRef
           ? resolveLocalSecretRef(adminCredentialsJsonRef)
           : adminCredentialsJson;
@@ -798,10 +807,16 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             confirmation: { message, retryInput, completeInput: true },
           };
         }
-        if (migrationAccess) return commandSuccess({ ...projectContext, ...payload });
-        return commandSuccess({ ...projectContext, ...payload }, payload.mode === 'preview'
-          ? { hint: 'Recommended: re-run with confirm=true and adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.' }
-          : { next: ['hv_plan'] });
+        if (migrationAccess || workerAccess === 'check') return commandSuccess({ ...projectContext, ...payload });
+        if (payload.mode === 'preview') {
+          if (typeof payload.planId !== 'string' || !payload.planId.trim()) {
+            return commandError('PROVIDER_ERROR', 'Google Cloud preparation did not return a saved plan ID. Preview the setup again.');
+          }
+          return commandSuccess({ ...projectContext, ...payload }, {
+            hint: `Review and approve the Google Cloud changes on the saved plan page. Then repeat this call with gcpSetupPlanId=${JSON.stringify(payload.planId)} and adminAuth="default" for Hypervibe’s Google sign-in. Omit confirm to use the approval on that page.`,
+          });
+        }
+        return commandSuccess({ ...projectContext, ...payload }, { next: ['hv_plan'] });
       }
 
       if (requestedAction === 'remove') {

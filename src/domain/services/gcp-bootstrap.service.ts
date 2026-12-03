@@ -27,6 +27,8 @@ import type { Project } from '../entities/project.entity.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import {
   getDefaultAdminAccessToken,
+  GoogleSignInUnavailableError,
+  GOOGLE_ADMIN_FILE_GUIDANCE,
   isMissingDefaultCredentialsError,
   runCloudPrepare,
   verifyAndRecordBootstrapPreparation,
@@ -43,9 +45,6 @@ export {
 const GOOGLE_PROJECT_DISPLAY_NAME = /^[a-zA-Z0-9'" !-]{4,30}$/;
 const GCP_IAM_SERVICE = 'iam.googleapis.com';
 const DEFAULT_GCP_REGION = 'us-central1';
-const GCP_ADC_SETUP_URL =
-  'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment';
-const GCP_CLOUD_CLI_INSTALL_URL = 'https://cloud.google.com/sdk/docs/install';
 const BOOTSTRAP_PROVIDERS = ['cloudrun', 'cloudsql'] as const;
 // Google documents new-key propagation of 60 seconds or more. Bound the wait
 // across both consumers; never retry key creation or a retained credential.
@@ -525,17 +524,16 @@ export async function runGcpBootstrap(
     }
 
     const retry = bootstrapPreviewRetry(params.project.name, projectId.value, params);
-    const recovery = !adcLoaded && isMissingDefaultCredentialsError(
-      error instanceof Error ? error.message : String(error)
-    )
-      ? adcBootstrapRecovery(retry, projectId.value)
-      : undefined;
-    const safeError = recovery
-      ? `Google Application Default Credentials are unavailable to Hypervibe. Run "gcloud auth application-default login", then rerun the read-only Hypervibe bootstrap preview with ${retry.retryCommand}. Do not reuse a previous billing confirmation.`
-      : redactExactValues(
-          error instanceof Error ? error.message : String(error),
-          sensitiveValues
-        );
+    const message = error instanceof Error ? error.message : String(error);
+    const recovery = !adcLoaded ? {
+      kind: 'google-sign-in',
+      ...(error instanceof GoogleSignInUnavailableError && { credentialFile: GOOGLE_ADMIN_FILE_GUIDANCE }),
+      nextStep: 'After signing in, rerun the bootstrap preview and review the open billing accounts before confirming.',
+      ...retry,
+    } : undefined;
+    const safeError = !adcLoaded && isMissingDefaultCredentialsError(message)
+      ? 'Hypervibe could not use existing Google administrator credentials.'
+      : redactExactValues(message, sensitiveValues);
     recordBootstrapAudit(params.project, 'gcp.bootstrap.failed', {
       outcome: 'failed',
       scope,
@@ -595,28 +593,6 @@ function bootstrapPreviewRetry(
   return {
     retryCall,
     retryCommand: ['hv_connections', ...Object.entries(retryCall).map(([key, value]) => `${key}=${JSON.stringify(value)}`)].join(' '),
-  };
-}
-
-function adcBootstrapRecovery(
-  retry: ReturnType<typeof bootstrapPreviewRetry>,
-  gcpProjectId: string
-): Record<string, unknown> {
-  return {
-    kind: 'application-default-credentials',
-    recommendedSetupUrl: GCP_ADC_SETUP_URL,
-    setupUrls: [{
-      label: 'Set up ADC for local development',
-      url: GCP_ADC_SETUP_URL,
-    }, {
-      label: 'Install the Google Cloud CLI',
-      url: GCP_CLOUD_CLI_INSTALL_URL,
-    }],
-    commands: ['gcloud auth application-default login'],
-    optionalQuotaProjectCommand:
-      `gcloud auth application-default set-quota-project ${gcpProjectId}`,
-    nextStep: 'Authenticate locally, then rerun the read-only Hypervibe bootstrap preview. Review its current billing accounts before confirming.',
-    ...retry,
   };
 }
 

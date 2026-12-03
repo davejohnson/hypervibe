@@ -78,6 +78,95 @@ describe('runCloudPrepare', () => {
     return project;
   }
 
+  it.each(['check', 'lifecycle'] as const)('reads live worker grants before approval (%s)', async workerAccess => {
+    const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    const deploy = 'serviceAccount:' + DEPLOY_SERVICE_ACCOUNT_EMAIL;
+    const runtime = 'serviceAccount:' + RUNTIME_SERVICE_ACCOUNT_EMAIL;
+    const agent = 'serviceAccount:service-12345@gcp-sa-workflows.iam.gserviceaccount.com';
+    const service = 'workflows.googleapis.com';
+    const unexpected: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.endsWith('/projects/' + project.name)) {
+        return Response.json({ name: 'projects/12345', projectId: project.name, state: 'ACTIVE' });
+      }
+      if (method === 'GET' && url.endsWith('/services/' + service)) {
+        return Response.json({ name: 'projects/12345/services/' + service, parent: 'projects/12345', config: { name: service }, state: 'ENABLED' });
+      }
+      if (method === 'POST' && url.endsWith('/projects/' + project.name + ':getIamPolicy') && JSON.parse(String(init?.body)).options.requestedPolicyVersion === 3) {
+        return Response.json({ etag: 'p', version: 3, bindings: [
+          { role: 'roles/workflows.editor', members: [deploy] },
+          { role: 'roles/workflows.invoker', members: [runtime], condition: { expression: 'false' } },
+          { role: 'roles/cloudsql.instanceUser', members: [deploy] },
+          { role: 'roles/workflows.serviceAgent', members: [agent] },
+        ] });
+      }
+      if (method === 'GET' && decodeURIComponent(url).endsWith('/serviceAccounts/' + RUNTIME_SERVICE_ACCOUNT_EMAIL)) {
+        return Response.json({ name: 'projects/' + project.name + '/serviceAccounts/' + RUNTIME_SERVICE_ACCOUNT_EMAIL,
+          projectId: project.name, uniqueId: '12345678', email: RUNTIME_SERVICE_ACCOUNT_EMAIL });
+      }
+      if (method === 'POST' && url.endsWith('/serviceAccounts/12345678:getIamPolicy')) {
+        return Response.json({ error: { message: 'private-provider-text' } }, { status: 403 });
+      }
+      unexpected.push(method + ' ' + url);
+      throw new Error('Unexpected request');
+    }));
+    const result = await runCloudPrepare({ project, provider: 'cloudrun', workerAccess, adminAccessToken: 'private-token' });
+    expect(result).toMatchObject({ success: true, mode: workerAccess === 'check' ? 'inspection' : 'preview',
+      workerAccessObservation: { projectId: project.name, checks: [
+        { service, status: 'present' },
+        { role: 'roles/workflows.editor', member: deploy, status: 'present' },
+        { role: 'roles/workflows.invoker', member: runtime, status: 'absent' },
+        { role: 'roles/cloudsql.instanceUser', member: runtime, status: 'absent' },
+        { role: 'roles/iam.serviceAccountUser', member: runtime, status: 'unknown' },
+        { role: 'roles/workflows.serviceAgent', member: agent, status: 'present' },
+      ] } });
+    expect(unexpected).toEqual([]);
+    expect(setup).toHaveBeenCalledTimes(workerAccess === 'check' ? 0 : 1);
+    expect(JSON.stringify(result)).not.toMatch(/private-token|private-provider-text/);
+    expect(getCloudPreparation(new ProjectRepository().findById(project.id)!, 'cloudrun')).toBeNull();
+  });
+
+  it('keeps grants for a replacement runtime account unknown even when its email still has the roles', async () => {
+    const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    const runtime = 'serviceAccount:' + RUNTIME_SERVICE_ACCOUNT_EMAIL;
+    savedIsolation.mockImplementation((_id, _project, email) => email === RUNTIME_SERVICE_ACCOUNT_EMAIL
+      ? { projectNumber: '12345', runtimeUniqueId: '111111', runtimeEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL } : undefined);
+    const request = vi.fn(async (url: string) => {
+      if (url.endsWith('/projects/' + project.name)) return Response.json({ name: 'projects/12345', projectId: project.name, state: 'ACTIVE' });
+      if (url.endsWith(':getIamPolicy')) return Response.json({ etag: 'project', version: 1,
+        bindings: ['roles/workflows.invoker', 'roles/cloudsql.instanceUser'].map(role => ({ role, members: [runtime] })) });
+      if (url.includes('/serviceAccounts/')) return Response.json({ projectId: project.name,
+        name: 'projects/' + project.name + '/serviceAccounts/' + RUNTIME_SERVICE_ACCOUNT_EMAIL, email: RUNTIME_SERVICE_ACCOUNT_EMAIL, uniqueId: '222222' });
+      return new Response(null, { status: 403 });
+    });
+    vi.stubGlobal('fetch', request);
+    const result = await runCloudPrepare({ project, provider: 'cloudrun', workerAccess: 'check', adminAccessToken: 'token' });
+    const observed = result.workerAccessObservation as { checks: { member?: string; status: string }[] };
+    expect(observed.checks.filter(item => item.member === runtime).map(item => item.status)).toEqual(['unknown', 'unknown', 'unknown']);
+    expect(request.mock.calls.some(([url]) => url.includes('222222:getIamPolicy'))).toBe(false);
+  });
+
+  it('leaves unverified worker items unknown and never turns a standalone check into setup', async () => {
+    const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    const request = vi.fn(async () => Response.json({ name: 'projects/12345', projectId: 'a-different-project', state: 'ACTIVE' }));
+    vi.stubGlobal('fetch', request);
+    const input = { project, provider: 'cloudrun', workerAccess: 'check' as const, adminAccessToken: 'test-token' };
+    const checked = await runCloudPrepare(input);
+    const observation = checked.workerAccessObservation as { allPresent: boolean; checks: { status: string }[] };
+    expect(observation.allPresent).toBe(false);
+    expect(observation.checks.map(item => item.status)).toEqual(Array(6).fill('unknown'));
+    for (const options of [{ confirm: true }, { gcpSetupPlanId: 'previous-plan' }, { gcsAccess: 'lifecycle' as const }]) {
+      expect(await runCloudPrepare({ ...input, ...options })).toMatchObject({ success: false });
+    }
+    const authFailure = await runCloudPrepare({ ...input, adminAccessToken: undefined,
+      defaultAdminAccessTokenProvider: async () => { throw new Error('private-provider-text'); } });
+    expect(authFailure).toMatchObject({ success: false, mode: 'inspection' });
+    expect(JSON.stringify(authFailure)).not.toMatch(/private-provider-text|setIamPolicy|services.enable|confirm=true/);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(setup).not.toHaveBeenCalled();
+  });
+
   it('previews the bootstrap plan from the existing Cloud Run deploy connection', async () => {
     const project = seedProject();
 
@@ -543,16 +632,29 @@ describe('runCloudPrepare', () => {
     }
   });
 
-  it('preserves the environment, native project, and region when retrying authorization', async () => {
+  it.each([
+    { label: 'preview', input: {}, expected: {} },
+    { label: 'confirmation without a saved ID', input: { confirm: true, adminAuth: 'default' as const }, expected: {} },
+    { label: 'confirmed saved plan', input: { confirm: true, adminAuth: 'default' as const, gcpSetupPlanId: 'setup-exact' },
+      expected: { confirm: true, adminAuth: 'default', gcpSetupPlanId: 'setup-exact' } },
+    { label: 'browser-approved saved plan', input: { confirm: true, requireBrowserApproval: true, adminAuth: 'default' as const, gcpSetupPlanId: 'setup-exact' },
+      expected: { adminAuth: 'default', gcpSetupPlanId: 'setup-exact' } },
+  ])('recovers the same scope and approval for a $label without Google sign-in', async ({ input, expected }) => {
     const project = seedProject();
     const projectId = 'app-production';
-    const result = await runCloudPrepare({ project, provider: 'cloudrun', environmentProjectId: projectId, environmentName: 'production',
-      region: 'us-west1', deployServiceAccountEmail: `app-deploy@${projectId}.iam.gserviceaccount.com`,
-      defaultAdminAccessTokenProvider: async () => { throw new Error('Google authorization failed'); } });
-    expect(result).toMatchObject({ success: false, adminCredentialSetup: {
-      retryCall: { environment: 'production', gcpProjectId: projectId, region: 'us-west1' },
-      credentialExample: expect.stringContaining('environment="production"'),
-    } });
+    const target = { gcpProjectId: projectId, region: 'us-west1', deployServiceAccountEmail: `app-deploy@${projectId}.iam.gserviceaccount.com`, gcsAccess: 'inspect' as const };
+    vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('Could not load the default credentials'));
+    vi.spyOn(googleSignIn, 'configuredGoogleOAuthClient').mockReturnValue(undefined);
+    const result = await runCloudPrepare({ project, provider: 'cloudrun', ...target, ...input,
+      environmentProjectId: projectId, environmentName: 'production' });
+    const recovery = result.adminCredentialSetup as Record<string, unknown>;
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Hypervibe.*Google sign-in client/i);
+    expect(recovery.retryCall).toEqual({ project: project.name, provider: 'cloudrun', action: 'prepare', environment: 'production', ...target, ...expected });
+    expect(recovery.credentialExample).toContain('environment="production"');
+    expect(JSON.stringify(recovery)).toContain('GOOGLE_APPLICATION_CREDENTIALS');
+    expect(JSON.stringify(result)).not.toMatch(/gcloud|cloud CLI/i);
+    expect(setup).not.toHaveBeenCalled();
   });
 
   it('records confirmed permission grants only for the selected project', async () => {

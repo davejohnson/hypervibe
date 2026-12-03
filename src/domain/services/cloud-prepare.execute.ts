@@ -1,3 +1,4 @@
+import type { GoogleProjectOperator } from '../spec/project-engine-state.js';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -40,8 +41,6 @@ const connectionRepo = new ConnectionRepository();
 const projectRepo = new ProjectRepository();
 const auditRepo = new AuditRepository();
 
-const GCP_ADC_SETUP_URL = 'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment';
-const GCP_CLOUD_CLI_INSTALL_URL = 'https://cloud.google.com/sdk/docs/install';
 const GCP_CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const REQUIRED_ADMIN_PERMISSIONS = [
   'serviceusage.services.enable',
@@ -140,6 +139,7 @@ export async function runCloudPrepare(params: {
   migrationStorage?: string;
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
+  workerOperator?: GoogleProjectOperator;
   defaultAdminAccessTokenProvider?: () => Promise<string>;
   confirm?: boolean;
 }): Promise<Record<string, unknown> & { success: boolean }> {
@@ -165,16 +165,28 @@ export async function runCloudPrepare(params: {
     return { success: false, error: `Cloud preparation does not support provider: ${provider}` };
   }
 
+  const operator = params.workerOperator;
+  if (operator && (workerAccess !== 'check' || !params.environmentProjectId || !params.environmentName ||
+      (deployServiceAccountEmail && deployServiceAccountEmail !== operator.deployment.email) ||
+      (runtimeServiceAccountEmail && runtimeServiceAccountEmail !== operator.runtime.email))) {
+    return { success: false, error: 'Inspect the worker using the two identities saved for this environment.' };
+  }
   const resolved = resolveGcpBootstrapTarget({
     environmentProjectId: params.environmentProjectId,
     allowRepositoryDefault: params.allowRepositoryDefault,
+    workerOperator: operator,
     project,
     gcpProjectId,
-    deployServiceAccountEmail,
-    runtimeServiceAccountEmail,
+    deployServiceAccountEmail: operator?.deployment.email ?? deployServiceAccountEmail,
+    runtimeServiceAccountEmail: operator?.runtime.email ?? runtimeServiceAccountEmail,
   });
   if (!resolved.success) {
     return { success: false, error: resolved.error };
+  }
+
+  if (workerAccess === 'check' && (confirm || params.gcpSetupPlanId || params.requireBrowserApproval ||
+      gcsAccess || queueAccess || memorystoreAccess || budgetAccess || params.migrationAccess)) {
+    return { success: false, error: 'Check worker access separately. Omit confirmation, saved plans and other preparation options.' };
   }
 
   if ((params.migrationAccess === 'prepare-bucket-copy') !== (params.migrationStorage !== undefined) ||
@@ -338,6 +350,8 @@ export async function runCloudPrepare(params: {
     };
   }
 
+  let adminAuthenticated = false;
+  let workerAccessObservation: Awaited<ReturnType<GcpBootstrapClient['getWorkerAccess']>> | undefined;
   let savedReview: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
   try {
     if (getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.deployServiceAccountEmail)) {
@@ -347,6 +361,21 @@ export async function runCloudPrepare(params: {
       ?? (adminAuth === 'default' || (!confirm && !adminCredentialsJson)
         ? await (params.defaultAdminAccessTokenProvider ?? getDefaultAdminAccessToken)()
         : await getAccessTokenFromServiceAccount(parseAdminCredentials(adminCredentialsJson)));
+    adminAuthenticated = true;
+    if (!confirm && workerAccess) {
+      const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
+      const isolation = resolved.runtimeServiceAccountEmail
+        ? getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.runtimeServiceAccountEmail) : undefined;
+      const recorded = getCloudPreparation(project, profile.provider, params.environmentProjectId);
+      const previousRuntimeId = recorded?.gcpProjectId === resolved.gcpProjectId &&
+        recorded.runtimeServiceAccountEmail === resolved.runtimeServiceAccountEmail ? recorded.runtimeServiceAccountUniqueId : undefined;
+      workerAccessObservation = await client.getWorkerAccess(resolved, {
+        projectNumber: isolation?.projectNumber,
+        deploymentId: operator?.deployment.id,
+        runtimeIds: [isolation?.runtimeUniqueId, previousRuntimeId, operator?.runtime.id].filter((id): id is string => !!id),
+      });
+      if (workerAccess === 'check') return { success: true, mode: 'inspection', workerAccessObservation };
+    }
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
     const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
@@ -365,8 +394,8 @@ export async function runCloudPrepare(params: {
         ...(runtimeMember ? runtimeRevokeRoles.map((role) => projectIamAddress(runtimeMember, role)) : []),
       ] } : {}) });
     savedReview = setup;
-    if (!setup.success) return { ...setup, plan };
-    if (!confirm) return { ...setup, plan, requiresConfirmation: true,
+    if (!setup.success) return { ...setup, plan, ...(workerAccessObservation && { workerAccessObservation }) };
+    if (!confirm) return { ...setup, plan, ...(workerAccessObservation && { workerAccessObservation }), requiresConfirmation: true,
       message: 'Review these exact Google Cloud setup actions, then confirm the saved preview.' };
     const observed = await verifyPreparedInfrastructure(token, plan, project.id);
     const { enabledApis, runtimeServiceAccountIamResult, runtimeSelfIamResult, iamResult, runtimeIamResult } = observed;
@@ -490,6 +519,16 @@ export async function runCloudPrepare(params: {
         ],
     };
   } catch (error) {
+    if (workerAccess === 'check') {
+      return {
+        success: false, mode: 'inspection',
+        error: error instanceof GoogleSignInUnavailableError ? error.message :
+          'Hypervibe could not authenticate or resolve the selected worker connection.',
+        requiredReadPermissions: ['resourcemanager.projects.get', 'resourcemanager.projects.getIamPolicy',
+          'serviceusage.services.get', 'iam.serviceAccounts.get', 'iam.serviceAccounts.getIamPolicy'],
+        nextStep: 'Retry the same worker access check with a Google connection that can read the selected project and runtime account.',
+      };
+    }
     const reviewRecorded = savedReview?.finishReview?.('failed');
     const failureCategory = classifyPrepareError(error, adminAuth);
     auditRepo.create({
@@ -506,28 +545,31 @@ export async function runCloudPrepare(params: {
       success: false,
       ...(savedReview?.planId && { planId: savedReview.planId, htmlPath: savedReview.htmlPath }),
       ...(reviewRecorded === false && { reviewStatusWarning: 'The saved review could not record the setup failure.' }),
-      error: describePrepareError(error, {
-        adminAuth,
-        gcpProjectId: resolved.gcpProjectId,
-        deployServiceAccountEmail: resolved.deployServiceAccountEmail,
-      }),
+      error: describePrepareError(error),
       plan,
       requiredAdminPermissions,
-      adminCredentialSetup: cloudPrepareAdminCredentialSetup({
-        projectName: project.name,
-        provider: profile.provider,
-        gcpProjectId: resolved.gcpProjectId,
-        environmentProjectId: params.environmentProjectId,
-        environmentName: params.environmentName,
-        region: params.region,
-        gcsAccess,
-        memorystoreAccess,
-        queueAccess,
-        workerAccess, budgetAccess,
-        requiredAdminPermissions,
-        requiredAdminRoles,
-        runtimeServiceAccountEmail: resolved.runtimeServiceAccountEmail,
-      }),
+      ...(!adminAuthenticated || failureCategory !== 'provider_error' || /permission/i.test(String(error)) ? {
+        adminCredentialSetup: cloudPrepareAdminCredentialSetup({
+          deployServiceAccountEmail,
+          // A failed preview or a partially completed setup must return to a fresh preview.
+          confirmedPlanId: !adminAuthenticated && confirm && adminAuth === 'default' ? params.gcpSetupPlanId : undefined,
+          requireBrowserApproval: params.requireBrowserApproval,
+          signInUnavailable: error instanceof GoogleSignInUnavailableError,
+          projectName: project.name,
+          provider: profile.provider,
+          gcpProjectId: resolved.gcpProjectId,
+          environmentProjectId: params.environmentProjectId,
+          environmentName: params.environmentName,
+          region: params.region,
+          gcsAccess,
+          memorystoreAccess,
+          queueAccess,
+          workerAccess, budgetAccess,
+          requiredAdminPermissions,
+          requiredAdminRoles,
+          runtimeServiceAccountEmail: resolved.runtimeServiceAccountEmail,
+        }),
+      } : {}),
     };
   }
 }
@@ -541,6 +583,14 @@ async function getExistingAdminAccessToken(): Promise<string> {
   return token;
 }
 
+export const GOOGLE_ADMIN_FILE_GUIDANCE = 'If your Google administrator already provided an authorized credential file, set GOOGLE_APPLICATION_CREDENTIALS to its private path in the environment where Hypervibe runs.';
+
+export class GoogleSignInUnavailableError extends Error {
+  constructor() {
+    super('Hypervibe could not use existing Google credentials. This installation has no Google sign-in client configured. A Hypervibe maintainer can enable browser sign-in.');
+  }
+}
+
 /** Ordinary GCP setup offers browser sign-in when existing credentials are unavailable. */
 export async function getDefaultAdminAccessToken(): Promise<string> {
   try {
@@ -548,7 +598,7 @@ export async function getDefaultAdminAccessToken(): Promise<string> {
   } catch {
     const oauthClient = configuredGoogleOAuthClient();
     if (!oauthClient) {
-      throw new Error('Google sign-in is not available: no local Google login was found and this Hypervibe build has no Google sign-in client configured.');
+      throw new GoogleSignInUnavailableError();
     }
     return signInWithGoogle({ client: oauthClient });
   }
@@ -559,6 +609,7 @@ function resolveGcpBootstrapTarget(params: {
   gcpProjectId?: string;
   environmentProjectId?: string;
   allowRepositoryDefault?: boolean;
+  workerOperator?: GoogleProjectOperator;
   deployServiceAccountEmail?: string;
   runtimeServiceAccountEmail?: string;
 }): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
@@ -569,7 +620,7 @@ function resolveGcpBootstrapTarget(params: {
   if (environmentProjectId !== undefined && params.gcpProjectId !== undefined && params.gcpProjectId !== environmentProjectId) {
     return { success: false, error: 'The requested GCP project differs from the project selected for this environment.' };
   }
-  const cloudRunConnection = environmentProjectId === undefined
+  const cloudRunConnection = params.workerOperator ? undefined : environmentProjectId === undefined
     ? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
     : findPinnedGcpConnection(connectionRepo, getSecretStore(), ['cloudrun'], params.project.gitRemoteUrl, environmentProjectId, params.allowRepositoryDefault);
   if (environmentProjectId !== undefined && cloudRunConnection && cloudRunConnection.status !== 'verified') {
@@ -636,15 +687,9 @@ function resolveGcpBootstrapTarget(params: {
   };
 }
 
-function describePrepareError(error: unknown, context: {
-  adminAuth?: 'default';
-  gcpProjectId: string;
-  deployServiceAccountEmail: string;
-}): string {
+function describePrepareError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (context.adminAuth === 'default' && isMissingDefaultCredentialsError(message)) {
-    return `Google Application Default Credentials are not configured for Hypervibe. The stored deploy connection authenticates as ${context.deployServiceAccountEmail}, but that service account cannot grant itself new project IAM roles. Run "gcloud auth application-default login" with a Google user that can administer project ${context.gcpProjectId}, then retry the same confirmed hv_connections preparation call.`;
-  }
+  if (isMissingDefaultCredentialsError(message)) return 'Hypervibe could not use existing Google administrator credentials.';
   if (/service ?usage|service enablement|services\.enable|enable .*api/i.test(message)) {
     return `${message}. Use different admin credentials with permission to enable GCP services/APIs.`;
   }
@@ -666,7 +711,7 @@ export function isMissingDefaultCredentialsError(message: string): boolean {
 
 function classifyPrepareError(error: unknown, adminAuth?: 'default'): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (adminAuth === 'default' && isMissingDefaultCredentialsError(message)) {
+  if (error instanceof GoogleSignInUnavailableError || (adminAuth === 'default' && isMissingDefaultCredentialsError(message))) {
     return 'missing_application_default_credentials';
   }
   if (/runtime service account IAM policy/i.test(message)) {
@@ -717,6 +762,10 @@ function cloudPrepareAuditDetails(params: {
 
 function cloudPrepareAdminCredentialSetup(params: {
   projectName: string;
+  deployServiceAccountEmail?: string;
+  confirmedPlanId?: string;
+  requireBrowserApproval?: boolean;
+  signInUnavailable: boolean;
   environmentProjectId?: string;
   environmentName?: string;
   region?: string;
@@ -736,49 +785,25 @@ function cloudPrepareAdminCredentialSetup(params: {
     provider: params.provider,
     action: 'prepare',
     ...(params.environmentName ? { environment: params.environmentName } : {}),
-    ...(params.environmentProjectId ? { gcpProjectId: params.environmentProjectId } : {}),
+    gcpProjectId: params.gcpProjectId,
+    ...(params.deployServiceAccountEmail && { deployServiceAccountEmail: params.deployServiceAccountEmail }),
     ...(params.region ? { region: params.region } : {}),
     ...(params.gcsAccess ? { gcsAccess: params.gcsAccess } : {}),
     ...(params.memorystoreAccess ? { memorystoreAccess: params.memorystoreAccess } : {}),
     ...(params.queueAccess ? { queueAccess: params.queueAccess } : {}),
     ...(params.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.workerAccess ? { workerAccess: params.workerAccess } : {}),
-    adminAuth: 'default',
-    confirm: true,
+    ...(params.confirmedPlanId && {
+      adminAuth: 'default', gcpSetupPlanId: params.confirmedPlanId,
+      ...(params.requireBrowserApproval ? {} : { confirm: true }),
+    }),
   };
-  const credentialExample = [
-    'hv_connections',
-    `project="${params.projectName}"`,
-    `provider="${params.provider}"`,
-    'action="prepare"',
-    ...(params.environmentName ? [`environment="${params.environmentName}"`] : []),
-    ...(params.environmentProjectId ? [`gcpProjectId="${params.environmentProjectId}"`] : []),
-    ...(params.region ? [`region="${params.region}"`] : []),
-    ...(params.gcsAccess ? [`gcsAccess="${params.gcsAccess}"`] : []),
-    ...(params.memorystoreAccess ? [`memorystoreAccess="${params.memorystoreAccess}"`] : []),
-    ...(params.queueAccess ? [`queueAccess="${params.queueAccess}"`] : []),
-    ...(params.budgetAccess ? ['budgetAccess=true'] : []),
-    ...(params.workerAccess ? [`workerAccess="${params.workerAccess}"`] : []),
-    'adminAuth="default"',
-    'confirm=true',
-  ].join(' ');
+  const credentialExample = ['hv_connections', ...Object.entries(retryCall).map(([key, value]) => `${key}=${JSON.stringify(value)}`)].join(' ');
   return {
-    credentialType: 'Google user Application Default Credentials (ADC)',
-    recommendedSetupUrl: GCP_ADC_SETUP_URL,
-    setupUrls: [{
-      label: 'Set up ADC for a local development environment',
-      url: GCP_ADC_SETUP_URL,
-    }, {
-      label: 'Install the Google Cloud CLI',
-      url: GCP_CLOUD_CLI_INSTALL_URL,
-    }],
-    gcloudCli: {
-      requiredWhen: 'gcloud is not installed or not available on PATH',
-      officialInstallUrl: GCP_CLOUD_CLI_INSTALL_URL,
-      recommendedInstallation: 'Use Google\'s official platform installer or archive from officialInstallUrl.',
-    },
-    commands: ['gcloud auth application-default login'],
-    optionalQuotaProjectCommand: `gcloud auth application-default set-quota-project ${params.gcpProjectId}`,
+    credentialType: 'Google administrator credentials',
+    nextStep: params.signInUnavailable
+      ? GOOGLE_ADMIN_FILE_GUIDANCE
+      : 'Retry with a Google administrator who has the listed access. Hypervibe uses existing Google credentials, or opens Google sign-in when configured.',
     requiredOAuthScopes: [GCP_CLOUD_PLATFORM_SCOPE],
     requiredPermissions: params.requiredAdminPermissions,
     requiredRoles: params.requiredAdminRoles,
@@ -788,13 +813,10 @@ function cloudPrepareAdminCredentialSetup(params: {
         `projects/${params.gcpProjectId}/serviceAccounts/${params.runtimeServiceAccountEmail}`,
     } : {}),
     caveats: [
-      'Application Default Credentials are separate from the account selected by gcloud auth login.',
       ...(params.runtimeServiceAccountEmail
         ? ['Grant roles/iam.serviceAccountAdmin only on serviceAccountResourceScope; it is not needed project-wide.']
         : []),
-      'Set the ADC quota project only if Google reports a missing or incorrect quota project.',
-      'The local ADC file contains a refresh token; keep it private and revoke it with gcloud auth application-default revoke when it is no longer needed.',
-      'Hypervibe uses this identity only for the confirmed preparation call and does not copy it into deployed workloads or store its token.',
+      'During confirmation, adminCredentialsJsonRef or adminAccessTokenRef can select an existing private administrator credential instead of adminAuth.',
     ],
     ...(params.environmentProjectId && !params.environmentName
       ? { retry: 'Retry preparation for the same environment, GCP project and region after authorizing Google access.' }
