@@ -17,8 +17,8 @@ export interface SeenServer {
   runnable: boolean;
   nativeConnectionName?: string;
   createdAt?: string;
-  /** Google itself refuses to delete it while this is on. */
-  deletionProtection: boolean;
+  /** Google itself refuses to delete it while this is on. Unknown if Google omits the setting. */
+  deletionProtection?: boolean;
   /** The PostgreSQL major version Google reports for it, when it reports one. */
   majorVersion?: number;
   /** Only known when Cloud SQL reports the standard backup tier and its on/off setting. */

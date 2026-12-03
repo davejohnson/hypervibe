@@ -12,7 +12,7 @@ import { applySwitch, applySwitchToShared, cleanupTarget, confirmMoved, planArri
 import { pauseDatabase, resumeDatabase } from './pause.js';
 import type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 import {
-  SERVER_ENGINE_ACTION, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
+  SERVER_ENGINE_ACTION, allocationProtectionProblem, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
 } from './server.js';
 import {
   DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, runStep, settled, tenantFor,
@@ -150,7 +150,7 @@ const stillRecorded = (names: string[]): string => `${names.join(', ')} still ${
 const serverMetadata = (scope: SharedServerScope, step: SharedDatabaseStep, instanceName: string): Record<string, unknown> =>
   ({ operation: SHARED_DATABASE_OPERATION, step, gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName, databaseName: '', tenantId: '' } satisfies StepMetadata);
 
-type ServerChange = 'create' | 'take-over' | 'unprotect' | 'delete';
+type ServerChange = 'create' | 'take-over' | 'protect' | 'unprotect' | 'delete';
 
 /** A plan with nothing to do is not a wrong plan; the caller decides what an empty plan means. */
 const hasNoChange = (shown: unknown): boolean => {
@@ -167,8 +167,8 @@ async function planServerChange(request: Pick<SharedDatabaseRequest, 'engine'>, 
   const planId = crypto.randomUUID();
   // The engine's plan must be exactly this operation on exactly this server: its saved state may name another one.
   let reviewed = false;
-  const review = serverPlanReview(change === 'create' ? 'create' : change === 'delete' ? 'delete' : 'update', instanceName);
-  const planned = await request.engine.plan(sharedServerConfiguration({ scope, instanceName, ...(change === 'take-over' ? { adopt: true } : {}), ...(change === 'create' ? {} : { protect: false }) }),
+  const review = serverPlanReview(change === 'take-over' || change === 'unprotect' ? 'update' : change, instanceName, scope);
+  const planned = await request.engine.plan(sharedServerConfiguration({ scope, instanceName, ...(change === 'take-over' ? { adopt: true } : {}), protect: change === 'create' || change === 'protect' }),
     state, planId, (shown) => { reviewed = true; return hasNoChange(shown) || review(shown); }, change === 'delete');
   if (!planned.ok) throw blocked(reviewed ? `${planned.error} The engine's plan was not exactly "${change}" on shared database server ${instanceName}, the one Google lists for this app; its saved state may describe a different server. Nothing was planned.` : planned.error);
   if (planned.blockers.length) throw blocked(planned.blockers.join(' '));
@@ -268,16 +268,20 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
         ? `Cloud SQL reports that automated backups on ${target} are disabled. Enabling them for every database on that server needs a project-level change. Hypervibe currently supports enabling backups on a dedicated instance.`
         : `Hypervibe could not confirm a standard automated backup schedule on ${target}. Check the server's backup policy and run hv_plan again. An enhanced backup schedule is managed separately by Google Cloud Backup and DR.` };
     }
-    // The server is planned from an environment only when Google's own list shows none. One that exists is never changed from here.
+    // An allocation may restore deletion protection on an existing project-shared server.
     const instanceName = found.state === 'present' ? found.server.instanceName : newSharedServerName(request.project.name);
     const actions: PlanAction[] = [];
     let server: ReviewedServerPlan | undefined;
+    const restoreProtection = found.state === 'present' && !scope.host && recorded !== 'finished' && found.server.deletionProtection !== true;
     if (found.state === 'absent') {
       server = await planServerChange(request, scope, instanceName, 'create');
       if (!server) return { blocked: `Hypervibe's saved state says the app's shared database server exists, but Google lists none in ${scope.gcpProjectId} (${scope.region}). Nothing was planned.` };
       actions.push({ id: 'shared-database:server', type: 'create', resource, verified: true, billable: true, requiresConfirm: true,
         reason: `Create the app's shared database server (${sharedServerCost()}). ${sharedServerProtection()} Each environment that uses it gets its own database on it.`,
         metadata: serverMetadata(scope, 'server', instanceName) });
+    } else if (restoreProtection) {
+      server = await planServerChange(request, scope, instanceName, 'protect');
+      if (!server) return { blocked: allocationProtectionProblem(found.server, scope)! };
     }
 
     const credential = credentialState(await cloud.observeConnectionSecret(request.gcpProjectId, request.secret.id),
@@ -288,11 +292,12 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
     if (!finished || !credential.ready) {
       const limit = DEFAULT_CONNECTION_LIMIT;
       actions.push({ id: 'shared-database:allocate', type: finished ? 'update' : 'create', resource, verified: true,
-        ...(server ? { dependsOn: ['shared-database:server'] } : {}), ...(scope.host && { requiresConfirm: true }),
-        reason: finished
-          ? `Give ${name}'s database on the app's shared database server a working login again and store its connection URL in Secret Manager (${request.secret.id}). Its data is not touched.`
+        ...(found.state === 'absent' && { dependsOn: ['shared-database:server'] }), ...((scope.host || restoreProtection) && { requiresConfirm: true }),
+        reason: restoreProtection
+          ? `Keep the existing shared database server, turn on deletion protection, and create the database for ${name}. The other environments keep their data and connections.`
+          : finished ? `Give ${name}'s database on the app's shared database server a working login again and store its connection URL in Secret Manager (${request.secret.id}). Its data is not touched.`
           : `Create ${name}'s own database on ${scope.host ? `${scope.host.name}'s existing instance ${instanceName}` : "the app's shared database server"} (up to ${limit} connections), with two logins that take turns, and store its connection URL in Secret Manager (${request.secret.id}). No extra server charge. Passwords never enter OpenTofu.`,
-        metadata: metadata('allocate', instanceName, { ...secret, generation, ...(!finished && { connectionLimit: limit }) }) });
+        metadata: metadata('allocate', instanceName, { ...secret, generation, ...(restoreProtection && { restoreProtection: true }), ...(!finished && { connectionLimit: limit }) }) });
     } else if (credential.retirePending) {
       const running = await request.runningSecretVersions();
       if ('blocked' in running) return running;
@@ -342,7 +347,7 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
       action: { id: `shared-database:${name}`, type, resource, verified: true, requiresConfirm: true, ...(type === 'destroy' ? { dataBearing: true } : {}), reason, metadata: serverMetadata(scope, name, instanceName) },
     });
     // Google refuses to delete a protected server, so removal is two reviewed steps: protection off, then delete.
-    if (!found.server.deletionProtection) {
+    if (found.server.deletionProtection === false) {
       const removal = await planServerChange(request, scope, instanceName, 'delete');
       if (removal) return step('remove-server', removal, 'destroy', `Delete ${request.project.name}'s shared database server (${instanceName}) and its backups. ${only} This cannot be undone.`);
     }
@@ -368,6 +373,7 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
   const scope = scopeOf(request);
   const removal = metadata?.step === 'unprotect-server' || metadata?.step === 'remove-server';
   if (metadata?.operation !== SHARED_DATABASE_OPERATION || metadata.gcpProjectId !== request.gcpProjectId || metadata.region !== scope.region
+    || (metadata.restoreProtection && (metadata.step !== 'allocate' || scope.host || request.action.type !== 'create' || !request.action.requiresConfirm || !reviewed?.server))
     || !isDeepStrictEqual(reviewed?.host, scope.host) || !isDeepStrictEqual(metadata.host, scope.host)
     || (scope.host && (serverSteps || !['allocate', 'rotate', 'retire', 'release'].includes(metadata.step)
       || metadata.step === 'allocate' && request.action.requiresConfirm !== true

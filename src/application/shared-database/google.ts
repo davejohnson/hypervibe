@@ -46,7 +46,8 @@ export function googleSharedDatabaseCloud(access: { token: string; operatorToken
           const postgres = /^POSTGRES_[1-9][0-9]$/.test(item.databaseVersion ?? '');
           const backups = item.settings?.backupConfiguration;
           const labels = item.settings?.userLabels ?? {};
-          servers.push({ instanceName: item.name, region: item.region, runnable: item.state === 'RUNNABLE', deletionProtection: item.settings?.deletionProtectionEnabled !== false,
+          servers.push({ instanceName: item.name, region: item.region, runnable: item.state === 'RUNNABLE',
+            ...(typeof item.settings?.deletionProtectionEnabled === 'boolean' && { deletionProtection: item.settings.deletionProtectionEnabled }),
             ...(postgres && item.project === gcpProjectId && item.instanceType === 'CLOUD_SQL_INSTANCE' ? { nativeConnectionName: item.connectionName, createdAt: item.createTime } : {}),
             ...(postgres ? { majorVersion: Number(item.databaseVersion!.slice(9)) } : {}), labels,
             ...(postgres && item.project === gcpProjectId && item.instanceType === 'CLOUD_SQL_INSTANCE'

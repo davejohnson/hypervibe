@@ -504,14 +504,16 @@ export async function planArrived(request: MovePlanRequest & { prepared: Prepare
   const base = { stage: 'cleanup' as const, instanceName: own, workloads: { connection: prepared.connection, secretVersion: prepared.credential.version }, secretIds: [], after: [], reviewed: prepared.reviewed };
   const listed = await cloud.listServers(scope.gcpProjectId);
   if (listed.state === 'unknown') throw blocked(listed.reason);
-  const isProtected = listed.servers.find((entry) => entry.instanceName === own)?.deletionProtection === true;
+  const ownServer = listed.servers.find((entry) => entry.instanceName === own);
+  // A listed dedicated instance with an unreported setting still needs the separate unprotect plan.
+  const needsUnprotect = ownServer !== undefined && ownServer.deletionProtection !== false;
   const waiting = await notAllOn(request, prepared.credential.version, 'the shared database server');
   if (waiting) {
     // The server is left exactly as it is, protection included: once the move has turned that off, waiting never turns it back on.
-    return { ...base, ownServer: isProtected ? 'keep' : 'unprotect', before: [], warnings: [`${name}'s database now lives on the app's shared database server. Its own server ${own} stays, closed to the app, because ${waiting}. Apply this plan, then run hv_plan again to delete it.`] };
+    return { ...base, ownServer: needsUnprotect ? 'keep' : 'unprotect', before: [], warnings: [`${name}'s database now lives on the app's shared database server. Its own server ${own} stays, closed to the app, because ${waiting}. Apply this plan, then run hv_plan again to delete it.`] };
   }
-  if (isProtected) {
-    return { ...base, ownServer: 'unprotect', before: [], warnings: [`Every service of ${name} now uses the shared database. Its own server ${own} has deletion protection on, so deleting it takes two plans: this one only turns the protection off. Run hv_plan again afterwards to delete the server.`] };
+  if (needsUnprotect) {
+    return { ...base, ownServer: 'unprotect', before: [], warnings: [`Every service of ${name} now uses the shared database. Deleting its own server ${own} requires confirming that deletion protection is off. Of the two plans, this one only turns the protection off. Run hv_plan again afterwards to delete the server.`] };
   }
   const identity = tenantFor(environment, binding);
   const metadata: StepMetadata = { operation: SHARED_DATABASE_OPERATION, step: 'confirm-moved', gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName: String(prepared.reviewed.instanceName),

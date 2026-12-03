@@ -776,7 +776,13 @@ second deletes the server and its backups. It is refused at plan while any
 environment's saved record still has a database on the server, and each step
 checks again at apply: it holds the lock every allocation needs, reads the
 server's own list and refuses while any database is on it, marked by Hypervibe
-or not. When the last environment's database is released, the result says the
+or not. If an environment needs a database on the existing server while
+protection is off, its normal plan offers to keep the server, turn protection
+on, and add the database with one approval. Hypervibe confirms the setting
+under the same lock before creating the database. A previous allocation plan
+that did not include the protection change needs a fresh review.
+
+When the last environment's database is released, the result says the
 server is still running and billed and names this call;
 `hv_connections action="remove-project"` does the same when a database is what
 is left in the project. Add `env` when the app has environments in more than
