@@ -380,6 +380,17 @@ describe('the approval page after a click-through of real saved plans', () => {
     expect(html).toContain('Changes an access rule. Hypervibe has not reviewed the details.');
   });
 
+  it.each([
+    ['Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.',
+      'Use the password saved on the database service for the app’s database connection settings.'],
+    ['Verify the original database alias repair without repeating an uncertain write.',
+      'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.'],
+  ])('explains an older database connection plan on its approval page and export', (reason, expected) => {
+    const saved = plan([act('database-credential-aliases:original', 'postgres', { kind: 'database', provider: 'railway', reason })]);
+    for (const rendered of [page(saved), renderPlanReportHtml(saved)]) expect(rendered).toContain(expected);
+    expect(saved.actions[0]?.reason).toBe(reason);
+  });
+
   it('shows a plan saved by an earlier build in today’s words', () => {
     const html = page(plan([act('service:web', 'web', { kind: 'service', type: 'create' })], [
       'New service "web" will receive the managed database contract through DATABASE_URL. Hypervibe can verify variable attachment but cannot prove application code consumes it; declare service.databaseEnvAliases for legacy runtime names.',
