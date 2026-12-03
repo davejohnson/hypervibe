@@ -127,6 +127,15 @@ function actionLabel(action: PlanReportAction): string {
 function recordedReason(action: PlanReportAction): string | undefined {
   // The provider operation list and the exact record stay in the disclosure. Any cost, migration,
   // cutover or data warning the record carries is kept, in the reader's words where they are known.
+  // Older saved plans predate the planner naming the affected settings.
+  if (action.verified && action.kind === 'database' && action.type === 'update' && action.id.startsWith('database-credential-aliases:')) {
+    if (action.reason === 'Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.') {
+      return 'Use the password saved on the database service for the app’s database connection settings.';
+    }
+    if (action.reason === 'Verify the original database alias repair without repeating an uncertain write.') {
+      return 'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.';
+    }
+  }
   return plainReason(action.reason);
 }
 
