@@ -29,7 +29,7 @@ export interface EngineWebServiceObservation {
   latestRevisionReady: boolean;
 }
 
-type EngineWebServiceResolver = (params: { project: Project; environment: Environment; environmentName: string; service: string }) =>
+type EngineWebServiceResolver = (params: { project: Project; environment: Environment; environmentName: string; service: string; requireRetainedOwner?: boolean }) =>
   Promise<EngineWebServiceObservation | { unknown: string }>;
 
 let engineWebServiceResolver: EngineWebServiceResolver | undefined;
@@ -45,13 +45,13 @@ export interface EngineDomainIdentity {
 }
 
 export async function observeEngineDomainIdentity(project: Project, target: Environment, targetSpec: EnvironmentSpec,
-  hostname: string, service: string): Promise<EngineDomainIdentity | { unknown: string }> {
+  hostname: string, service: string, requireRetainedOwner?: boolean): Promise<EngineDomainIdentity | { unknown: string }> {
   const web = targetSpec.services[service];
   if (target.projectId !== project.id || !engineWebServiceResolver || !web || web.workloadKind !== 'web'
     || web.public === false || targetSpec.domainTarget || targetSpec.maintenance?.enabled) {
     return { unknown: 'The selected environment cannot verify an available public cloud web service.' };
   }
-  const observed = await engineWebServiceResolver({ project, environment: target, environmentName: target.name, service });
+  const observed = await engineWebServiceResolver({ project, environment: target, environmentName: target.name, service, ...(requireRetainedOwner && { requireRetainedOwner }) });
   if ('unknown' in observed) return observed;
   const origin = normalizedTrafficOrigin(hostname, observed.url);
   const targetFingerprint = bindingIdentityFingerprint({
@@ -63,8 +63,8 @@ export async function observeEngineDomainIdentity(project: Project, target: Envi
 }
 
 export async function observeEngineDomainOrigin(project: Project, target: Environment, targetSpec: EnvironmentSpec,
-  hostname: string, service: string): Promise<DomainTargetObservation> {
-  const identity = await observeEngineDomainIdentity(project, target, targetSpec, hostname, service);
+  hostname: string, service: string, requireRetainedOwner?: boolean): Promise<DomainTargetObservation> {
+  const identity = await observeEngineDomainIdentity(project, target, targetSpec, hostname, service, requireRetainedOwner);
   if ('unknown' in identity) return { state: 'unknown', reason: identity.unknown };
   return observeEngineTargetHealth(identity, targetSpec.services[service]!.healthCheckPath ?? '/');
 }

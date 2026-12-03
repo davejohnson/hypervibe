@@ -20,6 +20,7 @@ import {
   ensureRepoEnvTemplate,
   ensureRepoEnvironmentLocalEnv,
   ensureRepoLocalEnv,
+  removeRetiredConnectionSlots,
   specLocalEnvRequirements,
 } from '../repo-env-file.js';
 
@@ -247,6 +248,64 @@ describe('repo local env file', () => {
       expect(localContent).toContain('# mine\nOWNER_EMPTY=\n');
       expect(localContent).toContain(connectionSlot);
       expect(ensureRepoLocalEnv(root, specLocalEnvRequirements(updatedSpec)).removedKeys).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes a stale slot that is the last thing in the file', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-stale-last-slot-'));
+    initRepo(root);
+    const spec = (secrets: Record<string, unknown>) => projectSpecSchema.parse({ version: 1, project: 'stale-last-slot',
+      environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } }, secrets });
+    const owner = { principal: 'owner', environments: ['staging'], required: true };
+    try {
+      ensureRepoLocalEnv(root, specLocalEnvRequirements(spec({ A_KEPT: owner, Z_DROPPED: owner })));
+      const write = ensureRepoLocalEnv(root, specLocalEnvRequirements(spec({ A_KEPT: owner })));
+      expect(write.removedKeys).toEqual(['Z_DROPPED']);
+      expect(readFileSync(path.join(root, '.env'), 'utf8')).toMatch(/^# Hypervibe: [^\n]+\nA_KEPT=\n$/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the empty slot of a connection key now pasted on the local page and nothing else', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-retired-connection-slot-'));
+    const file = path.join(root, '.env');
+    const hint = '; add the value locally, then reference this key with hv_connections.';
+    const kept = [
+      '# my own note',
+      'HYPERVIBE_GITHUB_PACKAGES_TOKEN=',
+      '',
+      `# Hypervibe: Manage deployments through the selected Railway workspace connection.${hint}`,
+      'HYPERVIBE_RAILWAY_TOKEN=railway-value-in-use',
+      '',
+      `# Hypervibe: Cloudflare account ID required when the API token is account-owned${hint}`,
+      'CLOUDFLARE_ACCOUNT_ID=',
+      '',
+      'APP_SETTING=1',
+    ];
+    try {
+      expect(removeRetiredConnectionSlots(root, ['HYPERVIBE_SENDGRID_API_KEY'])).toBeUndefined();
+      writeFileSync(file, [
+        ...kept,
+        '',
+        '# Hypervibe management credential: SendGrid setup key, separate from the sending key.',
+        'HYPERVIBE_SENDGRID_API_KEY=',
+        '',
+        `# Hypervibe: Cloudflare API token for DNS, custom-domain, and account automation${hint}`,
+        'CLOUDFLARE_API_TOKEN=""',
+        '',
+      ].join('\n'), { mode: 0o600 });
+      const covered = ['CLOUDFLARE_API_TOKEN', 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_RAILWAY_TOKEN', 'HYPERVIBE_SENDGRID_API_KEY'];
+
+      const write = removeRetiredConnectionSlots(root, covered);
+
+      expect(write).toMatchObject({ path: file, removedKeys: ['CLOUDFLARE_API_TOKEN', 'HYPERVIBE_SENDGRID_API_KEY'] });
+      expect(readFileSync(file, 'utf8')).toBe(`${kept.join('\n')}\n`);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(removeRetiredConnectionSlots(root, covered)).toBeUndefined();
+      expect(existsSync(path.join(root, '.gitignore'))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
