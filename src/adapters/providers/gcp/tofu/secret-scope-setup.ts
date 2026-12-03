@@ -166,7 +166,7 @@ export function secretScopePolicyProblems(policy: IamPolicy, input: SecretScopeS
 export const BYPASS_PROJECT_ROLES: readonly string[] = [
   'roles/owner', 'roles/editor', 'roles/secretmanager.admin',
   'roles/iam.serviceAccountUser', 'roles/iam.serviceAccountTokenCreator', 'roles/iam.serviceAccountAdmin', 'roles/iam.workloadIdentityUser',
-  'roles/iam.securityAdmin', 'roles/resourcemanager.projectIamAdmin',
+  'roles/iam.serviceAccountKeyAdmin', 'roles/iam.securityAdmin', 'roles/resourcemanager.projectIamAdmin',
   'roles/run.admin', 'roles/run.developer',
 ];
 

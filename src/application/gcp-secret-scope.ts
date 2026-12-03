@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
+import { getExistingAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { getGcpProjectSetupContribution, getGcpRuntimeIsolation, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import {
@@ -78,22 +79,23 @@ export interface GcpSecretScopeGate {
 /**
  * Decides whether an environment may be planned with limited secrets.
  *
- * Planning stops unless the setup that was applied and verified is exactly the
- * setup this spec and the recorded workload state call for. That one comparison
+ * Planning requires current Google IAM evidence and a saved setup matching
+ * the spec and recorded workload state. The comparison against the saved setup
  * covers a missing identity, a secret still readable by the shared identity
  * after services stopped holding it, and a lock that would deny a service a
  * secret the plan is about to give it.
  */
-export function gcpSecretScopeGate(ctx: Repos, project: Project, spec: ProjectSpec, environmentName: string, context: {
-  gcpProjectId: string; runtimeServiceAccountEmail: string; runtimeSecretGrantOrigins?: Record<string, unknown>;
-}): GcpSecretScopeGate {
+export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: ProjectSpec, environmentName: string, context: {
+  gcpProjectId: string; runtimeServiceAccountEmail: string; accessToken: () => Promise<string>; runtimeSecretGrantOrigins?: Record<string, unknown>;
+}): Promise<GcpSecretScopeGate> {
   const inactive: GcpSecretScopeGate = { active: false, identities: {}, warnings: [] };
   const environmentProjectId = spec.environments[environmentName]?.hosting.gcpProjectId;
   let verified: SecretScopeSetupInput | undefined;
+  let anyLimited: boolean;
   try {
     verified = readVerifiedSecretScope(project.id, context.gcpProjectId);
     const environments = gcpSecretScopeEnvironments(ctx, project, spec, context.gcpProjectId, environmentName);
-    const anyLimited = environments.some((environment) => Object.keys(gcpScopedSecrets(spec, environment.name)).length > 0);
+    anyLimited = environments.some((environment) => Object.keys(gcpScopedSecrets(spec, environment.name)).length > 0);
     if (!anyLimited && !verified && !getGcpProjectSetupContribution(project.id, context.gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION)) return inactive;
   } catch (error) {
     return { ...inactive, active: true, blocked: error instanceof Error ? error.message : String(error) };
@@ -134,6 +136,14 @@ export function gcpSecretScopeGate(ctx: Repos, project: Project, spec: ProjectSp
       : lock.length ? `${lock.join(', ')} ${lock.length === 1 ? 'is' : 'are'} no longer held by other services, but the shared runtime identity can still read ${lock.length === 1 ? 'it' : 'them'} through Secret Manager. The limit is not in force until that access is removed.`
         : 'The verified Google Cloud access no longer matches the secrets limited to named services (their services, the workloads that hold them, or the project setup changed).';
     return stop(`${reason} ${next}`);
+  }
+  if (anyLimited) {
+    try {
+      const unverified = await observeSecretScope(await context.accessToken(), verified, fetch, getExistingAdminAccessToken);
+      if (unverified.length) return stop(`Hypervibe could not verify the current Google Cloud access for limited secrets in ${context.gcpProjectId}. ${unverified.join(' ')} If the grants changed, preview the access repair with ${secretScopePrepareCall(project, environmentName)}.`);
+    } catch {
+      return stop(`Hypervibe could not read the IAM policies for limited secrets in Google Cloud project ${context.gcpProjectId}. Check that the deployment connection or an available Google administrator sign-in can read the project, secret and service account policies, then retry.`);
+    }
   }
   const scoped = new Set(gcpScopedServices(spec, environmentName));
   const identities = Object.fromEntries(verified.identities
@@ -223,9 +233,9 @@ async function readProjectNumber(token: string, gcpProjectId: string): Promise<s
 }
 
 /** What an operator must know about limited secrets right now, for status and for the result of an apply. */
-export function gcpSecretScopeNotes(ctx: Repos, project: Project, spec: ProjectSpec, environmentName: string,
-  context: Parameters<typeof gcpSecretScopeGate>[4]): string[] {
-  const gate = gcpSecretScopeGate(ctx, project, spec, environmentName, context);
+export async function gcpSecretScopeNotes(ctx: Repos, project: Project, spec: ProjectSpec, environmentName: string,
+  context: Parameters<typeof gcpSecretScopeGate>[4]): Promise<string[]> {
+  const gate = await gcpSecretScopeGate(ctx, project, spec, environmentName, context);
   if (!gate.active) return [];
   return gate.blocked ? [`Secrets limited to named services: ${gate.blocked}`] : gate.warnings;
 }

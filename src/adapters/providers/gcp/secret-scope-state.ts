@@ -64,26 +64,38 @@ export function recordVerifiedSecretScope(projectId: string, input: SecretScopeS
 }
 
 /**
- * Read-only check after setup was applied: the project policy, the policy attached to each limited secret,
+ * Read-only check of the previously reviewed access: the project policy, the policy attached to each limited secret,
  * and each service identity (present, enabled, and not usable by another workload identity).
  * Anything that cannot be read is a problem: unknown is never "enforced".
  */
-export async function observeSecretScope(token: string, input: SecretScopeSetupInput, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+export async function observeSecretScope(token: string, input: SecretScopeSetupInput, fetchImpl: typeof fetch = fetch,
+  existingAdminToken?: () => Promise<string>): Promise<string[]> {
+  let administrator: Promise<string> | undefined;
+  const readPolicyResource: typeof fetch = async (url, init) => {
+    const response = await fetchImpl(url, { ...init, redirect: 'error' });
+    if (response.status !== 403 || !existingAdminToken) return response;
+    // Only retry the same read on the selected project. Ordinary planning never starts a sign-in.
+    administrator ??= existingAdminToken();
+    const headers = new Headers(init?.headers);
+    headers.set('Authorization', 'Bearer ' + await administrator);
+    return fetchImpl(url, { ...init, headers, redirect: 'error' });
+  };
+  const client = new GcpBootstrapClient({ accessToken: token, fetch: readPolicyResource, sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)) });
   const post = { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } };
-  const response = await fetchImpl(`https://cloudresourcemanager.googleapis.com/v1/projects/${input.gcpProjectId}:getIamPolicy`,
+  const response = await readPolicyResource(`https://cloudresourcemanager.googleapis.com/v1/projects/${input.gcpProjectId}:getIamPolicy`,
     { ...post, body: JSON.stringify({ options: { requestedPolicyVersion: 3 } }) });
   if (!response.ok) return [`Google project IAM lookup failed (HTTP ${response.status}).`];
-  const problems = secretScopePolicyProblems(await response.json() as IamPolicy, input);
+  const problems = secretScopePolicyProblems(client.parseIamPolicy(await response.json(), 'lookup', 'project'), input);
+  if (problems.length) return problems;
   const secretPolicies: Record<string, IamPolicy> = {};
   for (const secretId of Object.keys(secretScopeExclusions(input))) {
-    const read = await fetchImpl(`https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(input.gcpProjectId)}/secrets/${encodeURIComponent(secretId)}:getIamPolicy?options.requestedPolicyVersion=3`,
+    const read = await readPolicyResource(`https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(input.gcpProjectId)}/secrets/${encodeURIComponent(secretId)}:getIamPolicy?options.requestedPolicyVersion=3`,
       { headers: { Authorization: `Bearer ${token}` } });
     // A secret that does not exist yet has no grants of its own.
     if (read.status === 404) continue;
     if (!read.ok) { problems.push(`The access policy of secret ${secretId} could not be read (HTTP ${read.status}).`); continue; }
-    secretPolicies[secretId] = await read.json() as IamPolicy;
+    secretPolicies[secretId] = client.parseIamPolicy(await read.json(), 'lookup', 'secret');
   }
-  const client = new GcpBootstrapClient({ accessToken: token, fetch: fetchImpl, sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)) });
   const accountPolicies: Record<string, IamPolicy> = {};
   for (const identity of input.identities) {
     const account = await client.getServiceAccount(input.gcpProjectId, identity.accountId);

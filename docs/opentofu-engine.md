@@ -387,25 +387,33 @@ secret, not on whether you consider it new:
   value before then.** If the secret already holds a real value, treat it as
   known to the other services and rotate it after step 3.
 
-When in doubt, read the setup result: a secret is enforced only when it is
-absent from `notYetEnforced`.
+A successful setup lists limits still waiting on the rollout in
+`notYetEnforced`. Run `hv_plan` or `hv_status` for a current access check.
 
 After a confirmed setup Hypervibe reads, with the administrator sign-in:
 
 - the project IAM policy: each identity has exactly one Secret Accessor
   binding with exactly the reviewed condition, and no workload identity holds
   Owner, Editor, Secret Manager Admin, Service Account User, Token Creator,
-  Service Account Admin, Workload Identity User, Security Admin, Project IAM
-  Admin, Cloud Run Admin or Cloud Run Developer on the project;
+  Service Account Admin, Service Account Key Admin, Workload Identity User, Security
+  Admin, Project IAM Admin, Cloud Run Admin or Cloud Run Developer on the project;
 - the IAM policy of each limited secret that exists: no excluded identity (and
   not everyone) holds any role directly on it;
 - each service identity: present, enabled, and no other workload identity (and
   not everyone) holds any role on it, so none can act as it or mint its tokens.
 
-Anything that cannot be read counts as not enforced. Not checked: custom
-roles, bindings inherited from a folder or the organisation, and changes made
-in Google Cloud after the check. The check runs when setup is confirmed, not on
-every plan.
+Ordinary plans for a Google project with limited secrets repeat these reads.
+Status and the apply result also check current access before reporting an
+enforced limit. Hypervibe uses the deployment connection first. If Google
+denies a read, Hypervibe retries that read with existing Google Application
+Default Credentials. This IAM check can use an existing administrator session
+without opening a sign-in page. A one-time browser sign-in for setup expires
+with that setup session.
+
+Planning stops when access has changed or any required policy is unreadable.
+The check covers the directly attached policies at the time of the read.
+Custom roles and policies inherited from a folder or organisation are outside
+its scope.
 
 A missing local workload record never reopens a secret: an exclusion the saved
 setup already has is kept.
