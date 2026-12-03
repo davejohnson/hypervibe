@@ -5,6 +5,7 @@ import { describePlanAction } from './plan-action-copy.js';
 import { transferAccessCheckScope, transferFileAccessCheckScope } from '../domain/plan/plan-report.js';
 import { planReportBrowser } from './plan-report-browser.js';
 import { planReportStyle } from './plan-report-style.js';
+import { localFormProgressStyle } from '../utils/local-form-progress.js';
 import { LOCAL_PAGE_ICON_LINK } from '../utils/local-page-icon.js';
 import { localTimeScript, timeTag } from './local-time.js';
 
@@ -12,6 +13,7 @@ const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<',
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 
 const style = `
+${localFormProgressStyle}
 :root { color-scheme: dark; font: 16px/1.5 -apple-system, BlinkMacSystemFont,"Segoe UI",sans-serif; color: #edf3f4; background: #0c1114 }
 * { box-sizing: border-box }
 body, h1, h2, p, ul, dl, dd { margin: 0 }
@@ -86,8 +88,14 @@ form.hidden = false;
 form.addEventListener('submit', async event => {
   event.preventDefault();
   const button = form.querySelector('button');
+  if (button.disabled) return;
   const status = document.querySelector('#feedback');
+  const label = button.textContent;
   button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  form.setAttribute('aria-busy', 'true');
+  button.textContent = 'Saving approval…';
+  status.textContent = 'Saving approval…';
   try {
     const reply = await fetch(form.action, {method:'POST', mode:'cors', referrerPolicy:'no-referrer',
       body:new URLSearchParams(new FormData(form))});
@@ -95,6 +103,10 @@ form.addEventListener('submit', async event => {
     status.textContent = reply.status === 409 ? 'This plan changed. Reload the page to review its current status.' : 'Approval was not saved. Reload the page and try again.';
   } catch { status.textContent = 'The local service could not be reached. Reload to check whether approval was saved.'; }
   button.disabled = false;
+  button.removeAttribute('aria-busy');
+  button.textContent = label;
+  form.removeAttribute('aria-busy');
+  button.focus();
 });
 `;
 const filterScript = `
