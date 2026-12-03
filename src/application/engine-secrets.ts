@@ -3,6 +3,7 @@ import fs from 'fs';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import path from 'path';
 import type { Project } from '../domain/entities/project.entity.js';
+import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { BUILD_TOKEN_KEYS } from '../domain/services/runtime-env-policy.js';
 import { valueLooksLocal } from '../domain/services/deploy-env-file.js';
@@ -65,8 +66,8 @@ export function engineOutsideKeys(spec: ProjectSpec, environmentName: string, im
     .filter(([, secret]) => secret.ownership !== 'hypervibe' && secret.environments.includes(environmentName))
     .map(([key]) => key);
   const environment = spec.environments?.[environmentName];
-  // Cloud Run supplies declared database aliases from the target login, even if an old migration imported the same name.
-  const aliases = environment?.hosting.provider === 'cloudrun' ? databaseEnvAliasKeys(environment) : undefined;
+  // The managed engines supply declared database aliases from the target login, even if an old migration imported the same name.
+  const aliases = environment?.services && isEngineManaged(environment) ? databaseEnvAliasKeys(environment) : undefined;
   return [...new Set([...declared, ...importedSecrets.filter(key => !aliases?.has(key))])].sort();
 }
 

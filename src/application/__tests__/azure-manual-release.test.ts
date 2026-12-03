@@ -145,6 +145,50 @@ function fixture(withJob = false, environmentName = 'testing') {
   return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan, connect };
 }
 
+it('retires old imported database names only after their plan is applied and keeps them out of later workloads', async () => {
+  const f = fixture();
+  f.connect();
+  const desired = f.spec.environments.testing!;
+  desired.database = { provider: 'azure-postgres', engine: 'postgres', placement: 'dedicated' };
+  desired.services.web!.databaseEnvAliases = { APP_DB: 'DIRECT_URL', OLDER_DB: 'DATABASE_URL' };
+  const binding = { ...f.binding(), databaseLoginAt: '2026-01-01', databasePlacement: 'dedicated' };
+  const environment = () => f.ctx.repos.environments.findById(f.environment.id)!;
+  const setImports = (importedSecrets: string[], pendingImportedSecrets: string[]) => f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    azure: binding, engine: { importedSecrets, pendingImportedSecrets },
+  });
+  setImports(['APP_DB'], []);
+  const configurations: EngineConfiguration[] = [];
+  const plan = vi.fn(async (request: { configuration: EngineConfiguration }) => {
+    configurations.push(request.configuration);
+    return { ok: true, blockers: [], actions: [] };
+  });
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan, inspectState: async () => ({ ok: true, present: false }) } as never);
+  const params = { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'testing' };
+  const review = async () => {
+    const planned = await azure.planAzureInfrastructureEngine(f.ctx, params);
+    if ('blocked' in planned) throw new Error(planned.blocked.join(' '));
+    return planned;
+  };
+  const old = await review();
+  expect(environment().platformBindings.engine).toEqual({ importedSecrets: ['APP_DB'], pendingImportedSecrets: [] });
+  setImports(['APP_DB'], ['OLDER_DB']);
+  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: old.planRunId, confirmActions: old.confirmActions }))
+    .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('target database aliases') });
+  const current = await review();
+  expect(current.actions).toContainEqual(expect.objectContaining({ id: 'database-alias-imports:retain',
+    metadata: expect.objectContaining({ keys: ['APP_DB', 'OLDER_DB'] }) }));
+  const applied = await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: current.planRunId, confirmActions: current.confirmActions });
+  if (applied.kind === 'blocked') throw new Error(applied.reason);
+  expect(applied.result.success, applied.result.error).toBe(true);
+  expect(environment().platformBindings.engine).toEqual({ importedSecrets: [], pendingImportedSecrets: [], retainedDatabaseAliasImports: ['APP_DB', 'OLDER_DB'] });
+  delete desired.services.web!.databaseEnvAliases;
+  configurations.length = 0;
+  expect((await review()).actions.some(action => action.id === 'database-alias-imports:retain')).toBe(false);
+  const final = configurations.find(config => config.resources['azurerm_container_app.web']);
+  expect(final).toBeDefined();
+  expect(JSON.stringify(final!.files)).not.toMatch(/APP_DB|OLDER_DB|testing--app-db|testing--older-db/);
+});
+
 it('plans both newly declared databases on one private Flexible Server and retires only the staging tenant', async () => {
   const f = fixture(false, 'production');
   f.connect();

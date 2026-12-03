@@ -72,6 +72,8 @@ import { isCloudPreparedForBudgets, isCloudPreparedForCache, isCloudPreparedForQ
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
+import { applyDatabaseAliasImports, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
+export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
@@ -230,18 +232,6 @@ export interface EngineBinding {
     release?: { commit: string; specRevision: number; status: 'pending' } | { commit: string; specRevision: number; status: 'complete'; urls: Record<string, string> };
     finalCopy?: import('./migration-cutover-readiness.js').FinalCopyReceipt;
     previousCopy?: MigrationCopyEvidence;
-  };
-}
-
-/** Preserve existing containers while permanently dropping superseded imports from runtime and transfer lists. */
-export function retainDatabaseAliasImports(binding: EngineBinding, keys: Iterable<string>): EngineBinding {
-  const selected = new Set([...keys, ...(binding.retainedDatabaseAliasImports ?? [])]);
-  const superseded = [...(binding.importedSecrets ?? []), ...(binding.pendingImportedSecrets ?? [])].filter(key => selected.has(key));
-  if (!superseded.length) return binding;
-  return { ...binding,
-    ...(binding.importedSecrets ? { importedSecrets: binding.importedSecrets.filter(key => !selected.has(key)) } : {}),
-    ...(binding.pendingImportedSecrets ? { pendingImportedSecrets: binding.pendingImportedSecrets.filter(key => !selected.has(key)) } : {}),
-    retainedDatabaseAliasImports: [...new Set([...(binding.retainedDatabaseAliasImports ?? []), ...superseded])].sort(),
   };
 }
 
@@ -2212,21 +2202,8 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       if (operation === 'gcpRuntimeObserverSetup') return applyToTarget(() => applyGcpRuntimeObserver(ctx,
         { project: params.project, spec: params.spec, environmentName }, action, params.confirmActions));
-      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() => {
-        const keys = action.metadata?.keys;
-        const current = ctx.repos.environments.findById(context.environment.id);
-        if (!current || !Array.isArray(keys) || !keys.every(key => typeof key === 'string')) {
-          return { success: false, status: 'blocked', message: 'The reviewed database alias imports are unavailable. Run hv_plan again.' };
-        }
-        const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
-        const next = retainDatabaseAliasImports(saved, databaseEnvAliasKeys(params.spec.environments[environmentName]!));
-        if (JSON.stringify(next.retainedDatabaseAliasImports) !== JSON.stringify(keys)
-          || !ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: next })) {
-          return { success: false, status: 'blocked', message: 'The database alias imports changed since review. Run hv_plan again.' };
-        }
-        ctx.repos.environments.syncRepoBindingsForId(current.id);
-        return { success: true, message: 'Removed previous database alias imports from active runtime settings.' };
-      });
+      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() =>
+        applyDatabaseAliasImports(ctx, context.environment.id, params.spec.environments[environmentName]!, action.metadata?.keys));
       if (operation === 'gcpDomainForget') {
         const domain = typeof action.metadata?.domain === 'string' ? action.metadata.domain : '';
         const selected = reviewed.domainClaims?.[domain];

@@ -1,3 +1,4 @@
+import type { ServiceSpec } from '../../../../domain/spec/spec.schema.js';
 import type { DatabaseRecoverySource } from '../../database-restore-copy.js';
 import { addAwsRecoveryCopy } from './aws-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
@@ -70,6 +71,7 @@ export interface AwsTaskInput {
   memory?: number;
   command?: string[];
   env?: Record<string, string>;
+  databaseEnvAliases?: ServiceSpec['databaseEnvAliases'];
 }
 
 export interface AwsWorkerInput extends AwsTaskInput {

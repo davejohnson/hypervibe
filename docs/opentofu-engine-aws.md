@@ -147,6 +147,11 @@ not current quotes.
 - **Secrets reach containers by reference.** ECS reads each declared secret
   from Parameter Store when a container starts; values never enter the service
   configuration or engine state, and only the runtime role can read them.
+  A service can set `databaseEnvAliases: { APP_DB: DIRECT_URL }` to read its
+  database login as `APP_DB`. Both `DATABASE_URL` and `DIRECT_URL` refer to
+  the direct Aurora application login. Each ECS web service, worker or scheduled
+  task receives only its declared aliases. The generated references have been
+  checked offline. [ECS Parameter Store references](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-ssm-paramstore.html)
 - **The database master password is managed by RDS**
   (`manage_master_user_password`, one Secrets Manager secret), so it never enters
   engine state. Hypervibe creates the app login through the RDS Data API, the
