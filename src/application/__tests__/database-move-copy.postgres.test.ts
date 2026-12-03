@@ -247,11 +247,17 @@ describe('the generated job', () => {
     const side = { tables: 0, rows: '0', version: '160004', sequences: 0, largeObjects: 0 };
     const good: DatabaseMoveCopyResult = { ok: true, match: true, different: [], source: side, target: side };
     expect(databaseMoveCopyVerified(good)).toBe(true);
+    for (const field of ['source', 'target']) {
+      for (const invalid of [null, false, 0, '', []]) {
+        const fromLog = parseTransferResult('HV_TRANSFER_RESULT ' + JSON.stringify({ ...good, [field]: invalid }));
+        expect(databaseMoveCopyVerified(fromLog)).toBe(false);
+      }
+    }
     for (const bad of [undefined, { ...good, ok: false }, { ...good, match: false }, { ...good, different: ['sequences'] }, { ...good, different: undefined },
       { ...good, source: undefined }, { ...good, source: {}, target: {} }, { ...good, target: { ...side, rows: '1' } }, { ...good, target: { ...side, sequences: 1 } }, { ...good, target: { ...side, largeObjects: 1 } },
       { ...good, source: { ...side, sequences: undefined }, target: { ...side, sequences: undefined } }, { ...good, source: { ...side, rows: undefined }, target: { ...side, rows: undefined } },
-      { ...good, source: { ...side, tables: '0' as never }, target: { ...side, tables: '0' as never } }]) {
-      expect(databaseMoveCopyVerified(bad as DatabaseMoveCopyResult | undefined)).toBe(false);
+      { ...good, source: { ...side, tables: '0' }, target: { ...side, tables: '0' } }]) {
+      expect(databaseMoveCopyVerified(bad)).toBe(false);
     }
   });
 });

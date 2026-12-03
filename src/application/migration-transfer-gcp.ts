@@ -507,7 +507,7 @@ async function runTemporaryJob<T extends JobResult>(context: TransferContext, jo
     if (job.purpose === 'access' && (execution.succeededCount !== 1 || (execution.failedCount ?? 0) !== 0 || (execution.cancelledCount ?? 0) !== 0)) {
       throw new Error('The test job did not complete its single task successfully.');
     }
-    const result = await readResultLine(context, id, executionName, job.purpose === 'access');
+    const result = await readResultLine(context, id, executionName, job.purpose === 'access' ? 'probe' : 'transfer');
     outcome = result ? result as T : { ok: false, error: `The ${job.purpose} copy finished without a result. Check hv_logs for job ${id}.` } as T;
   } catch (error) {
     thrown = error ?? new Error('The copy failed.');
@@ -571,6 +571,10 @@ export async function scopedCloudRunName(context: TransferScope, name: unknown, 
   if (typeof name !== 'string') return false;
   const [, project, region, tail] = /^projects\/([^/]+)\/locations\/([^/]+)\/(.+)$/.exec(name) ?? [];
   if (!project || region !== context.region || !tail || !resource.test(tail)) return false;
+  return sameGcpProject(context, project);
+}
+
+export async function sameGcpProject(context: Pick<TransferScope, 'token' | 'gcpProjectId'>, project: string): Promise<boolean> {
   if (project === context.gcpProjectId) return true;
   if (!/^[0-9]+$/.test(project)) return false;
   const response = await readGcpProject(await context.token(), context.gcpProjectId);
@@ -612,14 +616,14 @@ async function ownedJob(context: TransferScope, resources: TransferResources): P
 }
 
 /** jobs.delete cancels its executions and returns a long-running operation. Fence the delete to the observed revision. */
-async function removeTransferLeftovers(context: TransferScope, resources: TransferResources, terminalJob?: NativeJob): Promise<boolean> {
+async function removeTransferLeftovers(context: TransferScope, resources: TransferResources, terminalJob?: NativeJob, requireRevisionDelete = false): Promise<boolean> {
   // Nothing is running that could still read them. Whether they are gone is part of every verdict below.
   await removeHandoffSecrets(context, resources);
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 2000));
       const job = await ownedJob(context, resources);
-      if (!job) return verifyTransferResourcesAbsent(context, resources);
+      if (!job) return !requireRevisionDelete && verifyTransferResourcesAbsent(context, resources);
       if (terminalJob && (job.etag !== terminalJob.etag || job.executionCount !== terminalJob.executionCount
           || job.latestCreatedExecution?.name !== terminalJob.latestCreatedExecution?.name || job.reconciling)) return false;
       const response = await cloudRunJobRequest(await context.token(), context, `/${resources.jobId}?etag=${encodeURIComponent(job.etag)}`, { method: 'DELETE' }).catch(() => undefined);
@@ -628,18 +632,18 @@ async function removeTransferLeftovers(context: TransferScope, resources: Transf
         if (deletion.error) return false;
         return verifyTransferResourcesAbsent(context, resources);
       }
-      if (response?.status === 404) return verifyTransferResourcesAbsent(context, resources);
+      if (response?.status === 404) return !requireRevisionDelete && verifyTransferResourcesAbsent(context, resources);
       if (response && response.status < 500 && ![409, 412, 429].includes(response.status)) return false;
       // A network failure can follow an accepted delete. Observe the precise
       // resource and test its revision again before any repeat request.
     }
-    return verifyTransferResourcesAbsent(context, resources);
+    return !requireRevisionDelete && verifyTransferResourcesAbsent(context, resources);
   } catch { return false; }
 }
 
 interface ExecutionInventoryEntry {
   name?: string; uid?: string; job?: string; completionTime?: string; runningCount?: number; reconciling?: boolean;
-  succeededCount?: number; failedCount?: number; cancelledCount?: number;
+  taskCount?: number; succeededCount?: number; failedCount?: number; cancelledCount?: number; retriedCount?: number;
 }
 
 function executionCompleted(execution: ExecutionInventoryEntry): boolean {
@@ -667,8 +671,11 @@ async function recoverUnsubmittedProbe(context: TransferScope, resources: Transf
   return removeTransferLeftovers(context, resources, job);
 }
 
-/** Explicit refresh only. Never terminate an unobserved or unfinished execution to recover a copy. */
-export async function recoverTerminalTransferResources(context: TransferScope, resources: TransferResources): Promise<boolean> {
+/**
+ * Never terminate an unobserved or unfinished execution to recover a copy.
+ * The optional result belongs to the observed job revision. Use it only if cleanup of that revision succeeds.
+ */
+export async function recoverTerminalTransferResources(context: TransferScope, resources: TransferResources, onResult?: (result: JobResult) => void): Promise<boolean> {
   if (!validTransferScope(context, resources) || !resources.ownershipToken) return false;
   const probe = resources.probe;
   if (resources.jobId.startsWith('hv-migrate-access-')) {
@@ -697,6 +704,7 @@ export async function recoverTerminalTransferResources(context: TransferScope, r
     const names = new Set<string>();
     const uids = new Set<string>();
     const tokens = new Set<string>();
+    let soleSuccessfulExecution: string | undefined;
     let token = '';
     for (let page = 0; page < 100; page++) {
       const query = new URLSearchParams({ pageSize: '100', showDeleted: 'true' });
@@ -712,10 +720,22 @@ export async function recoverTerminalTransferResources(context: TransferScope, r
             || names.has(execution.name) || uids.has(execution.uid) || !executionCompleted(execution)) return false;
         names.add(execution.name);
         uids.add(execution.uid);
+        if (job.executionCount === 1 && (execution.taskCount ?? 1) === 1 && execution.succeededCount === 1
+            && (execution.failedCount ?? 0) === 0 && (execution.cancelledCount ?? 0) === 0 && (execution.retriedCount ?? 0) === 0) {
+          soleSuccessfulExecution = execution.name;
+        }
       }
       if (inventory.nextPageToken === undefined || inventory.nextPageToken === '') {
         const latest = job.latestCreatedExecution.name;
         if (names.size !== job.executionCount || !(names.has(latest) || names.has(job.name + '/executions/' + latest))) return false;
+        if (onResult && soleSuccessfulExecution && resources.jobUid === job.uid && resources.jobId.startsWith('hv-migrate-database-')) {
+          const result = await readResultLine(context, resources.jobId, soleSuccessfulExecution, 'recovery').catch(() => undefined);
+          if (result?.ok === true) {
+            onResult({ ...result, ok: true });
+            // A later 404 alone cannot establish that this was still the final execution when the job disappeared.
+            return removeTransferLeftovers(context, resources, job, true);
+          }
+        }
         return removeTransferLeftovers(context, resources, job);
       }
       if (typeof inventory.nextPageToken !== 'string' || tokens.has(inventory.nextPageToken)) return false;
@@ -752,24 +772,27 @@ async function waitOperation(context: TransferScope, value: unknown, timeoutSeco
 }
 
 /** Reads the single result line the job printed; logs can lag the execution by a few seconds. */
-async function readResultLine(context: TransferContext, jobName: string, executionName: string, probe: boolean): Promise<Record<string, unknown> | undefined> {
+async function readResultLine(context: TransferScope, jobName: string, executionName: string, purpose: 'transfer' | 'probe' | 'recovery'): Promise<Record<string, unknown> | undefined> {
   const filter = [
     'resource.type="cloud_run_job"',
-    ...(probe ? [`logName="projects/${context.gcpProjectId}/logs/run.googleapis.com%2Fstdout"`] : []),
+    ...(purpose !== 'transfer' ? [`logName="projects/${context.gcpProjectId}/logs/run.googleapis.com%2Fstdout"`] : []),
     `resource.labels.job_name="${jobName}"`,
     `resource.labels.location="${context.region}"`,
     `labels."run.googleapis.com/execution_name"="${executionName.split('/').pop()}"`,
     `textPayload:"${RESULT_MARKER.trim()}"`,
   ].join(' AND ');
   for (let attempt = 0; attempt < 12; attempt++) {
-    const response = await listLogEntries(await context.token(), { resourceNames: [`projects/${context.gcpProjectId}`], filter, orderBy: 'timestamp desc', pageSize: 5 }, probe ? context.gcpProjectId : undefined);
+    const response = await listLogEntries(await context.token(), { resourceNames: [`projects/${context.gcpProjectId}`], filter, orderBy: 'timestamp desc', pageSize: 5 }, purpose === 'probe' ? context.gcpProjectId : undefined);
+    if (purpose === 'recovery' && !response.ok && response.status < 500 && ![408, 429].includes(response.status)) return undefined;
     if (response.ok) {
-      const entries = (await response.json() as { entries?: Array<{ textPayload?: string }> }).entries ?? [];
+      const body = await response.json() as { entries?: Array<{ textPayload?: string }>; nextPageToken?: string };
+      const entries = body.entries ?? [];
+      if (purpose === 'recovery' && (body.nextPageToken || entries.length > 1)) return undefined;
       const line = entries.map((entry) => entry.textPayload ?? '').find((text) => text.includes(RESULT_MARKER));
       if (line) {
         let parsed: Record<string, unknown>;
         try { parsed = JSON.parse(line.slice(line.indexOf(RESULT_MARKER) + RESULT_MARKER.length)); } catch { return undefined; }
-        if (probe) return line.startsWith(RESULT_MARKER) ? parsed : undefined;
+        if (purpose !== 'transfer') return line.startsWith(RESULT_MARKER) ? parsed : undefined;
         return parsed;
       }
     }

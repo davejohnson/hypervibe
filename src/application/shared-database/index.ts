@@ -388,7 +388,11 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
   const moveContext = (): MoveStepContext => ({ copyLease: request.copyLease, cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },
     runningSecretVersions: request.runningSecretVersions ?? (async () => ({ blocked: 'No workloads to check.' })), metadata, record: request.record ?? (() => {}) });
   const onShared = gcpDatabaseOnSharedServer(request.binding);
-  if (metadata.step === 'switch') return settled(() => (onShared ? applySwitch(moveContext()) : applySwitchToShared({ ...moveContext(), ownPause: request.ownDatabasePause })));
+  if (metadata.step === 'switch') {
+    if (metadata.pauseOnCopyFailure !== true) return { success: false, status: 'blocked',
+      message: 'This saved plan predates a change to database moves. The app now stays paused if a submitted copy fails. Run hv_plan again to review and confirm the move.' };
+    return settled(() => (onShared ? applySwitch(moveContext()) : applySwitchToShared({ ...moveContext(), ownPause: request.ownDatabasePause })));
+  }
   if (record && !onShared && record.movedFrom === undefined) {
     // An environment with a server of its own: the only steps for it here make its database on the shared server, noted beside its own record.
     if (!['server', 'allocate'].includes(metadata.step) || metadata.ownInstance !== record.instanceName) {

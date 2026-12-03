@@ -2,7 +2,7 @@ import { cloudRunJobRequest } from '../../adapters/providers/gcp/gcp-cloud-run.c
 import { sqlAdmin } from '../../adapters/providers/gcp/gcp-data.client.js';
 import { readSecretVersionValue } from '../../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { setCloudSqlLoginPassword, withCloudSqlSession } from '../infrastructure-engine-database.js';
-import { recoverTerminalTransferResources, runTransferJob, scopedCloudRunName, type TransferResources } from '../migration-transfer-gcp.js';
+import { recoverTerminalTransferResources, runTransferJob, sameGcpProject, scopedCloudRunName, type TransferResources } from '../migration-transfer-gcp.js';
 import { observeRecordedSecret } from '../gcp-secret-recorded.js';
 import { recordSecretVersionMetadata, writeSecretVersion } from '../infrastructure-engine.js';
 import { SERVER_BUSY } from './administrator.js';
@@ -81,6 +81,12 @@ export function googleSharedDatabaseCloud(access: { token: string; operatorToken
     async earlierCopyJobs(gcpProjectId, source, target) {
       if (!access.jobs) return undefined;
       const scope = { gcpProjectId, region: access.jobs.region };
+      const context = { ...scope, token: async () => token };
+      const ownsRef = async (seen: string | undefined, id: string) => {
+        if (seen === id) return true;
+        const ref = /^projects\/([^/]+)\/secrets\/([^/]+)$/.exec(seen ?? '');
+        return !!ref && ref[2] === id && sameGcpProject(context, ref[1]!);
+      };
       const found: TransferResources[] = [];
       const pages = new Set<string>();
       let pageToken = '';
@@ -106,12 +112,11 @@ export function googleSharedDatabaseCloud(access: { token: string; operatorToken
           const destination = ref('DATABASE_URL');
           if (!destination?.secret) return undefined;
           if (destination.secret.split('/').pop() !== target.secretId) continue;
-          const ownsRef = (seen: string | undefined, id: string) => seen === id || seen === `projects/${gcpProjectId}/secrets/${id}`;
           const mounts = task?.volumes?.flatMap(volume => volume.cloudSqlInstance?.instances ?? []);
           const ownershipToken = job.labels?.['hv-transfer'];
-          if (!await scopedCloudRunName({ ...scope, token: async () => token }, job.name, new RegExp(`^jobs/${jobId}$`))
+          if (!await scopedCloudRunName(context, job.name, new RegExp(`^jobs/${jobId}$`))
             || !/^[1-9][0-9]*$/.test(ref('SOURCE_DATABASE_URL')?.version ?? '') || mounts?.length !== 2
-            || !ownsRef(destination.secret, target.secretId) || destination.version !== target.version || !ownsRef(ref('SOURCE_DATABASE_URL')?.secret, source.secretId)
+            || !await ownsRef(destination.secret, target.secretId) || destination.version !== target.version || !await ownsRef(ref('SOURCE_DATABASE_URL')?.secret, source.secretId)
             || !mounts.includes(source.connectionName) || !mounts.includes(target.connectionName) || !job.uid
             || task?.serviceAccount !== access.jobs.runtimeServiceAccountEmail || !job.creator || job.creator !== access.credentials().client_email
             || job.labels?.['managed-by'] !== 'hypervibe' || job.labels['hv-temporary'] !== 'true'
@@ -126,13 +131,13 @@ export function googleSharedDatabaseCloud(access: { token: string; operatorToken
       return undefined;
     },
 
-    async recoverCopyJob(gcpProjectId, previous) {
-      return !!access.jobs && recoverTerminalTransferResources({ token: async () => token, gcpProjectId, ...access.jobs }, previous);
+    async recoverCopyJob(gcpProjectId, previous, onResult) {
+      return !!access.jobs && recoverTerminalTransferResources({ token: async () => token, gcpProjectId, ...access.jobs }, previous, onResult);
     },
 
     async runCopyJob(gcpProjectId, job, recordTransferResources) {
       if (!access.jobs) return undefined;
-      return runTransferJob<{ ok: boolean }>({ token: async () => token, gcpProjectId, ...access.jobs, recordTransferResources }, job) as Promise<Record<string, unknown>>;
+      return runTransferJob({ token: async () => token, gcpProjectId, ...access.jobs, recordTransferResources }, job);
     },
   };
 }

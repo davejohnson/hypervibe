@@ -373,8 +373,17 @@ export interface DatabaseMoveCopyResult {
   dumpBytes?: number;
 }
 
+export interface VerifiedDatabaseMoveCopyResult {
+  ok: true;
+  match: true;
+  different: [];
+  source: MoveSideCounts;
+  target: MoveSideCounts;
+}
+
+const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const whole = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
-const complete = (side: Partial<MoveSideCounts> | undefined): side is MoveSideCounts => side !== undefined && whole(side.tables) && typeof side.rows === 'string' && /^[0-9]+$/.test(side.rows)
+const complete = (side: unknown): side is MoveSideCounts => record(side) && whole(side.tables) && typeof side.rows === 'string' && /^[0-9]+$/.test(side.rows)
   && typeof side.version === 'string' && /^[0-9]+$/.test(side.version) && whole(side.sequences) && whole(side.largeObjects);
 
 /**
@@ -382,8 +391,8 @@ const complete = (side: Partial<MoveSideCounts> | undefined): side is MoveSideCo
  * whose every count is present on both sides and equal. Anything missing is
  * never read as "the same".
  */
-export function databaseMoveCopyVerified(result: DatabaseMoveCopyResult | undefined): boolean {
-  if (!result || result.ok !== true || result.match !== true || !Array.isArray(result.different) || result.different.length !== 0) return false;
+export function databaseMoveCopyVerified(result: unknown): result is VerifiedDatabaseMoveCopyResult {
+  if (!record(result) || result.ok !== true || result.match !== true || !Array.isArray(result.different) || result.different.length !== 0) return false;
   const { source, target } = result;
   return complete(source) && complete(target) && source.tables === target.tables && source.rows === target.rows && source.sequences === target.sequences && source.largeObjects === target.largeObjects;
 }
