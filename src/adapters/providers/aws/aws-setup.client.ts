@@ -5,7 +5,8 @@ import {
   ListAccessKeysCommand, ListOpenIDConnectProvidersCommand, ListPolicyVersionsCommand, NoSuchEntityException, PutUserPolicyCommand, UpdateAssumeRolePolicyCommand,
 } from '@aws-sdk/client-iam';
 import type { AwsSignInSession } from './aws-signin.client.js';
-import { AWS_WEB_INFRASTRUCTURE_ROLE } from './tofu/aws-engine.config.js';
+import { readRolePolicies, sameDocument, tagged } from './aws-setup-iam-reads.js';
+import { AWS_WEB_INFRASTRUCTURE_ROLE, awsWebInfrastructureRoleArn } from './tofu/aws-engine.config.js';
 
 /**
  * One-time AWS setup, mirroring GCP: the person signs in once (any admin,
@@ -198,6 +199,8 @@ export interface AwsSetupPlan {
   region: string;
   signedInAs: string;
   deployRole: string;
+  /** AWS's immutable ID of the existing ECS role the owner reviewed. */
+  webInfrastructureRoleId?: string;
   repository?: string;
   /** GitHub owners whose Actions may deploy; every repository of an owner is covered. */
   githubOwners: string[];
@@ -253,12 +256,43 @@ async function reviewDeployPolicy(iam: IAMClient, account: string, wantsSpend = 
   return { spendWarnings, customDomains, matches: current === undefined ? undefined : iamDocumentMatches(current, deployPolicyDocument(account, spendWarnings, customDomains)) };
 }
 
-/** Whether the web infrastructure role exists with AWS's policy attached (undefined: it does not exist). */
-async function webInfrastructureRoleReady(iam: IAMClient): Promise<boolean | undefined> {
-  let trust: string | undefined;
-  if (!(await exists(async () => { trust = (await iam.send(new GetRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE }))).Role?.AssumeRolePolicyDocument; }))) return undefined;
-  const attached = (await iam.send(new ListAttachedRolePoliciesCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE }))).AttachedPolicies ?? [];
-  return iamDocumentMatches(trust ?? '{}', WEB_INFRASTRUCTURE_TRUST) && attached.some((policy) => policy.PolicyArn === WEB_INFRASTRUCTURE_POLICY);
+export class AwsSetupRoleReviewError extends Error {}
+
+/** A missing AWS-managed attachment can be repaired. Custom access belongs to the account owner. */
+async function inspectWebRole(iam: IAMClient, account: string): Promise<{ state: 'create' | 'update' | 'ok'; roleId?: string }> {
+  const name = AWS_WEB_INFRASTRUCTURE_ROLE;
+  const incomplete = () => new AwsSetupRoleReviewError(`Hypervibe could not verify the identity and permissions of IAM role ${name} in account ${account}. Check that setup can read the role and all its policies, then run setup again.`);
+  const review = (reason: string) => new AwsSetupRoleReviewError(`Review IAM role ${name} in account ${account} before running setup again. ${reason}`);
+  const readIdentity = async () => {
+    let role;
+    try { role = (await iam.send(new GetRoleCommand({ RoleName: name }))).Role; } catch (error) {
+      if (error instanceof NoSuchEntityException) return undefined;
+      throw incomplete();
+    }
+    if (!role?.Arn || !role.RoleId || !role.Path || !role.RoleName || !role.AssumeRolePolicyDocument) throw incomplete();
+    const arn = awsWebInfrastructureRoleArn(account);
+    if (role.Arn !== arn || role.Path !== AWS_PATH || role.RoleName !== name) throw review(`Setup requires the role at ${arn}.`);
+    if (!tagged(role.Tags)) throw review('This role does not carry the managed-by=hypervibe ownership tag.');
+    if (role.PermissionsBoundary !== undefined) {
+      if (!role.PermissionsBoundary?.PermissionsBoundaryArn) throw incomplete();
+      throw review(`It has a permissions boundary (${role.PermissionsBoundary.PermissionsBoundaryArn}) that setup did not install.`);
+    }
+    let matchesTrust;
+    try { matchesTrust = sameDocument(role.AssumeRolePolicyDocument, WEB_INFRASTRUCTURE_TRUST); } catch { throw incomplete(); }
+    if (!matchesTrust) throw review('Its trust policy differs from the one that gives Amazon ECS access.');
+    return role.RoleId;
+  };
+  const roleId = await readIdentity();
+  if (!roleId) return { state: 'create' };
+  let policies;
+  try { policies = await readRolePolicies(iam, name); } catch { throw incomplete(); }
+  if (!policies.inline.every(name => typeof name === 'string' && name.length > 0)) throw incomplete();
+  // IAM lists policies by name. A replacement cannot inherit approval for the role that was read.
+  if (await readIdentity() !== roleId) throw review('The role changed while Hypervibe was reading its policies.');
+  const extra = policies.attached.filter(policy => policy !== WEB_INFRASTRUCTURE_POLICY);
+  if (extra.length) throw review(`It has other attached policies (${extra.join(', ')}).`);
+  if (policies.inline.length) throw review(`It has inline policies (${policies.inline.join(', ')}).`);
+  return { state: policies.attached.includes(WEB_INFRASTRUCTURE_POLICY) ? 'ok' : 'update', roleId };
 }
 
 /**
@@ -291,9 +325,10 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update', change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access)${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
   const { matches: deploy, spendWarnings, customDomains } = await reviewDeployPolicy(iam, account, params.spendWarnings, params.customDomains);
   changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions in this account and ACM certificates and their tags in us-east-1" : ""}` });
-  const webRole = await webInfrastructureRoleReady(iam);
-  changes.push({ id: 'web-infrastructure-role', state: webRole === undefined ? 'create' : webRole ? 'ok' : 'update',
-    change: `Role ${AWS_WEB_INFRASTRUCTURE_ROLE}: lets Amazon ECS (and nothing else) manage the load balancer, HTTPS certificate and scaling of your web services` });
+  const webRole = await inspectWebRole(iam, account);
+  changes.push({ id: 'web-infrastructure-role', state: webRole.state,
+    change: webRole.state === 'update' ? `Attach AWS's AmazonECSInfrastructureRoleforExpressGatewayServices policy to ${AWS_WEB_INFRASTRUCTURE_ROLE} so ECS can manage web services.`
+      : `Role ${AWS_WEB_INFRASTRUCTURE_ROLE}: lets Amazon ECS (and nothing else) manage the load balancer, HTTPS certificate and scaling of your web services` });
   if (params.repository) {
     const providers = await iam.send(new ListOpenIDConnectProvidersCommand({}));
     const hasGithub = (providers.OpenIDConnectProviderList ?? []).some((entry) => entry.Arn?.endsWith(`oidc-provider/${GITHUB_OIDC_HOST}`));
@@ -321,7 +356,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
   return {
     accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
-    changes, ready: changes.every((change) => change.state === 'ok'),
+    ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }
 
@@ -367,15 +402,24 @@ export async function applyAwsSetup(session: AwsSignInSession, plan: AwsSetupPla
   const iam = iamClient(session);
   const account = plan.accountId;
   const tags = [{ Key: 'managed-by', Value: 'hypervibe' }];
+  if (session.accountId !== account) throw new AwsSetupRoleReviewError('The AWS sign-in is for a different account than the reviewed setup. Run setup again.');
+  let webRole = await inspectWebRole(iam, account);
+  const reviewed = plan.changes.find(change => change.id === 'web-infrastructure-role');
+  if (!reviewed || (reviewed.state !== 'create' && (!plan.webInfrastructureRoleId || webRole.roleId !== plan.webInfrastructureRoleId))
+    || (webRole.state !== 'ok' && webRole.state !== reviewed.state)) {
+    throw new AwsSetupRoleReviewError(`IAM role ${AWS_WEB_INFRASTRUCTURE_ROLE} changed since setup was reviewed. Run setup again to review its current permissions.`);
+  }
+  if (webRole.state === 'create') {
+    const created = await iam.send(new CreateRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, Path: AWS_PATH, AssumeRolePolicyDocument: JSON.stringify(WEB_INFRASTRUCTURE_TRUST), Tags: tags,
+      Description: 'Hypervibe: Amazon ECS manages web service load balancers, certificates and scaling with this role' }));
+    webRole = await inspectWebRole(iam, account);
+    if (!created.Role?.RoleId || webRole.roleId !== created.Role.RoleId) {
+      throw new AwsSetupRoleReviewError(`AWS has not confirmed the identity of the new IAM role ${AWS_WEB_INFRASTRUCTURE_ROLE}. Run setup again before attaching its policy.`);
+    }
+  }
+  if (webRole.state === 'update') await iam.send(new AttachRolePolicyCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, PolicyArn: WEB_INFRASTRUCTURE_POLICY }));
   await putPolicy(iam, account, BOUNDARY, appBoundaryDocument(plan.runtimeObservation), 'Hypervibe: the most any app role may do');
   const deployArn = await putPolicy(iam, account, DEPLOY_POLICY, deployPolicyDocument(account, plan.spendWarnings, plan.customDomains), 'Hypervibe: deploy and run apps');
-  if (await exists(() => iam.send(new GetRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE })))) {
-    await iam.send(new UpdateAssumeRolePolicyCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, PolicyDocument: JSON.stringify(WEB_INFRASTRUCTURE_TRUST) }));
-  } else {
-    await iam.send(new CreateRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, Path: AWS_PATH, AssumeRolePolicyDocument: JSON.stringify(WEB_INFRASTRUCTURE_TRUST), Tags: tags,
-      Description: 'Hypervibe: Amazon ECS manages web service load balancers, certificates and scaling with this role' }));
-  }
-  await iam.send(new AttachRolePolicyCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, PolicyArn: WEB_INFRASTRUCTURE_POLICY }));
   if (plan.changes.some((change) => change.id === 'github-oidc' && change.state === 'create')) {
     // IAM no longer checks the thumbprint for GitHub's issuer; one value is still required.
     await iam.send(new CreateOpenIDConnectProviderCommand({ Url: `https://${GITHUB_OIDC_HOST}`, ClientIDList: ['sts.amazonaws.com'], ThumbprintList: ['6938fd4d98bab03faadb97b34396831e3780aea1'], Tags: tags }));

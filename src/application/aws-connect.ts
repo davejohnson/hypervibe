@@ -10,7 +10,7 @@ import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAws, type AwsSignInSession } from './aws-sign-in.js';
 import { reviewChatSetup } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
-import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
+import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, AwsSetupRoleReviewError, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
 
 /** Closest AWS region to the app's other environments; us-east-1 otherwise (newest services launch there first). */
@@ -30,6 +30,11 @@ export type AwsConnectResult =
   | { status: 'failed'; message: string }
   | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
+
+function roleReviewFailure(error: unknown): { status: 'failed'; message: string } {
+  if (error instanceof AwsSetupRoleReviewError) return { status: 'failed', message: error.message };
+  throw error;
+}
 
 /**
  * One-time AWS setup for a project: sign in once, preview the exact access
@@ -81,7 +86,8 @@ export async function connectAws(params: {
   });
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
-  const plan = await planFor(signedIn.session);
+  const plan = await planFor(signedIn.session).catch(roleReviewFailure);
+  if ('status' in plan) return plan;
   const approval = reviewChatSetup(params.project, 'aws', plan, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
   if (approval.approved) return finishSetup(params.project, signedIn.session, plan, repo);
   return {
@@ -138,7 +144,8 @@ async function finishSetup(project: Project, session: AwsSignInSession, plan: Aw
   const stored = new ConnectionRepository().findAllByProvider('aws').map((connection) => {
     try { return AwsEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)); } catch { return undefined; }
   }).find((credentials): credentials is AwsEngineCredentials => credentials?.accountId === plan.accountId);
-  const applied = await applyAwsSetup(session, plan, { hasStoredKey: Boolean(stored) });
+  const applied = await applyAwsSetup(session, plan, { hasStoredKey: Boolean(stored) }).catch(roleReviewFailure);
+  if ('status' in applied) return applied;
   const key = applied.key ?? (stored ? { accessKeyId: stored.accessKeyId, secretAccessKey: stored.secretAccessKey } : undefined);
   if (!key) return { status: 'failed', message: 'Hypervibe could not create or find its AWS access key.' };
   const scope = awsConnectionScope(project, repo);

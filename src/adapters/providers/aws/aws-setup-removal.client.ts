@@ -1,10 +1,11 @@
 import {
   DeleteAccessKeyCommand, DeleteOpenIDConnectProviderCommand, DeletePolicyCommand, DeletePolicyVersionCommand, DeleteRoleCommand, DeleteUserCommand, DeleteUserPolicyCommand,
-  DetachRolePolicyCommand, GetLoginProfileCommand, GetOpenIDConnectProviderCommand, GetPolicyCommand, GetRoleCommand, GetUserCommand, IAMClient, ListAccessKeysCommand, ListAttachedRolePoliciesCommand,
+  DetachRolePolicyCommand, GetLoginProfileCommand, GetOpenIDConnectProviderCommand, GetPolicyCommand, GetRoleCommand, GetUserCommand, IAMClient, ListAccessKeysCommand,
   ListAttachedUserPoliciesCommand, ListEntitiesForPolicyCommand, ListGroupsForUserCommand, ListInstanceProfilesForRoleCommand, ListMFADevicesCommand, ListOpenIDConnectProvidersCommand,
-  ListPolicyVersionsCommand, ListRolePoliciesCommand, ListRolesCommand, ListServiceSpecificCredentialsCommand, ListSigningCertificatesCommand, ListSSHPublicKeysCommand, ListUserPoliciesCommand, NoSuchEntityException,
+  ListPolicyVersionsCommand, ListRolesCommand, ListServiceSpecificCredentialsCommand, ListSigningCertificatesCommand, ListSSHPublicKeysCommand, ListUserPoliciesCommand, NoSuchEntityException,
 } from '@aws-sdk/client-iam';
 import { DescribeDBClusterSnapshotsCommand, DescribeDBClustersCommand, RDSClient } from '@aws-sdk/client-rds';
+import { decoded, pages, readRolePolicies, sameDocument, strings, tagged, Unreadable, type AwsSender } from './aws-setup-iam-reads.js';
 import type { AwsSignInSession } from './aws-signin.client.js';
 import {
   ACCOUNT_DEPLOY_ROLE, AWS_APP_ROLE_PATH, AWS_PATH, BOUNDARY, DEPLOY_POLICY, GITHUB_OIDC_HOST, LOCAL_USER, LOCAL_USER_POLICY, WEB_INFRASTRUCTURE_POLICY, WEB_INFRASTRUCTURE_TRUST,
@@ -21,7 +22,7 @@ import { AWS_WEB_INFRASTRUCTURE_ROLE } from './tofu/aws-engine.config.js';
  * reading unknown. A name is only where to look; each thing must also match what
  * setup made (path, tag, trust, policies) before it is offered for deletion.
  */
-export interface AwsSender { send(command: any): Promise<any> }
+export type { AwsSender } from './aws-setup-iam-reads.js';
 export interface AwsRemovalClients { iam: AwsSender; rds(region: string): AwsSender }
 
 export interface AwsSetupItem {
@@ -44,43 +45,6 @@ const IAM_CONSOLE = 'https://console.aws.amazon.com/iam/home#';
 const isMissing = (error: unknown) => error instanceof NoSuchEntityException || (error instanceof Error && (error.name === 'NoSuchEntityException' || error.name === 'NoSuchEntity'));
 const errorName = (error: unknown) => error instanceof Error && /^[A-Za-z]{1,60}$/.test(error.name) ? error.name : 'error';
 const few = (names: string[]) => `${names.slice(0, 10).join(', ')}${names.length > 10 ? ` and ${names.length - 10} more` : ''}`;
-const tagged = (tags: unknown) => Array.isArray(tags) && tags.some((tag) => tag?.Key === 'managed-by' && tag?.Value === 'hypervibe');
-class Unreadable extends Error { override name = 'UnreadableAnswer'; }
-const strings = (values: unknown[], key: string): string[] => values.map((value) => {
-  const name = (value as Record<string, unknown> | undefined)?.[key];
-  if (typeof name !== 'string' || !name) throw new Unreadable();
-  return name;
-});
-
-/** AWS may return a one-entry list as a bare value and reorder keys; neither is a difference. */
-function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    const entries = value.map(canonical);
-    return entries.length === 1 ? entries[0] : entries.every((entry) => typeof entry === 'string') ? [...entries as string[]].sort() : entries;
-  }
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1).map(([key, entry]) => [key, canonical(entry)]));
-  return value;
-}
-const decoded = (document: unknown): unknown => { if (typeof document !== 'string') throw new Unreadable(); return JSON.parse(decodeURIComponent(document)); };
-const sameDocument = (document: unknown, expected: unknown) => JSON.stringify(canonical(decoded(document))) === JSON.stringify(canonical(expected));
-
-/** Every page of a list. A list that says more exists without saying where, or is not a list, is unreadable. */
-async function pages(client: AwsSender, command: (marker?: string) => object, pick: (page: any) => unknown): Promise<unknown[]> {
-  const all: unknown[] = [];
-  let marker: string | undefined;
-  for (let page = 0; page < 200; page++) {
-    const answer = await client.send(command(marker));
-    const entries = pick(answer);
-    if (!Array.isArray(entries)) throw new Unreadable();
-    all.push(...entries);
-    // IAM says IsTruncated; RDS only returns a Marker while more exists.
-    const more = typeof answer.IsTruncated === 'boolean' ? answer.IsTruncated : Boolean(answer.Marker);
-    if (!more) return all;
-    if (typeof answer.Marker !== 'string' || !answer.Marker) throw new Unreadable();
-    marker = answer.Marker;
-  }
-  throw new Unreadable();
-}
 async function orAbsent<T>(read: () => Promise<T>): Promise<T | undefined> {
   try { return await read(); } catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
@@ -96,8 +60,7 @@ async function readRole(iam: AwsSender, name: string) {
   const role = await one(iam, new GetRoleCommand({ RoleName: name }), 'Role');
   if (!role) return undefined;
   if (role.RoleName !== name || typeof role.Path !== 'string') throw new Unreadable();
-  const attached = strings(await pages(iam, (Marker) => new ListAttachedRolePoliciesCommand({ RoleName: name, Marker }), (page) => page.AttachedPolicies), 'PolicyArn');
-  const inline = await pages(iam, (Marker) => new ListRolePoliciesCommand({ RoleName: name, Marker }), (page) => page.PolicyNames);
+  const { attached, inline } = await readRolePolicies(iam, name);
   // AWS refuses to delete a role that is still in an instance profile.
   const profiles = await pages(iam, (Marker) => new ListInstanceProfilesForRoleCommand({ RoleName: name, Marker }), (page) => page.InstanceProfiles);
   return { role, attached, inline, profiles };
