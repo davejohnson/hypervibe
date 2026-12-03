@@ -33,10 +33,6 @@ import type {
   ProviderEnvironmentVariablesRequest,
   ProviderEnvironmentVariablesResult,
 } from '../../../domain/ports/provider-env-vars.port.js';
-import type {
-  DeploySourceCredentialProjection,
-  IDeploySourceCredentialAdapter,
-} from '../../../domain/ports/deploy-source.port.js';
 import { resourceName } from '../../../domain/services/resource-names.js';
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
@@ -381,8 +377,7 @@ export class CloudRunAdapter implements
   IWorkloadMaintenanceAdapter,
   IProviderRuntimeLogsAdapter,
   IProviderDeploymentsAdapter,
-  IProviderEnvironmentVariablesAdapter,
-  IDeploySourceCredentialAdapter {
+  IProviderEnvironmentVariablesAdapter {
   readonly name = 'cloudrun';
   readonly registryCredentialLifecycle = createCloudRunRegistryCredentialLifecycle(async (environment, service) => {
     if (!this.credentials) throw new Error();
@@ -410,18 +405,6 @@ export class CloudRunAdapter implements
     credentialValueEvidence: 'readback',
     supportsDeferredCronActivation: false,
     supportsMaintenance: false,
-  };
-
-  readonly deploySourceCredentialProjection: DeploySourceCredentialProjection = {
-    connectionProvider: 'github',
-    projectEnvironmentVariables: ({ credentials }): Record<string, string> => {
-      const apiToken = typeof credentials === 'object'
-        && credentials !== null
-        && typeof (credentials as Record<string, unknown>).apiToken === 'string'
-        ? (credentials as Record<string, string>).apiToken
-        : undefined;
-      return apiToken ? { HYPERVIBE_GITHUB_TOKEN: apiToken } : {};
-    },
   };
 
   private credentials: ConnectedCloudRunCredentials | null = null;
