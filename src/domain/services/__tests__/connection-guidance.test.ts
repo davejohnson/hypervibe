@@ -16,7 +16,16 @@ describe('connection guidance', () => {
 
   it('separates SendGrid setup access from the delegated application sending key', () => {
     const guidance = getConnectionGuidance('sendgrid')!;
-    expect(guidance.credentialExample).toContain('.env#HYPERVIBE_SENDGRID_API_KEY');
+    // The management key is pasted on Hypervibe's local page, not kept in the app's .env.
+    expect(guidance.credentialExample).toBe('hv_connections provider="sendgrid" action="connect"');
+    expect(getConnectionGuidance('railway')!.credentialExample).toBe('hv_connections provider="railway" action="connect"');
+    expect(connectionSetupDetails('cloudflare', { scope: 'example.com', requiredCredentialKeys: ['apiToken'] }).credentialExample)
+      .toBe('hv_connections provider="cloudflare" scope="example.com" action="connect"');
+    for (const provider of ['sendgrid', 'railway']) {
+      expect(getConnectionGuidance(provider)!.credentialExample).not.toContain('dotenv:');
+      // A key already kept in a private file still has a documented reference.
+      expect(getConnectionGuidance(provider)!.notes!.join(' ')).toContain('credentialsRef=');
+    }
     expect(guidance.permissions.join(' ')).not.toContain('mail.send');
     expect(guidance.notes?.join(' ')).toContain('SENDGRID_API_KEY');
     expect(guidance.notes?.join(' ')).toContain('mail.send');
@@ -182,7 +191,7 @@ describe('connection guidance', () => {
     expect(new URL(keyUrl).searchParams.get('description')).toBe('livetrainer: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
     expect(both.setupUrls).toEqual([`Create the Railway image key: ${keyUrl}`]);
     expect(both.notes!.at(-1)).toContain('Railway also needs one pasted key to pull the app\'s private image');
-    expect(both.notes!.at(-1)).toContain('hv_connections provider="github" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"');
+    expect(both.notes!.at(-1)).toContain('hv_connections provider="github" action="connect" role="packageReadToken"');
     expect(JSON.stringify(both)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo/);
   });
 
@@ -193,10 +202,10 @@ describe('connection guidance', () => {
     });
 
     expect(signIn.credentialExample).toBe(
-      'hv_connections project="livetrainer" provider="github" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"'
+      'hv_connections project="livetrainer" provider="github" action="connect" role="packageReadToken"'
     );
     expect(savedForRepository.credentialExample).toBe(
-      'hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"'
+      'hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" action="connect" role="packageReadToken"'
     );
     expect(signIn.recommendedSetupUrl).toBe(signIn.roles![0]!.creationUrl);
     expect(new URL(signIn.recommendedSetupUrl!).searchParams.get('scopes')).toBe('read:packages');

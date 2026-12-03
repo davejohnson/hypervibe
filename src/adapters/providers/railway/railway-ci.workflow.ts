@@ -28,7 +28,7 @@ export function diagnoseRailwayWorkflowLog(text: string): CiWorkflowDiagnostic[]
       evidence: 'docker buildx imagetools inspect returned 403 Forbidden for the GHCR image.',
       next: [
         `Railway pulls the image with the one pasted GitHub key (read:packages). Create a new one at ${GITHUB_PACKAGE_KEY_URL} with the same GitHub account that is signed in to Hypervibe.`,
-        'Add it with hv_connections provider="github" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN" (include scope="owner/repository" if a key was saved for this repository), then run hv_plan and hv_apply to send it to the workflow.',
+        'Paste it on the local page that hv_connections provider="github" action="connect" role="packageReadToken" opens (include scope="owner/repository" if a key was saved for this repository), then run hv_plan and hv_apply to send it to the workflow.',
         'Re-run the workflow with hv_ci_trigger, then inspect logs with hv_ci_status include=["logs"].',
       ],
     });
