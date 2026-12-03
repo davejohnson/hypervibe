@@ -132,6 +132,26 @@ describe('Railway datastore disk teardown', () => {
       expect(f.volumes.has(f.unrelated.id)).toBe(true);
     });
 
+  it.each(['postgres', 'redis'] as const)('retains the %s binding without a recorded disk id on both sides of service deletion', async type => {
+    const f = await fixture(type);
+    delete f.component.bindings.volumeId;
+    f.component.bindings.volumeTarget = {
+      projectId, environmentId: stagingId, serviceId: f.service.serviceId, mountPath: f.mountPath,
+    };
+    f.addVolume('another-service', productionId, f.mountPath, { volume: { id: f.volume.id, projectId } });
+    f.service.source = { image: type === 'postgres' ? 'postgres:17' : 'redis:7' };
+    for (const retainedCleanup of [false, true]) {
+      f.component.bindings.retainedCleanup = retainedCleanup;
+      if (retainedCleanup) delete f.component.bindings.volumeTarget;
+      for (const absent of [false, true]) {
+        f.service.deletedAt = absent ? '2026-09-12T00:00:00Z' : null;
+        f.volume.instance.serviceId = absent ? null : f.service.serviceId;
+        expect((await f.datastore.destroy(f.component)).success).toBe(false);
+        expect(f.mutations).toEqual([]);
+      }
+    }
+  });
+
   it('keeps standalone volume deletion attachment-specific', async () => {
     const f = await fixture();
     f.volume.instance.serviceId = null;

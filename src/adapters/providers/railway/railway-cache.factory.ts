@@ -16,7 +16,7 @@ import type {
 } from '../../../domain/ports/cache.port.js';
 import type {
   RailwayProjectDetails,
-  RailwayVolumeResolution,
+  RailwayAdapter,
   RailwayVolumeTarget,
 } from './railway.adapter.js';
 
@@ -31,15 +31,7 @@ interface RailwayCacheOps {
     };
   }>;
   deleteService?(serviceId: string, target: HostingServiceDeleteScope, options: HostingServiceDeleteOptions): Promise<{ success: boolean; error?: string }>;
-  resolveServiceVolume?(
-    target: RailwayVolumeTarget,
-    expectedVolumeId?: string
-  ): Promise<RailwayVolumeResolution>;
-  datastoreVolumeCleanup?: Pick<RailwayCacheOps, 'resolveServiceVolume' | 'deleteVolume'>;
-  deleteVolume?(
-    volumeId: string,
-    target: RailwayVolumeTarget
-  ): Promise<{ success: boolean; error?: string; alreadyAbsent?: boolean }>;
+  datastoreVolumeCleanup?: RailwayAdapter['datastoreVolumeCleanup'];
   getProjectDetails?(projectId: string): Promise<RailwayProjectDetails | null>;
 }
 
@@ -431,12 +423,18 @@ export function createRailwayCacheAdapter(params: {
           error: volumeTargetResult.error,
         };
       }
-      // Detached retries require an id from the durable binding, never one discovered by mount.
-      const volumeCleanup = recordedVolumeId && railway.datastoreVolumeCleanup ? railway.datastoreVolumeCleanup : railway;
+      const volumeCleanup = railway.datastoreVolumeCleanup;
       let volumeId = recordedVolumeId;
       const volumeTarget = volumeTargetResult.target;
       if (volumeTarget) {
-        if (typeof volumeCleanup.resolveServiceVolume !== 'function') {
+        if (!recordedVolumeId) {
+          return {
+            success: false,
+            message: 'Railway datastore cleanup requires the original disk ID.',
+            error: 'The saved volume target has no disk ID. Cleanup stopped before any deletion.',
+          };
+        }
+        if (!volumeCleanup) {
           return {
             success: false,
             message: `Refusing to destroy Railway Redis component ${component.externalId}`,
@@ -451,15 +449,9 @@ export function createRailwayCacheAdapter(params: {
             error: `Railway volume identity is unknown: ${resolved.error}`,
           };
         }
-        volumeId = resolved.state === 'present' ? resolved.volumeId : undefined;
+        volumeId = resolved.state === 'present' ? recordedVolumeId : undefined;
       }
-      if (volumeId && (!volumeTarget || typeof volumeCleanup.deleteVolume !== 'function')) {
-        return {
-          success: false,
-          message: `Refusing to destroy Railway Redis component ${component.externalId}`,
-          error: `Railway volume ${volumeId} cannot be safely deleted because scoped volume cleanup is unavailable.`,
-        };
-      }
+
       const boundEnvironmentId = boundEnvironment
         ? (boundEnvironment.platformBindings as Record<string, unknown>).environmentId
         : undefined;
@@ -485,8 +477,8 @@ export function createRailwayCacheAdapter(params: {
           error: deletedService.error,
         };
       }
-      if (volumeId && volumeTarget) {
-        const deletedVolume = await volumeCleanup.deleteVolume!(volumeId, volumeTarget);
+      if (volumeId && volumeTarget && volumeCleanup) {
+        const deletedVolume = await volumeCleanup.deleteVolume(volumeId, volumeTarget);
         if (!deletedVolume.success) {
           return {
             success: false,

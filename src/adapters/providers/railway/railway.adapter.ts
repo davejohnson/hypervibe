@@ -1828,7 +1828,7 @@ export class RailwayAdapter implements
 
   /** Only a bound datastore disk can be followed through service deletion. */
   readonly datastoreVolumeCleanup = {
-    resolveServiceVolume: (target: RailwayVolumeTarget, volumeId?: string) =>
+    resolveServiceVolume: (target: RailwayVolumeTarget, volumeId: string) =>
       this.resolveVolume(target, volumeId, { datastoreTeardown: 'preflight' }),
     deleteVolume: (volumeId: string, target: RailwayVolumeTarget) =>
       this.deleteResolvedVolume(volumeId, () =>

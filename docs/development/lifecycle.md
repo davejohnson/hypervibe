@@ -221,7 +221,9 @@ PostgreSQL or Redis teardown can resume using the bound volume ID after verifyin
 service absence, the original project, environment and mount, and an explicit
 null service ID. Check every project environment for other active instances
 before deleting that disk. Verify the project no longer lists the exact disk
-before reporting completion.
+before reporting completion. A retained datastore or saved volume target without
+a disk ID cannot establish which disk the teardown covers. Preserve its binding
+and service until the original disk identity is recorded and reviewed.
 
 Keep database issuer references intact and reconcile missing legacy identity
 metadata through the isolated reviewed repair, preserving every recorded field.

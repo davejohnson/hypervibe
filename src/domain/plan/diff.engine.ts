@@ -1434,15 +1434,22 @@ export function diffEnvironment(input: {
         delete currentBindingsForDestroy.previousBindings;
       }
 
-      // Spec no longer declares a database but we manage one: confirm-gated destroy.
+      let destroyReason = observedDb
+        ? 'Database removed from spec. Data will be lost — confirm to destroy.'
+        : 'Database removed from spec and its exact bound provider identity is already absent. Confirm the idempotent teardown to clear the durable local binding.';
+      if (!observedDb && destroyDbProvider === 'railway') {
+        const volumeId = currentBindingsForDestroy.volumeId;
+        const serviceStatus = dbVerified ? 'The Railway database service is already absent.' : 'The Railway database service has not been verified.';
+        const disk = typeof volumeId === 'string' && volumeId.trim() ? `disk ${volumeId}` : 'database disk';
+        destroyReason = `${serviceStatus} Confirmation authorizes Hypervibe to verify and permanently delete the recorded ${disk} if it still exists.`;
+      }
+
       actions.push({
         id: currentDestroyId,
         type: 'destroy',
         resource: { kind: 'database', name: localDb.type, provider: destroyDbProvider },
         verified: dbVerified,
-        reason: observedDb
-          ? 'Database removed from spec. Data will be lost — confirm to destroy.'
-          : 'Database removed from spec and its exact bound provider identity is already absent. Confirm the idempotent teardown to clear the durable local binding.',
+        reason: destroyReason,
         dataBearing: true,
         requiresConfirm: true,
         metadata: {

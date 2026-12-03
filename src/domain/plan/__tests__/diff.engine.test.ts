@@ -1010,6 +1010,22 @@ describe('diffEnvironment — provider switches', () => {
     ]);
   });
 
+  it.each(['reviewed-disk-1', undefined])('warns about permanent Railway disk deletion when the service is absent (volume %s)', volumeId => {
+    const component = localComponent({
+      provider: 'railway', resourceKind: 'service', ...(volumeId ? { volumeId } : {}),
+      providerScope: { projectId: 'rail-proj-1', environmentId: 'rail-env-1' },
+    });
+    const result = diffEnvironment({
+      spec: spec({ database: undefined }), envName: 'production',
+      observed: observed({ databases: [] }), local: local({ components: [component] }),
+    });
+    const action = result.actions.find(action => action.id === 'database:railway:destroy');
+    expect(action?.reason).toMatch(/service.*absent/i);
+    expect(action?.reason).toMatch(/permanently delete/i);
+    if (volumeId) expect(action?.reason).toContain(volumeId);
+    expect(action).toMatchObject({ type: 'destroy', dataBearing: true, requiresConfirm: true });
+  });
+
   it('plans idempotent teardown for an exact local binding when observation confirms absence', () => {
     const result = diffEnvironment({
       spec: spec({ database: undefined }),
