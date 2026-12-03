@@ -1,3 +1,4 @@
+import type { MigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
@@ -207,7 +208,7 @@ export async function planMove(request: MovePlanRequest): Promise<DatabaseMove> 
     warnings: [`${steps} This plan is step 2. While it runs, ${name}'s app cannot reach its database and will return database errors until the copy is checked and its services have restarted. ${outage}. Run hv_plan again afterwards for step 3.`],
     after: [],
     before: [{ id: 'shared-database:switch', type: 'update', resource, verified: true, requiresConfirm: true,
-      reason: `Move ${name}'s database to its own server ${own}: shut the app out of the database on the shared server, copy it, check the copy against the original, then point every service at the new one. The app returns database errors meanwhile. ${outage}. If the copy or its check fails, the app is let back into the shared database and nothing has moved.`,
+      reason: `Move ${name}'s database to its own server ${own}: shut the app out of the database on the shared server, copy it, check the copy against the original, then point every service at the new one. An earlier copy must finish and its temporary job must be removed before this copy starts. The app returns database errors meanwhile. ${outage}. If the copy or its check fails, the app is let back into the shared database and nothing has moved.`,
       metadata: metadata as unknown as Record<string, unknown> }],
   };
 }
@@ -251,6 +252,7 @@ export async function planCleanup(request: MovePlanRequest & { desired: MovePlan
 
 export interface MoveStepContext extends Pick<MovePlanRequest, 'environment' | 'binding' | 'scope' | 'secret' | 'runningSecretVersions' | 'cloud'> {
   metadata: StepMetadata;
+  copyLease?: MigrationTargetLease;
   record(database: SharedDatabaseRecord | null): void;
 }
 
@@ -318,6 +320,29 @@ interface Switch {
 async function switchOver(context: MoveStepContext, move: Switch): Promise<ActionResult> {
   const { cloud, scope } = context;
   const name = context.environment.name;
+  const lease = context.copyLease;
+  if (!lease || !cloud.runCopyJob || !cloud.recoverCopyJob) return { success: false, status: 'blocked', message: 'The copy could not be safely recorded for recovery. The move did not start.' };
+  const recovering: ActionResult = { success: false, status: 'pending', message: `The earlier copy job for ${name} may still be running or its cleanup is incomplete. Run hv_plan and hv_apply again. No new copy or switch started.` };
+  const earlier = lease.pending();
+  if (earlier) {
+    if (!await cloud.recoverCopyJob(scope.gcpProjectId, earlier)) return recovering;
+    lease.record(null);
+  }
+  const secretId = databaseCopySecretId(context.secret.id);
+  const copyLogin = await cloud.observeConnectionSecret(scope.gcpProjectId, secretId);
+  if (copyLogin.state !== 'present') return { success: false, status: 'blocked', message: `The copy login for ${name} could not be verified. Run hv_plan again before moving the database.` };
+  if (copyLogin.value.latestVersion || copyLogin.value.hasEnabledVersion) {
+    // Every submitted move needs a published copy login. A fresh move skips this inventory. A retry
+    // can find jobs submitted by an older binary or another installation whose journal is not here.
+    const previous = await cloud.earlierCopyJobs?.(scope.gcpProjectId, { connectionName: move.sourceConnection, secretId },
+      { connectionName: move.target.connectionName, ...move.target.secret });
+    if (!previous) return { success: false, status: 'blocked', message: `Hypervibe could not verify the earlier copy jobs for ${name} in ${scope.gcpProjectId}/${scope.region}. Check the Google Cloud connection used for the original move, then run hv_plan and hv_apply again. No new copy or switch started.` };
+    for (const job of previous) {
+      lease.record(job);
+      if (!await cloud.recoverCopyJob(scope.gcpProjectId, job)) return recovering;
+      lease.record(null);
+    }
+  }
   const paused = await move.pause();
   if (!paused.success && paused.status === 'blocked') return paused;
   const backOut = async (why: string): Promise<ActionResult> => {
@@ -332,11 +357,11 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
     const copy = paused.data as { copySecretId: string; copySecretVersion: string };
     const source = { identity: await identityOf(cloud, scope.gcpProjectId, copy.copySecretId, copy.copySecretVersion, move.sourceConnection),
       secret: { secretId: copy.copySecretId, version: copy.copySecretVersion }, connectionName: move.sourceConnection };
-    if (!cloud.runCopyJob) return await backOut('this installation cannot run the copy.');
-    result = await cloud.runCopyJob(scope.gcpProjectId, databaseMoveCopyJob({ majorVersion: move.majorVersion, source, target: move.target, ...(move.blockExtensions ? { blockExtensions: true } : {}) })) as DatabaseMoveCopyResult | undefined;
+    result = await cloud.runCopyJob(scope.gcpProjectId, databaseMoveCopyJob({ majorVersion: move.majorVersion, source, target: move.target, ...(move.blockExtensions ? { blockExtensions: true } : {}) }), lease.record) as DatabaseMoveCopyResult | undefined;
   } catch {
     return backOut('the copy could not be run.');
   }
+  if (lease.pending()) return backOut('the copy may still be running or its cleanup is incomplete. A retry must verify the earlier job has ended and remove it before starting another copy.');
   if (!databaseMoveCopyVerified(result)) {
     const said = typeof result?.error === 'string' && /^[\x20-\x7e]{1,900}$/.test(result.error) ? result.error
       : result?.ok ? `the copy differs from the original (${(result.different ?? []).join(', ') || 'unknown parts'}).` : 'the copy job gave no result.';
@@ -416,7 +441,7 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
   return { ...base, stage: 'switch', workloads: { connection: prepared.connection, secretVersion: prepared.credential.version },
     warnings: [`${TO_SHARED(name)} This plan is step 2. While it runs, ${name}'s app cannot reach its database and will return database errors until the copy is checked and its services have restarted. ${outage}. Run hv_plan again afterwards for step 3.`],
     before: [{ id: 'shared-database:switch', type: 'update', resource, verified: true, requiresConfirm: true,
-      reason: `Move ${name}'s database from its own server ${own} onto the app's shared database server: shut the app out of its own server, copy the database, check the copy against the original, then point every service at the new one. The app returns database errors meanwhile. ${outage}. If the copy or its check fails, the app is let back into its own server and nothing has moved.`,
+      reason: `Move ${name}'s database from its own server ${own} onto the app's shared database server: shut the app out of its own server, copy the database, check the copy against the original, then point every service at the new one. An earlier copy must finish and its temporary job must be removed before this copy starts. The app returns database errors meanwhile. ${outage}. If the copy or its check fails, the app is let back into its own server and nothing has moved.`,
       metadata: metadata as unknown as Record<string, unknown> }] };
 }
 

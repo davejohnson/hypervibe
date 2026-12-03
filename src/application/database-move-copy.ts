@@ -316,7 +316,7 @@ export function databaseMoveCopyScript(): string {
     // 4. Nothing on the target has been touched until here. It is cleared only now, if that was allowed, and must be empty right before the restore.
     'if [ "$EXISTING" -gt 0 ]; then',
     '  STAGE=reset; CHANGED=true',
-    ...guardedTargetReset().map((line) => quietly(line).replace('blocked "The target database could not be safely prepared; its identity must remain verified and different from the source."',
+    ...guardedTargetReset(false, { keepCloudSqlSchemaGrant: true }).map((line) => quietly(line).replace('blocked "The target database could not be safely prepared; its identity must remain verified and different from the source."',
       'blocked "The new database could not be cleared; its identity must remain verified and different from the source."')),
     // As every new database has it, so that an emptied target reads as an empty one.
     '  ask "$DATABASE_URL" "GRANT USAGE ON SCHEMA public TO PUBLIC; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null || blocked "The new database could not be cleared."',

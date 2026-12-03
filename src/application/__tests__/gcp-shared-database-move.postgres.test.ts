@@ -12,7 +12,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import pg from 'pg';
@@ -29,6 +29,7 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext, type CommandContext } from '../context.js';
 import { planGcpSharedDatabaseRemoval } from '../gcp-shared-database-removal.js';
 import { applyGcpInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../infrastructure-engine.js';
+import type { TransferJob } from '../migration-transfer-gcp.js';
 import { postgresBin, postgresMajor, startPostgres } from './pause-fixtures.js';
 
 const bin = postgresBin();
@@ -77,31 +78,53 @@ vi.mock('@google-cloud/cloud-sql-connector', async () => {
   };
 });
 
+// A lost acknowledgement can leave the actual copy script alive after apply returns. Stop this
+// fixture after its source dump is complete and before it clears the target.
+interface InterruptedCopy {
+  name?: string; labels?: Record<string, string>; started?: boolean; deleted?: boolean; terminal?: boolean; refuseDelete?: boolean;
+  snapshot: PromiseWithResolvers<void>; finish?: () => Promise<void>; run?: () => void;
+  template?: object; inventories: number; creator?: string;
+}
+let interrupted: InterruptedCopy | undefined;
+
+async function runLocalCopy(job: TransferJob, hold?: InterruptedCopy): Promise<string> {
+  const local = (name: 'SOURCE_DATABASE_URL' | 'DATABASE_URL', connectionName: string) => {
+    const reference = job.secretRefs![name]!;
+    const url = urlParts(google.secrets.get(reference.secretId)!.versions[Number(reference.version) - 1]!);
+    if (url.connectionName !== connectionName) throw new Error('The job was given a secret for another server than the one it mounts.');
+    return `postgresql://${url.user}:${encodeURIComponent(url.password)}@/${url.database}?host=${encodeURIComponent(sideOf(connectionName).socket)}`;
+  };
+  let script = job.script.replaceAll('/tmp/hv-move', google.work);
+  if (hold) script = script.replace('DUMPED=$(date +%s)', 'DUMPED=$(date +%s)\nprintf "snapshot-ready\\n"\nread -r resume');
+  const child = spawn('sh', ['-c', script], { env: { PATH: `${bin}:${process.env.PATH}`, ...job.env,
+    SOURCE_DATABASE_URL: local('SOURCE_DATABASE_URL', job.sourceCloudSqlConnectionName!), DATABASE_URL: local('DATABASE_URL', job.cloudSqlConnectionName!) } });
+  let output = '';
+  const done = new Promise<string>((resolve, reject) => {
+    child.stdout.on('data', (chunk) => { output += String(chunk); if (output.includes('snapshot-ready\n')) hold?.snapshot.resolve(); });
+    child.stderr.on('data', (chunk) => { output += String(chunk); });
+    child.on('error', reject);
+    child.on('close', () => { hold?.snapshot.reject(new Error('The job ended before taking its snapshot')); resolve(output); });
+  });
+  if (hold) hold.finish = async () => {
+    child.stdin.end('resume\n');
+    expect(await done).toContain('"ok":true');
+    hold.terminal = true;
+  };
+  return done;
+}
+
 vi.mock('../migration-transfer-gcp.js', async (original) => {
   const real = await original<typeof import('../migration-transfer-gcp.js')>();
-  return {
-    ...real,
-    // The job's own script, run here with the local tools instead of in a Cloud Run job. Each connection secret is resolved to the exact version the job names.
-    runTransferJob: async (_context: unknown, job: import('../migration-transfer-gcp.js').TransferJob) => {
-      google.copies += 1;
-      if (google.copyAnswers) { const answer = google.copyAnswers; google.copyAnswers = undefined; return answer; }
-      const local = (name: 'SOURCE_DATABASE_URL' | 'DATABASE_URL', connectionName: string) => {
-        const reference = job.secretRefs![name]!;
-        const url = urlParts(google.secrets.get(reference.secretId)!.versions[Number(reference.version) - 1]!);
-        if (url.connectionName !== connectionName) throw new Error('The job was given a secret for another server than the one it mounts.');
-        return `postgresql://${url.user}:${encodeURIComponent(url.password)}@/${url.database}?host=${encodeURIComponent(sideOf(connectionName).socket)}`;
-      };
-      const output = await new Promise<string>((resolve) => {
-        const child = spawn('sh', ['-c', job.script.replaceAll('/tmp/hv-move', google.work)], { env: { PATH: `${bin}:${process.env.PATH}`, ...job.env,
-          SOURCE_DATABASE_URL: local('SOURCE_DATABASE_URL', job.sourceCloudSqlConnectionName!), DATABASE_URL: local('DATABASE_URL', job.cloudSqlConnectionName!) } });
-        let text = '';
-        child.stdout.on('data', (chunk) => { text += String(chunk); });
-        child.stderr.on('data', (chunk) => { text += String(chunk); });
-        child.on('close', () => resolve(text));
-      });
-      return real.parseTransferResult(output);
-    },
-  };
+  return { ...real, runTransferJob: async (context: Parameters<typeof real.runTransferJob>[0], job: TransferJob) => {
+    google.copies += 1;
+    if (interrupted && !interrupted.run) {
+      const held = interrupted;
+      held.run = () => { void runLocalCopy(job, held).catch(held.snapshot.reject); };
+      return real.runTransferJob(context, job);
+    }
+    if (google.copyAnswers) { const answer = google.copyAnswers; google.copyAnswers = undefined; return answer; }
+    return real.parseTransferResult(await runLocalCopy(job));
+  } };
 });
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -109,6 +132,46 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 async function answer(input: string | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(String(input));
   const method = init?.method ?? 'GET';
+  if (interrupted && url.hostname === 'run.googleapis.com' && url.pathname.includes('/jobs')) {
+    const held = interrupted;
+    const route = url.pathname.replace(/^\/v2\//, '');
+    const jobs = `projects/${GCP}/locations/${REGION}/jobs`;
+    if (route === jobs && method === 'GET') {
+      held.inventories++;
+      if (held.name && !url.searchParams.has('pageToken')) return json({ jobs: [{ name: `${jobs}/another-job` }], nextPageToken: 'page-2' });
+      return json({ jobs: held.deleted || !held.name ? [] : [{ name: held.name, uid: 'first-copy', labels: held.labels,
+        creator: held.creator, template: held.template }] });
+    }
+    if (route === jobs && method === 'POST') {
+      held.name = `${jobs}/${url.searchParams.get('jobId')}`;
+      const created = JSON.parse(String(init!.body));
+      held.labels = created.labels;
+      held.template = created.template;
+      held.creator = `deployer@${GCP}.iam.gserviceaccount.com`;
+      return json({ name: `projects/${GCP}/locations/${REGION}/operations/create`, done: true, response: { name: held.name, uid: 'first-copy' } });
+    }
+    if (route === held.name && !held.deleted) {
+      if (method === 'DELETE') {
+        if (held.refuseDelete) return json({}, 403);
+        expect(held.terminal).toBe(true);
+        expect(url.searchParams.get('etag')).toBe('revision');
+        held.deleted = true;
+        return json({ name: `projects/${GCP}/locations/${REGION}/operations/delete`, done: true });
+      }
+      return json({ name: held.name, uid: 'first-copy', etag: 'revision', labels: held.labels,
+        ...(held.started ? { executionCount: 1, latestCreatedExecution: { name: 'first' } } : {}) });
+    }
+    if (route === `${held.name}:run` && method === 'POST') {
+      held.started = true;
+      held.run!();
+      await held.snapshot.promise;
+      throw new TypeError('The response was lost after Cloud Run accepted the job.');
+    }
+    if (route === `${held.name}/executions`) return json({ executions: [{ name: `${held.name}/executions/first`, uid: 'first-run', job: held.name,
+      ...(held.terminal ? { completionTime: '2026-11-26T12:00:00Z' } : { runningCount: 1 }) }] });
+    return json({}, 404);
+  }
+  if (url.hostname === 'run.googleapis.com' && url.pathname.endsWith('/jobs') && method === 'GET') return json({ jobs: [] });
   const secret = /^\/v1\/projects\/demo-project\/secrets\/([^/:]+)(.*)$/.exec(url.pathname);
   if (url.hostname === 'secretmanager.googleapis.com' && secret) {
     const held = google.secrets.get(secret[1]!);
@@ -615,17 +678,62 @@ describe.runIf(major >= 15)('and back: moving that database from its own server 
     expect(await asApp(ownUrl, 'INSERT INTO customers (name) VALUES (\'after the failed move back\') RETURNING id')).toBe('203');
   }, 120_000);
 
+  it('keeps an unacknowledged copy from overwriting the app after a retry', async () => {
+    const before = { copies: google.copies, record: record(), web: web() };
+    const target = urls().at(-1)!;
+    // Leftovers make this a destructive reset. The first job really does clear them on late completion.
+    expect(await asApp(target, 'CREATE TABLE unfinished_copy (value text)')).toBe('');
+    const held: InterruptedCopy = { snapshot: Promise.withResolvers<void>(), inventories: 0 };
+    interrupted = held;
+    try {
+      expect((await apply(await plan(shared()))).success).toBe(false);
+      expect(held.started).toBe(true);
+      expect(await asApp(ownUrl, "UPDATE customers SET name = 'written during recovery' WHERE id = 1 RETURNING id")).toBe('1');
+      const retry = await apply(await plan(shared()));
+      expect(google.copies, 'a copy was started while the first job could still clear its target').toBe(before.copies + 1);
+      expect(retry.success).toBe(false);
+      expect(record()).toEqual(before.record);
+      expect(web()).toBe(before.web);
+      // Older Hypervibe wrote the same pinned copy login and job, but no local journal. Keep
+      // the running provider and the application's durable state while testing that upgrade.
+      const beforeLegacy = held.inventories;
+      renameSync(path.join(home, 'migration-targets'), path.join(home, 'journal-from-newer-version'));
+      const creator = held.creator;
+      held.creator = 'someone-else@example.com';
+      expect((await apply(await plan(shared()))).success).toBe(false);
+      expect(held.deleted).not.toBe(true);
+      held.creator = creator;
+      expect((await apply(await plan(shared()))).success).toBe(false);
+      expect(held.inventories).toBeGreaterThan(beforeLegacy + 1);
+      expect(google.copies).toBe(before.copies + 1);
+      expect(web()).toBe(before.web);
+      await held.finish!();
+      expect(await asApp(target, "SELECT has_schema_privilege('cloudsqlsuperuser','public','USAGE') AND has_schema_privilege('cloudsqlsuperuser','public','CREATE')")).toBe('true');
+      expect(await asApp(target, "SELECT to_regclass('public.unfinished_copy') IS NULL")).toBe('true');
+      expect(await asApp(target, 'SELECT name FROM customers WHERE id = 1')).not.toBe('written during recovery');
+      held.refuseDelete = true;
+      expect((await apply(await plan(shared()))).success).toBe(false);
+      expect(google.copies).toBe(before.copies + 1);
+      expect(web()).toBe(before.web);
+      held.refuseDelete = false;
+    } finally {
+      if (held.finish && !held.terminal) await held.finish();
+    }
+  }, 180_000);
+
   it('once the copy is checked the environment is on the shared server; a service change that then fails leaves its own server shut, and running again finishes', async () => {
     google.failServiceChanges = true;
-    const interrupted = await apply(await plan(shared()));
+    const serviceFailure = await apply(await plan(shared()));
     google.failServiceChanges = false;
-    expect(interrupted.success).toBe(false);
-    expect(JSON.stringify(interrupted)).toContain('was copied onto the app\'s shared database server');
+    expect(serviceFailure.success).toBe(false);
+    expect(JSON.stringify(serviceFailure)).toContain('was copied onto the app\'s shared database server');
+    expect(interrupted?.deleted).toBe(true);
     expect(record()).toMatchObject({ placement: 'app', movedFrom: { instanceName: ownServer } });
     expect(record()!.moveTo).toBeUndefined();
     const sharedUrl = urls().at(-1)!;
     expect(await asApp(ownUrl, 'SELECT 1')).toMatch(/^28/);
     expect(await asApp(sharedUrl, 'SELECT count(*) || \'/\' || max(id) FROM customers')).toBe('203/203');
+    expect(await asApp(sharedUrl, 'SELECT name FROM customers WHERE id = 1')).toBe('written during recovery');
     expect(await asApp(sharedUrl, 'SELECT order_count()')).toBe('3000');
     expect(await asApp(sharedUrl, 'INSERT INTO customers (name) VALUES (\'back on the shared server\') RETURNING id')).toBe('204');
 
@@ -634,6 +742,7 @@ describe.runIf(major >= 15)('and back: moving that database from its own server 
     expect(finishing.warnings.join(' ')).toContain(`Its own server ${ownServer} stays, closed to the app, because a service of production does not run the connection to the shared database server yet`);
     expect((await apply(finishing)).success).toBe(true);
     expect(web()).toBe(`${urls().length}|${record()!.instanceName}`);
+    expect(await asApp(sharedUrl, 'SELECT name FROM customers WHERE id = 204')).toBe('back on the shared server');
     expect(google.servers.some((server) => server.name === ownServer)).toBe(true);
   }, 180_000);
 

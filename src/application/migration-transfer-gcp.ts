@@ -140,7 +140,7 @@ export const READ_TARGET_IDENTITY = [
   'fi',
 ];
 /** Recheck on the connection that clears the target; errors roll back all writes. */
-export function guardedTargetReset(restorePublicOwner = false): string[] {
+export function guardedTargetReset(restorePublicOwner = false, options: { keepCloudSqlSchemaGrant?: boolean } = {}): string[] {
   return [
     'if ! psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -v expected_identity="$TARGET_IDENTITY" -v source_identity="$SOURCE_IDENTITY" >/dev/null 2>/tmp/identity-guard.log <<\'HV_MIGRATION_IDENTITY\'',
     'BEGIN;',
@@ -151,7 +151,15 @@ export function guardedTargetReset(restorePublicOwner = false): string[] {
       'DO $hv$ BEGIN EXECUTE pg_catalog.format(\'ALTER SCHEMA public OWNER TO %I\', pg_catalog.current_setting(\'hypervibe.migration_owner\')); EXCEPTION WHEN OTHERS THEN NULL; END $hv$;',
       'SELECT pg_catalog.format(\'SET ROLE %I\', pg_catalog.current_setting(\'hypervibe.migration_owner\')) \\gexec',
     ] : []),
+    // A retry may have to recreate public. Carry forward only Google's existing direct, non-grantable
+    // CREATE and USAGE there, and do it in the same transaction as the reset.
+    ...(options.keepCloudSqlSchemaGrant ? [
+      "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a",
+      " JOIN pg_catalog.pg_roles r ON r.oid = a.grantee WHERE n.nspname = 'public' AND r.rolname = 'cloudsqlsuperuser'",
+      " GROUP BY a.grantor HAVING count(DISTINCT a.privilege_type) = 2 AND bool_and(a.privilege_type IN ('CREATE', 'USAGE') AND NOT a.is_grantable)) AS keep_google_grant \\gset",
+    ] : []),
     'DROP OWNED BY CURRENT_USER CASCADE; CREATE SCHEMA IF NOT EXISTS public;',
+    ...(options.keepCloudSqlSchemaGrant ? ['\\if :keep_google_grant', 'GRANT CREATE, USAGE ON SCHEMA public TO cloudsqlsuperuser;', '\\endif'] : []),
     'COMMIT;',
     'HV_MIGRATION_IDENTITY',
     'then',
@@ -559,7 +567,7 @@ export async function verifyTransferResourcesAbsent(context: TransferScope, reso
 }
 
 /** Resource names can use either the project ID or its Google-assigned project number. */
-async function scopedCloudRunName(context: TransferScope, name: unknown, resource: RegExp): Promise<boolean> {
+export async function scopedCloudRunName(context: TransferScope, name: unknown, resource: RegExp): Promise<boolean> {
   if (typeof name !== 'string') return false;
   const [, project, region, tail] = /^projects\/([^/]+)\/locations\/([^/]+)\/(.+)$/.exec(name) ?? [];
   if (!project || region !== context.region || !tail || !resource.test(tail)) return false;

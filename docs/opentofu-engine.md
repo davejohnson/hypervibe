@@ -927,6 +927,15 @@ what exists, not from a saved stage:
    and its password exists only in the copy secret, which the first plan after
    the switch deletes.
 
+For moves in either direction, Hypervibe records the temporary copy job before
+asking Google to create or run it. If the response is lost, the app can use its
+original database again. A confirmed retry waits for the earlier job to finish
+and for its cleanup to succeed before taking a fresh copy. When the move has already issued a copy login, Hypervibe checks
+the region for earlier jobs that used this move’s pinned connections. If it
+cannot establish ownership or completion, the database stays where it is.
+The execution lock is local to one Hypervibe state directory. Run a move from
+one installation at a time.
+
 What is saved about a move is two notes on the environment's database record:
 `move` (the own server chosen, while the app is still on the shared one) and
 `movedFrom` (the shared record, from the switch until clean-up). There is no
