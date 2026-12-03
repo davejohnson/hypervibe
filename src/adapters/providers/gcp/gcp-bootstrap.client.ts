@@ -53,6 +53,7 @@ export interface GcpProjectBillingInfo {
 }
 
 export interface GcpServiceAccount {
+  oauth2ClientId?: string;
   name: string;
   projectId: string;
   uniqueId: string;
@@ -547,6 +548,7 @@ export class GcpBootstrapClient {
       projectId: expectedProjectId,
       uniqueId,
       email,
+      ...(typeof record.oauth2ClientId === 'string' && { oauth2ClientId: record.oauth2ClientId }),
       ...(typeof record.displayName === 'string' ? { displayName: record.displayName } : {}),
       ...(typeof record.description === 'string' ? { description: record.description } : {}),
       ...(typeof record.disabled === 'boolean' ? { disabled: record.disabled } : {}),

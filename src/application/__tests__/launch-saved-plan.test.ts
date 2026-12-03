@@ -322,6 +322,20 @@ describe('launch exact saved-plan approval', () => {
     expect(f.apply).not.toHaveBeenCalled();
   });
 
+  it.each(['verified', 'preview', 'portable operator'])('launch continues only after worker preparation is verified (%s)', async mode => {
+    const f = fixture();
+    const spec = projectSpecSchema.parse({ ...f.spec, environments: { staging: { ...f.spec.environments.staging,
+      database: { provider: 'cloudsql' }, services: { worker: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } } } } });
+    vi.spyOn(CloudRunAdapter.prototype, 'engineConnection').mockReturnValue({ projectId: 'fixture-project', credentials: '{}' });
+    if (mode === 'portable operator') vi.spyOn(CloudRunAdapter.prototype, 'usesProjectOperator', 'get').mockReturnValue(true);
+    const prepare = vi.spyOn(preparation, 'runCloudPrepare').mockResolvedValue({ success: true, mode, requiresConfirmation: mode !== 'verified' });
+    const result = await launchEnvironment(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'staging', stopAfter: 'prepare' });
+    if (mode === 'portable operator') {
+      expect(result).toMatchObject({ status: 'blocked' });
+      expect(prepare).not.toHaveBeenCalled();
+    } else expect(result, JSON.stringify(result)).toMatchObject(mode === 'verified' ? { status: 'ready', phase: 'prepare' } : { status: 'needs_access', accessId: 'workers' });
+    expect(f.apply).not.toHaveBeenCalled();
+  });
   it('keeps billing selection separate from storage permission approval', async () => {
     const f = fixture();
     const spec = projectSpecSchema.parse({ ...f.spec, environments: { staging: {

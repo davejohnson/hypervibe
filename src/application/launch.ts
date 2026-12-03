@@ -514,11 +514,15 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       if (access.state === 'ready') continue;
       if (access.state === 'blocked') return { status: 'blocked', message: access.message };
     } else if (request.ready(ctx.repos.projects.findById(params.project.id) ?? params.project, environmentProjectId)) continue;
+    if (request.id === 'workers' && adapter?.usesProjectOperator) {
+      return { status: 'blocked', message: 'This environment uses a portable Google operator. Inspect worker access with hv_connections action="prepare" workerAccess="check". Reusing or changing its managed worker setup requires the verified Cloud Run connection for this project.' };
+    }
     const browser = browserAccessPlan(params, request.id);
     const confirm = Boolean(browser) || approvedAccess.has(request.id);
     const result = await runCloudPrepare({ ...preparationTarget, region, project: params.project, provider: 'cloudrun',
       gcpProjectId: environmentProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', confirm, ...browser });
     if (!result.success) return { status: 'blocked', message: String(result.error ?? 'Google Cloud access setup failed.'), details: result };
+    if (request.id === 'workers' && result.mode === 'verified' && result.requiresConfirmation === false) continue;
     if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result };
     if (request.id === 'storage-s3') {
       const verified = await storageS3Access();

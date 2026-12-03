@@ -41,6 +41,42 @@ function engine() {
   return { plan, apply };
 }
 describe('one saved project setup plan', () => {
+  it('recognizes only a retained worker contribution fully covered by a refreshed no-change plan', async () => {
+    const params = parameters('prepare-workers');
+    params.contribution.configuration = buildGcpPreparationConfiguration({
+      gcpProjectId: params.gcpProjectId, deployServiceAccountEmail: 'deploy@example-project.iam.gserviceaccount.com',
+      runtimeServiceAccountEmail: 'runtime@example-project.iam.gserviceaccount.com', enableApis: ['workflows.googleapis.com'],
+      grantRoles: ['roles/workflows.editor'], runtimeGrantRoles: ['roles/workflows.invoker', 'roles/cloudsql.instanceUser'],
+      runtimeServiceAccountGrantRoles: [], runtimeSelfGrantRoles: ['roles/iam.serviceAccountUser'],
+    });
+    const managed = engine();
+    const sibling = parameters('retained-region');
+    const region = await runGcpProjectSetup(sibling, { engine: managed });
+    expect(await runGcpProjectSetup({ ...sibling, gcpSetupPlanId: region.planId, confirm: true }, { engine: managed })).toMatchObject({ success: true });
+    const original = managed.plan.getMockImplementation()!;
+    const preview = () => runGcpProjectSetup(params, { engine: managed });
+    let state = 'new';
+    managed.plan.mockImplementation(async input => {
+      const plan = await original(input);
+      plan.actions = plan.actions.map(action => action.id !== 'access:retained-region' && state === 'create' ? action : { ...action, type: 'noop' });
+      if (state === 'omitted sibling') plan.actions = plan.actions.filter(action => action.id !== 'access:retained-region');
+      if (state === 'incomplete') plan.actions.pop();
+      if (state === 'unverified') plan.actions[0]!.verified = false;
+      if (state === 'drift') plan.actions[0]!.type = 'update';
+      if (state === 'unmanaged') plan.unmanagedDeletes.push('google_project_iam_member.extra');
+      return plan;
+    });
+    expect(await preview()).not.toHaveProperty('workerSetupAlreadyCurrent');
+    state = 'create';
+    const first = await preview();
+    expect(await runGcpProjectSetup({ ...params, confirm: true, gcpSetupPlanId: first.planId }, { engine: managed })).toMatchObject({ success: true });
+    for (state of ['incomplete', 'unverified', 'drift', 'unmanaged', 'omitted sibling']) {
+      expect(await preview()).not.toHaveProperty('workerSetupAlreadyCurrent');
+    }
+    state = 'complete';
+    expect(await preview()).toMatchObject({ success: true, workerSetupAlreadyCurrent: true });
+    expect(managed.apply).toHaveBeenCalledTimes(2);
+  });
   it('blocks a live setup owner without planning twice', async () => {
     const managed = engine();
     const original = managed.plan.getMockImplementation()!;

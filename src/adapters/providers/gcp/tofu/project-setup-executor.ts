@@ -90,6 +90,7 @@ export interface GcpProjectSetupResult {
   finishReview?: (outcome: 'applied' | 'failed') => boolean;
   actions?: PlanAction[];
   ciReleaseAlreadyCurrent?: true;
+  workerSetupAlreadyCurrent?: true;
   error?: string;
   projectRecovery?: GcpProjectRecovery;
   requiresPlanId?: true;
@@ -661,9 +662,17 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         writeJson(marker, { projectId: identity.projectId, projectNumber: identity.projectNumber, scope: identity.scope, selectedAccount, intent });
       }
       writeJson(previewFile, saved);
-      // The refreshed plan must account for every CI resource before a launch can skip the approval step.
-      if (ciRelease && !planned.unmanagedDeletes.length && planned.actions.every(action => action.verified && action.type === 'noop')
-        && reviewedAllCiResources(params.contribution.configuration, planned.actions)) {
+      const noChanges = !planned.unmanagedDeletes.length && planned.actions.every(action => action.verified && action.type === 'noop');
+      if (noChanges && params.contribution.id === 'prepare-workers' && previous && digest(previous) === digest(params.contribution.configuration)) {
+        // No-op actions carry IDs, not native addresses. Accept only an exact one-to-one mapping across the whole refreshed project.
+        const resources = Object.values(configuration.resources);
+        const actionIds = new Set(planned.actions.map(action => action.id));
+        if (resources.length > 0 && actionIds.size === resources.length && planned.actions.length === resources.length
+          && new Set(resources.map(resource => resource.actionId)).size === resources.length && resources.every(resource => actionIds.has(resource.actionId))) {
+          return { success: true, mode, planId: saved.planId, actions: planned.actions, workerSetupAlreadyCurrent: true, ...report };
+        }
+      }
+      if (noChanges && ciRelease && reviewedAllCiResources(params.contribution.configuration, planned.actions)) {
         writeJson(manifestFile, { ...manifest, verifiedCiRelease: configurationDigest(params.contribution.configuration) });
         return { success: true, mode, planId: saved.planId, actions: planned.actions, ciReleaseAlreadyCurrent: true, ...report };
       }

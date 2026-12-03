@@ -191,7 +191,10 @@ To check Google Cloud worker permissions, use `hv_connections` with
 `provider="cloudrun"`, `action="prepare"`, the project and environment, and
 `workerAccess="check"`. This reads Google's current API state and direct role grants
 without creating a review. A `workerAccess="lifecycle"` preview includes the same
-observations alongside its proposed changes.
+observations alongside its proposed changes. Launch can reuse previously managed
+worker access through the verified Cloud Run connection after Google confirms
+the identities and grants, the region is
+prepared, and a refreshed project setup plan verifies every resource has no changes.
 
 To move a Railway app's data to Google Cloud, use `hv_migrate`; it needs no
 separate preparation. Do not run the `hv_connections` `migrationAccess` modes

@@ -16,7 +16,7 @@ import * as isolationEvidence from '../../../adapters/providers/gcp/gcp-transfer
 import { transferSlot } from '../../../adapters/providers/gcp/tofu/transfer-slot.js';
 import { isolationGrants } from '../../../adapters/providers/gcp/tofu/transfer-isolation.js';
 import { runCloudPrepare, verifyAndRecordBootstrapPreparation } from '../cloud-prepare.execute.js';
-import { getCloudPreparation, getCloudPrepareProfile, isCloudPrepared } from '../cloud-prepare.js';
+import { getCloudPreparation, getCloudPrepareProfile, isCloudPrepared, isCloudPreparedForWorkerWake } from '../cloud-prepare.js';
 
 const setup = vi.hoisted(() => vi.fn(async (_params: unknown) => ({ success: true, mode: 'preview', planId: 'saved-setup', htmlPath: undefined as string | undefined, actions: [] as unknown[], error: undefined as string | undefined })));
 const savedIsolation = vi.hoisted(() => vi.fn());
@@ -52,7 +52,7 @@ describe('runCloudPrepare', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  function seedProject(runtimeServiceAccountEmail?: string) {
+  function seedProject(runtimeServiceAccountEmail?: string, deployClientId?: string) {
     const projectRepo = new ProjectRepository();
     const connectionRepo = new ConnectionRepository();
     const project = projectRepo.create({
@@ -71,6 +71,7 @@ describe('runCloudPrepare', () => {
           type: 'service_account',
           project_id: 'hls-property-care',
           private_key: 'not-used',
+          ...(deployClientId && { client_id: deployClientId }),
           client_email: 'hypervibe-hls-deploy@hls-property-care.iam.gserviceaccount.com',
         }),
       }),
@@ -101,6 +102,10 @@ describe('runCloudPrepare', () => {
           { role: 'roles/workflows.serviceAgent', members: [agent] },
         ] });
       }
+      if (method === 'GET' && decodeURIComponent(url).endsWith('/serviceAccounts/' + DEPLOY_SERVICE_ACCOUNT_EMAIL)) {
+        return Response.json({ name: 'projects/' + project.name + '/serviceAccounts/' + DEPLOY_SERVICE_ACCOUNT_EMAIL,
+          projectId: project.name, uniqueId: '87654321', email: DEPLOY_SERVICE_ACCOUNT_EMAIL });
+      }
       if (method === 'GET' && decodeURIComponent(url).endsWith('/serviceAccounts/' + RUNTIME_SERVICE_ACCOUNT_EMAIL)) {
         return Response.json({ name: 'projects/' + project.name + '/serviceAccounts/' + RUNTIME_SERVICE_ACCOUNT_EMAIL,
           projectId: project.name, uniqueId: '12345678', email: RUNTIME_SERVICE_ACCOUNT_EMAIL });
@@ -127,6 +132,61 @@ describe('runCloudPrepare', () => {
     expect(getCloudPreparation(new ProjectRepository().findById(project.id)!, 'cloudrun')).toBeNull();
   });
 
+  it.each(['ready', 'scoped', 'unverified connection', 'unpinned deployment', 'conditional', 'unknown', 'replaced deployment', 'replaced runtime', 'wrong region', 'setup needs review'])(
+    'records observed worker readiness only for an unchanged managed setup (%s)', async scenario => {
+      const repo = new ProjectRepository();
+      const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL, scenario === 'unpinned deployment' ? undefined : '91234567');
+      const connections = new ConnectionRepository();
+      const saved = connections.findByProviderAndScope('cloudrun', 'davejohnson/hls-property-care')!;
+      if (scenario !== 'unverified connection') connections.updateStatus(saved.id, 'verified');
+      const selectedProjectId = scenario === 'scoped' ? project.name : undefined;
+      const ready = scenario === 'ready' || scenario === 'scoped';
+      const profile = getCloudPrepareProfile('cloudrun')!;
+      const scoped = { provider: profile.provider, version: profile.version, preparedAt: '2026-12-01T00:00:00Z',
+        gcpProjectId: project.name, deployServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL, runtimeServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL,
+        runtimeServiceAccountUniqueId: '12345678', artifactRepositoryRegions: ['us-central1'], requiredApis: profile.requiredApis,
+        requiredRoles: profile.requiredRoles.filter(role => !['roles/cloudsql.client', 'roles/secretmanager.secretAccessor', 'roles/iam.serviceAccountUser'].includes(role)),
+        runtimeRequiredRoles: ['roles/cloudsql.client', 'roles/secretmanager.secretAccessor'], runtimeServiceAccountAccessRoles: ['roles/iam.serviceAccountUser'] };
+      repo.updatePolicies(project.id, () => ({ ...(selectedProjectId ? { gcpProjectPreparations: { [selectedProjectId]: scoped } }
+        : { cloudPreparation: { cloudrun: scoped } }), sibling: 'preserve' }));
+      const runtime = 'serviceAccount:' + RUNTIME_SERVICE_ACCOUNT_EMAIL;
+      const request = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.endsWith('/projects/' + project.name)) return Response.json({ name: 'projects/12345', projectId: project.name, state: 'ACTIVE' });
+        if (method === 'GET' && url.includes('/services/')) return Response.json({ name: 'projects/12345/services/workflows.googleapis.com',
+          parent: 'projects/12345', config: { name: 'workflows.googleapis.com' }, state: 'ENABLED' });
+        if (method === 'GET' && url.includes('/serviceAccounts/')) {
+          const email = decodeURIComponent(url.split('/').at(-1)!);
+          return Response.json({ name: 'projects/' + project.name + '/serviceAccounts/' + email, projectId: project.name, email,
+            oauth2ClientId: scenario === 'replaced deployment' ? '91919191' : '91234567',
+            uniqueId: email === RUNTIME_SERVICE_ACCOUNT_EMAIL && scenario !== 'replaced runtime' ? '12345678' : '87654321' });
+        }
+        if (method === 'POST' && url.endsWith(':getIamPolicy') && JSON.parse(String(init?.body)).options.requestedPolicyVersion === 3) {
+          if (scenario === 'unknown') return new Response(null, { status: 429 });
+          return Response.json({ etag: 'etag', version: 3, bindings: url.includes('/serviceAccounts/')
+            ? [{ role: 'roles/iam.serviceAccountUser', members: [runtime] }]
+            : [{ role: 'roles/workflows.editor', members: ['serviceAccount:' + DEPLOY_SERVICE_ACCOUNT_EMAIL] },
+              { role: 'roles/workflows.invoker', members: [runtime], ...(scenario === 'conditional' && { condition: { expression: 'false' } }) },
+              { role: 'roles/cloudsql.instanceUser', members: [runtime] },
+              { role: 'roles/workflows.serviceAgent', members: ['serviceAccount:service-12345@gcp-sa-workflows.iam.gserviceaccount.com'] }] });
+        }
+        throw new Error('Unexpected request');
+      });
+      vi.stubGlobal('fetch', request);
+      setup.mockResolvedValue({ success: true, mode: 'preview', planId: 'worker-setup', htmlPath: undefined, actions: [], error: undefined,
+        ...(scenario !== 'setup needs review' && { workerSetupAlreadyCurrent: true }) });
+      const before = repo.findById(project.id)!;
+      const result = await runCloudPrepare({ project: before, provider: 'cloudrun', workerAccess: 'lifecycle', adminAccessToken: 'test', environmentProjectId: selectedProjectId,
+        region: scenario === 'wrong region' ? 'europe-west1' : 'us-central1' });
+      expect(result).toMatchObject(ready ? { success: true, mode: 'verified', requiresConfirmation: false }
+        : { success: true, mode: 'preview', requiresConfirmation: true });
+      const after = repo.findById(project.id)!;
+      expect(isCloudPreparedForWorkerWake(after, selectedProjectId)).toBe(ready);
+      if (selectedProjectId) expect(getCloudPreparation(after, 'cloudrun')).toBeNull();
+      expect(after.policies.sibling).toBe('preserve');
+      if (!ready) expect(after.policies).toEqual(before.policies);
+      expect(setup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ confirm: false }));
+    });
   it('keeps grants for a replacement runtime account unknown even when its email still has the roles', async () => {
     const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
     const runtime = 'serviceAccount:' + RUNTIME_SERVICE_ACCOUNT_EMAIL;

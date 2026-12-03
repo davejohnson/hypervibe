@@ -25,6 +25,7 @@ import {
   CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES,
   getCloudPrepareProfile,
   getCloudPreparation,
+  isCloudPreparedForRegion,
   MEMORYSTORE_PREPARE_ADDONS,
   withCloudPreparationRecord,
   QUEUE_PREPARE_ADDON,
@@ -65,6 +66,7 @@ interface ServiceAccountCredentials {
   project_id?: string;
   private_key?: string;
   client_email?: string;
+  client_id?: string;
 }
 
 interface IamBinding {
@@ -372,6 +374,7 @@ export async function runCloudPrepare(params: {
       workerAccessObservation = await client.getWorkerAccess(resolved, {
         projectNumber: isolation?.projectNumber,
         deploymentId: operator?.deployment.id,
+        deploymentClientId: resolved.deploymentClientId,
         runtimeIds: [isolation?.runtimeUniqueId, previousRuntimeId, operator?.runtime.id].filter((id): id is string => !!id),
       });
       if (workerAccess === 'check') return { success: true, mode: 'inspection', workerAccessObservation };
@@ -395,6 +398,27 @@ export async function runCloudPrepare(params: {
       ] } : {}) });
     savedReview = setup;
     if (!setup.success) return { ...setup, plan, ...(workerAccessObservation && { workerAccessObservation }) };
+    if (!confirm && workerAccess === 'lifecycle' && !gcsAccess && !memorystoreAccess && !queueAccess && !budgetAccess
+      && resolved.verifiedDeploymentConnection && resolved.deploymentClientId && setup.workerSetupAlreadyCurrent
+      && workerAccessObservation?.allPresent && workerAccessObservation.runtimeServiceAccountUniqueId) {
+      const runtimeId = workerAccessObservation.runtimeServiceAccountUniqueId;
+      let recorded = false;
+      projectRepo.updatePolicies(project.id, current => {
+        const previous = getCloudPreparation(current, profile.provider, params.environmentProjectId);
+        if (!isCloudPreparedForRegion(current, plan.region!, params.environmentProjectId) || !previous
+          || previous.gcpProjectId !== plan.gcpProjectId || previous.deployServiceAccountEmail !== plan.deployServiceAccountEmail
+          || previous.runtimeServiceAccountEmail !== plan.runtimeServiceAccountEmail || previous.runtimeServiceAccountUniqueId !== runtimeId) return current.policies;
+        recorded = true;
+        return withCloudPreparationRecord(current.policies, profile.provider, { ...previous,
+          requiredApis: [...new Set([...previous.requiredApis, ...requiredApis])],
+          requiredRoles: [...new Set([...previous.requiredRoles, ...requiredRoles])],
+          runtimeRequiredRoles: [...new Set([...(previous.runtimeRequiredRoles ?? []), ...runtimeGrantRoles])],
+          runtimeSelfRoles: [...new Set([...(previous.runtimeSelfRoles ?? []), ...runtimeSelfGrantRoles])],
+        }, params.environmentProjectId);
+      });
+      if (recorded) return { success: true, mode: 'verified', requiresConfirmation: false, workerAccessObservation,
+        message: 'Google confirmed the existing worker access. The reviewed setup requires no changes.' };
+    }
     if (!confirm) return { ...setup, plan, ...(workerAccessObservation && { workerAccessObservation }), requiresConfirmation: true,
       message: 'Review these exact Google Cloud setup actions, then confirm the saved preview.' };
     const observed = await verifyPreparedInfrastructure(token, plan, project.id);
@@ -612,7 +636,7 @@ function resolveGcpBootstrapTarget(params: {
   workerOperator?: GoogleProjectOperator;
   deployServiceAccountEmail?: string;
   runtimeServiceAccountEmail?: string;
-}): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
+}): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; verifiedDeploymentConnection: boolean; deploymentClientId?: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
   const { environmentProjectId } = params;
   if (environmentProjectId !== undefined && !GCP_PROJECT_ID_PATTERN.test(environmentProjectId)) {
     return { success: false, error: 'Select a valid GCP project ID for this environment before preparing it.' };
@@ -644,7 +668,8 @@ function resolveGcpBootstrapTarget(params: {
     }
   }
   const gcpProjectId = environmentProjectId ?? params.gcpProjectId ?? cloudRunCreds?.projectId ?? cloudRunCreds?.project_id;
-  const deployServiceAccountEmail = params.deployServiceAccountEmail ?? nestedServiceAccount?.client_email ?? cloudRunCreds?.client_email;
+  const deployCredentials = nestedServiceAccount?.client_email ? nestedServiceAccount : cloudRunCreds;
+  const deployServiceAccountEmail = params.deployServiceAccountEmail ?? deployCredentials?.client_email;
   const runtimeServiceAccountEmail = params.runtimeServiceAccountEmail
     ?? cloudRunCreds?.runtimeServiceAccountEmail;
 
@@ -684,6 +709,8 @@ function resolveGcpBootstrapTarget(params: {
     gcpProjectId,
     deployServiceAccountEmail,
     ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}),
+    verifiedDeploymentConnection: cloudRunConnection?.status === 'verified',
+    ...(deployCredentials?.client_email === deployServiceAccountEmail && { deploymentClientId: deployCredentials.client_id }),
   };
 }
 

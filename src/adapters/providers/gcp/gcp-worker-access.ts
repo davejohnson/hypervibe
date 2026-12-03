@@ -10,6 +10,7 @@ export interface WorkerAccessTarget {
 export interface WorkerAccessPins {
   projectNumber?: string;
   deploymentId?: string;
+  deploymentClientId?: string;
   runtimeIds: string[];
 }
 
@@ -40,12 +41,13 @@ export async function observeWorkerAccess(
   const [state, projectPolicy, deployAccount, runtimeAccount] = verified ? await Promise.all([
     client.getServiceState(projectId, service).catch(() => null),
     client.getProjectIamPolicy(projectId).catch(() => undefined),
-    pins.deploymentId ? readAccount(deployServiceAccountEmail, [pins.deploymentId]) : undefined,
+    readAccount(deployServiceAccountEmail, pins.deploymentId ? [pins.deploymentId] : []),
     runtimeServiceAccountEmail ? readAccount(runtimeServiceAccountEmail, pins.runtimeIds) : undefined,
   ]) : [];
   const accountPolicy = runtimeAccount
     ? await client.getServiceAccountIamPolicy(projectId, runtimeAccount.uniqueId).catch(() => undefined) : undefined;
-  const deployPolicy = pins.deploymentId && !deployAccount ? undefined : projectPolicy;
+  const deployPolicy = deployAccount && (!pins.deploymentClientId || pins.deploymentClientId === deployAccount.oauth2ClientId)
+    ? projectPolicy : undefined;
   const runtimePolicy = runtimeAccount ? projectPolicy : undefined;
   const status: Status = state === 'ENABLED' ? 'present' : state === 'DISABLED' ? 'absent' : 'unknown';
   const resource = 'projects/' + projectId;
@@ -59,7 +61,7 @@ export async function observeWorkerAccess(
     binding(projectPolicy, resource, serviceAgent, 'roles/workflows.serviceAgent'),
   ];
   return {
-    projectId, observedAt: new Date().toISOString(), checks,
+    projectId, runtimeServiceAccountUniqueId: runtimeAccount?.uniqueId, observedAt: new Date().toISOString(), checks,
     allPresent: checks.every(check => check.status === 'present'),
     description: 'Current Google API state and direct, unconditional IAM grants. Unknown means Hypervibe could not verify the item. Effective access and worker execution require separate evidence.',
   };
