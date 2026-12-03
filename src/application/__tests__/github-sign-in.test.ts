@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { SecretStore, getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { exchangeGitHubDeviceCode, renewGitHubAccess, requestGitHubDeviceCode, type GitHubAccess, type GitHubAccessAnswer } from '../../adapters/providers/github/github-app-auth.js';
+import { exchangeGitHubDeviceCode, readGitHubAppReach, renewGitHubAccess, requestGitHubDeviceCode, type GitHubAccess, type GitHubAccessAnswer } from '../../adapters/providers/github/github-app-auth.js';
 import { connectGitHub, renewGitHubSignInIfDue, resetGitHubSignIn, savedGitHubSignIn, type GitHubSignInDeps } from '../github-sign-in.js';
 import { getGitHubAdapter } from '../../domain/services/github-ops.service.js';
 
@@ -23,7 +23,7 @@ function deps(overrides: Partial<GitHubSignInDeps> = {}): GitHubSignInDeps {
     requestCode: vi.fn(async () => ({ deviceCode: 'device', userCode: 'ABCD-1234', verificationUrl: 'https://github.com/login/device', expiresAt: at(clock + 900_000), intervalSeconds: 5 })),
     exchange: vi.fn(async (): Promise<GitHubAccessAnswer> => ({ state: 'pending', slowDown: false })),
     renew: vi.fn(async (): Promise<GitHubAccessAnswer> => ({ state: 'granted', access: access('second') })),
-    reach: vi.fn(async () => ({ login: 'dave', installations: [{ id: 7, account: 'dave', allRepositories: false }] })),
+    reach: vi.fn(async () => ({ login: 'dave', userId: 7001, installations: [{ id: 7, account: 'dave', allRepositories: false }] })),
     reachable: vi.fn(async () => true),
     ...overrides,
   };
@@ -35,6 +35,13 @@ const save = (value: GitHubAccess, status: 'verified' | 'failed' = 'verified') =
     apiToken: value.accessToken, login: 'dave', refreshToken: value.refreshToken, accessExpiresAt: value.accessExpiresAt, refreshExpiresAt: value.refreshExpiresAt }) }]);
   if (status === 'failed') repository.updateStatus(row!.id, 'failed');
 };
+
+/** A new process: nothing in memory, the same data directory. */
+async function freshProcess() {
+  vi.resetModules();
+  (await import('../../adapters/db/sqlite.adapter.js')).SqliteAdapter.getInstance(path.join(directory, 'test.db'));
+  return (await import('../github-sign-in.js')).connectGitHub;
+}
 
 beforeEach(() => {
   clock = Date.parse('2026-12-02T12:00:00Z');
@@ -67,6 +74,46 @@ describe('connecting GitHub in the browser', () => {
     // The rest of Hypervibe finds it for any repository, with no key pasted.
     expect('adapter' in getGitHubAdapter('dave/shop')).toBe(true);
     expect('adapter' in getGitHubAdapter('acme/other')).toBe(true);
+  });
+
+  it('lets a second process finish a sign-in the first one started, with the same code', async () => {
+    const d = deps();
+    expect(await (await freshProcess())({ deps: d })).toMatchObject({ status: 'waiting', userCode: 'ABCD-1234' });
+
+    // `hypervibe connections ...` run again: a new process, the same data directory.
+    expect(await (await freshProcess())({ deps: d, waitMs: 0 })).toMatchObject({ status: 'waiting', userCode: 'ABCD-1234' });
+    expect(d.requestCode).toHaveBeenCalledTimes(1);
+    // It waited its turn: the first process asked GitHub to be polled no faster than every five seconds.
+    expect(d.exchange).not.toHaveBeenCalled();
+
+    vi.mocked(d.exchange).mockResolvedValue({ state: 'granted', access: access('first') });
+    expect(await (await freshProcess())({ deps: d })).toMatchObject({ status: 'connected', login: 'dave' });
+    expect(vi.mocked(d.exchange).mock.calls[0]![0]).toBe('device');
+
+    // Nothing is left behind, and the code is never stored readable.
+    const leftovers = readdirSync(directory).filter(name => name.includes('sign-in'));
+    expect(leftovers).toEqual([]);
+  });
+
+  it('keeps a pending sign-in code encrypted on disk and drops it when it runs out or is declined', async () => {
+    const d = deps();
+    await connectGitHub({ deps: d });
+    const files = readdirSync(directory).filter(name => name.includes('sign-in'));
+    expect(files).toHaveLength(1);
+    const raw = readFileSync(path.join(directory, files[0]!), 'utf8');
+    expect(raw).not.toContain('device');
+    expect(raw).not.toContain('ABCD-1234');
+
+    vi.mocked(d.exchange).mockResolvedValue({ state: 'ended', reason: 'declined' });
+    expect(await connectGitHub({ deps: d })).toMatchObject({ status: 'failed' });
+    expect(readdirSync(directory).filter(name => name.includes('sign-in'))).toEqual([]);
+
+    await connectGitHub({ deps: d });
+    clock += 901_000;
+    const again = await freshProcess();
+    // The old code ran out: a new one is issued instead of polling a dead one.
+    expect(await again({ deps: d })).toMatchObject({ status: 'waiting' });
+    expect(d.requestCode).toHaveBeenCalledTimes(3);
   });
 
   it('checks GitHub no faster than it asks, and slows down when told to', async () => {
@@ -211,7 +258,7 @@ describe('keeping the GitHub sign-in renewed', () => {
     const first = access('first');
     const row = new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: getSecretStore().encryptObject({
       apiToken: first.accessToken, login: 'dave', refreshToken: first.refreshToken, accessExpiresAt: first.accessExpiresAt,
-      refreshExpiresAt: first.refreshExpiresAt, packageReadToken: 'package-key' }) }])[0]!;
+      refreshExpiresAt: first.refreshExpiresAt, userId: 7001, packageReadToken: 'package-key' }) }])[0]!;
 
     clock += 7.5 * 3600_000;
     expect(await renewGitHubSignInIfDue(deps())).toBe('renewed');
@@ -228,11 +275,72 @@ describe('keeping the GitHub sign-in renewed', () => {
     new ConnectionRepository().updateStatus(row.id, 'failed');
     resetGitHubSignIn();
     const other = deps({ exchange: vi.fn(async (): Promise<GitHubAccessAnswer> => ({ state: 'granted', access: access('fourth') })),
-      reach: vi.fn(async () => ({ login: 'erin', installations: [] })) });
+      reach: vi.fn(async () => ({ login: 'erin', userId: 7002, installations: [] })) });
     await connectGitHub({ deps: other });
     await connectGitHub({ deps: other });
     expect(stored()).toMatchObject({ apiToken: 'access-fourth', login: 'erin' });
     expect(stored()).not.toHaveProperty('packageReadToken');
+  });
+
+  it('gives the Railway image key only to the same GitHub account, judged by its number and not its name', async () => {
+    const stored = () => getSecretStore().decryptObject<Record<string, unknown>>(savedGitHubSignIn()!.connection.credentialsEncrypted);
+    const seed = (extra: Record<string, unknown>) => {
+      const first = access('first');
+      const [row] = new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: getSecretStore().encryptObject({
+        apiToken: first.accessToken, login: 'dave', refreshToken: first.refreshToken, accessExpiresAt: first.accessExpiresAt,
+        refreshExpiresAt: first.refreshExpiresAt, packageReadToken: 'package-key', ...extra }) }]);
+      new ConnectionRepository().updateStatus(row!.id, 'failed');
+      resetGitHubSignIn();
+    };
+    const signIn = async (who: { login: string; userId: number }) => {
+      const d = deps({ exchange: vi.fn(async (): Promise<GitHubAccessAnswer> => ({ state: 'granted', access: access('next') })),
+        reach: vi.fn(async () => ({ ...who, installations: [] })) });
+      await connectGitHub({ deps: d });
+      expect(await connectGitHub({ deps: d })).toMatchObject({ status: 'connected' });
+    };
+
+    // GitHub lets someone else take a name after its owner renames: same name, different account.
+    seed({ userId: 81 });
+    await signIn({ login: 'dave', userId: 999 });
+    expect(stored()).not.toHaveProperty('packageReadToken');
+    expect(stored()).toMatchObject({ apiToken: 'access-next', userId: 999 });
+
+    // The same account under a new name keeps its key.
+    seed({ userId: 81 });
+    await signIn({ login: 'dave-renamed', userId: 81 });
+    expect(stored()).toMatchObject({ login: 'dave-renamed', userId: 81, packageReadToken: 'package-key' });
+
+    // A sign-in saved before the account number was recorded cannot prove whose key it is.
+    seed({});
+    await signIn({ login: 'dave', userId: 81 });
+    expect(stored()).not.toHaveProperty('packageReadToken');
+  });
+
+  it('stores the renewed access even when a package key is added while GitHub is answering', async () => {
+    const stored = () => getSecretStore().decryptObject<Record<string, unknown>>(
+      new ConnectionRepository().findByProviderAndScope('github', null)!.credentialsEncrypted);
+    save(access('first'));
+    clock += 7.5 * 3600_000;
+    const renew = vi.fn(async (): Promise<GitHubAccessAnswer> => {
+      // Another process adds the Railway image key between the read and the write.
+      const repository = new ConnectionRepository();
+      const row = repository.findByProviderAndScope('github', null)!;
+      repository.updateVerifiedCredentialsIfUnchanged(row, getSecretStore().encryptObject({ ...stored(), packageReadToken: 'package-key' }),
+        { action: 'connection.credentials.updated', resourceType: 'connection', resourceId: row.id, details: {} }, true);
+      return { state: 'granted', access: access('second') };
+    });
+    expect(await renewGitHubSignInIfDue(deps({ renew }))).toBe('renewed');
+    // GitHub has already cancelled the old renewal token, so the new one must be the one saved.
+    expect(stored()).toMatchObject({ apiToken: 'access-second', refreshToken: 'renew-second', packageReadToken: 'package-key' });
+    expect(new ConnectionRepository().findByProviderAndScope('github', null)!.status).toBe('verified');
+  });
+
+  it('does not write renewed access over a different sign-in that replaced it meanwhile', async () => {
+    save(access('first'));
+    clock += 7.5 * 3600_000;
+    const renew = vi.fn(async (): Promise<GitHubAccessAnswer> => { save(access('someone-else')); return { state: 'granted', access: access('second') }; });
+    expect(await renewGitHubSignInIfDue(deps({ renew }))).not.toBe('renewed');
+    expect(savedGitHubSignIn()!.credentials.apiToken).toBe('access-someone-else');
   });
 
   it('ignores a pasted key, which has nothing to renew', async () => {
@@ -246,6 +354,13 @@ describe('keeping the GitHub sign-in renewed', () => {
 describe('GitHub sign-in requests', () => {
   const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
   const now = new Date('2026-12-02T12:00:00Z');
+
+  it('identifies the signed-in account by GitHub\'s number for it, and reads nothing without one', async () => {
+    // https://docs.github.com/en/rest/users/users#get-the-authenticated-user returns both `login` and the stable `id`.
+    const reply = (user: unknown) => (async (url: string) => json(String(url).endsWith('/user') ? user : { installations: [] })) as unknown as typeof fetch;
+    expect(await readGitHubAppReach('a', reply({ login: 'dave', id: 7001 }))).toEqual({ login: 'dave', userId: 7001, installations: [] });
+    expect(await readGitHubAppReach('a', reply({ login: 'dave' }))).toBeUndefined();
+  });
 
   it('asks for a code and reads the grant without any client secret', async () => {
     const sent: Array<[string, URLSearchParams]> = [];

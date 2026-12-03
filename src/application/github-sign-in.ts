@@ -13,15 +13,19 @@ import { openInBrowser } from './local-paste-page.js';
 /**
  * Connecting GitHub by signing in through the browser, and keeping that access renewed.
  *
- * Sign-in states, held in this process:
+ * Sign-in states. A pending code is kept encrypted in the data directory, so a later command (a second CLI run)
+ * continues the same sign-in instead of starting over:
  *   none -> waiting (a code was issued)        connect, when nothing is saved
  *   waiting -> none + saved connection         GitHub granted access
  *   waiting -> none                            the code ran out or the person declined; the next connect issues a new code
  * There is one saved sign-in per computer, stored as the unscoped GitHub connection, so every project uses it.
  *
- * Renewal: GitHub's access lasts eight hours and each renewal token works once. Only the holder of the renewal lock
- * may call GitHub, it re-reads the saved access first, and it writes the result only if the saved access is still
- * the one it read. A renewal token GitHub rejects marks the connection failed, which asks the person to sign in again.
+ * Renewal states: due -> renewing (lock held; GitHub cancels the old renewal token as it answers) -> stored.
+ * What must stay true: once GitHub has answered, its new access and renewal token reach the saved row, even when
+ * another write changed that row meanwhile (a package key being added). Renewal replaces only the access fields of
+ * the sign-in it renewed; a row that now holds a different sign-in or a pasted key is left alone. Only the holder
+ * of the renewal lock may call GitHub. A renewal token GitHub rejects marks the connection failed, which asks the
+ * person to sign in again.
  */
 export interface GitHubSignInCredentials {
   apiToken: string;
@@ -29,6 +33,8 @@ export interface GitHubSignInCredentials {
   refreshToken: string;
   accessExpiresAt: string;
   refreshExpiresAt: string;
+  /** GitHub's number for the account. Absent on a sign-in saved before it was recorded. */
+  userId?: number;
   /** Pasted separately, only for a host that pulls the app's private image (Railway). */
   packageReadToken?: string;
 }
@@ -66,9 +72,36 @@ const defaults: GitHubSignInDeps = {
   reachable: (accessToken, repository) => gitHubRepositoryReachable(accessToken, repository),
 };
 
-let waiting: (GitHubDeviceCode & { nextCheckAt: number }) | undefined;
+type PendingSignIn = GitHubDeviceCode & { nextCheckAt: number };
 
-export function resetGitHubSignIn(): void { waiting = undefined; }
+const pendingFile = () => path.join(getDataDir(), 'github-sign-in.pending');
+
+/** The device code can be exchanged for access, so it is only ever written encrypted. */
+function readPending(): PendingSignIn | undefined {
+  try {
+    const pending = getSecretStore().decryptObject<Partial<PendingSignIn>>(fs.readFileSync(pendingFile(), 'utf8'));
+    if (typeof pending.deviceCode === 'string' && typeof pending.userCode === 'string' && typeof pending.verificationUrl === 'string'
+      && typeof pending.expiresAt === 'string' && typeof pending.intervalSeconds === 'number' && typeof pending.nextCheckAt === 'number') {
+      return pending as PendingSignIn;
+    }
+  } catch { /* Missing or unreadable: there is no sign-in to continue. */ }
+  return undefined;
+}
+
+function writePending(pending: PendingSignIn): void {
+  const file = pendingFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, getSecretStore().encryptObject(pending), { mode: PRIVATE_FILE_MODE });
+  fs.renameSync(temporary, file);
+}
+
+function clearPending(): void {
+  try { fs.unlinkSync(pendingFile()); } catch { /* Already gone. */ }
+}
+
+/** Forgets a sign-in that is waiting for approval. */
+export function resetGitHubSignIn(): void { clearPending(); }
 
 /** The saved browser sign-in, if the unscoped GitHub connection is one. Older pasted keys have no renewal token. */
 export function savedGitHubSignIn(): { connection: Connection; credentials: GitHubSignInCredentials } | undefined {
@@ -82,18 +115,38 @@ export function savedGitHubSignIn(): { connection: Connection; credentials: GitH
   return { connection, credentials: credentials as GitHubSignInCredentials };
 }
 
-/** The read:packages key Railway needs is pasted separately onto this connection; it stays with the account it was verified for. */
-const encrypt = (login: string, access: GitHubAccess, packageReadToken?: string): string => getSecretStore().encryptObject({ apiToken: access.accessToken, login,
-  refreshToken: access.refreshToken, accessExpiresAt: access.accessExpiresAt, refreshExpiresAt: access.refreshExpiresAt,
-  ...(packageReadToken ? { packageReadToken } : {}) } satisfies GitHubSignInCredentials);
+const encrypt = (credentials: GitHubSignInCredentials): string => getSecretStore().encryptObject(credentials);
 
-function savedPackageKey(login: string): string | undefined {
+const accessFields = (access: GitHubAccess) => ({ apiToken: access.accessToken, refreshToken: access.refreshToken,
+  accessExpiresAt: access.accessExpiresAt, refreshExpiresAt: access.refreshExpiresAt });
+
+/**
+ * The read:packages key Railway needs is pasted separately onto this connection. A new sign-in keeps it only for
+ * the same GitHub account, judged by GitHub's number for it: a name can be renamed and claimed by someone else.
+ * A saved sign-in with no recorded number cannot prove whose key it is, so the key is not carried over.
+ */
+function savedPackageKey(userId: number): string | undefined {
   const connection = new ConnectionRepository().findByProviderAndScope('github', null);
   if (!connection) return undefined;
   try {
-    const saved = getSecretStore().decryptObject<{ login?: unknown; packageReadToken?: unknown }>(connection.credentialsEncrypted);
-    return saved.login === login && typeof saved.packageReadToken === 'string' ? saved.packageReadToken : undefined;
+    const saved = getSecretStore().decryptObject<{ userId?: unknown; packageReadToken?: unknown }>(connection.credentialsEncrypted);
+    return typeof saved.userId === 'number' && saved.userId === userId && typeof saved.packageReadToken === 'string' ? saved.packageReadToken : undefined;
   } catch { return undefined; }
+}
+
+/**
+ * Changes the saved row of the sign-in whose renewal token was just used, keeping whatever else another write put
+ * on that row meanwhile. False when that sign-in is no longer the one saved.
+ */
+function updateRenewedSignIn(spentRefreshToken: string, status: 'verified' | 'failed', access?: GitHubAccess): boolean {
+  const repository = new ConnectionRepository();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = savedGitHubSignIn();
+    if (!current || current.connection.status !== 'verified' || current.credentials.refreshToken !== spentRefreshToken) return false;
+    const next = access ? encrypt({ ...current.credentials, ...accessFields(access) }) : current.connection.credentialsEncrypted;
+    if (repository.recordVerificationIfUnchanged(current.connection, status, next)) return true;
+  }
+  return false;
 }
 
 async function connected(accessToken: string, reach: GitHubAppReach, repository: string | undefined, deps: GitHubSignInDeps): Promise<GitHubConnectResult> {
@@ -110,6 +163,8 @@ async function connected(accessToken: string, reach: GitHubAppReach, repository:
  */
 export async function connectGitHub(params: { repository?: string; waitMs?: number; deps?: Partial<GitHubSignInDeps> } = {}): Promise<GitHubConnectResult> {
   const deps = { ...defaults, ...params.deps };
+  let waiting = readPending();
+  if (waiting && Date.parse(waiting.expiresAt) <= deps.now().getTime()) { clearPending(); waiting = undefined; }
   if (!waiting) {
     await renewGitHubSignInIfDue(deps);
     const saved = savedGitHubSignIn();
@@ -119,46 +174,55 @@ export async function connectGitHub(params: { repository?: string; waitMs?: numb
       if (reach) return connected(saved.credentials.apiToken, reach, params.repository, deps);
       return { status: 'failed', message: 'GitHub could not be reached to check the saved sign-in. Try again in a moment.' };
     }
-  }
-  if (waiting && Date.parse(waiting.expiresAt) <= deps.now().getTime()) waiting = undefined;
-  if (!waiting) {
     const code = await deps.requestCode(deps.now());
     if (!code) return { status: 'failed', message: 'GitHub did not issue a sign-in code. Try again in a moment.' };
-    waiting = { ...code, nextCheckAt: deps.now().getTime() + code.intervalSeconds * 1000 };
+    writePending({ ...code, nextCheckAt: deps.now().getTime() + code.intervalSeconds * 1000 });
     deps.openBrowser(code.verificationUrl);
     return { status: 'waiting', userCode: code.userCode, verificationUrl: code.verificationUrl, expiresAt: code.expiresAt };
   }
   const deadline = deps.now().getTime() + (params.waitMs ?? 20_000);
   for (;;) {
-    const current = waiting;
+    // Another process may have checked since: its next allowed time and slower pace apply here too.
+    const current: PendingSignIn | undefined = readPending();
+    if (!current || current.deviceCode !== waiting.deviceCode) {
+      // Finished elsewhere. Report what was saved instead of polling a code that no longer exists.
+      const saved = savedGitHubSignIn();
+      const reach = saved?.connection.status === 'verified' ? await deps.reach(saved.credentials.apiToken) : undefined;
+      if (saved && reach) return connected(saved.credentials.apiToken, reach, params.repository, deps);
+      return { status: 'failed', message: 'The GitHub sign-in ended before it was approved. Start the connection again to get a new code.' };
+    }
+    waiting = current;
     const pause = current.nextCheckAt - deps.now().getTime();
     if (pause > 0) {
       if (deps.now().getTime() + pause > deadline) break;
       await deps.sleep(pause);
     }
+    // Claim this check before asking, so two processes do not poll GitHub at once.
+    writePending({ ...current, nextCheckAt: deps.now().getTime() + current.intervalSeconds * 1000 });
     const result = await deps.exchange(current.deviceCode, deps.now());
     if (result.state === 'granted') {
       const reach = await deps.reach(result.access.accessToken);
+      clearPending();
       if (!reach) {
         // GitHub granted access but would not say whose it is. Saving it unnamed would hide later mistakes.
-        waiting = undefined;
         return { status: 'failed', message: 'GitHub approved the sign-in but the account could not be read. Start the connection again.' };
       }
-      new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: encrypt(reach.login, result.access, savedPackageKey(reach.login)) }]);
-      waiting = undefined;
+      const packageReadToken = savedPackageKey(reach.userId);
+      new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: encrypt({
+        ...accessFields(result.access), login: reach.login, userId: reach.userId, ...(packageReadToken ? { packageReadToken } : {}) }) }]);
       return connected(result.access.accessToken, reach, params.repository, deps);
     }
     if (result.state === 'ended') {
-      waiting = undefined;
+      clearPending();
       return { status: 'failed', message: result.reason === 'declined' ? 'The GitHub sign-in was declined. Start the connection again to get a new code.'
         : 'The GitHub sign-in code ran out before it was approved. Start the connection again to get a new code.' };
     }
-    current.intervalSeconds += result.state === 'pending' && result.slowDown ? 5 : 0;
-    current.nextCheckAt = deps.now().getTime() + current.intervalSeconds * 1000;
+    const intervalSeconds = current.intervalSeconds + (result.state === 'pending' && result.slowDown ? 5 : 0);
     if (Date.parse(current.expiresAt) <= deps.now().getTime()) {
-      waiting = undefined;
+      clearPending();
       return { status: 'failed', message: 'The GitHub sign-in code ran out before it was approved. Start the connection again to get a new code.' };
     }
+    writePending({ ...current, intervalSeconds, nextCheckAt: deps.now().getTime() + intervalSeconds * 1000 });
   }
   return { status: 'waiting', userCode: waiting.userCode, verificationUrl: waiting.verificationUrl, expiresAt: waiting.expiresAt };
 }
@@ -205,17 +269,12 @@ export async function renewGitHubSignInIfDue(overrides: Partial<GitHubSignInDeps
     try {
       const saved = savedGitHubSignIn();
       if (!saved || saved.connection.status !== 'verified' || !due(saved.credentials, deps.now())) return 'not-needed';
-      const repository = new ConnectionRepository();
+      const spent = saved.credentials.refreshToken;
       const result: GitHubAccessAnswer = Date.parse(saved.credentials.refreshExpiresAt) <= deps.now().getTime()
-        ? { state: 'ended', reason: 'expired' } : await deps.renew(saved.credentials.refreshToken, deps.now());
-      if (result.state === 'granted') {
-        repository.recordVerificationIfUnchanged(saved.connection, 'verified', encrypt(saved.credentials.login, result.access, saved.credentials.packageReadToken));
-        return 'renewed';
-      }
-      if (result.state === 'ended') {
-        repository.recordVerificationIfUnchanged(saved.connection, 'failed', saved.connection.credentialsEncrypted);
-        return 'ended';
-      }
+        ? { state: 'ended', reason: 'expired' } : await deps.renew(spent, deps.now());
+      // 'renewed' and 'ended' are reported only once the saved row says so.
+      if (result.state === 'granted') return updateRenewedSignIn(spent, 'verified', result.access) ? 'renewed' : 'unknown';
+      if (result.state === 'ended') return updateRenewedSignIn(spent, 'failed') ? 'ended' : 'unknown';
       return 'unknown';
     } finally { release(); }
   } catch { return 'unknown'; }

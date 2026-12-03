@@ -46,6 +46,8 @@ export const GitHubCredentialsSchema = z.object({
   packageReadToken: z.string().min(1).optional(),
   // Set by the browser sign-in (src/application/github-sign-in.ts); apiToken is then renewed access, not a pasted key.
   refreshToken: z.string().min(1).optional(),
+  // GitHub's number for the signed-in account. A pasted package key stays only with this account.
+  userId: z.number().int().positive().safe().optional(),
   accessExpiresAt: z.iso.datetime().optional(),
   refreshExpiresAt: z.iso.datetime().optional(),
 }).strict();
@@ -1368,7 +1370,7 @@ providerRegistry.register({
       defaultScalarKey: 'apiToken',
       localEnvInputs: localConnectionRoleInputs('github'),
       // Written only by the browser sign-in; never asked for or accepted in a form.
-      agentManagedKeys: ['refreshToken', 'accessExpiresAt', 'refreshExpiresAt'],
+      agentManagedKeys: ['refreshToken', 'userId', 'accessExpiresAt', 'refreshExpiresAt'],
     },
   },
   factory: (credentials) => {
