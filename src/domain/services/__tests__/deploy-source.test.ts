@@ -7,8 +7,6 @@ import { ProjectRepository } from '../../../adapters/db/repositories/project.rep
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
-import { CloudRunAdapter } from '../../../adapters/providers/gcp/cloudrun.adapter.js';
-import { RailwayAdapter } from '../../../adapters/providers/railway/railway.adapter.js';
 import { buildDeploySourceEnvVars, resolveGitDeploySource } from '../deploy-source.js';
 
 beforeEach(() => {
@@ -18,7 +16,7 @@ beforeEach(() => {
 });
 
 describe('buildDeploySourceEnvVars', () => {
-  it('lets the hosting adapter project only its scoped source credential', () => {
+  it('never copies the saved GitHub access into the deployed app', () => {
     const project = new ProjectRepository().create({
       name: 'hls-property-care',
       defaultPlatform: 'cloudrun',
@@ -33,24 +31,24 @@ describe('buildDeploySourceEnvVars', () => {
       }),
     });
 
-    const vars = buildDeploySourceEnvVars(project, new CloudRunAdapter());
+    const vars = buildDeploySourceEnvVars(project);
     expect(vars).toEqual({
       HYPERVIBE_SOURCE_REPO_URL: 'https://github.com/davejohnson/hls-property-care.git',
       HYPERVIBE_SOURCE_REVISION: 'main',
-      HYPERVIBE_GITHUB_TOKEN: 'gh-scoped-token',
     });
+    expect(JSON.stringify(vars)).not.toContain('gh-scoped-token');
     expect(JSON.stringify(vars)).not.toContain('must-not-be-projected');
   });
 
-  it('returns no vars without a git remote and no token for adapters without the capability', () => {
+  it('returns no vars without a git remote', () => {
     const bare = new ProjectRepository().create({ name: 'no-remote' });
-    expect(buildDeploySourceEnvVars(bare, new CloudRunAdapter())).toEqual({});
+    expect(buildDeploySourceEnvVars(bare)).toEqual({});
 
     const withRemote = new ProjectRepository().create({
       name: 'railway-app',
       gitRemoteUrl: 'https://github.com/davejohnson/railway-app.git',
     });
-    const vars = buildDeploySourceEnvVars(withRemote, new RailwayAdapter(), 'release/staging');
+    const vars = buildDeploySourceEnvVars(withRemote, 'release/staging');
     expect(vars.HYPERVIBE_SOURCE_REPO_URL).toBe('https://github.com/davejohnson/railway-app.git');
     expect(vars.HYPERVIBE_SOURCE_REVISION).toBe('release/staging');
     expect(vars.HYPERVIBE_GITHUB_TOKEN).toBeUndefined();

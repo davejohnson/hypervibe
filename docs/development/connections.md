@@ -209,9 +209,12 @@ secret.
 - A repository the person has not included answers as absent. `connect` reports that as "choose repositories" with
   the app's install link, and keeps "could not check" separate.
 - The sign-in cannot read GitHub Packages; GitHub accepts only classic personal access tokens there.
+- Saved GitHub access never leaves Hypervibe. A deploy passes the repository address and revision only, never the
+  access itself, which GitHub cancels at each renewal.
 
-Verified live on 2026-12-01 with a test app: sign-in, renewal without a secret, repository selection, reading
-workflows, secret names and the billing usage report. Not yet verified: writes, organization-owned repositories.
+Verified live on 2026-12-02 with `hypervibe-auth`: sign-in, renewal without a secret, an included repository,
+reading workflows, secret names and the billing usage report, and that GitHub rejects the previous access straight
+after a renewal. Not yet verified: writes, organization-owned repositories.
 Tracking: [#991](https://github.com/davejohnson/hypervibe/issues/991).
 
 ## Credential roles during setup

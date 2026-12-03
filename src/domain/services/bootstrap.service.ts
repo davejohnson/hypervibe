@@ -326,7 +326,6 @@ export async function executeBootstrap(params: {
     && hostingAdapter.capabilities.supportsDeferredDeploy === true);
   const sourceEnvVars = buildDeploySourceEnvVars(
     project,
-    hostingAdapter,
     deploySource.source?.branch
       ?? params.deploy?.branch
       ?? 'main'
