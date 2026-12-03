@@ -326,6 +326,8 @@ and the Hypervibe database stay local.
 
 ## Domains and DNS
 
+For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery.
+
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,
 name and account/project/subscription scope, plus a verified connection. Infer
