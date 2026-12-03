@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { makePlanReport, type PlanReport } from '../../domain/plan/plan-report.js';
+import { makePlanReport, type PlanReport, type PlanReportAction } from '../../domain/plan/plan-report.js';
 import { renderPlanReportHtml } from '../plan-report-html.js';
 import { reviewDetail } from '../local-review.js';
 
@@ -218,4 +218,52 @@ describe('explaining plan actions to an app builder', () => {
       })]);
       expect(row(renderPlanReportHtml(input), 'storage:uploads')).toMatch(verb);
     });
+});
+
+describe('the approval page after a click-through of real saved plans', () => {
+  const act = (id: string, name: string, extra: Partial<PlanReportAction> = {}): PlanReportAction => ({
+    id, name, kind: 'secret', provider: 'gcp', type: 'update', verified: true,
+    requiresConfirm: false, billable: false, dataBearing: false, addresses: [], fields: [], dependsOn: [], ...extra,
+  });
+  const plan = (actions: PlanReportAction[], warnings: string[] = []): PlanReport =>
+    ({ planId: 'saved-id', project: 'Example', scope: 'infrastructure-engine', blocked: [], warnings, actions });
+  const page = (input: PlanReport) => reviewDetail({ id: input.planId, kind: 'plan', title: 'Deployment plan', project: input.project, report: input,
+    details: [], aliases: [], status: 'Awaiting approval', approval: { digest: 'd' } }, '/v/', '/v/r/x', [], 'csrf');
+
+  it('names a group of changes as their own titles do, and links to the first of them', () => {
+    const adopted = ['a', 'b', 'c'].map(name => act('secret:' + name, name, { addresses: ['google_secret_manager_secret.' + name],
+      reason: `OpenTofu will adopt the explicitly selected existing google_secret_manager_secret.${name}.` }));
+    const html = page(plan([act('service:web', 'web', { kind: 'service' }), ...adopted]));
+    expect(html).toContain('<a href="#action-1">Bring 3 secrets under Hypervibe management</a>');
+    expect(html).not.toContain('Update 3 secrets');
+    expect(page(plan([act('service:web', 'web', { kind: 'service' }), ...['a', 'b', 'c'].map(name => act('secret:' + name, name))])))
+      .toContain('<a href="#action-1">Update 3 secrets</a>');
+  });
+
+  it('says an unread access change in plain words', () => {
+    const html = page(plan([act('database:postgres', 'postgres', { kind: 'database',
+      fieldChanges: ['Change access from existing access rule to access rule changed, details not reviewed.'] })]));
+    expect(html).toContain('Changes an access rule. Hypervibe has not reviewed the details.');
+  });
+
+  it('shows a plan saved by an earlier build in today’s words', () => {
+    const html = page(plan([act('service:web', 'web', { kind: 'service', type: 'create' })], [
+      'New service "web" will receive the managed database contract through DATABASE_URL. Hypervibe can verify variable attachment but cannot prove application code consumes it; declare service.databaseEnvAliases for legacy runtime names.',
+      'First step only: this plan only sets up the service "web". The rest of "staging" cannot be planned until that exists. After this plan is applied, a second plan covers the bucket "media", the bucket "media", the database "postgres" and 3 secrets; it is shown for approval before anything in it is created.',
+    ]));
+    expect(html).toContain('The new service &quot;web&quot; gets its database address as DATABASE_URL.');
+    expect(html).not.toContain('managed database contract');
+    expect(html).toContain('A second plan then covers the bucket &quot;media&quot;, the database &quot;postgres&quot; and 3 secrets, for you to approve separately.');
+  });
+
+  it('puts the button straight after what must be weighed, and what comes next after the button', () => {
+    const html = page(plan([act('service:web', 'web', { kind: 'service', type: 'create' })], [
+      'First step only: this plan only sets up the service "web". A second plan then covers 3 secrets, for you to approve separately.',
+      'Loaded 3 values from .env.', 'Something unfamiliar the reader should weigh.',
+    ]));
+    const at = (text: string) => { const index = html.indexOf(text); expect(index, text).toBeGreaterThan(-1); return index; };
+    expect(at('Check before you approve')).toBeLessThan(at('id="approval"'));
+    expect(at('id="approval"')).toBeLessThan(at('What happens next'));
+    expect(at('id="approval"')).toBeLessThan(at('Technical notes'));
+  });
 });

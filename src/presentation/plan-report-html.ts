@@ -6,7 +6,7 @@ import { planReportBrowser } from './plan-report-browser.js';
 import { cloudFacts } from './plan-report-links.js';
 import { groupPlanNotices } from './plan-report-notices.js';
 import { planReportStyle } from './plan-report-style.js';
-import { needsAttention } from './plan-plain-words.js';
+import { needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
 import { describePlanAction, routinePlanActions, isQueueDisconnect } from './plan-action-copy.js';
 
@@ -53,10 +53,10 @@ function fact(label: string, value?: string) {
 }
 function notice(label: string, messages: string[], className: string, detail?: { index: number; label: string }) {
   const link = detail ? ` <a href="#action-${detail.index}">${escape(detail.label)}</a>` : '';
-  return messages.length ? `<div class="notice ${className}"><h3>${label}</h3><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul>${link}</div>` : '';
+  return messages.length ? `<div class="notice ${className}"><h3>${label}</h3><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul>${link}</div>` : '';
 }
 function folded(label: string, messages: string[]) {
-  return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul></details>` : '';
+  return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul></details>` : '';
 }
 function node(group: MapGroup, accessCheck: boolean) {
   const provider = providerName(group.provider);
@@ -179,7 +179,8 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   for (const action of sorted) {
     if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified) continue;
     // Only changes that would be told in the same words are told together.
-    const key = [action.type, action.kind, action.provider, action.billable, inBrief(describePlanAction(action, lightTone, report.setupPurpose).effect)].join('|');
+    const told = describePlanAction(action, lightTone, report.setupPurpose);
+    const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
     alike.set(key, [...(alike.get(key) ?? []), action]);
   }
   const lines: string[] = [];
@@ -192,7 +193,12 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
       group.forEach(member => told.add(member));
       const shared = inBrief(describePlanAction(action, lightTone, report.setupPurpose).effect);
       const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
-      lines.push(`<li><a href="#review">${action.type === 'create' ? 'Add' : 'Update'} ${group.length} ${escape(manyOf(action.kind))}</a> <span class="muted">· ${escape(where)}</span><p>${escape(names)}${shared ? '. ' + escape(shared) : ''}</p></li>`);
+      const many = group.length + ' ' + manyOf(action.kind);
+      // The line says what the actions' own titles say, so the list and the details agree.
+      const title = describePlanAction(action, lightTone, report.setupPurpose).title;
+      const label = /^Bring .* under Hypervibe management$/.test(title) ? `Bring ${many} under Hypervibe management`
+        : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
+      lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a> <span class="muted">· ${escape(where)}</span><p>${escape(names)}${shared ? '. ' + escape(shared) : ''}</p></li>`);
       continue;
     }
     told.add(action);
@@ -296,7 +302,7 @@ ${rows && brief ? `<ol class="action-list">${rows}</ol>` : rows ? `<div class="r
 </section>`;
 }
 
-export function renderPlanNotices(report: PlanReport, separateStagedFollowUp = false) {
+export function renderPlanNotices(report: PlanReport) {
   const { warnings, costs, next, detail, background } = groupPlanNotices(report);
   // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
   const notes = warnings.filter(warning => !needsAttention(warning));
@@ -304,12 +310,14 @@ export function renderPlanNotices(report: PlanReport, separateStagedFollowUp = f
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
     + notice('Database cost and protection', costs, 'info');
-  const nextSteps = notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', notes);
+  const after = notice('What happens next', next, 'info', detail);
+  const reference = folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', notes);
   const section = (content: string) => content ? `<section class="notices" aria-label="Plan notices">${content}</section>` : '';
-  // Only a staged plan's later work is informational. Other setup notices can describe current costs or access.
-  return separateStagedFollowUp && background !== undefined
-    ? { decision: section(notices), followUp: section(nextSteps) }
-    : { decision: section(notices + nextSteps), followUp: '' };
+  // The button follows what the reader must weigh. What comes after approval, and the folded notes, follow the button,
+  // unless a line about what comes next names a cost: that is part of the decision.
+  const costly = next.some(line => /\b(?:charg|cost|bill)/i.test(line));
+  return costly ? { decision: section(notices + after), followUp: section(reference) }
+    : { decision: section(notices), followUp: section(after + reference) };
 }
 
 export function renderPlanFacts(report: PlanReport, localReview = false): string {
@@ -347,5 +355,5 @@ ${options.localReview ? '' : `<header class="mast"><div class="mast-inner"><div 
 <svg class="brand-mark" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m3 18 5-12m1 12 5-12m1 12 5-12"/></svg>
 Hypervibe <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
 <main><div class="title-row"><h1>${escape(report.project)}</h1>${report.environment ? `<span class="environment">Environment · ${escape(report.environment)}</span>` : ''}</div>
-${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${renderPlanNotices(report).decision}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
+${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${Object.values(renderPlanNotices(report)).join('')}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
 }

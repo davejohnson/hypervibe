@@ -1,7 +1,7 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
 import { actionTitle, isSecretReadPermission, providerName } from './plan-report-map.js';
 import { cloudChangeEffects } from './plan-cloud-changes.js';
-import { plainReason } from './plan-plain-words.js';
+import { plainChange, plainReason } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
   project: 'project', environment: 'environment', service: 'app service', volume: 'storage volume',
@@ -122,7 +122,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     for (const change of changes.slice(0, 3)) {
       if (rename && change === 'This plan does not describe the changed settings individually.') continue;
       facts.push(routine && change === 'Change the address used to check the service’s health.'
-        ? 'Change the address the host uses for its “still there?” check.' : change);
+        ? 'Change the address the host uses for its “still there?” check.' : plainChange(change));
     }
     if (more.length) facts.push(`The full action lists ${more.length} more setting change${more.length === 1 ? '' : 's'}.`);
     if (action.verified && action.type === 'create' && action.kind === 'queue' && action.id === 'queue:' + action.name) {
