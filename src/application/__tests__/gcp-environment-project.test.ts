@@ -250,10 +250,10 @@ it('keeps a matching repository default and blocks a different requested project
 
 it('preserves a bound project and region when proposing missing target settings', async () => {
   const { ctx, project, target, binding, specs, migrate } = boundMigration(false);
-  expect(await migrate({ gcpProjectId: staging })).toMatchObject({ ok: false });
-  expect(await migrate({ region: 'us-central1' })).toMatchObject({ ok: false });
   const preview = await migrate();
   expect(preview).toMatchObject({ ok: true, data: { status: 'needs_setup_approval', message: expect.stringContaining(production) } });
+  expect(await migrate({ gcpProjectId: staging })).toMatchObject({ ok: false });
+  expect(await migrate({ region: 'us-central1' })).toMatchObject({ ok: false });
   expect(specs.findLatest(project.id)?.revision).toBe(1);
   const { confirmSetup } = preview.data as { confirmSetup: string };
   ctx.repos.environments.update(target.id, { platformBindings: { ...binding, projectId: staging } });
