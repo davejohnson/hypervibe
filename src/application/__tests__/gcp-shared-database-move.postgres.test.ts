@@ -285,14 +285,18 @@ function standInPlan({ configuration, state, planId, verifyPlannedChanges }: Par
   const files = configuration.files as Record<string, Json>;
   if (state.partition === 'project-shared') {
     const instance = files['shared-database.tf.json'].resource.google_sql_database_instance.shared;
-    const present = google.servers.some((server) => server.name === instance.name);
+    const present = google.servers.find((server) => server.name === instance.name);
     if (!present) {
       // Google reports the version a server really runs; the local server standing for this one runs whatever this machine has.
       add('google_sql_database_instance.shared', 'create', () => { google.servers.push({ name: instance.name, region: instance.region, state: 'RUNNABLE', connectionName: `${GCP}:${REGION}:${instance.name}`, databaseVersion: `POSTGRES_${major}`,
         settings: { userLabels: instance.settings[0].user_labels, deletionProtectionEnabled: instance.settings[0].deletion_protection_enabled } }); });
     }
+    const protection = instance.settings[0].deletion_protection_enabled;
+    const changed = present && present.settings.deletionProtectionEnabled !== protection;
+    if (changed) add('google_sql_database_instance.shared', 'update', () => { present.settings.deletionProtectionEnabled = protection; });
+    const values = (protect?: boolean) => ({ name: instance.name, project: GCP, region: REGION, deletion_protection: protect, settings: [{ deletion_protection_enabled: protect }] });
     const shown = { format_version: '1.2', resource_changes: [{ address: 'google_sql_database_instance.shared', type: 'google_sql_database_instance',
-      change: { actions: [present ? 'no-op' : 'create'], before: present ? { name: instance.name } : null, after: { name: instance.name } } }] };
+      change: { actions: [changed ? 'update' : present ? 'no-op' : 'create'], before: present ? values(present.settings.deletionProtectionEnabled) : null, after: values(protection) } }] };
     if (verifyPlannedChanges && !verifyPlannedChanges(shown)) return Promise.resolve({ ok: false, stage: 'plan review', error: 'The saved engine plan does not match the reviewed change.' });
     shownPlans.set(planId, shown);
   } else {
@@ -724,15 +728,16 @@ describe.runIf(major >= 15)('and back: moving that database from its own server 
     const refused = await apply(prepared);
     expect(refused.receipts.find((entry) => entry.actionId === 'shared-database:allocate'))
       .toMatchObject({ status: 'blocked', message: expect.stringContaining('Deletion protection is off') });
-    expect(await blockedBy(shared())).toContain('Deletion protection is off');
+
     expect(await tenants()).toEqual([]);
     expect(record()).toEqual({ instanceName: ownServer });
     expect(web()).toBe(before.web);
-    sharedServer.settings.deletionProtectionEnabled = true;
     const protectedPlan = await plan(shared());
+    expect(protectedPlan.confirmActions).toContain('shared-database:allocate');
     // Hypervibe is stopped between Google storing the shared database's login and Hypervibe recording it. Running again carries on.
     google.stoppedAfterStoring = 'hv-production-database-url';
     expect((await apply(protectedPlan)).success).toBe(false);
+    expect(sharedServer.settings.deletionProtectionEnabled).toBe(true);
     google.stoppedAfterStoring = '';
     expect(urls()).toHaveLength(before.urls + 1);
     expect(web()).toBe(before.web);

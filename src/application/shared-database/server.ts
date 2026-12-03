@@ -1,5 +1,6 @@
 import type { GcpDatabaseHost } from '../gcp-database-location.js';
 import crypto from 'node:crypto';
+import { changedPaths } from '../../adapters/engine/opentofu/plan-mapping.js';
 import { sharedCloudSqlMajor as SHARED_SERVER_MAJOR_VERSION } from '../../domain/spec/database-defaults.js';
 import type { EngineConfiguration, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
 import { GCP_SHARED_DATABASE_LABEL as SHARED_SERVER_LABEL } from '../../domain/services/gcp-database-location.js';
@@ -54,9 +55,9 @@ export type FoundServer = { state: 'absent' } | { state: 'present'; server: Seen
 export function allocationProtectionProblem(server: SeenServer, scope: SharedServerScope): string | undefined {
   if (scope.host || server.deletionProtection === true) return;
   if (server.deletionProtection === false) {
-    return `Deletion protection is off on the app's shared database server (${server.instanceName}). Adding a database requires protection. If you intend to finish removing the server, run hv_plan for this project with scope="shared-database" and intent="remove" to review the deletion. After removal, run hv_plan for this environment to create a protected server.`;
+    return `Deletion protection is off on the app's shared database server (${server.instanceName}). Run hv_plan again to review turning protection on and adding the database together.`;
   }
-  return `Google did not report whether deletion protection is enabled on the app's shared database server (${server.instanceName}). Run hv_plan again when Cloud SQL reports that protection is on.`;
+  return `Google did not report whether deletion protection is enabled on the app's shared database server (${server.instanceName}). Hypervibe must confirm protection before creating a database. Run hv_plan again.`;
 }
 
 /**
@@ -141,18 +142,19 @@ export function sharedServerProtection(): string {
   return `It starts with ${RETAINED_BACKUPS} daily backups and ${TRANSACTION_LOG_DAYS} days of point-in-time recovery, and deletion protection is on.`;
 }
 
-export type ServerOperation = 'create' | 'update' | 'delete';
+export type ServerOperation = 'create' | 'update' | 'protect' | 'delete';
 
 /**
  * Checks the engine's own plan: it changes the shared server and nothing else, does exactly `operation` to it, and the
  * server it names (in its saved state for an update or delete, in the configuration for a create) is `instanceName`,
  * the one found by its label in Google's list. A plan that only takes the server over counts as an update.
  */
-export function serverPlanReview(operation: ServerOperation, instanceName: string): (shownPlan: unknown) => boolean {
+export function serverPlanReview(operation: ServerOperation, instanceName: string, scope: SharedServerScope): (shownPlan: unknown) => boolean {
   return (shownPlan) => {
     const rows = (shownPlan as { resource_changes?: unknown } | null)?.resource_changes;
     if (!Array.isArray(rows)) return false;
-    type Change = { actions?: unknown; before?: { name?: unknown } | null; after?: { name?: unknown } | null; importing?: unknown };
+    type Instance = { name?: unknown; project?: unknown; region?: unknown; deletion_protection?: boolean; settings?: Array<{ deletion_protection_enabled?: boolean }> };
+    type Change = { actions?: unknown; before?: Instance | null; after?: Instance | null; importing?: unknown; after_unknown?: unknown };
     const changing = (rows as Array<{ address?: unknown; change?: Change }>).filter((row) => {
       const actions = row.change?.actions;
       return !(Array.isArray(actions) && actions.length === 1 && (actions[0] === 'no-op' || actions[0] === 'read')) || Boolean(row.change?.importing);
@@ -161,6 +163,15 @@ export function serverPlanReview(operation: ServerOperation, instanceName: strin
     const change = changing[0]!.change!;
     const actions = Array.isArray(change.actions) ? change.actions.join(',') : '';
     const takeover = Boolean(change.importing) && (actions === 'no-op' || actions === 'update');
+    if (operation === 'protect') {
+      return actions === 'update' && !change.importing && change.before?.name === instanceName && change.after?.name === instanceName
+        && change.after.project === scope.gcpProjectId && change.after.region === scope.region
+        && change.after.deletion_protection === true && change.after.settings?.length === 1 && change.after.settings[0]?.deletion_protection_enabled === true
+        // The provider computes settings.version when it updates the instance.
+        && changedPaths(change.after, change.after, change.after_unknown).every(path => path.join('.') === 'settings.0.version')
+        && changedPaths(change.before, change.after, undefined).every(path =>
+          ['deletion_protection', 'settings.0.deletion_protection_enabled', 'settings.0.version'].includes(path.join('.')));
+    }
     if (!(actions === operation || (operation === 'update' && takeover))) return false;
     const named = (side: { name?: unknown } | null | undefined) => side?.name === instanceName;
     return operation === 'create' ? named(change.after) && change.before == null

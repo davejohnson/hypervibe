@@ -89,6 +89,8 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
       && (!destroys || (action.dataBearing === true && action.requiresConfirm === true))
       && (sharedStep !== 'unprotect-server' || action.requiresConfirm === true)
       && (sharedStep !== 'allocate' || action.metadata?.host === undefined || action.requiresConfirm === true)
+      && (action.metadata?.restoreProtection === undefined || (action.metadata.restoreProtection === true && sharedStep === 'allocate'
+        && action.type === 'create' && action.metadata.host === undefined && action.requiresConfirm === true))
       // The switch shuts the app out of its database for a while: it is never applied without the person saying so.
       && (sharedStep !== 'switch' || action.requiresConfirm === true)
       && (sharedStep !== 'server' || (action.billable === true && action.requiresConfirm === true));
