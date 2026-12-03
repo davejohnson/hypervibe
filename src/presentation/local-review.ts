@@ -171,14 +171,15 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision"><form hidden id="approval" method="post" action="${path}/approve">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escape(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button></form>
-<p id="approval-note">After approval, return to your agent to apply the plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
+<p id="approval-note">After you approve, return to your agent to carry out the plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
     : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Return to your agent to apply the plan.</p></div>` : '';
   const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
     ? '' : `<div class="current-state">${state(item)}</div>`;
   const heading = `${context ? `<p class="review-context">${context}</p>` : ''}<h1>${escape(title)}</h1>${status}`;
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
   const facts = report ? renderPlanFacts(report, true) : '';
-  const summary = report ? renderPlanOverview(report, single) + repositoryPullRequestReview(report) + renderPlanNotices(report) : '';
+  const summary = report ? renderPlanOverview(report, single) + repositoryPullRequestReview(report) : '';
+  const notices = report && renderPlanNotices(report, Boolean(single && canApprove));
   const disclosure = report ? `<details class="plan-details"><summary>Plan details</summary>${saved}${rename ? facts : ''}${renderPlanActions(report)}</details>` : '';
-  return page(title, home, `<div class="review-decision">${heading}${report ? '' : saved}${summary}${rename ? '' : facts}${details}${approval}${disclosure}${links}</div>`, canApprove ? approvalScript : undefined, Boolean(report));
+  return page(title, home, `<div class="review-decision">${heading}${report ? '' : saved}${summary}${notices?.decision ?? ''}${rename ? '' : facts}${details}${approval}${notices?.followUp ?? ''}${disclosure}${links}</div>`, canApprove ? approvalScript : undefined, Boolean(report));
 }

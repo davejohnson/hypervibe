@@ -109,7 +109,7 @@ describe('standalone infrastructure plan report', () => {
     expect(sentence([action('r', 'R', { type: 'replace' })])).toBe('1 proposed action, including 1 replacement.');
     expect(sentence([action('n', 'N', { type: 'noop' })])).toBe('No changes proposed. The to-do list can take a nap.');
     expect(sentence([])).toBe('This plan lists no actions.');
-    expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBe('1 proposed action.');
+    expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBeUndefined();
   });
 
   it('lists only what changes, plus anything unchanged that still needs an OK', () => {
@@ -166,12 +166,12 @@ describe('standalone infrastructure plan report', () => {
       scope: 'managed-ci-bindings', warnings: [note, ...expected, risk],
     }));
     expect(html).toContain('<h3>What happens next</h3><ul><li>This plan only sets up the hosting identity.');
-    expect(html).toContain('a second plan covers the service &quot;web&quot;');
-    expect(html).toContain('Warnings (1)</h3><ul><li>' + risk + '</li>');
-    expect(html).toContain('<details class="notice info"><summary>Not checked yet, because this is the first step (3)</summary>');
+    expect(html).toContain('A second plan then covers the service &quot;web&quot;');
+    expect(html).toContain('Warnings</h3><ul><li>' + risk + '</li>');
+    expect(html).toContain('<details class="notice info"><summary>Not checked yet, because this is the first step</summary>');
     expect(html).not.toContain('First step only');
     // Without the note the same lines are ordinary warnings: an existing environment that cannot be read is a real problem.
-    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('Warnings (3)</h3>');
+    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('Warnings</h3>');
   });
 
   it('keeps real risks visible and leaves traffic changes in the scope of their plan', () => {
@@ -179,7 +179,7 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release, destructive, 'A new provider warning.'],
     }));
-    expect(html).toContain('Warnings (2)</h3><ul><li>' + destructive + '</li><li>A new provider warning.</li>');
+    expect(html).toContain('Warnings</h3><ul><li>' + destructive + '</li><li>A new provider warning.</li>');
     expect(html).toContain('Releasing the app is a separate step.');
     const trafficPlan = report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release],
@@ -194,7 +194,7 @@ describe('standalone infrastructure plan report', () => {
     }));
     expect(html).toContain('creates the database login and makes the Redis address available');
     expect(html).toContain('connect your app to the database and Redis');
-    expect(html).toContain('Warnings (1)</h3><ul><li>' + qualifiedCost + '</li>');
+    expect(html).toContain('Warnings</h3><ul><li>' + qualifiedCost + '</li>');
     expect(html).not.toContain('Database cost and protection');
   });
 

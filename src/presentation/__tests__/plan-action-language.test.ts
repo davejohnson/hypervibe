@@ -6,7 +6,7 @@ import { reviewDetail } from '../local-review.js';
 const step = (type: string, kind: string, name: string, extra: Record<string, unknown> = {}) => ({
   id: kind + ':' + name, type, verified: true, resource: { kind, name, provider: 'railway' }, ...extra,
 });
-const report = (actions: unknown[], extra: { blocked?: string[]; warnings?: string[] } = {}) =>
+const report = (actions: unknown[], extra: { scope?: string; blocked?: string[]; warnings?: string[] } = {}) =>
   makePlanReport({ planId: 'plan-id', project: 'Post Office', environment: 'staging', scope: 'full', actions, ...extra });
 function decision(input: PlanReport) {
   return reviewDetail({ id: input.planId, kind: 'plan', title: 'Infrastructure plan', project: input.project, report: input,
@@ -17,6 +17,37 @@ const beforeApproval = (html: string) => text(html.slice(0, html.indexOf('id="ap
 const row = (html: string, id: string) => text(html.split('data-action="' + id + '"')[1]!.split('<summary>')[1]!.split('</summary>')[0]!);
 
 describe('explaining plan actions to an app builder', () => {
+  it('shows one first-step service as a plain change, then the approve button, with no counts or provider IDs', () => {
+    const reason = "Create only this environment's empty web instance under accepted service bd3d9221-aefa-4668-871c-e3fd029a6a01; preserve other environments";
+    const warning = 'Using API_KEY from the shared .env. Check it is right for "staging".';
+    const later = 'First step only: this plan only sets up the service "web". A second plan then covers the bucket "media", for you to approve separately.';
+    const local = decision(report([step('noop', 'database', 'existing', { dataBearing: true }), step('create', 'service', 'web', { reason, billable: true, requiresConfirm: true })], { scope: 'hosting-bindings', warnings: [warning, later] }));
+    const explanation = beforeApproval(local);
+    expect(local).toContain('<h1>Create the “web” app service</h1>');
+    expect(explanation).toContain('Starts empty, in this environment only. This can incur charges.');
+    // The one listed action already says all of this.
+    expect(explanation).not.toMatch(/1 proposed action|flagged for confirmation|1 may incur charges|holds data/);
+    // The provider's own ID stays with the action's details, not in the sentence the reader decides on.
+    expect(explanation).not.toContain('bd3d9221');
+    expect(text(local.slice(local.indexOf('id="review"')))).toContain('bd3d9221-aefa-4668-871c-e3fd029a6a01');
+    expect(explanation).toContain(warning.replace(/"/g, '&quot;'));
+    expect(local).toContain('<h3>Warnings</h3>');
+    expect(explanation).not.toContain('A second plan then covers');
+    expect(local.slice(local.indexOf('id="approval"'))).toContain('A second plan then covers the bucket &quot;media&quot;');
+    expect(text(local)).toContain('return to your agent');
+  });
+  it('keeps a data warning for one proposed action on both the approval and export', () => {
+    const input = report([step('update', 'database', 'archive', { dataBearing: true, billable: true, requiresConfirm: true })]);
+    for (const html of [beforeApproval(decision(input)), text(renderPlanReportHtml(input)).split('Resource map')[0]!]) {
+      expect(html).toContain('1 holds data');
+      expect(html).toContain('This can incur charges.');
+      expect(html).not.toMatch(/1 proposed action|1 flagged for confirmation|1 may incur charges/);
+    }
+  });
+  it('ends a recorded reason with a full stop before the next sentence', () => {
+    const local = decision(report([step('create', 'service', 'web', { reason: 'Create the service for this app', billable: true })]));
+    expect(beforeApproval(local)).toContain('Create the service for this app. This can incur charges.');
+  });
   it('shows the one decision before approval and puts the underlying setup behind a disclosure', () => {
     const unchanged = Array.from({ length: 48 }, (_, n) => step('noop', 'service', 'service-' + n));
     const plan = makePlanReport({ planId: 'setup-example', project: 'field-notes', scope: 'Google Cloud project setup',

@@ -51,12 +51,11 @@ function fact(label: string, value?: string) {
   return value ? `<div><dt>${label}</dt><dd>${value}</dd></div>` : '';
 }
 function notice(label: string, messages: string[], className: string, detail?: { index: number; label: string }) {
-  const heading = className === 'info' ? label : `${label} (${messages.length})`;
   const link = detail ? ` <a href="#action-${detail.index}">${escape(detail.label)}</a>` : '';
-  return messages.length ? `<div class="notice ${className}"><h3>${heading}</h3><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul>${link}</div>` : '';
+  return messages.length ? `<div class="notice ${className}"><h3>${label}</h3><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul>${link}</div>` : '';
 }
 function folded(label: string, messages: string[]) {
-  return messages.length ? `<details class="notice info"><summary>${escape(label)} (${messages.length})</summary><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul></details>` : '';
+  return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul></details>` : '';
 }
 function node(group: MapGroup, accessCheck: boolean) {
   const provider = providerName(group.provider);
@@ -122,13 +121,13 @@ function headline(report: PlanReport, pending: PlanReportAction[], lightTone: bo
   return quantity(pending.length, 'proposed action') + (removals.length ? ', including ' + listed(removals) : '') + '.';
 }
 
-function attentionBadges(actions: PlanReportAction[]): string {
+function attentionBadges(actions: PlanReportAction[], oneListedAction: boolean): string {
   const steps = (count: number) => count === 1 ? '1 step' : `${count} steps`;
   return ([
     [actions.filter(action => action.requiresConfirm).length, 'confirm', () => 'flagged for confirmation', (n: number) => `${steps(n)} ${n === 1 ? 'requires' : 'require'} explicit confirmation.`],
     [actions.filter(action => action.billable).length, 'cost', () => 'may incur charges', (n: number) => `${steps(n)} may incur provider charges.`],
     [actions.filter(action => action.dataBearing).length, 'data', (n: number) => n === 1 ? 'holds data' : 'hold data', (n: number) => `${steps(n)} ${n === 1 ? 'touches' : 'touch'} something that stores your data.`],
-  ] as Array<[number, string, (n: number) => string, (n: number) => string]>).filter(([count]) => count)
+  ] as Array<[number, string, (n: number) => string, (n: number) => string]>).filter(([count, kind]) => count && (!oneListedAction || kind === 'data'))
     .map(([count, kind, label, tip]) => `<span class="badge" data-badge="${kind}" title="${escape(tip(count))}" aria-label="${escape(tip(count))}">${count} ${label(count)}</span>`).join('');
 }
 
@@ -149,7 +148,8 @@ function reviewPriority(action: PlanReportAction): number {
 export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeof describePlanAction>): string {
   const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
   const pending = proposedActions(report);
-  const badges = attentionBadges(accessCheck ? report.actions : pending);
+  const oneListedAction = !accessCheck && pending.length === 1 && !pending[0]!.repositoryFiles?.length;
+  const badges = attentionBadges(accessCheck ? report.actions : pending, oneListedAction);
   const flags = badges ? `<span class="badges">${badges}</span>` : '';
   if (accessCheck) {
     return flags ? `<p class="headline">${flags}</p>` : '';
@@ -165,7 +165,9 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
     return `<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(providerName(action.provider))}</span>${effect ? `<p>${escape(effect)}</p>` : ''}</li>`;
   }).join('');
   const more = others.length > preview.length ? `<a href="#review">Review all ${pending.length} proposed actions ↓</a>` : '';
-  return `<div class="plan-overview"><p class="headline"><span>${escape(headline(report, pending, lightTone))}</span>${flags}</p>${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
+  const counted = headline(report, pending, lightTone);
+  const sentence = oneListedAction && counted === '1 proposed action.' ? '' : `<span>${escape(counted)}</span>`;
+  return `<div class="plan-overview">${sentence || flags ? `<p class="headline">${sentence}${flags}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
 }
 
 function repositoryFileLabel(path: string): string {
@@ -251,13 +253,18 @@ ${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" 
 </section>`;
 }
 
-export function renderPlanNotices(report: PlanReport): string {
+export function renderPlanNotices(report: PlanReport, separateStagedFollowUp = false) {
   const { warnings, costs, next, detail, background } = groupPlanNotices(report);
   const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
-    + notice('Database cost and protection', costs, 'info') + notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []);
-  return notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : '';
+    + notice('Database cost and protection', costs, 'info');
+  const nextSteps = notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []);
+  const section = (content: string) => content ? `<section class="notices" aria-label="Plan notices">${content}</section>` : '';
+  // Only a staged plan's later work is informational. Other setup notices can describe current costs or access.
+  return separateStagedFollowUp && background !== undefined
+    ? { decision: section(notices), followUp: section(nextSteps) }
+    : { decision: section(notices + nextSteps), followUp: '' };
 }
 
 export function renderPlanFacts(report: PlanReport, localReview = false): string {
@@ -295,5 +302,5 @@ ${options.localReview ? '' : `<header class="mast"><div class="mast-inner"><div 
 <svg class="brand-mark" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m3 18 5-12m1 12 5-12m1 12 5-12"/></svg>
 Hypervibe <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
 <main><div class="title-row"><h1>${escape(report.project)}</h1>${report.environment ? `<span class="environment">Environment · ${escape(report.environment)}</span>` : ''}</div>
-${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${renderPlanNotices(report)}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
+${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${renderPlanNotices(report).decision}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
 }

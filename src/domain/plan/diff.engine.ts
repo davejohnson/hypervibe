@@ -1498,8 +1498,8 @@ export function diffEnvironment(input: {
       const serviceSpec = spec.services[serviceAction.resource.name];
       if (!serviceSpec || Object.keys(serviceSpec.databaseEnvAliases ?? {}).length > 0) continue;
       warnings.push(
-        `New service "${serviceAction.resource.name}" will receive the managed database contract through ${canonicalKey}. `
-        + `Hypervibe can verify variable attachment but cannot prove application code consumes it; declare service.databaseEnvAliases for legacy runtime names.`
+        `The new service "${serviceAction.resource.name}" gets its database address as ${canonicalKey}. `
+        + `If the app reads a different name, add it to databaseEnvAliases for this service.`
       );
     }
   }

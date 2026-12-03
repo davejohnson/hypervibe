@@ -242,3 +242,14 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
     actions, blocked: [...blocked], warnings,
   };
 }
+
+const reviewTitles: Record<string, string> = {
+  full: 'Deployment plan', 'managed-ci-bindings': 'Hosting setup, first step', 'hosting-bindings': 'Hosting setup, first step',
+};
+/** The heading of a saved plan's review page. Internal scope names are identifiers, not words for the reader. */
+export function planReviewTitle(scope: string): string {
+  if (Object.hasOwn(reviewTitles, scope)) return reviewTitles[scope]!;
+  if (!/^[a-z]+(?:-[a-z]+)+$/.test(scope)) return scope;
+  const words = scope.replace(/-/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
