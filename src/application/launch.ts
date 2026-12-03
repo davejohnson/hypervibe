@@ -258,7 +258,7 @@ async function runLaunch(ctx: CommandContext, params: {
       const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
       const imported = (environment?.platformBindings as { engine?: EngineBinding } | undefined)?.engine?.importedSecrets;
       const collected = await collectOutsideKeys(ctx, { project: params.project, spec: params.spec, environmentName: params.environmentName,
-        keys: planned.missingOutsideKeys, ...(imported ? { importedSecrets: imported } : {}),
+        keys: planned.missingOutsideKeys, missingOnly: true, ...(imported ? { importedSecrets: imported } : {}),
         ...(params.sourceDirectory ? { sourceDirectory: params.sourceDirectory } : {}), purpose: `launch ${params.environmentName}` });
       if (collected.status !== 'collected') return collected;
       planned = await planInfrastructureEngine(ctx, params);

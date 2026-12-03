@@ -1,9 +1,9 @@
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { recaptchaReservedNames, recaptchaSlotAvailable, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
+import { recaptchaSlotAvailable, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
-import { declaredInfrastructureKeys } from '../domain/services/infrastructure-env-keys.js';
+import { protectedRuntimeKeys } from '../domain/services/infrastructure-env-keys.js';
 import { isReservedRuntimeEnvKey } from '../domain/services/runtime-env-policy.js';
 import { engineSecretStore, isBuildTokenKey } from './engine-secrets.js';
 import type { CommandContext } from './context.js';
@@ -14,10 +14,6 @@ export interface RecaptchaPair { siteKey: string; legacySecret: string }
 type Blocked = { kind: 'blocked'; message: string };
 type DeliveryReview = Blocked | { kind: 'engine'; evidence: string; changedSlots: string[] }
   | { kind: 'railway'; planId: string; changedSlots: string[] };
-
-function protectedRuntimeKeys(env: ProjectSpec['environments'][string]): Set<string> {
-  return new Set([...declaredInfrastructureKeys(env), ...recaptchaReservedNames(env)]);
-}
 
 function destinationProblem({ spec, environmentName }: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair): string | undefined {
   const env = spec.environments[environmentName];
