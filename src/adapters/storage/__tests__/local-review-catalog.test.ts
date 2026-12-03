@@ -87,36 +87,101 @@ describe('local review catalog', () => {
     expect(() => catalog.approve(id,digest)).toThrow();
   });
 
-  it('checks the native setup manifest and encrypted plan, and keeps prior decisions when the preview is replaced', () => {
+  function savedGoogleSetup() {
     const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir};
     const folder = setupPlansDirectory(scope);
     fs.mkdirSync(folder,{recursive:true});
     const planId = 'setup-'+randomUUID(), intent = 'a'.repeat(64), createdAt = new Date().toISOString();
     const binary = Buffer.from('encrypted private fixture');
     const configuration = {files:{},resources:{}}, manifest = {contributions:{}};
+    const actions = [{id:'staging-build-access',type:'create',verified:true,
+      resource:{kind:'permission', name:'Build access', provider:'gcp'},
+      diff:[{field:'google_project_iam_member.build.access',from:'resource absent',to:'access rule added, details not reviewed'}]}];
     const saved = {planId,intent,projectName:'Example',createdAt,configuration,manifest,baseline:setupDataDigest(manifest),
-      planned:{ok:true,actions:document.actions,blockers:[],segment:{id:'opentofu:'+planId,engine:'opentofu',engineVersion:OPENTOFU_VERSION,
+      planned:{ok:true,actions,blockers:[],segment:{id:'opentofu:'+planId,engine:'opentofu',engineVersion:OPENTOFU_VERSION,
         configurationDigest:configurationDigest(configuration),planDigest:createHash('sha256').update(binary).digest('hex')}}};
     fs.writeFileSync(path.join(folder,planId+'.tfplan'),binary);
     fs.writeFileSync(path.join(folder,planId+'.config.json'),JSON.stringify(configuration));
     const intentFile = path.join(folder,'setup-'+intent+'.json');
     fs.writeFileSync(intentFile,JSON.stringify(saved));
-    saveSetupReport(scope,saved);
     const catalog = new LocalReviewCatalog(dir);
+    saveSetupReport(scope,saved);
+    const reportFile = path.join(folder,planId+'.report.json');
+    const snapshot = fs.readFileSync(reportFile,'utf8');
+    return {scope,folder,planId,intentFile,saved,catalog,reportFile,snapshot};
+  }
+
+  it('shows complete permission changes and rechecks the native setup manifest and encrypted plan', () => {
+    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup();
+    fs.unlinkSync(reportFile); // Older previews have only the native plan.
+    expect(catalog.get(planId)?.status).toBe('Awaiting approval');
+    fs.writeFileSync(reportFile,snapshot);
+    expect(catalog.get(planId)).toMatchObject({status:'Awaiting approval',report:{actions:[{
+      fieldChanges:['Change access from resource absent to access rule added, details not reviewed.'],
+    }]}});
     const digest = catalog.get(planId)!.approval!.digest;
     expect(digest).toBe(reviewDigest('setup','p','review-project',planId,saved));
-    const approvedAt = catalog.approve(planId,digest).approval!.approvedAt!;
+    const baseline = path.join(folder,'../setup-manifest.json');
+    fs.writeFileSync(baseline,JSON.stringify({contributions:{later:{}}}));
+    expect(catalog.get(planId)?.status).toBe('Historical plan');
+    fs.unlinkSync(baseline);
     fs.writeFileSync(path.join(folder,planId+'.tfplan'),'changed');
     expect(catalog.get(planId)?.approval).toBeUndefined();
+  });
+
+  it('withholds damaged or changed reports before and after browser approval', () => {
+    const {scope,planId,catalog,reportFile,snapshot} = savedGoogleSetup();
+    fs.writeFileSync(reportFile,'incomplete');
+    expect(catalog.get(planId)?.approval).toBeUndefined();
+    const mismatched = JSON.parse(snapshot);
+    mismatched.report.actions[0].fieldChanges = ['unverified-private-text'];
+    mismatched.checksum = setupReportChecksum(scope.projectId,mismatched.report);
+    fs.writeFileSync(reportFile,JSON.stringify(mismatched));
+    expect(catalog.get(planId)?.approval).toBeUndefined();
+    expect(JSON.stringify(catalog.get(planId))).not.toContain('unverified-private-text');
+    fs.writeFileSync(reportFile,snapshot);
+    catalog.approve(planId,catalog.get(planId)!.approval!.digest);
+    mismatched.report.actions[0].name = 'modified destination';
+    mismatched.checksum = setupReportChecksum(scope.projectId,mismatched.report);
+    fs.writeFileSync(reportFile,JSON.stringify(mismatched));
+    expect(catalog.get(planId)?.previouslyApproved).toBeUndefined();
+    expect(catalog.get(planId)?.report).toBeUndefined();
+  });
+
+  it('keeps the approved display in its original project when the native setup plan is replaced', () => {
+    const oldJournal = new Database(path.join(dir,'local-reviews.sqlite'));
+    oldJournal.exec(`CREATE TABLE approvals(planId TEXT,digest TEXT,displayDigest TEXT,approvedAt TEXT,PRIMARY KEY(planId,digest));
+      CREATE TABLE setup_history(projectId TEXT,targetId TEXT,planId TEXT,digest TEXT,status TEXT,updatedAt TEXT,PRIMARY KEY(projectId,targetId,planId,digest))`);
+    oldJournal.close();
+    const {scope,planId,intentFile,catalog,reportFile,snapshot} = savedGoogleSetup();
+    const digest = catalog.get(planId)!.approval!.digest;
+    const approvedAt = catalog.approve(planId,digest).approval!.approvedAt!;
     fs.unlinkSync(intentFile);
     expect(catalog.get(planId)?.details.join(' ')).toContain(approvedAt);
-    const reportFile = path.join(folder,planId+'.report.json');
+    expect(catalog.get(planId)?.report?.actions[0]?.fieldChanges).toEqual(JSON.parse(snapshot).report.actions[0].fieldChanges);
+    const otherScope = { ...scope, projectId:'another-owner' };
+    const otherFolder = setupPlansDirectory(otherScope);
+    fs.mkdirSync(otherFolder,{recursive:true});
+    const movedReport = path.join(otherFolder,planId+'.report.json');
+    const copy = JSON.parse(snapshot);
+    copy.projectId = otherScope.projectId;
+    copy.checksum = setupReportChecksum(otherScope.projectId,copy.report);
+    fs.writeFileSync(movedReport,JSON.stringify(copy));
+    fs.unlinkSync(reportFile);
+    expect(catalog.get(planId)?.previouslyApproved).toBeUndefined();
+    fs.unlinkSync(movedReport);
+    fs.writeFileSync(reportFile,snapshot);
     const archive = JSON.parse(fs.readFileSync(reportFile,'utf8'));
     archive.report.credential = 'hidden-private-material';
     archive.checksum = setupReportChecksum('p',archive.report);
     fs.writeFileSync(reportFile,JSON.stringify(archive));
     expect(JSON.stringify(catalog.get(planId))).not.toContain('hidden-private-material');
     recordSetupReviewExecution(dir,'p','review-project',planId,digest,'failed');
+    archive.report.actions[0].name = 'different display';
+    archive.checksum = setupReportChecksum('p',archive.report);
+    fs.writeFileSync(reportFile,JSON.stringify(archive));
+    expect(catalog.get(planId)?.report).toBeUndefined();
+    fs.writeFileSync(reportFile,snapshot);
     expect(catalog.get(planId)).toMatchObject({status:'Failed'});
     expect(catalog.get(planId)?.approval).toBeUndefined();
   });

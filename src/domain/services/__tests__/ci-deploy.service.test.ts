@@ -491,42 +491,56 @@ describe('ci-deploy.service', () => {
       expect(message).not.toContain('GHCR');
     });
 
-    it('includes GHCR reconnect guidance when IMAGE_REGISTRY_* secrets are missing', () => {
-      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN']);
+    it('asks a Railway app to sign in to GitHub first, then for the one pasted image key', () => {
+      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'], { scope: 'acme/storefront' });
       expect(message).toContain('Missing provider secrets: IMAGE_REGISTRY_USERNAME, IMAGE_REGISTRY_TOKEN.');
-      expect(message).toContain('For Railway GHCR image pulls, packageReadToken');
-      expect(message).toContain('packageReadToken needs read:packages');
+      expect(message).toContain('Sign in to GitHub with hv_connections provider="github" scope="acme/storefront" action="connect".');
+      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages) to pull the app\'s private image');
+      expect(message).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo|combined/);
       expect(message).not.toContain('Connect and verify railway');
     });
 
     it('includes both guidance blocks when API and registry secrets are missing', () => {
       const message = missingProviderSecretsMessage('railway', ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_TOKEN']);
       expect(message).toContain('Connect and verify railway');
-      expect(message).toContain('For Railway GHCR image pulls, packageReadToken');
+      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages)');
     });
 
   });
 
   describe('githubCiDeployPermissionProblem', () => {
     it('returns null when no scopes are reported', () => {
-      expect(githubCiDeployPermissionProblem({})).toBeNull();
-      expect(githubCiDeployPermissionProblem({ scopes: [] })).toBeNull();
+      expect(githubCiDeployPermissionProblem({}, { connectionScope: null })).toBeNull();
+      expect(githubCiDeployPermissionProblem({ scopes: [] }, { connectionScope: null })).toBeNull();
     });
 
-    it('reports missing classic scopes with a reconnect hint', () => {
+    it('sends an older pasted key that lacks access to the sign-in instead of asking for another key', () => {
       const problem = githubCiDeployPermissionProblem(
         { scopes: ['read:packages'] },
-        { repo: 'davejohnson/billforge' }
+        { connectionScope: 'davejohnson/billforge' }
       );
       expect(problem).not.toBeNull();
       expect(problem!.missingScopes).toEqual(['repo', 'workflow']);
-      expect(problem!.hint).toContain('missing classic PAT scope(s): repo, workflow');
-      expect(problem!.hint).toContain('Reconnect GitHub with CI deploy permissions.');
-      expect(problem!.hint).toContain('scope="davejohnson/billforge"');
+      expect(problem!.hint).toContain('cannot set up deploys (it lacks repo, workflow)');
+      expect(problem!.hint).toContain('Sign in instead with hv_connections provider="github" action="connect".');
+      expect(problem!.hint).toContain('hv_connections provider="github" scope="davejohnson/billforge" action="remove"');
+      expect(problem!.hint).not.toContain('github.com/settings/');
+    });
+
+    it('names the saved key that actually matched, and what removing it affects', () => {
+      // An owner-wide key is the one in use for acme/shop; nothing is saved under acme/shop itself.
+      const ownerWide = githubCiDeployPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: 'acme/*' })!.hint;
+      expect(ownerWide).toContain('hv_connections provider="github" scope="acme/*" action="remove"');
+      expect(ownerWide).not.toContain('scope="acme/shop"');
+      expect(ownerWide).toContain('every acme repository');
+
+      const unscoped = githubCiDeployPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: null })!.hint;
+      expect(unscoped).toContain('Signing in replaces it');
+      expect(unscoped).not.toContain('action="remove"');
     });
 
     it('returns null when repo and workflow scopes are both present', () => {
-      expect(githubCiDeployPermissionProblem({ scopes: ['repo', 'workflow', 'read:packages'] })).toBeNull();
+      expect(githubCiDeployPermissionProblem({ scopes: ['repo', 'workflow', 'read:packages'] }, { connectionScope: null })).toBeNull();
     });
   });
 

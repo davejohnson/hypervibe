@@ -100,7 +100,7 @@ function runReviews(root: string, wanted?: string): NativeReviewArtifact[] {
 export class LocalReviewCatalog {
   constructor(private readonly dataDir = getDataDir()) {}
 
-  private collect(wanted?: string): ReviewArtifact[] {
+  private nativeItems(wanted?: string): NativeReviewArtifact[] {
     if (!fs.lstatSync(this.dataDir,{throwIfNoEntry:false})?.isDirectory()) return [];
     const history = readReviewHistory(this.dataDir);
     const items = new Map<string,NativeReviewArtifact>();
@@ -114,7 +114,7 @@ export class LocalReviewCatalog {
           details:['Several native records use this ID. Preview the intended operation again.'],aliases:[]});
         continue;
       }
-      const consent = history.approvals.find(row => row.planId === item.id && (row.digest === item.originalDigest || (item.archivedSetup && item.report && row.displayDigest === setupDataDigest(item.report))));
+      const consent = history.approvals.find(row => row.planId === item.id && row.digest === item.originalDigest);
       if (consent) item.previouslyApproved = true;
       if (consent && item.approval) {
         item.approval.approvedAt = consent.approvedAt;
@@ -123,7 +123,11 @@ export class LocalReviewCatalog {
       items.set(item.id,item);
     }
     addSavedFiles(path.join(this.dataDir,'reports'),items,wanted);
-    return [...items.values()].map(({ownerId: _ownerId, originalDigest: _originalDigest,archivedSetup: _archivedSetup, ...item}) => item).sort((a,b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.id.localeCompare(b.id));
+    return [...items.values()].sort((a,b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.id.localeCompare(b.id));
+  }
+
+  private collect(wanted?: string): ReviewArtifact[] {
+    return this.nativeItems(wanted).map(({ownerId: _ownerId, originalDigest: _originalDigest,archivedSetup: _archivedSetup, ...item}) => item);
   }
 
   list(): ReviewArtifact[] { return this.collect(); }
@@ -147,10 +151,10 @@ export class LocalReviewCatalog {
   }
 
   approve(id: string, digest: string): ReviewArtifact {
-    const item = this.get(id);
-    if (!nativeId.test(id) || !/^[a-f0-9]{64}$/.test(digest) || item?.approval?.digest !== digest || !item.report)
+    const item = nativeId.test(id) ? this.nativeItems(id).find(entry => entry.id === id) : undefined;
+    if (!/^[a-f0-9]{64}$/.test(digest) || item?.approval?.digest !== digest || !item.report)
       throw new Error('This plan changed or is no longer awaiting approval. Open its current review.');
-    recordReviewApproval(this.dataDir,id,digest,setupDataDigest(item.report),() => this.get(id)?.approval?.digest === digest);
+    recordReviewApproval(this.dataDir,id,digest,setupDataDigest(item.report),() => this.get(id)?.approval?.digest === digest,item.ownerId);
     const updated = this.get(id);
     if (!updated) throw new Error('The saved plan is no longer available.');
     return updated;

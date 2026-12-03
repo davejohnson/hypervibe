@@ -215,58 +215,26 @@ produces a reviewable file change.
 
 ## Connect GitHub
 
-Credential type for the simplest one-token setup: a classic GitHub personal
-access token with `repo`, `workflow`, and `read:packages`. Create it with the
-[combined Hypervibe scopes](https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages&description=Hypervibe%20CI%20deploys).
-
-For least privilege, use a
-[pre-filled fine-grained GitHub personal access token](https://github.com/settings/personal-access-tokens/new?name=Hypervibe%20repository&description=Manage%20one%20repository%20with%20Hypervibe&expires_in=90&actions=write&administration=write&contents=write&environments=write&issues=write&pull_requests=write&secrets=write&actions_variables=write&workflows=write)
-for repository management and a separate classic `read:packages` token. Choose
-the repository owner and select only the repositories Hypervibe should manage.
-The link pre-fills a 90-day expiry and the core permissions below; GitHub still
-requires you to choose the resource owner and repositories. Create the package
-token from the
-[pre-filled GHCR package-read link](https://github.com/settings/tokens/new?scopes=read:packages&description=Hypervibe%20GHCR%20pull).
-For the full `github` feature set, grant the fine-grained token:
-
-- Metadata: read (GitHub adds this automatically)
-- Administration: read/write
-- Actions: read/write
-- Contents: read/write
-- Pull requests: read/write
-- Issues: read/write
-- Secrets: read/write
-- Workflows: read/write
-- Dependabot alerts: read/write when dependency alerts/updates are enabled
-- Code scanning alerts: read/write when code scanning is enabled
-- Secret scanning alerts: read/write when secret scanning is enabled
-
-Organization policy can prevent a repository token from enabling Actions,
-scanning, or pull-request creation. Hypervibe reports that as blocked rather
-than claiming success. GitHub Advanced Security/code scanning can also require
-an eligible paid plan for private repositories; enabling it is confirmation-
-gated. See [GitHub's fine-grained permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
-
-To use one classic token with `repo`, `workflow` and `read:packages`, save it
-as `HYPERVIBE_GITHUB_TOKEN` in a local, gitignored dotenv file. Assign that
-one value to both roles for the repository.
+Sign in through the browser. There is no key to create or paste.
 
 ```text
-hv_connections provider="github" scope="OWNER/REPOSITORY" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_GITHUB_TOKEN","packageReadToken":"HYPERVIBE_GITHUB_TOKEN"}
+hv_connections provider="github" action="connect"
 ```
 
-An existing `NODE_AUTH_TOKEN` works with the same mapping. Use its name for
-both values in `credentialsMap`. A single reference with the default role gives
-Hypervibe repository access only. If this repository already has API access,
-you can assign the existing token to the package role alone.
+Hypervibe shows a short code and opens GitHub. Enter the code, approve, and
+choose the repositories Hypervibe may use; run the command again to finish, or
+any time to add repositories. One sign-in per computer covers every project.
+See [how the sign-in works](development/connections.md#github-browser-sign-in).
 
-```text
-hv_connections provider="github" scope="OWNER/REPOSITORY" credentialsKey="packageReadToken" credentialsRef="env:NODE_AUTH_TOKEN"
-```
+Organization policy can prevent Hypervibe from enabling Actions, scanning or
+pull-request creation. Hypervibe reports that as blocked rather than claiming
+success. GitHub Advanced Security/code scanning can also require an eligible
+paid plan for private repositories; enabling it is confirmation-gated.
 
-For least privilege, a fine-grained repository token can still be supplied as
-`apiToken`, with a separate classic `read:packages` PAT as
-`packageReadToken`. See [GitHub's PAT guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+Apps hosted on Railway need one more thing: a pasted `read:packages` key so
+Railway can pull the app's private image. Hypervibe asks for it when needed; see
+[the package key](github-package-read-connection.md). Google Cloud, AWS and
+Azure never need it.
 
 ## Provide the OpenAI key (only for AI automations)
 

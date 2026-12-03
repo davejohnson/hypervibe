@@ -80,7 +80,8 @@ export async function renewGitHubAccess(refreshToken: string, now = new Date(), 
   return result.state === 'pending' ? { state: 'unknown' } : result;
 }
 
-export interface GitHubAppReach { login: string; installations: Array<{ id: number; account: string; allRepositories: boolean }> }
+/** `userId` is GitHub's number for the account: a name can be renamed and later claimed by someone else, the number cannot. */
+export interface GitHubAppReach { login: string; userId: number; installations: Array<{ id: number; account: string; allRepositories: boolean }> }
 
 /** Who signed in, and which accounts they have let the app into. Undefined when GitHub could not be read. */
 export async function readGitHubAppReach(accessToken: string, fetchImpl: Fetch = fetch): Promise<GitHubAppReach | undefined> {
@@ -91,10 +92,11 @@ export async function readGitHubAppReach(accessToken: string, fetchImpl: Fetch =
     return response.json();
   };
   try {
-    const user = await get('/user') as { login?: unknown };
+    const user = await get('/user') as { login?: unknown; id?: unknown };
     const listed = await get('/user/installations?per_page=100') as { installations?: unknown };
-    if (typeof user.login !== 'string' || !Array.isArray(listed.installations)) return undefined;
-    return { login: user.login, installations: (listed.installations as Array<{ id?: unknown; account?: { login?: unknown }; repository_selection?: unknown }>)
+    if (typeof user.login !== 'string' || typeof user.id !== 'number' || !Number.isSafeInteger(user.id) || user.id <= 0
+      || !Array.isArray(listed.installations)) return undefined;
+    return { login: user.login, userId: user.id, installations: (listed.installations as Array<{ id?: unknown; account?: { login?: unknown }; repository_selection?: unknown }>)
       .flatMap(entry => typeof entry.id === 'number' && typeof entry.account?.login === 'string'
         ? [{ id: entry.id, account: entry.account.login, allRepositories: entry.repository_selection === 'all' }] : []) };
   } catch { return undefined; }

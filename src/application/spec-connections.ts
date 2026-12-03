@@ -1,5 +1,5 @@
 import { repositoryEnvironment } from '../domain/spec/repository-environment.js';
-import { githubPackagePullSetupKeys, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
+import { githubPackagePullSetup, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
 import type { CommandContext } from './context.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -20,7 +20,7 @@ type ChecklistItem = {
   guidance?: string;
   requiredCredentialKeys?: string[];
   missingCredentialKeys?: string[];
-  connectionAction?: { project: string; provider: string; scope?: string; action: 'verify' | 'describe'; role?: string | string[] };
+  connectionAction?: { project: string; provider: string; scope?: string; action: 'verify' | 'describe'; role?: string };
 };
 
 function summarizeUses(uses: ConnectionUse[]) {
@@ -158,19 +158,21 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
           connectionAction: { ...actionContext, action: 'verify', ...(scopedConnection.scope ? { scope: scopedConnection.scope } : {}) },
         }];
       }
-      const requiredCredentialKeys = githubPackagePullSetupKeys(scope);
+      const setup = githubPackagePullSetup(scope);
+      const requiredCredentialKeys = setup.requiredCredentialKeys;
+      const keyOnly = requiredCredentialKeys.length === 1;
       return [...fulfilled, {
         ...pending,
         status: 'missing',
         requiredCredentialKeys,
         missingCredentialKeys: verified ? ['packageReadToken'] : requiredCredentialKeys,
-        guidance: requiredCredentialKeys.length === 1
-          ? 'The image pull needs read:packages. Add packageReadToken to this repository’s verified GitHub connection.'
-          : 'Set up this repository’s GitHub connection with apiToken for workflow management and packageReadToken for image pulls. A combined classic token can be explicitly mapped to both roles.',
-        connectionAction: {
-          ...actionContext, action: 'describe', scope,
-          role: requiredCredentialKeys.length === 1 ? requiredCredentialKeys[0] : requiredCredentialKeys,
-        },
+        guidance: keyOnly
+          ? 'Railway needs one pasted GitHub key (read:packages) to pull the app’s private image. Add it to the saved GitHub connection.'
+          : 'Sign in to GitHub with hv_connections provider="github" action="connect". Railway then needs one pasted GitHub key (read:packages) to pull the app’s private image.',
+        // Sign in first. The key then goes on the connection that holds GitHub access (no scope for the sign-in).
+        connectionAction: keyOnly
+          ? { ...actionContext, action: 'describe', ...(setup.scope ? { scope: setup.scope } : {}), role: 'packageReadToken' }
+          : { ...actionContext, action: 'describe', scope },
       }];
     });
 
