@@ -5,6 +5,7 @@ export { observeAzureEngineDomain } from './azure-domain.js';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
+import { workloadNameProblems } from '../domain/services/resource-names.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
@@ -32,7 +33,7 @@ export { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-releas
 import { AzureEngineCredentialsSchema, type AzureEngineCredentials } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { azureEngineAuthentication, azureEngineBackend } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
 import {
-  WAKER_SECRET_KEY, azureAppsEnvironmentName, azureKey, azureProjectVaultName, azureSharedNames, azureStorageAccountName, azureVaultSecretName, buildAzureEnvironmentConfiguration,
+  WAKER_SECRET_KEY, azureAppsEnvironmentName, azureCiReleaseKey, azureWorkloadAlertName, azureKey, azureProjectVaultName, azureSharedNames, azureStorageAccountName, azureVaultSecretName, buildAzureEnvironmentConfiguration,
   buildAzureSharedConfiguration, buildAzureBuildConfiguration, type AzureEngineInput, type AzureSharedInput,
 } from '../adapters/providers/azure/tofu/azure-engine.config.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
@@ -715,6 +716,22 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const members = azureProjectEnvironments(spec);
   const bindings = azureProjectBindings(ctx, project.id);
   const problems = [...azureEngineProblems(spec, environmentName, bindings), ...placement.blocked];
+  const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
+  const legacy = Boolean(existing && azureLegacyNames(existing));
+  const prefix = azurePrefix(project.name, environmentName, legacy);
+  const namedIdentities = new Set(Object.values(azureSecretServices(spec, environmentName)).flat());
+  problems.push(...workloadNameProblems(environmentSpec.services, (name, service) => {
+    const resource = service.workloadKind === 'cron' ? 'Azure Container Apps job' : 'Azure Container App';
+    const key = azureKey(name);
+    const native = azureResourceName(prefix, name, legacy);
+    const targets = [`${resource} definition for "${key}"`, `${resource} "${native}"`];
+    if (monitorsEnvironment(environmentSpec)) {
+      targets.push(`Azure workload alert for "${key}"`, `Azure metric alert "${azureWorkloadAlertName(native, (service.workloadKind ?? 'web') === 'web')}"`);
+    }
+    if (environmentSpec.deploy?.strategy === 'branch') targets.push(`Azure release permission "${azureCiReleaseKey(name, service.workloadKind === 'cron')}"`);
+    if (namedIdentities.has(name)) targets.push(`Azure identity definition for "${key}"`, `Azure identity "${native}-id"`);
+    return targets;
+  }));
   if (problems.length) return { blocked: problems };
   const context = await resolveAzureInfrastructureContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
