@@ -339,9 +339,8 @@ export async function observeManagedWorkflowFiles(params: {
   liveContentHash: string | null;
   retiredPaths: string[];
   retiredFilePresent: boolean;
-  acceptance: 'rendered' | 'pinned' | 'drift';
   publicationChanges: string[];
-}> {
+} & ({ acceptance: 'rendered' | 'pinned' } | { acceptance: 'drift'; driftReason: string })> {
   const repository = await params.adapter.getRepository(params.owner, params.repo);
   if (repository.default_branch !== params.contract.workflow.branch) {
     throw new Error(
@@ -389,6 +388,35 @@ export async function observeManagedWorkflowFiles(params: {
           && params.contract.binding.inputHash === params.contract.inputHash
         ? 'pinned'
         : 'drift';
+  const drift: string[] = [];
+  if (acceptance === 'drift') {
+    const { workflow, binding, inputHash, renderedContentHash } = params.contract;
+    const reviewedCurrentFiles = binding?.contentHash === renderedContentHash;
+    const reviewedPaths = binding?.managedPaths;
+    const samePaths = reviewedPaths?.length === desiredObserved.length && desiredObserved.every(file => reviewedPaths.includes(file.path));
+    for (const [index, file] of desiredObserved.entries()) {
+      const label = file.path === workflow.path ? 'Workflow' : 'Companion file';
+      if (file.content === null) drift.push(`${label} ${file.path} is missing from ${workflow.branch}.`);
+      else if ((reviewedCurrentFiles && file.content !== desiredFiles[index]!.content)
+        || (samePaths && desiredObserved.length === 1 && binding?.contentHash && liveContentHash !== binding.contentHash)) {
+        drift.push(`${label} ${file.path} differs from its previously approved version.`);
+      }
+    }
+    if (!drift.length && samePaths && liveContentHash && binding?.contentHash && liveContentHash !== binding.contentHash) {
+      // Older reviews saved one hash for the whole set.
+      drift.push('The workflow files in GitHub differ from the set previously approved for this environment.');
+    }
+    for (const file of observed) {
+      if (file.retired && file.content !== null) drift.push(`Retired managed file ${file.path} is still present on ${workflow.branch}.`);
+    }
+    if (binding?.inputHash && binding.inputHash !== inputHash) {
+      if (liveContentHash && liveContentHash === binding.contentHash) drift.push(`The installed files for ${workflow.path} still match their saved review.`);
+      drift.push(`Workflow inputs have changed since ${workflow.path} was reviewed. These inputs cover deployment settings and required workflow checks.`);
+    } else if (liveContentHash && liveContentHash === binding?.contentHash && !binding.inputHash) {
+      drift.push(`There is no saved review of the workflow inputs for ${workflow.path}.`);
+    }
+    if (!drift.length) drift.push('Hypervibe could not match the workflow files in GitHub to a saved review.');
+  }
   const primary = desiredObserved.find(file => file.path === params.contract.workflow.path)?.content;
   const previousSource = !params.contract.workflow.promoteFromEnvironment && primary?.includes('      - name: Verify promotion release evidence\n')
     && /^          HYPERVIBE_PROMOTE_FROM_ENVIRONMENT: "([^"\r\n]+)"$/m.exec(primary)?.[1];
@@ -398,7 +426,7 @@ export async function observeManagedWorkflowFiles(params: {
     liveContentHash,
     retiredPaths,
     retiredFilePresent,
-    acceptance,
+    ...(acceptance === 'drift' ? { acceptance, driftReason: drift.join(' ') } : { acceptance }),
     publicationChanges: [
       acceptance === 'drift' && removedPushDeployNotice(primary, params.contract.workflow.content, params.contract.workflow.environment),
       previousSource && `Merging this change removes the successful ${previousSource} release requirement for ${params.contract.workflow.environment}.`,
