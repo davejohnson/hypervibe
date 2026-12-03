@@ -72,3 +72,26 @@ const workingNotes = [
 export function needsAttention(warning: string): boolean {
   return !workingNotes.some(pattern => pattern.test(warning));
 }
+
+/** A setting change the review could name but not read, told as what it means for the reader. */
+export function plainChange(change: string): string {
+  if (change === 'Change access from existing access rule to access rule changed, details not reviewed.') return 'Changes an access rule. Hypervibe has not reviewed the details.';
+  if (change === 'Change access from resource absent to access rule added, details not reviewed.') return 'Adds an access rule. Hypervibe has not reviewed the details.';
+  return change;
+}
+
+/** A plan saved by an earlier build keeps the words of its day. The page shows them in today's. */
+export function plainNotice(recorded: string): string {
+  let text = recorded
+    .replace(/^New service "([^"]+)" will receive the managed database contract through (\w+)\. .*$/s,
+      'The new service "$1" gets its database address as $2. If the app reads a different name, add it to databaseEnvAliases for this service.')
+    .replace(/The rest of "[^"]+" cannot be planned until that exists\. After this plan is applied, a second plan covers (.+?); it is shown for approval before anything in it is created\./,
+      'A second plan then covers $1, for you to approve separately.')
+    .replace(/ That second plan needs values for (.+?)\. This one does not\./, ' It needs values for $1; this one does not.');
+  // Several actions on one resource were once listed as several resources.
+  for (let before = ''; before !== text;) {
+    before = text;
+    text = text.replace(/(the [\w ]+ "[^"]+"), \1(?=,| and )/g, '$1');
+  }
+  return text;
+}

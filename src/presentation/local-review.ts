@@ -179,7 +179,7 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
   const facts = report ? renderPlanFacts(report, true) : '';
   const summary = report ? renderPlanOverview(report, single) + repositoryPullRequestReview(report) : '';
-  const notices = report && renderPlanNotices(report, Boolean(single && canApprove));
+  const notices = report && renderPlanNotices(report);
   // Where the plan acts and what the local record says about it are for looking up, not for deciding.
   const record = report && item.kind === 'plan';
   const disclosure = report ? `<details class="plan-details"><summary>Plan details</summary>${saved}${facts}${record ? details : ''}${renderPlanActions(report)}</details>` : '';
