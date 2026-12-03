@@ -57,7 +57,7 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
   if (write) {
     try {
       db.exec(`CREATE TABLE IF NOT EXISTS approvals (
-        planId TEXT NOT NULL, digest TEXT NOT NULL, displayDigest TEXT NOT NULL, approvedAt TEXT NOT NULL, PRIMARY KEY (planId, digest)
+        planId TEXT NOT NULL, digest TEXT NOT NULL, displayDigest TEXT NOT NULL, approvedAt TEXT NOT NULL, ownerId TEXT, PRIMARY KEY (planId, digest)
       );
       CREATE TABLE IF NOT EXISTS setup_history (
         projectId TEXT NOT NULL, targetId TEXT NOT NULL, planId TEXT NOT NULL, digest TEXT NOT NULL,
@@ -68,6 +68,11 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
         attemptStatus TEXT NOT NULL, attemptUpdatedAt TEXT NOT NULL, verifiedAt TEXT NOT NULL, jobUid TEXT NOT NULL,
         PRIMARY KEY (projectId, targetId, planId, digest)
       );`);
+      db.transaction(() => {
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('approvals') WHERE name='ownerId'").get()) {
+          db.exec('ALTER TABLE approvals ADD COLUMN ownerId TEXT');
+        }
+      }).immediate();
     } catch (error) { db.close(); throw error; }
   }
   return db;
@@ -83,7 +88,7 @@ export function readReviewApproval(dataDir: string, planId: string, digest: stri
 export function readReviewHistory(dataDir: string) {
   const db = journal(dataDir, false);
   try {
-    const approvals = (db?.prepare('SELECT planId,digest,displayDigest,approvedAt FROM approvals').all() ?? []) as {planId:string; digest:string; displayDigest:string; approvedAt:string}[];
+    const approvals = (db?.prepare('SELECT * FROM approvals').all() ?? []) as {planId:string; digest:string; displayDigest:string; approvedAt:string; ownerId?:string|null}[];
     // Old review journals stay readable without writing a schema migration.
     const hasReceipts = db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='setup_verifications'").get();
     const rows = (hasReceipts ? db!.prepare(`SELECT h.*, v.verifiedAt, v.jobUid FROM setup_history h
@@ -97,13 +102,13 @@ export function readReviewHistory(dataDir: string) {
 }
 
 /** The only browser write. Re-read eligibility while serializing duplicate submissions. */
-export function recordReviewApproval(dataDir: string, planId: string, digest: string, displayDigest: string, verify: () => boolean): void {
+export function recordReviewApproval(dataDir: string, planId: string, digest: string, displayDigest: string, verify: () => boolean, ownerId?: string): void {
   const db = journal(dataDir, true)!;
   try {
     db.transaction(() => {
       if (!verify()) throw new Error('This plan changed or is no longer awaiting approval. Open its current review.');
-      db.prepare('INSERT OR IGNORE INTO approvals (planId,digest,displayDigest,approvedAt) VALUES (?,?,?,?)')
-        .run(planId, digest, displayDigest, new Date().toISOString());
+      db.prepare('INSERT OR IGNORE INTO approvals (planId,digest,displayDigest,approvedAt,ownerId) VALUES (?,?,?,?,?)')
+        .run(planId, digest, displayDigest, new Date().toISOString(), ownerId ?? null);
     }).immediate();
   } finally { db.close(); }
 }
