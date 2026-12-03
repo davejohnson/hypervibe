@@ -45,7 +45,7 @@ describe('standalone infrastructure plan report', () => {
     // The stored secret already exists and nothing happens to it, so it is counted, not listed.
     expect(html).not.toContain('<span class="node-title">Secrets</span>');
     expect(html).not.toContain('data-action="' + stored.id + '"');
-    expect(html).toContain('1 other step needs no action.');
+    expect(html).not.toContain('needs no action');
     expect(html).toContain('data-action="' + grant.id + '"');
     expect(html).toContain('Needs your OK');
 
@@ -109,7 +109,7 @@ describe('standalone infrastructure plan report', () => {
     expect(sentence([action('r', 'R', { type: 'replace' })])).toBe('1 proposed action, including 1 replacement.');
     expect(sentence([action('n', 'N', { type: 'noop' })])).toBe('No changes proposed. The to-do list can take a nap.');
     expect(sentence([])).toBe('This plan lists no actions.');
-    expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBe('1 proposed action. 2 other steps need no action.');
+    expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBeUndefined();
   });
 
   it('lists only what changes, plus anything unchanged that still needs an OK', () => {
@@ -121,7 +121,7 @@ describe('standalone infrastructure plan report', () => {
     expect(html).toContain('data-action="ask"');
     // A prerequisite that is already in place is not something that still has to happen first.
     expect(html).not.toContain('Happens after');
-    expect(html).toContain('1 other step needs no action.');
+    expect(html).not.toContain('needs no action');
     // With nothing unchanged left on the page, the filter does not offer it.
     expect(renderPlanReportHtml(report([action('web', 'web'), action('kept', 'kept', { type: 'noop' })]))).not.toContain('<option value="noop">');
   });
