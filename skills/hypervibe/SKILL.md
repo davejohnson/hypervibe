@@ -409,6 +409,12 @@ describe that gap rather than claiming a proven live path.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.
+- GitHub: `hv_connections provider="github" action="connect"` is a browser
+  sign-in. Show the short code and link it returns; the person approves and
+  chooses repositories, then call it again. Never ask the person to create or
+  paste a GitHub token. The one exception is an app hosted on Railway: when
+  `connectionSetup` asks for the `read:packages` key Railway needs to pull the
+  app's private image, show its creation link and exact command.
 - AWS: `hv_connections provider="aws" action="connect"` opens one AWS sign-in;
   the person approves the listed changes on that page. Hypervibe picks the region
   and account; do not ask. If AWS shows "400 Bad Request", it is an expired AWS

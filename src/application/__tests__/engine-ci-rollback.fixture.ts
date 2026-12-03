@@ -32,6 +32,6 @@ export function serveReleaseArtifact(params: { runId?: number; repository: strin
     if (file === '.hypervibe/spec.json') return JSON.stringify(params.spec);
     return null;
   });
-  vi.spyOn(githubOps, 'getGitHubAdapter').mockReturnValue({ adapter });
+  vi.spyOn(githubOps, 'getGitHubAdapter').mockReturnValue({ adapter, connectionScope: null });
   return { artifact, run, adapter };
 }

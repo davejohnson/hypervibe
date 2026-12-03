@@ -285,7 +285,7 @@ export async function verifyConnection(provider: string, scope?: string): Promis
         message += ` (v${result.version})`;
       }
       const githubPermissionProblem = provider === 'github'
-        ? githubCiDeployPermissionProblem({ scopes: result.scopes }, { repo: scope })
+        ? githubCiDeployPermissionProblem({ scopes: result.scopes }, { connectionScope: scope ?? null })
         : null;
       const warning = [
         result.warning,

@@ -1,5 +1,9 @@
 import '../providers.js';
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { isProviderOnlyDeployEnvKey } from '../../domain/services/deploy-env-file.js';
 import {
@@ -10,6 +14,18 @@ import {
 } from '../apply-plan.js';
 
 describe('connection local env inputs', () => {
+  // Package-key guidance reads saved GitHub connections; never the developer's own.
+  let directory: string;
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(tmpdir(), 'hv-connection-local-env-'));
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true });
+  });
+
   it('keeps every provider-declared local credential out of deploy env files', () => {
     const declared = providerRegistry.all().flatMap((provider) =>
       (provider.metadata.credentials?.localEnvInputs ?? []).map((input) => ({
@@ -26,9 +42,7 @@ describe('connection local env inputs', () => {
     expect(connectionLocalEnvInputs([{
       provider: 'github',
       requiredCredentialKeys: ['apiToken'],
-    }]).map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_GITHUB_TOKEN',
-    ]);
+    }]).map((input) => input.envKey)).toEqual([]);
 
     expect(connectionLocalEnvInputs([{
       provider: 'github',
@@ -59,17 +73,10 @@ describe('connection local env inputs', () => {
       requiredCredentialKeys: ['apiToken', 'packageReadToken'],
     }], { project: 'example' }).connectionSetup;
 
-    expect(setup.localEnvInputs?.map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-      'HYPERVIBE_GITHUB_TOKEN',
-    ]);
-    expect(setup.credentialExample).toContain(
-      'credentialsMap={"apiToken":"HYPERVIBE_GITHUB_TOKEN","packageReadToken":"HYPERVIBE_GITHUB_PACKAGES_TOKEN"}'
-    );
-    for (const envKey of ['HYPERVIBE_GITHUB_TOKEN', 'HYPERVIBE_GITHUB_PACKAGES_TOKEN']) {
-      expect(setup.credentialExample).toContain(envKey);
-      expect(setup.localEnvInputs?.some((input) => input.envKey === envKey)).toBe(true);
-    }
+    // GitHub access is the browser sign-in; only the Railway image key has a slot to fill.
+    expect(setup.localEnvInputs?.map((input) => input.envKey)).toEqual(['HYPERVIBE_GITHUB_PACKAGES_TOKEN']);
+    expect(setup.credentialExample).toBe('hv_connections project="example" provider="github" scope="owner/repository" action="connect"');
+    expect(JSON.stringify(setup)).not.toContain('HYPERVIBE_GITHUB_TOKEN');
   });
 
   it('names each provider and role needed to set up missing deploy inputs', () => {
@@ -93,7 +100,6 @@ describe('connection local env inputs', () => {
     expect(actionScopedBlocked).toContainEqual(expect.objectContaining({ provider: 'railway', reason: expect.stringContaining('RAILWAY_API_TOKEN') }));
     expect(connectionLocalEnvInputs(actionScopedBlocked).map((input) => input.envKey)).toEqual([
       'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-      'HYPERVIBE_GITHUB_TOKEN',
       'HYPERVIBE_RAILWAY_TOKEN',
     ]);
   });
@@ -144,7 +150,10 @@ describe('connection local env inputs', () => {
       reason: 'Repository connection needs another credential',
     }]);
 
-    expect(misleadingReason).not.toContain('For GitHub Actions image deploys');
-    expect(packageRole).toContain('For GitHub Actions image deploys');
+    // A sign-in has nothing to save, so the hint does not talk about files or keys.
+    expect(misleadingReason).toContain('hv_connections provider="github" action="connect"');
+    expect(misleadingReason).not.toMatch(/read:packages|dotenv|\/absolute\/path/);
+    expect(packageRole).toContain('Railway needs one pasted GitHub key (read:packages)');
+    expect(packageRole).toContain('Replace /absolute/path with the real local path.');
   });
 });

@@ -1,6 +1,5 @@
 import { connectionRoles, type CredentialRole } from './connection-roles.js';
 import { z } from 'zod';
-import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import { recaptchaProvider, scopedRecaptchaProject } from '../spec/recaptcha.js';
 
@@ -23,19 +22,15 @@ export const CLOUDFLARE_TOKEN_URLS = {
   account: `https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=${CLOUDFLARE_DNS_PERMISSION_QUERY}&name=Hypervibe%20DNS%20and%20domains`,
 } as const;
 
-/** Pre-filled GitHub PAT creation URLs, one per token role. */
-export const GITHUB_TOKEN_URLS = {
-  /** apiToken: workflow/secrets management. */
-  api: 'https://github.com/settings/tokens/new?scopes=repo,workflow&description=Hypervibe%20GitHub%20API',
-  /** apiToken: repository-scoped workflow/secrets management. */
-  fineGrained: 'https://github.com/settings/personal-access-tokens/new?name=Hypervibe%20repository&description=Manage%20one%20repository%20with%20Hypervibe&expires_in=90&actions=write&administration=write&contents=write&environments=write&issues=write&pull_requests=write&secrets=write&actions_variables=write&workflows=write',
-  /** packageReadToken: durable GHCR image pulls. */
-  packageRead: 'https://github.com/settings/tokens/new?scopes=read:packages&description=Hypervibe%20GHCR%20pull',
-  /** Single-token setup covering both roles. */
-  combined: 'https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages&description=Hypervibe%20CI%20deploys',
-  /** Classic-only access for changing a GitHub App installation's repositories. */
-  railwayAppScope: 'https://github.com/settings/tokens/new?scopes=repo&description=Hypervibe%20Railway%20app%20scope',
-} as const;
+const GITHUB_SIGN_IN_COMMAND = 'hv_connections provider="github" action="connect"';
+
+function onlyGitHubPackageKey(keys?: string[]): boolean {
+  return keys?.length === 1 && keys[0] === 'packageReadToken';
+}
+
+function githubPackageKeyCommand(scope?: string): string {
+  return `hv_connections provider="github"${scope ? ` scope="${scope}"` : ''} credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"`;
+}
 
 export interface ConnectionGuidance {
   provider: string;
@@ -514,32 +509,15 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
   github: {
     provider: 'github',
     displayName: 'GitHub',
-    tokenType: 'classic GitHub personal access token with repo, workflow, and read:packages for the one-token setup; or a fine-grained repository token plus a separate classic package-read PAT for least privilege',
-    setupUrl: GITHUB_TOKEN_URLS.combined,
-    setupUrls: [
-      { label: 'Create recommended combined classic token', url: GITHUB_TOKEN_URLS.combined },
-      { label: 'Create pre-filled classic API token', url: GITHUB_TOKEN_URLS.api },
-      { label: 'Create pre-filled fine-grained repository token', url: GITHUB_TOKEN_URLS.fineGrained },
-      { label: 'Create optional classic GHCR package token', url: GITHUB_TOKEN_URLS.packageRead },
-      { label: 'GitHub fine-grained permission reference', url: 'https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens' },
-    ],
+    tokenType: 'One browser sign-in to GitHub; nothing to create or paste',
     permissions: [
-      'Select the repository owner and only the repositories Hypervibe should manage. Grant Metadata read; Administration read/write; Actions read/write; Contents read/write; Issues read/write; Pull requests read/write; Secrets read/write; and Workflows read/write.',
-      'When enabled in desired state, also grant Dependabot alerts read/write, Code scanning alerts read/write, and Secret scanning alerts read/write. Organization policy and product entitlement can still block these settings; Hypervibe reports that without claiming success.',
-      'For the one-token classic PAT setup, grant repo, workflow, and read:packages. Map the same source to both apiToken and packageReadToken in credentialsMap. A single credentialsRef assigns only the API role.',
-      `For private GHCR image pulls, packageReadToken must have read:packages — create it here: ${GITHUB_TOKEN_URLS.packageRead}. This can be the same classic PAT only when that PAT also has repo + workflow + read:packages.`,
+      'On GitHub\'s page, choose the repositories Hypervibe may use. Hypervibe manages those repositories\' workflows, settings and secrets.',
     ],
-    credentialExample: 'hv_connections provider="github" scope="owner/repository" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_TOKEN"',
+    credentialExample: GITHUB_SIGN_IN_COMMAND,
     notes: [
-      'The fine-grained creation link pre-fills the token name, description, 90-day expiry, core repository permissions, and the resource owner when its exact scope is known. Review the owner and select the repositories manually; GitHub does not document a repository-selection URL parameter. For a classic PAT, select expiration manually; its description does not restrict repository access.',
-      'Save the repository-management PAT as HYPERVIBE_GITHUB_TOKEN in an existing gitignored .env file, replace /absolute/path in the Connect command with that file\'s directory, and let the agent call hv_connections.',
-      'Use HYPERVIBE_GITHUB_PACKAGES_TOKEN for private package pulls. Build jobs may receive it as NODE_AUTH_TOKEN. GitHub issues GITHUB_TOKEN separately to each workflow job.',
-      'To add or replace only package-read access on an existing verified connection, use that exact scope with credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN" and credentialsKey="packageReadToken". Hypervibe privately preserves its existing API credential and verifies both tokens belong to the same account before saving the package role.',
-      'Existing names remain usable through an explicit credentialsRef or credentialsMap. A missing source must be supplied for the requested role.',
-      'An explicitly referenced variable wins. If it is absent and multiple aliases contain different values, Hypervibe blocks instead of guessing.',
-      'A read:packages-only token cannot manage repository infrastructure; use it only as packageReadToken.',
-      'Fine-grained PAT responses do not expose classic OAuth scopes. Hypervibe verifies identity and discovers missing endpoint permissions during plan/apply.',
-      `A classic apiToken remains supported for compatibility and needs repo + workflow (${GITHUB_TOKEN_URLS.api}); security endpoints may also need security_events.`,
+      'Hypervibe shows a short code and opens GitHub; enter the code and approve. Run the command again to finish.',
+      'One sign-in per computer covers every project. Run the command again any time to add repositories.',
+      'A key saved earlier for one repository keeps working for that repository until it is removed.',
     ],
   },
   local: {
@@ -688,32 +666,12 @@ function limitLabel(value: string, length: number): string {
   return Array.from(value).slice(0, length).join('');
 }
 
-function githubFormScope(options: ConnectionGuidanceContext): string | undefined {
-  const scope = formLabel(options.scope ?? parseGitHubRepoFromRemote(options.repositoryUrl) ?? undefined);
-  return scope && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?:[A-Za-z0-9_.-]{1,100}|\*)$/.test(scope)
-    ? scope : undefined;
-}
-
 /** Resolve only our reviewed form templates; never add guessed provider fields. */
 export function connectionSetupUrl(
   template: string,
   options: ConnectionGuidanceContext = {}
 ): string {
   const project = formLabel(options.project);
-  if ((Object.values(GITHUB_TOKEN_URLS) as string[]).includes(template)) {
-    const scope = githubFormScope(options);
-    const context = scope ?? project;
-    if (!context) return template;
-    const url = new URL(template);
-    const fineGrained = template === GITHUB_TOKEN_URLS.fineGrained;
-    const purpose = fineGrained ? 'Hypervibe repository management' : url.searchParams.get('description')!;
-    url.searchParams.set('description', limitLabel(`${purpose} for ${context}`, fineGrained ? 1024 : 255));
-    if (fineGrained) {
-      url.searchParams.set('name', limitLabel(`Hypervibe repository: ${context}`, 40));
-      if (scope) url.searchParams.set('target_name', scope.split('/')[0]);
-    }
-    return url.href;
-  }
   if ((Object.values(CLOUDFLARE_TOKEN_URLS) as string[]).includes(template)) {
     const scope = formLabel(options.scope);
     const context = scope && /^[A-Za-z0-9*.-]{1,253}$/.test(scope) ? scope : project;
@@ -733,8 +691,7 @@ export function getConnectionGuidance(
 ): ConnectionGuidance | undefined {
   const guidance = GUIDANCE[provider];
   if (!guidance || !options.scope && !options.project && !options.repositoryUrl && !options.accountId) return guidance;
-  const templates = provider === 'github' ? Object.values(GITHUB_TOKEN_URLS)
-    : provider === 'cloudflare' ? Object.values(CLOUDFLARE_TOKEN_URLS) : [];
+  const templates = provider === 'cloudflare' ? Object.values(CLOUDFLARE_TOKEN_URLS) : [];
   const replacements = templates.map(template => [template, connectionSetupUrl(template, options)] as const);
   const resolve = (text: string) => replacements.reduce((result, [template, url]) => result.replaceAll(template, url), text);
   return {
@@ -776,12 +733,8 @@ function credentialExample(
       break;
     }
     case 'github':
-      if (options.requiredCredentialKeys?.length === 1 && options.requiredCredentialKeys[0] === 'packageReadToken') {
-        example = 'hv_connections provider="github" scope="owner/repository" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"';
-      } else if (options.requiredCredentialKeys?.includes('packageReadToken')) {
-        example = 'hv_connections provider="github" scope="owner/repository" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_GITHUB_TOKEN","packageReadToken":"HYPERVIBE_GITHUB_PACKAGES_TOKEN"}';
-      }
-      if (options.scope) example = example.replace('scope="owner/repository"', `scope="${options.scope}"`);
+      // With only the key missing, scope names the saved connection that receives it; none means the sign-in.
+      if (onlyGitHubPackageKey(options.requiredCredentialKeys)) example = githubPackageKeyCommand(options.scope);
       break;
     case 'database':
       if (options.scope) example = example.replace('provider="database"', `provider="database" scope="${options.scope}"`);
@@ -831,7 +784,10 @@ export function connectionSetupDetails(
   const project = formLabel(options.project);
   const environment = formLabel(options.environment);
   const prefix = project ? `${project}${environment ? ` / ${environment}` : ''}: ` : '';
-  const roles = connectionRoles(provider, options.requiredCredentialKeys).map(role => {
+  // GitHub's only pasted key is offered when the caller asks for it (a host that pulls the app's private image).
+  const githubKey = provider === 'github' && options.requiredCredentialKeys?.includes('packageReadToken') === true;
+  const onlyPackage = githubKey && onlyGitHubPackageKey(options.requiredCredentialKeys);
+  const roles = provider === 'github' && !githubKey ? [] : connectionRoles(provider, options.requiredCredentialKeys).map(role => {
     const permissions = [...new Set(role.permissions)].sort();
     const tokenLabel = `${prefix}${role.sourceVariable}${permissions.length ? ` (${permissions.join(', ')})` : ''}`;
     const url = new URL(role.creationUrl);
@@ -840,12 +796,10 @@ export function connectionSetupDetails(
     }
     return { ...role, tokenLabel, creationUrl: url.href };
   });
-  const onlyPackage = provider === 'github' && options.requiredCredentialKeys?.length === 1 && options.requiredCredentialKeys[0] === 'packageReadToken';
-  let recommendedSetupUrl = guidance.setupUrl ?? guidance.setupUrls?.[0]?.url;
-  if (provider === 'github') {
-    const generalForm = options.requiredCredentialKeys?.includes('packageReadToken') ? GITHUB_TOKEN_URLS.combined : GITHUB_TOKEN_URLS.api;
-    recommendedSetupUrl = onlyPackage ? roles[0]?.creationUrl : connectionSetupUrl(generalForm, options);
-  }
+  const keyUrl = githubKey ? roles[0]?.creationUrl : undefined;
+  const recommendedSetupUrl = onlyPackage ? keyUrl : guidance.setupUrl ?? guidance.setupUrls?.[0]?.url;
+  const notes = onlyPackage ? [`${roles[0]!.description}.`]
+    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, create it at ${keyUrl} and add it with: ${githubPackageKeyCommand()}`] : [])];
 
   return {
     provider,
@@ -853,15 +807,33 @@ export function connectionSetupDetails(
     ...(options.scope ? { scope: options.scope } : {}),
     ...(roles.length ? { roles } : {}),
     displayName: guidance.displayName,
-    tokenType: onlyPackage ? 'classic GitHub personal access token with read:packages' : guidance.tokenType,
+    tokenType: onlyPackage ? 'GitHub classic key with read:packages, pasted once so Railway can pull the app\'s private image' : guidance.tokenType,
     ...(recommendedSetupUrl
       ? { recommendedSetupUrl }
       : {}),
-    setupUrls: onlyPackage && recommendedSetupUrl ? [recommendedSetupUrl] : setupUrls,
+    setupUrls: onlyPackage ? [keyUrl!] : keyUrl ? [...setupUrls, `Create the Railway image key: ${keyUrl}`] : setupUrls,
     requiredPermissions: onlyPackage ? ['read:packages'] : guidance.permissions,
     credentialExample: credentialExample(guidance, options),
-    ...(onlyPackage ? { notes: [roles[0]!.description] } : guidance.notes?.length ? { notes: guidance.notes } : {}),
+    ...(notes.length ? { notes } : {}),
   };
+}
+
+/**
+ * A GitHub key pasted before the browser sign-in existed lacks access; the sign-in replaces it.
+ * `connectionScope` is where that key is saved (null: no scope). A key saved for a repository or owner is used
+ * ahead of the sign-in, so the hint names that exact connection and what removing it affects.
+ */
+export function savedGitHubKeyTooNarrowHint(missingScopes: string[], task: string, connectionScope: string | null): string {
+  const affected = connectionScope?.endsWith('/*')
+    ? `every ${connectionScope.slice(0, -2)} repository that has no key of its own`
+    : connectionScope;
+  return [
+    `The GitHub key saved earlier cannot ${task} (it lacks ${missingScopes.join(', ')}).`,
+    `Sign in instead with ${GITHUB_SIGN_IN_COMMAND}.`,
+    connectionScope
+      ? `That key is saved for ${connectionScope} and is used ahead of the sign-in until it is removed: hv_connections provider="github" scope="${connectionScope}" action="remove". Removing it moves ${affected} to the sign-in.`
+      : 'Signing in replaces it.',
+  ].join(' ');
 }
 
 /** Shared application-boundary payload for one unavailable provider connection. */

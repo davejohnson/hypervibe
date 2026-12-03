@@ -122,30 +122,26 @@ try {
 
     // Describe supplies form guidance without collecting credentials, reading
     // a provider, or creating a connection. All state remains disposable.
-    const result = await client.callTool({ name: 'hv_connections', arguments: {
+    const github = await client.callTool({ name: 'hv_connections', arguments: {
       provider: 'github', action: 'describe', scope: 'acme/storefront',
+    } });
+    assert.equal(github.structuredContent?.ok, true);
+    // GitHub is a browser sign-in: no key-creation link may reach the client.
+    assert.equal(github.structuredContent?.data?.connectionSetup?.credentialExample,
+      'hv_connections provider="github" scope="acme/storefront" action="connect"');
+    assert(!JSON.stringify(github).includes('github.com/settings/'), 'GitHub setup must not offer a key form');
+
+    const result = await client.callTool({ name: 'hv_connections', arguments: {
+      provider: 'cloudflare', action: 'describe', scope: 'example.com',
     } });
     assert.equal(result.structuredContent?.ok, true);
     const setup = result.structuredContent?.data?.connectionSetup;
     assert(setup, 'Missing contextual connection setup');
-    const classic = new URL(setup.recommendedSetupUrl);
-    assert.equal(classic.origin, 'https://github.com');
-    assert.equal(classic.pathname, '/settings/tokens/new');
-    assert.equal(classic.searchParams.get('description'), 'Hypervibe GitHub API for acme/storefront');
-    assert.equal(classic.searchParams.get('scopes'), 'repo,workflow');
-    const fineLink = setup.setupUrls.find(link => link.includes('/personal-access-tokens/new'));
-    assert(fineLink, 'Missing fine-grained setup link');
-    const fine = new URL(fineLink.slice(fineLink.indexOf('https://')));
-    assert.equal(fine.origin, 'https://github.com');
-    assert.equal(fine.searchParams.get('target_name'), 'acme');
-    assert.equal(fine.searchParams.get('name'), 'Hypervibe repository: acme/storefront');
-    assert.equal(fine.searchParams.get('description'), 'Hypervibe repository management for acme/storefront');
-    assert.equal(fine.searchParams.get('expires_in'), '90');
-    assert.equal(fine.searchParams.get('contents'), 'write');
-    assert.equal(fine.searchParams.get('workflows'), 'write');
-    assert(!fine.searchParams.has('repository'), 'Unsupported repository prefill');
-    assert(JSON.stringify(result.content).includes(classic.href), 'Human output dropped the prepared classic URL');
-    assert(JSON.stringify(result.content).includes(fine.href), 'Human output dropped the prepared fine-grained URL');
+    const form = new URL(setup.recommendedSetupUrl);
+    assert.equal(form.origin, 'https://dash.cloudflare.com');
+    assert.equal(form.searchParams.get('name'), 'Hypervibe DNS and domains: example.com');
+    assert(form.searchParams.get('permissionGroupKeys'), 'Missing prepared permissions');
+    assert(JSON.stringify(result.content).includes(form.href), 'Human output dropped the prepared form URL');
     assert.deepEqual(protocolErrors, [], 'MCP stdout contained invalid protocol output');
   })(), timeout]);
   clearTimeout(timeoutId);

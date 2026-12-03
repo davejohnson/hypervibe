@@ -82,7 +82,7 @@ describe('GitHub optional package credential update through hv_connections', () 
       const saved = new ConnectionRepository().findById(before.id)!;
       expect(saved.status).toBe('verified'); expect(saved.scope).toBe(scope);
       expect(getSecretStore().decryptObject(saved.credentialsEncrypted)).toEqual({ apiToken: originalApi,
-        login: 'owner', username: 'legacy-owner', packageReadToken: nextPackages });
+        login: 'owner', username: 'legacy-owner', userId: 7, packageReadToken: nextPackages });
       expect(requests.map(r => r.headers.get('authorization'))).toContain(`Bearer ${nextPackages}`);
       expect(requests.map(r => r.headers.get('authorization'))).toContain(`Bearer ${originalApi}`);
       expect(requests.every(r => r.redirect === 'error' && r.headers.get('x-github-api-version') === '2026-03-10')).toBe(true);

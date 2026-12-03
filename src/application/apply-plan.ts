@@ -108,7 +108,7 @@ import {
   connectionSetupDetails,
   type ConnectionGuidanceContext,
 } from '../domain/services/connection-guidance.js';
-import { githubPackagePullSetupKeys } from '../adapters/providers/github/package-pull.js';
+import { githubPackagePullSetup } from '../adapters/providers/github/package-pull.js';
 import { removeServiceBinding, serviceBindingFor } from '../domain/services/spec.service.js';
 import { removeHostingEnvVars, syncHostingEnvVars } from '../domain/services/hosting-env.service.js';
 import {
@@ -432,12 +432,16 @@ function providerConnectionSetup(
   block: ConnectionBlock,
   options: { project?: string; gitRemoteUrl?: string } = {}
 ) {
-  const scope = block.scope
+  const keys = requiredCredentialKeys(block);
+  const repository = block.scope
     ?? (block.provider === 'github' ? parseGitHubRepoFromRemote(options.gitRemoteUrl) ?? undefined : undefined);
+  // With only GitHub's package key missing, the command names the saved connection that receives it.
+  const scope = block.provider === 'github' && keys.length === 1 && keys[0] === 'packageReadToken'
+    ? githubPackagePullSetup(repository).scope : repository;
   const details = connectionSetupDetails(block.provider, {
     scope,
     project: options.project,
-    requiredCredentialKeys: requiredCredentialKeys(block),
+    requiredCredentialKeys: keys,
   });
   const localEnvInputs = connectionLocalEnvInputs([block]);
   return {
@@ -461,10 +465,12 @@ export function connectionRecoveryHint(
   const packageRoles = uniqueBlocks.filter(block => block.provider === 'github')
     .map(requiredCredentialKeys).find(keys => keys.includes('packageReadToken'));
   const packageReadHint = !packageRoles ? '' : packageRoles.includes('apiToken')
-    ? ' For GitHub Actions image deploys, a combined classic PAT with repo, workflow and read:packages can be explicitly mapped to both roles.'
-    : ' For GitHub Actions image deploys, add the read:packages token to the existing repository connection.';
+    ? ' After the GitHub sign-in, Railway also needs one pasted GitHub key (read:packages) to pull the app\'s private image; connectionSetup shows how.'
+    : ' Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image; add it to the saved GitHub connection.';
   const after = options.after ? ` ${options.after}` : '';
-  return `This task needs provider access that is not connected on this Mac (${providers}).${setupPages ? ` Recommended credential page(s): ${setupPages}.` : ''} Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use the exact connection command shown in connectionSetup: ${commands}.${packageReadHint} Replace /absolute/path with the real local path. Do not call this an abstract "Hypervibe credential flow"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies.${after}`;
+  // A browser sign-in has nothing to save or paste.
+  const pasted = commands.includes('credentialsRef=');
+  return `This task needs provider access that is not connected on this Mac (${providers}).${setupPages ? ` Recommended credential page(s): ${setupPages}.` : ''} ${pasted ? 'Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use' : 'Use'} the exact connection command shown in connectionSetup: ${commands}.${packageReadHint}${pasted ? ' Replace /absolute/path with the real local path.' : ''} Do not call this an abstract "Hypervibe credential flow"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies.${after}`;
 }
 
 export function connectionRecoveryDetails(
@@ -603,7 +609,7 @@ export function splitActionScopedConnectionBlocks(
     const blocks: ConnectionBlock[] = [];
     if (registry.length) blocks.push({
       provider: 'github', ...(repository ? { scope: repository } : {}),
-      requiredCredentialKeys: githubPackagePullSetupKeys(repository),
+      requiredCredentialKeys: githubPackagePullSetup(repository).requiredCredentialKeys,
       reason: missingProviderSecretsMessage(provider, registry, { project: context.project, scope: repository }),
     });
     if (providerSecrets.length) blocks.push({

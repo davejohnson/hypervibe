@@ -42,9 +42,12 @@ export function expectActionableConnectionSetup(
   expect(setup!.requiredPermissions.length).toBeGreaterThan(0);
   expect(setup!.credentialExample).toContain(`hv_connections `);
   expect(setup!.credentialExample).toContain(`provider="${expected.provider}"`);
-  expect(setup!.credentialExample).toMatch(/credentials(?:Ref)?=/);
+  // GitHub is a browser sign-in: nothing to create, so there is no creation link either.
+  const signIn = expected.provider === 'github' && setup!.credentialExample.includes('action="connect"');
+  if (!signIn) expect(setup!.credentialExample).toMatch(/credentials(?:Ref)?=/);
+  if (signIn && !setup!.roles) expect(JSON.stringify(setup)).not.toContain('github.com/settings/');
   if (expected.project) expect(setup!.credentialExample).toContain(`project="${expected.project}"`);
-  if (expected.setupUrl !== false) {
+  if (expected.setupUrl !== false && !signIn) {
     expect(setup!.recommendedSetupUrl).toMatch(/^https:\/\//);
     expect(setup!.setupUrls).toEqual(expect.arrayContaining([
       expect.stringContaining(setup!.recommendedSetupUrl),
