@@ -204,8 +204,10 @@ requires confirmation for material session, encryption, cost or data consequence
 
 ## DG-092
 
-Prefer safe credential references: exported environment variables, `dotenv:`
-references, local JSON files or supported secret managers. If the user intentionally
+Where Hypervibe has a local page for a key (`hv_connections action="connect"`),
+use it: the person pastes the key there and it is stored encrypted, not in the
+app's files. Otherwise prefer safe credential references: exported environment
+variables, `dotenv:` references, local JSON files or supported secret managers. If the user intentionally
 supplies a raw credential in chat, protect it through the same redaction and
 storage boundaries; never repeat it in output.
 

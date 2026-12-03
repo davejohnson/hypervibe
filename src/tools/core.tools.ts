@@ -67,6 +67,7 @@ import {
   actionScopedBlocksAllowedDuringApply,
   actionScopedBlocksRequiringConnectBeforeApply,
   connectionLocalEnvInputs,
+  connectPageEnvKeys,
   connectionRecoveryDetails,
   connectionRecoveryHint,
   executePlanApply,
@@ -90,6 +91,7 @@ import {
 import {
   preflightRepoEnvFiles,
   ensureRepoLocalEnv,
+  removeRetiredConnectionSlots,
   specLocalEnvRequirements,
   type LocalEnvRequirement,
   type RepoEnvFileWrite,
@@ -338,6 +340,9 @@ function mergeLocalEnvWrites(
     ...(sameFile.some((write) => (write.activatedKeys?.length ?? 0) > 0)
       ? { activatedKeys: [...new Set(sameFile.flatMap((write) => write.activatedKeys ?? []))].sort() }
       : {}),
+    ...(sameFile.some((write) => (write.removedKeys?.length ?? 0) > 0)
+      ? { removedKeys: [...new Set(sameFile.flatMap((write) => write.removedKeys ?? []))].sort() }
+      : {}),
     ...(sameFile.some((write) => write.permissionsUpdated === true)
       ? { permissionsUpdated: true }
       : {}),
@@ -400,7 +405,11 @@ function ensureProjectLocalEnv(params: ProjectEnvLocation & {
     })),
   ];
   const requirements = [...specRequirements, ...connectionRequirements];
-  return requirements.length ? ensureRepoLocalEnv(root, requirements) : undefined;
+  const written = requirements.length ? ensureRepoLocalEnv(root, requirements) : undefined;
+  // Keys now pasted on the local page leave their old empty slots behind; clear those, never one still asked for here.
+  const stillAsked = new Set(connectionRequirements.map((requirement) => requirement.key));
+  const cleared = removeRetiredConnectionSlots(root, connectPageEnvKeys().filter((key) => !stillAsked.has(key)));
+  return mergeLocalEnvWrites(written, cleared);
 }
 
 export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContext): void {
