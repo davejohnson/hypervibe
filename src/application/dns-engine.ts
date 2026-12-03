@@ -203,6 +203,13 @@ export function hasOwnedDnsRecords(environment: Environment, owner?: string): bo
   return Boolean(saved && (saved.attempt && (!owner || saved.attempt.owner === owner)
     || (owner ? saved.ownedOwners?.includes(owner) : saved.ownedOwners?.length)));
 }
+/** What the DNS state a moved hostname brought with it still holds. An unreadable record throws; it is never read as empty. */
+export function edgeDomainDnsHoldings(environment: Environment): 'missing' | 'records' | 'empty' {
+  const saved = binding(environment, 'edge-domain');
+  if (!saved) return 'missing';
+  // An interrupted attempt counts as held: the next DNS plan recovers it before anything else may proceed.
+  return saved.attempt || saved.ownedOwners?.length ? 'records' : 'empty';
+}
 export function ownedGcpDnsDomains(environment: Environment): string[] {
   return ['gcp-domain', ...Object.keys(environment.platformBindings).filter(key => key.startsWith('dnsEngine_gcp-domain-')).map(key => key.slice(10))]
     .flatMap(owner => getDnsOwnedDomain(environment, owner) ?? []);
@@ -440,6 +447,8 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         : [{ ...base, key: `${input.owner}:${record.key}`, values: normalizedValues(record.type, record.values) }];
     });
     owners[input.owner].push(...retained.filter(record => !owners[input.owner]!.some(entry => entry.key === record.key)));
+    // A moved hostname's state arrives holding records under the name of the consumer that created them. Removing it retires all of them.
+    if (input.remove && input.owner === 'edge-domain') for (const key of Object.keys(owners)) owners[key] = [];
     const desired = Object.values(owners).flat();
     if (desired.some(record => !record || !Array.isArray(record.values))) return blocked('Saved DNS consumer records are unreadable.');
     let suggestedDns: DnsSpec | undefined;

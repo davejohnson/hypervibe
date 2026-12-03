@@ -444,10 +444,14 @@ export const planRunDocumentSchema = z.object({
   if (document.scope === 'dns-engine') {
     const descriptor = document.dns?.descriptor;
     const handoff = document.dns?.source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(document.dns.source.review) : undefined;
-    const handoffLocks = handoff?.success && descriptor?.owner === 'hosting-domain' && descriptor.domain === handoff.data.hostname
+    // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
+    const releasing = document.dns?.source?.stage === 'release';
+    const handoffLocks = handoff?.success && descriptor?.domain === handoff.data.hostname
       && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
-      && isDeepStrictEqual(descriptor.zone, handoff.data.zone) && document.environmentName === handoff.data.sourceEnvironment
-      && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]);
+      && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
+      && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
+        : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
+          && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
     const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundReview.safeParse(document.dns.source.review) : undefined;
     const mx = document.actions[0];
     const mxSegment = mx && engineSegmentOf(mx);
@@ -500,11 +504,11 @@ export const planRunDocumentSchema = z.object({
     const step = z.enum(handoffSteps).safeParse(action?.metadata?.step);
     if (!review.success || !step.success || !action || document.actions.length !== 1 || action.metadata?.operation !== 'domainHandoff'
       || action.id !== `domain-handoff:${step.data}:${review.data.hostname}` || action.resource.kind !== 'domain'
-      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop' } as const)[step.data] || !action.verified
+      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy' } as const)[step.data] || !action.verified
       || action.resource.name !== review.data.hostname || action.resource.provider !== (step.data === 'detach' ? review.data.sourceProvider : 'cloudflare')
       || step.data !== 'verify' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
       || document.inputRequired?.length || document.environmentName !== review.data.targetEnvironment
-      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], step.data !== 'verify' ? [review.data.sourceId] : [])) {
+      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], step.data !== 'verify' && step.data !== 'release' ? [review.data.sourceId] : [])) {
       ctx.addIssue({ code: 'custom', message: 'A domain handoff requires one exact reviewed action and both environment identities.' });
     }
     return;
