@@ -68,7 +68,7 @@ section { margin-top: 30px; }
 .repository-review summary { cursor: pointer; }
 .plan-overview { margin: 16px 0; overflow-wrap: anywhere; }
 .plan-overview ul { margin: 10px 0; padding-left: 1.25rem; }
-.plan-overview li + li { margin-top: .65rem; }
+.plan-overview li + li { margin-top: .4rem; }
 .plan-overview li p { margin: .15rem 0 0; }
 .notice ul { padding-left: 20px; }
 .resource-map {

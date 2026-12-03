@@ -180,6 +180,8 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const facts = report ? renderPlanFacts(report, true) : '';
   const summary = report ? renderPlanOverview(report, single) + repositoryPullRequestReview(report) : '';
   const notices = report && renderPlanNotices(report, Boolean(single && canApprove));
-  const disclosure = report ? `<details class="plan-details"><summary>Plan details</summary>${saved}${rename ? facts : ''}${renderPlanActions(report)}</details>` : '';
-  return page(title, home, `<div class="review-decision">${heading}${report ? '' : saved}${summary}${notices?.decision ?? ''}${rename ? '' : facts}${details}${approval}${notices?.followUp ?? ''}${disclosure}${links}</div>`, canApprove ? approvalScript : undefined, Boolean(report));
+  // Where the plan acts and what the local record says about it are for looking up, not for deciding.
+  const record = report && item.kind === 'plan';
+  const disclosure = report ? `<details class="plan-details"><summary>Plan details</summary>${saved}${facts}${record ? details : ''}${renderPlanActions(report)}</details>` : '';
+  return page(title, home, `<div class="review-decision">${heading}${report ? '' : saved}${summary}${notices?.decision ?? ''}${record ? '' : details}${approval}${notices?.followUp ?? ''}${disclosure}${links}</div>`, canApprove ? approvalScript : undefined, Boolean(report));
 }

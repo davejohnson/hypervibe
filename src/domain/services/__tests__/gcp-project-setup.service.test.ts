@@ -366,7 +366,7 @@ describe('one saved project setup plan', () => {
     const titles = [...html.matchAll(/<span class="action-name">([^<]+)<\/span>/g)].map(match => match[1]);
     expect(titles.sort()).toEqual(['Copy-job service account · ' + slot.accountEmail, 'Empty migration secret container · ' + slot.secretId,
       'Allow the copy-job account to read ' + slot.secretId].sort());
-    expect(html).not.toContain('Warnings</h3>');
+    expect(html).not.toContain('Check before you approve</h3>');
     expect(html).toContain('What happens next</h3>');
     expect(html).toContain('the connection details the copy job will use to read your Railway database or documents');
     expect(html).toContain('Hypervibe verifies that the copy job has permission to read it and your app does not');
@@ -441,7 +441,7 @@ describe('one saved project setup plan', () => {
     fs.writeFileSync(path.join(paths.plans, planId + '.report.json'), JSON.stringify({ report, checksum, projectId: params.projectId }));
     const reopened = findSavedSetupReport(params.projectId, params.gcpProjectId, planId, undefined, directory);
     const html = fs.readFileSync(reopened!.htmlPath, 'utf8');
-    expect(html).toContain('Warnings</h3><ul><li>' + risk + '</li>');
+    expect(html).toContain('Check before you approve</h3><ul><li>' + risk + '</li>');
     expect(html).not.toContain(legacy);
     expect(html).toContain('the connection details the copy job will use to read your Railway database or documents');
   });

@@ -244,12 +244,17 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
 }
 
 const reviewTitles: Record<string, string> = {
-  full: 'Deployment plan', 'managed-ci-bindings': 'Hosting setup, first step', 'hosting-bindings': 'Hosting setup, first step',
+  full: 'Deployment plan', 'infrastructure-engine': 'Deployment plan',
+  'managed-ci-bindings': 'Hosting setup, first step', 'hosting-bindings': 'Hosting setup, first step',
+  'managed-ci-publication': 'Automatic deploy setup', 'managed-ci-credentials': 'Automatic deploy access',
+  secrets: 'Secret updates', credentials: 'Access key updates', 'dns-engine': 'Domain setup',
+  'database-bindings': 'Database connection', 'database-credential-aliases': 'Database connection',
+  repository: 'Repository setup',
 };
 /** The heading of a saved plan's review page. Internal scope names are identifiers, not words for the reader. */
 export function planReviewTitle(scope: string): string {
   if (Object.hasOwn(reviewTitles, scope)) return reviewTitles[scope]!;
-  if (!/^[a-z]+(?:-[a-z]+)+$/.test(scope)) return scope;
+  if (!/^[a-z]+(?:-[a-z]+)*$/.test(scope)) return scope;
   const words = scope.replace(/-/g, ' ');
   return words.charAt(0).toUpperCase() + words.slice(1);
 }

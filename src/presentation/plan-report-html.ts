@@ -6,6 +6,7 @@ import { planReportBrowser } from './plan-report-browser.js';
 import { cloudFacts } from './plan-report-links.js';
 import { groupPlanNotices } from './plan-report-notices.js';
 import { planReportStyle } from './plan-report-style.js';
+import { needsAttention } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
 import { describePlanAction, routinePlanActions, isQueueDisconnect } from './plan-action-copy.js';
 
@@ -144,6 +145,17 @@ function reviewPriority(action: PlanReportAction): number {
   return 2;
 }
 
+const kinds: Record<string, string> = {
+  service: 'app services', secret: 'secrets', database: 'databases', storage: 'file storage buckets', domain: 'domains',
+  payment: 'payment settings', email: 'email settings', ci: 'deploy steps', project: 'project settings', repo: 'repository settings',
+  ios: 'App Store settings', maintenance: 'maintenance steps', messaging: 'messaging settings',
+};
+const manyOf = (kind: string) => Object.hasOwn(kinds, kind) ? kinds[kind]! : humanize(kind).toLowerCase() + ' changes';
+/** Beside the approve button an action is told in brief. Its cost has its own place, and a sentence saying there is no more to say stays in its details. */
+export const inBrief = (effect: string | undefined, cost = false) => (effect ?? '')
+  .replace(cost ? /$^/ : /\s?This can incur charges\./, '')
+  .replace(/\s?(?:The plan gives no further detail about this update|Other settings also change|This plan does not describe (?:them|the changed settings) individually|The detailed action lists the individual cloud resources)\./g, '').trim();
+
 /** The decision and the export share the same preview. The complete list stays in plan order. */
 export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeof describePlanAction>): string {
   const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
@@ -155,19 +167,48 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
     return flags ? `<p class="headline">${flags}</p>` : '';
   }
   if (single) {
-    return (single.effect ? `<p class="single-effect">${escape(single.effect)}</p>` : '') + flags;
+    const effect = inBrief(single.effect, true);
+    return (effect ? `<p class="single-effect">${escape(effect)}</p>` : '') + flags;
   }
   const lightTone = lightToneFor(report);
   const others = pending.filter(action => !action.repositoryFiles?.length);
-  const preview = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b)).slice(0, 3);
-  const items = preview.map(action => {
+  // What changes is the list itself: every change, the riskiest first. Only a plan too long to list whole is summed up.
+  const sorted = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b));
+  // Several routine changes of one kind read as one line that names them. A removal or replacement always stands alone.
+  const alike = new Map<string, PlanReportAction[]>();
+  for (const action of sorted) {
+    if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified) continue;
+    // Only changes that would be told in the same words are told together.
+    const key = [action.type, action.kind, action.provider, action.billable, inBrief(describePlanAction(action, lightTone, report.setupPurpose).effect)].join('|');
+    alike.set(key, [...(alike.get(key) ?? []), action]);
+  }
+  const lines: string[] = [];
+  const told = new Set<PlanReportAction>();
+  for (const action of sorted) {
+    if (told.has(action)) continue;
+    const where = providerName(action.provider) + (action.billable ? ' · may incur charges' : '');
+    const group = [...alike.values()].find(members => members.length >= 3 && members.includes(action));
+    if (group) {
+      group.forEach(member => told.add(member));
+      const shared = inBrief(describePlanAction(action, lightTone, report.setupPurpose).effect);
+      const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
+      lines.push(`<li><a href="#review">${action.type === 'create' ? 'Add' : 'Update'} ${group.length} ${escape(manyOf(action.kind))}</a> <span class="muted">· ${escape(where)}</span><p>${escape(names)}${shared ? '. ' + escape(shared) : ''}</p></li>`);
+      continue;
+    }
+    told.add(action);
     const { title, effect } = describePlanAction(action, lightTone, report.setupPurpose);
-    return `<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(providerName(action.provider))}</span>${effect ? `<p>${escape(effect)}</p>` : ''}</li>`;
-  }).join('');
-  const more = others.length > preview.length ? `<a href="#review">Review all ${pending.length} proposed actions ↓</a>` : '';
+    const rest = inBrief(effect);
+    lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(where)}</span>${rest ? `<p>${escape(rest)}</p>` : ''}</li>`);
+  }
+  const whole = lines.length > 0 && lines.length <= 12;
+  const items = lines.slice(0, 12).join('');
+  const more = whole ? '' : lines.length ? `<a href="#review">See all ${pending.length} changes ↓</a>` : '';
   const counted = headline(report, pending, lightTone);
-  const sentence = oneListedAction && counted === '1 proposed action.' ? '' : `<span>${escape(counted)}</span>`;
-  return `<div class="plan-overview">${sentence || flags ? `<p class="headline">${sentence}${flags}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
+  const sentence = whole && /^\d+ proposed actions?[.,]/.test(counted) ? '' : `<span>${escape(counted)}</span>`;
+  // The data badge stays on any plan. The others repeat what each listed line already says.
+  const kept = whole ? attentionBadges(pending, true) : '';
+  const summed = whole ? (kept ? `<span class="badges">${kept}</span>` : '') : flags;
+  return `<div class="plan-overview">${sentence || summed ? `<p class="headline">${sentence}${summed}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
 }
 
 function repositoryFileLabel(path: string): string {
@@ -257,11 +298,13 @@ ${rows && brief ? `<ol class="action-list">${rows}</ol>` : rows ? `<div class="r
 
 export function renderPlanNotices(report: PlanReport, separateStagedFollowUp = false) {
   const { warnings, costs, next, detail, background } = groupPlanNotices(report);
-  const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
+  // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
+  const notes = warnings.filter(warning => !needsAttention(warning));
+  const notices = notice('Blockers', report.blocked, 'blocked') + notice('Check before you approve', warnings.filter(needsAttention), 'warning')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
     + notice('Database cost and protection', costs, 'info');
-  const nextSteps = notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []);
+  const nextSteps = notice('What happens next', next, 'info', detail) + folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', notes);
   const section = (content: string) => content ? `<section class="notices" aria-label="Plan notices">${content}</section>` : '';
   // Only a staged plan's later work is informational. Other setup notices can describe current costs or access.
   return separateStagedFollowUp && background !== undefined
