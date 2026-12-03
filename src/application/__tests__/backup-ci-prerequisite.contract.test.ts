@@ -406,8 +406,14 @@ describe('backup activation through CI credentials and canonical repository publ
     expect(f.writes).toEqual([]);
   });
 
-  it('reviews only the selected disabled program removal and then reports a nondeploying noop', async () => {
+  it('retires only the released hostname source’s disabled backup program and then reports a nondeploying noop', async () => {
     const f = await disabledProgramFixture(backupPaths);
+    const hostname = 'invoices.example.com';
+    const source = ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+      edgeDomainReleased: { hostname, targetId: 'cloud-target', sourceService: 'web' },
+    })!;
+    new SpecStore().merge(f.project, { environments: { production: { domain: hostname } } });
+    expect(await new PlanService().plan(f.project, 'production')).toHaveProperty('error', expect.stringContaining('target now owns'));
     const result = await f.plan();
     if ('error' in result) throw new Error(result.error);
     expect(result).toMatchObject({ scope: 'backup-program-publication', actions: [expect.objectContaining({
@@ -423,7 +429,44 @@ describe('backup activation through CI credentials and canonical repository publ
     for (const filePath of backupPaths) f.files.delete(filePath);
     expect(await f.plan()).toMatchObject({ scope: 'backup-readiness', actions: [], blocked: [], backupReadiness: { ready: true } });
     expect(f.writes).toEqual([]);
-    expect(ctx.repos.environments.findById(f.environment.id)!.platformBindings.storage).toEqual(f.environment.platformBindings.storage);
+    expect(ctx.repos.environments.findById(f.environment.id)!.platformBindings).toEqual(source.platformBindings);
+    new SpecStore().replace(f.project, { ...f.stored.spec, environments: { ...f.stored.spec.environments,
+      production: { ...f.stored.spec.environments.production, domain: hostname } } });
+    expect(await f.plan()).toHaveProperty('error', expect.stringContaining('target now owns'));
+  });
+
+  it.each([
+    { edgeDomainReleased: { hostname: 'invoices.example.com' } },
+    { domainHandoff: { stage: 'detaching' } },
+    { domainHandoffRoute: { stage: 'routing' } },
+  ])('keeps a backup retirement blocked with incomplete or conflicting release evidence', async bindings => {
+    const f = await disabledProgramFixture(backupPaths);
+    new SpecStore().merge(f.project, { environments: { production: { domain: 'invoices.example.com' } } });
+    ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+      edgeDomainReleased: { hostname: 'invoices.example.com', targetId: 'cloud-target', sourceService: 'web' },
+      ...bindings,
+    });
+    expect(await f.plan()).toHaveProperty('error');
+    expect(f.writes).toEqual([]);
+  });
+
+  it.each(['backup-program-publication', 'backup-readiness'])('rejects a %s plan saved for a different environment', async scope => {
+    const f = await disabledProgramFixture(backupPaths);
+    if (scope === 'backup-readiness') {
+      f.files.delete('.github/hypervibe/manifest.json');
+      backupPaths.forEach(file => f.files.delete(file));
+    }
+    const planned = await f.plan();
+    if ('error' in planned) throw new Error(planned.error);
+    expect(planned.scope).toBe(scope);
+    const other = ctx.repos.environments.create({ projectId: f.project.id, name: 'previous-environment' });
+    const saved = ctx.repos.runs.create({ projectId: f.project.id, environmentId: other.id, type: 'plan',
+      plan: ctx.repos.runs.findById(planned.planRunId)!.plan! });
+    const outcome = await executePlanApply(ctx, { project: f.project, spec: f.disabled, specRevision: planned.specRevision,
+      planId: saved.id, confirmActions: planned.actions.map(action => action.id) });
+    expect(outcome).toMatchObject({ kind: 'blocked', applyBlocked: [expect.objectContaining({ reason: expect.stringMatching(/project or environment/) })] });
+    expect(f.writes).toEqual([]);
+    expect(f.unexpected).toEqual([]);
   });
 
   it.each([

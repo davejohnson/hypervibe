@@ -2712,6 +2712,10 @@ export async function proposeGitHubInfrastructureFiles(params: {
   try {
     const repositoryInfo = await adapter.getRepository(parts.owner, parts.repo);
     baseBranch = params.targetBranch ?? repositoryInfo.default_branch;
+    if (proposalBranch === baseBranch || proposalBranch === repositoryInfo.default_branch) {
+      return { success: false, status: 'blocked', message: 'The proposal branch must be separate from the target and default branches.',
+        data: { repository } };
+    }
     if (params.requireDefaultTarget && baseBranch !== repositoryInfo.default_branch) {
       return {
         success: false,
@@ -2978,9 +2982,9 @@ export async function applyGitHubInfrastructure(params: {
     ...(targetBranch ? { targetBranch } : {}),
     reviewedFileHashes: params.action.metadata?.reviewedFileHashes as Record<string, string | null> | undefined,
     reconcileManifest: true,
-    ...(backupPaths ? { managedPathScope: backupPaths } : {}),
+    ...(backupPaths ? { managedPathScope: backupPaths, requireDefaultTarget: true } : {}),
     ...(retiredManagedFiles ? { retiredManagedFiles } : {}),
-    ...(Array.isArray(params.action.metadata?.preservedManagedPaths)
+    ...(!backupPaths && Array.isArray(params.action.metadata?.preservedManagedPaths)
       ? { preservedManagedPaths: params.action.metadata.preservedManagedPaths.filter((path): path is string => typeof path === 'string') }
       : {}),
   });

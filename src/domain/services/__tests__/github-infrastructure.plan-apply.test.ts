@@ -285,6 +285,19 @@ describe('GitHub infrastructure plan/apply', () => {
     ]));
   });
 
+  it('refuses to publish a proposal when its branch is the repository default', async () => {
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true });
+    vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: GITHUB_INFRASTRUCTURE_BRANCH });
+    const ref = vi.spyOn(GitHubAdapter.prototype, 'getRef').mockRejectedValue(new Error('Unexpected branch reconciliation'));
+    const write = vi.spyOn(GitHubAdapter.prototype, 'deleteFile');
+    const result = await proposeGitHubInfrastructureFiles({ repository: REPOSITORY, desiredFiles: [],
+      managedPathScope: ['.github/workflows/hypervibe-backup-production.yml', '.github/hypervibe/backups-production.json'],
+      requireDefaultTarget: true });
+    expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/proposal branch/) });
+    expect(ref).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('blocks unsafe reconciliation until an external autofix source declares its artifact pattern', async () => {
     const legacySpec = projectSpecSchema.parse({
       version: 1,

@@ -229,6 +229,7 @@ export function isBackupProvisioningAction(action: PlanAction): boolean {
 export function isBackupProgramPublicationAction(action: PlanAction): boolean {
   const environment = action.metadata?.backupEnvironment;
   if (typeof environment !== 'string' || !managedBackupTargetSchema.shape.environment.safeParse(environment).success) return false;
+  if (action.metadata?.targetBranch !== undefined || action.metadata?.preservedManagedPaths !== undefined) return false;
   const files = action.metadata?.desiredFiles;
   if (!Array.isArray(files)) return false;
   if (files.some(file => !file || typeof file !== 'object' || typeof file.content !== 'string'

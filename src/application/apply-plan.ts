@@ -865,8 +865,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
   if (planScope !== 'dns-engine' || loaded.document.dns?.source?.kind !== 'domain-handoff') {
-    const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
-      (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
+    const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+    const backupProgram = planScope === 'backup-program-publication' || planScope === 'backup-readiness';
+    if (backupProgram && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+        reason: 'The reviewed backup plan belongs to another project or environment.' }] };
+    }
+    const handoff = domainHandoffBlocker(spec, envName, environment,
+      { teardown: (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown, backupProgram });
     if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };
   }
   if (planScope === 'bucket-backups') {

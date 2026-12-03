@@ -1782,7 +1782,8 @@ export class PlanService {
       observedHosting = stage.observedHosting;
     }
     const retainedEnvironment = scope === 'full' ? this.envRepo.findByProjectAndName(project.id, environmentName) : undefined;
-    const handoff = domainHandoffBlocker(specResult.spec, environmentName, retainedEnvironment ?? this.envRepo.findByProjectAndName(project.id, environmentName));
+    const handoff = domainHandoffBlocker(specResult.spec, environmentName, retainedEnvironment ?? this.envRepo.findByProjectAndName(project.id, environmentName),
+      { backupProgram: scope === 'backups' });
     if (handoff) return { error: handoff };
     const retainedExecutionRecovery = Boolean(retainedEnvironment && this.componentRepo.findByEnvironmentId(retainedEnvironment.id)
       .some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));

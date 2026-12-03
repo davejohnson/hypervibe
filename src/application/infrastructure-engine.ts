@@ -1161,7 +1161,7 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
 }): Promise<InfrastructurePlanResult | { blocked: string[] }> {
   const name = params.environmentName;
   const declared = params.spec.environments[name];
-  const handoff = domainHandoffBlocker(params.spec, name, ctx.repos.environments.findByProjectAndName(params.project.id, name), true);
+  const handoff = domainHandoffBlocker(params.spec, name, ctx.repos.environments.findByProjectAndName(params.project.id, name), { teardown: true });
   if (handoff) return { blocked: [handoff] };
   if (!declared) return { blocked: [`Environment ${name} is not in the spec.`] };
   const owner = ctx.repos.environments.findByProjectAndName(params.project.id, name);

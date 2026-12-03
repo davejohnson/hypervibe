@@ -158,9 +158,11 @@ describe('independent backup setup and deployment prerequisites at the real appl
       instanceScope: { projectId: 'p', environmentId: 'e' }, services: [], envKeys: [] });
     const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production',
       platformBindings: { provider: 'railway', projectId: 'p', environmentId: 'e', appliedSpecHash: 'old-contract',
+        ...(mode === 'disabled' && { edgeDomainReleased: { hostname: 'invoices.example.com', targetId: 'cloud-target', sourceService: 'web' } }),
         storage: { files: bucket('files-1'), 'hypervibe-backups': { ...bucket('backups-1'), purpose: 'backup' } } } });
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       environments: { production: { hosting: { provider: 'railway' }, services: { web: {} },
+        ...(mode === 'disabled' && { domain: 'invoices.example.com' }),
         storage: { files: { provider: 'railway', type: 'bucket', region: 'iad', injectInto: [] } },
         backups: mode === 'daily' ? { mode, runnerImage: 'ghcr.io/acme/backup@sha256:' + 'a'.repeat(64) } : { mode, reason: 'Reviewed removal of the managed program' } } } });
     const reviewed = await compileManagedBackupFiles({ project, spec, environmentName: 'production' });
@@ -190,7 +192,7 @@ describe('independent backup setup and deployment prerequisites at the real appl
     expect(ctx.repos.environments.findById(environment.id)?.platformBindings).toEqual(environment.platformBindings);
   });
 
-  it.each(['missing-environment', 'wrong-environment', 'unrelated-file', 'other-environment-files', 'partial-pair', 'ordinary-scope', 'malformed-content', 'invalid-hash', 'daily-retirement-evidence'] as const)(
+  it.each(['missing-environment', 'wrong-environment', 'unrelated-file', 'other-environment-files', 'partial-pair', 'ordinary-scope', 'malformed-content', 'invalid-hash', 'daily-retirement-evidence', 'target-branch', 'preserved-paths'] as const)(
     'rejects backup publication with %s before any repository or deployment effects', async mutation => {
     const ctx = createCommandContext();
     const project = ctx.repos.projects.create({ name: 'scoped-backup-publication', defaultPlatform: 'railway',
@@ -217,6 +219,8 @@ describe('independent backup setup and deployment prerequisites at the real appl
     if (mutation === 'partial-pair') action.metadata.desiredFiles.pop();
     if (mutation === 'malformed-content') Object.assign(action.metadata.desiredFiles[0], { content: undefined });
     if (mutation === 'invalid-hash') action.metadata.desiredFiles[0].hash = 'f'.repeat(64);
+    if (mutation === 'preserved-paths') Object.assign(action.metadata, { preservedManagedPaths: ['.github/workflows/hypervibe-backup-production.yml'] });
+    if (mutation === 'target-branch') Object.assign(action.metadata, { targetBranch: 'other-branch' });
     if (mutation === 'daily-retirement-evidence') Object.assign(action.metadata, { retiredManagedFiles: retirementEvidence() });
     const run = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
       plan: { kind: 'hv_plan', scope: mutation === 'ordinary-scope' ? 'full' : 'backup-program-publication',

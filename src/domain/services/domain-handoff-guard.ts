@@ -4,7 +4,10 @@ import { handoffReviewSchema } from '../plan/domain-handoff.js';
 import { parseEnvironmentMaintenanceBinding } from './environment-maintenance.service.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 
-export function domainHandoffBlocker(spec: ProjectSpec, name: string, environment: Environment | null, teardown = false): string | undefined {
+const releasedSource = handoffReviewSchema.pick({ hostname: true, targetId: true, sourceService: true });
+
+export function domainHandoffBlocker(spec: ProjectSpec, name: string, environment: Environment | null,
+  { teardown, backupProgram }: { teardown?: boolean; backupProgram?: boolean } = {}): string | undefined {
   const desired = spec.environments[name];
   const bindings = environment?.platformBindings;
   if (bindings?.edgeDomain) {
@@ -22,6 +25,15 @@ export function domainHandoffBlocker(spec: ProjectSpec, name: string, environmen
     return 'A source environment still names this target for public traffic. Move traffic and verify the change before tearing down the target.';
   }
   if (bindings?.edgeDomainReleased) {
+    // After release, removing a disabled source backup program changes only its reviewed GitHub files.
+    if (backupProgram && !teardown && desired?.backups?.mode === 'disabled') {
+      const release = releasedSource.safeParse(bindings.edgeDomainReleased);
+      if (!release.success || release.data.targetId === environment?.id || desired.domain && desired.domain !== release.data.hostname
+        || bindings.domainHandoff !== undefined || bindings.domainHandoffRoute !== undefined) {
+        return 'The source hostname release is incomplete or conflicts with the recorded transfer. Review the target hostname handoff before retiring its backup schedule.';
+      }
+      return;
+    }
     if (desired?.domain === (bindings.edgeDomainReleased as { hostname?: string }).hostname || desired?.domainTarget || desired?.maintenance?.enabled) {
       return 'The target now owns this hostname. Remove the old source domain, DNS, domainTarget and application maintenance intent before planning source retirement.';
     }

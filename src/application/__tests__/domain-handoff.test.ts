@@ -279,7 +279,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(exactHandoffDnsChanges(planShape(retained('different-origin.example.net'), removed), review, { stage: 'cleanup' })).toBe(false);
     const alteredSpec = structuredClone(f.params.spec);
     delete alteredSpec.environments.next!.edgeDomain;
-    expect(domainHandoffBlocker(alteredSpec, 'next', f.ctx.repos.environments.findById(f.targetEnv.id), true)).toMatch(/transfer/i);
+    expect(domainHandoffBlocker(alteredSpec, 'next', f.ctx.repos.environments.findById(f.targetEnv.id), { teardown: true })).toMatch(/transfer/i);
     f.mutable.marker = false;
     expect(await f.apply(release)).toMatchObject({ result: { success: false } });
     expect(f.detachCustomDomain).not.toHaveBeenCalled();
@@ -304,7 +304,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(donor.platformBindings).not.toHaveProperty('maintenance');
     expect(mergeRepoPlatformBindings(donor.platformBindings, { ...f.sourceEnv.platformBindings, dnsEngine: { domain: hostname } })).not.toHaveProperty('domainDns');
     expect(domainHandoffBlocker(f.params.spec, 'production', donor)).toMatch(/remove/i);
-    expect(domainHandoffBlocker(f.params.spec, 'next', recipient, true)).toMatch(/owns/i);
+    expect(domainHandoffBlocker(f.params.spec, 'next', recipient, { teardown: true })).toMatch(/owns/i);
     registerLifecycleTools(commands, f.ctx);
     const destroy = (input: Record<string, unknown>) => commands.execute('hv_destroy', { project: f.params.project.name, ...input, confirm: true });
     expect(await destroy({ scope: 'environment', env: 'next' })).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
