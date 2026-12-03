@@ -410,7 +410,7 @@ describe('hv_ci_status', () => {
     }));
     expect(res.data.diagnostics[0].summary).toContain('Railway will show no new deploy attempt');
     expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('https://github.com/settings/tokens/new?scopes=read:packages'));
-    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('credentialsKey="packageReadToken"'));
+    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('action="connect" role="packageReadToken"'));
     await t.close();
   });
 

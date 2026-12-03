@@ -326,6 +326,8 @@ and the Hypervibe database stay local.
 
 ## Domains and DNS
 
+For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery.
+
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,
 name and account/project/subscription scope, plus a verified connection. Infer
@@ -414,7 +416,16 @@ describe that gap rather than claiming a proven live path.
   chooses repositories, then call it again. Never ask the person to create or
   paste a GitHub token. The one exception is an app hosted on Railway: when
   `connectionSetup` asks for the `read:packages` key Railway needs to pull the
-  app's private image, show its creation link and exact command.
+  app's private image, run its exact command
+  (`hv_connections provider="github" action="connect" role="packageReadToken"`);
+  the person pastes the key on the local page it opens.
+- SendGrid, Railway and Cloudflare: `hv_connections provider="sendgrid"`,
+  `provider="railway"` or `provider="cloudflare" scope="<domain>"` with
+  `action="connect"` opens a local page that links to the provider's key page.
+  The person pastes the key there; Hypervibe checks it and stores it encrypted.
+  Share the returned link and call again when they finish. Do not ask them to
+  put these keys in `.env`; a key already kept in a private file still works
+  through `credentialsRef`.
 - AWS: `hv_connections provider="aws" action="connect"` opens one AWS sign-in;
   the person approves the listed changes on that page. Hypervibe picks the region
   and account; do not ask. If AWS shows "400 Bad Request", it is an expired AWS

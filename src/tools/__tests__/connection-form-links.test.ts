@@ -124,7 +124,7 @@ describe('contextual credential forms through MCP', () => {
       expect(form.searchParams.get('scopes')).toBe('read:packages');
       expect(message).toContain('Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
       // The key goes on the sign-in, which has no scope.
-      expect(message).toContain('hv_connections project="storefront" provider="github" credentialsKey="packageReadToken"');
+      expect(message).toContain('hv_connections project="storefront" provider="github" action="connect" role="packageReadToken"');
     }
   });
 

@@ -661,7 +661,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     const admin = 'hv_tenant_test';
     const connectionName = [GCP, REGION, owner.instanceName].join(':');
     google.servers = [{
-      instanceName: owner.instanceName, region: REGION, runnable: true, deletionProtection: true, majorVersion: major,
+      instanceName: owner.instanceName, region: REGION, runnable: true, deletionProtection: false, majorVersion: major,
       createdAt: owner.createdAt, nativeConnectionName: connectionName, labels: { 'managed-by': 'hypervibe', 'hv-environment': owner.id }
     }];
     google.connectionSecrets.set(secretIdOf(child), { labels: labelsOf(child), versions: [] });

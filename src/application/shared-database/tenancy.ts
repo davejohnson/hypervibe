@@ -10,7 +10,7 @@ import { gcpDatabaseOnSharedServer, type GcpDatabaseHost, type GcpDatabaseBindin
 import { connectionUrl } from '../infrastructure-engine-database.js';
 import { SERVER_BUSY, Stop, blocked, newPassword, pending, withAdministrator, type ServerAddress } from './administrator.js';
 import type { Seen, SeenConnectionSecret, SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
-import { MAINTENANCE_DATABASE, findSharedServer, serverPlanReview, sharedServerState, type SharedServerScope } from './server.js';
+import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, serverPlanReview, sharedServerState, type SharedServerScope } from './server.js';
 
 /**
  * One environment's database on the shared server: allocation, its login and
@@ -36,8 +36,11 @@ export interface StepMetadata {
   labels?: Record<string, string>;
   generation?: number;
   connectionLimit?: number;
+  restoreProtection?: true;
   /** retire: the secret version every service had moved to when this was reviewed. */
   secretVersion?: string;
+  /** The reviewed switch keeps the source paused if a submitted copy fails. */
+  pauseOnCopyFailure?: true;
   /**
    * A move's steps: the environment's own server, both servers' PostgreSQL version, and the secret version holding the
    * connection the workloads are switched to (`secretVersion` above is the one they run now).
@@ -142,7 +145,7 @@ export interface StepContext {
 }
 
 /** The server, found by its label in Google's own list and accepting connections. Not finding it never means "removed". */
-export async function runningServer(cloud: SharedDatabaseCloud, scope: SharedServerScope, instanceName: string): Promise<ServerAddress> {
+export async function runningServer(cloud: SharedDatabaseCloud, scope: SharedServerScope, instanceName: string, forAllocation = false): Promise<ServerAddress & { deletionProtection?: boolean }> {
   const listed = await cloud.listServers(scope.gcpProjectId);
   if (listed.state === 'unknown') throw blocked(listed.reason);
   const found = findSharedServer(listed.servers, scope);
@@ -151,16 +154,20 @@ export async function runningServer(cloud: SharedDatabaseCloud, scope: SharedSer
     throw blocked(`The app's shared database server (${instanceName}) was not found in ${scope.gcpProjectId}. Nothing was changed, and nothing on it is treated as removed.`);
   }
   if (!found.server.runnable) throw pending(`The app's shared database server (${instanceName}) is not ready yet. Run the same command again.`);
-  return { instanceName, connectionName: `${scope.gcpProjectId}:${scope.region}:${instanceName}` };
+  if (forAllocation) {
+    const problem = allocationProtectionProblem(found.server, scope);
+    if (problem) throw blocked(problem);
+  }
+  return { instanceName, connectionName: `${scope.gcpProjectId}:${scope.region}:${instanceName}`, deletionProtection: found.server.deletionProtection };
 }
 
 async function applyEnginePlan(context: StepContext): Promise<ActionResult> {
   const reviewed = context.server!;
   const { step, instanceName } = context.metadata;
   // What the saved plan does is read from the plan itself, now, never from how its step was worded.
-  const operation = step === 'server' ? 'create' : step === 'remove-server' ? 'delete' : 'update';
+  const operation = step === 'server' ? 'create' : step === 'remove-server' ? 'delete' : step === 'allocate' ? 'protect' : 'update';
   let matched = true;
-  const review = serverPlanReview(operation, instanceName);
+  const review = serverPlanReview(operation, instanceName, context.scope);
   const outcome = await context.engine.apply(reviewed.state, reviewed.planId, reviewed.segment, (shown) => (matched = review(shown)));
   if (!matched) {
     return { success: false, status: 'blocked', message: `The saved plan for the app's shared database server would not ${operation} exactly ${instanceName}, the server this step was reviewed for. Nothing was changed. Run hv_plan again.` };
@@ -181,7 +188,7 @@ async function applyServer(context: StepContext): Promise<ActionResult> {
   if (!reviewed || JSON.stringify(reviewed.state) !== JSON.stringify(sharedServerState(context.scope))) {
     return { success: false, status: 'blocked', message: 'The reviewed plan for the shared database server targets a different app, Google Cloud project or region. Run hv_plan again.' };
   }
-  if (context.metadata.step === 'server') return applyEnginePlan(context);
+  if (context.metadata.step === 'server' || context.metadata.step === 'allocate') return applyEnginePlan(context);
   // Removal. The server's own list is read at the last moment, and the lock every allocation needs is held from that
   // read until the change is made, so no environment's database can arrive in between.
   const server = await runningServer(context.cloud, context.scope, context.metadata.instanceName);
@@ -242,12 +249,11 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
   }
   const recorded = recordedAllocation(context.binding, identity);
   const active = recorded === 'finished' ? context.binding!.database!.activeLogin! : undefined;
-  const server = await runningServer(cloud, scope, metadata.instanceName);
+  const allocating = metadata.step === 'allocate' && recorded !== 'finished';
+  const server = await runningServer(cloud, scope, metadata.instanceName, allocating && !metadata.restoreProtection);
   const name = context.environment.name;
   const credential = async () => credentialState(await cloud.observeConnectionSecret(metadata.gcpProjectId, metadata.secretId!),
     { secretId: metadata.secretId!, environmentLabel: metadata.labels?.['hv-environment'] ?? '', instanceName: server.instanceName, names: identity.names });
-  // Written down before anything exists, so whatever an interrupted apply leaves behind can always be found and removed.
-  if (metadata.step === 'allocate' && recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
 
   return withAdministrator(cloud, scope, server, async (tenants): Promise<ActionResult> => {
     if (metadata.step === 'release') {
@@ -269,7 +275,18 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
       }
       // A new database is made only when the server itself says none exists and none was ever finished for this environment.
       await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? DEFAULT_CONNECTION_LIMIT,
-        preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' });
+        preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' }, async () => {
+        // Keep the removal lock through the reviewed protection change, its readback, and database creation.
+        if (allocating && !scope.host) {
+          const current = await runningServer(cloud, scope, metadata.instanceName, !metadata.restoreProtection);
+          if (metadata.restoreProtection && current.deletionProtection !== true) {
+            const result = await applyServer(context);
+            if (!result.success) throw new Stop(result);
+            await runningServer(cloud, scope, metadata.instanceName, true);
+          }
+        }
+        if (recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
+      });
       if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
       const current = await credential();
       if (current.ready) {
