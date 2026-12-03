@@ -15,7 +15,7 @@ import { registerCoreTools } from '../../tools/core.tools.js';
 import * as handoff from '../domain-handoff.js';
 import { publishEdgeDomainDnsState } from '../dns-engine.js';
 import { engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
-import { movedDomainRecordDeps, publishMovedDomainRecord, sharedDnsStateAccess, syncMovedDomainRecord, type SharedRecordStore } from '../moved-domain-record.js';
+import { describeMovedDomainRecord, movedDomainRecordDeps, publishMovedDomainRecord, sharedDnsStateAccess, syncMovedDomainRecord, type SharedRecordStore } from '../moved-domain-record.js';
 
 const hostname = 'example.com';
 const lineage = '0f0e0d0c-0b0a-0908-0706-050403020100';
@@ -256,6 +256,43 @@ describe('sharing the record of a moved address between computers', () => {
     owner.holdRecord([{ owner: 'hosting-domain' }]);
     expect(await publishMovedDomainRecord(owner.ctx, owner.params)).toMatch(/could not be updated/);
     expect(shared.state.value).toMatchObject({ record: { dns: { records: [] } } });
+  });
+
+  it('lets status say how the two copies compare without changing either, or moving any DNS state', async () => {
+    const { shared, owner, publishDnsState } = await published();
+    const write = vi.spyOn(shared.store, 'write');
+    publishDnsState.mockClear();
+    const snapshot = () => JSON.stringify([owner.current().platformBindings, owner.ctx.repos.environments.findById(owner.source.id)!.platformBindings, shared.state.value, shared.state.generation]);
+    const sharedCopy = structuredClone(shared.state.value) as { record: { dns: { records: unknown[] } } };
+    const local = structuredClone(owner.current().platformBindings);
+    const cases: Array<[string, () => void, RegExp | undefined]> = [
+      ['same', () => undefined, undefined],
+      ['shared copy different', () => { shared.state.value = { ...sharedCopy, record: { ...sharedCopy.record, dns: { ...sharedCopy.record.dns, records: [] } } }; shared.state.generation = 2; },
+        /differs from the copy in the project's shared cloud storage\. Status changed nothing\. The next hv_plan for next will ask which one to keep/],
+      ['stopped elsewhere', () => { shared.state.value = { version: 1, environment: owner.target.id, record: null }; }, /differs from the copy.*will ask which one to keep/],
+      ['only on this computer', () => { shared.state.value = undefined; shared.state.generation = 0;
+        owner.ctx.repos.environments.updatePlatformBindings(owner.target.id, { edgeDomainShared: undefined }); }, /only on this computer.*will save it there for your teammates/],
+      ['only in the shared store', () => { shared.state.value = sharedCopy; shared.state.generation = 1;
+        owner.ctx.repos.environments.updatePlatformBindings(owner.target.id, { edgeDomain: undefined, 'dnsEngine_edge-domain': undefined, edgeDomainShared: undefined }); },
+        /A teammate saved a record.*not on this computer yet.*will bring it here/],
+      ['could not be read', () => { owner.ctx.repos.environments.updatePlatformBindings(owner.target.id, local); shared.state.unreadable = true; },
+        /could not read the shared record.*this computer's copy only.*plans for next will stop/],
+    ];
+    const commands = new CommandRegistry();
+    registerCoreTools(commands, owner.ctx);
+    for (const [label, arrange, expected] of cases) {
+      arrange();
+      const before = snapshot();
+      const notes = await describeMovedDomainRecord(owner.ctx, owner.params);
+      if (expected) expect(notes.join(' '), label).toMatch(expected); else expect(notes, label).toEqual([]);
+      // The same through the real command: whatever else status reports, it carries the note and writes nothing.
+      const status = await commands.execute('hv_status', { project: owner.app.id, env: 'next' });
+      if (expected) expect((status.warnings ?? []).join(' '), label).toMatch(expected);
+      expect(snapshot(), label).toBe(before);
+    }
+    expect(write).not.toHaveBeenCalled();
+    expect(publishDnsState).not.toHaveBeenCalled();
+    expect(movedDomainRecordDeps.localConnectionId).not.toHaveBeenCalled();
   });
 
   it('leaves an environment that keeps its records on one computer exactly as before', async () => {

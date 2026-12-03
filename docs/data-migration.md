@@ -364,7 +364,8 @@ claim an address. When the destination is on Google Cloud with
 `hosting.managementState: project`, Hypervibe also keeps the record, and the
 DNS state behind it, in the project's own cloud storage next to the
 infrastructure state. A record made before this existed is published the next
-time that environment is planned, checked with `hv_status` or applied; the
+time that environment is planned, launched or applied (`hv_status` only reads
+both copies and says how they compare); the
 result says so. A teammate's computer with no record then uses the shared one,
 and either computer can stop the forwarding. Stopping it clears the shared
 copy. If a computer's copy and the shared copy differ, Hypervibe stops and asks

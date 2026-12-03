@@ -55,7 +55,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope } from '../application/results.js';
-import { syncMovedDomainRecord } from '../application/moved-domain-record.js';
+import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application/moved-domain-record.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
 import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
@@ -1240,9 +1240,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'Define one with hv_spec.' });
       }
       const envName = commandEnvironment(specResult.spec, env);
-      // Status reports what it can either way; a shared record it could not agree on is said plainly instead of being guessed.
-      const sharedRecord = await syncMovedDomainRecord(ctx, { project, spec: specResult.spec, environmentName: envName });
-      sharedNotes.push(...sharedRecord.notes, ...(sharedRecord.blocked ? [sharedRecord.blocked] : []));
+      // Status only reads. It says how this computer's record of a moved address compares with the shared copy and leaves both as they are.
+      sharedNotes.push(...await describeMovedDomainRecord(ctx, { project, spec: specResult.spec, environmentName: envName }));
       const envSpec = specResult.spec.environments[envName];
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
       const access = () => ownerAccessReview(ctx, project.id, retainedEnvironment, specResult.spec, envName);

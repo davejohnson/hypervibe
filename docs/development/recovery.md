@@ -114,8 +114,8 @@ Private credentials are stored separately.
 A few records are kept out of the repository on purpose, such as the record of
 an address moved from another host. On Google Cloud with
 `hosting.managementState: project`, that record is also kept in the project's
-cloud storage, so a new computer picks it up on its first plan or status for
-the environment and says so. If this computer's copy and the shared copy
+cloud storage, so a new computer picks it up on its first plan for the
+environment and says so. `hv_status` only reads and reports the comparison. If this computer's copy and the shared copy
 differ, Hypervibe asks which to use and does not guess
 ([rule](lifecycle.md#records-shared-between-computers)). The other records
 outside the repository, and every such record on AWS, Azure or an environment

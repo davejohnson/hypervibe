@@ -230,13 +230,26 @@ function relevant(params: Params, target: Environment | null): target is Environ
  * Brings this computer's record of a moved address and the shared copy into agreement before anything reads the record.
  * `blocked` stops every decision that depends on it. `notes` say, in the result, what was adopted or published.
  */
-export async function syncMovedDomainRecord(ctx: CommandContext, params: Params, choice?: SharedRecordChoice): Promise<{ blocked?: string; notes: string[]; singleComputer?: string }> {
+export function syncMovedDomainRecord(ctx: CommandContext, params: Params, choice?: SharedRecordChoice): Promise<{ blocked?: string; notes: string[]; singleComputer?: string }> {
+  return reconcile(ctx, params, choice, false);
+}
+
+/**
+ * For status: reads both copies and says what it found. It changes nothing, here or in the shared store, and moves no
+ * DNS state. The next plan for the environment is what brings the copies into agreement or asks.
+ */
+export async function describeMovedDomainRecord(ctx: CommandContext, params: Params): Promise<string[]> {
+  const found = await reconcile(ctx, params, undefined, true);
+  return [...found.notes, ...(found.blocked ? [found.blocked] : [])];
+}
+
+async function reconcile(ctx: CommandContext, params: Params, choice: SharedRecordChoice | undefined, reportOnly: boolean): Promise<{ blocked?: string; notes: string[]; singleComputer?: string }> {
   const name = params.environmentName;
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, name);
   if (!relevant(params, target)) return { notes: [] };
   const store = await movedDomainRecordDeps.store(ctx, params.project, params.spec, target);
   if (!store) return { notes: [], ...(target.platformBindings.edgeDomain !== undefined && { singleComputer: `The record of the address forwarded to ${name} is kept only on this computer, because ${name} keeps its infrastructure records on one computer. A teammate's computer cannot see or change it.` }) };
-  const unreadable = (reason: string) => ({ notes: [], blocked: `Hypervibe could not read the shared record of the moved address for ${name} from the project's cloud storage. ${reason} It cannot tell whether a teammate has changed that record, so nothing that depends on it will run. Check that this computer is signed in to the project's Google Cloud account and try again.` });
+  const unreadable = (reason: string) => reportOnly ? { notes: [`Hypervibe could not read the shared record of the moved address for ${name} from the project's cloud storage. ${reason} What status shows about that address comes from this computer's copy only, and plans for ${name} will stop until the shared record can be read.`] } : ({ notes: [], blocked: `Hypervibe could not read the shared record of the moved address for ${name} from the project's cloud storage. ${reason} It cannot tell whether a teammate has changed that record, so nothing that depends on it will run. Check that this computer is signed in to the project's Google Cloud account and try again.` });
   if ('unknown' in store) return unreadable(store.unknown);
   const local = localCopy(ctx, target);
   // The existing checks already report a record that cannot be read, and an interrupted DNS change is finished here first.
@@ -250,6 +263,13 @@ export async function syncMovedDomainRecord(ctx: CommandContext, params: Params,
   }
   const shared = parsed?.success ? { record: parsed.data.record, generation: (read as { generation: string }).generation } : undefined;
   const address = (local.state === 'held' ? local.record : shared?.record)?.edgeDomain.hostname ?? 'the address';
+  if (reportOnly) {
+    const next = `Status changed nothing. The next hv_plan for ${name}`;
+    if (local.state === 'none') return { notes: shared?.record ? [`A teammate saved a record that ${address} is forwarded to ${name}. It is in the project's shared cloud storage but not on this computer yet. ${next} will bring it here.`] : [] };
+    if (!shared) return { notes: [`The record of ${address} for ${name} is only on this computer, not in the project's shared cloud storage. ${next} will save it there for your teammates.`] };
+    const agree = local.state === 'held' ? Boolean(shared.record) && fingerprint(local.record) === fingerprint(shared.record) : !shared.record;
+    return { notes: agree ? [] : [`This computer's record of the moved address ${address} differs from the copy in the project's shared cloud storage. ${next} will ask which one to keep.`] };
+  }
   const adopt = async (lead: string) => {
     const record = shared!.record;
     const connectionId = record ? await movedDomainRecordDeps.localConnectionId(ctx, params.project, record).catch(() => undefined) : undefined;
