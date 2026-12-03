@@ -18,6 +18,7 @@ import { projectSpecSchema } from '../spec.schema.js';
 import {
   ensureRepoEnvFilesIgnored,
   ensureRepoEnvTemplate,
+  ensureRepoEnvironmentLocalEnv,
   ensureRepoLocalEnv,
   specLocalEnvRequirements,
 } from '../repo-env-file.js';
@@ -198,6 +199,54 @@ describe('repo local env file', () => {
         '# Hypervibe: Optional delegated secret for production runtime; add the value locally, then pass this key to hv_plan through secretRefs.\nSESSION_SECRET=owner-value'
       );
       expect(localContent).not.toContain('Required delegated secret for staging runtime');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the empty slot of a key that left the setup and keeps everything that holds a value or was not its own', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-stale-env-slot-'));
+    initRepo(root);
+    const baseDocument = {
+      version: 1,
+      project: 'stale-env-slot',
+      environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } },
+    };
+    const owner = { principal: 'owner', environments: ['staging'], required: true };
+    const firstSpec = projectSpecSchema.parse({
+      ...baseDocument,
+      secrets: { KEPT_KEY: owner, DROPPED_EMPTY: owner, DROPPED_WITH_VALUE: owner, GENERATED_DROPPED: { ownership: 'hypervibe', generator: 'random-base64url-32-v1', environments: ['staging'] } },
+    });
+    const updatedSpec = projectSpecSchema.parse({ ...baseDocument, secrets: { KEPT_KEY: owner } });
+    const connectionSlot = '# Hypervibe: GitHub access; add the value locally, then reference this key with hv_connections.\nHYPERVIBE_GITHUB_TOKEN=\n';
+    writeFileSync(path.join(root, '.env'), `# mine\nOWNER_EMPTY=\nDROPPED_WITH_VALUE=owner-value\n\n${connectionSlot}`);
+
+    try {
+      const write = (spec: typeof firstSpec) => ({
+        template: ensureRepoEnvTemplate(root, specLocalEnvRequirements(spec)),
+        local: ensureRepoLocalEnv(root, specLocalEnvRequirements(spec)),
+        scoped: ensureRepoEnvironmentLocalEnv(root, 'staging', specLocalEnvRequirements(spec, 'staging')),
+      });
+      write(firstSpec);
+      const { template, local, scoped } = write(updatedSpec);
+      const localContent = readFileSync(path.join(root, '.env'), 'utf8');
+      const templateContent = readFileSync(path.join(root, '.env.example'), 'utf8');
+      const scopedContent = readFileSync(path.join(root, '.env.staging'), 'utf8');
+
+      expect(local.removedKeys).toEqual(['DROPPED_EMPTY', 'GENERATED_DROPPED']);
+      expect(template.removedKeys).toEqual(['DROPPED_EMPTY', 'DROPPED_WITH_VALUE', 'GENERATED_DROPPED']);
+      expect(scoped.removedKeys).toEqual(['DROPPED_EMPTY', 'DROPPED_WITH_VALUE', 'GENERATED_DROPPED']);
+      for (const content of [localContent, templateContent, scopedContent]) {
+        expect(content).not.toContain('DROPPED_EMPTY');
+        expect(content).not.toContain('GENERATED_DROPPED');
+        expect(content).toContain('KEPT_KEY=');
+        expect(content).not.toMatch(/\n\n\n/);
+        expect(content.endsWith('=\n') || content.endsWith('value\n')).toBe(true);
+      }
+      expect(localContent).toContain('DROPPED_WITH_VALUE=owner-value');
+      expect(localContent).toContain('# mine\nOWNER_EMPTY=\n');
+      expect(localContent).toContain(connectionSlot);
+      expect(ensureRepoLocalEnv(root, specLocalEnvRequirements(updatedSpec)).removedKeys).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
