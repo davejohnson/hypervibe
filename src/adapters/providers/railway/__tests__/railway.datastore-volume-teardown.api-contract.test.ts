@@ -30,7 +30,7 @@ async function fixture(type: 'postgres' | 'redis' = 'postgres') {
   const deps = { hostingAdapter: f.adapter, envRepo: { findById: () => f.environment } };
   const datastore = type === 'postgres' ? createRailwayDatabaseAdapter(deps)
     : createRailwayCacheAdapter({ ...deps, envRepo: deps.envRepo as never });
-  return { ...f, datastore, service, volume, unrelated, component, mountPath };
+  return { ...f, database: createRailwayDatabaseAdapter(deps), datastore, service, volume, unrelated, component, mountPath };
 }
 
 describe('Railway datastore disk teardown', () => {
@@ -130,6 +130,54 @@ describe('Railway datastore disk teardown', () => {
       expect((await f.datastore.destroy(f.component)).success).toBe(outcome === 'lost after deletion');
       expect(attempts).toBe(1);
       expect(f.volumes.has(f.unrelated.id)).toBe(true);
+    });
+
+  it('waits for the project definition to disappear after the exact instance disappears, without repeating volumeDelete', async () => {
+    const f = await fixture();
+    const transport = fetch;
+    let projectReads = 0;
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const { query } = JSON.parse(String(init.body));
+      if (query.includes('volumes(first:') && !f.volumes.has(f.volume.id) && ++projectReads === 1) {
+        return Response.json({ data: { project: { id: projectId, inventory: {
+          edges: [{ node: { id: f.volume.id } }], pageInfo: { hasNextPage: false, endCursor: null },
+        } } } });
+      }
+      return transport(url, init);
+    });
+    expect(await f.datastore.destroy(f.component)).toMatchObject({ success: true });
+    expect(f.mutations.map(m => m.field)).toEqual(['serviceDelete', 'volumeDelete']);
+    expect(projectReads).toBeGreaterThan(1);
+  });
+
+  it.each(['unknown grace state', 'pending instance', 'deleted instance', 'wrong instance', 'disk gone'] as const)(
+    'reads the recorded disk after service deletion without a mutation: %s', async scenario => {
+      const f = await fixture();
+      f.service.deletedAt = '2026-09-12T00:00:00Z';
+      f.volumes.delete(f.volume.id);
+      f.component.bindings.volumeInstanceId = f.volume.instance.id;
+      const transport = fetch;
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        const { query, variables } = JSON.parse(String(init.body));
+        if (scenario !== 'disk gone' && query.includes('volumes(first:')) {
+          return Response.json({ data: { project: { id: projectId, inventory: {
+            edges: [{ node: { id: f.volume.id } }], pageInfo: { hasNextPage: false, endCursor: null },
+          } } } });
+        }
+        if (query.includes('volumeInstance(id:')) {
+          expect(variables.id).toBe(f.volume.instance.id);
+          if (scenario === 'unknown grace state') return Response.json({ errors: [{ message: 'No instance evidence' }] });
+          return Response.json({ data: { volumeInstance: { ...f.volume.instance, serviceId: null,
+            state: scenario === 'deleted instance' ? 'DELETED' : 'DELETING',
+            isPendingDeletion: scenario !== 'deleted instance',
+            id: scenario === 'wrong instance' ? 'other-instance' : f.volume.instance.id } } });
+        }
+        return transport(url, init);
+      });
+      const observation = await f.database.observeTeardownVolume!(f.environment, f.component);
+      const state = scenario === 'disk gone' ? 'absent' : scenario === 'pending instance' ? 'pending' : 'definition-only';
+      expect(observation).toMatchObject({ volumeId: f.volume.id, state });
+      expect(f.mutations).toEqual([]);
     });
 
   it.each(['postgres', 'redis'] as const)('retains the %s binding without a recorded disk id on both sides of service deletion', async type => {

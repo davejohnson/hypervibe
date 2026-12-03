@@ -256,6 +256,22 @@ describe('database destroy apply identity', () => {
     expect(getDatabaseAdapter).not.toHaveBeenCalled();
   });
 
+  it.each(['absent', 'present', 'definition-only'] as const)('only clears the reviewed local binding if a read-only recheck returns %s', async state => {
+    const providerScope = { projectId: 'rail-project', environmentId: 'rail-environment' };
+    const bindings = { provider: 'railway', resourceKind: 'service', providerScope, volumeId: 'bound-disk' };
+    const component = ctx.repos.components.create({ environmentId: environment.id, type: 'postgres', externalId: 'bound-service', bindings });
+    const action = destroyAction({ provider: 'railway', externalId: 'bound-service', providerScope, bindings });
+    action.metadata!.verifyAbsentVolumeId = bindings.volumeId;
+    const destroy = vi.fn(async () => ({ success: true, message: 'unexpected mutation' }));
+    const observeTeardownVolume = vi.fn(async () => ({ state, volumeId: bindings.volumeId }));
+    vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter: { destroy, observeTeardownVolume } as never });
+    const outcome = await applyAction({ ctx, project, environment, spec: projectSpec(), action });
+    expect(outcome).toMatchObject({ kind: 'executed', result: { success: state === 'absent' } });
+    expect(destroy).not.toHaveBeenCalled();
+    expect(observeTeardownVolume).toHaveBeenCalledOnce();
+    expect(Boolean(ctx.repos.components.findById(component.id))).toBe(state !== 'absent');
+  });
+
   it('passes the exact reviewed previous database binding to the adapter', async () => {
     const reviewedScope = { projectId: 'gcp-project', region: 'us-west1' };
     const previousBindings = {

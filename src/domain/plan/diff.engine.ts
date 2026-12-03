@@ -1434,6 +1434,8 @@ export function diffEnvironment(input: {
         delete currentBindingsForDestroy.previousBindings;
       }
 
+      const disk = !observedDb && destroyDbProvider === 'railway' ? observed?.databaseTeardownVolume : undefined;
+      const diskBlocked = disk && disk.state !== 'absent' && disk.state !== 'present';
       let destroyReason = observedDb
         ? 'Database removed from spec. Data will be lost — confirm to destroy.'
         : 'Database removed from spec and its exact bound provider identity is already absent. Confirm the idempotent teardown to clear the durable local binding.';
@@ -1449,15 +1451,33 @@ export function diffEnvironment(input: {
         }
       }
 
+      if (disk) {
+        switch (disk.state) {
+          case 'absent':
+            destroyReason = `Railway confirms the database service and disk ${disk.volumeId} are gone. Confirm to recheck and clear the local record.`;
+            break;
+          case 'definition-only':
+            destroyReason = `Railway still lists disk ${disk.volumeId} without an active attachment. ${disk.detail ?? 'The project disk has no deletion status.'} Use hv_status to recheck.`;
+            break;
+          case 'pending':
+            destroyReason = `Railway reports the instance of disk ${disk.volumeId} is pending deletion. Use hv_status to recheck until the project no longer lists the disk.`;
+            break;
+          case 'unknown':
+            destroyReason = `Hypervibe could not verify disk ${disk.volumeId} and its database service. The cleanup record is preserved. Use hv_status to recheck.`;
+            break;
+        }
+      }
+
       actions.push({
         id: currentDestroyId,
-        type: 'destroy',
+        type: diskBlocked ? 'update' : 'destroy',
         resource: { kind: 'database', name: localDb.type, provider: destroyDbProvider },
-        verified: dbVerified,
+        verified: dbVerified && !diskBlocked,
         reason: destroyReason,
-        dataBearing: true,
-        requiresConfirm: true,
+        ...(!diskBlocked ? { dataBearing: true, requiresConfirm: true } : {}),
         metadata: {
+          ...(diskBlocked ? { blockedReason: 'database_volume_deletion_unverified' } : {}),
+          ...(disk?.state === 'absent' ? { verifyAbsentVolumeId: disk.volumeId } : {}),
           externalId: localDbExternalId,
           providerScope: localDbDestroyScope,
           bindingsFingerprint: bindingIdentityFingerprint(currentBindingsForDestroy),

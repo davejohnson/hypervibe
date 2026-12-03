@@ -61,6 +61,7 @@ interface RailwayHostingOps {
   deleteProject?: (projectId: string) => Promise<{ success: boolean; error?: string }>;
   deleteService?: (serviceId: string, target: HostingServiceDeleteScope, options: HostingServiceDeleteOptions) => Promise<{ success: boolean; error?: string; alreadyAbsent?: boolean }>;
   datastoreVolumeCleanup?: RailwayAdapter['datastoreVolumeCleanup'];
+  observeDatastoreVolumeAfterServiceDeletion?: RailwayAdapter['observeDatastoreVolumeAfterServiceDeletion'];
   releaseTemporaryDatabaseAccess?: (
     environment: Environment,
     component: Component,
@@ -764,6 +765,17 @@ export function createRailwayDatabaseAdapter(params: {
       url.hostname = proxy.domain.replace(/\.+$/, '');
       url.port = String(proxy.proxyPort);
       return url.toString();
+    },
+    async observeTeardownVolume(environment, component) {
+      const volumeId = recoveryIdentityStringSchema.parse(component.bindings.volumeId);
+      const projectId = assertCurrentProjectScope(environment, component);
+      const { target, error } = resolveVolumeTarget(component, environment, projectId, volumeId);
+      if (!target || !railway.observeDatastoreVolumeAfterServiceDeletion || component.bindings.provider !== 'railway'
+        || component.bindings.resourceKind !== 'service') {
+        return { volumeId, state: 'unknown', detail: error ?? 'The bound Railway datastore volume target could not be verified.' };
+      }
+      const instanceId = component.bindings.volumeInstanceId;
+      return railway.observeDatastoreVolumeAfterServiceDeletion(target, volumeId, typeof instanceId === 'string' ? instanceId : undefined);
     },
     async observeDatabase(environment, component, options) {
       const retainedCleanup = component?.bindings.retainedCleanup === true;

@@ -225,6 +225,16 @@ before reporting completion. A retained datastore or saved volume target without
 a disk ID cannot establish which disk the teardown covers. Preserve its binding
 and service until the original disk identity is recorded and reviewed.
 
+After a partial database teardown, `hv_status` checks the bound disk without a
+provider write. An explicit deletion marker on its recorded instance proves
+pending deletion. A remaining project disk without an active instance has no
+project-level deletion status. Railway documents a recoverable deletion window
+of up to 48 hours. Neither the missing instance nor elapsed time proves the disk
+is gone or establishes its billing status. Once the project confirms disk
+absence and the service is gone, a new plan can clear the local record.
+Applying that plan rechecks both identities without another provider delete.
+[Railway volume deletion and restoration](https://docs.railway.com/volumes/reference#deletion-and-restoration)
+
 Keep database issuer references intact and reconcile missing legacy identity
 metadata through the isolated reviewed repair, preserving every recorded field.
 Service filesystem mounts remain retain-only: omission preserves their data and

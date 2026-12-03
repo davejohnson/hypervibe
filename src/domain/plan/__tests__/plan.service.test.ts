@@ -1,3 +1,4 @@
+import { diffEnvironment } from '../diff.engine.js';
 import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../registry/provider.registry.js';
@@ -1748,6 +1749,27 @@ describe('PlanService.plan', () => {
       }),
     });
     expect(storageAdapter).not.toHaveBeenCalled();
+  });
+
+  it.each(['definition-only', 'pending', 'absent'] as const)('observes a retired database disk read-only for status and planning: %s', async state => {
+    const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'staging',
+      platformBindings: { provider: 'railway', projectId: 'rp', environmentId: 're' } });
+    new ComponentRepository().create({ environmentId: environment.id, type: 'postgres', externalId: 'svc',
+      bindings: { provider: 'railway', resourceKind: 'service', volumeId: 'disk', providerScope: { projectId: 'rp', environmentId: 're' } } });
+    const spec = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: {} });
+    mockObservingAdapter({ provider: 'railway', projectId: 'rp', environmentId: 're', projectExists: true,
+      observedAt: new Date().toISOString(), services: [], databases: [], storage: [], warnings: [], partial: false });
+    const observeTeardownVolume = vi.fn(async () => ({ volumeId: 'disk', state }));
+    const destroy = vi.fn();
+    vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter: { observeTeardownVolume, destroy } as never });
+    const service = new PlanService();
+    const result = await service.observeEnvironment(project, environment, spec);
+    expect(result.observed?.databaseTeardownVolume).toEqual({ volumeId: 'disk', state });
+    const plan = diffEnvironment({ spec, envName: 'staging', observed: result.observed, local: service.buildLocalSnapshot(project, environment) });
+    const action = plan.actions.find(action => action.id === 'database:railway:destroy');
+    expect(action?.verified).toBe(state === 'absent');
+    expect(action?.metadata).toMatchObject(state === 'absent' ? { verifyAbsentVolumeId: 'disk' } : { blockedReason: 'database_volume_deletion_unverified' });
+    expect(destroy).not.toHaveBeenCalled();
   });
 
   it('resolves standalone storage scope read-only before first-use observation', async () => {

@@ -56,7 +56,7 @@ import { HostedObservationError } from '../../../domain/ports/hosted-observation
 import { observeRailwayHosted } from './railway-hosted-observation.js';
 import type { Component, ComponentType } from '../../../domain/entities/component.entity.js';
 import { hashEnvValue } from '../../../domain/ports/observe.port.js';
-import type { HostingObservationContext, ObservedCache, ObservedDatabase, ObservedService, ObservedState, ObservedStorage } from '../../../domain/ports/observe.port.js';
+import type { DatabaseTeardownVolumeObservation, HostingObservationContext, ObservedCache, ObservedDatabase, ObservedService, ObservedState, ObservedStorage } from '../../../domain/ports/observe.port.js';
 import {
   providerRegistry,
   type DatabaseRuntimeProjection,
@@ -205,7 +205,7 @@ export interface RailwayVolumeTarget {
 export type RailwayVolumeResolution =
   | { success: true; state: 'absent' }
   | { success: true; state: 'present'; volumeId: string; instanceId?: string; pendingDeletion: boolean }
-  | { success: false; error: string; volumeId?: string };
+  | { success: false; error: string; volumeId?: string; projectVolumeRemains?: true };
 
 export type RailwayServiceInstanceInspection =
   | {
@@ -1835,6 +1835,41 @@ export class RailwayAdapter implements
         this.resolveVolume(target, volumeId, { datastoreTeardown: 'service-absent' })),
   };
 
+  async observeDatastoreVolumeAfterServiceDeletion(
+    target: RailwayVolumeTarget, volumeId: string, instanceId?: string
+  ): Promise<DatabaseTeardownVolumeObservation> {
+    const result = await this.resolveVolume(target, volumeId, { datastoreTeardown: 'service-absent' });
+    if (result.success) {
+      return { volumeId, state: result.state === 'absent' ? 'absent' : result.pendingDeletion ? 'pending' : 'present' };
+    }
+    if (!result.projectVolumeRemains) return { volumeId, state: 'unknown', detail: result.error };
+    // The global Volume type exposes no deletion status. A previously recorded
+    // instance can supply positive queue evidence, but never prove the disk is gone.
+    const definition = { volumeId, state: 'definition-only' as const };
+    if (!instanceId || !this.client) return definition;
+    try {
+      const data: unknown = await this.client.request(gql`
+        query DatastoreDiskDeletionMarker($id: String!) {
+          volumeInstance(id: $id) {
+            id volume { id projectId } environmentId serviceId mountPath isPendingDeletion state deletedAt
+          }
+        }
+      `, { id: instanceId });
+      const node = isRecord(data) && data.volumeInstance;
+      if (!isRecord(node) || !isRecord(node.volume) || node.id !== instanceId || node.volume.id !== volumeId
+        || node.volume.projectId !== target.projectId || node.environmentId !== target.environmentId
+        || node.mountPath !== target.mountPath || (node.serviceId !== null && node.serviceId !== target.serviceId)
+        || typeof node.isPendingDeletion !== 'boolean' || !Object.hasOwn(node, 'state') || !Object.hasOwn(node, 'deletedAt')) return definition;
+      if (node.state === 'DELETED' || (typeof node.deletedAt === 'string' && Number.isFinite(Date.parse(node.deletedAt)))) {
+        return { ...definition, detail: 'Railway marks the original disk instance deleted.' };
+      }
+      if (node.deletedAt === null && (node.state === 'DELETING' || (node.isPendingDeletion && (node.state === 'READY' || node.state === null)))) {
+        return { volumeId, state: 'pending' };
+      }
+    } catch { /* An unavailable instance supplies no evidence about the listed project disk. */ }
+    return definition;
+  }
+
   private async resolveVolume(
     target: RailwayVolumeTarget,
     expectedVolumeId: string | undefined,
@@ -1928,7 +1963,8 @@ export class RailwayAdapter implements
       if (!match) {
         if (options.datastoreTeardown && expectedVolumeId
           && (await this.listProjectResourceIds(target.projectId, 'volumes')).has(expectedVolumeId)) {
-          throw new Error(`Railway volume ${expectedVolumeId} still exists without the recorded attachment; deletion is unverified.`);
+          return { success: false, projectVolumeRemains: true, volumeId: expectedVolumeId,
+            error: `Railway still lists disk ${expectedVolumeId} in the project without an active instance. Permanent deletion is unverified. Recheck with hv_status.` };
         }
         return { success: true, state: 'absent' };
       }
@@ -2525,19 +2561,24 @@ export class RailwayAdapter implements
     const delayMs = Number.isFinite(configuredDelayMs) && configuredDelayMs >= 0
       ? configuredDelayMs
       : 500;
+    let lastError: string | undefined;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const resolution = await resolve();
       if (!resolution.success) {
-        return { deleted: false, error: resolution.error };
+        if (!resolution.projectVolumeRemains) return { deleted: false, error: resolution.error };
+        lastError = resolution.error;
+      } else if (resolution.state === 'absent') {
+        return { deleted: true };
+      } else {
+        lastError = undefined;
       }
-      if (resolution.state === 'absent') return { deleted: true };
       if (attempt < attempts - 1) {
         await this.sleep(Math.min(delayMs * (2 ** attempt), 2000));
       }
     }
     return {
       deleted: false,
-      error: `volume ${volumeId} still exists after ${attempts} observation attempts.`,
+      error: lastError ?? `volume ${volumeId} still exists after ${attempts} observation attempts.`,
     };
   }
 

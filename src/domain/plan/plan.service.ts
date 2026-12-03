@@ -561,6 +561,25 @@ export class PlanService {
         }
       }
 
+      // The hosting inventory can prove a database service is gone while its disk
+      // still exists. Both hv_status and hv_plan use this exact read-only check.
+      if (!environmentSpec.database && localDatabaseProvider === 'railway' && localDatabase
+        && typeof localDatabase.bindings.volumeId === 'string' && localDatabase.bindings.volumeId
+        && observed.completeness.databases === 'complete'
+        && !observed.databases.some(db => db.externalId === localDatabaseExternalId)) {
+        const volumeId = localDatabase.bindings.volumeId;
+        observed.databaseTeardownVolume = { volumeId, state: 'unknown' };
+        try {
+          const result = await adapterFactory.getDatabaseAdapter(localDatabaseProvider, project, { environment, hosting: environmentSpec.hosting });
+          if (result.success && result.adapter?.observeTeardownVolume) {
+            const disk = await result.adapter.observeTeardownVolume(environment, localDatabase);
+            if (disk.volumeId === volumeId) observed.databaseTeardownVolume = disk;
+          }
+        } catch {
+          // Unknown observations preserve the cleanup record and block provider writes.
+        }
+      }
+
       if (environmentSpec.database?.resilience?.checkpoint && localDatabase && dbProvider
         && observed.completeness.databases === 'complete') {
         const database = observed.databases.find(candidate =>
