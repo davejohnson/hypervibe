@@ -331,6 +331,15 @@ export class ConnectionRepository {
     return this.create(input);
   }
 
+  /** Preserve a connection replaced while a provider operation was in flight. */
+  upsertIfUnchanged(input: CreateConnectionInput, expected: Connection | null): Connection | null {
+    return getDb().transaction(() => {
+      const current = this.findByProviderAndScope(input.provider, normalizeConnectionScope(input.scope));
+      if (current?.id !== expected?.id || current?.credentialsEncrypted !== expected?.credentialsEncrypted) return null;
+      return this.upsert(input);
+    }).immediate();
+  }
+
   /**
    * Atomically stores a batch whose credentials have already been verified
    * against every provider. This intentionally bypasses the ordinary pending

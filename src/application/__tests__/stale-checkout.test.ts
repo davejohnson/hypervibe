@@ -220,6 +220,53 @@ describe('production source', () => {
 
 
 describe('repository setup and recorded provider bindings', () => {
+  it.each([false, true])('keeps published migration settings and IDs when an old checkout has a target binding: %s', async hasOldTarget => {
+    const { current, stale } = repositories(0);
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'app' });
+    const store = new SpecStore();
+    const initial = specOf(project.name, ['api']);
+    store.replace(project, { ...initial, environments: { staging: { ...initial.environments.staging, production: false } } });
+    ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: { projectId: 'source-project' } });
+    const binding = { provider: 'cloudrun', projectId: 'example-bound-project', environmentId: 'us-central1' };
+    const target = { production: false, hosting: { provider: 'cloudrun', gcpProjectId: binding.projectId }, services: { api: {} } };
+    const oldTarget = hasOldTarget ? ctx.repos.environments.create({ projectId: project.id, name: 'target',
+      platformBindings: { ...binding, services: { api: { serviceId: 'old-service' } } } }) : undefined;
+    git(current, 'add', '.hypervibe');
+    git(current, 'commit', '-qm', 'Record the earlier bindings');
+    git(current, 'push', '-q');
+    git(stale, 'pull', '--ff-only', '-q');
+
+    const latest = specOf(project.name, ['api', 'worker']);
+    const saved = store.replace(project, { ...latest, environments: { staging: { ...latest.environments.staging, production: false }, target } });
+    const platformBindings = { ...binding, services: { api: { serviceId: 'current-service' } } };
+    const env = oldTarget ? ctx.repos.environments.update(oldTarget.id, { platformBindings })!
+      : ctx.repos.environments.create({ projectId: project.id, name: 'target', platformBindings });
+    git(current, 'add', '.hypervibe');
+    git(current, 'commit', '-qm', 'Publish the target project and current service');
+    git(current, 'push', '-q');
+
+    process.chdir(stale);
+    const specFile = path.join(stale, '.hypervibe/spec.json');
+    const bindingsFile = path.join(stale, '.hypervibe/bindings.json');
+    const dotenv = path.join(stale, '.env.example');
+    writeFileSync(dotenv, '# Local template\n');
+    const original = readFileSync(specFile, 'utf8');
+    const oldBindings = readFileSync(bindingsFile, 'utf8');
+    const commands = createCommandRegistry(ctx);
+    for (const [command, args] of [['hv_plan', { env: 'staging' }], ['hv_migrate', { from: 'staging', to: 'target' }]] as const) {
+      const result = await commands.execute(command, { project: project.name, ...args });
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/differs from its recorded revision|bindings differ/i) } });
+      expect(readFileSync(specFile, 'utf8')).toBe(original);
+      expect(readFileSync(bindingsFile, 'utf8')).toBe(oldBindings);
+      expect(readFileSync(dotenv, 'utf8')).toBe('# Local template\n');
+      expect(store.latestRevision(project.id)).toBe(saved.revision);
+      expect(ctx.repos.environments.findById(env.id)).toEqual(env);
+      expect(git(stale, 'status', '--porcelain')).toBe('?? .env.example');
+    }
+  });
+
   it('reads a committed Git revert as desired state and lets a teammate edit it normally', async () => {
     const { current } = repositories(0);
     process.chdir(current);

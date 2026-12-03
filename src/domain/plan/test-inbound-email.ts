@@ -1,0 +1,22 @@
+import { z } from 'zod';
+import { dnsHostnameSchema } from '../spec/dns.schema.js';
+import type { PlanAction } from './plan.types.js';
+
+const id = z.string().min(1);
+export const testInboundReview = z.object({
+  projectId: id, targetId: id, sourceId: id, environment: id, source: id, parent: dnsHostnameSchema,
+  hostname: dnsHostnameSchema, service: id, callback: z.string().url(), targetFingerprint: id,
+  sendgridId: id, authorizationId: id, dnsId: id, zoneFingerprint: id,
+  zone: z.object({ provider: z.literal('cloudflare'), zoneId: id, zoneName: dnsHostnameSchema, scope: z.object({ accountId: id }).strict() }).strict(),
+}).strict();
+export type TestInboundReview = z.infer<typeof testInboundReview>;
+export const testInboundReceipt = z.object({ review: testInboundReview, state: z.enum(['submitted', 'created']) }).strict();
+export const TEST_INBOUND_OWNER = 'test-inbound-email';
+export const TEST_INBOUND_MX = '10 mx.sendgrid.net.';
+
+export function inboundCreateAction(review: TestInboundReview): PlanAction {
+  return { id: `test-inbound:create:${review.hostname}`, type: 'create', verified: true, requiresConfirm: true,
+    resource: { kind: 'email', provider: 'sendgrid', name: review.hostname },
+    reason: `Create a disposable Inbound Parse route for all mail addressed to @${review.hostname}. SendGrid will forward parsed mail to ${review.callback} on ${review.environment}/${review.service}. The public receiver treats mail as untrusted. Publishing the MX needs a separate plan.`,
+    metadata: { operation: 'testInboundCreate', review } };
+}

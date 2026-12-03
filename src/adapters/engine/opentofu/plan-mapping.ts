@@ -71,7 +71,7 @@ function containsSensitive(value: unknown): boolean {
   return false;
 }
 
-function changedPaths(before: unknown, after: unknown, afterUnknown: unknown, path: Array<string | number> = []): Array<Array<string | number>> {
+export function changedPaths(before: unknown, after: unknown, afterUnknown: unknown, path: Array<string | number> = []): Array<Array<string | number>> {
   // OpenTofu omits unknown values from `after`. A true marker may cover an
   // entire block, so keep the ancestor and require approval for any cost below it.
   if (afterUnknown === true) return [path];

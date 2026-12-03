@@ -77,6 +77,7 @@ function ciBranchDeployGuidance(project: Project, envName: string): {
 /** One presentation for restoring a verified release, whether an earlier one or the one already running. */
 function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, project: Project, mode: 'rollback' | 'redeploy') {
   const label = mode === 'redeploy' ? 'Redeploy' : 'Rollback';
+  const note = mode === 'redeploy' ? "The restart uses the verified images from the running release to pick up the environment's saved settings." : CI_ROLLBACK_NOTE;
   if (!result.ok) {
     const code = result.reason === 'unsupported' ? 'UNSUPPORTED'
       : result.reason === 'no_adapter' ? 'MISSING_CONNECTION'
@@ -96,17 +97,18 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
   
   const { ok: _ok, ...payload } = result;
   if (!result.pending) {
-    return commandError('PROVIDER_ERROR', `${label} workflow was not dispatched.`, {
-      details: { ...payload, note: CI_ROLLBACK_NOTE },
+    const reason = mode === 'redeploy' && result.status === 'blocked' ? result.errors?.join(' ') : undefined;
+    return commandError('PROVIDER_ERROR', `${label} workflow was not dispatched.${reason ? ` ${reason}` : ''}`, {
+      details: { ...payload, note },
       hint: `Inspect the plan/apply receipts and start a fresh ${mode === 'redeploy' ? 'hv_deploy redeployCurrent=true' : 'hv_rollback'} only after resolving the blocker.`,
       next: ['hv_runs'],
     });
   }
   return commandSuccess(
-    { ...payload, note: CI_ROLLBACK_NOTE },
+    { ...payload, note },
     {
       hint: `${label} was dispatched but is not yet proven. Inspect the managed workflow with hv_ci_status; after success, verify the public endpoint with hv_health.`,
-      warnings: [CI_ROLLBACK_NOTE],
+      ...(mode === 'rollback' && { warnings: [note] }),
       next: ['hv_ci_status'],
       agentInstruction: {
         action: 'stop_and_report',

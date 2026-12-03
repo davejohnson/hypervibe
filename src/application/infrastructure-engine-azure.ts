@@ -26,6 +26,7 @@ import crypto from 'crypto';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import { ARM, AZURE_SCOPES, azureRest, azureVaultUri } from '../adapters/providers/azure/azure-ops.client.js';
+import { AzureResourceManagerClient } from '../adapters/providers/azure/azure-resource-manager.client.js';
 import { azureSelectedBuildRegistry, projectAzureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
 import { AZURE_IMAGE_REPOSITORY, inspectAzureWorkloadImage } from '../adapters/providers/azure/azure-release.client.js';
 export { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
@@ -542,6 +543,7 @@ const AZURE_SECRET_REACH_ROLES: Record<string, string> = {
   '4633458b-17de-408a-b874-0445c86b69e6': 'Key Vault Secrets User',
   'b86a8fe4-44ce-4948-aee5-eccb2c155cd7': 'Key Vault Secrets Officer',
   '00482a5a-887f-4fb3-b363-3b7fe8e74483': 'Key Vault Administrator',
+  '8b54135c-b56d-4d72-a534-26097cfdc8d8': 'Key Vault Data Access Administrator',
   '8e3af657-a8ff-443c-a75c-2fe8c4bcb635': 'Owner',
   'b24988ac-6180-42a0-ab88-20f7382dd24c': 'Contributor',
   '18d7d88d-d35a-4e4f-ba24-9442f1d18610': 'User Access Administrator',
@@ -582,9 +584,15 @@ async function sharedIdentityAssignments(context: AzureEngineContext): Promise<{
   const principalId = (identity.body.properties as { principalId?: string } | undefined)?.principalId;
   if (identity.status !== 200 || !principalId) return { unknown: `Hypervibe could not read the shared runtime identity from Azure (HTTP ${identity.status}).` };
   // Without atScope(), the listing includes assignments inherited from the subscription and those on resources below the group.
-  const listed = await azureRest(context.tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${group}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=${encodeURIComponent(`principalId eq '${principalId}'`)}`).catch(() => undefined);
-  if (!listed || listed.status !== 200) return { unknown: `Hypervibe could not list the shared runtime identity's roles in Azure (HTTP ${listed?.status ?? 'none'}).` };
-  return { assignments: ((listed.body.value ?? []) as Array<{ properties?: { scope?: string; roleDefinitionId?: string } }>).map((entry) => entry.properties ?? {}) };
+  const arm = new AzureResourceManagerClient(context.connection, () => context.tokens.get(AZURE_SCOPES.arm));
+  const collection = `${group}/providers/Microsoft.Authorization/roleAssignments?$filter=${encodeURIComponent(`principalId eq '${principalId}'`)}`;
+  type Assignment = { scope: string; roleDefinitionId: string };
+  const rows = await arm.listAll<{ properties?: Assignment }>(collection, '2022-04-01').catch(() => undefined);
+  if (!rows || rows.some(row => typeof row?.properties?.scope !== 'string' || !row.properties.scope.trim()
+    || typeof row.properties.roleDefinitionId !== 'string' || !row.properties.roleDefinitionId.trim())) {
+    return { unknown: 'Azure did not return a complete list of roles for the shared runtime identity. Hypervibe needs that list to confirm which services can use this secret.' };
+  }
+  return { assignments: rows.map(row => row.properties!) };
 }
 
 /**
