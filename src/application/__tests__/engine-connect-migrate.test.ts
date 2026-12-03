@@ -1,3 +1,4 @@
+import { applyDatabaseAliasImports, databaseAliasImportReview } from '../engine-database-alias-imports.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -140,7 +141,7 @@ describe('settings-only migration', () => {
     });
     const imported = () => (ctx.repos.environments.findById(target.id)!.platformBindings as { engine?: { importedSecrets?: string[] } }).engine?.importedSecrets;
     const migrate = (importSecrets?: boolean) => migrateEnvironment(ctx, { project, from: source.name, to: target.name, ...(importSecrets ? { importSecrets } : {}) });
-    return { migrate, writes, imported };
+    return { migrate, writes, imported, ctx, project, target };
   }
 
   it('previews the setting names and writes nothing until approved', async () => {
@@ -159,6 +160,24 @@ describe('settings-only migration', () => {
     expect(f.imported()).toEqual(['SENTRY_DSN', 'STRIPE_KEY']);
     expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/2 runtime setting\(s\) are in AWS Parameter Store for testing.*hv_plan scope="infrastructure"/) });
     expect(JSON.stringify(result)).not.toContain('sk_live_value');
+  });
+
+  it('keeps a retired pending-only import out of later transfers after the target alias is removed', async () => {
+    const f = fixture();
+    const specs = new ProjectSpecRepository();
+    const spec = projectSpecSchema.parse(specs.findLatest(f.project.id)!.document);
+    const targetSpec = spec.environments.testing!;
+    const pending = f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { pendingImportedSecrets: ['TARGET_APP_DB'] } })!;
+    const [reviewed] = databaseAliasImportReview(pending, targetSpec, { accountId: '111122223333' }).actions;
+    expect(applyDatabaseAliasImports(f.ctx, f.target.id, targetSpec, reviewed!.metadata?.keys)).toMatchObject({ success: true });
+    expect(f.imported()).toBeUndefined();
+    delete targetSpec.services.web!.databaseEnvAliases;
+    specs.insert(f.project.id, 2, spec);
+
+    expect(await f.migrate()).toMatchObject({ status: 'needs_secret_import', keys: ['SENTRY_DSN', 'STRIPE_KEY'] });
+    await f.migrate(true);
+    expect(f.writes).toEqual(['SENTRY_DSN', 'STRIPE_KEY']);
+    expect(f.imported()).toEqual(f.writes);
   });
 
   it('records nothing as imported when the store rejects a value', async () => {

@@ -28,11 +28,10 @@ const region = 'us-west-2';
 const environment = { id: 'env-123', platformBindings: {} };
 const parameterPath = '/hypervibe/env-123/';
 
-function render(provider: Provider, credential: boolean) {
-  const spec = specFor(provider);
+function render(provider: Provider, credential: boolean, spec = specFor(provider)) {
   // Previous migrations recorded alias names as ordinary outside credentials.
   const imported = engineOutsideKeys(spec, 'staging', ['WORKER_DB', 'PARTNER_TOKEN']);
-  const extra = { image: 'registry.example/app:one', secretKeys: [...imported, 'WORKER_TOKEN', ...(credential ? ['DATABASE_URL'] : [])] };
+  const extra = { image: 'registry.example/app:one', secretKeys: [...imported, ...Object.keys(spec.secrets), ...(credential ? ['DATABASE_URL'] : [])] };
   if (provider === 'aws') {
     const context = { connection: { accountId, region }, prefix: 'hv-demo', environment, parameterPath, database: { name: 'app' }, shared: { clusterArn: 'aurora' } };
     const files = buildAwsConfiguration(buildAwsEngineInput(spec, 'staging', context as never, extra)).files;
@@ -74,6 +73,22 @@ describe.each(providers)('%s generated database environment', provider => {
       nightly: { ...shared, ...(credential && { APP_DB: target }) },
       other: shared,
     });
+  });
+
+  it('keeps a worker’s own DIRECT_URL separate from the managed login used by a web alias', () => {
+    const spec = specFor(provider);
+    const { web, worker } = spec.environments.staging!.services;
+    web!.databaseEnvAliases = { APP_DB: 'DIRECT_URL' };
+    worker!.databaseEnvAliases = { WORKER_DB: 'DATABASE_URL' };
+    spec.secrets.DIRECT_URL = { ...spec.secrets.WORKER_TOKEN!, services: ['worker'] };
+    const problems = provider === 'aws' ? awsEngineProblems : azureEngineProblems;
+    expect(problems(spec, 'staging')).toEqual([]);
+    const bindings = render(provider, true, spec);
+    expect(bindings.web!.APP_DB).toEqual(bindings.web!.DATABASE_URL);
+    expect(bindings.web!.DIRECT_URL).toBeUndefined();
+    expect(bindings.worker!.DIRECT_URL).toMatch(provider === 'aws' ? /\/DIRECT_URL$/ : /--direct-url$/);
+    spec.secrets.DIRECT_URL.services = ['worker', 'web'];
+    expect(problems(spec, 'staging').join(' ')).toMatch(/web.*DIRECT_URL/);
   });
 
   it('refuses a second configured source and accepts the spec after it is removed', () => {

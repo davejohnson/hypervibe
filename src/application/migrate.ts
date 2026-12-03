@@ -246,8 +246,8 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
   if (!target) return { status: 'blocked', message: `Environment ${params.to} has no local record yet. Run hv_plan scope="infrastructure" first.` };
   const environment = () => ctx.repos.environments.findById(target.id) ?? target;
   const engine = () => (environment().platformBindings as { engine?: EngineBinding }).engine ?? {};
-  const alreadyImported = engine().importedSecrets;
-  const settings = alreadyImported ? undefined : await sourceSettings(ctx, params);
+  const { importedSecrets: alreadyImported, retainedDatabaseAliasImports } = engine();
+  const settings = alreadyImported ? undefined : await sourceSettings(ctx, { ...params, retainedDatabaseAliasImports });
   if (settings && 'blocked' in settings) return { status: 'blocked', message: settings.blocked };
   if ((settings?.keys ?? alreadyImported)?.length === 0) {
     const note = settings && skippedSettingsNote(params.from, settings.leftOut, settings.notCopied).trim();

@@ -71,7 +71,10 @@ export function databaseAliasProblems(spec: ProjectSpec, environmentName: string
   const problems = Object.keys(aliases).filter(key => reserved.has(key)).map(key =>
     `Service ${service} uses ${key} for a build or runtime setting. Choose a different database alias.`);
   for (const key of new Set(['DATABASE_URL', ...Object.values(aliases)])) {
-    if (key in (environment.envVars ?? {}) || environment.envFile?.include.includes(key) || spec.secrets?.[key]?.environments.includes(environmentName)) {
+    const secret = spec.secrets?.[key];
+    const separateSecret = secret?.environments.includes(environmentName)
+      && (key === 'DATABASE_URL' || !secret.services || secret.services.includes(service));
+    if (key in (environment.envVars ?? {}) || environment.envFile?.include.includes(key) || separateSecret) {
       problems.push(`Service ${service} needs the managed database login for its database aliases, but ${key} is also configured separately. Remove that separate setting or choose a different name for it.`);
     }
   }
