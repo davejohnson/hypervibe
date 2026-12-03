@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { dedicatedDatabase, GCP_DATABASE_SETUP_LOGIN, matchesDedicatedSetupLogin, reviewDedicatedSetupLogin, reviewDedicatedBackupPlan } from '../../../providers/gcp/tofu/gcp-dedicated-database.js';
 import { buildAwsSharedConfiguration } from '../../../providers/aws/tofu/aws-engine.config.js';
@@ -27,7 +27,7 @@ import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.b
 import { fullSharedInput } from '../../../providers/azure/tofu/__tests__/azure-fixtures.js';
 import type { InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { databaseHostAccessConfiguration, databaseHostGrantsInState, desiredDatabaseHostGrants, reviewDatabaseHostGrantPlan } from '../../../providers/gcp/tofu/gcp-database-host-access.js';
-import { hostAdministrator, hostLoginConfiguration, reviewHostLoginPlan } from '../../../../application/gcp-database-host-logins.js';
+import { hostAdministrator, hostLoginConfiguration, planHostLogins, reviewHostLoginPlan } from '../../../../application/gcp-database-host-logins.js';
 import { reviewHostWorkerSettings } from '../../../../application/gcp-database-worker-settings.js';
 import { gcpDatabaseShape } from '../../../../application/gcp-database-shape.js';
 import { ensureEngineBinary } from '../install.js';
@@ -208,11 +208,19 @@ run "ordinary_plan" {
     const admin = hostAdministrator(target.childId);
     const native = new Map<string, string>([['app_a', 'BUILT_IN']]);
     const calls: string[] = [];
+    let workerOverride: Record<string, unknown> = {};
     const server = http.createServer(async (request, response) => {
       const url = new URL(request.url!, 'http://fixture');
       const reply = (body: unknown, status = 200) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
       if (url.pathname.endsWith('/users')) {
-        if (request.method === 'GET') { reply({ items: [...native].map(([name, type]) => ({ name, type, project, instance })) }); return; }
+        if (request.method === 'GET') {
+          // Google's users.list example omits the built-in type and includes the IAM type.
+          // https://docs.cloud.google.com/sql/docs/postgres/add-manage-iam-users#list-iam-users
+          reply({ kind: 'sql#usersList', items: [...native].map(([name, type]) => ({
+            kind: 'sql#user', name, host: '', project, instance, ...(type !== 'BUILT_IN' && { type }), ...(name === worker && workerOverride),
+          })) });
+          return;
+        }
         if (request.method === 'POST') {
           let body = '';
           for await (const chunk of request) body += chunk;
@@ -233,6 +241,13 @@ run "ordinary_plan" {
       else reply({}, 404);
     });
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const localOrigin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    const fetchFixture = globalThis.fetch;
+    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      expect(String(url)).toBe(`https://sqladmin.googleapis.com/v1/projects/${project}/instances/${instance}/users`);
+      expect(init?.method ?? 'GET').toBe('GET');
+      return fetchFixture(localOrigin + new URL(String(url)).pathname, init);
+    });
     try {
       const config = hostLoginConfiguration(target, false);
       config.files['fixture.tf.json'] = { provider: { google: [{ project, sql_custom_endpoint: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/sql/v1beta4/' }] } };
@@ -260,6 +275,21 @@ run "ordinary_plan" {
         }
         const rows = reviewHostLoginPlan(shown, target, step === 'delete', native);
         expect(rows?.map(row => row.action), JSON.stringify(shown.resource_changes)).toEqual(Array(2).fill(step === 'refresh' ? 'no-op' : step));
+        if (step === 'refresh') {
+          // Replay the pinned provider's actual refreshed plan through the same native inventory check as hv_plan.
+          const preview = () => planHostLogins(target, 'synthetic', {
+            plan: async (_configuration, _state, id, review) => review(shown) ? {
+              ok: true, actions: [], blockers: [], segment: { id, engine: 'opentofu', engineVersion: '1.13.9',
+                configurationDigest: 'a'.repeat(64), planDigest: 'b'.repeat(64), providerVersions: { google: '8.9.0' } },
+            } : { ok: false, error: 'Refreshed identities differ.' },
+            apply: async () => { throw Error('A preview must not apply a login change.'); },
+          }, false);
+          await expect(preview()).resolves.toBeUndefined();
+          for (workerOverride of [{ type: undefined }, { type: 'CLOUD_IAM_USER' }, { host: '%' }, { project: 'different' }, { instance: 'different' }]) {
+            await expect(preview()).resolves.toMatchObject({ blocked: expect.any(String) });
+          }
+          workerOverride = {};
+        }
         if (step === 'create') expect(reviewHostLoginPlan(shown, target, false, new Map([[admin, 'BUILT_IN']]))).toBeUndefined();
         expect(reviewHostLoginPlan(shown, { ...target, host: { ...target.host, gcpProjectId: 'different' } }, step === 'delete', native)).toBeUndefined();
         if (step !== 'refresh') {
@@ -269,7 +299,10 @@ run "ordinary_plan" {
       }
       expect(calls.sort()).toEqual(['create ' + worker, 'create ' + admin, 'delete ' + worker, 'delete ' + admin].sort());
       expect([...native]).toEqual([['app_a', 'BUILT_IN']]);
-    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+    } finally {
+      transport.mockRestore();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   }, 120_000);
 
   it('supplies a write-only setup password at saved apply and leaves the installed login alone on the next plan', async () => {

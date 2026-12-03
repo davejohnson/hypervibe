@@ -76,11 +76,16 @@ async function nativeUsers(token: string, target: HostLoginTarget): Promise<Map<
   const list = await response.json() as { items?: Values[]; nextPageToken?: unknown; warnings?: unknown[] };
   if (list.nextPageToken || list.warnings?.length || list.items !== undefined && !Array.isArray(list.items)) return;
   const users = new Map<string, string>();
+  const expected = definitions(target);
   for (const user of list.items ?? []) {
     if (!user.name) return;
-    if (!definitions(target).some(u => u.name === user.name)) continue;
-    if (user.project !== target.host.gcpProjectId || user.instance !== target.host.instanceName || users.has(user.name) || !user.type) return;
-    users.set(user.name, user.type);
+    const login = expected.find(u => u.name === user.name);
+    if (!login) continue;
+    // Cloud SQL omits the type for a built-in PostgreSQL user. IAM users have an explicit type.
+    const type = user.type === undefined ? 'BUILT_IN' : user.type;
+    if (user.project !== target.host.gcpProjectId || user.instance !== target.host.instanceName || users.has(user.name)
+      || (user.host !== undefined && user.host !== '') || type !== login.type) return;
+    users.set(user.name, type);
   }
   return users;
 }
