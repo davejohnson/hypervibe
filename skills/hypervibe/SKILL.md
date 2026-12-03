@@ -416,7 +416,16 @@ describe that gap rather than claiming a proven live path.
   chooses repositories, then call it again. Never ask the person to create or
   paste a GitHub token. The one exception is an app hosted on Railway: when
   `connectionSetup` asks for the `read:packages` key Railway needs to pull the
-  app's private image, show its creation link and exact command.
+  app's private image, run its exact command
+  (`hv_connections provider="github" action="connect" role="packageReadToken"`);
+  the person pastes the key on the local page it opens.
+- SendGrid, Railway and Cloudflare: `hv_connections provider="sendgrid"`,
+  `provider="railway"` or `provider="cloudflare" scope="<domain>"` with
+  `action="connect"` opens a local page that links to the provider's key page.
+  The person pastes the key there; Hypervibe checks it and stores it encrypted.
+  Share the returned link and call again when they finish. Do not ask them to
+  put these keys in `.env`; a key already kept in a private file still works
+  through `credentialsRef`.
 - AWS: `hv_connections provider="aws" action="connect"` opens one AWS sign-in;
   the person approves the listed changes on that page. Hypervibe picks the region
   and account; do not ask. If AWS shows "400 Bad Request", it is an expired AWS

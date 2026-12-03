@@ -405,7 +405,12 @@ function requiredCredentialKeys(block: ConnectionBlock): string[] {
     : [];
 }
 
-/** Select only dotenv inputs relevant to the exact missing credential roles. */
+/**
+ * Select only dotenv inputs relevant to the exact missing credential roles.
+ * A key Hypervibe takes on its local page gets no slot, unless the same
+ * connection also needs a value only a file can supply: one file reference
+ * then reads them all.
+ */
 export function connectionLocalEnvInputs(
   blocks: ConnectionBlock[]
 ): ConnectionLocalEnvInput[] {
@@ -414,8 +419,10 @@ export function connectionLocalEnvInputs(
     const required = new Set(requiredCredentialKeys(block));
     if (required.size === 0) continue;
     for (const provider of providerRegistry.connectionProviders(block.provider)) {
-      for (const input of providerRegistry.getMetadata(provider)?.credentials?.localEnvInputs ?? []) {
-        if (!input.credentialKeys.some((key) => required.has(key))) continue;
+      const inputs = (providerRegistry.getMetadata(provider)?.credentials?.localEnvInputs ?? [])
+        .filter((input) => input.credentialKeys.some((key) => required.has(key)));
+      if (inputs.every((input) => input.connectPage)) continue;
+      for (const input of inputs) {
         if (!byKey.has(input.envKey)) {
           byKey.set(input.envKey, {
             envKey: input.envKey,
@@ -427,6 +434,12 @@ export function connectionLocalEnvInputs(
     }
   }
   return [...byKey.values()].sort((left, right) => left.envKey.localeCompare(right.envKey));
+}
+
+/** Every connection key Hypervibe takes on its local page instead of a `.env` slot. */
+export function connectPageEnvKeys(): string[] {
+  return [...new Set(providerRegistry.all().flatMap((provider) =>
+    (provider.metadata.credentials?.localEnvInputs ?? []).filter((input) => input.connectPage).map((input) => input.envKey)))].sort();
 }
 
 function providerConnectionSetup(
