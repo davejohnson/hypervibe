@@ -9,6 +9,7 @@ import { projectStateConfigurationAt, withProjectState } from '../adapters/provi
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
+import { googleRecordStore, type SharedRecordRead, type SharedRecordStore } from '../adapters/providers/gcp/gcp-shared-record-store.js';
 
 /*
  * The record of a moved address, shared between the computers that work on one app.
@@ -38,12 +39,7 @@ import type { CommandContext } from './context.js';
  * goes into the committed bindings file: a file in the repository must not be able to claim an address.
  */
 export type SharedRecordChoice = 'use-shared' | 'keep-local';
-export type SharedRecordRead = { status: 'present'; value: unknown; generation: string } | { status: 'absent' } | { status: 'unknown'; reason: string };
-export interface SharedRecordStore {
-  read(): Promise<SharedRecordRead>;
-  /** Replaces exactly the copy with this generation. "0" means there must be none yet. */
-  write(value: unknown, generation: string): Promise<{ ok: true; generation: string } | { ok: false; reason: string }>;
-}
+export type { SharedRecordRead, SharedRecordStore };
 export type SharedDnsStateAccess = Pick<EngineAuthentication, 'env' | 'redact'> & { projectState: (identity: EngineStateIdentity) => ProjectEngineState };
 interface Params { project: Project; spec: ProjectSpec; environmentName: string }
 type GcpStore = Extract<ProjectStore, { provider: 'gcp' }>;
@@ -71,40 +67,13 @@ function projectStore(project: Project, spec: ProjectSpec, environment: Environm
   return binding.store;
 }
 
-function googleRecordStore(project: Project, environment: Environment, store: GcpStore): SharedRecordStore {
-  const name = encodeURIComponent(`hypervibe/v1/records/${project.id}/${environment.id}/moved-domain.json`);
-  const headers = async () => ({ Authorization: `Bearer ${await movedDomainRecordDeps.token(project, environment, store)}` });
-  const failed = (action: string, detail: string) => `Google Cloud Storage ${action} (${detail}).`;
-  return {
-    async read() {
-      try {
-        const response = await fetch(`https://storage.googleapis.com/storage/v1/b/${store.bucket}/o/${name}?alt=media`,
-          { headers: await headers(), signal: AbortSignal.timeout(20_000) });
-        if (response.status === 404) { await response.body?.cancel(); return { status: 'absent' }; }
-        const generation = response.headers.get('x-goog-generation');
-        if (!response.ok || !generation || !/^\d+$/.test(generation)) { await response.body?.cancel(); return { status: 'unknown', reason: failed('did not return it', `status ${response.status}`) }; }
-        return { status: 'present', value: await response.json(), generation };
-      } catch { return { status: 'unknown', reason: 'Google Cloud Storage could not be reached or this computer is not signed in to the project.' }; }
-    },
-    async write(value, generation) {
-      try {
-        const response = await fetch(`https://storage.googleapis.com/upload/storage/v1/b/${store.bucket}/o?uploadType=media&name=${name}&ifGenerationMatch=${generation}`,
-          { method: 'POST', headers: { ...await headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(value), signal: AbortSignal.timeout(20_000) });
-        const saved = response.ok ? await response.json() as { generation?: unknown } : (await response.body?.cancel(), undefined);
-        if (response.status === 412) return { ok: false, reason: 'someone else changed the shared copy first' };
-        return typeof saved?.generation === 'string' && /^\d+$/.test(saved.generation) ? { ok: true, generation: saved.generation }
-          : { ok: false, reason: failed('did not save it', `status ${response.status}`) };
-      } catch { return { ok: false, reason: 'Google Cloud Storage could not be reached or this computer is not signed in to the project.' }; }
-    },
-  };
-}
-
 /** Replaced in tests. The defaults talk to the project's own Google Cloud storage with this operator's sign-in. */
 export const movedDomainRecordDeps = {
   async store(_ctx: CommandContext, project: Project, spec: ProjectSpec, environment: Environment): Promise<SharedRecordStore | undefined | { unknown: string }> {
     try {
       const store = projectStore(project, spec, environment);
-      return store && googleRecordStore(project, environment, store);
+      return store && googleRecordStore(store.bucket, `hypervibe/v1/records/${project.id}/${environment.id}/moved-domain.json`,
+        () => movedDomainRecordDeps.token(project, environment, store));
     } catch { return { unknown: 'The saved reference to the project\'s cloud storage does not match this repository and cloud project.' }; }
   },
   async token(project: Project, environment: Environment, store: GcpStore): Promise<string> {
