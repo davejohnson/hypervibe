@@ -34,7 +34,8 @@ describe('connection guidance', () => {
       const record = getConnectionGuidance(provider)!;
       const formatted = formatConnectionGuidance(provider);
       const setup = connectionSetupDetails(provider);
-      const scopedSetup = connectionSetupDetails(provider, { project: 'example', scope: 'owner/example' });
+      const scope = provider === 'google-recaptcha' ? 'owner/example#gcp:example-project' : 'owner/example';
+      const scopedSetup = connectionSetupDetails(provider, { project: 'example', scope });
       expect(record.displayName.trim().length, provider).toBeGreaterThan(0);
       expect(record.tokenType.trim().length, provider).toBeGreaterThan(0);
       expect(record.permissions.length, provider).toBeGreaterThan(0);
@@ -53,7 +54,7 @@ describe('connection guidance', () => {
       expect(setup.requiredPermissions).toEqual(record.permissions);
       expect(setup.credentialExample).toBe(record.credentialExample);
       expect(scopedSetup.credentialExample, provider).toContain('project="example"');
-      expect(scopedSetup.credentialExample, provider).toContain('scope="owner/example"');
+      expect(scopedSetup.credentialExample, provider).toContain(`scope="${scope}"`);
 
       if (!noSetupUrlExpected.has(provider)) {
         expect(record.setupUrl, provider).toMatch(/^https?:\/\//);
@@ -71,6 +72,13 @@ describe('connection guidance', () => {
         expect(permission, provider).not.toMatch(/^(read|write|admin|full access|valid token)\.?$/i);
       }
     }
+  });
+
+  it('connects reCAPTCHA by the declared environment when only the repository scope is known', () => {
+    const context = { project: 'example', environment: 'preview', scope: 'owner/example' };
+    const example = connectionSetupDetails('google-recaptcha', context).credentialExample;
+    expect(example).toBe('hv_connections provider="google-recaptcha" action="add" project="example" environment="preview"');
+    expect(formatConnectionGuidance('google-recaptcha', context)).toContain(example);
   });
 
   it('documents the AWS Secrets Manager default credential chain honestly', () => {

@@ -1,3 +1,4 @@
+import { hashEnvValue } from '../../domain/ports/observe.port.js';
 import http from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -157,6 +158,24 @@ describe('AWS and Azure owner-only generated secret reads', () => {
       expect(JSON.stringify(result)).not.toContain(SECRET);
     });
   }
+
+  it('privately fingerprints the exact AWS parameter and rejects a different native name', async () => {
+    const aws = await awsFixture();
+    expect(aws.store.nativeSecretId!(KEY)).toBe('arn:aws:ssm:us-west-2:123456789012:parameter' + aws.parameterName);
+    expect(await aws.store.inspectValueHash!(KEY)).toBe(hashEnvValue(SECRET));
+    aws.setOutcome(200, { Parameter: { Name: '/other/environment/' + KEY, Type: 'SecureString', Value: SECRET } });
+    expect(await aws.store.inspectValueHash!(KEY)).toBeUndefined();
+  });
+
+  it('privately fingerprints the exact Azure vault secret and distinguishes absence from mismatched native reads', async () => {
+    const azure = azureFixture();
+    expect(azure.store.nativeSecretId!(KEY)).toBe('vault-resource-id/secrets/testing--flow-script-key');
+    expect(await azure.store.inspectValueHash!(KEY)).toBe(hashEnvValue(SECRET));
+    azure.setOutcome(() => json(200, { value: SECRET, id: VAULT + 'secrets/other--flow-script-key/' + VERSION }));
+    expect(await azure.store.inspectValueHash!(KEY)).toBeUndefined();
+    azure.setMetadata(() => json(200, { value: [] }));
+    expect(await azure.store.inspectValueHash!(KEY)).toBeNull();
+  });
 
   it('AWS returns value-free errors for denied, absent, malformed and wrong-environment responses', async () => {
     const f = await awsFixture();

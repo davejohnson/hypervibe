@@ -82,7 +82,7 @@ describe('changes the review cannot read are still changes', () => {
 describe('resource types that state access without a field the review can read', () => {
   it.each([
     'azurerm_postgresql_flexible_server_firewall_rule', 'aws_s3_bucket_policy', 'aws_lambda_permission', 'google_iam_deny_policy',
-    'google_iam_workload_identity_pool_provider', 'azurerm_federated_identity_credential',
+    'google_iam_workload_identity_pool_provider', 'azurerm_federated_identity_credential', 'google_recaptcha_enterprise_key',
   ])('asks before creating or changing %s', (type) => {
     const created = review({ type, actions: ['create'], after: { name: 'x' } });
     expect(created.diff).toContainEqual({ field: type + '.item.access', from: 'resource absent', to: 'access rule added, details not reviewed' });

@@ -1,3 +1,4 @@
+import { hashEnvValue } from '../../domain/ports/observe.port.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -68,6 +69,29 @@ function fixture() {
   vi.stubGlobal('fetch', fetch);
   return { ctx, project, environment, spec, configurations, enginePlan, fetch, setState: (value: typeof state) => { state = value; } };
 }
+
+it('uses the owned native Google secret version when comparing a private runtime value', async () => {
+  const f = fixture();
+  const secret = 'projects/demo-project/secrets/hv-staging-api-key';
+  const payload = { data: Buffer.from('synthetic-input').toString('base64') };
+  const labels = { 'managed-by': 'hypervibe', 'hv-environment': f.environment.id };
+  let enabled = true;
+  let version = secret + '/versions/7';
+  f.fetch.mockImplementation(async url => {
+    if (url.endsWith(secret)) return Response.json({ name: secret, labels });
+    if (url.endsWith(secret + '/versions/latest')) return Response.json({ name: secret + '/versions/7', state: enabled ? 'ENABLED' : 'DISABLED' });
+    if (url.endsWith(secret + '/versions/7:access')) return Response.json({ name: version, payload });
+    throw new Error('Unexpected request');
+  });
+  const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
+  if ('blocked' in store) throw new Error(store.blocked);
+  expect(store.nativeSecretId!('API_KEY')).toBe(secret);
+  expect(await store.inspectValueHash!('API_KEY')).toBe(hashEnvValue('synthetic-input'));
+  version = 'projects/demo-project/secrets/another-app/versions/7';
+  expect(await store.inspectValueHash!('API_KEY')).toBeUndefined();
+  enabled = false;
+  expect(await store.inspectValueHash!('API_KEY')).toBeUndefined();
+});
 
 it('takes a native backup request through the infrastructure planner and checks the previous owner before any relabel', async () => {
   const f = fixture();

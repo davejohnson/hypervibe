@@ -130,3 +130,24 @@ recent live evidence can establish supported behavior. Keep public documentation
 capability metadata and evidence status aligned. When they disagree, report the
 lower proven status. Engine adoption does not carry old provider support claims
 forward automatically.
+
+
+## Google reCAPTCHA website keys
+
+The Google provider's
+[pinned implementation](https://github.com/opentofu/terraform-provider-google/blob/v8.9.0/google/services/recaptchaenterprise/resource_recaptcha_enterprise_key.go)
+defines the import formats, generated public key ID, mutable settings and
+deletion policy. OpenTofu uses the Google project slug for its import address.
+Google may return a canonical key name under the numeric project number. Read
+the active project and verify the number before accepting either spelling.
+
+The [Google key resource](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys)
+defines SCORE integration, domain enforcement and subdomain inheritance.
+[Legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys/retrieveLegacySecretKey)
+is an independent private read for legacy third-party integrations. It does not
+issue a new key.
+
+Required CI exercises the pinned provider against a local Google API fixture
+and the shared command workflow with synthetic credentials. It proves the
+review and state transitions against those contracts. It does not establish
+live access, successful assessment traffic, user charges or application rollout.

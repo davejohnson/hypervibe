@@ -126,6 +126,54 @@ describe('explicit secret-only plans', () => {
     return { wire, project, environment, production, spec, file, input, plan, apply };
   }
 
+  it('requires exact approval and re-verifies the Google pair before staging it only in the reviewed Railway environment', async () => {
+    const f = await fixture();
+    const slots = { siteKeySlot: 'RECAPTCHA_SITE_KEY', legacySecretSlot: 'RECAPTCHA_SECRET_KEY' };
+    const pair = { siteKey: 'synthetic-google-site', legacySecret: 'synthetic-google-private' };
+    const declared = { ownership: 'delegated', principal: 'vendor:google', environments: ['staging'] };
+    const spec = new SpecStore().merge(f.project, {
+      secrets: { [slots.siteKeySlot]: declared, [slots.legacySecretSlot]: declared },
+      environments: { staging: { recaptcha: { ...slots, googleProjectId: 'source-project', allowedDomains: ['app.example.org'] } } },
+    });
+    const target = { project: f.project, spec: spec.spec, environmentName: 'staging', specRevision: spec.revision };
+    const { previewRecaptchaDelivery } = await import('../recaptcha-delivery.js');
+    const verify = vi.spyOn(await import('../recaptcha.js'), 'verifyRecaptchaInstallSource');
+    const prepare = async () => {
+      const result = await previewRecaptchaDelivery(ctx, target, slots, pair);
+      if (result.kind !== 'railway') throw new Error('Missing Railway review');
+      const saved = ctx.repos.runs.findById(result.planId)!;
+      for (const value of Object.values(pair)) expect(JSON.stringify([saved, result])).not.toContain(value);
+      expect(planRunDocumentSchema.safeParse(saved.plan).success).toBe(true);
+      expect(result.changedSlots.sort()).toEqual(Object.values(slots).sort());
+      return result;
+    };
+    const apply = (planId: string, confirmActions: string[]) => executePlanApply(ctx, { ...target, planId, confirmActions });
+    const actions = Object.values(slots).map(name => 'secret:' + name);
+    const first = await prepare();
+    expect(await apply(first.planId, [actions[0]!])).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(verify).not.toHaveBeenCalled();
+    expect(f.wire.mutations).toEqual([]);
+    const stale = await prepare();
+    verify.mockResolvedValue(false);
+    expect(await apply(stale.planId, actions)).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(f.wire.mutations).toEqual([]);
+    const current = await prepare();
+    verify.mockResolvedValue(true);
+    const installed = await apply(current.planId, actions);
+    expect(installed).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(verify).toHaveBeenLastCalledWith(ctx, target, pair);
+    for (const value of Object.values(pair)) expect(JSON.stringify(installed)).not.toContain(value);
+    expect(f.wire.mutations).toHaveLength(4);
+    for (const write of f.wire.mutations) expect(write).toMatchObject({ field: 'variableCollectionUpsert',
+      args: { input: { projectId, environmentId: stagingId, skipDeploys: true, replace: false } } });
+    for (const service of ['web', 'worker']) expect(f.wire.variables.get(`staging-${service}/${stagingId}`)).toEqual({
+      KEEP_ME: 'unchanged', OPENAI_API_KEY: 'synthetic-old-value', [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret,
+    });
+    expect(f.wire.variables.get(`production-web/${productionId}`)).toEqual({ OPENAI_API_KEY: 'synthetic-production-value' });
+    expect(await previewRecaptchaDelivery(ctx, target, slots, pair)).toMatchObject({ kind: 'railway', changedSlots: [] });
+    expect(f.wire.contractErrors).toEqual([]);
+  });
+
   it('installs a separate sending key while keeping email setup credentials out of runtime', async () => {
     // Twilio recommends a restricted mail.send-only application credential:
     // https://www.twilio.com/docs/sendgrid/for-developers/sending-email/quickstart-nodejs#create-and-store-a-sendgrid-api-key

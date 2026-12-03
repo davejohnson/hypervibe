@@ -1,3 +1,4 @@
+import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { repositoryEnvironment } from './repository-environment.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
@@ -1690,6 +1691,7 @@ export const environmentWebhookSchema = z.object({
 export const environmentSpecSchema = z.preprocess((environment) => withDefaultDatabaseProvider(withoutEngineFlag(environment)), z.object({
   /** This environment serves the real app. Hypervibe sets the role during setup. */
   production: z.boolean().optional(),
+  recaptcha: recaptchaSpecSchema.optional(),
   hosting: z.object({
     /** Hosting provider name; validated against the adapter registry at spec_set time. */
     provider: z.string().min(1),
@@ -2381,6 +2383,24 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }
   for (const [environmentName, env] of Object.entries(spec.environments)) {
+    if (env.recaptcha) {
+      for (const role of ['siteKeySlot', 'legacySecretSlot'] as const) {
+        const slot = spec.secrets[env.recaptcha[role]];
+        const otherNames = [...recaptchaReservedNames(env),
+          ...Object.keys(spec.secrets).filter(key => key !== env.recaptcha![role] && spec.secrets[key]!.environments.includes(environmentName))];
+        if (!recaptchaSlotAvailable(env, env.recaptcha[role], otherNames) || !slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
+          || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', role],
+            message: 'Select a delegated runtime secret for this environment with no tracked credential or GitHub destination.' });
+        }
+      }
+      if (env.recaptcha.existingKey && Object.entries(spec.environments).some(([name, other]) =>
+        name !== environmentName && other.recaptcha?.googleProjectId === env.recaptcha!.googleProjectId
+        && other.recaptcha.existingKey?.split('/').at(-1) === env.recaptcha!.existingKey!.split('/').at(-1))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', 'existingKey'],
+          message: 'A reCAPTCHA key may belong to only one app environment.' });
+      }
+    }
     if (env.database?.allowWorkerQueries && (env.hosting.provider !== 'cloudrun' || env.database.provider !== 'cloudsql'
       || env.database.hostEnvironment || env.database.placement === 'app' || env.database.appAccess !== 'database-only')) {
       ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'allowWorkerQueries'], message: 'Enable worker queries on the dedicated, database-only owner instance.' });

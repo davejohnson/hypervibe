@@ -1,3 +1,4 @@
+import { redactExactValues } from '../utils/redact-exact-values.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
@@ -837,6 +838,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
         reason: issue ?? 'This plan targets a different repository owner. Review the repository settings and plan again.' }] };
     }
   }
+  if (planScope === 'recaptcha' || planScope === 'recaptcha-install') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'google-recaptcha',
+      reason: 'Use hv_apply to apply the exact Google reCAPTCHA review.' }] };
+    const { applyRecaptcha } = await import('./recaptcha.js');
+    const result = await applyRecaptcha(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);
@@ -1383,7 +1392,17 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const overrideEnvVars = overrides?.envVarsEncrypted
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.envVarsEncrypted)
     : undefined;
-  const delegatedSecretEnvVars = overrides?.delegatedSecretVarsEncrypted
+  const recaptchaRuntime = overrides?.recaptchaRuntimePairEncrypted
+    ? getSecretStore().decryptObject<{ projectId: string; environmentId: string; revision: number; values: Record<string, string> }>(overrides.recaptchaRuntimePairEncrypted)
+    : undefined;
+  if (recaptchaRuntime && (!secretsOnly || !envSpec.recaptcha || recaptchaRuntime.projectId !== project.id
+    || recaptchaRuntime.environmentId !== environment?.id || recaptchaRuntime.revision !== params.specRevision
+    || !recaptchaRuntime.values || Object.keys(recaptchaRuntime.values).length !== 2
+    || ![envSpec.recaptcha.siteKeySlot, envSpec.recaptcha.legacySecretSlot].every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The private pair must match the reviewed app environment and its two current reCAPTCHA slots.' }] };
+  }
+  let googlePairVerified: Promise<boolean> | undefined;
+  const delegatedSecretEnvVars = recaptchaRuntime ? recaptchaRuntime.values : overrides?.delegatedSecretVarsEncrypted
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.delegatedSecretVarsEncrypted)
     : undefined;
   if (secretsOnly && (!delegatedSecretEnvVars
@@ -1523,6 +1542,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const capability = authority.capability;
     if (secretsOnly && (!isScopedSecretAction(action) || capability !== 'hosting.delegated-secret.sync')) {
       return blockedActionIdentity(action, 'Secret-only apply permits only the reviewed delegated secret updates.');
+    }
+    if (recaptchaRuntime) {
+      const slots = envSpec.recaptcha!;
+      googlePairVerified ??= import('./recaptcha.js').then(({ verifyRecaptchaInstallSource }) =>
+        verifyRecaptchaInstallSource(ctx, { project, spec, environmentName: envName, specRevision: params.specRevision },
+          { siteKey: recaptchaRuntime.values[slots.siteKeySlot]!, legacySecret: recaptchaRuntime.values[slots.legacySecretSlot]! })).catch(() => false);
+      if (!await googlePairVerified) return blockedActionIdentity(action, 'The reviewed Google key, allowed domains, or private pair could not be verified. Prepare a fresh installation.');
     }
     if (ciCredentialsOnly && !isManagedCiCredentialAction(action)) {
       return { success: false, status: 'blocked', message: 'This stage can synchronize only reviewed CI credentials; no application or release mutation is authorized.' };
@@ -2050,7 +2076,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
           ...(secretsOnly ? { requireDeferredSecretUpdate: true } : {}),
         });
         if (!receipt.success) {
-          failures.push(`${serviceName}: ${receipt.error ?? receipt.message}`);
+          failures.push(recaptchaRuntime ? `${serviceName}: the private write could not be verified` : `${serviceName}: ${receipt.error ?? receipt.message}`);
           if (secretsOnly) break;
         } else {
           appliedCount += 1;
@@ -2444,7 +2470,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
     currentSpecRevision: params.specRevision,
     freshObservedFingerprint: freshFingerprint,
     freshIntegrationFingerprints,
-    handler,
+    handler: recaptchaRuntime ? async (action, context) => {
+      try {
+        return redactExactValues(await handler(action, context), Object.values(recaptchaRuntime.values));
+      } catch {
+        return { success: false, status: 'blocked', message: 'Railway could not verify private installation. Prepare a fresh review before releasing the app.' };
+      }
+    } : handler,
   });
 
   // An all-noop plan never reaches the bootstrap fallback; hv_deploy still
