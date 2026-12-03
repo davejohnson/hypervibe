@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { releaseEvidenceValidationRuntime } from '../../domain/services/github-ops.service.js';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
+import { gunzipSync } from 'node:zlib';
 import path from 'path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createServer } from '../../server.js';
@@ -94,7 +95,7 @@ function seedVerifiedConnection(provider: string): void {
   repo.updateStatus(connection.id, 'verified');
 }
 
-function seedManagedCiRollbackProject(name: string, branch = 'main') {
+function seedManagedCiRollbackProject(name: string, branch = 'main', environmentName = 'production') {
   const project = new ProjectRepository().create({
     name,
     defaultPlatform: 'railway',
@@ -103,11 +104,11 @@ function seedManagedCiRollbackProject(name: string, branch = 'main') {
   });
   const environment = new EnvironmentRepository().create({
     projectId: project.id,
-    name: 'production',
+    name: environmentName,
     platformBindings: {
       provider: 'railway',
       projectId: 'rail-project',
-      environmentId: 'rail-production',
+      environmentId: `rail-${environmentName}`,
       services: { web: { serviceId: 'rail-web' } },
     },
   });
@@ -117,7 +118,7 @@ function seedManagedCiRollbackProject(name: string, branch = 'main') {
     project: project.name,
     gitRemoteUrl: project.gitRemoteUrl,
     environments: {
-      production: {
+      [environmentName]: {
         hosting: { provider: 'railway' },
         services: { web: { workloadKind: 'web' } },
         deploy: { strategy: 'branch', trigger: 'ci', branch, autoDeploy: false },
@@ -126,7 +127,7 @@ function seedManagedCiRollbackProject(name: string, branch = 'main') {
   });
   seedVerifiedConnection('github');
   const resolved = resolveBranchDeployTargets(project);
-  const target = resolved.targets.find((candidate) => candidate.environmentName === 'production')!;
+  const target = resolved.targets.find((candidate) => candidate.environmentName === environmentName)!;
   const workflow = buildBranchDeployWorkflow('railway', target, resolved.migration);
   const inputHash = githubActionsWorkflowInputHash({
     provider: 'railway',
@@ -1434,6 +1435,111 @@ describe('hv_rollback', () => {
 
     expect(result.ok).toBe(false);
     expect(result.error.code).toBe('VALIDATION');
+    expect(trigger).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it('restarts the running artifact once through the previously reviewed promotion workflow', async () => {
+    const { project, environment, workflow } = seedManagedCiRollbackProject('restart-reviewed-release');
+    const environments = new EnvironmentRepository();
+    const envSpec = { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } as const;
+    new SpecStore().replace(project, { version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl, environments: { production: envSpec, staging: envSpec } });
+    environments.create({ projectId: project.id, name: 'staging', platformBindings: {
+      provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+    } });
+    // Published bytes, inputs and resource identities from the archived production workflow.
+    const installed = gunzipSync(readFileSync(new URL('../../domain/services/__tests__/fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
+    environments.updatePlatformBindings(environment.id, { environmentId: 'rail-env', ci: { deployBranch: { [workflow.path]: {
+      contentHash: workflowFilesContentHash([{ path: workflow.path, content: installed }]), inputHash: '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48',
+    } } } });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(installed);
+    const current = 'c'.repeat(40);
+    const trigger = mockPreviousSuccessfulRelease(workflow, current, 'b'.repeat(40));
+    const t = await makeClient();
+    const result = await t.call('hv_deploy', { project: project.name, env: 'production', redeployCurrent: true, confirm: true });
+    expect(result.ok, result.error?.message).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(1);
+    expect(trigger.mock.calls[0]![4]).toMatchObject({ rollback: 'true', commit_sha: current, source_artifact_id: '200', source_workflow_run_id: '20', source_workflow_run_attempt: '1' });
+    expect(result.data.note).toMatch(/running release/i);
+    expect(result.warnings ?? []).toEqual([]);
+    expect(result.data.receipts[0].message).toMatch(/restart workflow dispatched/i);
+    await t.close();
+  });
+
+  it.each(['missing', 'edited'] as const)('identifies a %s companion file while the main workflow still matches', async kind => {
+    const { project, environment } = seedManagedCiRollbackProject(`restart-companion-${kind}`);
+    const store = new SpecStore();
+    const spec = store.get(project)!.spec;
+    store.replace(project, { ...spec, environments: { production: { ...spec.environments.production!, ios: {
+      bundleId: 'com.example.demo', testflight: { groups: { beta: {} } },
+      release: { services: ['web'], build: { workingDirectory: 'ios', command: 'make ipa', ipaPath: 'build/Demo.ipa' },
+        signing: { provider: 'match' }, testflight: { groups: ['beta'] } },
+    } } } });
+    const { targets, migration } = resolveBranchDeployTargets(project);
+    const ios = store.get(project)!.spec.environments.production!.ios!;
+    const workflow = buildBranchDeployWorkflow('railway', targets[0]!, migration, ios);
+    const files = [{ path: workflow.path, content: workflow.content }, ...workflow.companionFiles!];
+    const companion = workflow.companionFiles![0]!.path;
+    new EnvironmentRepository().updatePlatformBindings(environment.id, { ci: { deployBranch: { [workflow.path]: {
+      contentHash: workflowFilesContentHash(files), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration, ios }),
+      managedPaths: files.map(file => file.path),
+    } } } });
+    const read = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, path) => {
+      if (path === companion) return kind === 'missing' ? null : 'edited companion';
+      return files.find(file => file.path === path)?.content ?? null;
+    });
+    const trigger = mockPreviousSuccessfulRelease(workflow, 'c'.repeat(40), 'b'.repeat(40));
+    const t = await makeClient();
+    const result = await t.call('hv_deploy', { project: project.name, env: 'production', redeployCurrent: true, confirm: true });
+    expect(result.ok).toBe(false);
+    expect(result.error.message).toContain(`Companion file ${companion} ${kind === 'missing' ? 'is missing' : 'differs from'}`);
+    expect(result.error.message).not.toContain(workflow.path);
+    expect(read).toHaveBeenCalledTimes(files.length);
+    expect(trigger).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it.each(['missing', 'edited', 'retired', 'inputs'] as const)('explains the %s workflow blocker without dispatching the restart', async kind => {
+    const { project, environment, workflow, inputHash } = seedManagedCiRollbackProject(`restart-workflow-${kind}`, 'main', 'staging');
+    const retired = '.github/workflows/retired-release.yml';
+    const installed = workflow.content + '\n# previously reviewed output\n';
+    new EnvironmentRepository().updatePlatformBindings(environment.id, { ci: { deployBranch: { [workflow.path]: {
+      contentHash: workflowFilesContentHash([{ path: workflow.path, content: installed }]), inputHash,
+      managedPaths: kind === 'retired' ? [workflow.path, retired] : [workflow.path],
+    } } } });
+    if (kind === 'inputs') {
+      const store = new SpecStore();
+      const spec = store.get(project)!.spec;
+      const staging = spec.environments.staging!;
+      store.replace(project, { ...spec, environments: { staging: { ...staging, deploy: { ...staging.deploy!, autoDeploy: true } } } });
+    }
+    const read = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, file) =>
+      file === retired ? 'old workflow' : kind === 'missing' ? null : kind === 'edited' ? installed + '# edit\n' : installed);
+    const trigger = mockPreviousSuccessfulRelease(workflow, 'c'.repeat(40), 'b'.repeat(40));
+    const t = await makeClient();
+    const result = await t.call('hv_deploy', { project: project.name, env: 'staging', redeployCurrent: true, confirm: true });
+    expect(result.ok).toBe(false);
+    expect(result.error.message).toMatch(/restart/i);
+    expect(result.error.message).toContain(kind === 'retired' ? retired : workflow.path);
+    expect(result.error.message).toMatch({ missing: /missing/i, edited: /differs from/i, retired: /retired/i, inputs: /workflow inputs.*changed|changed.*workflow inputs/i }[kind]);
+    if (kind === 'inputs') expect(result.error.message).toContain('still match their saved review');
+    expect(result.hint).toContain('hv_deploy env="staging" redeployCurrent=true');
+    expect(result.error.message + result.hint).not.toMatch(/rollback/i);
+    expect(result.next).toEqual(['hv_plan', 'hv_apply']);
+    expect(read).toHaveBeenCalledTimes(kind === 'retired' ? 2 : 1);
+    expect(trigger).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it('reports a file that disappears at the final restart check', async () => {
+    const { project, workflow } = seedManagedCiRollbackProject('restart-changed-before-dispatch');
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValueOnce(workflow.content).mockResolvedValue(null);
+    const trigger = mockPreviousSuccessfulRelease(workflow, 'c'.repeat(40), 'b'.repeat(40));
+    const t = await makeClient();
+    const result = await t.call('hv_deploy', { project: project.name, env: 'production', redeployCurrent: true, confirm: true });
+    expect(result.ok).toBe(false);
+    expect(result.error.message).toContain(`Workflow ${workflow.path} is missing`);
+    expect(result.error.message).toContain('hv_deploy env="production" redeployCurrent=true');
     expect(trigger).not.toHaveBeenCalled();
     await t.close();
   });
