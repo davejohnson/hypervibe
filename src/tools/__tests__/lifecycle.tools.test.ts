@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -9,6 +9,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import * as engineWorkspace from '../../adapters/engine/opentofu/workspace.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
@@ -335,6 +336,39 @@ describe('hv_destroy', () => {
     expect(destroyed.data.deleted.scope).toBe('project');
     expect(destroyed.data.deleted.services).toEqual(['web']);
     expect(projectRepo.findByName('doomed-app')).toBeNull();
+    await t.close();
+  });
+
+  it('identifies retained cloud files in both the project deletion preview and result', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', tempDir);
+    const t = await makeClient();
+    try {
+      const project = new ProjectRepository().create({ name: 'sample-app' });
+      const folders = ['aws', 'azure', 'gcp'].map(provider => path.join(tempDir, 'engine', provider, project.id));
+      const other = path.join(tempDir, 'engine', 'gcp', 'other-project');
+      for (const dir of [...folders, other]) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(path.join(dir, 'terraform.tfstate'), 'synthetic-private-state');
+      }
+      for (const confirm of [false, true]) {
+        const result = await t.call('hv_destroy', { project: project.name, scope: 'project', confirm });
+        expect(result.ok).toBe(confirm);
+        const notice = result.warnings?.join(' ') ?? '';
+        for (const dir of folders) expect(notice).toContain(dir);
+        expect(notice).toMatch(/finish.*cloud teardown/i);
+        expect(JSON.stringify(result)).not.toMatch(/other-project|synthetic-private-state/);
+      }
+      for (const dir of [...folders, other]) expect(readFileSync(path.join(dir, 'terraform.tfstate'), 'utf8')).toBe('synthetic-private-state');
+    } finally { await t.close(); vi.unstubAllEnvs(); }
+  });
+
+  it('can remove local project records even if the saved cloud files cannot be inspected', async () => {
+    const t = await makeClient();
+    const project = new ProjectRepository().create({ name: 'local-only' });
+    vi.spyOn(engineWorkspace, 'privateEngineProjectPath').mockImplementation(() => { throw new Error('Cannot inspect directory'); });
+    const result = await t.call('hv_destroy', { project: project.name, scope: 'project', confirm: true });
+    expect(result.ok).toBe(true);
+    expect(result.warnings?.join(' ')).toContain('could not check');
     await t.close();
   });
 

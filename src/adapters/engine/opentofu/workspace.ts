@@ -35,8 +35,10 @@ export interface EngineStatePaths {
   passphraseFile: string;
 }
 
-export function hasPrivateEngineProject(provider: string, projectId: string): boolean {
-  return Boolean(fs.statSync(path.join(getDataDir(), 'engine', provider, projectId), { throwIfNoEntry: false }));
+/** Locate the project's saved files without reading state, keys or plans. */
+export function privateEngineProjectPath(provider: string, projectId: string): string | undefined {
+  const root = path.join(getDataDir(), 'engine', provider, projectId);
+  return fs.statSync(root, { throwIfNoEntry: false }) ? root : undefined;
 }
 
 export function engineStatePaths(identity: EngineStateIdentity, dataDir = getDataDir()): EngineStatePaths {
