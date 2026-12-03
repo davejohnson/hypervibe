@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { makePlanReport } from '../../domain/plan/plan-report.js';
+import { CI_ROLLBACK_NOTE } from '../../domain/plan/plan-notes.js';
 import { reviewGitHubFile } from '../../domain/services/github-file-review.js';
 import { PINNED_ACTIONS } from '../../domain/services/pinned-actions.js';
 import { reviewDetail } from '../local-review.js';
@@ -37,6 +38,35 @@ function pages(actions: unknown[], scope: string, warnings: string[] = []) {
 const text = (html: string) => html.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
 
 describe('reviewing a workflow pull request', () => {
+  it('calls out workflow secret access alongside an action version change', () => {
+    const reusable = '  reuse:\n    uses: example/shared/.github/workflows/check.yml@main\n';
+    const diff = [reviewGitHubFile('.github/workflows/check.yml', oldAction + reusable, newAction + reusable + '    secrets: inherit\n')];
+    for (const html of Object.values(pages([{ ...publication, diff }], 'repository'))) {
+      const summary = text(html.split('aria-label="Proposed repository changes"')[1]!.split('<details>')[0]!);
+      expect(summary).toMatch(/secrets.{0,45}workflows/);
+      expect(summary).toContain('pin workflow dependencies');
+    }
+  });
+
+  it('names the destination repository before the file details even when every file is new', () => {
+    const change = { ...publication, diff: [reviewGitHubFile('.github/workflows/new.yml', null, newAction)] };
+    for (const actions of [[change], [change, secret('MAIL_KEY', 'update', [prId])]]) {
+      for (const html of Object.values(pages(actions, 'full'))) {
+        expect(text(html.split('<details>')[0]!)).toContain(repo);
+      }
+    }
+  });
+
+  it.each([true, false])('describes startup migrations when restarting is %s', restart => {
+    const action = { id: 'service:web:rollback', type: 'update', resource: { kind: 'service', provider: 'railway', name: 'web' },
+      reason: restart ? 'Redeploy the verified current release.' : 'Roll back to a verified release.' };
+    for (const html of Object.values(pages([action], 'full', [CI_ROLLBACK_NOTE]))) {
+      const caution = text(html).split('Check before you approve')[1];
+      expect(caution).toContain(restart ? 'restart' : 'earlier');
+      expect(caution).toMatch(/may run (?:database )?migrations/);
+    }
+  });
+
   it('shows the concrete edits and the dependent secret before approval and in the exported report', () => {
     const { local, standalone } = pages([publication, secret('OPENAI_API_KEY', 'update', [prId]),
       secret('UNCHANGED_TOKEN', 'noop', [prId]), secret('OTHER_KEY', 'update', [])], 'full');

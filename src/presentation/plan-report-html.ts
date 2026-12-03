@@ -262,7 +262,7 @@ function repositoryFileLink(action: PlanReportAction, file: RepositoryFile, labe
   return `<a href="https://github.com/${escape(repo)}/blob/HEAD/${escape(file.path)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
 }
 
-export function repositoryPullRequestReview(report: PlanReport): string {
+export function repositoryPullRequestReview(report: PlanReport, repositoryInTitle = false): string {
   return report.actions.flatMap(action => {
     const files = action.repositoryFiles;
     if (!files?.length) return [];
@@ -279,12 +279,18 @@ export function repositoryPullRequestReview(report: PlanReport): string {
         : '';
     const comments = files.flatMap(file => file.comments);
     const sections = comments.flatMap(comment => /^(?:Also changes|Changes) (.+)$/.exec(comment)?.[1]?.split(', ') ?? []);
+    const sectionEffects: Record<string, string> = {
+      permissions: 'change what the workflows can access',
+      'job permissions': 'change what the workflows can access',
+      'secret references': 'change which secrets are shared with other workflows',
+      'event triggers': 'change when workflows run',
+      'job steps': 'change the steps that run in GitHub Actions',
+    };
     const outcomes = [
-      sections.some(section => section === 'permissions' || section === 'job permissions') && 'change what the workflows can access',
-      sections.includes('event triggers') && 'change when workflows run',
-      sections.includes('job steps') && 'change the steps that run in GitHub Actions',
+      ...new Set(Object.entries(sectionEffects).filter(([section]) => sections.includes(section)).map(([, effect]) => effect)),
       comments.some(comment => comment.startsWith('Pin ') && comment.includes(' to revision ')) && 'pin workflow dependencies to specific versions',
       comments.some(comment => comment.startsWith('Update the Hypervibe helper for ')) && 'update the Hypervibe tools used by workflows',
+      sections.some(section => !Object.hasOwn(sectionEffects, section) && section !== 'YAML comments or formatting') && 'change other workflow settings',
     ].filter((outcome): outcome is string => Boolean(outcome));
     const removed = files.filter(file => file.comments.includes('Remove the retired file')).length;
     const added = files.filter(file => file.comments.includes('Create the declared file')).length;
@@ -295,8 +301,8 @@ export function repositoryPullRequestReview(report: PlanReport): string {
       && file.comments.length === 1 && file.comments[0] === 'Only YAML comments or formatting change');
     const summary = formattingOnly
       ? 'Only comments or formatting will change. ' + (files.length === 1 ? 'The workflow will run exactly as it does' : 'The workflows will run exactly as they do') + ' today.'
-      : `The pull request will ${effect}. The files change when you merge it.`;
-    return [`<section class="repository-review" aria-label="Proposed repository changes">${onlyPullRequestFiles(report.actions) ? '' : '<h2>Proposed pull request</h2>'}
+      : `The pull request will ${effect}. ${outcomes.length > 3 ? 'The file details list additional changes. ' : ''}The files change when you merge it.`;
+    return [`<section class="repository-review" aria-label="Proposed repository changes">${repositoryInTitle ? '' : `<h2>Proposed pull request in ${escape(action.name)}</h2>`}
 <p>${escape(summary)}</p>
 ${keys.size ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the proposed automation can incur charges.</p>' : ''}
 <details><summary>Review ${quantity(files.length, 'file')}</summary><ul>${edits}</ul>${!keys.size && consequence ? `<p>${consequence}</p>` : ''}</details></section>`];
@@ -377,8 +383,8 @@ function decisionWarnings(report: PlanReport, warnings: string[]): string {
     }
     if (warning === CI_ROLLBACK_NOTE) {
       const restarting = report.actions.some(action => action.id.endsWith(':rollback') && action.reason?.startsWith('Redeploy the verified '));
-      return restarting ? 'Proceed if you want to restart the current release. The database and cloud settings stay as they are.'
-        : 'Rolling back restores the earlier app code. The database and cloud settings stay as they are, so the earlier version can fail if it needs an older database layout.';
+      const release = restarting ? 'This restarts the current release.' : 'The earlier app version must work with the current database layout.';
+      return release + ' Hypervibe does not undo database migrations or manual cloud changes. The app may run migrations when it deploys or starts.';
     }
     const shared = /^Using ([A-Za-z0-9_, ]+) from the shared \.env(?:, because [^\r\n]+ has no value for (?:it|them))?\. Check (?:this is|these are|it is) right for "([^"\r\n]+)"\.$/.exec(warning);
     if (shared) return escape(`“${shared[2]}” will use the shared setting for ${shared[1]}. To use a separate value in this environment, change that setting before approving.`);

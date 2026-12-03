@@ -199,7 +199,7 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const heading = `<h1>${escape(title)}</h1>${status}`;
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
   const facts = report ? renderPlanFacts(report, true) : '';
-  const summary = report ? (repositoryOnly ? '' : renderPlanOverview(report, single)) + repositoryPullRequestReview(report) : '';
+  const summary = report ? (repositoryOnly ? '' : renderPlanOverview(report, single)) + repositoryPullRequestReview(report, Boolean(repositoryOnly)) : '';
   const notices = report && renderPlanNotices(report);
   // Exact provider identifiers and the saved record stay available beneath the decision.
   const record = report && item.kind === 'plan';
