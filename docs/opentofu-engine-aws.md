@@ -280,8 +280,22 @@ the web service had requests in the last five minutes (the load balancer's
 fired. With nothing pending, it moves a one-time EventBridge Scheduler wake to
 `onDemand.nextWorkAtQuery`'s time. Failures keep one worker running.
 
-The scheduler can read the database logins for this environment's on-demand
-workers. Removing a worker removes its login from that permission.
+Hypervibe marks each on-demand worker's database login with `hv-worker-login=true`.
+The scheduler's Secrets Manager rule requires that marker, `managed-by=hypervibe`,
+and the selected environment's `hv-environment` tag. It also checks the account,
+region, environment path and worker-login name ending. A shared runtime role or
+a separate scheduler role uses the same rule. Anyone who can set the matching
+tags on a secret with a matching name can give the scheduler access to it.
+
+An approved upgrade marks existing logins in place before updating the role.
+Removing a worker deletes its login on the approved apply. A surviving or
+recreated secret with a matching name and tags still qualifies while any
+on-demand worker remains. Removing the last worker removes the rule.
+
+To revert the policy change in a release, preserve the markers while restoring
+the previous read rule. The existing deploy role can apply that change. Running
+the original generator also requests tag removal, which requires
+`secretsmanager:UntagResource`. The standard deploy role lacks that permission.
 
 A web container is always running. If the app keeps idle database connections
 open in its pool, Aurora never pauses and bills its minimum capacity around the
