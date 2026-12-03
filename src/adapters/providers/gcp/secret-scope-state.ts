@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { aborted } from 'node:util';
 import { engineStatePaths, ensureEngineStateDirectories } from '../../engine/opentofu/workspace.js';
 import { hardenPrivateFile } from '../../storage/paths.js';
 import type { GcpAppliedWorkload } from '../../../domain/services/gcp-secret-scope.js';
@@ -73,13 +74,17 @@ export async function observeSecretScope(token: string, input: SecretScopeSetupI
   let administrator: Promise<string> | undefined;
   const readPolicyResource: typeof fetch = async (url, init) => {
     const timeout = AbortSignal.timeout(15_000);
-    const options: RequestInit = { ...init, redirect: 'error', signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout };
+    const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    const options: RequestInit = { ...init, redirect: 'error', signal };
     let response = await fetchImpl(url, options);
     if (response.status === 403 && existingAdminToken) {
       // The exact same read shares its deadline with the passive administrator fallback.
+      signal.throwIfAborted();
       administrator ??= existingAdminToken();
+      const token = await Promise.race([administrator, aborted(signal, administrator).then(() => { throw signal.reason; })]);
+      signal.throwIfAborted();
       const headers = new Headers(init?.headers);
-      headers.set('Authorization', 'Bearer ' + await administrator);
+      headers.set('Authorization', 'Bearer ' + token);
       response = await fetchImpl(url, { ...options, headers });
     }
     if (response.ok && (response.status !== 200 || response.headers.has('content-range'))) {

@@ -455,6 +455,27 @@ describe('verifying the live project after setup', () => {
         }
       }
       vi.stubGlobal('fetch', completeRead);
+      // A deployment-side 403 can outlive the read deadline while Google is locating an administrator credential.
+      const deadline = new AbortController();
+      const timer = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+      let deliver!: (token: string) => void;
+      const lateToken = new Promise<string>(resolve => { deliver = resolve; });
+      const acquiring = new Promise<void>(started => {
+        administrator.mockImplementationOnce(() => { started(); return lateToken; });
+      });
+      const readsBefore = policyReads.length;
+      const pending = plan();
+      await acquiring;
+      deadline.abort(new Error('fixture deadline'));
+      const stopped = await Promise.race([pending, new Promise(resolve => setImmediate(resolve))]);
+      deliver('administrator-fixture');
+      await pending;
+      await new Promise(resolve => setImmediate(resolve));
+      timer.mockRestore();
+      expect({ stopped, reads: policyReads.slice(readsBefore) }).toMatchObject({
+        stopped: { blocked: [expect.stringContaining('Google')] },
+        reads: [`https://cloudresourcemanager.googleapis.com/v1/projects/${projectId}:getIamPolicy`],
+      });
       administrator.mockClear();
       const policy = projectPolicy(reviewed);
       readPolicy = () => Response.json({ ...policy, bindings: [...policy.bindings, { role: accessor, members: ['serviceAccount:' + runtime] }] });
