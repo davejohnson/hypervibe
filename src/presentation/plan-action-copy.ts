@@ -66,6 +66,10 @@ function databaseHostPermissions(action: PlanReportAction, environment: string) 
 
 function actionLabel(action: PlanReportAction): string {
   const { id, kind, name, type } = action;
+  if (type === 'update' && kind === 'database' && action.verified) {
+    if (id.startsWith('database-credential-aliases:')) return 'Database connection settings';
+    if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
+  }
   if (changesSendGridSendingKey(action)) return 'Update the key the app uses to send email through SendGrid';
   // Transfer setup records the exact account, empty container or read grant as its label.
   if (type === 'create' && action.provider === 'gcp' && /^transfer-slot:(?:account|secret|read):/.test(id)) return name;
