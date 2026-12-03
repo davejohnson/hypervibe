@@ -174,7 +174,9 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   const companionOf = (key: string) => Object.entries(KNOWN_SECRETS).find(([, known]) => known.companions?.some((companion) => companion.key === key));
   const optional = (key: string) => { const declared = params.spec.secrets?.[key]; return Boolean(declared && 'required' in declared && declared.required === false); };
   const fields: PasteField[] = keys.map((key) => {
-    const fromFile = { ...(local[key] ? { fromFile: local[key]!.file } : {}), ...(optional(key) ? { optional: true } : {}) };
+    const purpose = params.spec.secrets?.[key]?.credential?.purpose;
+    const fromFile = { ...(purpose ? { description: purpose } : {}),
+      ...(local[key] ? { fromFile: path.resolve(params.sourceDirectory ?? '.', local[key]!.file) } : {}), ...(optional(key) ? { optional: true } : {}) };
     const parent = companionOf(key);
     if (parent) return { id: key, ...fromFile, noteHtml: parent[1].companions!.find((companion) => companion.key === key)!.hintHtml };
     const known = KNOWN_SECRETS[key];
@@ -194,7 +196,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
       const rejected = known ? await checkKnownSecret(known, secret) : undefined;
       if (rejected) return { ok: false, error: fromFile ? `The value in ${fromFile.file} was rejected: ${rejected}` : rejected };
       const failure = await store.write(key, secret);
-      if (failure) return { ok: false, error: `Hypervibe could not save it to ${store.name}. Paste the same value again; a value that is already stored is not saved twice.` };
+      if (failure) return { ok: false, error: `Hypervibe could not save it to ${store.name}. Try saving the same value again. A value that is already stored is not saved twice.` };
       const how = fromFile ? `saved from ${fromFile.file}` : 'saved';
       return { ok: true, message: known?.check ? `${how}, ${known.service} accepted it` : how };
     },

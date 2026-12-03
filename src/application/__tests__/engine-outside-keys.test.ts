@@ -6,7 +6,7 @@ import { engineEnvironmentProblems, missingOutsideKeysMessage } from '../infrast
 // Declaring them blocked the launch, and not declaring them blocked the paste page.
 const spec = {
   secrets: {
-    ACME_API_KEY: { ownership: 'delegated', environments: ['staging'] },
+    ACME_API_KEY: { ownership: 'delegated', environments: ['staging'], credential: { role: 'test-mail', kind: 'opaque', label: 'Test mail key', purpose: 'Signs <test> messages.' } },
     STRIPE_SECRET_KEY: { ownership: 'delegated', environments: ['staging', 'production'] },
     JWT_SECRET: { ownership: 'hypervibe', generator: 'random-base64url-32-v1', environments: ['staging'] },
     PROD_ONLY_KEY: { ownership: 'delegated', environments: ['production'] },
@@ -90,7 +90,8 @@ describe('outside keys already in the repository', () => {
       waitMs: 10_000, openBrowser: (opened) => { url = opened; } });
     await new Promise((resolve) => setTimeout(resolve, 50));
     const page = await (await fetch(url)).text();
-    expect(page).toContain('Use the value in .env');
+    expect(page).toContain(path.join(dir, '.env'));
+    expect(page).toContain('Signs &lt;test&gt; messages.');
     expect(page).not.toContain('from-the-file');
     const target = new URL(url);
     await fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: target.origin },
