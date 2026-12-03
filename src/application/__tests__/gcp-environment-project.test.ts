@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import Database from 'better-sqlite3';
+import { getDb, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { registerHvMigrateTools } from '../../tools/hv-migrate.tools.js';
@@ -266,6 +267,25 @@ it('preserves a bound project and region when proposing missing target settings'
   } } } });
   expect(ctx.repos.environments.findById(target.id)?.platformBindings).toEqual(binding);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it('keeps the new binding if another writer changes the target just before confirmation takes the write lock', async () => {
+  const { ctx, project, target, binding, specs, migrate } = boundMigration(false);
+  const preview = await migrate();
+  const { confirmSetup } = preview.data as { confirmSetup: string };
+  const db = getDb();
+  const transaction = db.transaction.bind(db);
+  const changed = { ...binding, projectId: staging };
+  vi.spyOn(db, 'transaction').mockImplementationOnce(callback => {
+    const other = new Database(db.name);
+    try {
+      other.prepare('UPDATE environments SET platform_bindings = ? WHERE id = ?').run(JSON.stringify(changed), target.id);
+    } finally { other.close(); }
+    return transaction(callback);
+  });
+  expect(await migrate({ confirmSetup })).toMatchObject({ ok: false });
+  expect(ctx.repos.environments.findById(target.id)?.platformBindings).toEqual(changed);
+  expect(specs.findLatest(project.id)?.revision).toBe(1);
 });
 
 it.each([
