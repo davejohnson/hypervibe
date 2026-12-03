@@ -5,7 +5,7 @@ import {
   ListPolicyVersionsCommand, ListRolesCommand, ListServiceSpecificCredentialsCommand, ListSigningCertificatesCommand, ListSSHPublicKeysCommand, ListUserPoliciesCommand, NoSuchEntityException,
 } from '@aws-sdk/client-iam';
 import { DescribeDBClusterSnapshotsCommand, DescribeDBClustersCommand, RDSClient } from '@aws-sdk/client-rds';
-import { decoded, pages, readRolePolicies, sameDocument, strings, tagged, Unreadable, type AwsSender } from './aws-setup-iam-reads.js';
+import { decoded, readAwsList, readRolePolicies, sameDocument, strings, tagged, Unreadable, type AwsSender } from './aws-setup-iam-reads.js';
 import type { AwsSignInSession } from './aws-signin.client.js';
 import {
   ACCOUNT_DEPLOY_ROLE, AWS_APP_ROLE_PATH, AWS_PATH, BOUNDARY, DEPLOY_POLICY, GITHUB_OIDC_HOST, LOCAL_USER, LOCAL_USER_POLICY, WEB_INFRASTRUCTURE_POLICY, WEB_INFRASTRUCTURE_TRUST,
@@ -62,7 +62,7 @@ async function readRole(iam: AwsSender, name: string) {
   if (role.RoleName !== name || typeof role.Path !== 'string') throw new Unreadable();
   const { attached, inline } = await readRolePolicies(iam, name);
   // AWS refuses to delete a role that is still in an instance profile.
-  const profiles = await pages(iam, (Marker) => new ListInstanceProfilesForRoleCommand({ RoleName: name, Marker }), (page) => page.InstanceProfiles);
+  const profiles = await readAwsList(iam, (Marker) => new ListInstanceProfilesForRoleCommand({ RoleName: name, Marker }), (page) => page.InstanceProfiles);
   return { role, attached, inline, profiles };
 }
 function roleProblem(found: NonNullable<Awaited<ReturnType<typeof readRole>>>, expectedTrust: unknown, allowed: string): string | undefined {
@@ -85,13 +85,13 @@ async function readPolicy(iam: AwsSender, arn: string) {
   if (!policy) return undefined;
   if (policy.Arn !== arn || typeof policy.AttachmentCount !== 'number' || typeof policy.PermissionsBoundaryUsageCount !== 'number') throw new Unreadable();
   // No usage filter: both ordinary attachments and uses as a permissions boundary are listed.
-  const users = (await pages(iam, (Marker) => new ListEntitiesForPolicyCommand({ PolicyArn: arn, Marker }), (page) => {
+  const users = (await readAwsList(iam, (Marker) => new ListEntitiesForPolicyCommand({ PolicyArn: arn, Marker }), (page) => {
     if (![page.PolicyRoles, page.PolicyUsers, page.PolicyGroups].every(Array.isArray)) return undefined;
     return [...strings(page.PolicyRoles, 'RoleName').map((name) => `role ${name}`), ...strings(page.PolicyUsers, 'UserName').map((name) => `user ${name}`), ...strings(page.PolicyGroups, 'GroupName').map((name) => `group ${name}`)];
   })) as string[];
   // The two answers must agree, or something uses the policy that the list did not show.
   if (users.length !== policy.AttachmentCount + policy.PermissionsBoundaryUsageCount) throw new Unreadable();
-  const versions = await pages(iam, (Marker) => new ListPolicyVersionsCommand({ PolicyArn: arn, Marker }), (page) => page.Versions) as Array<{ VersionId?: unknown; IsDefaultVersion?: unknown }>;
+  const versions = await readAwsList(iam, (Marker) => new ListPolicyVersionsCommand({ PolicyArn: arn, Marker }), (page) => page.Versions) as Array<{ VersionId?: unknown; IsDefaultVersion?: unknown }>;
   if (versions.some((version) => typeof version?.VersionId !== 'string' || typeof version.IsDefaultVersion !== 'boolean')) throw new Unreadable();
   return { policy, users, older: versions.filter((version) => !version.IsDefaultVersion).map((version) => version.VersionId as string) };
 }
@@ -104,7 +104,7 @@ export async function readAwsSetup(clients: AwsRemovalClients, accountId: string
   const planned = (id: AwsSetupItem['id']) => items.some((item) => item.id === id);
   let reading = 'the account\'s roles';
   try {
-    const roles = await pages(iam, (Marker) => new ListRolesCommand({ Marker }), (page) => page.Roles) as Array<{ RoleName: string; Path: string; AssumeRolePolicyDocument?: unknown }>;
+    const roles = await readAwsList(iam, (Marker) => new ListRolesCommand({ Marker }), (page) => page.Roles) as Array<{ RoleName: string; Path: string; AssumeRolePolicyDocument?: unknown }>;
     strings(roles, 'RoleName'); strings(roles, 'Path');
     // Every environment has runtime roles here, in whatever region it runs and whichever computer made it.
     const appRoles = roles.filter((role) => role.Path.startsWith(AWS_APP_ROLE_PATH)).map((role) => role.RoleName);
@@ -116,18 +116,18 @@ export async function readAwsSetup(clients: AwsRemovalClients, accountId: string
     const user = await one(iam, new GetUserCommand({ UserName: LOCAL_USER }), 'User');
     if (user) {
       if (user.UserName !== LOCAL_USER || typeof user.Path !== 'string') throw new Unreadable();
-      const keys = strings(await pages(iam, (Marker) => new ListAccessKeysCommand({ UserName: LOCAL_USER, Marker }), (page) => page.AccessKeyMetadata), 'AccessKeyId');
-      const inline = await pages(iam, (Marker) => new ListUserPoliciesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.PolicyNames) as string[];
-      const attached = await pages(iam, (Marker) => new ListAttachedUserPoliciesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.AttachedPolicies);
-      const groups = await pages(iam, (Marker) => new ListGroupsForUserCommand({ UserName: LOCAL_USER, Marker }), (page) => page.Groups);
+      const keys = strings(await readAwsList(iam, (Marker) => new ListAccessKeysCommand({ UserName: LOCAL_USER, Marker }), (page) => page.AccessKeyMetadata), 'AccessKeyId');
+      const inline = await readAwsList(iam, (Marker) => new ListUserPoliciesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.PolicyNames) as string[];
+      const attached = await readAwsList(iam, (Marker) => new ListAttachedUserPoliciesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.AttachedPolicies);
+      const groups = await readAwsList(iam, (Marker) => new ListGroupsForUserCommand({ UserName: LOCAL_USER, Marker }), (page) => page.Groups);
       // AWS refuses to delete a user that has any of these, and setup adds none of them. Checked before anything of the user's is deleted.
       const password = await orAbsent(() => iam.send(new GetLoginProfileCommand({ UserName: LOCAL_USER })));
       const otherCredentials = [
-        await pages(iam, (Marker) => new ListMFADevicesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.MFADevices),
-        await pages(iam, (Marker) => new ListSSHPublicKeysCommand({ UserName: LOCAL_USER, Marker }), (page) => page.SSHPublicKeys),
-        await pages(iam, (Marker) => new ListSigningCertificatesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.Certificates),
+        await readAwsList(iam, (Marker) => new ListMFADevicesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.MFADevices),
+        await readAwsList(iam, (Marker) => new ListSSHPublicKeysCommand({ UserName: LOCAL_USER, Marker }), (page) => page.SSHPublicKeys),
+        await readAwsList(iam, (Marker) => new ListSigningCertificatesCommand({ UserName: LOCAL_USER, Marker }), (page) => page.Certificates),
         // Not paginated.
-        await pages(iam, () => new ListServiceSpecificCredentialsCommand({ UserName: LOCAL_USER }), (page) => page.ServiceSpecificCredentials),
+        await readAwsList(iam, () => new ListServiceSpecificCredentialsCommand({ UserName: LOCAL_USER }), (page) => page.ServiceSpecificCredentials),
       ].some((list) => list.length);
       const problem = password || otherCredentials ? 'it has a password or other sign-in credentials Hypervibe did not add' : user.Path !== AWS_PATH ? `it is not under ${AWS_PATH}` : !tagged(user.Tags) ? 'it does not carry Hypervibe\'s tag'
         : attached.length || groups.length || inline.some((name) => name !== LOCAL_USER_POLICY) ? 'it has permissions or groups Hypervibe did not add' : undefined;
@@ -195,11 +195,11 @@ export async function readAwsSetup(clients: AwsRemovalClients, accountId: string
       const rds = clients.rds(region);
       const ours = (identifier: string, tags: unknown) => identifier.startsWith('hv-') || tagged(tags);
       reading = `databases in ${region}`;
-      const clusters = await pages(rds, (Marker) => new DescribeDBClustersCommand({ Marker }), (page) => page.DBClusters) as Array<{ TagList?: unknown }>;
+      const clusters = await readAwsList(rds, (Marker) => new DescribeDBClustersCommand({ Marker }), (page) => page.DBClusters) as Array<{ TagList?: unknown }>;
       const databases = strings(clusters, 'DBClusterIdentifier').filter((identifier, index) => ours(identifier, clusters[index]!.TagList));
       if (databases.length) blockers.push(`databases in ${region}: ${few(databases)}`);
       reading = `database snapshots in ${region}`;
-      const found = await pages(rds, (Marker) => new DescribeDBClusterSnapshotsCommand({ SnapshotType: 'manual', Marker }), (page) => page.DBClusterSnapshots) as Array<{ TagList?: unknown }>;
+      const found = await readAwsList(rds, (Marker) => new DescribeDBClusterSnapshotsCommand({ SnapshotType: 'manual', Marker }), (page) => page.DBClusterSnapshots) as Array<{ TagList?: unknown }>;
       for (const identifier of strings(found, 'DBClusterSnapshotIdentifier').filter((name, index) => ours(name, found[index]!.TagList))) {
         snapshots.push({ identifier, region, url: `https://${region}.console.aws.amazon.com/rds/home?region=${region}#snapshots-list:tab=manual` });
       }

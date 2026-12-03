@@ -22,7 +22,7 @@ export const decoded = (document: unknown): unknown => { if (typeof document !==
 export const sameDocument = (document: unknown, expected: unknown) => JSON.stringify(canonical(decoded(document))) === JSON.stringify(canonical(expected));
 
 /** Every page of a list. A list that says more exists without saying where, or is not a list, is unreadable. */
-export async function pages(client: AwsSender, command: (marker?: string) => object, pick: (page: any) => unknown): Promise<unknown[]> {
+export async function readAwsList(client: AwsSender, command: (marker?: string) => object, pick: (page: any) => unknown): Promise<unknown[]> {
   const all: unknown[] = [];
   let marker: string | undefined;
   for (let page = 0; page < 200; page++) {
@@ -39,7 +39,7 @@ export async function pages(client: AwsSender, command: (marker?: string) => obj
   throw new Unreadable();
 }
 export async function readRolePolicies(iam: AwsSender, name: string) {
-  const attached = strings(await pages(iam, (Marker) => new ListAttachedRolePoliciesCommand({ RoleName: name, Marker }), (page) => page.AttachedPolicies), 'PolicyArn');
-  const inline = await pages(iam, (Marker) => new ListRolePoliciesCommand({ RoleName: name, Marker }), (page) => page.PolicyNames);
+  const attached = strings(await readAwsList(iam, (Marker) => new ListAttachedRolePoliciesCommand({ RoleName: name, Marker }), (page) => page.AttachedPolicies), 'PolicyArn');
+  const inline = await readAwsList(iam, (Marker) => new ListRolePoliciesCommand({ RoleName: name, Marker }), (page) => page.PolicyNames);
   return { attached, inline };
 }
