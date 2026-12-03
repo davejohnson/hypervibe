@@ -1,4 +1,7 @@
 import { IAMClient, NoSuchEntityException } from '@aws-sdk/client-iam';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ConnectionRepository } from '../../../db/repositories/connection.repository.js';
 import * as store from '../../../secrets/secret-store.js';
@@ -115,7 +118,10 @@ it('detects replacement while reading the policies for an approved repair', asyn
   expect(aws.writes).toEqual([]);
 });
 
-it('returns the owner-review reason through setup preview and the approved browser action', async () => {
+it('returns the owner-review reason through setup preview and the approved browser action', async ({ onTestFinished }) => {
+  const directory = mkdtempSync(join(tmpdir(), 'hv-aws-web-role-review-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }); });
   const aws = iam();
   vi.spyOn(store, 'getSecretStore').mockReturnValue({} as never);
   vi.spyOn(ConnectionRepository.prototype, 'findAllByProvider').mockReturnValue([]);
