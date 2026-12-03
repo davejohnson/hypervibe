@@ -148,6 +148,7 @@ async function runLaunch(ctx: CommandContext, params: {
   azureSubscriptionId?: string;
   /** AWS: the account a needs_access "aws-setup" result was shown for. */
   awsAccountId?: string;
+  setupPreviewId?: string;
   confirmActions?: string[];
   /** Exact persisted plan returned for review; its approval never transfers to another plan. */
   planId?: string;
@@ -532,7 +533,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
 /**
  * AWS access: reused when this account is already connected; otherwise one AWS
  * sign-in in the browser, where the person approves the exact setup. The chat
- * fallback is approveAccess "aws-setup" for the account it was shown for.
+ * fallback needs the approved setup preview ID and its account.
  */
 async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof runLaunch>[1], approvedAccess: Set<string>): Promise<LaunchResult | undefined> {
   const existing = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
@@ -547,21 +548,22 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };
   const shownAccount = approvedAccess.has('aws-setup') ? params.awsAccountId : undefined;
   if (approvedAccess.has('aws-setup') && !shownAccount) return { status: 'blocked', message: 'Approving AWS setup needs the awsAccountId it was shown for.' };
-  const connected = await connectAws({ project: params.project, spec: params.spec, ...(shownAccount ? { approveAccountId: shownAccount } : {}) });
+  const connected = await connectAws({ project: params.project, spec: params.spec,
+    ...(shownAccount && { approveAccountId: shownAccount }), ...(params.setupPreviewId && { setupPreviewId: params.setupPreviewId }) });
   switch (connected.status) {
     case 'connected': return undefined;
     case 'waiting': return { status: 'needs_connection', provider: 'aws', url: connected.url, message: connected.message };
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { accountId: connected.accountId, region: connected.region, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes } };
   }
 }
 
 /**
  * Azure access: one Microsoft sign-in in the browser, where the person also
  * approves the exact setup. The chat fallback needs approveAccess "azure-setup"
- * together with the subscription it was shown for.
+ * together with the approved setup preview ID and its subscription.
  */
 async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], approvedAccess: Set<string>): Promise<LaunchResult | undefined> {
   const access = resolveAzureConnection(params.project);
@@ -578,7 +580,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
   const approved = approvedAccess.has('azure-setup');
   if (approved && !params.azureSubscriptionId) return { status: 'blocked', message: 'Approving Azure setup needs the azureSubscriptionId it was shown for.' };
   const connected = await connectAzure({ project: params.project, spec: params.spec,
-    ...(params.azureSubscriptionId ? { subscriptionId: params.azureSubscriptionId } : {}), ...(approved ? { approved: true } : {}) });
+    ...(params.azureSubscriptionId && { subscriptionId: params.azureSubscriptionId }), ...(approved && { approved: true }),
+    ...(params.setupPreviewId && { setupPreviewId: params.setupPreviewId }) });
   switch (connected.status) {
     case 'connected': return undefined;
     case 'waiting': return { status: 'needs_connection', provider: 'azure', url: connected.url, message: connected.message };
@@ -588,7 +591,7 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
   }
 }
 

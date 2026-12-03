@@ -358,7 +358,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   );
   return {
     ...(stateOperator && { stateOperator }),
-    ...(stateOperator && guid(appId) && guid(principal?.body.id) && { workloadIdentity: { clientId: appId, principalId: principal.body.id } }),
+    ...(guid(appId) && guid(principal?.body.id) && { workloadIdentity: { clientId: appId, principalId: principal.body.id } }),
     tenantId, subscriptionId, subscriptionName: target.subscription.displayName, location: target.location, signedInAs: session.username,
     resourceGroup: group, appName, vaultName, ...(target.monitoringResourceProviders || target.runtimeObservation ? { monitoringResourceProviders: true as const } : {}), ...(withReader ? { bucketBackupReader: true as const } : {}), ...(withObserver ? { runtimeObservation: true as const } : {}), ...(target.repository ? { repository: target.repository } : {}), environments: target.environments,
     changes, ready: changes.every((change) => change.state === 'ok'),

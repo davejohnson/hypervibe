@@ -1,7 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { getDataDir } from './paths.js';
+import { HYPERVIBE_VERSION } from '../../version.js';
+import type { Project } from '../../domain/entities/project.entity.js';
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -59,6 +62,9 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
       db.exec(`CREATE TABLE IF NOT EXISTS approvals (
         planId TEXT NOT NULL, digest TEXT NOT NULL, displayDigest TEXT NOT NULL, approvedAt TEXT NOT NULL, ownerId TEXT, PRIMARY KEY (planId, digest)
       );
+      CREATE TABLE IF NOT EXISTS chat_setup_previews (
+        projectId TEXT NOT NULL, provider TEXT NOT NULL, previewId TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (projectId, provider)
+      );
       CREATE TABLE IF NOT EXISTS setup_history (
         projectId TEXT NOT NULL, targetId TEXT NOT NULL, planId TEXT NOT NULL, digest TEXT NOT NULL,
         status TEXT NOT NULL, updatedAt TEXT NOT NULL, PRIMARY KEY (projectId, targetId, planId, digest)
@@ -76,6 +82,31 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
     } catch (error) { db.close(); throw error; }
   }
   return db;
+}
+
+/**
+ * Only the current preview can be approved. A different plan replaces it, and a
+ * matching approval consumes it in the same transaction before provider setup starts.
+ */
+export function reviewChatSetup(project: Project, provider: 'aws' | 'azure', plan: unknown, submittedId?: string):
+  { approved: true } | { approved: false; setupPreviewId: string } {
+  const digest = setupDataDigest({ version: HYPERVIBE_VERSION, projectName: project.name, plan });
+  const db = journal(getDataDir(), true)!;
+  try {
+    return db.transaction(() => {
+      const saved = db.prepare('SELECT previewId, digest FROM chat_setup_previews WHERE projectId=? AND provider=?')
+        .get(project.id, provider) as { previewId: string; digest: string } | undefined;
+      if (saved?.digest === digest) {
+        if (submittedId !== saved.previewId) return { approved: false as const, setupPreviewId: saved.previewId };
+        db.prepare('DELETE FROM chat_setup_previews WHERE projectId=? AND provider=?').run(project.id, provider);
+        return { approved: true as const };
+      }
+      const setupPreviewId = randomUUID();
+      db.prepare('INSERT OR REPLACE INTO chat_setup_previews(projectId, provider, previewId, digest) VALUES (?, ?, ?, ?)')
+        .run(project.id, provider, setupPreviewId, digest);
+      return { approved: false as const, setupPreviewId };
+    }).immediate();
+  } finally { db.close(); }
 }
 
 export function readReviewApproval(dataDir: string, planId: string, digest: string): {approvedAt: string} | undefined {

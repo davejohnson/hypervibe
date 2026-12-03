@@ -73,7 +73,7 @@ Databases that use the same server must agree on its PostgreSQL version.
   Hypervibe asks which one pays: that is a billing decision, not a routine choice.
 - **One sign-in, one click.** After signing in, the local page lists the exact
   changes and the person approves them there (or in chat, with
-  `azureSubscriptionId` and `azureApproved=true`).
+  `azureApproved=true`, its subscription ID as `azureSubscriptionId`, and its `setupPreviewId`).
 - **What setup creates** (all free):
   - The resource providers the engine uses (`Microsoft.App`, `.ContainerRegistry`,
     `.DBforPostgreSQL`, `.KeyVault`, `.ManagedIdentity`, `.OperationalInsights`,
