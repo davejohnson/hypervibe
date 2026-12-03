@@ -37,6 +37,8 @@ function iam() {
     }
     if (operation === 'ListRolePolicies') return Marker ? { PolicyNames: aws.moreInline, IsTruncated: false }
       : { PolicyNames: [], IsTruncated: aws.moreInline.length > 0, ...(aws.moreInline.length && { Marker: 'inline-next' }) };
+    if (operation === 'ListAccessKeys') return { AccessKeyMetadata: [] };
+    if (operation === 'CreateAccessKey') return { AccessKey: { UserName: command.input.UserName, Status: 'Active', AccessKeyId: 'EXAMPLE', SecretAccessKey: 'fake-key' } };
     if (operation === 'ListRoles') return { Roles: [], IsTruncated: false };
     if (/^(Create|Put|Attach|Update)/.test(operation)) {
       aws.writes.push({ operation, target: RoleName });
@@ -70,7 +72,7 @@ it.each([
   expect(approved.changes.find(change => change.id === 'web-infrastructure-role')?.state).toBe('ok');
   change(aws);
   await expect(preview()).rejects.toThrow(reason);
-  await expect(applyAwsSetup(session, approved, { hasStoredKey: true })).rejects.toThrow(reason);
+  await expect(applyAwsSetup(session, approved, { savedKeys: () => [] })).rejects.toThrow(reason);
   expect(aws.writes).toEqual([]);
 });
 
@@ -82,16 +84,16 @@ it('creates a missing role after approval, and stops if a different role wins it
   expect(first.region).toBe('eu-west-1');
   expect(first.changes.find(change => change.id === 'web-infrastructure-role')?.state).toBe('create');
   aws.present = true;
-  await expect(applyAwsSetup(session, first, { hasStoredKey: true })).rejects.toThrow(/changed since/i);
+  await expect(applyAwsSetup(session, first, { savedKeys: () => [] })).rejects.toThrow(/changed since/i);
   expect(aws.writes).toEqual([]);
   aws.present = false;
-  await applyAwsSetup(session, first, { hasStoredKey: true });
+  await applyAwsSetup(session, first, { savedKeys: () => [] });
   expect(aws.writes.filter(write => write.target === name).map(write => write.operation)).toEqual(['CreateRole', 'AttachRolePolicy']);
   const next = await preview();
   aws.role.RoleId = 'AROAEXAMPLESECONDROLE';
   aws.writes.length = 0;
-  await expect(applyAwsSetup(session, next, { hasStoredKey: true })).rejects.toThrow(/changed since/i);
-  await expect(applyAwsSetup({ ...session, accountId: '111122223333' }, next, { hasStoredKey: true })).rejects.toThrow(/different account/);
+  await expect(applyAwsSetup(session, next, { savedKeys: () => [] })).rejects.toThrow(/changed since/i);
+  await expect(applyAwsSetup({ ...session, accountId: '111122223333' }, next, { savedKeys: () => [] })).rejects.toThrow(/different account/);
   expect(aws.writes).toEqual([]);
 });
 
@@ -100,7 +102,7 @@ it('withholds the attachment when the new role is replaced before it can be veri
   aws.present = false;
   aws.attached = [];
   aws.replaceAfterCreate = true;
-  await expect(applyAwsSetup(session, await preview(), { hasStoredKey: true })).rejects.toThrow(/identity of the new IAM role/);
+  await expect(applyAwsSetup(session, await preview(), { savedKeys: () => [] })).rejects.toThrow(/identity of the new IAM role/);
   expect(aws.writes).toEqual([{ operation: 'CreateRole', target: name }]);
 });
 
@@ -109,7 +111,7 @@ it('detects replacement while reading the policies for an approved repair', asyn
   aws.attached = [];
   const repair = await preview();
   aws.replaceDuringList = true;
-  await expect(applyAwsSetup(session, repair, { hasStoredKey: true })).rejects.toThrow(/changed while.*reading/);
+  await expect(applyAwsSetup(session, repair, { savedKeys: () => [] })).rejects.toThrow(/changed while.*reading/);
   expect(aws.writes).toEqual([]);
 });
 
@@ -134,13 +136,13 @@ it('returns the owner-review reason through setup preview and the approved brows
 
 it('leaves an installed role alone, and repairs only a missing reviewed attachment', async () => {
   const aws = iam();
-  await applyAwsSetup(session, await preview(), { hasStoredKey: true });
+  await applyAwsSetup(session, await preview(), { savedKeys: () => [] });
   expect(aws.writes.filter(write => write.target === name)).toEqual([]);
   aws.attached = [];
   const repair = await preview();
   expect(repair.changes.find(change => change.id === 'web-infrastructure-role')?.state).toBe('update');
-  await expect(applyAwsSetup(session, { ...repair, webInfrastructureRoleId: undefined }, { hasStoredKey: true })).rejects.toThrow(/changed since/i);
-  await applyAwsSetup(session, repair, { hasStoredKey: true });
+  await expect(applyAwsSetup(session, { ...repair, webInfrastructureRoleId: undefined }, { savedKeys: () => [] })).rejects.toThrow(/changed since/i);
+  await applyAwsSetup(session, repair, { savedKeys: () => [] });
   expect(aws.writes.filter(write => write.target === name)).toEqual([{ operation: 'AttachRolePolicy', target: name }]);
   expect(aws.attached).toEqual([managed]);
 });

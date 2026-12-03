@@ -55,6 +55,12 @@ Each hostname gets its own CloudFront distribution. After CloudFront reports it 
 - **One sign-in, one click.** After signing in, the local page lists the exact
   setup changes and the person approves them there. To approve in chat, pass the
   preview’s account ID as `awsAccountId` together with its `setupPreviewId`.
+- **Reconnect a revoked deployment key.** Setup checks the saved key with STS
+  and reads the managed IAM user's access keys in the signed-in account. It
+  reuses a working key saved on this computer, or asks to create a replacement
+  after AWS confirms revocation. Incomplete reads leave the saved access in
+  place. If both IAM key slots are occupied, setup asks the account
+  administrator to review them.
 - **Expired-session 400.** AWS returns `400 Bad Request` with no redirect when
   the browser holds cookies from an expired AWS session
   ([aws/aws-cli#10186](https://github.com/aws/aws-cli/issues/10186)). The page

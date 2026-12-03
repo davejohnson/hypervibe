@@ -1,3 +1,5 @@
+import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
+import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   AttachRolePolicyCommand, CreateAccessKeyCommand, DeleteRoleCommand, DeleteRolePolicyCommand, DetachRolePolicyCommand, ListAttachedRolePoliciesCommand, ListRolePoliciesCommand, ListRolesCommand, CreateOpenIDConnectProviderCommand, CreatePolicyCommand, CreatePolicyVersionCommand,
@@ -209,6 +211,7 @@ export interface AwsSetupPlan {
   customDomains?: boolean;
   /** Per-project deploy roles from earlier versions, removed once connections use the account role. */
   retiringRoles: string[];
+  savedKeyReview?: string;
   changes: AwsSetupChange[];
   /** True when every change is already in place. */
   ready: boolean;
@@ -256,13 +259,13 @@ async function reviewDeployPolicy(iam: IAMClient, account: string, wantsSpend = 
   return { spendWarnings, customDomains, matches: current === undefined ? undefined : iamDocumentMatches(current, deployPolicyDocument(account, spendWarnings, customDomains)) };
 }
 
-export class AwsSetupRoleReviewError extends Error {}
+export class AwsSetupReviewError extends Error {}
 
 /** A missing AWS-managed attachment can be repaired. Custom access belongs to the account owner. */
 async function inspectWebRole(iam: IAMClient, account: string): Promise<{ state: 'create' | 'update' | 'ok'; roleId?: string }> {
   const name = AWS_WEB_INFRASTRUCTURE_ROLE;
-  const incomplete = () => new AwsSetupRoleReviewError(`Hypervibe could not verify the identity and permissions of IAM role ${name} in account ${account}. Check that setup can read the role and all its policies, then run setup again.`);
-  const review = (reason: string) => new AwsSetupRoleReviewError(`Review IAM role ${name} in account ${account} before running setup again. ${reason}`);
+  const incomplete = () => new AwsSetupReviewError(`Hypervibe could not verify the identity and permissions of IAM role ${name} in account ${account}. Check that setup can read the role and all its policies, then run setup again.`);
+  const review = (reason: string) => new AwsSetupReviewError(`Review IAM role ${name} in account ${account} before running setup again. ${reason}`);
   const readIdentity = async () => {
     let role;
     try { role = (await iam.send(new GetRoleCommand({ RoleName: name }))).Role; } catch (error) {
@@ -313,10 +316,83 @@ export async function awsAccessCurrent(credentials: { accessKeyId: string; secre
   }
 }
 
+type LocalKey = { accessKeyId: string; secretAccessKey: string };
+
+/** A static key rejection can be checked against IAM. Other STS failures cannot establish revocation. */
+export async function awsDeploymentKeyUserId(key: LocalKey, account: string, region: string): Promise<string | undefined> {
+  let caller;
+  try {
+    const credentials = { accessKeyId: key.accessKeyId, secretAccessKey: key.secretAccessKey };
+    caller = await new STSClient({ region, credentials }).send(new GetCallerIdentityCommand({}));
+  } catch (error) {
+    const response = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+    if (response?.name === 'InvalidClientTokenId' && response.$metadata?.httpStatusCode === 403) return;
+    throw new AwsSetupReviewError(`AWS could not verify the saved deployment key with STS in account ${account}. Retry the connection when AWS is available.`);
+  }
+  if (caller.Account !== account || caller.Arn !== `arn:aws:iam::${account}:user${AWS_PATH}${LOCAL_USER}` || !caller.UserId) {
+    throw new AwsSetupReviewError(`The saved key does not identify ${LOCAL_USER} in AWS account ${account}. Verify the existing connection before reconnecting.`);
+  }
+  return caller.UserId;
+}
+
+/** The signed-in administrator sees which keys belong to this exact user. STS independently identifies the saved secret. */
+async function reviewSavedKeys(iam: IAMClient, account: string, region: string, saved: LocalKey[]) {
+  if (!saved.length) return;
+  const expected = `arn:aws:iam::${account}:user${AWS_PATH}${LOCAL_USER}`;
+  try {
+    const { User: user } = await iam.send(new GetUserCommand({ UserName: LOCAL_USER }));
+    if (user?.Arn !== expected || user.UserName !== LOCAL_USER || !user.UserId) {
+      throw new AwsSetupReviewError(`AWS did not confirm the identity of ${LOCAL_USER} in account ${account}. Check the sign-in and retry.`);
+    }
+    const inventory = new Map<string, string>();
+    const markers = new Set<string>();
+    let marker: string | undefined;
+    do {
+      const page = await iam.send(new ListAccessKeysCommand({ UserName: LOCAL_USER, Marker: marker }));
+      if (!Array.isArray(page.AccessKeyMetadata)) throw new Error();
+      for (const entry of page.AccessKeyMetadata) {
+        if (entry.UserName !== LOCAL_USER || !entry.AccessKeyId || !['Active', 'Inactive'].includes(entry.Status ?? '') || inventory.has(entry.AccessKeyId)) throw new Error();
+        inventory.set(entry.AccessKeyId, entry.Status!);
+      }
+      if ((page.IsTruncated !== undefined && typeof page.IsTruncated !== 'boolean') || (!page.IsTruncated && page.Marker !== undefined)) throw new Error();
+      marker = page.IsTruncated ? page.Marker : undefined;
+      if (page.IsTruncated && (!marker || markers.has(marker))) throw new Error();
+      if (marker) markers.add(marker);
+    } while (marker);
+    const revoked: string[] = [];
+    const checked = new Map<string, string>();
+    let reusable: LocalKey | undefined;
+    for (const { accessKeyId, secretAccessKey } of saved) {
+      if (checked.has(accessKeyId)) {
+        if (checked.get(accessKeyId) !== secretAccessKey) throw new Error();
+        continue;
+      }
+      checked.set(accessKeyId, secretAccessKey);
+      const active = inventory.get(accessKeyId) === 'Active';
+      const ownerId = await awsDeploymentKeyUserId({ accessKeyId, secretAccessKey }, account, region);
+      if (!active && !ownerId) {
+        revoked.push(accessKeyId);
+        continue;
+      }
+      if (!active || ownerId !== user.UserId) throw new Error();
+      reusable ??= { accessKeyId, secretAccessKey };
+    }
+    if (!reusable && inventory.size >= 2) {
+      throw new AwsSetupReviewError(`Both IAM access key slots for ${LOCAL_USER} are occupied. A replacement needs a free slot. Review these keys with the AWS account administrator.`);
+    }
+    return { reusable, revoked, digest: canonicalJsonSha256({ user: user.UserId, account, inventory: [...inventory].sort(),
+      saved: [...checked].sort(), reuse: reusable?.accessKeyId }) };
+  } catch (error) {
+    if (error instanceof AwsSetupReviewError) throw error;
+    throw new AwsSetupReviewError(`AWS could not verify the saved deployment key and the keys assigned to ${LOCAL_USER} in account ${account}. Retry the connection after AWS access is available.`);
+  }
+}
+
 /** Read-only: what setup would create or update in this account. */
-export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean }): Promise<AwsSetupPlan> {
+export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; savedKeys?: LocalKey[] }): Promise<AwsSetupPlan> {
   const iam = iamClient(session);
   const account = session.accountId;
+  const keys = await reviewSavedKeys(iam, account, params.region, params.savedKeys ?? []);
   const role = ACCOUNT_DEPLOY_ROLE;
   const changes: AwsSetupChange[] = [];
   const arn = `arn:aws:iam::${account}:policy${AWS_PATH}${BOUNDARY}`;
@@ -354,7 +430,10 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   }
   const hasUser = await exists(() => iam.send(new GetUserCommand({ UserName: LOCAL_USER })));
   changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
+  if (keys && !keys.reusable) changes.push({ id: 'replace-deployment-key', state: 'create',
+    change: `Replace the revoked deployment key for ${LOCAL_USER} in AWS account ${account} and update its saved connections on this computer.` });
   return {
+    ...(keys && { savedKeyReview: keys.digest }),
     accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
     ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
@@ -393,28 +472,30 @@ export async function retireProjectRoles(session: AwsSignInSession, plan: AwsSet
   }
 }
 
-/**
- * Applies an approved plan. Returns the new local access key only when one
- * was created (the caller stores it encrypted and never prints it); an
- * existing key is kept and must already be stored locally.
- */
-export async function applyAwsSetup(session: AwsSignInSession, plan: AwsSetupPlan, options: { hasStoredKey: boolean }): Promise<{ roleArn: string; key?: { accessKeyId: string; secretAccessKey: string } }> {
+/** Apply the reviewed setup and return the deployment key privately to the encrypted connection store. */
+export async function applyAwsSetup(session: AwsSignInSession, plan: AwsSetupPlan, options: { savedKeys: () => LocalKey[] }): Promise<{ roleArn: string; key: LocalKey; revoked?: string[] }> {
   const iam = iamClient(session);
   const account = plan.accountId;
+  if (session.accountId !== account) throw new AwsSetupReviewError('The AWS sign-in is for a different account than the reviewed setup. Run setup again.');
+  const reviewedKeys = async () => {
+    const checked = await reviewSavedKeys(iam, account, plan.region, options.savedKeys());
+    if (checked?.digest !== plan.savedKeyReview) throw new AwsSetupReviewError('The saved deployment key or its IAM user changed. Preview AWS setup again.');
+    return checked;
+  };
+  const reviewed = await reviewedKeys();
   const tags = [{ Key: 'managed-by', Value: 'hypervibe' }];
-  if (session.accountId !== account) throw new AwsSetupRoleReviewError('The AWS sign-in is for a different account than the reviewed setup. Run setup again.');
   let webRole = await inspectWebRole(iam, account);
-  const reviewed = plan.changes.find(change => change.id === 'web-infrastructure-role');
-  if (!reviewed || (reviewed.state !== 'create' && (!plan.webInfrastructureRoleId || webRole.roleId !== plan.webInfrastructureRoleId))
-    || (webRole.state !== 'ok' && webRole.state !== reviewed.state)) {
-    throw new AwsSetupRoleReviewError(`IAM role ${AWS_WEB_INFRASTRUCTURE_ROLE} changed since setup was reviewed. Run setup again to review its current permissions.`);
+  const reviewedRole = plan.changes.find(change => change.id === 'web-infrastructure-role');
+  if (!reviewedRole || (reviewedRole.state !== 'create' && (!plan.webInfrastructureRoleId || webRole.roleId !== plan.webInfrastructureRoleId))
+    || (webRole.state !== 'ok' && webRole.state !== reviewedRole.state)) {
+    throw new AwsSetupReviewError(`IAM role ${AWS_WEB_INFRASTRUCTURE_ROLE} changed since setup was reviewed. Run setup again to review its current permissions.`);
   }
   if (webRole.state === 'create') {
     const created = await iam.send(new CreateRoleCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, Path: AWS_PATH, AssumeRolePolicyDocument: JSON.stringify(WEB_INFRASTRUCTURE_TRUST), Tags: tags,
       Description: 'Hypervibe: Amazon ECS manages web service load balancers, certificates and scaling with this role' }));
     webRole = await inspectWebRole(iam, account);
     if (!created.Role?.RoleId || webRole.roleId !== created.Role.RoleId) {
-      throw new AwsSetupRoleReviewError(`AWS has not confirmed the identity of the new IAM role ${AWS_WEB_INFRASTRUCTURE_ROLE}. Run setup again before attaching its policy.`);
+      throw new AwsSetupReviewError(`AWS has not confirmed the identity of the new IAM role ${AWS_WEB_INFRASTRUCTURE_ROLE}. Run setup again before attaching its policy.`);
     }
   }
   if (webRole.state === 'update') await iam.send(new AttachRolePolicyCommand({ RoleName: AWS_WEB_INFRASTRUCTURE_ROLE, PolicyArn: WEB_INFRASTRUCTURE_POLICY }));
@@ -439,10 +520,18 @@ export async function applyAwsSetup(session: AwsSignInSession, plan: AwsSetupPla
   }
   await iam.send(new AttachRolePolicyCommand({ RoleName: plan.deployRole, PolicyArn: deployArn }));
   const roleArn = `arn:aws:iam::${account}:role${AWS_PATH}${plan.deployRole}`;
-  if (options.hasStoredKey) return { roleArn };
-  const keys = (await iam.send(new ListAccessKeysCommand({ UserName: LOCAL_USER }))).AccessKeyMetadata ?? [];
-  if (keys.length >= 2) throw new Error(`${LOCAL_USER} already has two access keys and none is stored on this computer. Delete one in IAM → Users → ${LOCAL_USER}, then run setup again.`);
+  if (reviewed?.reusable) return { roleArn, key: reviewed.reusable, revoked: reviewed.revoked };
+  if (reviewed) await reviewedKeys();
+  else {
+    const keys = await iam.send(new ListAccessKeysCommand({ UserName: LOCAL_USER }));
+    if (!Array.isArray(keys.AccessKeyMetadata) || keys.IsTruncated) throw new AwsSetupReviewError('AWS did not return a complete list of deployment keys. Preview setup again.');
+    if (keys.AccessKeyMetadata.length >= 2) throw new AwsSetupReviewError(`Both IAM access key slots for ${LOCAL_USER} are occupied. Review these keys with the AWS account administrator.`);
+  }
   const created = await iam.send(new CreateAccessKeyCommand({ UserName: LOCAL_USER }));
-  return { roleArn, key: { accessKeyId: created.AccessKey!.AccessKeyId!, secretAccessKey: created.AccessKey!.SecretAccessKey! } };
+  const key = created.AccessKey;
+  if (key?.UserName !== LOCAL_USER || key.Status !== 'Active' || !key.AccessKeyId || !key.SecretAccessKey) {
+    throw new AwsSetupReviewError('AWS did not confirm the new deployment key. Review the IAM user before retrying setup.');
+  }
+  return { roleArn, key: { accessKeyId: key.AccessKeyId, secretAccessKey: key.SecretAccessKey }, revoked: reviewed?.revoked };
 }
 

@@ -3,6 +3,7 @@ import type { EngineConnectStep } from './cloud-engines.js';
 import { AwsEngineCredentialsSchema, type AwsEngineCredentials } from '../adapters/providers/aws/aws-engine.adapter.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
+import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
@@ -10,7 +11,7 @@ import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAws, type AwsSignInSession } from './aws-sign-in.js';
 import { reviewChatSetup } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
-import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, AwsSetupRoleReviewError, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
+import { ACCOUNT_DEPLOY_ROLE, AwsSetupReviewError, applyAwsSetup, awsAccessCurrent, awsDeploymentKeyUserId, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
 
 /** Closest AWS region to the app's other environments; us-east-1 otherwise (newest services launch there first). */
@@ -31,17 +32,12 @@ export type AwsConnectResult =
   | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
-function roleReviewFailure(error: unknown): { status: 'failed'; message: string } {
-  if (error instanceof AwsSetupRoleReviewError) return { status: 'failed', message: error.message };
-  throw error;
-}
-
 /**
  * One-time AWS setup for a project: sign in once, preview the exact access
  * Hypervibe will create, and (with the approved accountId) create it, store
  * the local key encrypted and verify the deploy role works.
  */
-export async function connectAws(params: {
+interface AwsConnectParams {
   project: Project;
   spec?: ProjectSpec;
   /** The exact account from a chat preview; present only after the person approves there. */
@@ -49,9 +45,25 @@ export async function connectAws(params: {
   setupPreviewId?: string;
   waitMs?: number;
   openBrowser?: (url: string) => void;
-}): Promise<AwsConnectResult> {
-  const region = chooseAwsRegion(params.spec);
+}
+
+function setupFailure(error: unknown): { status: 'failed'; message: string } {
+  if (error instanceof AwsSetupReviewError) return { status: 'failed', message: error.message };
+  throw error;
+}
+
+export async function connectAws(params: AwsConnectParams): Promise<AwsConnectResult> {
+  return connectAccount(params).catch(setupFailure);
+}
+
+async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResult> {
   const repo = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
+  const installed = new ConnectionRepository().findAllByProvider('aws').find(row => row.scope === normalizeConnectionScope(awsConnectionScope(params.project, repo)));
+  let region = chooseAwsRegion(params.spec);
+  if (installed) {
+    try { region = AwsEngineCredentialsSchema.parse(getSecretStore().decryptObject(installed.credentialsEncrypted)).region; }
+    catch { throw new AwsSetupReviewError('The existing AWS deployment connection could not be read. Recover its saved credentials before reconnecting.'); }
+  }
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
@@ -59,7 +71,7 @@ export async function connectAws(params: {
   const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
   if (reused) return reused;
   const planFor = (session: AwsSignInSession) => planAwsSetup(session, {
-    project: params.project.name, region, ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}),
+    project: params.project.name, region, savedKeys: savedAccountKeys(params.project, repo, session.accountId), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}),
     ...(runtimeObservation ? { runtimeObservation } : {}), ...(repo ? { repository: repo } : {}),
   });
   let finished: AwsConnectResult | undefined;
@@ -78,7 +90,7 @@ export async function connectAws(params: {
         items: (pending.length ? pending : plan.changes).map((change) => escapeHtml(change.change)),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
-          finished = await finishSetup(params.project, session, plan, repo);
+          finished = await finishSetup(params.project, session, plan, repo).catch(setupFailure);
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -86,8 +98,7 @@ export async function connectAws(params: {
   });
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
-  const plan = await planFor(signedIn.session).catch(roleReviewFailure);
-  if ('status' in plan) return plan;
+  const plan = await planFor(signedIn.session);
   const approval = reviewChatSetup(params.project, 'aws', plan, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
   if (approval.approved) return finishSetup(params.project, signedIn.session, plan, repo);
   return {
@@ -117,15 +128,18 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
   if (accounts.length !== 1) return undefined;
   const accountId = accounts[0]!;
   // The local key is account-wide; the account role replaces per-project ones once setup has created it.
-  const base = saved[0]!.credentials;
+  const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
+  const target = saved.find(entry => entry.connection.scope === scope);
+  if (!target && repository.findByProviderAndScope('aws', scope)) return;
+  const base = (target ?? saved[0]!).credentials;
+  if (!await awsDeploymentKeyUserId(base, accountId, base.region)) return;
   const credentials: AwsEngineCredentials = { ...base, roleArn: `arn:aws:iam::${accountId}:role/hypervibe/${ACCOUNT_DEPLOY_ROLE}` };
   let auth;
   try { auth = await awsEngineAuthentication(credentials); } catch { return undefined; }
   const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings, customDomains);
   if (access !== 'current') return undefined;
-  const scope = awsConnectionScope(project, repo);
   // Save this project's access, and move any project still on a per-project role.
-  const targets = [...new Set([scope, ...saved.filter((entry) => entry.credentials.roleArn !== credentials.roleArn).map((entry) => entry.connection.scope ?? '')])];
+  const targets = [...new Set([scope ?? '', ...saved.filter((entry) => entry.credentials.roleArn !== credentials.roleArn).map((entry) => entry.connection.scope ?? '')])];
   for (const target of targets) {
     const current = saved.find((entry) => (entry.connection.scope ?? '') === target);
     if (current?.credentials.roleArn === credentials.roleArn) continue;
@@ -138,28 +152,46 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
     message: `Hypervibe already has access to AWS account ${accountId} (${credentials.region}) and uses it for ${project.name}; no sign-in needed.` };
 }
 
+function savedAccountKeys(project: Project, repo: string | undefined, accountId: string): AwsEngineCredentials[] {
+  const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
+  const stored: AwsEngineCredentials[] = [];
+  for (const connection of new ConnectionRepository().findAllByProvider('aws')) {
+    let credentials;
+    try { credentials = AwsEngineCredentialsSchema.parse(getSecretStore().decryptObject(connection.credentialsEncrypted)); }
+    catch {
+      if (connection.scope === scope) throw new AwsSetupReviewError('The existing AWS deployment connection could not be read. Recover its saved credentials before reconnecting.');
+      continue;
+    }
+    if (connection.scope === scope && credentials.accountId !== accountId) throw new AwsSetupReviewError(`This connection belongs to AWS account ${credentials.accountId}. Sign in to that account to reconnect it.`);
+    if (credentials.accountId !== accountId) continue;
+    if (!credentials.roleArn.startsWith(`arn:aws:iam::${accountId}:role/`)) throw new AwsSetupReviewError('The saved deployment role and account disagree. Verify the existing connection before reconnecting.');
+    if (connection.scope === scope) stored.unshift(credentials); else stored.push(credentials);
+  }
+  return stored;
+}
+
 async function finishSetup(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, repo?: string): Promise<AwsConnectResult> {
-  // The local key belongs to the account-wide hypervibe-local user; reuse it when another project already stored it.
+  // Re-read the saved account keys for the approved review, including other projects on the same IAM user.
   const secretStore = getSecretStore();
-  const stored = new ConnectionRepository().findAllByProvider('aws').map((connection) => {
-    try { return AwsEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)); } catch { return undefined; }
-  }).find((credentials): credentials is AwsEngineCredentials => credentials?.accountId === plan.accountId);
-  const applied = await applyAwsSetup(session, plan, { hasStoredKey: Boolean(stored) }).catch(roleReviewFailure);
-  if ('status' in applied) return applied;
-  const key = applied.key ?? (stored ? { accessKeyId: stored.accessKeyId, secretAccessKey: stored.secretAccessKey } : undefined);
-  if (!key) return { status: 'failed', message: 'Hypervibe could not create or find its AWS access key.' };
-  const scope = awsConnectionScope(project, repo);
-  const saved = await saveConnection('aws', { ...key, roleArn: applied.roleArn, accountId: plan.accountId, region: plan.region }, scope, { credentialsSource: 'aws-setup' });
-  if (!saved.success) return { status: 'failed', message: `AWS access was created, but Hypervibe could not save it on this computer (${saved.error}). Run setup again; it reuses what exists.` };
-  const verified = await verifyConnection('aws', scope);
+  const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
+  const snapshot = new ConnectionRepository().findAllByProvider('aws');
+  const applied = await applyAwsSetup(session, plan, { savedKeys: () => savedAccountKeys(project, repo, plan.accountId) });
+  const key = applied.key;
+  const saved = await saveConnection('aws', { ...key, roleArn: applied.roleArn, accountId: plan.accountId, region: plan.region }, scope ?? undefined,
+    { credentialsSource: 'aws-setup', expectedConnection: snapshot.find(row => row.scope === scope) ?? null });
+  if (!saved.success) return { status: 'failed', message: `Hypervibe could not save the deployment key on this computer. ${saved.error} Review the deployment user's keys in AWS before retrying.` };
+  const verified = await verifyConnection('aws', scope ?? undefined);
   if (verified.kind !== 'verified') return { status: 'failed', message: 'AWS access was created and saved, but the deploy role could not be used yet. Run setup again in a minute.' };
   // Every other project on this account moves to the account role, then the per-project roles go.
-  for (const connection of new ConnectionRepository().findAllByProvider('aws')) {
+  for (const connection of snapshot) {
     if (connection.scope === scope) continue;
     let credentials: AwsEngineCredentials;
     try { credentials = AwsEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)); } catch { continue; }
-    if (credentials.accountId !== plan.accountId || credentials.roleArn === applied.roleArn) continue;
-    const moved = await saveConnection('aws', { ...credentials, ...key, roleArn: applied.roleArn }, connection.scope ?? undefined, { credentialsSource: 'aws-setup' });
+    if (credentials.accountId !== plan.accountId) continue;
+    const replaceKey = applied.revoked?.includes(credentials.accessKeyId);
+    if (credentials.roleArn === applied.roleArn && !replaceKey) continue;
+    const moved = await saveConnection('aws', { ...credentials, ...(replaceKey && key), roleArn: applied.roleArn }, connection.scope ?? undefined,
+      { credentialsSource: 'aws-setup', expectedConnection: connection });
     if (!moved.success) return { status: 'failed', message: 'AWS access was updated, but another project\'s saved access could not be moved to it. Run setup again.' };
   }
   if (plan.retiringRoles.length) await retireProjectRoles(session, plan);
