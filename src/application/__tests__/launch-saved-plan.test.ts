@@ -60,7 +60,12 @@ function fixture(secrets: Record<string, unknown> = {}) {
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, secrets, environments: { staging: { hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
   new ProjectSpecRepository().insert(project.id, 1, spec);
   const commands = new CommandRegistry(); registerHvLaunchTools(commands, ctx);
-  vi.spyOn(infrastructure, 'engineGcpAdapter').mockResolvedValue(new CloudRunAdapter());
+  vi.spyOn(infrastructure, 'engineGcpAdapter').mockImplementation(async (_project, target) => {
+    const projectId = (typeof target === 'string' ? target : target?.gcpProjectId) ?? 'example-customer-preview';
+    const adapter = new CloudRunAdapter();
+    vi.spyOn(adapter, 'engineConnection').mockReturnValue({ projectId, credentials: '{}', runtimeServiceAccountEmail: `runtime@${projectId}.iam.gserviceaccount.com` });
+    return adapter;
+  });
   vi.spyOn(cloudPrepare, 'isCloudPreparedForRegion').mockReturnValue(true);
   const apply = vi.spyOn(infrastructure, 'applyInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'SAVED_APPLY_REACHED' });
   const plan = vi.spyOn(infrastructure, 'planInfrastructureEngine');
@@ -81,6 +86,8 @@ describe('launch exact saved-plan approval', () => {
   const repo = 'example/shop';
   function ciFixture(hosts: Record<string, string | null>) {
     const f = fixture();
+    const staging = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(staging.id, { provider: 'cloudrun', projectId: currentProject, environmentId: 'us-central1' });
     const app = { services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } };
     const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, gitRemoteUrl: 'https://github.com/example/shop.git',
       environments: Object.fromEntries(Object.entries(hosts).map(([name, id]) => [name, { ...app, hosting: { provider: 'cloudrun', ...(id && { gcpProjectId: id }) } }])),
@@ -96,22 +103,24 @@ describe('launch exact saved-plan approval', () => {
     const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
     return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
   }
-  it.each([true, false])('uses an exact repository connection for undeclared Google project IDs (verified default: %s)', async verified => {
+  it.each([true, false])('keeps a new branch out of the shared release account (verified default: %s)', async verified => {
     const f = ciFixture({ staging: currentProject, partner: currentProject, standard: null, storefront: otherProject });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'partner',
+      platformBindings: { provider: 'cloudrun', projectId: currentProject, environmentId: 'us-central1' } });
     if (verified) {
       const connection = f.ctx.repos.connections.create({ provider: 'cloudrun', scope: repo, credentialsEncrypted: f.ctx.secretStore.encryptObject({ projectId: currentProject, credentials: JSON.stringify({ project_id: currentProject }) }) });
       f.ctx.repos.connections.updateStatus(connection.id, 'verified');
     }
     const result = await f.launch();
     expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'needs_access' });
-    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(verified ? ['partner', 'staging', 'standard'] : ['partner', 'staging']);
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(['partner', 'staging']);
   });
   it('uses each implicit environment’s portable Google project instead of inheriting the selected project', async () => {
     const f = ciFixture({ staging: null, partner: null, storefront: null, undecided: null });
     for (const [name, project] of Object.entries({ partner: currentProject, storefront: otherProject })) {
       const env = f.ctx.repos.environments.create({ projectId: f.project.id, name });
       const region = 'us-central1';
-      f.ctx.repos.environments.updatePlatformBindings(env.id, { projectState: {
+      f.ctx.repos.environments.updatePlatformBindings(env.id, { provider: 'cloudrun', projectState: {
         version: 1, stage: 'active', project: f.project.id, environment: env.id, repository: repo,
         store: { provider: 'gcp', project, region, bucket: 'hv-state-' + canonicalJsonSha256([repo, f.project.name, project, region]).slice(0, 24) },
         partitions: [{ partition: 'environment', environmentId: env.id }],

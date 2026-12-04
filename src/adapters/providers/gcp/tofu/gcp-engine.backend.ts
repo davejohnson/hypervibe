@@ -126,6 +126,8 @@ export interface GcpCloudRunEngineInput {
   secrets?: Array<{ secretId: string; labels: Record<string, string> }>;
   retiredSecrets?: string[];
   gcpRuntimeSecretGrants?: 'per-secret';
+  isolatedRuntime?: true;
+  schedulerServiceAccountEmail?: string;
   /** Cloud SQL Postgres owned by the engine. Users and passwords stay with Hypervibe. */
   database?: GcpCloudSqlInput;
   /** A database this environment previously created that is no longer desired. */
@@ -616,7 +618,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
             uri: `https://workflowexecutions.googleapis.com/v1/\${google_workflows_workflow.${key}_waker.id}/executions`,
             body: Buffer.from('{}').toString('base64'),
             headers: { 'Content-Type': 'application/json' },
-            oauth_token: [{ service_account_email: service.runtimeServiceAccountEmail, scope: 'https://www.googleapis.com/auth/cloud-platform' }],
+            oauth_token: [{ service_account_email: input.schedulerServiceAccountEmail ?? service.runtimeServiceAccountEmail, scope: 'https://www.googleapis.com/auth/cloud-platform' }],
           }],
         };
         poolIam[`${key}_waker`] = {
@@ -673,6 +675,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   if (input.cache || input.retiredCache) resources['google_redis_instance.cache'] = cacheMapping;
   const topics: Record<string, unknown> = {};
   const subscriptions: Record<string, unknown> = {};
+  const topicIam: Record<string, unknown> = {};
+  const subscriptionIam: Record<string, unknown> = {};
   for (const queue of input.queues ?? []) {
     if (!/^[a-z][a-z0-9-]{0,60}$/.test(queue.name) || !/^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$/.test(queue.topicId)) throw new Error(`Queue ${queue.name} has an invalid name.`);
     if (!input.runtimeServiceAccountEmail) throw new Error('Queues require the runtime identity.');
@@ -683,8 +687,13 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       name: queue.topicId, project: input.projectId, topic: `\${google_pubsub_topic.${key}.id}`,
       ack_deadline_seconds: queue.ackDeadlineSeconds ?? 60, message_retention_duration: '604800s', labels,
     };
-    // Publish/subscribe access comes from the queue setup add-on's runtime grants. Per-queue
-    // bindings would require Pub/Sub admin for the deployment identity, which it does not get.
+    if (input.isolatedRuntime) {
+      const member = `serviceAccount:${input.runtimeServiceAccountEmail}`;
+      topicIam[`${key}_publisher`] = { project: input.projectId, topic: `\${google_pubsub_topic.${key}.name}`, role: 'roles/pubsub.publisher', member };
+      subscriptionIam[`${key}_subscriber`] = {
+        project: input.projectId, subscription: `\${google_pubsub_subscription.${key}.name}`, role: 'roles/pubsub.subscriber', member,
+      };
+    }
   }
   for (const name of [...(input.queues ?? []).map((queue) => queue.name), ...(input.retiredQueues ?? [])]) {
     const key = queueEngineKey(name);
@@ -882,7 +891,9 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       } : {},
       'cloudsql.tf.json': Object.keys(database.resource).length ? { resource: database.resource } : {},
       'memorystore.tf.json': Object.keys(redis).length ? { resource: { google_redis_instance: redis } } : {},
-      'pubsub.tf.json': Object.keys(topics).length ? { resource: { google_pubsub_topic: topics, google_pubsub_subscription: subscriptions } } : {},
+      'pubsub.tf.json': Object.keys(topics).length ? { resource: { google_pubsub_topic: topics, google_pubsub_subscription: subscriptions,
+        ...(input.isolatedRuntime && { google_pubsub_topic_iam_member: topicIam, google_pubsub_subscription_iam_member: subscriptionIam }),
+      } } : {},
       'storage.tf.json': Object.keys(buckets).length ? {
         resource: { google_storage_bucket: buckets, google_storage_bucket_iam_member: bucketIam },
       } : {},

@@ -13,6 +13,7 @@ import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
 import { applyGcpInfrastructureEngine, resolveEngineContext } from '../infrastructure-engine.js';
+import { gcpRuntimeEmail } from '../gcp-environment-runtime.js';
 import { launchEnvironment } from '../launch.js';
 
 let directory: string;
@@ -74,8 +75,21 @@ function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Recor
     read: () => ctx.repos.environments.findById(environment.id)!.platformBindings,
     retry: () => resolveEngineContext(ctx, project, specFor(staging), environment.name),
     bindElsewhere: () => ctx.repos.environments.updatePlatformBindings(environment.id, { provider: 'cloudrun', projectId: staging, region, environmentId: region }),
+    isolateRuntime: () => ctx.repos.environments.updatePlatformBindings(environment.id, { gcpRuntime: {
+      projectId: production, email: gcpRuntimeEmail(production, environment), onDemand: false, queues: false,
+    } }),
   };
 }
+
+it('rejects a saved plan that predates the environment’s separate runtime', async () => {
+  const f = fixture();
+  f.isolateRuntime();
+  const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply');
+  expect(await f.apply(['service:web'])).toMatchObject({
+    kind: 'blocked', reason: expect.stringContaining('runtime account changed'),
+  });
+  expect(apply).not.toHaveBeenCalled();
+});
 
 it('retains the reviewed project across interruption of the first provider write and blocks a retargeted retry', async () => {
   const f = fixture();

@@ -12,6 +12,8 @@ import { buildGcpObserverConfiguration, googleObserverBinding, observerKey } fro
 import { buildGcpPreparationConfiguration, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { BUDGET_APIS, environmentBudgetRole } from '../../../../domain/services/cloud-prepare.js';
+import { gcpRuntimeEmail, gcpRuntimeSetupConfiguration } from '../../../../application/gcp-environment-runtime.js';
+import { projectSpecSchema } from '../../../../domain/spec/spec.schema.js';
 import { OpenTofuEngine } from '../engine.js';
 import { ensureEngineBinary } from '../install.js';
 
@@ -60,6 +62,20 @@ describe('CI identity graphs with pinned provider binaries', () => {
       grantRoles: [environmentBudgetRole('demo-project')], deployServiceAccountEmail: 'deploy@demo-project.iam.gserviceaccount.com',
       runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
     expect(await engine.validate(gcpSetupBackend, setup)).toEqual({ ok: true });
+  }, 300_000);
+  it('validates a Cloud Run preview account and queue permissions in a shared project', async () => {
+    const projectId = 'demo-project';
+    const environment = { id: 'ENV1', projectId, name: 'preview', platformBindings: {}, createdAt: new Date(), updatedAt: new Date() };
+    const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { preview: {
+      hosting: { provider: 'cloudrun' }, services: { web: {} }, queues: { events: {} },
+    } } });
+    const setup = gcpRuntimeSetupConfiguration(projectId, environment, spec.environments.preview!, 'deploy@demo-project.iam.gserviceaccount.com');
+    expect(await engine.validate(gcpSetupBackend, setup)).toEqual({ ok: true });
+    const config = buildCloudRunConfiguration({ projectId, region: 'us-central1', environmentId: environment.id,
+      isolatedRuntime: true, runtimeServiceAccountEmail: gcpRuntimeEmail(projectId, environment),
+      services: [], queues: [{ name: 'events', topicId: 'preview-events' }],
+    });
+    expect(await engine.validate(gcpEngineBackend, config)).toEqual({ ok: true });
   }, 300_000);
   it('validates the Cloud Run dashboard, service and job alarms, read identity and exact-job access together', async () => {
     const key = observerKey('demo-project', ci.environmentName);

@@ -36,7 +36,7 @@ import { environmentDomains, routeEnvironment, engineEnvironmentProblems, isEngi
 import { secretTargetsService } from '../domain/services/secret-service-scope.js';
 import { buildDatabaseAliasEnvVars, databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { gcpReleaseServiceName } from '../domain/services/gcp-runtime-env.js';
-import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD } from './gcp-secret-scope.js';
+import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD, type GcpSecretScopeGate } from './gcp-secret-scope.js';
 import { recordAppliedWorkloads } from '../adapters/providers/gcp/secret-scope-state.js';
 import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js';
 import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.js';
@@ -60,6 +60,7 @@ import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
+import { gcpRuntimeBinding, gcpRuntimeSecretScopeBlocker, needsGcpRuntime } from './gcp-environment-runtime.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
 import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
@@ -262,6 +263,8 @@ export interface EngineContext {
   preparationProjectId?: string;
   region: string;
   runtimeServiceAccountEmail: string;
+  /** The base project account invokes scheduled Workflows for an isolated environment. */
+  schedulerServiceAccountEmail?: string;
   auth: EngineAuthentication;
   state: EngineStateIdentity;
 }
@@ -281,7 +284,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
   // Preserve portable operator access when no explicit project key was saved.
   if (project.id && project.name && (!connection || connection.status !== 'verified' || environmentProjectId && connection.scope === repository)) {
     const projectName = project.name;
-    const environments = selectedEnvironment ? [selectedEnvironment] : new EnvironmentRepository().findByProjectId(project.id);
+    const environments = selectedEnvironment?.platformBindings.projectState ? [selectedEnvironment] : new EnvironmentRepository().findByProjectId(project.id);
     const eligible = environments.flatMap(environment => {
       if (!environment.platformBindings.projectState) return [];
       const binding = projectStateBindingSchema.parse(environment.platformBindings.projectState);
@@ -377,6 +380,10 @@ export async function resolveEngineContext(
   if (!connection.runtimeServiceAccountEmail) {
     return { blocked: 'The GCP connection has no separate runtime identity. Re-run the GCP bootstrap so services never run as the deployment identity.' };
   }
+  if (needsGcpRuntime(ctx, project, spec, environmentName, connection.projectId, existing)) {
+    return { blocked: gcpRuntimeSecretScopeBlocker(spec, environmentName)
+      ?? `Run hv_launch to prepare the runtime account for ${environmentName} in Google project ${connection.projectId}.` };
+  }
   const environment = existing ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
   const bindings = environment.platformBindings as { provider?: string; projectId?: string; environmentId?: string; engine?: { kind?: string } };
   if (bindings.projectId && (bindings.projectId !== connection.projectId || bindings.environmentId !== region)) {
@@ -392,13 +399,15 @@ export async function resolveEngineContext(
   } catch (error) {
     return { blocked: error instanceof Error ? error.message : String(error) };
   }
+  const runtime = gcpRuntimeBinding(environment, connection.projectId);
   return {
     adapter,
     environment,
     gcpProjectId: connection.projectId,
     preparationProjectId: gcpPreparationProjectId(project, environmentProjectId, environmentSpec.hosting.gcpProjectId),
     region,
-    runtimeServiceAccountEmail: connection.runtimeServiceAccountEmail,
+    runtimeServiceAccountEmail: runtime?.email ?? connection.runtimeServiceAccountEmail,
+    ...(runtime && { schedulerServiceAccountEmail: connection.runtimeServiceAccountEmail }),
     auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'gcp', project: connection.projectId, region }, project.name, recordProjectStateLineage(ctx, environment.id)),
     state: gcpEnvironmentState(environment),
   };
@@ -420,6 +429,7 @@ export function gcpStorageSettings(storage: { versioning?: boolean; browserUploa
 }
 
 export function buildEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'runtimeServiceAccountEmail'> & {
+  schedulerServiceAccountEmail?: string;
   resourceNameFor: (service: string) => string;
   databaseWired?: boolean;
   cacheWired?: boolean;
@@ -496,7 +506,9 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
       budgetDisplayName: `Hypervibe ${spec.project} / ${environmentName}`.slice(0, 60).replace(/[$%]\{/g, '(') } : {}),
     projectId: context.gcpProjectId,
     region: context.region,
-    ...(environmentSpec.hosting.gcpRuntimeSecretGrants ? { gcpRuntimeSecretGrants: environmentSpec.hosting.gcpRuntimeSecretGrants } : {}),
+    ...(context.schedulerServiceAccountEmail ? {
+      gcpRuntimeSecretGrants: 'per-secret' as const, isolatedRuntime: true as const, schedulerServiceAccountEmail: context.schedulerServiceAccountEmail,
+    } : environmentSpec.hosting.gcpRuntimeSecretGrants ? { gcpRuntimeSecretGrants: environmentSpec.hosting.gcpRuntimeSecretGrants } : {}),
     services,
     ...(command && primary ? { releaseJob: {
       ...primary, logicalName: 'release', resourceName: context.resourceNameFor('release-command'), workload: 'worker' as const,
@@ -1244,7 +1256,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   // Secrets limited to named services: each named service needs its own verified identity, or nothing is planned.
-  const secretScope = await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const secretScopeBlocker = context.schedulerServiceAccountEmail && gcpRuntimeSecretScopeBlocker(spec, environmentName);
+  if (secretScopeBlocker) return { blocked: [secretScopeBlocker] };
+  const secretScope: GcpSecretScopeGate = context.schedulerServiceAccountEmail ? { active: false, identities: {}, warnings: [] }
+    : await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     accessToken: () => context.adapter.engineAccessToken(),
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
@@ -1302,13 +1317,15 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
       actions: [{ id: hostRestoreAction, type: 'create', verified: true, requiresConfirm: true, billable: true, resource: { kind: 'database', name: 'restore-rehearsal', provider: 'gcp' },
         reason, metadata: { operation: hostRestoreOperation, gcpProjectId: context.gcpProjectId } }], warnings: [],
-      engine: { planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region, hostRestoreRehearsal: review },
+      engine: { planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region, hostRestoreRehearsal: review,
+        ...(context.schedulerServiceAccountEmail && { runtimeAccount: context.runtimeServiceAccountEmail }) },
     });
   }
   const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>) => {
     const save = () => recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName,
       specRevision: params.specRevision, actions, warnings, ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
-      engine: { ...engine, ...(host && { databaseHost: host.receipt }) } });
+      engine: { ...engine, ...(host && { databaseHost: host.receipt }),
+        ...(context.schedulerServiceAccountEmail && { runtimeAccount: context.runtimeServiceAccountEmail }) } });
     // Use the same host that this plan locks, including a recorded host during removal.
     // Independent stages such as DNS save their own plans without the host lock.
     return host ? withProductionCheckout(ctx, 'hv_plan', { project: project.id, env: environmentName }, save, [host.receipt.identity.name]) : save();
@@ -2152,6 +2169,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
     teardown?: boolean; teardownResourceIds?: string[]; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
+    runtimeAccount?: string;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
     sharedDatabase?: unknown;
@@ -2171,6 +2189,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const reviewedDatabase = gcpDatabaseLocation(reviewed.gcpProjectId, reviewed);
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || reviewed.gcpProjectId !== context.gcpProjectId || reviewed.region !== context.region) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different environment, GCP project or region. Re-run hv_plan.' };
+  }
+  if (!reviewed.teardown && reviewed.runtimeAccount !== (context.schedulerServiceAccountEmail ? context.runtimeServiceAccountEmail : undefined)) {
+    return { kind: 'blocked', reason: 'The environment’s runtime account changed after review. Re-run hv_plan.' };
   }
   if (!reviewed.teardown && document.actions.some(action => action.type !== 'noop')) {
     const saved = context.environment.platformBindings.engine as EngineBinding | undefined;

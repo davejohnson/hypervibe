@@ -42,6 +42,7 @@ import { gcpCiReleaseScopes } from './gcp-ci-release-scope.js';
 import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
+import { gcpRuntimeBinding, gcpRuntimeSecretScopeBlocker, gcpSharedBranchBlocker, needsGcpRuntime, prepareGcpEnvironmentRuntime } from './gcp-environment-runtime.js';
 import { ensureGcpRuntimeObserver } from './gcp-runtime-observer.js';
 import { connectAzure } from './azure-connect.js';
 import { connectAws } from './aws-connect.js';
@@ -100,7 +101,7 @@ export type LaunchResult =
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: LaunchWorkflow };
 
-export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
+export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'gcp-runtime', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
 export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
 
@@ -422,7 +423,8 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     ?? gcpUnboundStateConflict(environment, targetProjectId);
   if (boundConflict) return { status: 'blocked', message: boundConflict };
   const bootstrapTarget = environmentProjectId ? { environment: params.environmentName, environmentProjectId } : {};
-  const adapter = await engineGcpAdapter(params.project, { ...environmentSpec.hosting, gcpProjectId: targetProjectId }, targetProjectId ? environment : undefined);
+  const targetHosting = { ...environmentSpec.hosting, gcpProjectId: targetProjectId };
+  let adapter = await engineGcpAdapter(params.project, targetHosting, targetProjectId ? environment : undefined);
   const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId,
     ...(adapter?.usesProjectOperator && { allowRepositoryDefault: false }),
   } : {};
@@ -469,6 +471,14 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
         confirmationHint: `Review the remaining setup. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
       } : {}),
     };
+    adapter = await engineGcpAdapter(params.project, targetHosting, targetProjectId ? environment : undefined);
+  }
+
+  const connection = adapter?.engineConnection();
+  const needsRuntime = connection && needsGcpRuntime(ctx, params.project, params.spec, params.environmentName, connection.projectId, environment);
+  if (connection && environmentSpec.deploy?.strategy === 'branch'
+    && (needsRuntime || (environment && gcpRuntimeBinding(environment, connection.projectId)))) {
+    return { status: 'blocked', message: gcpSharedBranchBlocker };
   }
 
   // A connected project can host several environments in different regions.
@@ -481,6 +491,22 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     if (!prepared.success) return { status: 'blocked', message: String(prepared.error ?? 'Regional Google Cloud setup failed.'), details: prepared };
     if (!confirm) return { status: 'needs_access', accessId: 'gcp-region',
       access: `Prepare build resources in ${region} using this saved OpenTofu plan. Shared resources in other regions are retained.`, grants: prepared };
+  }
+
+  if (connection && needsRuntime) {
+    const secretScopeBlocker = gcpRuntimeSecretScopeBlocker(params.spec, params.environmentName);
+    if (secretScopeBlocker) return { status: 'blocked', message: secretScopeBlocker };
+    const deploy = JSON.parse(connection.credentials).client_email as string | undefined;
+    if (!deploy?.endsWith(`@${connection.projectId}.iam.gserviceaccount.com`)) {
+      return { status: 'blocked', message: 'Google Cloud has no verified deployment account for setting up this environment’s runtime.' };
+    }
+    const accountEnvironment = environment ?? ctx.repos.environments.create({ projectId: params.project.id, name: params.environmentName });
+    const setup = await prepareGcpEnvironmentRuntime(ctx, params.project, accountEnvironment, environmentSpec, connection.projectId, deploy,
+      browserAccessPlan(params, 'gcp-runtime')?.gcpSetupPlanId);
+    if (!setup.success) return { status: 'blocked', message: setup.error ?? 'Google Cloud runtime setup failed.' };
+    if (!('ready' in setup)) return { status: 'needs_access', accessId: 'gcp-runtime',
+      access: `Give ${params.environmentName} its own Google Cloud account for running the app.`, grants: { ...setup },
+      confirmationHint: `After the user approves the Google access review in their browser, continue with browserAccess "gcp-runtime" and gcpSetupPlanId ${JSON.stringify(setup.planId)}.` };
   }
 
   const dnsAccess = await prepareLaunchDns(ctx, params, environmentSpec);
@@ -687,7 +713,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',
         access: `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
-        grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, context.runtimeServiceAccountEmail, releases),
+        grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, access.runtimeServiceAccountEmail, releases),
           gcpProjectId: context.gcpProjectId, planId: granted.planId, htmlPath: granted.htmlPath, actions: granted.actions },
       };
       ci = { repository, trust, provider: granted.provider, releaseIdentity: granted.releaseIdentity };

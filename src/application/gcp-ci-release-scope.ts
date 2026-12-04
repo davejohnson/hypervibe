@@ -4,8 +4,10 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { effectiveBranchCiAutoDeploy, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { GCP_PROJECT_ID_PATTERN, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
+import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import type { GcpCiReleaseScope } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { gcpUnboundStateConflict } from './infrastructure-engine.js';
+import { gcpRuntimeBinding, gcpSharedBranchBlocker, needsGcpRuntime } from './gcp-environment-runtime.js';
 import type { CommandContext } from './context.js';
 
 /** Match the engine's exact repository connection. A selected environment may instead use its own portable store. */
@@ -28,7 +30,8 @@ export function gcpCiReleaseScopes(ctx: CommandContext, project: Project, spec: 
     const member = ctx.repos.environments.findByProjectAndName(project.id, name);
     const bindings = member?.platformBindings;
     const ids = new Set<string>();
-    const requested = env.hosting.gcpProjectId ?? defaultId;
+    const requested = gcpEnvironmentProject(spec, name,
+      other => ctx.repos.environments.findByProjectAndName(project.id, other)?.platformBindings) ?? defaultId;
     if (requested) ids.add(requested);
     if (name === selected) ids.add(projectId);
     if (bindings?.provider && bindings.provider !== 'cloudrun') {
@@ -53,7 +56,12 @@ export function gcpCiReleaseScopes(ctx: CommandContext, project: Project, spec: 
       if (unknown) throw new Error(unknown);
     }
     if (ids.size > 1) throw new Error(`The Google project for ${name} conflicts with its recorded placement. Restore its existing project selection before updating release access.`);
-    releases.push({ environmentName: name, branch: env.deploy!.branch ?? 'main', autoDeploy: effectiveBranchCiAutoDeploy(env.deploy!.autoDeploy, env.production) });
+    if ((member && gcpRuntimeBinding(member, projectId)) || needsGcpRuntime(ctx, project, spec, name, projectId, member)) {
+      if (name === selected) throw new Error(gcpSharedBranchBlocker);
+      continue;
+    }
+    releases.push({ environmentName: name, branch: env.deploy!.branch ?? 'main',
+      autoDeploy: effectiveBranchCiAutoDeploy(env.deploy!.autoDeploy, env.production) });
   }
   return releases.sort((a, b) => a.environmentName.localeCompare(b.environmentName));
 }
