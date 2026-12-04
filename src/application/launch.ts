@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
@@ -577,10 +578,10 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
     if (env?.deploy?.strategy !== 'branch' && !monitorsEnvironment(env)) return undefined;
     try {
       const needsCollector = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
-      const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection);
-      if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector))) return undefined;
+      const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection, fetch, access.tokens);
+      if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector, access.tokens))) return undefined;
     }
-    catch { return { status: 'blocked', message: 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.' }; }
+    catch (error) { return { status: 'blocked', message: RejectedCloudCredential.reason(error, 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.') }; }
   }
   const approved = approvedAccess.has('azure-setup');
   if (approved && !params.azureSubscriptionId) return { status: 'blocked', message: 'Approving Azure setup needs the azureSubscriptionId it was shown for.' };

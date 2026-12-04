@@ -1,3 +1,4 @@
+import { googleTokenError } from './google-key-rejection.js';
 import { createCloudRunRegistryCredentialLifecycle } from './cloudrun-registry-credential.js';
 import { z } from 'zod';
 import type {
@@ -411,6 +412,7 @@ export class CloudRunAdapter implements
   private serviceAccountCreds: ServiceAccountCredentials | null = null;
   private accessToken: string | null = null;
   private tokenExpiry: Date | null = null;
+  private onCredentialRejected?: () => boolean;
   private operatorToken?: (scope: string) => Promise<{token: string; expiresAt: number}>;
 
   get usesProjectOperator(): boolean {
@@ -425,7 +427,8 @@ export class CloudRunAdapter implements
     await this.getAccessToken();
   }
 
-  async connect(credentials: unknown): Promise<void> {
+  async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    this.onCredentialRejected = onCredentialRejected;
     this.operatorToken = undefined;
     this.accessToken = null;
     this.tokenExpiry = null;
@@ -461,6 +464,7 @@ export class CloudRunAdapter implements
    * Site Verification, used to prove domain ownership as the deployment identity.
    */
   async siteVerificationAccessToken(): Promise<string> {
+    const onCredentialRejected = this.onCredentialRejected;
     if (this.operatorToken) return (await this.operatorToken('https://www.googleapis.com/auth/siteverification')).token;
     if (!this.serviceAccountCreds?.private_key) throw new Error('No service account credentials');
     const now = Math.floor(Date.now() / 1000);
@@ -477,7 +481,7 @@ export class CloudRunAdapter implements
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: jwt }),
     }, 4, true);
-    if (!response.ok) throw new Error(`Site Verification token exchange failed: HTTP ${response.status}`);
+    if (!response.ok) throw await googleTokenError(response, onCredentialRejected);
     return ((await response.json()) as { access_token: string }).access_token;
   }
 
@@ -2631,6 +2635,7 @@ export class CloudRunAdapter implements
   }
 
   private async getAccessToken(): Promise<string> {
+    const onCredentialRejected = this.onCredentialRejected;
     if (this.accessToken && this.tokenExpiry && new Date() < this.tokenExpiry) {
       return this.accessToken;
     }
@@ -2670,8 +2675,7 @@ export class CloudRunAdapter implements
     }, 4, true);
 
     if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Token exchange failed: ${response.status} ${text}`);
+      throw await googleTokenError(response, onCredentialRejected);
     }
 
     const data = (await response.json()) as { access_token: string; expires_in: number };
@@ -3213,9 +3217,9 @@ providerRegistry.register({
       },
     },
   },
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new CloudRunAdapter();
-    await adapter.connect(credentials);
+    await adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
   inspection: {

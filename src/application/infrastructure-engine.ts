@@ -301,7 +301,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
     throw new HvError('VALIDATION', 'The saved Cloud Run connection does not identify the selected Google project. Verify its deployment identity before continuing.');
   }
   const adapter = new CloudRunAdapter();
-  await adapter.connect(credentials);
+  await adapter.connect(credentials, connections.onCredentialRejected(connection));
   return adapter;
 }
 

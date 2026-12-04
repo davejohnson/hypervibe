@@ -24,6 +24,8 @@ Credential handoffs must bind the approved origin and exact destinations, reject
 
 Cached credential expiry does not prove continuing authorization. Reconnect must recover from remote revocation and consumed one-time exchanges; clear only the rejected grant on definite terminal responses, preserve it on uncertain transport failures, and validate revocation receipts before claiming success.
 
+When a cloud rejects the saved deployment key during use, mark that exact connection failed and tell the owner to reconnect. Bind the update to the saved row and encrypted credential used for that request, so a late response cannot invalidate a replacement. Permission errors, service outages, and rejected temporary tokens leave the saved connection status alone. This uses the normal request to the provider and adds no scheduled checks.
+
 ## DG-033
 
 Request externally owned credentials from the current plan's eligible input requirements, not every declared secret. Unknown live state is not proof of absence. Keep invitation approval, private one-time import, and apply approval separate. Persist reviewed intent before sending; reconcile uncertain outcomes against exact historical evidence even after expiry or source changes, never against a pre-existing lookalike. A lost consuming response requires local encrypted recovery or a separately confirmed new invitation, never a second retrieval.

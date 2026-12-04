@@ -67,7 +67,7 @@ it('encrypts the operator access alongside the app connection and retains it acr
   stale.mockRestore();
 });
 
-it.each(['revoked', 'unavailable', 'disabled application', 'wrong group response', 'same target', 'full setup', 'different repository',
+it.each(['revoked', 'revoked without project state', 'unavailable', 'disabled application', 'wrong group response', 'same target', 'full setup', 'different repository',
   'different principal', 'different client', 'different tenant', 'different subscription', 'different group'] as const)(
   'checks the existing workload password before enrolling state access (%s)', async scenario => {
     const scope = scenario === 'different repository' ? 'example/other' : 'example/site';
@@ -81,11 +81,12 @@ it.each(['revoked', 'unavailable', 'disabled application', 'wrong group response
       deployPrincipalId: scenario === 'different principal' ? operator.principalId : deployPrincipalId,
       clientSecret: releaseSecret, clientSecretExpiresAt: operator.clientSecretExpiresAt };
     const [recorded] = repo.upsertVerifiedBatch([{ provider: 'azure', scope, credentialsEncrypted: getSecretStore().encryptObject(existing) }]);
+    if (scenario === 'revoked without project state') repo.updateStatus(recorded!.id, 'failed');
     vi.spyOn(signIn, 'signInToAzure').mockResolvedValue({ status: 'signed_in', session: { tenantId, username: 'human' } } as never);
     vi.spyOn(cloud, 'listAzureSubscriptions').mockResolvedValue({ subscriptions: [{ subscriptionId, tenantId, displayName: 'example' }], unreachable: [] });
     vi.spyOn(cloud, 'planAzureSetup').mockResolvedValue({ tenantId, subscriptionId, subscriptionName: 'example', location: 'westus2', resourceGroup, repository: 'example/site',
       signedInAs: 'human', appName: 'deploy', vaultName: 'vault', environments: ['production'], changes: [], ready: false,
-      stateOperator: { group: operator.resourceGroup, appName: 'operator', groupExists: true, missingRoles: [] },
+      ...(scenario !== 'revoked without project state' && { stateOperator: { group: operator.resourceGroup, appName: 'operator', groupExists: true, missingRoles: [] } }),
       ...(scenario === 'full setup' ? { workloadIdentity: { clientId, principalId: deployPrincipalId } } :
         { operatorEnrollment: { clientId, principalId: deployPrincipalId, objectId: tenantId } }) });
     const apply = vi.spyOn(cloud, 'applyAzureSetup').mockImplementation(async (_, plan, options) => ({
@@ -98,7 +99,7 @@ it.each(['revoked', 'unavailable', 'disabled application', 'wrong group response
         (scenario === 'wrong group response' ? 'hv-other' : resourceGroup) });
       const password = new URLSearchParams(String(init?.body)).get('client_secret')!;
       requests.push(password);
-      if (password === releaseSecret && scenario === 'revoked') return Response.json({ error: 'invalid_client', error_codes: [7000215] }, { status: 401 });
+      if (password === releaseSecret && scenario.startsWith('revoked')) return Response.json({ error: 'invalid_client', error_codes: [7000215] }, { status: 401 });
       if (password === releaseSecret && scenario === 'unavailable') return Response.json({ error: 'temporarily_unavailable' }, { status: 503 });
       if (password === releaseSecret && scenario === 'disabled application') return Response.json({ error: 'invalid_client', error_codes: [7000112] }, { status: 401 });
       return Response.json({ access_token: 'test-token' });
