@@ -96,7 +96,7 @@ export interface DnsPlanInput {
   ctx: CommandContext; project: Project; environment: Environment; environmentSpec: EnvironmentSpec;
   owner: string; domain: string; records: DesiredDnsRecord[]; remove?: boolean; retainExistingTypes?: DnsRecordType[];
   /** Import exact existing records without authorizing a provider mutation. */
-  adoptOnly?: { mode: 'plan' | 'verify'; providerDomainId: string };
+  adoptOnly?: { mode: 'plan' | 'verify'; providerDomainId: string; retainedAliasId?: string };
 }
 export interface DnsPreparedPlan { actions: PlanAction[]; descriptor?: DnsPlanDescriptor; ready: boolean; blocked?: string[]; suggestedDns?: DnsSpec }
 export interface DnsEngineDependencies {
@@ -600,6 +600,13 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const overlap = otherOwnership(input.ctx, current, input.owner, identity, [...records, ...retired]);
     if (overlap) return blocked(overlap);
     if (input.adoptOnly) {
+      if (input.adoptOnly.retainedAliasId) {
+        const aliases = records.filter(record => record.name === input.domain && record.type === 'CNAME');
+        const native = aliases[0]?.authority;
+        const selected = input.adoptOnly.retainedAliasId;
+        if (identity.provider !== 'cloudflare' || aliases.length !== 1 || !native || native.kind === 'absent' || aliases[0]!.proxied !== false
+          || native.nativeId !== selected && native.nativeId !== identity.zoneId + '/' + selected) return blocked('The exact DNS-only Cloudflare record selected for the Google alias changed. Preserve its current owner.');
+      }
       if (retired.length || records.some(record => record.authority.kind === 'absent'
         || record.authority.kind === 'adopt' && ownerOf(record.key) !== input.owner)) {
         return blocked('Domain adoption requires every traffic record to exist and match its selected native ID. It cannot create or retire records.');
@@ -656,7 +663,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       }));
       if (action.type === 'replace' || action.type === 'create' && observedExisting) return blocked('The DNS plan would recreate an observed resource. Restore its ownership state or review an explicit import; recreation is not a recovery shortcut.');
     }
-    const reconcile = Boolean(saved && planned.actions.every(action => action.type === 'noop') && (hash(owners) !== previousOwnersFingerprint || saved.attempt || recoverTrafficReceipt));
+    const reconcile = Boolean(saved && planned.actions.every(action => action.type === 'noop') && (hash(owners) !== previousOwnersFingerprint || saved.attempt || recoverTrafficReceipt && !input.adoptOnly?.retainedAliasId));
     const payload: DnsPayload = { configuration, records, retired, owners, managed: previous, readOnlyReconciliation: reconcile, zoneNativeId: zone.value.providerNativeId,
       ...(input.adoptOnly && { trafficOnlyDomainId: input.adoptOnly.providerDomainId }),
       trafficBefore, observations: [...snapshots.values()].map(entry => entry.snapshot), bindingFingerprint: hash(saved ?? null) };

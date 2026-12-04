@@ -332,6 +332,11 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
   } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
   const checkSource = async () => {
+    if (source.kind === 'gcp-domain' && source.retainedAlias) {
+      const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
+      const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
+      if (!verification.ready) throw new Error(verification.reason ?? 'The Google alias changed since review.');
+    }
     if (source.kind === 'cloud-domain') {
       const { cloudEngineFor } = await import('./cloud-engines.js');
       const { verifyCloudDomainDns } = await import('./cloud-domain.js');

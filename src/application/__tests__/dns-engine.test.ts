@@ -242,6 +242,32 @@ describe('DNS shared application authority', () => {
     const resource = (f.plan.mock.lastCall![0].configuration.files['dns.tf.json'] as { resource: { cloudflare_dns_record: Record<string, unknown> } }).resource.cloudflare_dns_record;
     expect(Object.values(resource)).toEqual(expect.arrayContaining([expect.objectContaining({ name: proof.name, proxied: false }), expect.objectContaining({ name, proxied: true })]));
   });
+  it('preserves the exact adopted Google CNAME and TTL and refuses provider changes in the saved import', async () => {
+    const f = fixture('cloudflare');
+    f.actionType('update'); // The engine maps a no-op import to a reviewed ownership action.
+    const alias = 'ghs.googlehosted.com';
+    const nativeId = cfZoneId + '/' + cfRecordId;
+    const record = { key: 'gcp_domain_cname', name, type: 'CNAME' as const, purpose: 'traffic' as const, values: [alias], ttl: 300, proxied: false };
+    const live = { nativeId, name, type: 'CNAME' as const, values: [alias], ttl: 1, proxied: false };
+    f.observations.set(name + '|CNAME', { status: 'present', value: [live] });
+    f.spec.dns!.adoptRecords = [{ id: cfRecordId, name, type: 'CNAME', values: [alias] }];
+    const prepare = (id: string) => prepareDnsEnginePlan({ ctx: f.ctx, project: f.project, environment: f.fresh(), environmentSpec: f.spec,
+      owner: 'gcp-domain', domain: name, records: [record], adoptOnly: { mode: 'plan', providerDomainId: 'mapping-uid', retainedAliasId: id } }, f.deps);
+    expect((await prepare('different-record')).blocked?.join(' ')).toContain('changed');
+    expect(f.plan).not.toHaveBeenCalled();
+    const prepared = await prepare(cfRecordId);
+    expect(prepared.blocked).toBeUndefined();
+    const checked = f.plan.mock.lastCall![0] as Parameters<OpenTofuEngine['plan']>[0];
+    const address = Object.keys(checked.configuration.resources)[0]!;
+    const imported = { importing: { id: nativeId }, actions: ['no-op'] };
+    expect(checked.verifyPlannedChanges!({ resource_changes: [{ address, mode: 'managed', change: imported }] })).toBe(true);
+    expect(checked.verifyPlannedChanges!({ resource_changes: [{ address, mode: 'managed', change: { ...imported, actions: ['update'] } }] })).toBe(false);
+    expect(JSON.stringify(checked.configuration.files)).toContain('"ttl":1');
+    f.observations.set(name + '|CNAME', { status: 'present', value: [{ ...live, proxied: true }] });
+    expect((await prepare(cfRecordId)).blocked).toBeDefined();
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+
   it('keeps ACM validation DNS-only when the Cloudflare traffic policy enables its proxy', async () => {
     const f = fixture('cloudflare');
     f.spec.hosting.provider = 'ecs'; f.spec.dns!.policy = { proxy: 'on' };
