@@ -322,7 +322,9 @@ observer command before enrolling an application.
 
 ## Diagnose, inspect, and adopt
 
-Before retiring a Railway source after a Google Cloud move, use `hv_migrate retirementStatus=true` with the project, source and target names. Report remaining source dependencies and checks the owner needs to resolve.
+Before retiring a Railway source after a Google Cloud move, use `hv_migrate retirementStatus=true` with the project, source and target names. For each finding, identify which removal it affects and which service or data the owner wants to preserve. Carry accepted losses into the removal review. Skip optional checks that only prove a discarded feature still works. A required tool check still governs its operation. Continue independent approved removals.
+
+If the requested deletion is unsupported and the owner chooses to do it by hand, give them the exact provider resource link, the button to use and what it deletes. Check the scope first, especially when a project contains several environments. Report completion after there is evidence of deletion.
 
 Use `hv_status`, `hv_health`, `hv_logs`, `hv_ci_status`, or the appropriate current
 read-only capability for the user's question. Preserve known public URLs and
