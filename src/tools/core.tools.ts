@@ -637,10 +637,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const retained = project ? ctx.repos.environments.findByProjectId(project.id)
           : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
             .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
-        recordGcpProjectDefaults(candidateSpec, new Set([...Object.keys(existingEnvironments), ...retained.map(env => env.name)]));
+        const bindings = Object.fromEntries(retained.map(env => [env.name, env.platformBindings]));
+        recordGcpProjectDefaults(candidateSpec, new Set([...Object.keys(existingEnvironments), ...Object.keys(bindings)]), name => bindings[name]);
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
-          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
-            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])));
+          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec, bindings);
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };

@@ -101,6 +101,11 @@ export function getCloudPreparation(
   };
 }
 
+/** An existing repository preparation still covers the exact project it recorded. */
+export function gcpPreparationProjectId(project: Pick<Project, 'policies'>, selected?: string, declared?: string) {
+  return declared ?? (getCloudPreparation(project, 'cloudrun')?.gcpProjectId === selected ? undefined : selected);
+}
+
 export const CLOUD_RUN_RUNTIME_BASE_ROLES = [
   'roles/cloudsql.client',
   'roles/secretmanager.secretAccessor',

@@ -219,6 +219,22 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('takes the default Google project from the live environment binding when the spec is unpinned', async () => {
+    const t = await makeClient();
+    try {
+      const name = 'existing-google-site';
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'cloudrun' });
+      const environment = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+      new SpecStore().replace(project, { version: 1, project: name, primaryEnvironment: 'site', environments: { site: environment } });
+      new EnvironmentRepository().create({ projectId: project.id, name: 'site',
+        platformBindings: { provider: 'cloudrun', projectId: 'customer-established-site', environmentId: 'us-central1' } });
+      expect((await t.call('hv_spec', { project: name, spec: { environments: { preview: environment } } })).ok).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec.environments;
+      expect(saved.preview.hosting.gcpProjectId).toBe('customer-established-site');
+      expect(saved.site.hosting.gcpProjectId).toBeUndefined();
+    } finally { await t.close(); }
+  });
+
   it('puts new Google environments in the app project and preserves explicit and existing placements', async () => {
     const t = await makeClient();
     const project = 'shared-site';

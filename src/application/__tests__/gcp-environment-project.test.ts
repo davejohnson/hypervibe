@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -13,6 +14,8 @@ import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import * as prepare from '../../domain/services/cloud-prepare.execute.js';
 import * as bootstrap from '../../domain/services/gcp-bootstrap.service.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
 import { engineGcpAdapter, resolveEngineContext } from '../infrastructure-engine.js';
 import { launchEnvironment } from '../launch.js';
@@ -42,11 +45,11 @@ afterEach(() => {
 });
 
 function connect(scope: string, projectId: string, credentials = JSON.stringify({
-  type: 'service_account', project_id: projectId, client_email: `deployer@${projectId}.iam.gserviceaccount.com`,
-})) {
+  type: 'service_account', project_id: projectId, client_email: `deployer@${projectId}.iam.gserviceaccount.com`, private_key: 'synthetic-key',
+}), runtimeServiceAccountEmail?: string) {
   const ctx = createCommandContext();
   const row = ctx.repos.connections.upsert({ provider: 'cloudrun', scope,
-    credentialsEncrypted: ctx.secretStore.encryptObject({ projectId, credentials }) });
+    credentialsEncrypted: ctx.secretStore.encryptObject({ projectId, credentials, runtimeServiceAccountEmail }) });
   ctx.repos.connections.updateStatus(row.id, 'verified');
 }
 
@@ -60,6 +63,35 @@ it('only accepts a valid project ID on Google Cloud hosting', () => {
   expect(projectSpecSchema.safeParse(specFor()).success).toBe(true);
   expect(projectSpecSchema.safeParse(specFor('railway')).success).toBe(false);
   expect(projectSpecSchema.safeParse(specFor('cloudrun', 'example/app')).success).toBe(false);
+});
+
+it.each([true, false])('selects the live Google project for a checkout-defined preview (pinned: %s)', async pinned => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const runtime = (projectId: string) => 'runner@' + projectId + '.iam.gserviceaccount.com';
+  connect(repository, staging, undefined, runtime(staging));
+  connect(repository + '#gcp:' + production, production, undefined, runtime(production));
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const edit = { version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl, primaryEnvironment: 'site', environments: {
+    site: { ...cloud, hosting: pinned ? pinnedHosting : cloud.hosting }, rehearsal: cloud,
+  } };
+  const checkout = path.join(directory, 'checkout');
+  mkdirSync(path.join(checkout, '.hypervibe'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: checkout });
+  execFileSync('git', ['remote', 'add', 'origin', projectInput.gitRemoteUrl], { cwd: checkout });
+  writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify(edit));
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  const saved = await runWithWorkspaceDirectories([checkout], async () => new SpecStore().get(project));
+  expect(saved?.source.kind).toBe('repo');
+  const spec = saved!.spec;
+  const context = await resolveEngineContext(ctx, project, spec, 'rehearsal');
+  expect(context).toMatchObject({ gcpProjectId: production });
+  if ('blocked' in context) throw new Error(context.blocked);
+  ctx.repos.environments.updatePlatformBindings(context.environment.id, { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' });
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({ gcpProjectId: production });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('isolates the default and dedicated connections and checks their native target', async () => {

@@ -1,18 +1,27 @@
 import { createHash } from 'node:crypto';
+import { recordedGcpProjectId } from '../services/gcp-environment-target.js';
 import { primaryEnvironment } from './environment-purpose.js';
 import type { ProjectSpec } from './spec.schema.js';
 
-/** Keep the repository connection as the default unless the app uses one explicit Google project. */
-export function recordGcpProjectDefaults(spec: ProjectSpec, existing: ReadonlySet<string>) {
-  const environments = Object.entries(spec.environments).filter(([, env]) => env.hosting.provider === 'cloudrun');
-  const primaryName = primaryEnvironment(spec);
-  const primary = environments.find(([name]) => name === primaryName);
-  const configured = environments.filter(([name, env]) => existing.has(name) || env.hosting.gcpProjectId);
-  const projects = new Set(configured.map(([, env]) => env.hosting.gcpProjectId));
-  const projectId = primary ? primary[1].hosting.gcpProjectId : projects.size === 1 ? configured[0]?.[1].hosting.gcpProjectId : undefined;
-  if (!projectId) return;
-  for (const [name, env] of environments) {
-    if (!existing.has(name) && !env.database?.hostEnvironment) env.hosting.gcpProjectId ??= projectId;
+type EnvironmentBindings = (name: string) => Record<string, unknown> | undefined;
+
+/** Reuse a known project without moving a bound environment. */
+export function gcpEnvironmentProject(spec: ProjectSpec, name: string, bindings: EnvironmentBindings): string | undefined {
+  const selected = spec.environments[name];
+  if (selected?.hosting.provider !== 'cloudrun') return;
+  if (selected.hosting.gcpProjectId || selected.database?.hostEnvironment) return selected.hosting.gcpProjectId;
+  const primary = primaryEnvironment(spec);
+  if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return;
+  const projectId = recordedGcpProjectId(bindings(primary)) ?? spec.environments[primary].hosting.gcpProjectId;
+  const existingProject = recordedGcpProjectId(bindings(name));
+  if (!existingProject || existingProject === projectId) return projectId;
+}
+
+export function recordGcpProjectDefaults(spec: ProjectSpec, existing: ReadonlySet<string>, bindings: EnvironmentBindings) {
+  for (const [name, { hosting }] of Object.entries(spec.environments)) {
+    if (existing.has(name) || hosting.provider !== 'cloudrun' || hosting.gcpProjectId) continue;
+    const inherited = gcpEnvironmentProject(spec, name, bindings);
+    if (inherited) hosting.gcpProjectId = inherited;
   }
 }
 

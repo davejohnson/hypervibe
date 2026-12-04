@@ -59,6 +59,7 @@ import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevoca
 import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
+import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
 import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
@@ -73,7 +74,7 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { gcpPreparationProjectId, isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
@@ -257,6 +258,8 @@ export interface EngineContext {
   adapter: CloudRunAdapter;
   environment: Environment;
   gcpProjectId: string;
+  /** Project ID for scoped setup state, absent when using the existing repository setup. */
+  preparationProjectId?: string;
   region: string;
   runtimeServiceAccountEmail: string;
   auth: EngineAuthentication;
@@ -348,7 +351,8 @@ export async function resolveEngineContext(
   environmentName: string
 ): Promise<EngineContext | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName]!;
-  const environmentProjectId = environmentSpec.hosting.gcpProjectId;
+  const environmentProjectId = gcpEnvironmentProject(spec, environmentName,
+    name => ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings);
   const region = environmentSpec.hosting.region ?? DEFAULT_REGION;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   if (environmentProjectId) {
@@ -357,7 +361,7 @@ export async function resolveEngineContext(
     if (conflict) return { blocked: conflict };
   }
   let adapter;
-  try { adapter = await engineGcpAdapter(project, environmentSpec.hosting, existing); }
+  try { adapter = await engineGcpAdapter(project, { ...environmentSpec.hosting, gcpProjectId: environmentProjectId }, existing); }
   catch (error) { return { blocked: error instanceof Error ? error.message : 'Google project sign-in could not be verified.' }; }
   if (!adapter) {
     if (environmentProjectId) return { blocked: `Run hv_launch for ${environmentName} to connect its selected Google Cloud project ${environmentProjectId}.` };
@@ -392,6 +396,7 @@ export async function resolveEngineContext(
     adapter,
     environment,
     gcpProjectId: connection.projectId,
+    preparationProjectId: gcpPreparationProjectId(project, environmentProjectId, environmentSpec.hosting.gcpProjectId),
     region,
     runtimeServiceAccountEmail: connection.runtimeServiceAccountEmail,
     auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'gcp', project: connection.projectId, region }, project.name, recordProjectStateLineage(ctx, environment.id)),
@@ -1215,7 +1220,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: [`dataMigration copies the database of ${copySource.name}, which is on the app's shared database server. That is not available yet.`] };
   }
   const preparation = ctx.repos.projects.findById(project.id) ?? project;
-  const environmentProjectId = environmentSpec!.hosting.gcpProjectId;
+  const environmentProjectId = context.preparationProjectId;
   if (environmentSpec!.spendWarning && !isCloudPreparedForBudgets(preparation, environmentProjectId)) {
     return { blocked: ['Review Google project billing warning access with hv_launch, or hv_connections provider="cloudrun" action="prepare" budgetAccess=true.'] };
   }
@@ -2261,7 +2266,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     const access = await checkHmacCreateAccess(token, context.gcpProjectId);
     if (access.state !== 'granted') return { kind: 'blocked', reason: access.state === 'missing' ? storageS3AccessMessage(access.message, environmentName) : access.message };
   }
-  const claimTarget = () => claimGcpApplyTarget(ctx, context, params.spec.environments[environmentName]?.hosting.gcpProjectId);
+  const claimTarget = () => claimGcpApplyTarget(ctx, context, context.preparationProjectId);
   const applyToTarget = (change: () => Promise<ActionResult> | ActionResult): Promise<ActionResult> | ActionResult => {
     const conflict = claimTarget();
     return conflict ? { success: false, status: 'blocked', message: conflict } : change();
@@ -2464,7 +2469,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];
       const stop = (reason: string) => ({ outcomes: Object.fromEntries(addresses.map(address => [address, 'not_started' as const])), diagnostics: [reason] });
       if (reviewed.imageRepository && segment.id === `opentofu:${reviewed.imageRepository.planId}`) {
-        if (JSON.stringify(reviewed.imageRepository.state) !== JSON.stringify(imageRepositoryState(params.project.id, context.region, params.spec.environments[environmentName]?.hosting.gcpProjectId))) {
+        if (JSON.stringify(reviewed.imageRepository.state) !== JSON.stringify(imageRepositoryState(params.project.id, context.region, context.preparationProjectId))) {
           return stop('The reviewed image repository targets a different Google Cloud project or region. Re-run hv_plan.');
         }
         const conflict = claimTarget();
