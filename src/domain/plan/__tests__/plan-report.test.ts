@@ -11,6 +11,16 @@ const action = { type: 'update', id: 'service:web', resource: { name: 'web', kin
 };
 
 describe('browser review projection', () => {
+  it('includes well-formed public hostnames in reviews and omits private or ambiguous destinations', () => {
+    const review = (siteHostname: string) => makePlanReport({ ...context, actions: [], siteHostname });
+    expect(review('SHOP.Example.com.').siteHostname).toBe('shop.example.com');
+    for (const value of ['bad.example.com/private', 'private-value@host.example.com', 'javascript:alert(1)',
+      'https://example.com', 'example.com:443', '*.example.com', '127.0.0.1', '127.1', '0177.0.0.1',
+      'localhost', 'site.localhost', 'site.internal', 'router.home.arpa']) {
+      expect(review(value), value).not.toHaveProperty('siteHostname');
+    }
+  });
+
   it('titles a saved plan in everyday words, never with an internal scope name', () => {
     expect(planReviewTitle('full')).toBe('Deployment plan');
     expect(planReviewTitle('managed-ci-bindings')).toBe('Hosting setup, first step');

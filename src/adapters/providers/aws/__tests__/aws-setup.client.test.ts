@@ -1,5 +1,8 @@
-import { GetPolicyCommand, GetPolicyVersionCommand, GetRoleCommand, GetUserCommand, IAMClient, ListAttachedRolePoliciesCommand, ListRolesCommand, NoSuchEntityException } from '@aws-sdk/client-iam';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GetPolicyCommand, GetPolicyVersionCommand, GetRoleCommand, GetUserCommand, IAMClient, ListAttachedRolePoliciesCommand, ListRolePoliciesCommand, ListRolesCommand, NoSuchEntityException } from '@aws-sdk/client-iam';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { awsConnectionScope, chooseAwsRegion, connectAws } from '../../../../application/aws-connect.js';
 import { ACCOUNT_DEPLOY_ROLE, appBoundaryDocument, awsAccessCurrent, BOUNDARY, deployPolicyDocument, planAwsSetup, trustedGitHubOwners, WEB_INFRASTRUCTURE_POLICY } from '../aws-setup.client.js';
 
@@ -106,9 +109,11 @@ describe('saved AWS access', () => {
       }
       if (command instanceof GetRoleCommand) {
         const trust = command.input.RoleName === ACCOUNT_DEPLOY_ROLE ? deployTrust : webTrust;
-        return { Role: { AssumeRolePolicyDocument: encodeURIComponent(JSON.stringify(trust)) } };
+        return { Role: { RoleName: command.input.RoleName, Path: '/hypervibe/', Arn: `arn:aws:iam::${account}:role/hypervibe/${command.input.RoleName}`,
+          RoleId: 'AROAEXAMPLEROLE', Tags: [{ Key: 'managed-by', Value: 'hypervibe' }], AssumeRolePolicyDocument: encodeURIComponent(JSON.stringify(trust)) } };
       }
       if (command instanceof ListAttachedRolePoliciesCommand) return { AttachedPolicies: [{ PolicyArn: WEB_INFRASTRUCTURE_POLICY }] };
+      if (command instanceof ListRolePoliciesCommand) return { PolicyNames: [] };
       if (command instanceof ListRolesCommand) return { Roles: [] };
       if (command instanceof GetUserCommand) return { User: {} };
       throw new Error('Unexpected IAM request');
@@ -127,14 +132,20 @@ describe('saved AWS access', () => {
     expect(await awsAccessCurrent(session, account)).toBe('outdated');
     deployPrincipal.AWS = 'arn:aws:iam::000000000000:root';
     webPrincipal.Service = 'lambda.amazonaws.com';
+    await expect(plan()).rejects.toThrow(/trust policy differs/);
+    webPrincipal.Service = 'ecs.amazonaws.com';
     const changed = (await plan()).changes;
-    for (const id of ['boundary', 'deploy-role', 'web-infrastructure-role']) {
+    for (const id of ['boundary', 'deploy-role']) {
       expect(changed.find(change => change.id === id)?.state).toBe('update');
     }
     expect(changed.find(change => change.id === 'deploy-policy')?.state).toBe('ok');
+    expect(changed.find(change => change.id === 'web-infrastructure-role')?.state).toBe('ok');
   });
 
   it.each([true, false])('shows existing resource authority in both connection approvals even when the policy is already current (custom HTTPS %s)', async customDomains => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'hv-aws-setup-'));
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    onTestFinished(() => { vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }); });
     const login = await import('../../../../application/aws-sign-in.js');
     const store = await import('../../../secrets/secret-store.js');
     const { ConnectionRepository } = await import('../../../db/repositories/connection.repository.js');
@@ -155,7 +166,7 @@ describe('saved AWS access', () => {
       page = [review?.leadHtml, ...(review?.items ?? [])].join(' ');
       return { status: 'signed_in', session };
     });
-    const result = await connectAws({ project: { name: 'demo' } as never });
+    const result = await connectAws({ project: { id: 'demo', name: 'demo' } as never });
     expect(result.status).toBe('needs_approval');
     if (result.status !== 'needs_approval') throw new Error('Missing connection review');
     for (const approval of [page, result.message]) {

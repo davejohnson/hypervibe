@@ -1,3 +1,5 @@
+import { CI_ROLLBACK_NOTE } from '../domain/plan/plan-notes.js';
+import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
 import { planIdMeta, transferAccessCheckScope, transferFileAccessCheckScope, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
@@ -5,10 +7,12 @@ import { actionTitle, buildReportMap, humanize, isNamedResource, isSecretReadPer
 import { planReportBrowser } from './plan-report-browser.js';
 import { cloudFacts } from './plan-report-links.js';
 import { groupPlanNotices } from './plan-report-notices.js';
+import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
+import { planCloudMark } from './plan-cloud-marks.js';
 import { needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
-import { describePlanAction, routinePlanActions, isQueueDisconnect } from './plan-action-copy.js';
+import { describePlanAction, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
 type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
 /** The verb on each action. */
@@ -89,7 +93,7 @@ function mapSection(map: ReturnType<typeof buildReportMap>, accessCheck: boolean
     <svg class="map-wires" aria-hidden="true"><defs><marker id="arrow" markerWidth="5" markerHeight="5" refX="5" refY="2.5" orient="auto"><path d="M0 0L5 2.5L0 5" fill="#728b97"/></marker></defs>
     ${map.edges.map(edge => `<path class="map-wire" marker-end="url(#arrow)" data-from="${edge.from}" data-to="${edge.to}"/>`).join('')}</svg>
     <div class="map-grid">${zones}</div></div>
-    <p class="map-note">${map.edges.length ? 'Arrows point from a prerequisite to a group that depends on it.' : 'The plan records no dependencies between these groups.'}</p></div></section>`;
+    ${map.edges.length ? '<p class="map-note">Arrows point from a prerequisite to a group that depends on it.</p>' : ''}</div></section>`;
 }
 
 const listed = (parts: string[]) => parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
@@ -151,6 +155,10 @@ const kinds: Record<string, string> = {
   ios: 'App Store settings', maintenance: 'maintenance steps', messaging: 'messaging settings',
 };
 const manyOf = (kind: string) => Object.hasOwn(kinds, kind) ? kinds[kind]! : humanize(kind).toLowerCase() + ' changes';
+function targetProvider(report: PlanReport): string | undefined {
+  const provider = report.hostingProvider ?? report.cloudTarget?.provider;
+  return provider === 'cloudrun' ? 'gcp' : provider;
+}
 /** Beside the approve button an action is told in brief. Its cost has its own place, and a sentence saying there is no more to say stays in its details. */
 export const inBrief = (effect: string | undefined, cost = false) => (effect ?? '')
   .replace(cost ? /$^/ : /\s?This can incur charges\./, '')
@@ -168,7 +176,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   }
   if (single) {
     const effect = inBrief(single.effect, true);
-    return (effect ? `<p class="single-effect">${escape(effect)}</p>` : '') + flags;
+    return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planText(report, effect)}</p>` : '') + flags;
   }
   const lightTone = lightToneFor(report);
   const others = pending.filter(action => !action.repositoryFiles?.length);
@@ -179,7 +187,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   for (const action of sorted) {
     if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified) continue;
     // Only changes that would be told in the same words are told together.
-    const told = describePlanAction(action, lightTone, report.setupPurpose);
+    const told = describePlanAction(action, lightTone, report);
     const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
     alike.set(key, [...(alike.get(key) ?? []), action]);
   }
@@ -187,34 +195,38 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   const told = new Set<PlanReportAction>();
   for (const action of sorted) {
     if (told.has(action)) continue;
-    const where = providerName(action.provider) + (action.billable ? ' · may incur charges' : '');
+    const labels = [action.provider !== targetProvider(report) && providerName(action.provider), action.billable && 'may incur charges'].filter(Boolean);
+    const where = labels.length ? ` <span class="muted">· ${escape(labels.join(' · '))}</span>` : '';
     const group = [...alike.values()].find(members => members.length >= 3 && members.includes(action));
     if (group) {
       group.forEach(member => told.add(member));
-      const shared = inBrief(describePlanAction(action, lightTone, report.setupPurpose).effect);
+      const shared = inBrief(describePlanAction(action, lightTone, report).effect);
       const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
       const many = group.length + ' ' + manyOf(action.kind);
       // The line says what the actions' own titles say, so the list and the details agree.
-      const title = describePlanAction(action, lightTone, report.setupPurpose).title;
+      const title = describePlanAction(action, lightTone, report).title;
       const label = /^Bring .* under Hypervibe management$/.test(title) ? `Bring ${many} under Hypervibe management`
         : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
-      lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a> <span class="muted">· ${escape(where)}</span><p>${escape(names)}${shared ? '. ' + escape(shared) : ''}</p></li>`);
+      lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a>${where}<p>${escape(names)}${shared ? '. ' + planText(report, shared) : ''}</p></li>`);
       continue;
     }
     told.add(action);
-    const { title, effect } = describePlanAction(action, lightTone, report.setupPurpose);
+    const { title, effect } = describePlanAction(action, lightTone, report);
     const rest = inBrief(effect);
-    lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a> <span class="muted">· ${escape(where)}</span>${rest ? `<p>${escape(rest)}</p>` : ''}</li>`);
+    lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a>${where}${rest ? `<p>${planText(report, rest)}</p>` : ''}</li>`);
   }
-  const whole = lines.length > 0 && lines.length <= 12;
-  const items = lines.slice(0, 12).join('');
+  // Keep each removal or replacement visible beside approval even on a long plan.
+  const limit = Math.max(3, sorted.filter(action => action.type === 'destroy' || action.type === 'replace').length);
+  const whole = lines.length > 0 && lines.length <= limit;
+  const items = lines.slice(0, limit).join('');
   const more = whole ? '' : lines.length ? `<a href="#review">See all ${pending.length} changes ↓</a>` : '';
   const counted = headline(report, pending, lightTone);
   const sentence = whole && /^\d+ proposed actions?[.,]/.test(counted) ? '' : `<span>${escape(counted)}</span>`;
   // The data badge stays on any plan. The others repeat what each listed line already says.
   const kept = whole ? attentionBadges(pending, true) : '';
   const summed = whole ? (kept ? `<span class="badges">${kept}</span>` : '') : flags;
-  return `<div class="plan-overview">${sentence || summed ? `<p class="headline">${sentence}${summed}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
+  const label = items && pending.length > 1 ? '<h2 class="eyebrow">Planned changes</h2>' : '';
+  return `<div class="plan-overview">${label}${sentence || summed ? `<p class="headline">${sentence}${summed}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
 }
 
 function repositoryFileLabel(path: string): string {
@@ -224,20 +236,40 @@ function repositoryFileLabel(path: string): string {
   return managed[1]!.startsWith('fix-') ? name + ' repair' : name;
 }
 
-export function repositoryPullRequestReview(report: PlanReport): string {
+type RepositoryFile = NonNullable<PlanReportAction['repositoryFiles']>[number];
+
+// Only paths belonging to a single reviewed GitHub repository get a destination.
+function fileMention(report: PlanReport, path: string, label = path): string {
+  const owners = report.actions.filter(action => action.repositoryFiles?.some(file => file.path === path));
+  const owner = owners.length === 1 ? owners[0] : undefined;
+  const file = owner?.repositoryFiles?.find(entry => entry.path === path);
+  return owner && file ? repositoryFileLink(owner, file, label) : escape(label);
+}
+
+function planText(report: PlanReport, value: string): string {
+  if (!report.actions.some(action => action.repositoryFiles?.length)) return escape(value);
+  return value.split(/([\w./-]*[\w/-])/g).map((part, index) => index % 2 && !part.startsWith('/')
+    && (/[./]/.test(part) || part === 'Dockerfile' || part === 'Makefile') ? fileMention(report, part) : escape(part)).join('');
+}
+
+function repositoryFileLink(action: PlanReportAction, file: RepositoryFile, label = file.path): string {
+  const repo = action.name;
+  const text = escape(label);
+  if (action.kind !== 'repo' || action.provider !== 'github' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo)
+    || ['.', '..'].includes(repo.split('/')[1]!) || !isReportRepositoryPath(file.path)) return text;
+  if (file.comments.includes('Create the declared file') || file.comments.includes('Read the file before changing it')
+    || file.comments.includes('No change')) return text;
+  return `<a href="https://github.com/${escape(repo)}/blob/HEAD/${escape(file.path)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+}
+
+export function repositoryPullRequestReview(report: PlanReport, repositoryInTitle = false): string {
   return report.actions.flatMap(action => {
-    if (!action.repositoryFiles?.length) return [];
-    const filesByChange = new Map<string, string[]>();
-    for (const file of action.repositoryFiles) {
-      const comment = file.comments.join(' ') || 'Review the changes to this file in the pull request.';
-      const names = filesByChange.get(comment) ?? [];
-      names.push(repositoryFileLabel(file.path));
-      filesByChange.set(comment, names);
-    }
-    const edits = [...filesByChange].map(([comment, files]) =>
-      `<li><strong>${escape(listed(files))}</strong><span>${escape(comment)}</span></li>`).join('');
-    const paths = action.repositoryFiles.filter(file => repositoryFileLabel(file.path) !== file.path)
-      .map(file => `<li><code>${escape(file.path)}</code></li>`).join('');
+    const files = action.repositoryFiles;
+    if (!files?.length) return [];
+    const edits = files.map(file => {
+      const comment = file.comments.map(note => note === 'Create the declared file' ? 'New file in the proposed pull request.' : note).join(' ');
+      return `<li><strong>${repositoryFileLink(action, file)}</strong><span>${escape(comment || 'Review the changes in the pull request.')}</span></li>`;
+    }).join('');
     const keys = new Set(report.actions.filter(other => other.kind === 'secret' && other.provider === 'github'
       && other.type !== 'noop' && other.dependsOn.includes(action.id)).map(other => other.name));
     const consequence = keys.size
@@ -245,16 +277,41 @@ export function repositoryPullRequestReview(report: PlanReport): string {
       : report.scope === 'repository'
         ? 'If GitHub Actions secrets also need updating, those updates wait for this pull request to merge.'
         : '';
-    return [`<section class="repository-review" aria-label="Proposed repository changes"><h2>Proposed pull request</h2>
-<p>Hypervibe proposes opening or updating a pull request in <strong>${escape(action.name)}</strong>. The files change when it merges.</p>
-<ul>${edits}</ul>${consequence ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the proposed automation can incur charges.</p>' : ''}
-${paths ? `<details><summary>Show workflow file paths</summary><ul>${paths}</ul></details>` : ''}</section>`];
+    const comments = files.flatMap(file => file.comments);
+    const sections = comments.flatMap(comment => /^(?:Also changes|Changes) (.+)$/.exec(comment)?.[1]?.split(', ') ?? []);
+    const sectionEffects: Record<string, string> = {
+      permissions: 'change what the workflows can access',
+      'job permissions': 'change what the workflows can access',
+      'secret references': 'change which secrets are shared with other workflows',
+      'event triggers': 'change when workflows run',
+      'job steps': 'change the steps that run in GitHub Actions',
+    };
+    const outcomes = [
+      ...new Set(Object.entries(sectionEffects).filter(([section]) => sections.includes(section)).map(([, effect]) => effect)),
+      comments.some(comment => comment.startsWith('Pin ') && comment.includes(' to revision ')) && 'pin workflow dependencies to specific versions',
+      comments.some(comment => comment.startsWith('Update the Hypervibe helper for ')) && 'update the Hypervibe tools used by workflows',
+      sections.some(section => !Object.hasOwn(sectionEffects, section) && section !== 'YAML comments or formatting') && 'change other workflow settings',
+    ].filter((outcome): outcome is string => Boolean(outcome));
+    const removed = files.filter(file => file.comments.includes('Remove the retired file')).length;
+    const added = files.filter(file => file.comments.includes('Create the declared file')).length;
+    if (removed) outcomes.unshift(`remove ${quantity(removed, 'file')}`);
+    if (added) outcomes.push(`add ${quantity(added, 'file')}`);
+    const effect = outcomes.length ? listed(outcomes.slice(0, 3)) : 'update ' + quantity(files.length, 'repository file');
+    const formattingOnly = files.every(file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file.path)
+      && file.comments.length === 1 && file.comments[0] === 'Only YAML comments or formatting change');
+    const summary = formattingOnly
+      ? 'Only comments or formatting will change. ' + (files.length === 1 ? 'The workflow will run exactly as it does' : 'The workflows will run exactly as they do') + ' today.'
+      : `The pull request will ${effect}. ${outcomes.length > 3 ? 'The file details list additional changes. ' : ''}The files change when you merge it.`;
+    return [`<section class="repository-review" aria-label="Proposed repository changes">${repositoryInTitle ? '' : `<h2>Proposed pull request in ${escape(action.name)}</h2>`}
+<p>${escape(summary)}</p>
+${keys.size ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the proposed automation can incur charges.</p>' : ''}
+<details><summary>Review ${quantity(files.length, 'file')}</summary><ul>${edits}</ul>${!keys.size && consequence ? `<p>${consequence}</p>` : ''}</details></section>`];
   }).join('');
 }
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, purpose?: PlanReport['setupPurpose'], open = false) {
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, report: PlanReport) {
   const type = reviewType(action);
-  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, purpose);
+  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, report);
   const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
   const flags = [
     action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
@@ -266,10 +323,10 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
-    <details${open ? ' open' : ''}><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
-    ${copy.effect ? `<span class="action-effect">${escape(copy.effect)}</span>` : ''}</span></summary>
+    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
+    ${copy.effect ? `<span class="action-effect">${planText(report, copy.effect)}</span>` : ''}</span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
-    ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${escape(action.reason)}</p>` : ''}<dl>
+    ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${planText(report, action.reason)}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
     ${name}
     ${accessCheck ? '' : fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
@@ -287,37 +344,104 @@ export function renderPlanActions(report: PlanReport): string {
   const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
   const titles = actions.map(actionTitle);
   const lightTone = !accessCheck && lightToneFor(report);
-  // A plan this short is read whole in the list. A map of it, and tools to search it, only repeat it.
+  // Short plans can be scanned without search controls.
   const brief = !accessCheck && actions.length <= 3;
   const rows = actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report.setupPurpose, brief && actions.length === 1)).join('');
-  return `${brief ? '' : mapSection(map, accessCheck)}
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report)).join('');
+  return `${mapSection(map, accessCheck)}
 <section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2>${brief ? '' : `<span class="muted">${quantity(actions.length, 'action')}</span>`}</div>
-${rows && brief ? `<ol class="action-list">${rows}</ol>` : rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
-<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
+${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
+${brief ? '' : `<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
 <label>Action type<select id="action-type"><option value="">All types</option>${visibleTypes.map(([type, label]) => `<option value="${type}">${label}</option>`).join('')}</select></label>
 <button class="button" id="reset" type="button">Clear filters</button></div>
 <p class="result-count" role="status" aria-live="polite" id="result-count"></p>
-<p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p><ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
+<p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p>`}<ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
 </section>`;
 }
 
+/** Recommendations match a complete planner message. Keep unfamiliar qualifications visible. */
+function decisionWarnings(report: PlanReport, warnings: string[]): string {
+  if (!warnings.length) return '';
+  const lines = warnings.map(warning => {
+    const fileWarning = /^Publication requires ownership of (\S+)\. Review the existing file before adopting it into the managed repository manifest\.$/.exec(warning)
+      ?? /^Cannot verify the current contents of (\S+)\. Restore read access and run hv_plan again\.$/.exec(warning);
+    if (fileWarning) {
+      const path = fileWarning[1]!;
+      const link = fileMention(report, path, repositoryFileLabel(path));
+      return warning.startsWith('Publication')
+        ? `Hypervibe doesn’t manage ${link} yet, so it can’t open this pull request. The existing file stays in place.`
+        : `Hypervibe couldn’t read ${link} to compare it with the proposed version. The changes to this file are unverified.`;
+    }
+    if (warning === 'Observation was partial; some diffs may be incomplete.') {
+      return 'Some changes may be missing because Hypervibe could only check part of this environment. Wait for a complete preview before approving.';
+    }
+    if (warning === 'This environment declares no services; any previously created services will be deleted.') {
+      return 'This plan removes any services still running in this environment. Websites served here will go offline and background jobs running here will stop.';
+    }
+    if (warning === 'The database runtime URL reference could not be independently verified. No binding repair is authorized.') {
+      return 'Hypervibe couldn’t verify which database the running app uses. This plan leaves that connection in place.';
+    }
+    if (warning === CI_ROLLBACK_NOTE) {
+      const restarting = report.actions.some(action => action.id.endsWith(':rollback') && action.reason?.startsWith('Redeploy the verified '));
+      const release = restarting ? 'This restarts the current release.' : 'The earlier app version must work with the current database layout.';
+      return release + ' Hypervibe does not undo database migrations or manual cloud changes. The app may run migrations when it deploys or starts.';
+    }
+    const shared = /^Using ([A-Za-z0-9_, ]+) from the shared \.env(?:, because [^\r\n]+ has no value for (?:it|them))?\. Check (?:this is|these are|it is) right for "([^"\r\n]+)"\.$/.exec(warning);
+    if (shared) return escape(`“${shared[2]}” will use the shared setting for ${shared[1]}. To use a separate value in this environment, change that setting before approving.`);
+    return planText(report, plainNotice(warning));
+  });
+  return `<div class="notice warning"><h3>Check before you approve</h3><ul>${[...new Set(lines)].map(line => `<li>${line}</li>`).join('')}</ul></div>`;
+}
+
 export function renderPlanNotices(report: PlanReport) {
-  const { warnings, costs, next, detail, background } = groupPlanNotices(report);
+  const grouped = groupPlanNotices(report);
+  const { costs, detail, background } = grouped;
+  const next = [...grouped.next];
+  const notes: string[] = [];
+  const warnings = grouped.warnings.filter(warning => {
+    if (warning === 'Run hv_plan again after this step to continue the database attachment or removal.') {
+      notes.push('Any further database changes need a separate plan.');
+      return false;
+    }
+    if (warning === 'This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.') {
+      next.push('The running app picks up the new secrets on its next deployment. Redeploying the current version also activates them.');
+      return false;
+    }
+    return true;
+  });
   // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
-  const notes = warnings.filter(warning => !needsAttention(warning));
-  const notices = notice('Blockers', report.blocked, 'blocked') + notice('Check before you approve', warnings.filter(needsAttention), 'warning')
+  notes.push(...warnings.filter(warning => !needsAttention(warning)));
+  const notices = notice('Blockers', report.blocked, 'blocked') + decisionWarnings(report, warnings.filter(needsAttention))
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
     + notice('Database cost and protection', costs, 'info');
-  const after = notice('What happens next', next, 'info', detail);
   const reference = folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', notes);
   const section = (content: string) => content ? `<section class="notices" aria-label="Plan notices">${content}</section>` : '';
   // The button follows what the reader must weigh. What comes after approval, and the folded notes, follow the button,
   // unless a line about what comes next names a cost: that is part of the decision.
   const costly = next.some(line => /\b(?:charg|cost|bill)/i.test(line));
-  return costly ? { decision: section(notices + after), followUp: section(reference) }
-    : { decision: section(notices), followUp: section(after + reference) };
+  const changes = report.actions.filter(action => action.type !== 'noop');
+  const checkSending = !report.blocked.length && changes.length <= 2 && changes.some(changesSendGridSendingKey);
+  const followUp = costly ? [] : [...next];
+  if (checkSending) followUp.push('Once the app is using the new key, send a test email from the app to your own inbox and check that it arrives.');
+  return {
+    decision: section(notices + (costly ? notice('What happens next', next, 'info', detail) : '')),
+    followUp: section(notice('What happens next', followUp, 'info', costly ? undefined : detail) + reference),
+  };
+}
+
+export function renderPlanTarget(report: PlanReport): string {
+  const hostname = reportSiteHostname(report.siteHostname);
+  const host = targetProvider(report);
+  const renameId = report.setupPurpose === 'google-project-rename' && report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
+  const label = host === 'aws' ? '<span class="sr-only">AWS</span>' : host && escape(providerName(host));
+  return `<dl class="context plan-target" aria-label="Plan target">${[
+    fact('Project', escape(report.project)),
+    fact('Environment', report.environment ? escape(report.environment) : undefined),
+    fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
+    fact('Cloud', host ? `<span class="target-cloud">${planCloudMark(host)}${label}</span>` : undefined),
+    fact('Google project ID', renameId ? escape(renameId) : undefined),
+  ].join('')}</dl>`;
 }
 
 export function renderPlanFacts(report: PlanReport, localReview = false): string {
@@ -352,8 +476,7 @@ export function renderPlanReportHtml(report: PlanReport, options: { localReview?
 <style>${planReportStyle}</style></head><body>
 <a class="skip" href="#review">Skip to plan actions</a>
 ${options.localReview ? '' : `<header class="mast"><div class="mast-inner"><div class="brand">
-<svg class="brand-mark" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m3 18 5-12m1 12 5-12m1 12 5-12"/></svg>
-Hypervibe <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
-<main><div class="title-row"><h1>${escape(report.project)}</h1>${report.environment ? `<span class="environment">Environment · ${escape(report.environment)}</span>` : ''}</div>
+${wordmark} <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
+<main><h1>${title}</h1>${renderPlanTarget(report)}
 ${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${Object.values(renderPlanNotices(report)).join('')}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
 }

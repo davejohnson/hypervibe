@@ -195,6 +195,11 @@ export interface ProviderMetadata {
       envKey: string;
       credentialKeys: string[];
       comment: string;
+      /**
+       * Hypervibe takes this key on its local page (hv_connections action="connect"),
+       * so no slot is written for it unless the same connection also needs a file-only value.
+       */
+      connectPage?: boolean;
     }>;
   };
   /** Existing provider connections whose authentication shape this adapter can reuse. */
@@ -398,7 +403,7 @@ export interface MigrationAccessCapability {
 
 export interface RegisteredProvider {
   metadata: ProviderMetadata;
-  factory: (credentials: unknown) => unknown | Promise<unknown>;
+  factory: (credentials: unknown, onCredentialRejected?: () => boolean) => unknown | Promise<unknown>;
   /** Optional hook to install CLI tools or other dependencies when a connection is created. */
   ensureDependencies?: () => Promise<{ installed: string[]; errors: string[] }>;
   /** Optional narrow update which preserves an existing primary credential. */
@@ -937,12 +942,12 @@ export class ProviderRegistry {
   /**
    * Create an adapter instance for a provider
    */
-  async createAdapter<T = unknown>(name: string, creds: unknown): Promise<T> {
+  async createAdapter<T = unknown>(name: string, creds: unknown, onCredentialRejected?: () => boolean): Promise<T> {
     const provider = this.providers.get(name);
     if (!provider) {
       throw new Error(`Unknown provider: ${name}`);
     }
-    return await provider.factory(creds) as T;
+    return await provider.factory(creds, onCredentialRejected) as T;
   }
 
   /**

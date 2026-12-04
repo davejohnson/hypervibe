@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
+import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import {
   detectGitRemoteUrl,
   repositoryIdentity,
@@ -217,7 +218,9 @@ export function writePreflightedRepoSpecFile(
   });
   const envTemplate = ensureRepoEnvTemplate(preflight.root, requirements);
   const environmentEnvFiles = Object.keys(spec.environments).sort().map((name) =>
-    ensureRepoEnvironmentLocalEnv(preflight.root, name, specLocalEnvRequirements(spec, name))
+    ensureRepoEnvironmentLocalEnv(preflight.root, name, specLocalEnvRequirements(spec, name), {
+      fillInFile: !isEngineManaged(spec.environments[name]),
+    })
   );
 
   const dir = path.join(preflight.root, HYPERVIBE_DIR);

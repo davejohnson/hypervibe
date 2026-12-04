@@ -43,8 +43,10 @@ export function expectActionableConnectionSetup(
   expect(setup!.credentialExample).toContain(`hv_connections `);
   expect(setup!.credentialExample).toContain(`provider="${expected.provider}"`);
   // GitHub is a browser sign-in: nothing to create, so there is no creation link either.
-  const signIn = expected.provider === 'github' && setup!.credentialExample.includes('action="connect"');
-  if (!signIn) expect(setup!.credentialExample).toMatch(/credentials(?:Ref)?=/);
+  // Other keys are pasted on Hypervibe's local page; a command that reads a reference names it.
+  const page = setup!.credentialExample.includes('action="connect"');
+  const signIn = expected.provider === 'github' && page;
+  if (!page) expect(setup!.credentialExample).toMatch(/credentials(?:Ref)?=/);
   if (signIn && !setup!.roles) expect(JSON.stringify(setup)).not.toContain('github.com/settings/');
   if (expected.project) expect(setup!.credentialExample).toContain(`project="${expected.project}"`);
   if (expected.setupUrl !== false && !signIn) {

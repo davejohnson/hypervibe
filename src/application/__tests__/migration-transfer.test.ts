@@ -7,6 +7,7 @@ import { databaseCopyTools, databaseManifestScript, databaseRestoreScript, datab
 import { railwayExportPrefix } from '../../domain/services/railway-export-prefix.js';
 import { transferPostgresDatabase } from '../../domain/services/postgres-transfer.service.js';
 import { POSTGRES_DATABASE_IDENTITY_SQL, PostgresDatabaseIdentityError } from '../../domain/services/postgres-database-identity.js';
+import { initializeTestPostgres } from '../../test/postgres-fixture.js';
 
 describe('the PostgreSQL tools a copy runs with', () => {
   it('export with the source server\'s version and restore with the target server\'s, never a fixed newer one', () => {
@@ -66,7 +67,7 @@ const isolatedScript = (script: string) => script.replaceAll('/tmp/', `"${script
 // Alpine ash enables pipefail; Bash runs the same program on hosts whose
 // /bin/sh is Dash. Match the existing backup tests: use disposable local PostgreSQL in ordinary
 // acceptance, failing rather than skipping if its tools are unavailable.
-beforeAll(() => {
+beforeAll(async () => {
   scriptDirectory = mkdtempSync('/tmp/hv-migration-scripts-');
   if (bin && admin) return;
   if (bin || admin) throw new Error('Supply both PostgreSQL test settings or neither.');
@@ -78,7 +79,7 @@ beforeAll(() => {
   bin = candidates.find(candidate => existsSync(path.join(candidate, 'initdb')) && existsSync(path.join(candidate, 'pg_ctl')));
   if (!bin) throw new Error('PostgreSQL tools are required for the migration acceptance tests.');
   fixtureDirectory = mkdtempSync('/tmp/hv-migration-');
-  execFileSync(`${bin}/initdb`, ['-D', path.join(fixtureDirectory, 'data'), '-U', 'hv_admin', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { stdio: 'pipe' });
+  await initializeTestPostgres(path.join(bin, 'initdb'), path.join(fixtureDirectory, 'data'), 'hv_admin');
   execFileSync(`${bin}/pg_ctl`, ['-D', path.join(fixtureDirectory, 'data'), '-l', path.join(fixtureDirectory, 'server.log'),
     '-o', `-k ${fixtureDirectory} -h ""`, '-w', 'start'], { stdio: 'pipe' });
   admin = `postgresql://hv_admin@${encodeURIComponent(fixtureDirectory)}:5432/postgres`;

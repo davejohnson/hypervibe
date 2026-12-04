@@ -1,5 +1,5 @@
 import type { EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
-import { azureKey, azureSharedNames, type AzureEngineInput, type AzureSharedInput } from './azure-engine.config.js';
+import { azureKey, azureSharedNames, azureWorkloadAlertName, type AzureEngineInput, type AzureSharedInput } from './azure-engine.config.js';
 
 const alertCost = ['criteria', 'frequency', 'window_size', 'scopes'];
 const serverAlert = 'azurerm_monitor_metric_alert.postgres_storage';
@@ -86,7 +86,7 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
     const id = '${' + w.type + '.' + azureKey(w.logicalName) + '.id}';
     const web = w.metric === 'Requests';
     const namespace = 'Microsoft.App/' + (w.type === 'azurerm_container_app_job' ? 'jobs' : 'containerApps');
-    alerts['runtime_' + azureKey(w.logicalName)] = { name: w.resourceName + (web ? '-request-timeouts' : '-restarts'),
+    alerts['runtime_' + azureKey(w.logicalName)] = { name: azureWorkloadAlertName(w.resourceName, web),
       resource_group_name: input.resourceGroup, tags, scopes: [id], severity: 2, frequency: 'PT5M', window_size: 'PT5M',
       description: web ? 'Requests timed out waiting for a response. Inspect the Container App logs during this interval.'
         : 'A replica or job execution has restarted. Check its events and previous container logs.',

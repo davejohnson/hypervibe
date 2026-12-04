@@ -377,8 +377,7 @@ describe('queue-plan.service', () => {
         action: ensureAction('email-jobs'),
       });
       expect(result.success).toBe(false);
-      expect(result.error).toContain('Re-run hv_connections');
-      expect(result.error).toContain('prepare');
+      expect(result.error).toContain('hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle"');
     });
 
     it('applies ensure via the adapter and persists the pubsub binding', async () => {

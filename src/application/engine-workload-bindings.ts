@@ -1,9 +1,18 @@
+import { gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { CommandContext } from './context.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
+
+export function retainedGoogleCallbackOwner(binding: { resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean },
+  value: { uid?: string; name?: string; labels?: Record<string, string> }, fullName: string, logicalService: string): boolean {
+  return Boolean(binding.resourceUid && !binding.releaseIdentityUnknown && binding.resourceUid === value.uid && value.name === fullName
+    && (value.labels?.['hv-environment'] === undefined || value.labels['hv-environment'] === binding.environmentLabel)
+    && value.labels?.['managed-by'] === 'hypervibe'
+    && value.labels?.['hv-service'] === gcpWorkloadLabel(logicalService));
+}
 
 /** Project private retained state into non-secret diagnostic identities, even after a partial apply. */
 export async function recordEngineWorkloadBindings(ctx: CommandContext, engine: Pick<OpenTofuEngine, 'inspectState'>, params: {

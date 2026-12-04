@@ -241,22 +241,26 @@ export const MEMORYSTORE_PREPARE_ADDONS = {
 
 export type MemorystorePrepareAccess = keyof typeof MEMORYSTORE_PREPARE_ADDONS;
 
-export function isCloudPreparedForQueues(
+export function queuePreparationBlocker(
   project: Pick<Project, 'policies'> | null | undefined,
   provider: string,
   environmentProjectId?: string,
-): boolean {
-  if (!isCloudPrepared(project, provider, environmentProjectId)) return false;
+): string | undefined {
+  if (!isCloudPrepared(project, provider, environmentProjectId)) {
+    return 'Hypervibe could not verify the Google Cloud project setup for this environment. Run hv_launch to review that setup.';
+  }
   const profile = getCloudPrepareProfile(provider);
-  if (!profile || !project) return true;
+  if (!profile || !project) return;
   const record = getCloudPreparation(project, profile.provider, environmentProjectId);
-  if (!record) return false;
-  return (
-    QUEUE_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
+  if (record && QUEUE_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
     && QUEUE_PREPARE_ADDON.requiredRoles.every((role) => record.requiredRoles.includes(role))
     && (!record.runtimeServiceAccountEmail
-      || CLOUD_RUN_RUNTIME_QUEUE_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role)))
-  );
+      || CLOUD_RUN_RUNTIME_QUEUE_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role)))) return;
+  return 'Hypervibe could not verify Pub/Sub access for this environment. Run hv_launch to review queue access, or preview it with hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle".';
+}
+
+export function isCloudPreparedForQueues(project: Pick<Project, 'policies'> | null | undefined, provider: string, environmentProjectId?: string): boolean {
+  return !queuePreparationBlocker(project, provider, environmentProjectId);
 }
 
 /** Whether GCP setup granted bucket lifecycle access (the explicit gcsAccess="lifecycle" add-on). */

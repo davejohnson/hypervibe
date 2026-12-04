@@ -31,6 +31,18 @@ export function isSecretReadPermission(action: PlanReportAction): boolean {
   return action.kind === 'secret' && action.id === `secret-runtime-access:${action.name}`;
 }
 
+export function databaseLoginScope(action: PlanReportAction): 'server' | 'database' | undefined {
+  if (action.id === 'database-host:logins' && action.kind === 'environment' && action.provider === 'gcp'
+    && (action.type === 'update' || action.type === 'destroy')) return 'server';
+  if (action.id === 'database-login:postgres' && action.kind === 'secret' && action.type === 'create'
+    && (action.provider === 'aws' || action.provider === 'azure')) return 'database';
+}
+
+export function isDatabaseHostAccess(action: PlanReportAction): boolean {
+  return action.kind === 'project' && action.provider === 'gcp' && action.type === 'update'
+    && action.id.startsWith('database-host-access:');
+}
+
 function isAppIdentity(action: PlanReportAction): boolean {
   return action.kind === 'service' && action.id === 'identity:runtime';
 }
@@ -70,6 +82,7 @@ function describe(action: PlanReportAction): GroupDescription {
   const access = (title: string, icon: MapGroup['icon']): GroupDescription => ({ lane: lanes[1], title, icon });
   const store = (title: string, icon: MapGroup['icon']): GroupDescription => ({ lane: 'Data and storage', title, icon });
   const app = (title: string): GroupDescription => ({ lane: 'App services', title, icon: 'service' });
+  if (databaseLoginScope(action) || isDatabaseHostAccess(action)) return access('Database access', 'key');
   if (isSecretReadPermission(action)) return access('Secret permissions', 'key');
   if (isAppIdentity(action)) return access('App identity and permissions', 'identity');
   if (/\bgoogle_project_service[.:]/.test(resources)) return setup('Cloud APIs', 'api');

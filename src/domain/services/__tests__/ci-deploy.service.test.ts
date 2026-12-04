@@ -9,6 +9,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { parse, stringify } from 'yaml';
+import { makePlanReport } from '../../plan/plan-report.js';
+import { renderPlanReportHtml } from '../../../presentation/plan-report-html.js';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { RailwayAdapter } from '../../../adapters/providers/railway/railway.adapter.js';
@@ -582,6 +584,29 @@ describe('ci-deploy.service', () => {
 
   describe('planGitHubActionsDeploy', () => {
     const environmentSpec = environmentSpecSchema.parse(CI_ENVIRONMENT_SPEC);
+
+    it('explains the loss of push deployments before approving a regenerated workflow', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
+      const previous = buildBranchDeployWorkflow('railway', preview, migration);
+      acceptWorkflow(project, envRepo, environmentId, previous, { binding: {
+        contentHash: sha256(previous.content), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration }),
+      } });
+      const changedSpec = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC, services: { web: { startCommand: 'npm run serve' } } });
+      new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: changedSpec } });
+      const params = { project, environmentName: 'production', environmentSpec: changedSpec, environment: envRepo.findById(environmentId) };
+      const plan = await planGitHubActionsDeploy(params);
+      expect(plan.action?.metadata?.workflowPublicationRequired).toBe(true);
+      const report = makePlanReport({ planId: 'test', project: 'example', environment: 'production', scope: 'full', actions: [plan.action] });
+      expect(renderPlanReportHtml(report).split('id="action-')[0]).toContain('pushing code will no longer deploy to “production”');
+      mockVerifiedGitHub();
+      const { createPull } = mockManagedPublication(1);
+      vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue({ sha: 'previous', content: previous.content });
+      await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
+      expect(createPull.mock.calls[0]?.[2].body).toContain('pushing code will no longer deploy to “production”');
+    });
 
     it('preserves the accepted role input instead of restoring an older connection token', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
