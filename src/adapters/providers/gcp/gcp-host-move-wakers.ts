@@ -18,20 +18,40 @@ interface Native {
   terminalCondition?: { state?: string };
 }
 
+class WorkerRequestError extends Error {}
+
 /** The saved initial schedule and scale precede all writes. A retry resumes only the same pool and workflow.
  * A waker is quiet when its scheduler is paused, queued and active workflows are gone, and scaling to zero has reconciled. */
 export async function reconcileHostMoveWakers(input: Inputs & Operation): Promise<{ success: boolean; message: string }> {
   const limited = (message: string) => ({ success: false, message });
   if (!input.workers.length) return { success: true, message: 'No waker changes are pending.' };
   const headers = { Authorization: 'Bearer ' + input.token, 'Content-Type': 'application/json' };
-  const get = async (url: string) => {
+  const get = async (url: string, action = 'read ' + new URL(url).hostname) => {
     const response = await fetchWithRetry(url, { headers });
-    if (!response.ok) throw Error('unreadable');
+    if (!response.ok) throw new WorkerRequestError(`Google could not ${action} (HTTP ${response.status}).`);
     return await response.json() as Native;
   };
   const change = async (url: string, method: string, body?: unknown) => {
     const response = await fetch(url, { method, headers, ...(body !== undefined && { body: JSON.stringify(body) }) });
-    if (!response.ok) throw Error('pending update');
+    if (!response.ok) throw new WorkerRequestError(`Google rejected the worker ${url.endsWith(':pause') ? 'schedule pause' : url.endsWith(':resume') ? 'schedule resume' : 'scale update'} (HTTP ${response.status}).`);
+  };
+  const hasOutstandingExecutions = async (execUrl: string) => {
+    const url = new URL(execUrl);
+    url.searchParams.set('view', 'BASIC');
+    url.searchParams.set('pageSize', '1000');
+    url.searchParams.set('fields', 'executions(state),nextPageToken');
+    const seen = new Set<string>();
+    for (;;) {
+      const page = await get(url.href, 'list worker workflow executions') as { executions?: { state?: string }[]; nextPageToken?: string };
+      if (!page || typeof page !== 'object' || Array.isArray(page)) throw new WorkerRequestError('Google returned an invalid worker execution inventory.');
+      if (page.executions !== undefined && !Array.isArray(page.executions)) throw new WorkerRequestError('Google returned an invalid worker execution list.');
+      if (page.executions?.some(execution => !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(execution?.state ?? ''))) return true;
+      const token = page.nextPageToken;
+      if (token === undefined || token === '') return false;
+      if (typeof token !== 'string' || seen.has(token)) throw new WorkerRequestError('Google returned an invalid worker execution list cursor.');
+      seen.add(token);
+      url.searchParams.set('pageToken', token);
+    }
   };
   try {
     const root = `projects/${input.projectId}/locations/${input.region}`;
@@ -60,7 +80,11 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
       const initial = { pool: worker.pool, uid: pool.uid, workflowCreated: workflow.createTime, instances, enabled: scheduler.state === 'ENABLED' };
       workers.push({ initial, pool, scheduler, poolUrl, execUrl, scheduleUrl });
     }
-    if (input.operation === 'inspect' || input.operation === 'resume' && !input.saved) {
+    if (input.operation === 'inspect') {
+      for (const worker of workers) await hasOutstandingExecutions(worker.execUrl);
+      return { success: true, message: 'Verified the worker resources and execution inventory.' };
+    }
+    if (input.operation === 'resume' && !input.saved) {
       return { success: true, message: 'Verified the current worker schedules and database queries.' };
     }
     const original = input.saved?.workers ?? workers.map(w => w.initial);
@@ -73,15 +97,7 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
         await change(worker.scheduleUrl + ':pause', 'POST', {});
         if ((await get(worker.scheduleUrl)).state !== 'PAUSED') return limited('Waiting for the worker schedule to pause.');
       }
-      if (input.operation === 'pause') {
-        // Cloud Workflows returns a filtered empty page for each of the two nonterminal states.
-        for (const state of ['ACTIVE','QUEUED','UNAVAILABLE']) {
-          const url = new URL(worker.execUrl);
-          url.searchParams.set('filter', 'state="' + state + '"'); url.searchParams.set('pageSize', '1');
-          const result = await get(url.href) as { executions?: unknown[]; nextPageToken?: string };
-          if (result.executions !== undefined && !Array.isArray(result.executions) || result.executions?.length || result.nextPageToken) return limited('Waiting for previously dispatched worker workflows to finish.');
-        }
-      }
+      if (input.operation === 'pause' && await hasOutstandingExecutions(worker.execUrl)) return limited('Waiting for previously dispatched worker workflows to finish.');
       const originalWorker = original[i]!;
       const desired = input.operation === 'pause' ? 0 : originalWorker.instances;
       if (worker.initial.instances !== desired) await change(worker.poolUrl + '?updateMask=scaling', 'PATCH', { name: worker.pool.name, etag: worker.pool.etag, scaling: { manualInstanceCount: desired } });
@@ -95,5 +111,8 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
     }
     if (!input.save(input.operation === 'pause' ? { phase: 'paused', workers: original } : undefined)) return limited('The worker state changed during verification. Replan the move.');
     return { success: true, message: input.operation === 'pause' ? 'The workers and their schedules are paused.' : 'The previous worker scale and schedule state were restored.' };
-  } catch { return limited('Google could not confirm the worker workflow, schedule, executions or pool. Reapply the move to reconcile the saved state.'); }
+  } catch (error) {
+    if (error instanceof WorkerRequestError) return limited(error.message);
+    return limited('Google could not confirm the worker workflow, schedule, executions or pool. Reapply the move to reconcile the saved state.');
+  }
 }

@@ -9,6 +9,7 @@ it('retains the original schedule through a queued execution and a lost pause re
   const input = { projectId, region, runtime, environmentId: 'stage', token: 'fixture', workers: [{ name: 'worker', pool: 'pool', resourceUid: 'uid', environmentLabel: 'stage', query: 'select count(*) from jobs' }],
     database: { projectId, instanceName: 'source', databaseName: 'app' } };
   let saved: HostMoveWakeState | undefined, paused = false, inFlight = true, scale = 1, lost = true, drift = false;
+  let unknownExecution = false, repeatedCursor = false;
   let poolUid = 'uid';
   let poolLabels: Record<string, string> = { 'managed-by': 'hypervibe', 'hv-service': 'worker' };
   const writes: string[] = [];
@@ -24,7 +25,12 @@ it('retains the original schedule through a queued execution and a lost pause re
       uid: poolUid, etag: 'etag', labels: poolLabels, scaling: { manualInstanceCount: scale } });
     if (link.hostname === 'workflows.googleapis.com') return Response.json({ name: workflow, labels, state: 'ACTIVE', serviceAccount: runtime, createTime: '2026-01-01',
       sourceContents: drift ? '{}' : wakerWorkflow(input, { resourceName: 'pool', pendingWorkQuery: input.workers[0]!.query }, 'worker', input.database).replaceAll('$${', '${') });
-    return Response.json(inFlight && link.searchParams.get('filter') === 'state="QUEUED"' ? { executions: [{}] } : {});
+    if (link.searchParams.get('filter')?.includes('UNAVAILABLE')) return new Response(null, { status: 400 });
+    if (link.searchParams.get('filter')) return Response.json({});
+    expect(link.searchParams.get('view')).toBe('BASIC');
+    expect(link.searchParams.get('fields')).toBe('executions(state),nextPageToken');
+    if (!link.searchParams.get('pageToken')) return Response.json({ executions: [{ state: 'SUCCEEDED' }], nextPageToken: 'second' });
+    return Response.json({ executions: [{ state: unknownExecution ? 'UNAVAILABLE' : inFlight ? 'QUEUED' : 'CANCELLED' }], ...(repeatedCursor && { nextPageToken: 'second' }) });
   });
   const run = (operation: 'pause' | 'resume') => reconcileHostMoveWakers({ ...input, operation, saved, save: s => { saved = s; return true; } });
   try {
@@ -43,6 +49,12 @@ it('retains the original schedule through a queued execution and a lost pause re
     expect([scale, paused, saved?.phase]).toEqual([1,true,'pausing']);
     expect((await run('pause')).success).toBe(false);
     inFlight = false;
+    unknownExecution = true;
+    expect((await run('pause')).success).toBe(false);
+    unknownExecution = false;
+    repeatedCursor = true;
+    expect((await run('pause')).success).toBe(false);
+    repeatedCursor = false;
     expect((await run('pause')).success).toBe(true);
     expect([scale, paused, saved?.phase]).toEqual([0,true,'paused']);
     drift = true;

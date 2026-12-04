@@ -51,6 +51,7 @@ const LOCAL_ONLY_BINDING_KEYS = new Set([
   'delegatedEnvBindings',
   'credentialUpdates',
   'runtimeRollouts',
+  'hostMoveWake',
   'runtimeObserverCleanup',
   'delegatedActionsBindings',
   'repositoryVariableOwnership',
@@ -164,6 +165,17 @@ export function mergeRepoPlatformBindings(
   }
   if (Object.hasOwn(repoBindings, 'runtimeObserverCleanup')) throw new Error('Pending runtime observer cleanup is local only and cannot be imported.');
   const repoEngine = asRecord(repoBindings.engine);
+  if (Object.hasOwn(repoEngine ?? {}, 'hostMoveWake')) throw new Error('A database move worker pause must be recorded locally before changing the worker.');
+  const localEngine = asRecord(existing.engine);
+  if (localEngine?.hostMoveWake && Object.hasOwn(repoBindings, 'engine')) {
+    const localDatabase = asRecord(localEngine.database), incomingDatabase = asRecord(repoEngine?.database);
+    if (!repoEngine || repoEngine.tornDownAt || repoEngine.kind !== localEngine.kind
+      || localDatabase?.instanceName !== incomingDatabase?.instanceName
+      || asRecord(localDatabase?.moveTo)?.instanceName !== asRecord(incomingDatabase?.moveTo)?.instanceName
+      || !isDeepStrictEqual(asRecord(localEngine.databaseHost)?.identity, asRecord(repoEngine.databaseHost)?.identity)) {
+      throw new Error('A database move worker pause is active. The repository cannot replace its source or destination.');
+    }
+  }
   if (Object.hasOwn(repoEngine ?? {}, 'runtimeSecretGrantOrigins') || (Object.hasOwn(repoBindings, 'engine') && !repoEngine
     && Object.hasOwn(asRecord(existing.engine) ?? {}, 'runtimeSecretGrantOrigins'))) throw new Error('Runtime secret grant ownership is local only and cannot be imported.');
   if (Object.hasOwn(repoBindings, 'serviceInstanceCreateHistory')) throw new Error('Service instance attempt history is private local evidence and cannot be imported.');
