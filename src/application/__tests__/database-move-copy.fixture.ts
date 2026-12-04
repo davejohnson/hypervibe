@@ -10,14 +10,12 @@
  * Shared setup: every file that imports this starts its own two servers. The
  * tests are split over several files so they run side by side.
  */
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import { afterAll, afterEach, beforeAll, expect, vi } from 'vitest';
 import { ensureTenant, setTenantLoginPassword, tenantNames, type TenantServer } from '../../adapters/providers/database/tenant-database.js';
-import { databaseMoveCopyScript, type DatabaseMoveCopyResult } from '../database-move-copy.js';
-import { parseTransferResult } from '../migration-transfer-gcp.js';
 import { POSTGRES_DATABASE_IDENTITY_SQL } from '../../domain/services/postgres-database-identity.js';
 
 export function postgresBin(): string {
@@ -127,30 +125,6 @@ export const scalar = async (database: Database, sql: string) => {
 
 export let work: string;
 export let shims: string;
-/** The strictest POSIX shell on this machine: the job image's `/bin/sh` is BusyBox ash, which is closer to dash than to bash. */
-export const shell = existsSync('/bin/dash') ? '/bin/dash' : 'sh';
-export interface Run { result: DatabaseMoveCopyResult; output: string; code: number | null }
-/**
- * Runs the generated script with the same shell command the job uses. `afterRestore` is SQL a stand-in pg_restore runs on
- * the target once the real restore has finished; `path` puts other stand-ins first. Whatever happens, the job must exit 0
- * and print exactly one line: its result. Anything else in its output could be a database message.
- */
-export async function copy(source: Database, target: Database, env: Record<string, string> = {}, afterRestore?: string, before = '', program = databaseMoveCopyScript()): Promise<Run> {
-  const script = program.replaceAll('/tmp/hv-move', work);
-  const { output, code } = await new Promise<{ output: string; code: number | null }>((resolve) => {
-    const child = spawn(shell, ['-c', script], { env: { PATH: `${before}${afterRestore || env.WRAP_KEYS ? `${shims}:` : ''}${bin}:${process.env.PATH}`, SOURCE_DATABASE_URL: source.url, DATABASE_URL: target.url, PGTZ: 'UTC',
-      MOVE_SOURCE_IDENTITY: source.identity, MOVE_TARGET_IDENTITY: target.identity, REAL_BIN: bin, ...(afterRestore ? { AFTER_RESTORE: afterRestore } : {}), ...env } });
-    let text = '';
-    child.stdout.on('data', (chunk) => { text += String(chunk); });
-    child.stderr.on('data', (chunk) => { text += String(chunk); });
-    child.on('close', (status) => resolve({ output: text, code: status }));
-  });
-  const shown = output;
-  expect(code, shown).toBe(0);
-  expect(output.trim().split('\n'), shown).toHaveLength(1);
-  expect(output.startsWith('HV_TRANSFER_RESULT {'), shown).toBe(true);
-  return { result: parseTransferResult(output) as unknown as DatabaseMoveCopyResult, output: shown, code };
-}
 export const publicRelations = (database: Database) => scalar(database, `SELECT count(*)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public'`);
 
 beforeAll(async () => {

@@ -291,8 +291,6 @@ rights. To apply that policy to an existing dedicated instance, set the field
 with `hv_spec`, then review and confirm `database-access:postgres` in the
 environment's plan. The change preserves the active password and removes
 public access to the app database. An on-demand worker keeps its read access.
-Moving a restricted dedicated database onto the shared server is currently
-blocked because the move cannot preserve its explicit connection grants.
 
 An app whose environments use `database.placement: "app"` on Google Cloud shares
 one database server. Tearing down an environment removes only its own database;
@@ -308,37 +306,12 @@ its setup says otherwise. An app with a web service plus a worker or scheduled
 jobs usually needs more: "too many connections" in its logs means the cap was
 reached. Set `database.connections` (up to 20) with `hv_spec`, then `hv_plan`
 and `hv_apply`; the app does not restart. The server is the smallest size and
-has room for 20 across all of the app's environments. When they do not fit,
-give the busiest environment its own server with `"placement": "dedicated"`,
-which costs about the same as the shared one. AWS and Azure do not cap an
+has room for 20 across all of the app's environments. AWS and Azure do not cap an
 environment's connections; there the shared server's size is the limit.
 
-Removing `"placement": "app"` from such a database moves it to a server of its
-own in three rounds of `hv_plan` and `hv_apply`: create the server (billable),
-switch (the app returns database errors while its data is copied and checked;
-tell the user before they confirm), then delete the old copy. Run `hv_plan`
-again after each round until nothing is left; a started move cannot be
-cancelled. It was run on Google Cloud once (2026-11-25, a small two-table app,
-about two minutes of errors during the switch); larger databases are untried.
-
-Adding `"placement": "app"` to a database that has its own server moves it the
-other way, onto the shared server, in the same manner: make the database there
-(and the shared server, billable, if the app has none), switch with the same
-short outage, then delete the own server, which takes one more round when it
-has deletion protection on. Extensions beyond `plpgsql` and non-default `size`
-or `version` are refused before anything is created. It was run on Google
-Cloud once (2026-11-26, the same small app, about one minute of errors during
-the switch); larger databases are untried.
-
-When an environment already owns a dedicated Cloud SQL database, selecting
-another environment with `database.hostEnvironment` can produce an optional
-restore rehearsal in `hv_plan`. Approval runs one temporary Cloud Run job in
-the source project. It reads up to 256 MiB of source data and tries a restore
-into private scratch storage using the host's PostgreSQL major version. Review
-the source load and runtime cost before applying. The result covers schema
-restore, table contents and source grant checks. Both applications keep their
-existing connections. A successful rehearsal alone cannot switch workloads
-or retire the old instance.
+Changing database placement (`placement: "app"`, `dedicated`, or `database.hostEnvironment`)
+on an already-provisioned Cloud SQL database is not supported in place; choose the
+placement when creating the environment (or provision a fresh environment).
 
 For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
