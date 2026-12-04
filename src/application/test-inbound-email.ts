@@ -30,9 +30,9 @@ export async function testInboundStatus(ctx: CommandContext, params: TestInbound
 
 export async function planTestInbound(ctx: CommandContext, params: TestInboundParams) {
   try {
-    const { target, targetSpec, review, receipt, dns, ownedMx, published, publicReady, mxId } = await observeTestInbound(ctx, params);
+    const { target, targetSpec, review, receipt, retryOf, dns, ownedMx, published, publicReady, mxId } = await observeTestInbound(ctx, params);
     if (!receipt) {
-      const action = inboundCreateAction(review);
+      const action = inboundCreateAction(review, retryOf);
       const doc: PlanRunDocument = { kind: 'hv_plan', scope: 'test-inbound-email', environmentName: target.name, specRevision: params.specRevision,
         actions: [action], observedFingerprint: null, lockEnvironmentIds: [review.sourceId] };
       const plan = ctx.repos.runs.create({ projectId: review.projectId, environmentId: target.id, type: 'plan', plan: doc });
@@ -89,14 +89,15 @@ export async function applyTestInbound(ctx: CommandContext, p: TestInboundParams
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(p.planId);
   if ('error' in loaded) return { success: false, error: loaded.error, receipts: [] };
-  const reviewed = testInboundReview.parse(loaded.document.actions[0]?.metadata?.review);
+  const actionMetadata = loaded.document.actions[0]?.metadata;
+  const reviewed = testInboundReview.parse(actionMetadata?.review);
   if (p.project.id !== reviewed.projectId || loaded.run.projectId !== p.project.id || loaded.run.environmentId !== reviewed.targetId
     || p.environmentName !== reviewed.environment) return { success: false, error: 'The reviewed inbox belongs to a different environment.', receipts: [] };
   return executor.execute({ planRunId: p.planId, currentSpecRevision: p.specRevision, confirmActions: p.confirmActions, handler: async () => {
     try {
-      const { target, review, receipt, adapter } = await observeTestInbound(ctx, p);
-      if (!isDeepStrictEqual(review, reviewed) || receipt) return stopInbound('The mailbox identity or provider state changed since review. Run the test inbox plan again.');
-      const pending = { ...target.platformBindings, testInboundEmail: { state: 'submitted', review } };
+      const { target, review, receipt, retryOf, adapter } = await observeTestInbound(ctx, p);
+      if (!isDeepStrictEqual(review, reviewed) || receipt || retryOf !== actionMetadata?.retryOf) return stopInbound('The mailbox identity or provider state changed since review. Run the test inbox plan again.');
+      const pending = { ...target.platformBindings, testInboundEmail: { state: 'submitted', review, attemptPlanId: p.planId } };
       if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, pending)) return stopInbound('The pending creation could not be saved. No provider call was made.');
       const saved = ctx.repos.environments.findById(target.id);
       if (!saved || !isDeepStrictEqual(saved.platformBindings, pending)) return stopInbound('The new receipt could not be confirmed before submitting creation.');

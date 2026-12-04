@@ -10,7 +10,7 @@ export const testInboundReview = z.object({
   zone: z.object({ provider: z.literal('cloudflare'), zoneId: id, zoneName: dnsHostnameSchema, scope: z.object({ accountId: id }).strict() }).strict(),
 }).strict();
 export type TestInboundReview = z.infer<typeof testInboundReview>;
-export const testInboundReceipt = z.object({ review: testInboundReview, state: z.enum(['submitted', 'created']) }).strict();
+export const testInboundReceipt = z.object({ review: testInboundReview, state: z.enum(['submitted', 'created']), attemptPlanId: id.optional() }).strict();
 export const TEST_INBOUND_OWNER = 'test-inbound-email';
 export const TEST_INBOUND_MX = '10 mx.sendgrid.net.';
 // An omitted provenance marker is the original, creation-acknowledged DNS plan format.
@@ -26,9 +26,9 @@ export function externalRouteMxReason(review: TestInboundReview, recover: boolea
   return `${action} SendGrid currently lists a matching, externally managed route. It is set to forward mail for every address at this hostname to ${review.callback} on Google Cloud (${review.environment}/${review.service}). SendGrid reports spam checking on and parsed mail delivery. Hypervibe could not confirm who created this route.`;
 }
 
-export function inboundCreateAction(review: TestInboundReview): PlanAction {
+export function inboundCreateAction(review: TestInboundReview, retryOf?: string): PlanAction {
   return { id: `test-inbound:create:${review.hostname}`, type: 'create', verified: true, requiresConfirm: true,
     resource: { kind: 'email', provider: 'sendgrid', name: review.hostname },
-    reason: `Create a disposable Inbound Parse route for all mail addressed to @${review.hostname}. SendGrid will forward parsed mail to ${review.callback} on ${review.environment}/${review.service}. The public receiver treats mail as untrusted. Publishing the MX needs a separate plan.`,
-    metadata: { operation: 'testInboundCreate', review } };
+    reason: (retryOf ? 'SendGrid confirms the test inbox route is absent. ' : '') + `Create a disposable Inbound Parse route for all mail addressed to @${review.hostname}. SendGrid will forward parsed mail to ${review.callback} on ${review.environment}/${review.service}. The public receiver treats mail as untrusted. Publishing the MX needs a separate plan.`,
+    metadata: { operation: 'testInboundCreate', review, ...(retryOf ? { retryOf } : {}) } };
 }

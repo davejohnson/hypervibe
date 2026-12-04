@@ -322,6 +322,40 @@ describe('create-only disposable inbox', () => {
     expect(await applyDnsPlan(f.ctx, { ...f.params, planId: plan.planRunId, confirmActions: plan.confirmActions })).toMatchObject({ kind: 'executed', result: { success: false } });
     expect(f.tofu.apply).not.toHaveBeenCalled();
   });
+  it.each([false, true])('allows a newly approved retry after confirmed absence (old receipt: %s)', async legacy => {
+    const f = fixture();
+    const first = await f.first();
+    f.setResponse(500);
+    expect((await applyTestInbound(f.ctx, first)).success).toBe(false);
+    const target = f.ctx.repos.environments.findById(f.target.id)!;
+    const pending = target.platformBindings.testInboundEmail as Record<string, unknown>;
+    if (legacy) {
+      delete pending.attemptPlanId;
+      f.ctx.repos.environments.updatePlatformBindings(target.id, { testInboundEmail: pending });
+    }
+    f.setResponse(201);
+    const retry = await f.first();
+    expect(retry.planId).not.toBe(first.planId);
+    expect(f.ctx.repos.environments.findById(f.target.id)!.platformBindings.testInboundEmail).toEqual(pending);
+    expect((await applyTestInbound(f.ctx, first)).success).toBe(false);
+    expect((await applyTestInbound(f.ctx, { ...retry, confirmActions: [] })).success).toBe(false);
+    expect(f.writesBefore()).toHaveLength(1);
+    const applied = await applyTestInbound(f.ctx, retry);
+    expect(applied, JSON.stringify(applied)).toMatchObject({ success: true });
+    expect(f.writesBefore()).toHaveLength(2);
+    expect(await f.plan()).toMatchObject({ state: 'mx_creation' });
+  });
+
+  it('does not submit a reviewed retry if the first route appears before apply', async () => {
+    const f = fixture();
+    f.setResponse(500);
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(false);
+    const retry = await f.first();
+    f.setRoute(routeData);
+    expect((await applyTestInbound(f.ctx, retry)).success).toBe(false);
+    expect(f.writesBefore()).toHaveLength(1);
+    expect(await f.plan()).toMatchObject({ state: 'mx_creation', routeProvenance: 'externally_observed' });
+  });
   it('reviews only the MX for a matching external route and always preserves its unacknowledged provenance', async () => {
     const f = fixture();
     f.setResponse(0);
@@ -456,15 +490,13 @@ describe('create-only disposable inbox', () => {
     f.changeMxId();
     expect(await f.plan()).toMatchObject({ blocked: [expect.stringContaining('native identity changed')] });
   });
-  it.each([
-    ['absent', null, 'does not currently list a route'],
-    ['changed', { ...routeData, url: 'https://unrelated.example.net/secret' }, 'different callback or mail settings'],
-  ] as const)('reports the %s account observation after unacknowledged creation without writing', async (_, remote, detail) => {
+  it('reports a changed route after unacknowledged creation without writing', async () => {
+    const detail = 'different callback or mail settings';
     const f = fixture();
     const reviewed = await f.first();
     f.setResponse(0);
     expect((await applyTestInbound(f.ctx, reviewed)).success).toBe(false);
-    f.setRoute(remote);
+    f.setRoute({ ...routeData, url: 'https://unrelated.example.net/secret' });
     const status = await testInboundStatus(f.ctx, f.params);
     expect(status).toMatchObject({ state: 'unverified', applicationDelivery: 'unverified', reason: expect.stringContaining(detail) });
     expect(JSON.stringify(status)).not.toContain('unrelated.example.net');

@@ -10,7 +10,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { observeEngineDomainOrigin } from '../domain/services/domain-target.service.js';
 import { testInboundReceipt, testInboundReview, TEST_INBOUND_OWNER } from '../domain/plan/test-inbound-email.js';
-import { hasPublishedDomainDns, readDnsOwnedRecords } from './dns-engine.js';
+import { hasOwnedDnsRecords, hasPublishedDomainDns, readDnsOwnedRecords } from './dns-engine.js';
 import type { CommandContext } from './context.js';
 
 export interface TestInboundParams { project: Project; spec: ProjectSpec; environmentName: string; specRevision: number }
@@ -89,8 +89,10 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
   const route = await adapter.readInboundParseForCreation(review.hostname);
   if (listed.length !== (route ? 1 : 0)) return stopInbound('The SendGrid account list and exact-hostname read disagree. Preserve the route.');
   const matches = route?.url === callback && route.spam_check === true && route.send_raw === false;
-  if (receipt?.state === 'submitted') {
-    if (!route) return stopInbound('SendGrid does not currently list a route for this hostname. Its original creation remains unconfirmed. Check the original account before planning again.');
+  const retryOf = receipt?.state === 'submitted' && !route && !published && !hasOwnedDnsRecords(target, TEST_INBOUND_OWNER)
+    ? receipt.attemptPlanId ?? 'legacy' : undefined;
+  const activeReceipt = retryOf === undefined ? receipt : undefined;
+  if (activeReceipt?.state === 'submitted') {
     const accountRoute = listed[0]!;
     if (!matches || accountRoute.url !== callback || accountRoute.spam_check !== true || accountRoute.send_raw !== false) {
       return stopInbound('SendGrid reports a different callback or mail settings in the account list or exact route. Check the original route before planning again.');
@@ -101,7 +103,7 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     }
   }
   if (!receipt && route) return stopInbound('A SendGrid route already exists at this hostname. Choose an unused test hostname.');
-  if (receipt && !matches) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');
+  if (activeReceipt && !matches) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');
   const cf = ctx.repos.connections.findById(connection.connectionId);
   if (!cf || cf.provider !== 'cloudflare' || cf.status !== 'verified') return stopInbound('The DNS connection changed.');
   const cloudflare = new CloudflareAdapter();
@@ -123,7 +125,7 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
   };
   const exact = recordsAt(intent.hostname);
   const ownedMx = exact.length === 1 && exact[0]!.type === 'MX' && publicName(exact[0]!.content) === 'mx.sendgrid.net' && exact[0]!.priority === 10;
-  if (exact.length && (!receipt || !ownedMx)) return stopInbound('The hostname already has DNS records. Preserve them and select a different test hostname.');
+  if (exact.length && (!activeReceipt || !ownedMx)) return stopInbound('The hostname already has DNS records. Preserve them and select a different test hostname.');
   const publicMx = await query(intent.hostname, 15);
   const publicAbsent = publicMx.status === 'known' && publicMx.code === 3 && !publicMx.answers.length;
   const publicReady = publicMx.status === 'known' && publicMx.code === 0 && publicMx.answers.filter(a => a.type !== 46).length === 1
@@ -136,7 +138,7 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
       return stopInbound('The owned MX has disappeared or its native identity changed. No replacement is authorized.');
     }
   }
-  return { intent, dns, targetSpec: targetSpec!, target, review, adapter, receipt, published, publicReady, ownedMx, mxId, recordsAt, query,
+  return { intent, dns, targetSpec: targetSpec!, target, review, adapter, receipt: activeReceipt, retryOf, published, publicReady, ownedMx, mxId, recordsAt, query,
     hasDependentDnsRecords: (hostname: string) => records.some(record => publicName(record.name).endsWith('.' + hostname)
       || record.type === 'CNAME' && publicName(record.content) === hostname) };
 }

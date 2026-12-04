@@ -522,8 +522,9 @@ export const planRunDocumentSchema = z.object({
   }
   if (document.scope === 'test-inbound-email' || document.actions.some(action => action.metadata?.operation === 'testInboundCreate')) {
     const review = testInboundReview.safeParse(document.actions[0]?.metadata?.review);
+    const retryOf = document.actions[0]?.metadata?.retryOf;
     if (document.scope !== 'test-inbound-email' || !review.success ||
-      !isDeepStrictEqual(document.actions, [inboundCreateAction(review.data)]) || document.environmentName !== review.data.environment
+      !isDeepStrictEqual(document.actions, [inboundCreateAction(review.data, typeof retryOf === 'string' ? retryOf : undefined)]) || document.environmentName !== review.data.environment
       || !isDeepStrictEqual(document.lockEnvironmentIds, [review.data.sourceId]) || document.engine || document.dns
       || document.overrides || document.inputRequired?.length) {
       ctx.addIssue({ code: 'custom', message: 'A test inbox must contain one confirmed creation for the reviewed hostname, destination and domain owner.' });
