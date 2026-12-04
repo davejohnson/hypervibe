@@ -17,7 +17,11 @@ import * as connections from '../../domain/services/connection-ops.service.js';
 import { cloudEngineForConnection } from '../cloud-engines.js';
 import { CommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
+import { applyDatabaseAliasImports, databaseAliasImportReview } from '../engine-database-alias-imports.js';
 import * as engineSecrets from '../engine-secrets.js';
+import { azureVaultSecretName } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
+import * as paste from '../local-paste-page.js';
+import * as reveal from '../local-reveal-page.js';
 import { migrateEnvironment } from '../migrate.js';
 
 let directory: string;
@@ -140,7 +144,7 @@ describe('settings-only migration', () => {
     });
     const imported = () => (ctx.repos.environments.findById(target.id)!.platformBindings as { engine?: { importedSecrets?: string[] } }).engine?.importedSecrets;
     const migrate = (importSecrets?: boolean) => migrateEnvironment(ctx, { project, from: source.name, to: target.name, ...(importSecrets ? { importSecrets } : {}) });
-    return { migrate, writes, imported };
+    return { migrate, writes, imported, ctx, project, target };
   }
 
   it('previews the setting names and writes nothing until approved', async () => {
@@ -161,10 +165,69 @@ describe('settings-only migration', () => {
     expect(JSON.stringify(result)).not.toContain('sk_live_value');
   });
 
+  it('keeps a retired pending-only import out of later transfers after the target alias is removed', async () => {
+    const f = fixture();
+    const specs = new ProjectSpecRepository();
+    const spec = projectSpecSchema.parse(specs.findLatest(f.project.id)!.document);
+    const targetSpec = spec.environments.testing!;
+    const pending = f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: { pendingImportedSecrets: ['TARGET_APP_DB'] } })!;
+    const [reviewed] = databaseAliasImportReview(pending, targetSpec, { accountId: '111122223333' }).actions;
+    expect(applyDatabaseAliasImports(f.ctx, f.target.id, targetSpec, reviewed!.metadata?.keys)).toMatchObject({ success: true });
+    expect(f.imported()).toBeUndefined();
+    delete targetSpec.services.web!.databaseEnvAliases;
+    specs.insert(f.project.id, 2, spec);
+
+    expect(await f.migrate()).toMatchObject({ status: 'needs_secret_import', keys: ['SENTRY_DSN', 'STRIPE_KEY'] });
+    await f.migrate(true);
+    expect(f.writes).toEqual(['SENTRY_DSN', 'STRIPE_KEY']);
+    expect(f.imported()).toEqual(f.writes);
+  });
+
   it('records nothing as imported when the store rejects a value', async () => {
     const f = fixture(async (key) => key === 'STRIPE_KEY' ? 'Parameter Store did not accept STRIPE_KEY (AccessDenied).' : undefined);
     const result = await f.migrate(true);
     expect(result).toMatchObject({ status: 'blocked', message: 'Parameter Store did not accept STRIPE_KEY (AccessDenied). Nothing was recorded as imported. Run the migration again.' });
     expect(f.imported()).toBeUndefined();
+  });
+});
+
+describe.each(['aws', 'azure'] as const)('%s retained database imports', provider => {
+  it('blocks collection and reveal when a new declaration reuses a retired destination', async () => {
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'retained', defaultPlatform: provider });
+    const environment = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
+    const key = provider === 'azure' ? 'APP__DB' : 'APP_DB';
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { testing: { hosting: { provider }, services: { web: {} } } },
+      secrets: { [key]: { ownership: 'hypervibe', generator: 'random-base64url-32-v1', environments: ['testing'] } },
+    });
+    const observe = vi.fn(async () => 'present' as const);
+    const write = vi.fn(async () => undefined);
+    const read = vi.fn(async () => ({ value: 'synthetic-old-value' }));
+    vi.spyOn(cloudEngineForConnection(provider)!, 'secretStore').mockResolvedValue({
+      name: 'test store', nativeSecretId: name => provider === 'azure' ? azureVaultSecretName('testing', name) : name, observe, read, write,
+    });
+    const existing = await engineSecrets.engineSecretStore(ctx, project, spec, 'testing');
+    if ('blocked' in existing) throw new Error(existing.blocked);
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { retainedDatabaseAliasImports: ['APP_DB'] } });
+    // An earlier page holds this same store when its owner clicks after retirement.
+    expect(await existing.read!(key)).toEqual({ error: expect.stringContaining('previous database alias import') });
+    expect(await existing.write(key, 'synthetic-outside-value')).toContain('previous database alias import');
+    vi.spyOn(reveal, 'serveRevealPage').mockImplementation(async page => { await page.read(); return { status: 'viewed', message: 'viewed' }; });
+    vi.spyOn(paste, 'serveMultiPastePage').mockImplementation(async page => {
+      await page.accept(key, 'synthetic-outside-value');
+      return { status: 'connected', provider: page.provider, scope: page.scope, message: 'saved' };
+    });
+    const params = { project, spec, environmentName: 'testing' };
+    const viewed = await engineSecrets.revealGeneratedSecret(ctx, { ...params, key });
+    spec.secrets[key] = { ownership: 'delegated', principal: 'owner', environments: ['testing'], required: true, driftPolicy: 'preserve' };
+    const collected = await engineSecrets.collectOutsideKeys(ctx, { ...params, keys: [key] });
+    expect({ viewed: viewed.status, collected: collected.status, reads: read.mock.calls.length, writes: write.mock.calls.length })
+      .toEqual({ viewed: 'blocked', collected: 'blocked', reads: 0, writes: 0 });
+    expect(viewed.message).toContain('previous database alias import');
+    expect(reveal.serveRevealPage).not.toHaveBeenCalled();
+    expect(paste.serveMultiPastePage).not.toHaveBeenCalled();
+    expect(await existing.write('PARTNER', 'synthetic-setting')).toBeUndefined();
+    expect(write).toHaveBeenCalledExactlyOnceWith('PARTNER', 'synthetic-setting');
   });
 });
