@@ -1279,8 +1279,7 @@ const AUTO_TIERING_HOSTING: Record<string, { hosting: string; cloud: string }> =
 /** Why autoTiering cannot be honored for this bucket; undefined when it can. A declared setting is never silently dropped. */
 export function autoTieringProblem(storageProvider: string, hostingProvider: string): string | undefined {
   if (storageProvider === 'azureblob') {
-    return 'autoTiering is not available on Azure. Azure tracks when files were last read for a whole storage account, which every container in the environment shares, '
-      + 'and it charges for reading files it has moved to a cooler tier, so Hypervibe cannot offer the same setting for one container. Remove autoTiering.';
+    return 'Azure Smart tier sets the default for the whole storage account, including other containers. Remove autoTiering from this container.';
   }
   const supported = AUTO_TIERING_HOSTING[storageProvider];
   if (!supported) return 'autoTiering is available only for Google Cloud Storage ("gcs") and Amazon S3 ("s3") buckets. Remove autoTiering.';

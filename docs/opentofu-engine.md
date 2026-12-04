@@ -736,8 +736,20 @@ configuration as before the setting existed.
 On AWS the same setting adds a lifecycle rule that moves files of 128 KB or
 more to S3 Intelligent-Tiering; only its automatic, instantly readable tiers
 are used. Removing it stops new moves and leaves moved files where they are.
-The spec refuses the setting for Azure, Railway and any bucket its
-environment's engine does not manage, so it is never silently ignored.
+On Azure, the environment's containers share one locally redundant storage
+account. Smart tier is generally available in regions with zone redundancy and
+requires a zone-redundant Standard GPv2 account. Enabling it changes the default
+for eligible block blobs in every container. Hypervibe therefore declines a
+request to enable it on one container. Azure charges for monitoring objects
+larger than 128 KiB and bills access operations at hot-tier rates. Smart tier
+waives data retrieval fees. [Microsoft's Smart tier documentation](https://learn.microsoft.com/en-us/azure/storage/blobs/access-tiers-smart)
+
+Hypervibe's pinned AzureRM 5.11.0 exposes Smart tier on the storage account.
+[Account settings](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.11.0/website/docs/r/storage_account.html.markdown)
+and [container settings](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.11.0/website/docs/r/storage_container.html.markdown).
+
+The spec also refuses the setting for Railway and for buckets the environment's
+engine does not manage.
 
 No live run has been made of this setting on any cloud.
 
