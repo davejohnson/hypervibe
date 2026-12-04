@@ -17,6 +17,15 @@ function executeRestore(script: string, restoreExit: number, diagnostic: string)
   const directory = mkdtempSync(path.join(tmpdir(), 'hv-restore-script-'));
   const tools: Record<string, string> = {
     psql: `
+      # The held session: answer once the last statement arrives, then stay until the script lets go.
+      HELD=true; for ARG in "$@"; do case "$ARG" in -c|--command|--command=*) HELD=false ;; esac; done
+      if [ "$HELD" = true ] && [ -p /dev/stdin ]; then
+        while IFS= read -r LINE; do case "$LINE" in *hv-frozen*)
+          printf 'manifest:%s\\n' "$1" >> "$TEST_TRACE"
+          printf '00000003-0000001B-1\\n{"tables" : { "public.invoices" : "1:42" }, "totalRows" : "1", "version" : "160000"}\\nhv-frozen\\n'
+          cat > /dev/null; exit 0 ;; esac; done
+        exit 0
+      fi
       case "$*" in
         *pg_control_system*)
           if [ "$1" = source ]; then printf '101:736f75726365\\n'; else printf '202:746172676574\\n'; fi ;;

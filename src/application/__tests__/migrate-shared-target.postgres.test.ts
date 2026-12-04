@@ -15,7 +15,7 @@ import { FIXTURE, bin, close, connect, fill, ownDatabase, root, scalar, sharedDa
 
 let runs = 0;
 /** Runs one generated script as its job would, and returns its single result line. */
-function run(script: string, env: Record<string, string>) {
+function run(script: string, env: Record<string, string>, tools_: Record<string, string> = {}) {
   const directory = path.join(root!, `migrate-${++runs}`);
   const tools = path.join(directory, 'tools');
   mkdirSync(tools, { recursive: true });
@@ -28,6 +28,7 @@ function run(script: string, env: Record<string, string>) {
     '  -o) cp "$TEST_DUMP" "$2"; exit $? ;;',
     'esac; shift; done', ''].join('\n'));
   chmodSync(path.join(tools, 'curl'), 0o755);
+  for (const [name, body] of Object.entries(tools_)) { writeFileSync(path.join(tools, name), body); chmodSync(path.join(tools, name), 0o755); }
   // hv_migrate's scripts set pipefail, which the job image's shell has and dash has not; the existing script tests run them with bash too.
   const execution = spawnSync('bash', ['-c', script.replaceAll('/tmp/', `${directory}/`)], { encoding: 'utf8', timeout: 120_000,
     env: { PATH: `${tools}:${bin}:/usr/bin:/bin`, UPLOAD_URL: 'https://fixture.invalid/put', DUMP_URL: 'https://fixture.invalid/get', TEST_DUMP: dump, TEST_TRACE: trace, ...env } });
@@ -76,6 +77,22 @@ describe('a Railway copy into one environment\'s database on the shared server',
     expect(again.result.ok).toBe(true);
     expect(await scalar(staging, `SELECT (to_regclass('public.written_after_copy') IS NULL)::text || (to_regnamespace('made_after_copy') IS NULL)::text`)).toBe('truetrue');
     expect(await holdings(production)).toBe(before);
+  }, 180_000);
+
+  it('exports and fingerprints a running source from one moment, so a write made while it is exported cannot fail the comparison', async () => {
+    const source = await ownDatabase();
+    await fill(source, [...FIXTURE, `CREATE TABLE heartbeat (id integer PRIMARY KEY, beat integer)`, `INSERT INTO heartbeat VALUES (1, 0)`]);
+    const target = await sharedDatabase();
+    // The app's worker stamps a row between the fingerprint and the dump, as a job queue does every minute.
+    const exported = run(databaseExportScript({ sharedTarget: true }), { SOURCE_DATABASE_URL: source.url }, { pg_dump: ['#!/bin/sh',
+      `${bin}/psql "$SOURCE_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -c "UPDATE heartbeat SET beat = beat + 1" >/dev/null || exit 9`,
+      `exec ${bin}/pg_dump "$@"`, ''].join('\n') });
+    expect(exported.result, JSON.stringify(exported.result)).toMatchObject({ ok: true });
+    expect(await scalar(source, `SELECT beat::text FROM heartbeat`)).toBe('1');
+    const restored = restoreInto(target, target, source);
+    expect(restored.result, JSON.stringify(restored.result)).toMatchObject({ ok: true });
+    expect(manifestsMatch(exported.result.source, restored.result.target)).toEqual({ match: true, differences: [] });
+    expect(await scalar(target, `SELECT beat::text FROM heartbeat`)).toBe('0');
   }, 180_000);
 
   it('refuses, before clearing anything, a connection that opens another environment\'s database or a role that is not the owner', async () => {
