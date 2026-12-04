@@ -318,10 +318,13 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
   const staleRecovery = 'The local project-state recovery authorization does not match the current evidence. Preview the existing project again.';
   if (recoveryRequested && (params.confirm || !/^[a-f0-9]{64}$/.test(params.recoverProjectState!))) return fail(staleRecovery);
   if (!params.confirm && params.gcpSetupPlanId !== undefined) return fail('Supply gcpSetupPlanId when confirming the reviewed Google Cloud setup plan.');
-  const state: EngineStateIdentity = { provider: 'gcp', projectId: params.projectId, environmentId: params.gcpProjectId, partition: 'project-shared' };
+  // API enablement can be reviewed even when the app's unrelated project setup has drifted.
+  const provider = params.contribution.id === 'recaptcha-api' ? 'google-recaptcha' : 'gcp';
+  const reportScope = { ...params, provider } as const;
+  const state: EngineStateIdentity = { provider, projectId: params.projectId, environmentId: params.gcpProjectId, partition: 'project-shared' };
   const paths = engineStatePaths(state, params.dataDir);
   try {
-    setupPlansDirectory(params);
+    setupPlansDirectory(reportScope);
     ensureEngineStateDirectories(paths);
   } catch {
     return fail('The private Google Cloud setup state directory could not be opened.');
@@ -667,7 +670,11 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         if (digest(actual) !== digest(expected)) return fail('The displayed actions do not exactly cover the reviewed application permission changes.');
       }
       if (planned.blockers.length || unexpected) return fail(planned.blockers.join(' ') || 'The setup plan changes resources outside this approval. Review the affected project setup separately.');
-      if (rename) {
+      if (provider === 'google-recaptcha') {
+        for (const action of planned.actions.filter(action => action.type !== 'noop')) {
+          action.reason = 'Allows this Google project to create and manage reCAPTCHA keys for its websites. Assessments may incur usage charges.';
+        }
+      } else if (rename) {
         const projectAction = planned.actions.find(action => action.id === 'project-setup:' + bootstrapProjectAddress);
         if (projectAction) projectAction.resource.name = rename.before === rename.after ? `Google project “${rename.after}”`
           : `Rename Google project ${rename.projectNumber} from “${rename.before}” to “${rename.after}”`;
@@ -682,9 +689,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const prior = readJson<SetupPreview | undefined>(previewFile, undefined);
       if (prior) {
         if (prior.intent !== intent) return fail('The prior Google Cloud setup preview has an unexpected identity.');
-        preserveSetupReport(params, { ...prior, createdAt: prior.createdAt ?? fs.statSync(previewFile).mtime.toISOString() }, params.auth.redact);
+        preserveSetupReport(reportScope, { ...prior, createdAt: prior.createdAt ?? fs.statSync(previewFile).mtime.toISOString() }, params.auth.redact);
       }
-      const report = saveSetupReport(params, saved, params.auth.redact);
+      const report = saveSetupReport(reportScope, saved, params.auth.redact);
       if (saved.requiresPlanId && (changingPayer || !hardenPrivateFile(marker))) {
         if (changingPayer) {
           // Retire the old confirmable preview before publishing its replacement.
@@ -707,7 +714,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       }
       return { success: true, mode, planId: saved.planId, actions: planned.actions, ...(saved.requiresPlanId ? { requiresPlanId: true } : {}), ...report };
     }
-    const report = saveSetupReport(params, saved, params.auth.redact);
+    const report = saveSetupReport(reportScope, saved, params.auth.redact);
     // Older preview files gain display defaults when rendered. Keep the receipt bound to the original saved document.
     const executionDigest = originalReviewDigest!;
     recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'running');
@@ -721,7 +728,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
         ...(archiveGuards.length && { verifySavedPlan: (raw: unknown) => (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses)) && preservesBackupAccess(raw, configuration, archiveGuards) }) });
       if (addresses.some((address) => applied.outcomes[address] !== 'succeeded')) {
-        return fail((applied.diagnostics.join(' ') || 'Project setup has not converged. Preview again to inspect the remaining work.') + serviceStillTurningOn(applied.diagnostics.join(' '), addresses));
+        const diagnostics = applied.diagnostics.join(' ');
+        const propagation = provider === 'gcp' ? serviceStillTurningOn(diagnostics, addresses) : '';
+        return fail((diagnostics || 'Project setup has not converged. Preview again to inspect the remaining work.') + propagation);
       }
     } else writeJson(manifestFile, saved.manifest);
     if (backupAccess && (!await params.observeBackupAccessAfterApply!() || !await inspectBackupAccess('after'))) {

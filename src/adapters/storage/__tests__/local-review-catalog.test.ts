@@ -148,8 +148,8 @@ describe('local review catalog', () => {
     expect(() => catalog.approve(id,digest)).toThrow();
   });
 
-  function savedGoogleSetup() {
-    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir};
+  function savedGoogleSetup(provider?: 'gcp' | 'google-recaptcha') {
+    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir,provider};
     const folder = setupPlansDirectory(scope);
     fs.mkdirSync(folder,{recursive:true});
     const planId = 'setup-'+randomUUID(), intent = 'a'.repeat(64), createdAt = new Date().toISOString();
@@ -172,8 +172,8 @@ describe('local review catalog', () => {
     return {scope,folder,planId,intentFile,saved,catalog,reportFile,snapshot};
   }
 
-  it('shows complete permission changes and rechecks the native setup manifest and encrypted plan', () => {
-    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup();
+  it.each(['gcp', 'google-recaptcha'] as const)('rechecks the saved %s setup manifest and native plan', provider => {
+    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup(provider);
     fs.unlinkSync(reportFile); // Older previews have only the native plan.
     expect(catalog.get(planId)?.status).toBe('Awaiting approval');
     fs.writeFileSync(reportFile,snapshot);

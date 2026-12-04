@@ -10,7 +10,7 @@ import { writePlanReport } from './write-plan-report.js';
 const setupId = /^setup-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const intentFile = /^setup-([a-f0-9]{64})\.json$/;
 
-type SetupScope = { projectId: string; gcpProjectId: string; projectName?: string; dataDir?: string };
+type SetupScope = { projectId: string; gcpProjectId: string; projectName?: string; dataDir?: string; provider?: 'gcp' | 'google-recaptcha' };
 interface ReportSource {
   planId: string;
   setupPurpose?: PlanReport['setupPurpose'];
@@ -29,9 +29,9 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 /** Check every directory inside the configured data root before reading, writing or creating setup files. */
-export function setupPlansDirectory({ projectId, gcpProjectId, dataDir = getDataDir() }: SetupScope): string {
+export function setupPlansDirectory({ projectId, gcpProjectId, dataDir = getDataDir(), provider = 'gcp' }: SetupScope): string {
   const base = path.resolve(dataDir);
-  const { plans } = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, base);
+  const { plans } = engineStatePaths({ provider, projectId, environmentId: gcpProjectId, partition: 'project-shared' }, base);
   let current = base;
   for (const component of ['', ...path.relative(base, plans).split(path.sep)]) {
     current = path.join(current, component);
@@ -135,7 +135,6 @@ export function findSavedSetupReport(projectId: string, gcpProjectId: string, pl
   if (!setupId.test(planId) || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(gcpProjectId)) return;
   const scope = { projectId, gcpProjectId, projectName, dataDir };
   const directory = setupPlansDirectory(scope);
-  if (!fs.existsSync(directory)) return;
   const report = storedReport(directory, scope, planId);
   if (report) return writePlanReport(directory, { ...report, approval: 'whole-plan',
     cloudTarget: { provider: 'gcp', projectId: gcpProjectId },
@@ -143,7 +142,7 @@ export function findSavedSetupReport(projectId: string, gcpProjectId: string, pl
 
   // Older releases keyed their current approval by intent. Search only those
   // manifests in this exact state partition, never a latest plan or another project.
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+  for (const entry of fs.existsSync(directory) ? fs.readdirSync(directory, { withFileTypes: true }) : []) {
     const intent = intentFile.exec(entry.name)?.[1];
     if (!intent || !entry.isFile()) continue;
     const file = path.join(directory, entry.name);
@@ -163,4 +162,7 @@ export function findSavedSetupReport(projectId: string, gcpProjectId: string, pl
       createdAt: typeof saved.createdAt === 'string' ? saved.createdAt : fs.statSync(file).mtime.toISOString(),
     });
   }
+  const recaptchaDirectory = setupPlansDirectory({ ...scope, provider: 'google-recaptcha' });
+  const recaptchaReport = storedReport(recaptchaDirectory, scope, planId);
+  if (recaptchaReport) return writePlanReport(recaptchaDirectory, recaptchaReport);
 }

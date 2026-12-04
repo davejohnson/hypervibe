@@ -40,6 +40,8 @@ import { runGcpProjectRemoval } from '../../application/gcp-project-removal.js';
 import { runAwsSetupRemoval } from '../../application/aws-setup-removal.js';
 import { runAzureSetupRemoval } from '../../application/azure-setup-removal.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.execute.js';
+import * as gcpSetup from '../../domain/services/gcp-project-setup.service.js';
+import { GcpBootstrapClient } from '../../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { registerConnectionsTools } from '../connections.tools.js';
 import { createToolContext } from '../../application/context.js';
 import { runCli } from '../../interfaces/cli/run.js';
@@ -101,6 +103,61 @@ async function makeClient() {
 }
 
 describe('hv_connections', () => {
+  it('previews enabling only reCAPTCHA in the exact Google project and verifies after approval', async () => {
+    const project = new ProjectRepository().create({ name: 'sample-app', gitRemoteUrl: 'https://github.com/example/sample-app.git' });
+    const projectId = 'sample-google-app';
+    const planId = 'setup-64911623-ce53-47a6-a049-741b7516e1a7';
+    vi.spyOn(cloudPrepare, 'getDefaultAdminAccessToken').mockResolvedValue('private-test-token');
+    vi.spyOn(GcpBootstrapClient.prototype, 'getProject').mockResolvedValue({ name: 'projects/12345', projectId, state: 'ACTIVE' });
+    const state = vi.spyOn(GcpBootstrapClient.prototype, 'getServiceState').mockResolvedValue('DISABLED');
+    const finishReview = vi.fn();
+    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ confirm }) => {
+      if (confirm) state.mockResolvedValueOnce('ENABLED');
+      return { success: true, mode: confirm ? 'confirm' : 'preview', planId, requiresPlanId: true, finishReview };
+    });
+    const client = await makeClient();
+    const input = { project: project.name, action: 'prepare', provider: 'google-recaptcha', scope: 'example/sample-app#gcp:' + projectId };
+    try {
+      const wrong = await client.call('hv_connections', { ...input, scope: 'example/other-app#gcp:' + projectId });
+      expect(wrong.ok).toBe(false);
+      const unreviewed = await client.call('hv_connections', { ...input, confirm: true });
+      expect(unreviewed.ok).toBe(false);
+      expect(run).not.toHaveBeenCalled();
+      const preview = await client.call('hv_connections', input);
+      expect(preview).toMatchObject({ ok: true, confirmation: { retryInput: { ...input, gcpSetupPlanId: planId } } });
+      const wanted = 'recaptchaenterprise.googleapis.com';
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ confirm: false, gcpProjectId: projectId,
+        contribution: { id: 'recaptcha-api', configuration: expect.objectContaining({
+          resources: { 'google_project_service.recaptchaenterprise_googleapis_com': expect.any(Object) },
+          files: expect.any(Object),
+        }) },
+      }));
+      run.mockResolvedValueOnce({ success: false, mode: 'confirm', error: 'Google refused to enable the API.' });
+      expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({
+        ok: false, error: { message: 'Google refused to enable the API.' },
+      });
+      expect(finishReview).not.toHaveBeenCalled();
+
+      const applied = await client.call('hv_connections', preview.confirmation.retryInput);
+      expect(applied.ok).toBe(true);
+      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, gcpSetupPlanId: planId, requireBrowserApproval: true }));
+      expect(state).toHaveBeenLastCalledWith(projectId, wanted);
+      expect(finishReview).toHaveBeenCalledWith('applied');
+      expect(JSON.stringify(applied)).not.toContain('private-test-token');
+
+      run.mockResolvedValueOnce({ success: true, mode: 'confirm', planId, finishReview });
+      expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({
+        ok: false, error: { message: expect.stringContaining('not confirmed') },
+      });
+      expect(finishReview).toHaveBeenLastCalledWith('failed');
+      state.mockResolvedValue('ENABLED');
+      const count = run.mock.calls.length;
+      expect(await client.call('hv_connections', input)).toMatchObject({ ok: true, data: { enabled: true } });
+      expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({ ok: true, data: { enabled: true } });
+      expect(run).toHaveBeenCalledTimes(count);
+    } finally { await client.close(); }
+  });
+
   it('exposes the standalone worker check without a confirmation or a plan continuation', async () => {
     const project = new ProjectRepository().create({ name: 'worker-check' });
     const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({
