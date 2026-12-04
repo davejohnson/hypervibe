@@ -23,6 +23,43 @@ provider matrix checks, and behavioral lifecycle-harness tests. These checks do
 not use cloud credentials or create infrastructure. Existing scheduled checks
 remain read-only; this change does not enable scheduled billable fixtures.
 
+## Recheck the running test apps
+
+Run the same checks against all deployed, nonproduction Google Cloud, AWS and
+Azure environments in a dedicated database fixture repository. This uses the
+existing Hypervibe connection and HTTPS address for each environment. It makes
+synthetic database and bucket writes through the app and queues one test job.
+
+```sh
+HYPERVIBE_LIVE_PROFILE=verify-existing \
+HYPERVIBE_LIVE_PROJECT=disposable-fixture \
+HYPERVIBE_LIVE_DATA_DIR=/absolute/hypervibe-state \
+HYPERVIBE_LIVE_REPOSITORY_WORKTREE=/absolute/fixture-checkout \
+HYPERVIBE_LIVE_VERIFY_RELEASE=manual-baseline \
+npm run test:providers:fixtures
+```
+
+Each environment gets its own result. A pass requires the expected app response,
+a database write, a bucket round trip, a recent worker write, a completed
+on-demand job, and a recent scheduled execution. `HYPERVIBE_LIVE_VERIFY_ENVIRONMENTS`
+can select a comma-separated subset. Set `HYPERVIBE_LIVE_VERIFY_RELEASE` to check
+the release marker and the persisted database record. Set
+`HYPERVIBE_LIVE_VERIFY_LOGS=1` on a deployment of the current fixture to emit a
+unique line and require Hypervibe to retrieve it from the cloud log stream.
+An empty log response does not pass the log check.
+
+## Checks to run before retiring the fixtures
+
+| Capability | Live evidence to collect |
+| --- | --- |
+| Local and GitHub releases | Check the initial app, a committed update, and the published workflow. Verify the expected release marker and same database record after each update. Exercise a failed release and immutable rollback separately. |
+| Custom HTTPS and DNS | Run the [DNS lifecycle fixture](../test/provider-conformance/DNS-LIFECYCLE.md) against an authorized Cloudflare test hostname and a running fixture. Verify routing, certificates, a record update and removal, and preservation of a neighboring record. |
+| SendGrid | Use a disposable sender or [test inbox](disposable-inbound-email.md). Verify management and an actual send or inbound parse separately, then verify the matching delivery or receipt and retire the test route. |
+| Secrets and access | Verify the running app reads its saved secret, an unrelated workload cannot read it, and the intended app operation works after a reviewed rotation. |
+| Backups and restore | Check the configured database and bucket policies. Use synthetic data for a separately selected restore into an isolated destination and compare the recovered contents. |
+| Logs and runtime status | Require an emitted marker in Hypervibe's log results. Check the worker and scheduled-job status. Exercise a known failure before relying on logs or status alone. |
+| Teardown | Save provider inventory and release evidence first. Apply the reviewed teardown, check each recorded native resource is gone, and record retained snapshots and shared setup with their costs. |
+
 ## Implemented live profiles
 
 The explicit registry is
@@ -131,11 +168,10 @@ that exact platform is dedicated to these tests:
 ```
 
 The runner checks every field against the actual selected target. For Railway
-and Cloudflare use the respective profile ID, omit `region` and `runtimeServiceAccountEmail`, and include
-`nativeEnvironmentId` for the prepared Railway environment. Cloudflare uses its
-prepared Railway project as `nativeProjectId`; its separate cleanup journal
-records the exact Cloudflare account and zone. A marker cannot bypass a blocked
-Hypervibe plan or confer ownership on existing resources.
+omit `region` and `runtimeServiceAccountEmail` and include `nativeEnvironmentId`.
+The [DNS lifecycle runner](../test/provider-conformance/DNS-LIFECYCLE.md) has its
+own marker for the exact DNS zone and hostname. Markers identify the approved
+test target. Hypervibe still checks ownership and plan scope.
 
 ## GCP preview, continuation and cleanup
 
@@ -280,7 +316,7 @@ reverse migrations as part of the drill. GitHub workflow dispatch, application
 data continuity, schema incompatibility and the subsequent noop plan still
 require separate live proof on each cloud. See [the rollback issue](https://github.com/davejohnson/hypervibe/issues/789).
 
-## Railway and Cloudflare prerequisites
+## Railway prerequisites
 
 Railway additionally requires `HYPERVIBE_LIVE_REPOSITORY_WORKTREE`,
 `HYPERVIBE_LIVE_DATA_DIR`, `HYPERVIBE_TEST_GITHUB_REPOSITORY`,
@@ -310,24 +346,12 @@ reviewed PR flow, waits for those PRs to be reviewed and merged, dispatches
 release artifact and running response for both revisions. Repository access,
 Actions credentials and an available reviewer are fixture prerequisites.
 
-Cloudflare requires a prepared checkout/state directory and marker, the same
-Railway access for its origins, `HYPERVIBE_TEST_GITHUB_REPOSITORY`,
-`HYPERVIBE_TEST_CLOUDFLARE_API_TOKEN`, optional
-`HYPERVIBE_TEST_CLOUDFLARE_ACCOUNT_ID`, and
-`HYPERVIBE_TEST_CLOUDFLARE_LOAD_BALANCER_HOSTNAME` under a dedicated test zone.
-The hostname must begin `hv-conformance-`. Its `conformance` environment must
-already declare and serve `origin-a` and `origin-b`; origins must be public HTTPS
-endpoints and return the fixture JSON body with revision `live`. The initial
-platform plan must be a noop before adding the load balancer. A new run requires
-`HYPERVIBE_LIVE_AUTHORIZE_LIFECYCLE=1` for its declared creation, monitor update and
-exact cleanup; resume uses the saved journal for cleanup only.
-
 ## Failure recovery and evidence
 
 GCP and Railway share the tested lifecycle driver in
 [`lifecycle-live-harness.ts`](../test/provider-conformance/lifecycle-live-harness.ts).
-Cloudflare uses its exact-ID cleanup driver in
-[`cloudflare-cleanup-harness.ts`](../test/provider-conformance/cloudflare-cleanup-harness.ts).
+Cloudflare and the other DNS providers use the
+[DNS lifecycle runner](../test/provider-conformance/DNS-LIFECYCLE.md).
 All preserve private durable inventory before deletion and after attempted
 applies. Normal failures and handled interruptions attempt dependency-ordered
 cleanup. A hard process kill can require a separate cleanup run; the journal and
@@ -336,15 +360,15 @@ unrecorded creates, or a still-present resource fail cleanup. No empty local
 state is accepted as proof of provider absence.
 
 For GCP/Railway, rerun the same profile, target, checkout, credentials and journal
-with `HYPERVIBE_LIVE_CLEANUP_ONLY=1`. Cloudflare detects its existing journal and
-runs cleanup only. Do not delete or edit recovery state to make a run pass. Keep
+with `HYPERVIBE_LIVE_CLEANUP_ONLY=1`. The DNS runner also takes that flag and
+requires its original marker and journal. Keep
 failure evidence for diagnosis. A new fixture uses a new dedicated journal only
 after prior cleanup is independently verified.
 
 A completed GCP/Railway journal must record all four checks: created, noop,
 updated, and provider-confirmed absent. A preview or cleanup-only run cannot
-supply missing create/update proof. Cloudflare requires its complete resource
-checks plus successful create/update/health assertions. Record the date, tested
+supply missing create/update proof. DNS requires native record checks and a
+successful HTTPS response during the lifecycle. Record the date, tested
 commit, exact profile, safe native inventory and outcome with live evidence;
 never include tokens, credential files, raw provider logs, full plans or state.
 
