@@ -811,15 +811,21 @@ one Google project or region. Verified offline through `hv_plan` and
 
 Not available on the shared server yet; each is refused with a plain message
 before anything is requested or created: on-demand workers that count pending
-work, migration to or from it (by spec or by saved record), declarative
+work, migration from it (by spec or by saved record), migration to it from
+anything but a Railway PostgreSQL database, declarative
 `dataMigration`, direct queries (`hv_db_query`), `database.size`,
 `database.version`, `deletionProtection: true` (only the server is protected;
 removing an environment's database always asks for confirmation). Moving an
 existing database onto it or off it is described below. Backups, checkpoints and restore drills
-from the spec are refused for every engine database already. Extensions that
-need Cloud SQL's elevated role cannot be installed by the app's logins there,
-and Hypervibe cannot detect that a migration needs one: such an app must keep
-its own server for now.
+from the spec are refused for every engine database already. Extensions
+cannot be installed by the app's logins there. `hv_migrate` from Railway
+checks the source for them before exporting and refuses; an app that installs
+one later, in its own migrations, fails there, so such an app must keep its
+own server for now.
+
+`hv_migrate` from a Railway PostgreSQL database into an environment's database
+on the shared server is implemented and has not been run live
+([what it does and refuses](data-migration.md#into-a-database-on-the-apps-shared-database-server)).
 
 Run once against Google Cloud on November 23, 2026 (Hypervibe 0.1.52, a new
 project in `us-central1`, a scratch app with one web service and two
