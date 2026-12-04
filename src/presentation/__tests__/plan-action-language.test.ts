@@ -370,6 +370,9 @@ describe('the approval page after a click-through of real saved plans', () => {
     const html = page(plan([act('service:web', 'web', { kind: 'service' }), ...adopted]));
     expect(html).toContain('<a href="#action-1">Bring 3 secrets under Hypervibe management</a>');
     expect(html).not.toContain('Update 3 secrets');
+    const updated = adopted.map(item => ({ ...item, reason: item.reason!.slice(0, -1) + ' and update its settings.' }));
+    expect(page(plan([act('service:web', 'web', { kind: 'service' }), ...updated])))
+      .toContain('Bring 3 secrets under Hypervibe management and update their settings');
     expect(page(plan([act('service:web', 'web', { kind: 'service' }), ...['a', 'b', 'c'].map(name => act('secret:' + name, name))])))
       .toContain('<a href="#action-1">Update 3 secrets</a>');
   });
