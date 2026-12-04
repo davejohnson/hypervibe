@@ -35,7 +35,7 @@ jobs:
         run: |
           set -o pipefail
           (
-            npm run test:fast -- --shard=2/2
+            npm run test:fast -- --shard=2/3
           ) 2>&1 | tee hypervibe-failure-evidence/1.log
       - name: Upload non-secret failure evidence
         if: failure()
