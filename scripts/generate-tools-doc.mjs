@@ -36,7 +36,7 @@ const groups = new Map([
   ['Secrets', /^hv_secrets$/],
   ['CI', /^hv_ci_/],
   ['App Store & iOS', /^hv_appstore_/],
-  ['Developer experience', /^hv_runs$/],
+  ['Developer experience', /^hv_(runs|review_wait)$/],
 ]);
 
 let md = '';

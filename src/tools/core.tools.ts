@@ -27,7 +27,7 @@ import { observeBackupHealth } from '../domain/services/backup-health.service.js
 import { assessBackupReadiness, backupEvidenceSummary } from '../domain/services/backup-readiness.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
-import { providerRegistry } from '../domain/registry/provider.registry.js';
+import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
 import { canonicalizeLegacyGitHubSpec, deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import {
   currentProjectSpecSchema, effectiveBranchCiAutoDeploy, projectSpecFieldsSchema,
@@ -61,7 +61,7 @@ import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
 import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
-import { planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
+import { hostedDomainAdoptionStatus, planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
 import { planEmailDns } from '../application/dns-integrations.js';
 import { statusWithSpend } from '../application/environment-spend.js';
@@ -897,9 +897,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if ('blocked' in plan) return commandError('VALIDATION', 'The test inbox cannot proceed.', { details: { blocked: plan.blocked } });
         return commandSuccess({ ...('planRunId' in plan && plan.planRunId && { planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId) }),
           scope, state: plan.state, environment: plan.environmentName, confirmActions: plan.confirmActions,
+          ...('routeProvenance' in plan && { routeProvenance: plan.routeProvenance }),
           actions: plan.actions.map(({ metadata: _metadata, ...action }) => action) }, {
           hint: plan.state === 'configured' ? 'Routing is configured. Send and retrieve a synthetic message through the receiving application to check delivery.'
             : plan.state === 'dns_propagation' ? 'The native MX is present. Check this plan again after public DNS propagates.'
+            : 'routeProvenance' in plan && plan.routeProvenance === 'externally_observed' ? 'Open the saved MX review. After browser approval, use hv_apply with useBrowserApproval=true, then run the test inbox plan again.'
             : 'Review this exact step, apply it, then run the test inbox plan again.', next: plan.confirmActions.length ? ['hv_apply'] : [] });
       }
       if (scope === 'domain-handoff') {
@@ -1246,8 +1248,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
   commands.register(
     'hv_status',
     'Show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
-    { project: projectField, env: envField },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env }, sharedNotes) => {
+    { project: projectField, env: envField, scope: z.literal('domain-adoption').optional().describe('Check the existing source hostname’s saved DNS adoption receipt and reverify a completed import.') },
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
@@ -1258,6 +1260,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       sharedNotes.push(...await describeMovedDomainRecord(ctx, { project, spec: specResult.spec, environmentName: envName }));
       const envSpec = specResult.spec.environments[envName];
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+      if (scope === 'domain-adoption') {
+        if (!envSpec?.domain || !retainedEnvironment) return commandError('NOT_FOUND', 'Choose an existing source environment with a declared hostname.');
+        const observation = await hostedDomainAdoptionStatus(ctx, project, envSpec, retainedEnvironment, specResult.revision);
+        return commandSuccess({ environment: envName, scope, ...observation }, { hint: observation.reason, next: observation.status === 'verified' ? [] : ['hv_inspect', 'hv_plan'] });
+      }
       const access = () => ownerAccessReview(ctx, project.id, retainedEnvironment, specResult.spec, envName);
       const lifecycleFailure = envSpec ? firstProviderSpecValidationFailure(specResult.spec, envName) : undefined;
       const retainedDatabases = envSpec && (isEngineManaged(envSpec) || lifecycleFailure)
@@ -1400,6 +1407,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         observed,
         local,
         providerBehavior: hostingMetadata?.orchestration?.diff,
+        databaseTeardownVolumeProvider,
         customDomainManagement: hostingMetadata?.lifecycle?.hosting?.customDomains,
         customDomainRetarget: hostingMetadata?.lifecycle?.hosting?.customDomainRetarget,
         customDomainTrafficProxy: hostingMetadata?.lifecycle?.hosting?.domainTrafficProxy,
@@ -1817,9 +1825,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
 
       const { result, envName } = outcome;
-      const appliedScope = asRecord(ctx.repos.runs.findById(planId)?.plan)?.scope;
+      const appliedPlan = asRecord(ctx.repos.runs.findById(planId)?.plan);
+      const appliedScope = appliedPlan?.scope;
+      const inboxSource = asRecord(asRecord(appliedPlan?.dns)?.source);
       const credentialPlan = appliedScope === 'credentials';
-      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"' : 'hv_plan';
+      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"'
+        : appliedScope === 'test-inbound-email' || inboxSource?.kind === 'test-inbound-email' ? 'hv_plan scope="test-inbound-email"' : 'hv_plan';
       const secretOnly = appliedScope === 'secrets' || credentialPlan;
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
       const pending = result.receipts.filter((r) => r.status === 'pending');
@@ -1858,7 +1869,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(result.error ? { error: result.error } : {}),
         },
         {
-          hint: credentialPlan && !result.success
+          hint: inboxSource?.kind === 'test-inbound-email' && inboxSource.routeProvenance === 'externally_observed'
+            ? `Run ${reviewAgain} on ${envName} to check the SendGrid route and mail DNS.`
+            : credentialPlan && !result.success
             ? `Inspect these credential receipts and resume the same hv_apply planId="${planId}". Retain the frozen replacement; uncertain writes require the explicit retry confirmation identified in the receipt.`
             : skipped.length > 0
             ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`

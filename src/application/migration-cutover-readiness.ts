@@ -1,3 +1,4 @@
+import { migrationInboundHandoff, type MigrationInboundHandoff } from './migration-inbound-email.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createCommandContext } from './context.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
@@ -21,6 +22,7 @@ interface CutoverReadiness {
   problems: string[];
   alreadyForwarding: boolean;
   pauseFingerprint?: string;
+  inbound?: MigrationInboundHandoff;
 }
 
 export interface FinalCopyReceipt {
@@ -129,6 +131,8 @@ export async function migrationCutoverReadiness(project: Project, environment: E
     problems.push(`The source plan could not verify traffic for ${domain}. ${plan.error}`);
     return { domain, problems, alreadyForwarding: false };
   }
+  const inbound = await migrationInboundHandoff(project, environment, source, destination, target, domain, web);
+  if (inbound?.state === 'blocked') problems.push(inbound.problem);
   const verified = plan.actions.filter(action => action.verified && dnsHostnameSchema.safeParse(action.resource.name).data === domain);
   const route = verified.find(action => action.id === `maintenance:${from}:traffic`
     && action.metadata?.operation === MAINTENANCE_OPERATIONS.edgeRoute
@@ -166,22 +170,24 @@ export async function migrationCutoverReadiness(project: Project, environment: E
     && dnsHostnameSchema.safeParse(action.metadata.hostname).data === domain);
   if (!alreadyForwarding && !edgeReady && !domainReady) problems.push(domainProblem);
   if (routingRequested && !route) problems.push(`The source plan could not verify the requested traffic route from ${domain} to ${to}.`);
-  return { domain, problems, alreadyForwarding, pauseFingerprint: observedPause(environment, source, domain, plan.actions) };
+  return { domain, problems, alreadyForwarding, inbound, pauseFingerprint: observedPause(environment, source, domain, plan.actions) };
 }
 
 export const targetWriteRecovery = 'Preserve writes accepted on the target when recovering service. The retained source contains the earlier copy.';
 
 export function forwardedCutover(observed: CutoverReadiness, destination: Environment, justMoved = false) {
   if (!observed.domain || !observed.alreadyForwarding) return undefined;
-  return { status: 'cut_over' as const, domain: observed.domain, target: destination.name, message: [
-    `${observed.domain} ${justMoved ? 'now' : 'already'} forwards to ${destination.name}.`, ...observed.problems, targetWriteRecovery,
-  ].join(' ') };
+  const message = [
+    `${observed.domain} ${justMoved ? 'now' : 'already'} forwards to ${destination.name}.`, ...observed.problems, observed.inbound && observed.inbound.state !== 'blocked' ? observed.inbound.verify : undefined, targetWriteRecovery,
+  ].filter(Boolean).join(' ');
+  if (observed.inbound?.state === 'blocked') return { status: 'blocked' as const, message };
+  return { status: 'cut_over' as const, domain: observed.domain, target: destination.name, message };
 }
 
-export function reviewCutover(from: string, to: string, domain: string, web: string, copySteps?: string[]) {
+export function reviewCutover(from: string, to: string, domain: string, web: string, inbound: MigrationInboundHandoff | undefined, copySteps?: string[]) {
   return { status: 'needs_cutover_approval' as const, domain,
-    steps: [...(copySteps ?? []),
-      `Send ${domain} to ${to} (${web}). ${from} stays paused with its data. ${targetWriteRecovery}`],
+    steps: [...(inbound?.state === 'target' ? [inbound.verify] : []), ...(copySteps ?? []),
+      `Send ${domain} to ${to} (${web}). ${from} stays paused with its data. ${targetWriteRecovery}`, ...(inbound?.state === 'public' ? [inbound.verify] : [])],
     message: copySteps ? `${domain} is unavailable from the pause until the traffic move, including time for the final copy, verification, and any outstanding approvals.`
       : `${from} is paused. Its final copy has been verified. Review moving traffic to ${to}.` };
 }
@@ -195,7 +201,15 @@ export function protectForwardingTarget(project: Project, spec: ProjectSpec, sou
   const targetBindings = destination?.platformBindings;
   if (spec.environments[to]?.edgeDomain || targetBindings?.edgeDomain || targetBindings?.domainHandoffIncoming
     || targetBindings?.['dnsEngine_edge-domain']) {
-    return blocked(`${to} has a live hostname or a hostname transfer in progress. Review its domain-handoff plan to verify the public route.`);
+    const message = `${to} has a live hostname or a hostname transfer in progress. Review its domain-handoff plan to verify the public route.`;
+    const origin = spec.environments[from]!;
+    const target = spec.environments[to];
+    const domain = origin.domain ?? target?.edgeDomain?.hostname;
+    if (options.cutover && destination && target && domain) {
+      return migrationInboundHandoff(project, source, origin, destination, target, domain, target.edgeDomain?.service)
+        .then(mail => blocked([message, mail?.state === 'blocked' ? mail.problem : mail?.verify].filter(Boolean).join(' ')));
+    }
+    return blocked(message);
   }
   const other = Object.entries(spec.environments).find(([name, environment]) => name !== from && environment.domainTarget?.environment === to);
   if (other) return blocked(`${other[0]} has a traffic route configured to ${to}. Verify that live route before operating on the target.`);

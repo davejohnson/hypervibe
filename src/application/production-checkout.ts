@@ -66,7 +66,10 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
 // Looking at status, editing desired state or preparing a feature branch needs no network.
 const sourceCommands = new Set(['hv_plan', 'hv_apply', 'hv_deploy', 'hv_launch', 'hv_migrate', 'hv_ci_trigger', 'hv_secrets', 'hv_rollback']);
 export async function checkedProductionSource(ctx: CommandContext, command: string, input: Input,
-  resolveDefinition?: () => Promise<string | undefined>): Promise<ProductionSource | null | undefined> {
+  { resolveDefinition, relatedEnvironments = [] }: {
+    resolveDefinition?: () => Promise<string | undefined>;
+    relatedEnvironments?: readonly string[];
+  } = {}): Promise<ProductionSource | null | undefined> {
   if (!sourceCommands.has(command) || input.scope === 'spend'
     || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus || input.inspectSource))
     || (command === 'hv_rollback' && input.action === 'preview')
@@ -80,7 +83,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   const projectName = project?.name ?? input.project;
   const expectedRepository = repositoryIdentity(project?.gitRemoteUrl) ?? reviewed?.repository;
   const savedEnvironment = saved && ctx.repos.environments.findById(saved.environmentId)?.name;
-  const savedTargets = [reviewed?.environment, savedEnvironment, plan?.environmentName];
+  const savedTargets = [reviewed?.environment, savedEnvironment, plan?.environmentName, ...relatedEnvironments];
   if (Array.isArray(plan?.lockEnvironmentIds)) {
     for (const id of plan.lockEnvironmentIds) {
       if (typeof id === 'string') savedTargets.push(ctx.repos.environments.findById(id)?.name);
@@ -160,7 +163,8 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   return verified;
 }
 
-export async function withProductionCheckout<T>(ctx: CommandContext, command: string, input: Input, execute: () => Promise<T>): Promise<T> {
-  const source = await checkedProductionSource(ctx, command, input);
+export async function withProductionCheckout<T>(ctx: CommandContext, command: string, input: Input, execute: () => T | Promise<T>,
+  relatedEnvironments?: readonly string[]): Promise<T> {
+  const source = await checkedProductionSource(ctx, command, input, { relatedEnvironments });
   return source === undefined ? execute() : productionSource.run(source, execute);
 }

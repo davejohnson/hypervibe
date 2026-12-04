@@ -133,6 +133,27 @@ describe('sharing the record of a moved address between computers', () => {
     expect(owner.blocker()).toBeUndefined();
   });
 
+  it.each([false, true])('restores a switched hostname on a teammate’s computer across Worker withdrawal (%s)', async withdrawn => {
+    const { shared, owner } = await published();
+    const env = owner.params.spec.environments.next!;
+    delete env.edgeDomain;
+    env.domain = hostname;
+    env.dns = { provider: 'cloudflare', zone: { id: owner.review.zone.zoneId, accountId: owner.review.zone.scope.accountId!, name: owner.review.zone.zoneName } };
+    const rollback = { hostname, googleHost: 'hv-origin.example.com' };
+    owner.ctx.repos.environments.updatePlatformBindings(owner.target.id, withdrawn
+      ? { edgeDomain: undefined, directDomain: owner.review } : { directDomainSwitch: rollback });
+    await publishMovedDomainRecord(owner.ctx, owner.params);
+    expect(shared.state.value).toMatchObject({ record: withdrawn ? { serving: 'google' } : { directSwitch: rollback } });
+    owner.ctx.repos.environments.updatePlatformBindings(owner.target.id, { edgeDomain: undefined, directDomain: undefined, directDomainSwitch: undefined,
+      'dnsEngine_edge-domain': undefined, edgeDomainShared: undefined });
+    expect((await syncMovedDomainRecord(owner.ctx, owner.params)).blocked).toBeUndefined();
+    const restored = owner.current().platformBindings;
+    expect(restored[withdrawn ? 'directDomain' : 'edgeDomain']).toMatchObject({ hostname });
+    expect(restored[withdrawn ? 'edgeDomain' : 'directDomain']).toBeUndefined();
+    expect(restored.directDomainSwitch).toEqual(withdrawn ? undefined : rollback);
+    expect(restored['dnsEngine_edge-domain']).toBeDefined();
+  });
+
   it('lets a teammate with no local record use the shared one, and says so', async () => {
     const { shared, owner: teammate } = await published();
     // A clone on another computer: the same project and environment, but none of the records kept outside the repository.

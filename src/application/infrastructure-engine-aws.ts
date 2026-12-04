@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
@@ -176,7 +177,7 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
 export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
-  (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
+  (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials; onCredentialRejected: () => boolean } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
   const remote = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined);
   const repository = remote?.toLowerCase();
   const stored = new ConnectionRepository().findBestVerifiedMatch('aws', remote ?? project.name);
@@ -236,7 +237,7 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
       }
     }
   }
-  const access = store?.provider === 'aws' ? { bucket: store.bucket, repository: repository! } : { credentials: { ...local!.data, region } };
+  const access = store?.provider === 'aws' ? { bucket: store.bucket, repository: repository! } : { credentials: { ...local!.data, region }, onCredentialRejected: ctx.repos.connections.onCredentialRejected(stored!) };
   return { connection: { accountId, region }, access, environment };
 }
 
@@ -263,7 +264,7 @@ function awsTenantName(ctx: CommandContext, environment: Environment, placement:
   return name;
 }
 
-export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
+export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
   const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
   if ('blocked' in target) return target;
   const { connection, environment } = target;
@@ -273,8 +274,9 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
       const operator = await awsProjectOperatorAuthentication(connection.accountId, connection.region, target.access.bucket, project.name, target.access.repository, signal);
       if ('blocked' in operator) return operator;
       auth = operator;
-    } else auth = await awsEngineAuthentication(target.access.credentials, undefined, signal);
+    } else auth = await awsEngineAuthentication(target.access.credentials, undefined, signal, target.access.onCredentialRejected);
   } catch (error) {
+    if (error instanceof RejectedCloudCredential) return { blocked: error.message, credentialRejected: true };
     return { blocked: `Hypervibe could not use its AWS deploy role: ${error instanceof Error ? error.name : String(error)}.` };
   }
   const legacyNames = awsLegacyNames(environment, awsStateExists(project.id, environment.id));

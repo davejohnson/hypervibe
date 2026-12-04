@@ -1,8 +1,10 @@
 import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { LOCAL_PAGE_ICON_LINK } from '../../../utils/local-page-icon.js';
+import { listenForSignInCallback, SIGN_IN_CALLBACK_UNAVAILABLE } from '../../../utils/sign-in-callback.js';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import packagedClient from './google-desktop-client.json' with { type: 'json' };
 
 /**
  * One-time Google sign-in for GCP setup without gcloud: the OAuth 2.0
@@ -22,7 +24,7 @@ export const GOOGLE_ADMIN_SCOPES = ['https://www.googleapis.com/auth/cloud-platf
 
 export function configuredGoogleOAuthClient(env: NodeJS.ProcessEnv = process.env): GoogleOAuthClient | undefined {
   const clientId = env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID?.trim();
-  if (!clientId) return undefined;
+  if (!clientId) return packagedClient.clientId ? packagedClient : undefined;
   const clientSecret = env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_SECRET?.trim();
   return { clientId, ...(clientSecret ? { clientSecret } : {}) };
 }
@@ -110,8 +112,9 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
       }
     });
     const timer = setTimeout(() => finish(new Error('Google sign-in timed out. Ask your assistant to try again.')), options.timeoutMs ?? 5 * 60 * 1000);
-    server.listen(0, '127.0.0.1', () => {
-      const redirectUri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/callback`;
+    void listenForSignInCallback(server).then(port => {
+      if (port === undefined) return finish(new Error(SIGN_IN_CALLBACK_UNAVAILABLE));
+      const redirectUri = `http://127.0.0.1:${port}/callback`;
       const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge });
       options.onUrl?.(url);
       (options.openBrowser ?? openInBrowser)(url);

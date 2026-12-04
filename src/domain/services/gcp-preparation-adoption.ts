@@ -17,13 +17,16 @@ async function read(token: string, url: string, method = 'GET'): Promise<Record<
   if (!body) throw new Error('Existing build-resource evidence is malformed; no setup changes are authorized.');
   return body;
 }
-function assertPrivatePolicy(policy: Record<string, unknown> | undefined): void {
-  if (!policy || (policy.bindings !== undefined && !Array.isArray(policy.bindings))) throw new Error('Build-resource access could not be verified.');
+function privateBindings(policy: Record<string, unknown> | undefined) {
+  if (!policy || (policy.version !== undefined && ![0, 1, 3].some(version => policy.version === version))
+    || (policy.bindings !== undefined && !Array.isArray(policy.bindings))) throw new Error('Build-resource access could not be verified.');
   for (const binding of (policy.bindings ?? []) as unknown[]) {
     const item = record(binding);
-    if (!item || typeof item.role !== 'string' || !Array.isArray(item.members) || item.members.some((member) => typeof member !== 'string')) throw new Error('Build-resource access policy is malformed.');
+    if (!item || typeof item.role !== 'string' || !item.role || !Array.isArray(item.members) || item.members.some((member) => typeof member !== 'string' || !member)) throw new Error('Build-resource access policy is malformed.');
+    if (item.condition !== undefined && (policy.version !== 3 || !record(item.condition))) throw new Error('Build-resource IAM conditions could not be verified.');
     if (item.members.includes('allUsers') || item.members.includes('allAuthenticatedUsers')) throw new Error('The existing build resources have public access; Hypervibe will not adopt them.');
   }
+  return (policy.bindings ?? []) as { role: string; members: string[]; condition?: unknown }[];
 }
 function resource(configuration: EngineConfiguration, address: string): Record<string, unknown> | undefined {
   const [type, name] = address.split('.');
@@ -109,10 +112,12 @@ export async function reviewGcpPreparationAdoption(params: {
     if (owner) {
       const owned = resource(owner[1], address);
       if (!owned || Object.entries(expected).some(([key, value]) => owned[key] !== value)) throw new Error('A retained setup resource has a different native identity. Restore its original setup state before continuing.');
-      if (owner[0] !== contributionId) omitResource(result.configuration, address);
-      return;
-    }
-    if (!provenance) throw new Error('An existing build resource holds content but has no exact prior Hypervibe release evidence. A matching name alone cannot authorize adoption.');
+      if (owner[0] !== contributionId) { omitResource(result.configuration, address); return; }
+      // The approved manifest is durable before apply. Retain its import if a prior attempt was interrupted.
+      const priorImport = owner[1].imports?.[address];
+      if (priorImport === undefined) return;
+      if (priorImport !== nativeId) throw new Error('The saved import points to a different Google resource. Review its original identity before continuing.');
+    } else if (!provenance) throw new Error('An existing build resource holds content but has no exact prior Hypervibe release evidence. A matching name alone cannot authorize adoption.');
     (result.configuration.imports ??= {})[address] = nativeId;
     result.allowImportAddresses.push(address);
   };
@@ -139,16 +144,64 @@ export async function reviewGcpPreparationAdoption(params: {
     admit('google_storage_bucket.build_source', bucketName, { project: target.gcpProjectId, name: bucketName },
       hasRelease() || await empty(`https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucketName)}/o?maxResults=1&versions=true`, 'items'));
   }
+  let projectPolicy: Record<string, unknown> | undefined;
   if (repository) {
     if (repository.name !== repositoryName || repository.format !== 'DOCKER' || repository.mode !== 'STANDARD_REPOSITORY'
       || repository.description !== 'Container images built by Hypervibe'
       || (record(repository.labels)?.['managed-by'] !== undefined && record(repository.labels)?.['managed-by'] !== 'hypervibe')) {
       throw new Error('The existing image repository has a different native identity or Hypervibe creation metadata.');
     }
-    assertPrivatePolicy(await read(token, `https://artifactregistry.googleapis.com/v1/${repositoryName}:getIamPolicy`));
-    assertPrivatePolicy(await read(token, `https://cloudresourcemanager.googleapis.com/v1/projects/${target.gcpProjectId}:getIamPolicy`, 'POST'));
+    privateBindings(await read(token, `https://artifactregistry.googleapis.com/v1/${repositoryName}:getIamPolicy`));
+    projectPolicy = await read(token, `https://cloudresourcemanager.googleapis.com/v1/projects/${target.gcpProjectId}:getIamPolicy`, 'POST');
+    privateBindings(projectPolicy);
     admit(artifactRegistryEngineAddress(region), repositoryName, { project: target.gcpProjectId, location: region, repository_id: 'hypervibe' },
       hasRelease(region) || await empty(`https://artifactregistry.googleapis.com/v1/${repositoryName}/packages?pageSize=1`, 'packages'));
+  }
+  // Only earlier setup with both build resources independently identified is eligible.
+  // An import means the saved plan can review taking ownership without granting access.
+  if (bucket && repository && Object.keys(params.configuration.resources).length) {
+    const projectBindings = privateBindings(projectPolicy);
+    if (typeof projectPolicy?.etag !== 'string' || !projectPolicy.etag) throw new Error('The existing Google project IAM policy could not be verified.');
+    const bucketPolicy = await read(token, `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucketName)}/iam?optionsRequestedPolicyVersion=3`);
+    if (typeof bucketPolicy?.etag !== 'string' || !bucketPolicy.etag || bucketPolicy.resourceId !== 'projects/_/buckets/' + bucketName) {
+      throw new Error('The existing build bucket IAM policy could not be verified.');
+    }
+    const bucketBindings = privateBindings(bucketPolicy);
+    const accounts = [deploy, runtime];
+    const accountPolicies = new Map(await Promise.all(accounts.map(async account =>
+      [account.name, await client.getServiceAccountIamPolicy(target.gcpProjectId, account.uniqueId)] as const)));
+    for (const address of Object.keys(params.configuration.resources)) {
+      const [type] = address.split('.');
+      const item = resource(params.configuration, address);
+      if (!item) continue;
+      if (type === 'google_project_service' && item.project === target.gcpProjectId && typeof item.service === 'string') {
+        const state = await client.getServiceState(target.gcpProjectId, item.service);
+        if (state === 'ENABLED') admit(address, target.gcpProjectId + '/' + item.service, { project: item.project, service: item.service }, true);
+        else if (state !== 'DISABLED') throw new Error('The current Google API state could not be verified for ' + item.service + '.');
+        continue;
+      }
+      if (typeof item.role !== 'string' || typeof item.member !== 'string' || item.condition !== undefined
+        || !accounts.some(account => item.member === 'serviceAccount:' + account.email)) continue;
+      let identifier: string;
+      let expected: Record<string, unknown>;
+      let bindings;
+      if (type === 'google_project_iam_member' && item.project === target.gcpProjectId) {
+        identifier = target.gcpProjectId;
+        expected = { project: identifier };
+        bindings = projectBindings;
+      } else if (type === 'google_service_account_iam_member' && typeof item.service_account_id === 'string' && accountPolicies.has(item.service_account_id)) {
+        identifier = item.service_account_id;
+        expected = { service_account_id: identifier };
+        bindings = accountPolicies.get(identifier)!.bindings;
+      } else if (address === 'google_storage_bucket_iam_member.build_source' && item.bucket === '${google_storage_bucket.build_source.name}') {
+        identifier = 'b/' + bucketName;
+        expected = { bucket: item.bucket };
+        bindings = bucketBindings;
+      } else continue;
+      if (bindings.some(binding => binding.condition === undefined && binding.role === item.role && binding.members.includes(item.member as string))) {
+        admit(address, [identifier, item.role, item.member].join(' '), { ...expected, role: item.role, member: item.member }, true);
+      }
+    }
   }
   return result;
 }

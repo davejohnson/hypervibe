@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { randomUUID } from 'node:crypto';
 import { stateResources } from '../domain/ports/workload-diagnostics.port.js';
 import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
@@ -162,7 +163,7 @@ async function azureProgram(ctx: CommandContext, params: Params, engine: OpenTof
   const { connection: { subscriptionId, resourceGroup, tenantId }, environment, auth, prefix, tokens } = context;
   const selected = desired.storage?.[storageName];
   if (desired.hosting.provider !== 'azure' || selected?.provider !== 'azureblob' || !selected.automatedBackups) return { blocked: cleanScope };
-  if (!await azureBucketBackupAccessReady(context.connection)) {
+  if (!await azureBucketBackupAccessReady(context.connection, fetch, context.tokens)) {
     return { blocked: 'Azure needs owner approval to assign read-only Blob access to the backup job. Use hv_connections provider="azure" action="connect" for this project, then re-plan.' };
   }
   const existing = { auth, backend: azureEngineBackend, state: context.state };
@@ -222,7 +223,7 @@ async function program(ctx: CommandContext, params: Params, provider: Cloud) {
   const engine = await openTofuEngine();
   if ('blocked' in engine) return engine;
   try { return provider === 'aws' ? await awsProgram(ctx, params, engine) : await azureProgram(ctx, params, engine); }
-  catch { return { blocked: cleanScope }; }
+  catch (error) { return { blocked: RejectedCloudCredential.reason(error, cleanScope) }; }
 }
 const prepare = (provider: Cloud): PrepareBucketBackup => async (ctx, params) => {
   const inputs = { ...params, desired: params.spec.environments[params.environmentName]! };

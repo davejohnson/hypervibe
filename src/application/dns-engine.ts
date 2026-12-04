@@ -56,11 +56,12 @@ export function verifyHandoffDnsPayload(ctx: CommandContext, descriptor: DnsPlan
   const cNames = payload.records.filter(record => record.type === 'CNAME');
   const traffic = cNames[0];
   const host = handoffDnsTarget(review, dns);
-  if (cNames.length !== 1 || !traffic || traffic.name !== review.hostname || traffic.proxied !== true || traffic.ttl !== 1
+  if (cNames.length !== 1 || !traffic || traffic.name !== review.hostname || traffic.proxied !== (dns.stage !== 'direct') || traffic.ttl !== 1
     || traffic.values.length !== 1 || dnsValue('CNAME', traffic.values[0]!) !== host
     || traffic.authority.kind !== 'managed' || traffic.authority.nativeId !== review.recordId || traffic.authority.preserveValues.length
     || dnsRecordAddress(descriptor.zone, traffic) !== review.recordAddress) return false;
   const other = [...payload.records.filter(record => record !== traffic), ...payload.retired];
+  if (dns.stage === 'direct' || dns.stage === 'restore-worker') return other.length === 0;
   return (dns.stage === 'cleanup' || !payload.retired.length) && other.every(record => record.type === 'TXT' && record.authority.kind === 'managed'
     && review.verification.some(proof => proof.address === dnsRecordAddress(descriptor.zone, record)
       && proof.id === (record.authority as { nativeId: string }).nativeId && proof.name === record.name));
@@ -307,7 +308,7 @@ function publicTrafficTargets(record: DnsObservedRecord): boolean {
 }
 
 function recordFingerprint(records: DnsObservedRecord[]): string {
-  return hash(records.map(record => ({ ...record, name: normalized(record.name), values: sorted(record.values) }))
+  return hash(records.map(({ modifiedAt: _modifiedAt, ...record }) => ({ ...record, name: normalized(record.name), values: sorted(record.values) }))
     .sort((a, b) => a.nativeId.localeCompare(b.nativeId)));
 }
 async function observeRecords(observer: DnsObserver, name: string, type: DnsRecordType): Promise<DnsObservedRecord[]> {
@@ -318,7 +319,7 @@ async function observeRecords(observer: DnsObserver, name: string, type: DnsReco
 function ownerOf(key: string): string { return key.split(':', 1)[0]!; }
 export function dnsEngineState(environment: Environment, provider: string, owner?: string): EngineStateIdentity & { partition: 'environment' } {
   if (owner === 'edge-domain') {
-    const receipt = environment.platformBindings.edgeDomain as { projectId?: string; targetId?: string; sourceId?: string } | undefined;
+    const receipt = (environment.platformBindings.edgeDomain ?? environment.platformBindings.directDomain) as { projectId?: string; targetId?: string; sourceId?: string } | undefined;
     if (receipt?.targetId !== environment.id || receipt.projectId !== environment.projectId || !receipt.sourceId) throw new Error('The transferred DNS state has no matching ownership receipt.');
     return { provider: `dns-${provider}`, projectId: environment.projectId, environmentId: receipt.sourceId, partition: 'environment' };
   }
@@ -331,7 +332,7 @@ export function dnsEngineState(environment: Environment, provider: string, owner
 
 /** A handoff changes one already-owned, proxied CNAME in place. Verification TXT can retire only after the hosting claim is gone. */
 export async function observeEdgeDomainDns(ctx: CommandContext, project: Project, environment: Environment, hostname: string,
-  transferred: boolean, deps: DnsEngineDependencies = defaults, observation: 'ownership' | 'serving' = 'ownership') {
+  transferred: boolean, deps: DnsEngineDependencies = defaults, observation: 'ownership' | 'serving' | 'direct' = 'ownership') {
   const slot = transferred ? 'edge-domain' : 'hosting-domain';
   const saved = binding(environment, slot);
   if (!saved || saved.zone.provider !== 'cloudflare' || !saved.zone.scope.accountId || !saved.zoneNativeId
@@ -340,11 +341,11 @@ export async function observeEdgeDomainDns(ctx: CommandContext, project: Project
   const previous = saved.attempt ? ctx.secretStore.decryptObject<DnsPayload>(saved.attempt.payloadEncrypted) : undefined;
   const canonical = previous?.managed ?? inventory;
   if (otherOwnership(ctx, environment, slot, saved.zone, canonical.map(record => record.intent))) throw new DomainHandoffBlocked('Another environment claims this DNS record. Resolve the competing ownership first.');
-  if (saved.attempt && saved.attempt.owner !== 'hosting-domain' || saved.ownedOwners.some(owner => owner !== 'hosting-domain')
+  if (saved.attempt && saved.attempt.owner !== 'hosting-domain' && !(observation === 'direct' && saved.attempt.owner === 'edge-domain') || saved.ownedOwners.some(owner => owner !== 'hosting-domain')
     || canonical.some(record => record.owner !== 'hosting-domain' || !record.intent.values.length || record.intent.authority.kind !== 'managed'
       || record.intent.authority.preserveValues.length)) throw new DomainHandoffBlocked('This DNS state also owns other records or has an unrelated operation in progress. Preserve its existing consumers.');
   const traffic = canonical.filter(record => record.intent.name === hostname && record.intent.type === 'CNAME');
-  if (traffic.length !== 1 || !traffic[0]!.intent.proxied || canonical.some(record => record !== traffic[0] && record.intent.type !== 'TXT')) {
+  if (traffic.length !== 1 || observation !== 'direct' && !traffic[0]!.intent.proxied || canonical.some(record => record !== traffic[0] && record.intent.type !== 'TXT')) {
     throw new DomainHandoffBlocked('The private DNS state must own one proxied hostname CNAME and only its source verification TXT records.');
   }
   const found = await deps.connect({ context: ctx, zone: saved.zone, connectionScope: saved.connectionScope,
@@ -355,7 +356,7 @@ export async function observeEdgeDomainDns(ctx: CommandContext, project: Project
   if (zone.status !== 'present' || zone.value.visibility !== 'public' || !sameZone(zone.value.identity, saved.zone)
     || zone.value.providerNativeId !== saved.zoneNativeId || dnsZoneFingerprint(zone.value) !== saved.zoneFingerprint) throw new DomainHandoffBlocked('The public DNS zone changed or cannot be verified.');
   let stateIds: Record<string, string> | undefined;
-  if (observation === 'ownership') {
+  if (observation !== 'serving') {
     const engine = await deps.engine();
     const inspected = await engine.inspectState({ backend: dnsEngineBackend(saved.zone), configuration: ctx.secretStore.decryptObject(saved.configurationEncrypted),
       auth: connection.auth, state: dnsEngineState(environment, saved.zone.provider, slot), project: projectNativeIds });
@@ -375,11 +376,11 @@ export async function observeEdgeDomainDns(ctx: CommandContext, project: Project
     const retired = previous?.retired.some(old => old.key === intent.key);
     if (!native && !exact && retired && intent.type === 'TXT') continue;
     if (stateIds && (!native || normalizeNativeId(saved.zone, intent, native) !== nativeId) || !exact || exact.values.length !== 1
-      || intent.type === 'CNAME' && (present.length !== 1 || exact.proxied !== true || exact.ttl !== 1)
+      || intent.type === 'CNAME' && (present.length !== 1 || (observation === 'direct' ? typeof exact.proxied !== 'boolean' : exact.proxied !== true) || exact.ttl !== 1)
       || !intent.values.includes(exact.values[0]!) && !previous?.records.some(item => item.key === intent.key && item.values.includes(exact.values[0]!))) {
       throw new DomainHandoffBlocked('A managed DNS record changed identity, value, proxy settings or ownership.');
     }
-    seen.push({ name: intent.name, type: intent.type, value: exact.values[0]!, id: intent.authority.nativeId, address, key: intent.key });
+    seen.push({ name: intent.name, type: intent.type, value: exact.values[0]!, id: intent.authority.nativeId, address, key: intent.key, ...(exact.modifiedAt && { modifiedAt: exact.modifiedAt }), ...(exact.proxied !== undefined && { proxied: exact.proxied }) });
   }
   const cname = seen.find(record => record.type === 'CNAME')!;
   const key = /^hosting-domain:(.+)\.0$/.exec(cname.key)?.[1];
@@ -491,15 +492,17 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const owners = saved ? input.ctx.secretStore.decryptObject<Record<string, DesiredDnsRecord[]>>(saved.ownersEncrypted) : {};
     if (!owners || typeof owners !== 'object' || Array.isArray(owners)) return blocked('Saved DNS consumer intent is unreadable.');
     const previousOwnersFingerprint = hash(owners);
-    const retained = (owners[input.owner] ?? []).filter(record => input.retainExistingTypes?.includes(record.type));
-    owners[input.owner] = input.remove ? [] : input.records.flatMap(record => {
+    // Transferred DNS keeps the original consumer key in its engine address.
+    const recordOwner = input.owner === 'edge-domain' && ['direct','restore-worker'].includes(String(input.handoff?.stage)) ? 'hosting-domain' : input.owner;
+    const retained = (owners[recordOwner] ?? []).filter(record => input.retainExistingTypes?.includes(record.type));
+    owners[recordOwner] = input.remove ? [] : input.records.flatMap(record => {
       const base = { ...record, name: normalized(record.name), ttl: record.route53Alias ? 60 : effective.dns?.ttl ?? record.ttl };
       // Cloudflare owns individual values; other providers own a complete RRset.
       return identity.provider === 'cloudflare'
-        ? normalizedValues(record.type, record.values).map((value, index) => ({ ...base, key: `${input.owner}:${record.key}.${index}`, values: [value] }))
-        : [{ ...base, key: `${input.owner}:${record.key}`, values: normalizedValues(record.type, record.values) }];
+        ? normalizedValues(record.type, record.values).map((value, index) => ({ ...base, key: `${recordOwner}:${record.key}.${index}`, values: [value] }))
+        : [{ ...base, key: `${recordOwner}:${record.key}`, values: normalizedValues(record.type, record.values) }];
     });
-    owners[input.owner].push(...retained.filter(record => !owners[input.owner]!.some(entry => entry.key === record.key)));
+    owners[recordOwner].push(...retained.filter(record => !owners[recordOwner]!.some(entry => entry.key === record.key)));
     // A moved hostname's state arrives holding records under the name of the consumer that created them. Removing it retires all of them.
     if (input.remove && input.owner === 'edge-domain') for (const key of Object.keys(owners)) owners[key] = [];
     const desired = Object.values(owners).flat();
@@ -599,7 +602,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
           : publicSecurity?.caa.status === 'restricted' && publicSecurity.caa.issuers ? { state: 'known', issuers: publicSecurity.caa.issuers } : { state: 'unknown' },
         ...(proxyValues.size === 1 ? { proxy: [...proxyValues][0] }
           : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false } : {}) },
-      capabilities: { proxy: effective.hosting.provider !== 'cloudrun' && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner)) && identity.provider === 'cloudflare' },
+      capabilities: { proxy: (effective.hosting.provider !== 'cloudrun' || input.handoff?.stage === 'restore-worker' && input.owner === 'edge-domain') && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner)) && identity.provider === 'cloudflare' },
     });
     if (!input.remove && policy.state !== 'ready') return blocked(policy.blockers.map(item => item.reason).join(' '));
     if (!input.remove && publicSecurity?.caa.status === 'issuance_denied') return blocked('Effective CAA policy denies certificate issuance. Preserve it and review the issuer policy before attaching the domain.');

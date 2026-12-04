@@ -24,6 +24,8 @@ Credential handoffs must bind the approved origin and exact destinations, reject
 
 Cached credential expiry does not prove continuing authorization. Reconnect must recover from remote revocation and consumed one-time exchanges; clear only the rejected grant on definite terminal responses, preserve it on uncertain transport failures, and validate revocation receipts before claiming success.
 
+When a cloud rejects the saved deployment key during use, mark that exact connection failed and tell the owner to reconnect. Bind the update to the saved row and encrypted credential used for that request, so a late response cannot invalidate a replacement. Permission errors, service outages, and rejected temporary tokens leave the saved connection status alone. This uses the normal request to the provider and adds no scheduled checks. Stripe reports an expired API key with its own error code. Its saved connection uses the same conditional update and the message identifies the affected payment mode.
+
 ## DG-033
 
 Request externally owned credentials from the current plan's eligible input requirements, not every declared secret. Unknown live state is not proof of absence. Keep invitation approval, private one-time import, and apply approval separate. Persist reviewed intent before sending; reconcile uncertain outcomes against exact historical evidence even after expiry or source changes, never against a pre-existing lookalike. A lost consuming response requires local encrypted recovery or a separately confirmed new invitation, never a second retrieval.
@@ -190,6 +192,12 @@ symlinks, wrong environments and unknown output block. It must not pull, refresh
 switch environments, mutate services or rotate credentials; the operator performs
 those actions explicitly and then renews the verified Hypervibe connection.
 
+
+## Release configuration for Google browser sign-in
+
+The release owner registers a **Desktop app** in Hypervibe’s Google Auth Platform project. Configure its consent audience for the intended users and complete any verification Google requires for the cloud-platform, openid and email scopes. Download the desktop client JSON and save it as the repository Actions secret `HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION`. [Google Auth Platform clients](https://console.cloud.google.com/auth/clients) · [Repository Actions secrets](https://github.com/davejohnson/hypervibe/settings/secrets/actions)
+
+The next configured npm package and macOS installer include the public desktop client ID and its installed-app client secret when present. Google treats installed desktop clients as public. Each administrator still signs in and consents in their own browser. An unset release secret leaves browser sign-in unconfigured and keeps existing Google credentials usable. For local development the existing `HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID` and optional `HYPERVIBE_GOOGLE_OAUTH_CLIENT_SECRET` override the packaged client. [Google’s desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app)
 
 ## GitHub browser sign-in
 
