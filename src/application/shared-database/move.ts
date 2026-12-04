@@ -194,7 +194,7 @@ export async function planMove(request: MovePlanRequest): Promise<DatabaseMove> 
   if (seen.state !== 'present' || !own || seen.value.unrecorded || !seen.value.hasEnabledVersion || !seen.value.latestVersion || labels['hv-db-instance'] !== own) {
     throw blocked(`${name}'s connection secret (${secret.id}) holds neither the login of its database on the shared server nor one for a server of its own. Hypervibe will not guess which database the app should use; nothing was planned.`);
   }
-  if (labels['hv-db-retire'] || (Number(labels['hv-db-generation'] ?? '1') || 1) < generation) throw blocked(`Finish moving ${name}'s database before changing its password: put "passwordGeneration" back to what it was until the move is done.`);
+  if (labels['hv-db-retire'] || (Number(labels['hv-db-generation'] ?? '1') || 1) < generation) throw blocked(`Finish moving ${name}'s database before changing its password or its connection cap: put "passwordGeneration" and "connections" back to what they were until the move is done.`);
   const pinnedVersion = await oneRunningVersion(request, seen.value.latestVersion);
   const copySecret = await cloud.observeConnectionSecret(scope.gcpProjectId, copySecretId);
   if (copySecret.state === 'unknown') throw blocked(copySecret.reason);
@@ -443,7 +443,7 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
   const own = binding!.database!.instanceName;
   if ((binding as { migration?: unknown }).migration) throw blocked(`${name} is part of a migration. Finish that before moving its database onto the app's shared database server.`);
   if (prepared.actions.some((action) => !['shared-database:server', 'shared-database:allocate'].includes(action.id))) {
-    throw blocked(`Finish moving ${name}'s database onto the app's shared database server before changing its password: put "passwordGeneration" back to what it was until the move is done.`);
+    throw blocked(`Finish moving ${name}'s database onto the app's shared database server before changing its password or its connection cap: put "passwordGeneration" and "connections" back to what they were until the move is done.`);
   }
   const ownConnection = `${scope.gcpProjectId}:${scope.region}:${own}`;
   // The shared server's PostgreSQL version as Google reports it. One that does not exist yet is created with the version every shared server gets.

@@ -355,6 +355,28 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     expect(google.servers).toHaveLength(1);
   });
 
+  it('raises and restores staging\'s connection cap through a saved plan, and refuses a saved cap the setup could not have asked for', async () => {
+    const wider = specFor({ production: {}, staging: { connections: 12 } });
+    const raise = await plan(wider, 'staging');
+    expect(changes(raise)).toEqual(['update shared-database:connections']);
+    expect(raise.confirmActions).toEqual([]);
+    const saved = ctx.repos.runs.findById(raise.planRunId)!.plan as { actions: PlanAction[] };
+    const step = saved.actions.find(action => action.id === 'shared-database:connections')!;
+    const issues = (action: PlanAction) => { const checked = planRunDocumentSchema.safeParse({ ...saved, actions: [action] }); return checked.success ? [] : checked.error.issues.map(issue => issue.message); };
+    expect(issues(step)).toEqual([]);
+    for (const connectionLimit of [10_000, 0, 2.5, undefined]) expect(issues({ ...step, metadata: { ...step.metadata, connectionLimit } })).toContain('A shared database step must be shown as what it does.');
+    expect((await apply(raise)).success).toBe(true);
+    expect(record('staging')!.connectionLimit).toBe(12);
+    expect(record('staging')).not.toHaveProperty('connectionLimitPending');
+    expect(record('production')).not.toHaveProperty('connectionLimit');
+    expect(changes(await plan(wider, 'staging'))).toEqual([]);
+    const restore = await plan(both(), 'staging');
+    expect(changes(restore)).toEqual(['update shared-database:connections']);
+    expect((await apply(restore)).success).toBe(true);
+    expect(record('staging')).not.toHaveProperty('connectionLimit');
+    expect(changes(await plan(both(), 'staging'))).toEqual([]);
+  });
+
   it('rotates staging in two steps, switching the old login off only when every service runs the new version at that moment', async () => {
     const rotated = specFor({ production: {}, staging: { passwordGeneration: 2 } });
     const rotate = await plan(rotated, 'staging');

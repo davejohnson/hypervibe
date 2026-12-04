@@ -47,6 +47,10 @@ export interface GcpDatabaseBinding {
     /** On such a server: the environment the database was made for, and the login its services use now. */
     tenantId?: string;
     activeLogin?: string;
+    /** On such a server: the connection cap last applied to this database, when it is not the default. */
+    connectionLimit?: number;
+    /** A change to that cap was started and not seen to finish, so the server may hold either value. */
+    connectionLimitPending?: true;
     /** 'started': written before anything was created, so an interrupted creation can always be found. Absent once finished. */
     allocation?: 'started';
     /** On a shared server, while the database is being moved to an instance of the environment's own: that instance. The app still uses the shared one. */

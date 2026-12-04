@@ -303,6 +303,16 @@ same `hv_plan` again and delete), each confirmed by the user, and is refused
 while any environment still has a database on the server. Offer it when a
 result says the server is still running and billed; never delete it another way.
 
+Each environment's database on that server accepts 5 connections at once unless
+its setup says otherwise. An app with a web service plus a worker or scheduled
+jobs usually needs more: "too many connections" in its logs means the cap was
+reached. Set `database.connections` (up to 20) with `hv_spec`, then `hv_plan`
+and `hv_apply`; the app does not restart. The server is the smallest size and
+has room for 20 across all of the app's environments. When they do not fit,
+give the busiest environment its own server with `"placement": "dedicated"`,
+which costs about the same as the shared one. AWS and Azure do not cap an
+environment's connections; there the shared server's size is the limit.
+
 Removing `"placement": "app"` from such a database moves it to a server of its
 own in three rounds of `hv_plan` and `hv_apply`: create the server (billable),
 switch (the app returns database errors while its data is copied and checked;

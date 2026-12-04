@@ -8,6 +8,7 @@ import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
 import { gcpDatabaseOnSharedServer, type GcpDatabaseHost, type GcpDatabaseBinding } from '../gcp-database-location.js';
 import { connectionUrl } from '../infrastructure-engine-database.js';
+import { sharedCloudSqlConnections } from '../../domain/spec/database-defaults.js';
 import { SERVER_BUSY, Stop, blocked, newPassword, pending, withAdministrator, type ServerAddress } from './administrator.js';
 import type { Seen, SeenConnectionSecret, SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, serverPlanReview, sharedServerState, type SharedServerScope } from './server.js';
@@ -18,7 +19,7 @@ import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, se
  * file decides when each of its calls is allowed and what gets recorded.
  */
 export const SHARED_DATABASE_OPERATION = 'gcpSharedDatabase';
-export type SharedDatabaseStep = 'server' | 'allocate' | 'rotate' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'switch' | 'confirm-moved';
+export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'rotate' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'switch' | 'confirm-moved';
 export type SharedDatabaseRecord = NonNullable<GcpDatabaseBinding['database']>;
 
 /** Everything a step needs, saved on its reviewed action. None of it is secret. */
@@ -53,7 +54,9 @@ export interface StepMetadata {
 export interface ReviewedServerPlan { planId: string; state: EngineStateIdentity; segment: EngineActionSegment }
 
 /** New tenants each get a bounded share of the server’s connections. */
-export const DEFAULT_CONNECTION_LIMIT = 5;
+export const DEFAULT_CONNECTION_LIMIT = sharedCloudSqlConnections.perEnvironment;
+/** The cap the saved record says this database has. */
+export const recordedConnectionLimit = (binding: GcpDatabaseBinding | undefined): number => binding?.database?.connectionLimit ?? DEFAULT_CONNECTION_LIMIT;
 
 const usableTenantId = (id: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id);
 
@@ -238,7 +241,13 @@ async function issueCredential(context: StepContext, server: ServerAddress, tena
 const recordOf = (context: StepContext, identity: TenantIdentity, state: { activeLogin: string } | { allocation: 'started' }): SharedDatabaseRecord => ({
   instanceName: context.metadata.instanceName, gcpProjectId: context.scope.gcpProjectId, region: context.scope.region,
   ...(context.scope.host && { hostEnvironment: context.scope.host }),
-  databaseName: identity.names.database, placement: 'app', tenantId: identity.tenantId, ...state,
+  databaseName: identity.names.database, placement: 'app', tenantId: identity.tenantId,
+  // The cap this step applies, or the one already recorded: no other step changes it.
+  ...((limit => limit === DEFAULT_CONNECTION_LIMIT ? {} : { connectionLimit: limit })(
+    (context.metadata.step === 'allocate' || context.metadata.step === 'connections') && context.metadata.connectionLimit !== undefined
+      ? context.metadata.connectionLimit : recordedConnectionLimit(context.binding))),
+  ...(context.binding?.database?.connectionLimitPending && context.metadata.step !== 'connections' && { connectionLimitPending: true as const }),
+  ...state,
 });
 
 async function applyTenantStep(context: StepContext): Promise<ActionResult> {
@@ -274,8 +283,9 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
         throw blocked(`${name}'s database (${identity.names.database}) is recorded but is no longer on the app's shared database server. Hypervibe will not put an empty database in its place.`);
       }
       // A new database is made only when the server itself says none exists and none was ever finished for this environment.
-      await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? DEFAULT_CONNECTION_LIMIT,
-        preserveExistingLimits: true, allocate: recorded !== 'finished' && seen.database === 'absent' }, async () => {
+      // A finished database keeps the caps it has while its login is repaired; an unfinished one takes the reviewed cap, so a retry never records one cap and leaves another.
+      await ensureTenant(tenants, { ...identity, connectionLimit: metadata.connectionLimit ?? recordedConnectionLimit(context.binding),
+        preserveExistingLimits: recorded === 'finished', allocate: recorded !== 'finished' && seen.database === 'absent' }, async () => {
         // Keep the removal lock through the reviewed protection change, its readback, and database creation.
         if (allocating && !scope.host) {
           const current = await runningServer(cloud, scope, metadata.instanceName, !metadata.restoreProtection);
@@ -305,6 +315,15 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
     }
     const current = await credential();
     if (!current.ready || recorded !== 'finished') throw blocked(`${name}'s database login changed since this plan. Run hv_plan again.`);
+    if (metadata.step === 'connections') {
+      const limit = metadata.connectionLimit ?? DEFAULT_CONNECTION_LIMIT;
+      // Sets the cap on the database and on both of its logins; sessions already open stay open.
+      // Written down first: if this stops part way, the next plan finishes or undoes it whatever the setup then says.
+      context.record({ ...recordOf(context, identity, { activeLogin: current.login! }), connectionLimitPending: true });
+      await ensureTenant(tenants, { ...identity, connectionLimit: limit, allocate: false });
+      context.record(recordOf(context, identity, { activeLogin: current.login! }));
+      return { success: true, message: `${name}'s database on the app's shared database server now accepts up to ${limit} connections.` };
+    }
     if (metadata.step === 'rotate') {
       if (current.retirePending || current.generation >= (metadata.generation ?? 1)) throw blocked(`${name}'s database password was already changed since this plan. Run hv_plan again.`);
       const next = otherLogin(identity.names, current.login!);

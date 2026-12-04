@@ -9,7 +9,7 @@ import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
-import { nativeDatabaseProvider, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
+import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
 import { HEALTH_CHECK_PATH_ERROR, HEALTH_CHECK_PATH_PATTERN } from './health-check-path.js';
 export { dnsSpecSchema, dnsSecurityPolicySchema } from './dns.schema.js';
@@ -330,6 +330,11 @@ export const databaseSpecSchema = z.object({
    * database on a project server. New dedicated databases retain per-environment settings.
    */
   placement: z.enum(['app', 'dedicated']).optional(),
+  /**
+   * How many connections this environment's database on a shared Cloud SQL server accepts at once
+   * (default 5). An app with a web service, a worker and scheduled jobs usually needs more.
+   */
+  connections: z.number().int().min(1).max(sharedCloudSqlConnections.max).optional(),
   /** Use this app environment's existing dedicated Cloud SQL instance for a new isolated tenant. */
   hostEnvironment: z.string().min(1).optional(),
   /** Enable IAM-authenticated Data API queries on an existing dedicated Cloud SQL host. */
@@ -1821,6 +1826,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: 'custom', path: ['database', 'appAccess'],
       message: 'database.appAccess applies only to a dedicated Cloud SQL database. Remove this field when using a shared server or another provider.' });
   }
+  if (environment.database?.connections !== undefined && (environment.hosting.provider !== 'cloudrun' || environment.database.provider !== 'cloudsql'
+    || environment.database.placement !== 'app' || environment.database.hostEnvironment)) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'connections'],
+      message: 'database.connections applies only to a database on the app\'s shared Cloud SQL server (placement "app"). A dedicated server, a database hosted on another environment\'s server, AWS and Azure do not take this setting.' });
+  }
   if (restore && (environment.hosting.provider === 'railway' ||
     environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
     ('backupRunId' in restore && environment.hosting.provider !== 'cloudrun'))) {
@@ -2421,6 +2431,17 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         && other.recaptcha.existingKey?.split('/').at(-1) === env.recaptcha!.existingKey!.split('/').at(-1))) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', 'existingKey'],
           message: 'A reCAPTCHA key may belong to only one app environment.' });
+      }
+    }
+    if (env.database?.connections !== undefined && env.database.placement === 'app' && !env.database.hostEnvironment) {
+      // One server per Google project and region; every environment on it counts, at its own setting or the default.
+      const sharing = Object.entries(spec.environments).filter(([, other]) => other.hosting.provider === 'cloudrun' && other.database?.provider === 'cloudsql'
+        && other.database.placement === 'app' && !other.database.hostEnvironment && (other.hosting.gcpProjectId ?? '') === (env.hosting.gcpProjectId ?? '')
+        && (other.hosting.region ?? 'us-central1') === (env.hosting.region ?? 'us-central1'));
+      const total = sharing.reduce((sum, [, other]) => sum + (other.database!.connections ?? sharedCloudSqlConnections.perEnvironment), 0);
+      if (total > sharedCloudSqlConnections.serverBudget) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'connections'],
+          message: `The environments on this app's shared database server (${sharing.map(([name]) => name).join(', ')}) would be allowed ${total} connections together; the server has room for ${sharedCloudSqlConnections.serverBudget}. Lower database.connections, or give one environment its own server with placement "dedicated" (about the same monthly cost as the shared server).` });
       }
     }
     if (env.database?.allowWorkerQueries && (env.hosting.provider !== 'cloudrun' || env.database.provider !== 'cloudsql'
