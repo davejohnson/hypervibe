@@ -4,7 +4,7 @@ import { providerRegistry } from '../../../domain/registry/provider.registry.js'
 import { GCP_PROJECT_ID_PATTERN, gcpCredentialsMatchProject } from '../../../domain/services/gcp-environment-target.js';
 import { readGcpProjectLifecycle } from './gcp-project-removal.client.js';
 import { GoogleRecaptcha, RecaptchaServiceDisabled } from './recaptcha.client.js';
-import { recaptchaProvider, scopedRecaptchaProject } from '../../../domain/spec/recaptcha.js';
+import { recaptchaApiSetupGuidance, recaptchaProvider, scopedRecaptchaProject } from '../../../domain/spec/recaptcha.js';
 
 const serviceAccount = z.object({ type: z.literal('service_account'), project_id: z.string().regex(GCP_PROJECT_ID_PATTERN),
   client_email: z.email(), private_key: z.string().min(1) });
@@ -37,7 +37,7 @@ providerRegistry.register({
   factory: saved => ({
     async verify(scope?: string) {
       const project = scopedRecaptchaProject(scope);
-      if (!project) return { success: false, error: 'Select the repository and Google project for this reCAPTCHA connection.' };
+      if (!scope || !project) return { success: false, error: 'Select the repository and Google project for this reCAPTCHA connection.' };
       try {
         const { token, quotaProject } = await recaptchaAccessToken(saved, project);
         const request: typeof fetch = (url, options) => {
@@ -50,7 +50,7 @@ providerRegistry.register({
         await new GoogleRecaptcha(project, current.projectNumber, token, request).list();
         return { success: true };
       } catch (error) {
-        return { success: false, error: error instanceof RecaptchaServiceDisabled ? error.message :
+        return { success: false, error: error instanceof RecaptchaServiceDisabled ? error.message + ' ' + recaptchaApiSetupGuidance('<app>', { scope }) :
           'Google could not verify reCAPTCHA access. Check the selected project, Google authentication and permission to list keys.' };
       }
     },

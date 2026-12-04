@@ -11,7 +11,7 @@ import {
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
 import { recaptchaAction, type RecaptchaDecision } from '../domain/plan/recaptcha.contract.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import type { RecaptchaSpec } from '../domain/spec/recaptcha.js';
+import { recaptchaApiSetupGuidance, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { EnginePlanParams } from './cloud-engines.js';
@@ -34,8 +34,12 @@ type Scope = 'recaptcha' | 'recaptcha-install';
 
 class KeyBlocked extends Error {}
 const stop = (reason: string): never => { throw new KeyBlocked(reason); };
-const blocked = (error: unknown) => error instanceof KeyBlocked || error instanceof RecaptchaServiceDisabled ? error.message :
-  'Unable to verify the Google reCAPTCHA key and its private state. Check the selected project, the enabled reCAPTCHA Enterprise API, and the connected identity’s key permissions.';
+function blocked(error: unknown, target: Target): string {
+  if (error instanceof KeyBlocked) return error.message;
+  if (error instanceof RecaptchaServiceDisabled) return error.message + ' ' +
+    recaptchaApiSetupGuidance(target.project.name, { environment: target.environmentName });
+  return 'Unable to verify the Google reCAPTCHA key and its private state. Check the selected project, the enabled reCAPTCHA Enterprise API, and the connected identity’s key permissions.';
+}
 
 async function access(ctx: CommandContext, target: Target) {
   const { project, spec, environmentName } = target;
@@ -166,7 +170,7 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
       return { blocked: 'Google does not yet confirm the expected key, owner and allowed domains. Review again after convergence.' };
     }
     return save(ctx, target, { ...base, decision, artifact: { planId, segment: native.segment } });
-  } catch (error) { return { blocked: blocked(error) }; }
+  } catch (error) { return { blocked: blocked(error, target) }; }
 }
 
 async function verifiedPair(source: Source, intent: GoogleKeyIntent): Promise<Pair> {
@@ -228,7 +232,7 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
     }
     return { success: true, message: fresh.stage === 'adopt' ? 'The selected key was imported in place. Run scope="recaptcha" again to review its settings.'
       : 'Google verified the environment’s website key and allowed domains. Use scope="recaptcha-install" to prepare private runtime delivery.' };
-  } catch (error) { return { success: false, status: 'blocked', message: blocked(error) }; }
+  } catch (error) { return { success: false, status: 'blocked', message: blocked(error, target) }; }
 }
 
 export async function applyRecaptcha(ctx: CommandContext, target: Target, planId: string, confirmActions: string[]) {

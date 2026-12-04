@@ -18,9 +18,12 @@ export async function prepareRecaptchaApi(project: Project, scope: string, planI
   });
   const target = await google.getProject(gcpProjectId);
   if (!target || target.state !== 'ACTIVE') throw new HvError('VALIDATION', 'Google did not confirm the selected project is active.');
-  const state = await google.getServiceState(gcpProjectId, service);
-  if (state !== 'ENABLED' && state !== 'DISABLED') throw new HvError('PROVIDER_ERROR', 'Google did not confirm whether the reCAPTCHA API is enabled.');
-  if (state === 'ENABLED') return { gcpProjectId, enabled: true as const };
+  const observeRecaptchaApiEnabled = async () => {
+    const state = await google.getServiceState(gcpProjectId, service);
+    if (state !== 'ENABLED' && state !== 'DISABLED') throw new HvError('PROVIDER_ERROR', 'Google did not confirm whether the reCAPTCHA API is enabled.');
+    return state === 'ENABLED';
+  };
+  if (!planId && await observeRecaptchaApiEnabled()) return { gcpProjectId, enabled: true as const };
 
   const name = gcpProjectResourceKey(service);
   const address = 'google_project_service.' + name;
@@ -35,13 +38,9 @@ export async function prepareRecaptchaApi(project: Project, scope: string, planI
       resources: { [address]: { actionId: 'project-setup:' + address, kind: 'project', name: 'Enable the Google reCAPTCHA API' } },
     } },
     confirm: Boolean(planId), ...(planId && { gcpSetupPlanId: planId, requireBrowserApproval: true }),
-    reviewAfterVerification: true,
+    observeRecaptchaApiEnabled,
   });
   if (!setup.success) throw new HvError('PROVIDER_ERROR', setup.error ?? 'Google reCAPTCHA API setup failed.');
   if (!planId) return { gcpProjectId, planId: setup.planId, htmlPath: setup.htmlPath, actions: setup.actions };
-
-  const enabled = await google.getServiceState(gcpProjectId, service).then(value => value === 'ENABLED', () => false);
-  setup.finishReview?.(enabled ? 'applied' : 'failed');
-  if (!enabled) throw new HvError('PROVIDER_ERROR', 'Google has not confirmed the reCAPTCHA API is enabled. Preview again to check its current state.');
   return { gcpProjectId, enabled: true as const };
 }

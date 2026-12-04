@@ -106,6 +106,51 @@ describe('one saved project setup plan', () => {
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId: id });
     expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
   });
+  it('finishes an interrupted reCAPTCHA review from Google readback without another apply', async () => {
+    const managed = engine();
+    let enabled = false;
+    const service = 'recaptchaenterprise.googleapis.com';
+    const name = 'recaptchaenterprise_googleapis_com';
+    managed.apply.mockImplementationOnce(async ({ approvedAddresses }) => {
+      enabled = true;
+      return { outcomes: { [approvedAddresses[0]!]: 'succeeded' }, diagnostics: [] };
+    });
+    const params = {
+      ...parameters('recaptcha-api'),
+      contribution: { id: 'recaptcha-api', configuration: {
+        files: { 'recaptcha-api.tf.json': { resource: { google_project_service: {
+          [name]: { project: 'example-project', service, disable_on_destroy: false },
+        } } } },
+        resources: { ['google_project_service.' + name]: { actionId: 'enable-recaptcha', kind: 'project' as const, name: 'Enable reCAPTCHA' } },
+      } },
+    };
+    const plan = await runGcpProjectSetup(params, { engine: managed });
+    expect(plan.success).toBe(true);
+    const id = plan.planId!;
+    const plans = path.dirname(plan.htmlPath!);
+    const intent = fs.readdirSync(plans).find(file => /^setup-[a-f0-9]{64}\.json$/.test(file))!;
+    const saved = JSON.parse(fs.readFileSync(path.join(plans, intent), 'utf8'));
+    const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, id, saved);
+    recordReviewApproval(directory, id, digest, digest, () => true);
+    const confirm = { ...params, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: id,
+      observeRecaptchaApiEnabled: async () => enabled };
+
+    const write = reviewJournal.recordSetupReviewExecution;
+    const interrupted = vi.spyOn(reviewJournal, 'recordSetupReviewExecution').mockImplementation((...args) => {
+      if (args[5] !== 'running') throw new Error('Test interruption before saving the result');
+      write(...args);
+    });
+    try {
+      expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
+      expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'running', digest })]);
+    } finally { interrupted.mockRestore(); }
+
+    expect(enabled).toBe(true);
+    expect(await runGcpProjectSetup({ ...confirm, gcpSetupPlanId: 'setup-incorrect' }, { engine: managed })).toMatchObject({ success: false });
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId: id });
+    expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
+    expect(managed.apply).toHaveBeenCalledTimes(1);
+  });
   it.each(['normal', 'failed', 'running', 'interrupted terminal write', 'legacy failed'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
     const coarseClock = status === 'interrupted terminal write' || status === 'legacy failed';
     if (coarseClock) {

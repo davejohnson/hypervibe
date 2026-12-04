@@ -110,10 +110,12 @@ describe('hv_connections', () => {
     vi.spyOn(cloudPrepare, 'getDefaultAdminAccessToken').mockResolvedValue('private-test-token');
     vi.spyOn(GcpBootstrapClient.prototype, 'getProject').mockResolvedValue({ name: 'projects/12345', projectId, state: 'ACTIVE' });
     const state = vi.spyOn(GcpBootstrapClient.prototype, 'getServiceState').mockResolvedValue('DISABLED');
-    const finishReview = vi.fn();
-    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ confirm }) => {
-      if (confirm) state.mockResolvedValueOnce('ENABLED');
-      return { success: true, mode: confirm ? 'confirm' : 'preview', planId, requiresPlanId: true, finishReview };
+    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ confirm, observeRecaptchaApiEnabled }) => {
+      if (confirm) {
+        state.mockResolvedValueOnce('ENABLED');
+        expect(await observeRecaptchaApiEnabled!()).toBe(true);
+      }
+      return { success: true, mode: confirm ? 'confirm' : 'preview', planId, requiresPlanId: true };
     });
     const client = await makeClient();
     const input = { project: project.name, action: 'prepare', provider: 'google-recaptcha', scope: 'example/sample-app#gcp:' + projectId };
@@ -136,24 +138,14 @@ describe('hv_connections', () => {
       expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({
         ok: false, error: { message: 'Google refused to enable the API.' },
       });
-      expect(finishReview).not.toHaveBeenCalled();
-
       const applied = await client.call('hv_connections', preview.confirmation.retryInput);
       expect(applied.ok).toBe(true);
       expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, gcpSetupPlanId: planId, requireBrowserApproval: true }));
       expect(state).toHaveBeenLastCalledWith(projectId, wanted);
-      expect(finishReview).toHaveBeenCalledWith('applied');
       expect(JSON.stringify(applied)).not.toContain('private-test-token');
-
-      run.mockResolvedValueOnce({ success: true, mode: 'confirm', planId, finishReview });
-      expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({
-        ok: false, error: { message: expect.stringContaining('not confirmed') },
-      });
-      expect(finishReview).toHaveBeenLastCalledWith('failed');
       state.mockResolvedValue('ENABLED');
       const count = run.mock.calls.length;
       expect(await client.call('hv_connections', input)).toMatchObject({ ok: true, data: { enabled: true } });
-      expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({ ok: true, data: { enabled: true } });
       expect(run).toHaveBeenCalledTimes(count);
     } finally { await client.close(); }
   });

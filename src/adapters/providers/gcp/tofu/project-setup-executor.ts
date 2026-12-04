@@ -76,6 +76,8 @@ export interface GcpProjectSetupParams {
   /** Exact saved setup plan approved for cloud changes. */
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
+  /** Read back the selected project's reCAPTCHA API at confirmation and after apply. */
+  observeRecaptchaApiEnabled?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
@@ -320,6 +322,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
   if (!params.confirm && params.gcpSetupPlanId !== undefined) return fail('Supply gcpSetupPlanId when confirming the reviewed Google Cloud setup plan.');
   // API enablement can be reviewed even when the app's unrelated project setup has drifted.
   const provider = params.contribution.id === 'recaptcha-api' ? 'google-recaptcha' : 'gcp';
+  const observeRecaptcha = params.observeRecaptchaApiEnabled;
   const reportScope = { ...params, provider } as const;
   const state: EngineStateIdentity = { provider, projectId: params.projectId, environmentId: params.gcpProjectId, partition: 'project-shared' };
   const paths = engineStatePaths(state, params.dataDir);
@@ -499,10 +502,17 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       // Accept first-generation bound previews with their exact ID. New envelopes
       // deliberately fail the manifest-only baseline check in older clients.
       const baseline = preview.requiresPlanId && preview.baseline.startsWith('project-recovery-v1:') ? boundBaseline(existing) : digest(existing);
-      if (preview.intent !== intent || preview.baseline !== baseline || digest(preview.configuration) !== digest(configuration)
+      if (preview.intent !== intent || digest(preview.configuration) !== digest(configuration)
         || scopes.length && digest(preview.manifest) !== digest(manifest)) {
         return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       }
+      // An interrupted apply may have recorded the intent and enabled the API.
+      if (observeRecaptcha && await observeRecaptcha()) {
+        recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, preview.planId, originalReviewDigest, 'applied');
+        fs.unlinkSync(previewFile);
+        return { success: true, mode, planId: preview.planId };
+      }
+      if (preview.baseline !== baseline) return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       saved = { ...preview, createdAt: preview.createdAt ?? fs.statSync(previewFile).mtime.toISOString() };
     } else {
       saved = { planId: `setup-${randomUUID()}`, reviewContributionId: params.contribution.id, createdAt: new Date().toISOString(), projectName: params.projectName,
@@ -774,19 +784,22 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         return fail('Google could not verify the reviewed job, its bucket permissions and their original identities. Preview the setup again.');
       }
     }
+    if (observeRecaptcha && !await observeRecaptcha()) {
+      return fail('Google has not confirmed the reCAPTCHA API is enabled. Check this same review again.');
+    }
     const finishReview = (outcome: 'applied' | 'failed') => {
       try { recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, outcome); return true; }
       catch { return false; }
     };
-    // The bucket verifier needs the original envelope if the terminal journal write is interrupted.
-    if (!bucketJob) fs.unlinkSync(previewFile);
+    // Keep the approved plan until its result is recorded if this setup can verify a retry.
+    if (!bucketJob && !observeRecaptcha) fs.unlinkSync(previewFile);
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
     if (ciRelease && reviewedAllCiResources(params.contribution.configuration, saved.planned.actions)) {
       writeJson(manifestFile, { ...saved.manifest, verifiedCiRelease: configurationDigest(params.contribution.configuration) });
     }
     executing = undefined;
-    if (bucketJob) fs.unlinkSync(previewFile);
+    if (bucketJob || observeRecaptcha) fs.unlinkSync(previewFile);
     return { success: true, mode, planId: saved.planId, actions: saved.planned.actions, ...report,
       ...(params.reviewAfterVerification && { finishReview }) };
   } catch (error) {
