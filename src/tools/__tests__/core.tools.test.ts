@@ -2309,6 +2309,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
   }
 
   function mockPendingGitHubPublication(_projectName: string, pullRequestNumber: number) {
+    // GitHub has no applied deployment marker for this fixture yet.
+    vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue(null);
     const getFileContent = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
@@ -3255,6 +3257,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
   });
 
   it.each(['repository', 'global'])('returns actionable package setup for a %s GitHub primary when plan/apply need a Railway image pull', async primary => {
+    const unexpectedRequest = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request in the package setup fixture'));
     const t = await makeClient();
     await t.call('hv_spec', {
       spec: {
@@ -3371,6 +3374,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(apply.next).toEqual(['hv_connections', 'hv_plan', 'hv_apply']);
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'RAILWAY_API_TOKEN', 'railway-token');
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'IMAGE_REGISTRY_TOKEN', expect.any(String));
+    expect(repo.findById(primaryConnection.id)?.status).toBe('verified');
+    expect(unexpectedRequest).not.toHaveBeenCalled();
     await t.close();
   });
 

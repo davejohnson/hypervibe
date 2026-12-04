@@ -21,10 +21,11 @@ export async function repositorySourceArchive(params: { projectRemote?: string; 
   const repository = identity?.match(/^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/i)?.[1];
   const guidance = 'Run from this app’s local git repository, or connect GitHub for this repository. Nothing was built.';
   if (!repository) return { blocked: `Hypervibe cannot download this repository’s source. ${guidance}` };
-  const connection = new ConnectionRepository().findBestVerifiedMatch('github', repository);
+  const connections = new ConnectionRepository();
+  const connection = connections.findBestVerifiedMatch('github', repository);
   if (!connection) return { blocked: `No verified GitHub connection can read this repository. ${guidance}` };
   try {
-    const adapter = await providerRegistry.createAdapter('github', getSecretStore().decryptObject(connection.credentialsEncrypted));
+    const adapter = await providerRegistry.createAdapter('github', getSecretStore().decryptObject(connection.credentialsEncrypted), connections.onCredentialRejected(connection));
     if (!isRepositorySourceAdapter(adapter)) return { blocked: `This repository connection cannot download source archives. ${guidance}` };
     return await adapter.readSourceArchive(repository, params.revision);
   } catch (error) {

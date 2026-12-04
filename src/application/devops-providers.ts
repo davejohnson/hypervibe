@@ -22,9 +22,9 @@ devOpsProviderRegistry.registerCodeHost({
   id: 'github',
   connectionProvider: 'github',
   suggestedCiProvider: 'github-actions',
-  create(credentials: unknown) {
+  create(credentials, onCredentialRejected) {
     const adapter = new GitHubAdapter();
-    adapter.connect(credentials as GitHubCredentials);
+    adapter.connect(credentials as GitHubCredentials, onCredentialRejected);
     return new GitHubCodeHostIdentityAdapter(adapter);
   },
 });
@@ -33,10 +33,10 @@ devOpsProviderRegistry.registerCiProvider({
   id: 'github-actions',
   connectionProvider: 'github',
   compatibleCodeProviders: ['github'],
-  repositoryConfiguration: credentials => new GitHubRepositoryVariablesAdapter(credentials as GitHubCredentials),
-  create(credentials: unknown) {
+  repositoryConfiguration: (credentials, onCredentialRejected) => new GitHubRepositoryVariablesAdapter(credentials as GitHubCredentials, onCredentialRejected),
+  create(credentials, onCredentialRejected) {
     const adapter = new GitHubAdapter();
-    adapter.connect(credentials as GitHubCredentials);
+    adapter.connect(credentials as GitHubCredentials, onCredentialRejected);
     return new GitHubActionsOperationsAdapter(adapter);
   },
   rollback: params => executeManagedCiRollback(params),
