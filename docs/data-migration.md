@@ -31,10 +31,13 @@ environment and every table and file matched; the copy took about nine
 minutes and the source kept serving. A first attempt that day failed at the
 restore because the copy used PostgreSQL 18 tools against version 16 servers;
 the tools now follow the two servers' versions. After that failure the
-temporary secret, the job and the export file were all found removed. Not run
-live: the final cutover, a repeat copy over a verified one, an interrupted
-copy, a source and target on different PostgreSQL versions, and a database or
-bucket of any real size.
+temporary secret, the job and the export file were all found removed.
+
+A later production cutover completed the final copy and forwarded the live
+hostname to Google Cloud. The owner confirmed a normal application write
+after the switch. Refreshing a verified copy outside cutover, deliberately
+interrupting a copy, migrating between different PostgreSQL majors, and
+copying large datasets still need live evidence.
 
 Review the maintenance window with `hv_migrate cutover=true`. After approval,
 pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies the Railway
