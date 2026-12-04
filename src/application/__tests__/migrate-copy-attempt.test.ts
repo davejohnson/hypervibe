@@ -923,6 +923,14 @@ describe('private source values of a Railway copy', () => {
       expect(f.versionInspection.inspect).not.toHaveBeenCalled();
     });
 
+    it('says why the read of the source database failed instead of pointing at a saved result', async () => {
+      const f = inspection();
+      f.versionInspection.inspect.mockRejectedValue(new Error('ssh refused'));
+      const result = await f.call(await f.preview());
+      expect(result.ok).toBe(false);
+      expect(result.error?.message).toMatch(/SSH connection.*passphrase.*ssh-add/);
+    });
+
     it('reports why the private export inside Railway refused, which ends normally with its reason (#854)', async () => {
       const f = inspection();
       expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });

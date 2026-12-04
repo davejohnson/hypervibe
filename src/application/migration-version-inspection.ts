@@ -94,6 +94,6 @@ export async function applyMigrationSourceVersion(ctx: CommandContext, selection
     return { success: true, message: `The selected running database reported PostgreSQL ${Math.floor(inventory.versionNumber / 10000)}.`,
       data: { sourceVersion: migrationVersionReceiptSchema.parse({ planId, actionId: reviewed.id, metadata, inventory }) } };
   } catch {
-    return { success: false, status: 'blocked', message: 'The private source version could not be verified for the reviewed database, image and running replica. Check the existing trusted SSH connection and local PostgreSQL socket, then review the current deployment again.' };
+    return { success: false, status: 'blocked', message: 'The private source version could not be verified for the reviewed database, image and running replica. Check the existing trusted SSH connection and local PostgreSQL socket: if the SSH key has a passphrase, load it first (ssh-add, or ssh-add --apple-load-keychain on a Mac). Then review the current deployment again.' };
   }
 }

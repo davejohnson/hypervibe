@@ -349,10 +349,10 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
         project: params.project.id, planId: params.planId,
         ...(params.confirmActions === undefined ? { useBrowserApproval: true } : { confirmActions: params.confirmActions }),
       });
-      const outcome = applied.data as { applied?: boolean; error?: string; receipts?: Array<{ actionId: string; data?: Record<string, unknown> }> } | undefined;
+      const outcome = applied.data as { applied?: boolean; error?: string; receipts?: Array<{ actionId: string; message?: string; data?: Record<string, unknown> }> } | undefined;
       const receipt = migrationVersionReceiptSchema.safeParse(outcome?.receipts?.find(item => item.actionId === action.id)?.data?.sourceVersion);
       if (!applied.ok || !outcome?.applied || !receipt.success || receipt.data.planId !== params.planId || receipt.data.actionId !== action.id) {
-        return { status: 'blocked', message: applied.error?.message ?? outcome?.error ?? 'The private source inspection did not produce a verified receipt. Review the saved apply result.' };
+        return { status: 'blocked', message: applied.error?.message ?? outcome?.error ?? outcome?.receipts?.find(item => item.actionId === action.id)?.message ?? 'The private source inspection did not produce a verified receipt. Review the saved apply result.' };
       }
       return { status: 'source_inspected', source: params.from, inventory: receipt.data.inventory };
     }
