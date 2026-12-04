@@ -125,6 +125,46 @@ describe('guided connection through the engine registry', () => {
     });
   });
 
+  it('keeps a tenant-exchanged token out of the Azure subscription picker and saved review', async () => {
+    const f = accessFixture('azure');
+    const otherTenant = randomUUID(), tenantToken = randomUUID();
+    const session = { tenantId: f.tenantId, accessToken: randomUUID(), refreshToken: randomUUID(),
+      username: 'operator', expiresAt: '2030-01-01T00:00:00Z' };
+    f.azureSignIn.mockResolvedValue({ status: 'signed_in', session });
+    vi.mocked(azureSetup.listAzureSubscriptions).mockRestore();
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const pathname = new URL(url).pathname;
+      if (pathname === '/tenants') return Response.json({ value: [{ tenantId: otherTenant }] });
+      if (pathname === '/' + otherTenant + '/oauth2/v2.0/token') return Response.json({ access_token: tenantToken });
+      if (pathname === '/subscriptions' && new Headers(init.headers).get('authorization') === 'Bearer ' + tenantToken) {
+        return Response.json({ value: [
+          { subscriptionId: f.subscriptionId, displayName: 'Deployment ' + tenantToken, state: 'Enabled' },
+          { subscriptionId: '44444444-4444-4444-8444-444444444444', displayName: 'Other', state: 'Enabled' },
+        ] });
+      }
+      throw new Error('Unexpected Azure fixture request');
+    });
+    vi.mocked(azureSetup.planAzureSetup).mockImplementation(async (_session, { subscription }) => ({
+      ...f.azurePlan, subscriptionId: subscription.subscriptionId, subscriptionName: subscription.displayName,
+      tenantId: subscription.tenantId,
+    }));
+    const picker = await f.run();
+    expect(picker.data).toMatchObject({ status: 'needs_subscription', subscriptions: [
+      { subscriptionId: f.subscriptionId, tenantId: otherTenant }, { displayName: 'Other' },
+    ] });
+    const preview = await f.run({ azureSubscriptionId: f.subscriptionId });
+    expect(preview.data).toMatchObject({ status: 'needs_approval', subscriptionId: f.subscriptionId });
+    const catalog = new LocalReviewCatalog(directory);
+    const [saved] = catalog.list();
+    expect(saved?.accessScope).toContain(f.subscriptionId);
+    const outputs = [JSON.stringify(picker.data), JSON.stringify(preview.data),
+      readFileSync(path.join(directory, 'local-reviews.sqlite')).toString('latin1'),
+      reviewDetail(catalog.get(saved!.id)!, '/reviews/', '/reviews/r/' + saved!.id, [])];
+    expect(outputs.map(output => output.includes(tenantToken))).toEqual([false, false, false, false]);
+    expect(saved?.accessScope).toContain('Deployment [redacted]');
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+
   it.each(['aws', 'azure'] as const)('requires fresh chat approval when %s permissions change within the same target', async provider => {
     const { run, change, target, apply } = accessFixture(provider);
     const catalog = new LocalReviewCatalog(directory);
