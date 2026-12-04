@@ -126,6 +126,9 @@ function harness(options: { drainingPausedCron?: boolean } = {}) {
       expect(saved).toMatchObject({ mode: 'application', workloads: original });
       expect(edgeState).toBe('active');
       const name = workloadName(snapshot);
+      if (snapshot.deploymentId && snapshot.deploymentId !== workloads[name].deploymentId) {
+        return { success: false, message: 'Deployment changed before removal' };
+      }
       writes.push(`suspend:${name}`);
       workloads[name] = options.drainingPausedCron && name === 'nightly'
         ? { ...workloads[name], state: 'suspended' }
@@ -199,6 +202,28 @@ function harness(options: { drainingPausedCron?: boolean } = {}) {
 }
 
 describe('application maintenance plan/apply lifecycle with a private database', () => {
+  it('stops only the reviewed active deployment and keeps the original release for restoration', async () => {
+    const h = harness();
+    await h.applyPlan();
+    const previousWrites = h.writes.length;
+    h.workloads.web = { ...h.original.web, deploymentId: 'replacement' };
+    const reviewWeb = async () => (await h.plan()).actions.find(action => action.metadata?.serviceName === 'web')!;
+    const first = await reviewWeb();
+    const legacy = structuredClone(first);
+    delete legacy.metadata!.deploymentId;
+    delete legacy.metadata!.providerEnvironmentId;
+    expect(await h.apply(legacy)).toMatchObject({ success: false });
+    h.workloads.web.deploymentId = 'newer-replacement';
+    expect(await h.apply(first)).toMatchObject({ success: false });
+    expect(h.writes.slice(previousWrites)).toEqual([]);
+    const reviewed = await reviewWeb();
+    expect(await h.apply(reviewed)).toMatchObject({ success: true });
+    expect(h.writes.slice(previousWrites)).toEqual(['suspend:web']);
+    expect(h.currentEnvironment().platformBindings.maintenance).toMatchObject({ workloads: h.original });
+    await h.applyPlan({ ...h.spec, maintenance: { enabled: false, mode: 'application' } });
+    expect(h.workloads.web.deploymentId).toBe('web-deployment');
+  });
+
   it('preserves a paused cron schedule when its current execution was still draining at entry', async () => {
     // A native schedule already PAUSED may still have a current execution.
     // Its activity observation is running; its restoration setting is paused.

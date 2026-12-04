@@ -118,6 +118,9 @@ export function planMaintenance(params: {
     for (const name of workloadNames) {
       const spec = params.environmentSpec.services?.[name];
       const observation = maintenance?.workloads[name];
+      const deployment = hostingProvider === 'railway' && observation?.state === 'running'
+        && observation.deploymentId && observation.environmentId
+        ? { deploymentId: observation.deploymentId, providerEnvironmentId: observation.environmentId } : undefined;
       const id = `maintenance:${params.environmentName}:workload:${name}`;
       actions.push(operationAction({
         id,
@@ -127,7 +130,7 @@ export function planMaintenance(params: {
         type: observation?.state === 'suspended' ? 'noop' : 'update',
         reason: observation?.state === 'suspended'
           ? `${name} is suspended`
-          : `Suspend ${spec?.workloadKind ?? 'service'} workload ${name}`,
+          : `Suspend ${spec?.workloadKind ?? 'service'} workload ${name}${deployment ? ` at deployment ${deployment.deploymentId}` : ''}`,
         dependsOn: [predecessor],
         blockedReason: !observation || observation.state === 'unknown'
           ? observation?.reason ?? 'maintenance_workload_unknown'
@@ -137,6 +140,7 @@ export function planMaintenance(params: {
           serviceName: name,
           serviceId: observation?.serviceId,
           workloadKind: spec?.workloadKind,
+          ...deployment,
         },
       }));
       predecessor = id;
