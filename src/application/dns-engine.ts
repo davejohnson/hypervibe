@@ -29,6 +29,7 @@ import { sharedDnsStateAccess, type SharedDnsStateAccess } from './moved-domain-
 export const DNS_ENGINE_OPERATION = 'dnsEngine';
 export const DNS_RECONCILE_OPERATION = 'dnsOwnershipReconcile';
 export type DesiredDnsRecord = Omit<DnsRecordIntent, 'authority'>;
+type SavedDnsRecord = DesiredDnsRecord & { retainedAlias?: true };
 interface ManagedRecord { owner: string; intent: DnsRecordIntent; address: string }
 interface DnsBinding {
   version: 1; zone: DnsZoneIdentity; domain: string; connectionScope?: string;
@@ -44,7 +45,7 @@ export interface DnsPlanDescriptor {
 interface Snapshot { name: string; type: DnsRecordType; fingerprint: string }
 interface DnsPayload {
   configuration: EngineConfiguration; records: DnsRecordIntent[]; retired: DnsRecordIntent[];
-  owners: Record<string, DesiredDnsRecord[]>; managed: ManagedRecord[]; observations: Snapshot[]; bindingFingerprint: string;
+  owners: Record<string, SavedDnsRecord[]>; managed: ManagedRecord[]; observations: Snapshot[]; bindingFingerprint: string;
   /** Exact public traffic records seen before the saved plan, retained privately for interrupted imports/updates. */
   trafficBefore?: Record<string, DnsObservedRecord>;
   readOnlyReconciliation?: boolean; zoneNativeId?: string; trafficOnlyDomainId?: string;
@@ -97,7 +98,7 @@ export interface DnsPlanInput {
   ctx: CommandContext; project: Project; environment: Environment; environmentSpec: EnvironmentSpec;
   owner: string; domain: string; records: DesiredDnsRecord[]; remove?: boolean; retainExistingTypes?: DnsRecordType[];
   /** Import exact existing records without authorizing a provider mutation. */
-  adoptOnly?: { mode: 'plan' | 'verify'; providerDomainId: string };
+  adoptOnly?: { mode: 'plan' | 'verify'; providerDomainId: string; retainedAliasId?: string };
 }
 export interface DnsPreparedPlan { actions: PlanAction[]; descriptor?: DnsPlanDescriptor; ready: boolean; blocked?: string[]; suggestedDns?: DnsSpec }
 export interface DnsEngineDependencies {
@@ -462,7 +463,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       }
       return snapshots.get(key)!.records;
     };
-    const owners = saved ? input.ctx.secretStore.decryptObject<Record<string, DesiredDnsRecord[]>>(saved.ownersEncrypted) : {};
+    const owners = saved ? input.ctx.secretStore.decryptObject<Record<string, SavedDnsRecord[]>>(saved.ownersEncrypted) : {};
     if (!owners || typeof owners !== 'object' || Array.isArray(owners)) return blocked('Saved DNS consumer intent is unreadable.');
     const previousOwnersFingerprint = hash(owners);
     // Transferred DNS keeps the original consumer key in its engine address.
@@ -481,6 +482,9 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const desired = Object.values(owners).flat();
     if (desired.some(record => !record || !Array.isArray(record.values))) return blocked('Saved DNS consumer records are unreadable.');
     let suggestedDns: DnsSpec | undefined;
+    // A DNS plan for another consumer shares this state but cannot change the site's imported alias.
+    const otherAliases = new Set(desired.filter(record => record.retainedAlias && ownerOf(record.key) !== recordOwner).map(record => record.name));
+    const unchangedAddresses = new Set<string>();
     const proxyValues = new Set<boolean>();
     const records: DnsRecordIntent[] = [];
     const trafficBefore: Record<string, DnsObservedRecord> = {};
@@ -504,6 +508,12 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       }
       const oldGroup = previous.filter(entry => entry.address === recordAddress);
       const old = oldGroup[0];
+      if (otherAliases.has(record.name) && (record.type === 'CNAME' || record.type === 'TXT')) {
+        const authority = old?.intent.authority;
+        const exact = authority?.kind === 'managed' && present.find(entry => entry.nativeId === authority.nativeId);
+        if (!exact || !sameRoute(record, exact)) return blocked('This plan must preserve the existing Google alias and records at its hostname. Review the site DNS separately.');
+        unchangedAddresses.add(recordAddress);
+      }
       if (old) {
         const nativeId = old.intent.authority.kind === 'managed' ? old.intent.authority.nativeId : '';
         const exact = present.find(entry => entry.nativeId === nativeId);
@@ -556,9 +566,12 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         } else records.push({ ...record, authority: { kind: 'absent' } });
       }
       const conflicts = cnameConflictTypes(identity, record.name);
+      // A provider may already retain TXT alongside the serving alias. The exact import admits no DNS
+      // change, and the existing TXT snapshot is rechecked before apply. Never create this combination.
+      const retainingAlias = identity.provider === 'cloudflare' && (Boolean(input.adoptOnly?.retainedAliasId) && record.name === input.domain || otherAliases.has(record.name));
       if (record.type === 'CNAME') for (const other of conflicts) {
-        if ((await read(record.name, other)).length) return blocked(`Existing ${other} records conflict with the desired CNAME for ${record.name}; preserve them and resolve the conflict explicitly.`);
-      } else if (conflicts.includes(record.type) && (await read(record.name, 'CNAME')).length) return blocked(`An existing CNAME conflicts with ${record.type} at ${record.name}.`);
+        if ((await read(record.name, other)).length && !(retainingAlias && other === 'TXT')) return blocked(`Existing ${other} records conflict with the desired CNAME for ${record.name}; preserve them and resolve the conflict explicitly.`);
+      } else if (conflicts.includes(record.type) && (await read(record.name, 'CNAME')).length && !(retainingAlias && record.type === 'TXT')) return blocked(`An existing CNAME conflicts with ${record.type} at ${record.name}.`);
     }
     const cname = input.requiredCertificateIssuer && input.records.find(r => r.purpose === 'traffic' && r.type === 'CNAME')?.values[0];
     const publicSecurity = input.remove ? undefined : await deps.security(input.domain, cname ? { cnameTarget: cname } : undefined);
@@ -580,6 +593,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     if (!input.remove && policy.state !== 'ready') return blocked(policy.blockers.map(item => item.reason).join(' '));
     if (!input.remove && publicSecurity?.caa.status === 'issuance_denied') return blocked('Effective CAA policy denies certificate issuance. Preserve it and review the issuer policy before attaching the domain.');
     for (const record of records) if (identity.provider === 'cloudflare' && trafficTypes.includes(record.type)) {
+      if (unchangedAddresses.has(dnsRecordAddress(identity, record))) continue;
       record.proxied = record.purpose !== 'verification' && policy.policy?.proxy === 'on';
       if (record.proxied) record.ttl = 1;
     }
@@ -603,6 +617,13 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const overlap = otherOwnership(input.ctx, current, input.owner, identity, [...records, ...retired]);
     if (overlap) return blocked(overlap);
     if (input.adoptOnly) {
+      if (input.adoptOnly.retainedAliasId) {
+        const aliases = records.filter(record => record.name === input.domain && record.type === 'CNAME');
+        const native = aliases[0]?.authority;
+        const selected = input.adoptOnly.retainedAliasId;
+        if (identity.provider !== 'cloudflare' || aliases.length !== 1 || !native || native.kind === 'absent' || aliases[0]!.proxied !== false
+          || native.nativeId !== selected && native.nativeId !== identity.zoneId + '/' + selected) return blocked('The exact DNS-only Cloudflare record selected for the Google alias changed. Preserve its current owner.');
+      }
       if (retired.length || records.some(record => record.authority.kind === 'absent'
         || record.authority.kind === 'adopt' && ownerOf(record.key) !== input.owner)) {
         return blocked('Domain adoption requires every traffic record to exist and match its selected native ID. It cannot create or retire records.');
@@ -617,6 +638,11 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         }
         if (!effective.dns.ttl) record.ttl = exact.ttl;
         if (record.ttl !== exact.ttl) return blocked('Domain adoption preserves the current record TTL. Use its existing TTL when reviewing the import.');
+        if (input.adoptOnly.retainedAliasId && record.type === 'CNAME' && record.name === input.domain) {
+          const savedAlias = owners[recordOwner]!.find(entry => entry.key === record.key)!;
+          savedAlias.retainedAlias = true;
+          savedAlias.ttl = record.ttl;
+        }
       }
     }
     const configuration = buildDnsConfiguration({ zone: identity, records, retiredRecords: retired });
@@ -652,6 +678,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const allIntents = [...records, ...retired];
     for (const action of planned.actions) {
       const addresses = engineSegmentOf(action)?.addresses ?? [];
+      if (action.type !== 'noop' && addresses.some(address => unchangedAddresses.has(address))) return blocked('The DNS plan would change an existing record at the retained Google hostname.');
       const observedExisting = addresses.some(address => allIntents.some(record => {
         const authority = record.authority;
         return dnsRecordAddress(identity, record) === address && authority.kind !== 'absent'
@@ -659,7 +686,7 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       }));
       if (action.type === 'replace' || action.type === 'create' && observedExisting) return blocked('The DNS plan would recreate an observed resource. Restore its ownership state or review an explicit import; recreation is not a recovery shortcut.');
     }
-    const reconcile = Boolean(saved && planned.actions.every(action => action.type === 'noop') && (hash(owners) !== previousOwnersFingerprint || saved.attempt || recoverTrafficReceipt));
+    const reconcile = Boolean(saved && planned.actions.every(action => action.type === 'noop') && (hash(owners) !== previousOwnersFingerprint || saved.attempt || recoverTrafficReceipt && !input.adoptOnly?.retainedAliasId));
     const payload: DnsPayload = { configuration, records, retired, owners, managed: previous, readOnlyReconciliation: reconcile, zoneNativeId: zone.value.providerNativeId,
       ...(input.adoptOnly && { trafficOnlyDomainId: input.adoptOnly.providerDomainId }),
       trafficBefore, observations: [...snapshots.values()].map(entry => entry.snapshot), bindingFingerprint: hash(saved ?? null) };

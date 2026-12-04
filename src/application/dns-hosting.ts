@@ -373,10 +373,10 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
   } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
   const checkSource = async () => {
-    if (source.kind === 'gcp-domain' && source.forwarded) {
+    if (source.kind === 'gcp-domain' && (source.forwarded || source.retainedAlias)) {
       const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
       const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
-      if (!verification.ready) throw new Error(verification.reason ?? 'The original forwarding owner or Google mapping changed.');
+      if (!verification.ready) throw new Error(verification.reason ?? 'The reviewed hostname or its Google mapping changed.');
     }
     if (source.kind === 'cloud-domain') {
       const { cloudEngineFor } = await import('./cloud-engines.js');

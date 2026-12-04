@@ -1497,7 +1497,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (replacing && 'blocked' in replacing) return { blocked: [replacing.blocked!] };
     if (replacing?.review?.hostname === domain && (domain.length > 64 || !['asia-east1','asia-northeast1','asia-southeast1','europe-north1','europe-west1',
       'europe-west4','us-central1','us-east1','us-east4','us-west1'].includes(context.region))) return { blocked: ['This hostname or region is outside the Cloud Run domain-mapping limits. The forwarding Worker stays in service.'] };
-    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name);
+    const forwardedHostname = replacing?.review?.hostname === domain;
+    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name, forwardedHostname ? undefined : dns);
     if (actions.blocked) return { blocked: [actions.blocked] };
     domainPlans.set(domain, actions);
     const readiness: DomainReadiness = { name: domain, status: 'pending' };
@@ -1526,12 +1527,15 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     }
     if (!actions.ownershipPresent || actions.mappingPresent) {
       const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: routeEnvironment(environmentSpec!, domain),
-        owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'] });
+        owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'],
+        ...(actions.retainedAlias && actions.mapping && { adoptOnly: { mode: 'plan', providerDomainId: actions.mapping.uid,
+          retainedAliasId: actions.retainedAlias.id } }) });
       if (prepared.blocked) return { blocked: prepared.blocked };
       if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
         specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
           gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
           sourceFingerprint: actions.sourceFingerprint,
+          ...(actions.retainedAlias && { retainedAlias: actions.retainedAlias }),
           ...(replacing && 'review' in replacing && replacing.review?.hostname === domain && { forwarded: replacing.review.recordId }), remove: false } }), customDomains, primary);
       if (actions.serving) readiness.status = 'serving';
     }
@@ -2025,6 +2029,12 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
   if (observed.state === 'unknown') return fail(observed.reason);
   const fingerprint = observed.state === 'present' ? observed.sourceFingerprint : 'absent';
   if (fingerprint !== source.sourceFingerprint) return fail('The Google domain mapping changed after DNS planning. Run hv_plan again.');
+  if (source.retainedAlias) {
+    const { existingGoogleAlias, domainHttpsReady } = await import('./infrastructure-engine-domain.js');
+    const healthy = await domainHttpsReady(source.domain, route?.service ? environmentSpec.services[route.service]!.healthCheckPath ?? '/' : '/');
+    const retained = await existingGoogleAlias(source.domain, route?.dns, observed, healthy);
+    if (!retained?.alias || !isDeepStrictEqual(retained.alias, source.retainedAlias)) return fail('The adopted Google alias or its public HTTPS proof changed after DNS planning.');
+  }
   if (observed.state === 'present') {
     const saved = (context.environment.platformBindings.engine as EngineBinding | undefined)?.domainClaims?.[source.domain];
     const owner = gcpDomainDnsOwner(context.environment, source.domain, environmentSpec.domain, saved && (saved.owner ?? 'gcp-domain'));
