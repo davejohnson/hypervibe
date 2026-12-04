@@ -191,6 +191,12 @@ switch environments, mutate services or rotate credentials; the operator perform
 those actions explicitly and then renews the verified Hypervibe connection.
 
 
+## Release configuration for Google browser sign-in
+
+The release owner registers a **Desktop app** in Hypervibe’s Google Auth Platform project. Configure its consent audience for the intended users and complete any verification Google requires for the cloud-platform, openid and email scopes. Download the desktop client JSON and save it as the repository Actions secret `HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION`. [Google Auth Platform clients](https://console.cloud.google.com/auth/clients) · [Repository Actions secrets](https://github.com/davejohnson/hypervibe/settings/secrets/actions)
+
+The next configured npm package and macOS installer include the public desktop client ID and its installed-app client secret when present. Google treats installed desktop clients as public. Each administrator still signs in and consents in their own browser. An unset release secret leaves browser sign-in unconfigured and keeps existing Google credentials usable. For local development the existing `HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID` and optional `HYPERVIBE_GOOGLE_OAUTH_CLIENT_SECRET` override the packaged client. [Google’s desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app)
+
 ## GitHub browser sign-in
 
 `hv_connections provider="github" action="connect"` signs in through Hypervibe's GitHub App
@@ -224,6 +230,12 @@ secret.
   to create another.
 - Saved GitHub access never leaves Hypervibe. A deploy passes the repository address and revision only, never the
   access itself, which GitHub cancels at each renewal.
+
+When GitHub rejects a saved access token with HTTP 401 and `Bad credentials`
+during an ordinary API request, the matching connection shows failed verification.
+Replace the failed token in Connections. Hypervibe checks that the same credential
+is still saved before recording the failure. Browser sign-ins use the renewal flow
+above. [GitHub REST authentication](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api#failed-login-limit)
 
 Verified live on 2026-12-02 with `hypervibe-auth`: sign-in, renewal without a secret, an included repository,
 reading workflows, secret names and the billing usage report, and that GitHub rejects the previous access straight

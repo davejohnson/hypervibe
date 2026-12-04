@@ -46,6 +46,45 @@ function key(overrides: Record<string, unknown> = {}): Record<string, unknown> {
 }
 
 describe('GcpBootstrapClient', () => {
+  it.each(['recovers', 'remains limited', 'long retry', 'denied'])('bounds throttled read-only worker policy calls (%s)', async scenario => {
+    const runtime = 'worker-runtime@' + PROJECT_ID + '.iam.gserviceaccount.com';
+    const service = 'workflows.googleapis.com';
+    const sleep = vi.fn(async (_ms: number) => {});
+    let policyReads = 0;
+    const requests: string[] = [];
+    const reader = client(vi.fn(async (url, init) => {
+      const path = decodeURIComponent(new URL(String(url)).pathname);
+      requests.push((init?.method ?? 'GET') + ' ' + path);
+      if (path.endsWith('/projects/' + PROJECT_ID)) return Response.json(project());
+      if (path.endsWith('/services/' + service)) return Response.json({ name: PROJECT_NAME + '/services/' + service, parent: PROJECT_NAME, config: { name: service }, state: 'ENABLED' });
+      if (path.endsWith('/projects/' + PROJECT_ID + ':getIamPolicy')) {
+        policyReads++;
+        if (scenario !== 'recovers' || policyReads === 1) return Response.json({ private: 'provider-secret' },
+          { status: scenario === 'denied' ? 403 : 429, headers: { 'Retry-After': scenario === 'long retry' ? '200' : '2' } });
+        return Response.json({ etag: 'p', bindings: [
+          { role: 'roles/workflows.editor', members: ['serviceAccount:' + ACCOUNT_EMAIL] },
+          ...['roles/workflows.invoker', 'roles/cloudsql.instanceUser'].map(role => ({ role, members: ['serviceAccount:' + runtime] })),
+          { role: 'roles/workflows.serviceAgent', members: ['serviceAccount:service-123456789012@gcp-sa-workflows.iam.gserviceaccount.com'] },
+        ] });
+      }
+      if (path.endsWith('/serviceAccounts/22:getIamPolicy')) return Response.json({ etag: 'r', bindings: [{ role: 'roles/iam.serviceAccountUser', members: ['serviceAccount:' + runtime] }] });
+      const email = path.split('/').at(-1);
+      if (email === ACCOUNT_EMAIL || email === runtime) return Response.json({ projectId: PROJECT_ID, name: 'projects/' + PROJECT_ID + '/serviceAccounts/' + email,
+        uniqueId: email === ACCOUNT_EMAIL ? '11' : '22', email });
+      throw new Error('Unexpected worker inspection request');
+    }), { sleep });
+    const result = await reader.getWorkerAccess({ gcpProjectId: PROJECT_ID, deployServiceAccountEmail: ACCOUNT_EMAIL, runtimeServiceAccountEmail: runtime }, { deploymentId: '11', runtimeIds: ['22'] });
+    expect(result.allPresent).toBe(scenario === 'recovers');
+    if (scenario === 'recovers') expect(sleep.mock.calls).toEqual([[2000]]);
+    else {
+      expect(result).toMatchObject({ readIssues: [{ read: 'project_iam_policy', cause: scenario === 'denied' ? 'access_denied' : 'rate_limited' }] });
+      expect(result.checks.filter(item => item.status === 'unknown')).toHaveLength(4);
+      expect(sleep.mock.calls.length).toBe(scenario === 'remains limited' ? 3 : 0);
+    }
+    expect(policyReads).toBe(sleep.mock.calls.length + 1);
+    expect(requests.every(request => request.startsWith('GET ') || request.endsWith(':getIamPolicy'))).toBe(true);
+    expect(JSON.stringify(result)).not.toContain('provider-secret');
+  });
   it('treats only an exact 404 as absent and safely redacts provider and transport errors', async () => {
     const absent = client(vi.fn(async () => new Response(
       '{"privateKeyData":"response-secret"}',

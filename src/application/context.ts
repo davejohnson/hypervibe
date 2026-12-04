@@ -12,7 +12,7 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
-import { hasPrivateEngineProject } from '../adapters/engine/opentofu/workspace.js';
+import { privateEngineProjectPath } from '../adapters/engine/opentofu/workspace.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -238,7 +238,7 @@ export function createCommandContext(): CommandContext {
       || sharedId && repos.projects.findById(sharedId)) {
       throw new HvError('VALIDATION', 'The shared cloud state belongs to a different recorded project.');
     }
-    if (sharedId && identities.some(identity => hasPrivateEngineProject(identity.store.provider, sharedId))) {
+    if (sharedId && identities.some(identity => privateEngineProjectPath(identity.store.provider, sharedId))) {
       throw new HvError('VALIDATION', 'Private engine files already use this project ID on this installation. Recover its existing project record before connecting the repository.');
     }
     const project = repos.projects.create({

@@ -30,6 +30,7 @@ import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { syncMovedDomainRecord } from './moved-domain-record.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
@@ -164,6 +165,8 @@ async function runLaunch(ctx: CommandContext, params: {
 }): Promise<LaunchResult> {
   const environmentSpec = params.spec.environments[params.environmentName];
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
+  const sharedRecord = await syncMovedDomainRecord(ctx, params);
+  if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);

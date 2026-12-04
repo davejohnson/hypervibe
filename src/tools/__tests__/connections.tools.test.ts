@@ -101,6 +101,26 @@ async function makeClient() {
 }
 
 describe('hv_connections', () => {
+  it('exposes the standalone worker check without a confirmation or a plan continuation', async () => {
+    const project = new ProjectRepository().create({ name: 'worker-check' });
+    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({
+      success: true, mode: 'inspection', workerAccessObservation: { allPresent: false },
+    });
+    const input = { project: project.name, provider: 'cloudrun', action: 'prepare', workerAccess: 'check' };
+    const client = await makeClient();
+    try {
+      const checked = await client.call('hv_connections', input);
+      expect(checked).toMatchObject({ ok: true, data: { mode: 'inspection', workerAccessObservation: { allPresent: false } } });
+      expect(checked.confirmation).toBeUndefined();
+      expect(checked.next ?? []).not.toContain('hv_plan');
+      for (const extra of [{ confirm: true }, { action: 'verify' }, { secretScopeAccess: 'lifecycle' }, { gcsAccess: 'inspect' }]) {
+        const invalid = await client.call('hv_connections', { ...input, ...extra });
+        expect(invalid.ok).toBe(false);
+      }
+      expect(prepare).toHaveBeenCalledTimes(1);
+    } finally { await client.close(); }
+  });
+
   it.each(['catalog', 'describe'])('%s offers the GitHub sign-in from a fresh repository, without creating project or credential scope', async mode => {
     const previousCwd = process.cwd();
     process.chdir(tempDir);

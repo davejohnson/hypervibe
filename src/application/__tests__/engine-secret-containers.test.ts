@@ -521,7 +521,7 @@ describe('engine-owned Secret Manager containers', () => {
       adapter: { engineAccessToken: async () => 'test-token' } } as unknown as infrastructure.EngineContext;
     vi.spyOn(infrastructure, 'resolveEngineContext').mockResolvedValue(engineContext);
     vi.spyOn(hosting, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'railway',
-      variables: { API_KEY: 'private-value', ...(legacyAlias ? { OLD_DB: 'service=legacy' } : {}) } });
+      variables: { API_KEY: 'private-value', ...(legacyAlias ? { OLD_DB: 'service=legacy', old__db: 'service=renamed' } : {}) } });
     const write = vi.spyOn(infrastructure, 'writeSecretVersion').mockImplementation(async () => { events.push('copy-value'); return undefined; });
     let authorized = false;
     let rounds = 0;

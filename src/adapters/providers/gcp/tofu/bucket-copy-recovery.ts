@@ -24,7 +24,10 @@ function stateAfterAttempt(paths: EngineStatePaths, attempt: SetupExecution, app
       (status === 'running' && stamp < updatedAt.replace(/[:.]/g, '-')) ||
       (status === 'failed' && stamp > updatedAt.replace(/[:.]/g, '-'))) throw new Error(unverifiable);
   const stat = fs.lstatSync(paths.statePath, { throwIfNoEntry: false });
-  if (!stat?.isFile() || stat.mtime.toISOString().replace(/[:.]/g, '-') < stamp ||
+  if (!stat?.isFile()) throw new Error(unverifiable);
+  // The filesystem can round a write down to the start of its 10 ms tick.
+  const endOfTick = new Date(Math.floor(stat.mtimeMs / 10) * 10 + 9);
+  if (endOfTick.toISOString().replace(/[:.]/g, '-') < stamp ||
       (status === 'failed' && Math.floor(stat.mtimeMs) > Date.parse(updatedAt))) throw new Error(unverifiable);
   const hash = fileDigest(paths.statePath);
   if (hash === prior.digest) throw new Error(unverifiable);
