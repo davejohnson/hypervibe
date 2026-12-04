@@ -36,8 +36,9 @@ export function connectionRoles(provider: string, selected?: readonly string[]):
   return (roles[provider] ?? []).filter(role => !selected || (role.credentialKey && selected.includes(role.credentialKey)));
 }
 
+/** Each of these keys is pasted on Hypervibe's local page; the name stays valid for an existing file reference. */
 export function localConnectionRoleInputs(provider: string) {
   return connectionRoles(provider).flatMap(role => role.credentialKey ? [{
-    envKey: role.sourceVariable, credentialKeys: [role.credentialKey], comment: role.description,
+    envKey: role.sourceVariable, credentialKeys: [role.credentialKey], comment: role.description, connectPage: true,
   }] : []);
 }

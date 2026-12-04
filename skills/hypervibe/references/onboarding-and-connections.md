@@ -108,7 +108,13 @@ may leave some fields manual; report those honestly. The application should
 construct contextual links rather than requiring the agent to recreate a
 provider's permission or URL contract.
 
-Explain where the user should save the credential privately and use the returned
+When the returned `credentialExample` uses `action="connect"`, run it: a local
+page opens where the person signs in or pastes the key, and Hypervibe stores it
+encrypted. Nothing is saved in the app's `.env` and nothing goes through chat.
+Share the returned link and call again when they finish. This covers GitHub,
+AWS, Azure, Cloudflare, SendGrid, Railway and the GitHub package key.
+
+Otherwise explain where the user should save the credential privately and use the returned
 `credentialExample` with its real local path. Prefer `credentialsRef` or the
 declared mapping to local environment variables, a private dotenv/JSON file, or
 a verified secret manager. Never ask for a token pasted into chat. Once the

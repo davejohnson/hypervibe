@@ -65,11 +65,15 @@ restricts its writes to the reviewed endpoint; a project-scoped connection does
 not narrow the provider credential itself. EU regional subuser endpoints are
 not implemented by the existing adapter’s global API base URL.
 
-With the key already exported locally, connect without putting it in chat:
+Connect on Hypervibe's local page, which takes the key without it going
+through chat or a file:
 
 ```text
-hv_connections provider="sendgrid" scope="OWNER/REPOSITORY" credentialsRef="env:HYPERVIBE_SENDGRID_API_KEY"
+hv_connections provider="sendgrid" scope="OWNER/REPOSITORY" action="connect"
 ```
+
+Where no browser is available, a key already exported locally still works:
+`credentialsRef="env:HYPERVIBE_SENDGRID_API_KEY"`.
 
 No documented pre-filled API-key creation template is used. Read/permission
 failures remain unknown, and write failures require re-observation before retry.
