@@ -1,0 +1,279 @@
+import { exactTestInboundMxCreate } from '../dns-engine.js';
+import { retainedGoogleCallbackOwner } from '../engine-workload-bindings.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import * as targetOrigin from '../../domain/services/domain-target.service.js';
+import * as engineShared from '../engine-shared.js';
+import { type EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
+import { registerCoreTools } from '../../tools/core.tools.js';
+import { CommandRegistry } from '../commands.js';
+import { createCommandContext } from '../context.js';
+import { mergeRepoPlatformBindings, publicPlatformBindings } from '../../domain/spec/repo-bindings-file.js';
+import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { planTestInbound, applyTestInbound, testInboundStatus } from '../test-inbound-email.js';
+import { observeTestInbound } from '../test-inbound-email-observation.js';
+import { applyDnsPlan } from '../dns-hosting.js';
+
+const hostname = 'signup.staging.example.com', oldHostname = 'old.staging.example.com';
+const zoneId = 'a'.repeat(32), accountId = 'b'.repeat(32), recordId = 'c'.repeat(32);
+const parent = 'staging.example.com', callback = 'https://service.a.run.app/mail';
+const routeData = { hostname, url: callback, spam_check: true, send_raw: false };
+let directory: string;
+beforeEach(() => {
+  directory = mkdtempSync(path.join(tmpdir(), 'hv-new-test-inbound-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+  SqliteAdapter.resetInstance();
+  SqliteAdapter.getInstance(path.join(directory, 'db')).migrate();
+});
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+
+function fixture() {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create({ name: 'test-inbound', defaultPlatform: 'cloudrun' });
+  const source = { production: false, domain: parent, dns: { provider: 'cloudflare', zone: { id: zoneId, name: 'example.com', accountId } },
+    email: { enabled: true, inbound: { hostname: oldHostname, service: 'web' } }, hosting: { provider: 'railway' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { owner: source, next: {
+    production: false, hosting: { provider: 'cloudrun' }, services: { web: {} }, inboundTestEmail: { hostname, fromEnvironment: 'owner', service: 'web', path: '/mail' },
+  } } });
+  new ProjectSpecRepository().insert(project.id, 1, spec);
+  const params = { project, spec, environmentName: 'next', specRevision: 1 };
+  ctx.repos.environments.create({ projectId: project.id, name: 'owner', platformBindings: {
+    email: { authorization: { domain: parent, mode: 'domain', externalId: '123', verified: true }, dns: { zoneId }, inbound: { hostname: oldHostname, url: 'https://old.example.com/mail' } },
+  } });
+  const target = ctx.repos.environments.create({ projectId: project.id, name: 'next' });
+  for (const [provider, scope, credentials] of [['sendgrid',parent,{ apiKey: 'fixture' }], ['cloudflare','example.com',{ apiToken: 'fixture' }]] as const) {
+    const connection = ctx.repos.connections.create({ provider, scope, credentialsEncrypted: ctx.secretStore.encryptObject(credentials) });
+    ctx.repos.connections.updateStatus(connection.id, 'verified');
+  }
+  const google = vi.spyOn(targetOrigin, 'observeEngineDomainOrigin').mockResolvedValue({ state: 'ready', target: { origin: 'https://service.a.run.app', targetFingerprint: 'identity' } });
+  let route: typeof routeData | null = null, response = 201, publicMx = false, exactFails = false, parentVerified = true;
+  let conflict: Record<string, unknown>[] = [], records: Record<string, unknown>[] = [];
+  const oldRoute = { ...routeData, hostname: oldHostname, url: 'https://old.example.com/mail' };
+  const writes: string[] = [];
+  const transport = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const request = init?.method ?? 'GET';
+    if (request !== 'GET') {
+      writes.push(request + ' ' + url.pathname);
+      if (url.hostname !== 'api.sendgrid.com' || request !== 'POST' || url.pathname !== '/v3/user/webhooks/parse/settings') throw Error('unapproved mutation');
+      expect(JSON.parse(String(init?.body))).toEqual(routeData);
+      if (response === 0) { route = routeData; throw Error('lost response'); }
+      if (response === 201) route = routeData;
+      return Response.json(response === 201 ? route : {}, { status: response });
+    }
+    if (url.hostname === 'api.sendgrid.com') {
+      if (url.pathname === '/v3/whitelabel/domains/123') return Response.json({ id: 123, domain: parent, valid: parentVerified });
+      if (url.pathname === '/v3/user/webhooks/parse/settings') return Response.json({ result: [oldRoute, ...(route ? [route] : [])] });
+      if (url.pathname === '/v3/user/webhooks/parse/settings/' + hostname) return Response.json(route ?? {}, { status: exactFails ? 403 : route ? 200 : 404 });
+    }
+    if (url.hostname === 'dns.google') {
+      const name = url.searchParams.get('name')!, type = Number(url.searchParams.get('type'));
+      const answers = type === 2 ? [{ name, type, data: 'ns.example.net.' }] : type === 15 && publicMx ? [{ name, type, data: '10 mx.sendgrid.net.' }] : [];
+      return Response.json({ Question: [{ name, type }], AD: false, CD: false, TC: false, Status: answers.length || type !== 15 ? 0 : 3, Answer: answers });
+    }
+    if (url.hostname === 'api.cloudflare.com') {
+      const wrap = (result: unknown) => Response.json({ success: true, result, result_info: { page: 1, per_page: 100, total_count: Array.isArray(result) ? result.length : 1, total_pages: 1 } });
+      if (url.pathname.endsWith('/dnssec')) return wrap({ status: 'disabled' });
+      if (url.pathname.endsWith('/' + zoneId)) return wrap({ id: zoneId, name: 'example.com', account: { id: accountId }, name_servers: ['ns.example.net'] });
+      if (url.pathname.endsWith('/dns_records')) {
+        const data = [...records, ...conflict, { id: 'old', type: 'MX', name: oldHostname, content: 'mx.sendgrid.net', priority: 10, ttl: 300 }];
+        return wrap(data.filter(r => (!url.searchParams.has('type') || r.type === url.searchParams.get('type'))
+          && (!url.searchParams.has('name') || r.name === url.searchParams.get('name'))));
+      }
+    }
+    throw new Error('Unexpected fixture URL ' + url.pathname);
+  });
+  vi.stubGlobal('fetch', transport);
+  const writesBefore = () => [...writes];
+  const commands = new CommandRegistry(); registerCoreTools(commands, ctx);
+  const plan = () => planTestInbound(ctx, params);
+  const segment = { id: 'mx-plan', engine: 'opentofu', planDigest: 'digest', configurationDigest: 'config', engineVersion: '1.12.2', providerVersions: { cloudflare: '5.0.0' } };
+  let plannedAddress = '';
+  let saved = false;
+  let loseDnsReceipt = false;
+  let dnsDidNotStart = false;
+  const tofu = { plan: vi.fn(async ({ configuration }: { configuration: EngineConfiguration }) => {
+    const actions = Object.entries(configuration.resources).map(([address, mapping]) => {
+      plannedAddress = address;
+      return { id: mapping.actionId, resource: { kind: 'domain', provider: 'dns-cloudflare', name: mapping.name }, type: saved ? 'noop' : 'create',
+        verified: true, reason: 'Synthetic saved engine plan', metadata: { engineSegment: { ...segment, addresses: [address] } } };
+    });
+    return { ok: true, segment, unmanagedDeletes: [], blockers: [], actions };
+  }), apply: vi.fn(async () => {
+    if (dnsDidNotStart) return { outcomes: { [plannedAddress]: 'not_started' }, diagnostics: ['fixture saved plan expired before execution'] };
+    saved = true;
+    records = [{ id: recordId, name: hostname, content: 'mx.sendgrid.net', priority: 10, type: 'MX', ttl: 300 }];
+    return { outcomes: { [plannedAddress]: loseDnsReceipt ? 'failed' : 'succeeded' }, diagnostics: [] };
+  }), inspectState: vi.fn(async () => ({ ok: true, present: saved, value: saved ? { [plannedAddress]: recordId } : {} })) };
+  vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue(tofu as never);
+  async function first() {
+    await observeTestInbound(ctx, params);
+    const result = await plan();
+    expect(result, JSON.stringify(result)).toMatchObject({ state: 'route_creation' });
+    if (!('planRunId' in result) || !result.planRunId) throw new Error('missing plan');
+    return { ...params, planId: result.planRunId, confirmActions: result.confirmActions };
+  }
+  return { ctx, params, target, google, commands, plan, first, tofu, writesBefore, setRoute: (value: typeof routeData) => { route = value; },
+    setResponse: (value: number) => { response = value; }, loseDnsReceipt: () => { loseDnsReceipt = true; }, dnsNotStarted: () => { dnsDidNotStart = true; },
+    loseEngineState: () => { saved = false; },
+    changeMxId: () => { records[0]!.id = 'd'.repeat(32); }, unknown: () => { exactFails = true; }, unverifyParent: () => { parentVerified = false; },
+    conflict: (name: string, type: string) => { conflict = [{ id: 'foreign', name, type, content: 'other.example.net' }]; }, propagate: () => { publicMx = true; } };
+}
+
+describe('create-only disposable inbox', () => {
+  it('requires precise approval, only creates once, and provides a separately reviewable MX', async () => {
+    const f = fixture();
+    const command = await f.commands.execute('hv_plan', { project: f.params.project.name, env: 'next', scope: 'test-inbound-email' });
+    expect(command, JSON.stringify(command)).toMatchObject({ ok: true, data: { state: 'route_creation', actions: [{ reason: expect.stringContaining(callback) }] } });
+    const first = await f.first();
+    const reviewedRoute = readFileSync(f.ctx.repos.runs.planReport(first.planId)!.htmlPath, 'utf8');
+    expect(reviewedRoute).toContain(hostname);
+    expect(reviewedRoute).toContain(callback);
+    expect(reviewedRoute).not.toContain(oldHostname);
+    expect((await applyTestInbound(f.ctx, { ...first, confirmActions: [] })).success).toBe(false);
+    expect(f.writesBefore()).toEqual([]);
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(true);
+    expect(f.writesBefore()).toEqual(['POST /v3/user/webhooks/parse/settings']);
+    const dnsPlan = await f.plan();
+    expect(dnsPlan, JSON.stringify(dnsPlan)).toMatchObject({ state: 'mx_creation', actions: [{ type: 'create', reason: expect.stringContaining('MX 10 mx.sendgrid.net') }] });
+    expect(f.tofu.apply).not.toHaveBeenCalled();
+    if (!('planRunId' in dnsPlan) || !dnsPlan.planRunId) throw new Error('missing DNS review');
+    const reviewedMx = readFileSync(f.ctx.repos.runs.planReport(dnsPlan.planRunId)!.htmlPath, 'utf8');
+    expect(reviewedMx).toContain('MX 10 mx.sendgrid.net');
+    expect(reviewedMx).toContain(callback);
+    expect(reviewedMx).not.toContain(oldHostname);
+    const produced = await applyDnsPlan(f.ctx, { ...f.params, planId: dnsPlan.planRunId, confirmActions: dnsPlan.confirmActions });
+    expect(produced, JSON.stringify(produced)).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(await testInboundStatus(f.ctx, f.params)).toMatchObject({ state: 'dns_propagation' });
+    f.propagate();
+    expect(await f.plan()).toMatchObject({ state: 'configured', actions: [] });
+    expect(await testInboundStatus(f.ctx, f.params)).toMatchObject({ state: 'configured', applicationDelivery: 'unverified' });
+    expect(f.writesBefore()).toHaveLength(1);
+    // Retirement of the donor's hosting declaration must not orphan a verified independent route.
+    delete f.params.spec.environments.owner;
+    expect(projectSpecSchema.safeParse(f.params.spec).success).toBe(true);
+    expect(await f.plan()).toMatchObject({ state: 'configured' });
+    expect(await testInboundStatus(f.ctx, f.params)).toMatchObject({ state: 'configured' });
+    f.changeMxId();
+    expect(await testInboundStatus(f.ctx, f.params)).toMatchObject({ state: 'unverified', reason: expect.stringContaining('native identity') });
+  });
+  it.each(['existing', 'unknown', 'reauthorize', 'wildcard', 'delegated', 'implicit', 'route appeared'])('fails closed for %s without a mutation', async scenario => {
+    const f = fixture();
+    const reviewed = await f.first();
+    if (scenario === 'unknown') f.unknown();
+    if (scenario === 'reauthorize') f.unverifyParent();
+    if (scenario === 'wildcard') f.conflict('*.staging.example.com', 'MX');
+    if (scenario === 'delegated') f.conflict('staging.example.com', 'NS');
+    if (scenario === 'implicit') f.conflict(hostname, 'A');
+    if (scenario === 'existing' || scenario === 'route appeared') f.setRoute({ ...routeData, url: scenario === 'existing' ? callback : 'https://foreign.example.com' });
+    expect((await applyTestInbound(f.ctx, reviewed)).success).toBe(false);
+    expect(f.writesBefore()).toEqual([]);
+    expect(f.tofu.apply).not.toHaveBeenCalled();
+  });
+  it('pins Google native identity and ownership labels across revisions', () => {
+    const name = 'projects/demo/locations/us-central1/services/web';
+    const binding = { resourceUid: 'original', environmentLabel: 'staging' };
+    const value = { name, uid: 'original', labels: { 'hv-service': 'web', 'managed-by': 'hypervibe', 'hv-environment': 'staging' } };
+    expect(retainedGoogleCallbackOwner(binding, value, name, 'web')).toBe(true);
+    expect(retainedGoogleCallbackOwner(binding, { ...value, labels: { 'managed-by': 'hypervibe', 'hv-service': 'web' } }, name, 'web')).toBe(true);
+    expect(retainedGoogleCallbackOwner(binding, { ...value, uid: 'replacement' }, name, 'web')).toBe(false);
+    expect(retainedGoogleCallbackOwner(binding, { ...value, name: 'another-service' }, name, 'web')).toBe(false);
+    expect(retainedGoogleCallbackOwner(binding, { ...value, labels: { ...value.labels, 'hv-environment': 'production' } }, name, 'web')).toBe(false);
+    expect(retainedGoogleCallbackOwner({ ...binding, releaseIdentityUnknown: true }, value, name, 'web')).toBe(false);
+  });
+  it('rejects a saved OpenTofu update, import, unknown MX target, or extra resource before execution', () => {
+    const zone = { provider: 'cloudflare' as const, zoneId, zoneName: 'example.com', scope: { accountId } };
+    const address = 'cloudflare_dns_record.record_abc';
+    const after = { zone_id: zoneId, name: hostname, type: 'MX', content: 'mx.sendgrid.net.', priority: 10, ttl: 300 };
+    const row = { mode: 'managed', type: 'cloudflare_dns_record', address, change: { before: null, after, actions: ['create'] } };
+    const admit = (rows: unknown[]) => exactTestInboundMxCreate({ resource_changes: rows }, zone, hostname, address);
+    expect(admit([row])).toBe(true);
+    expect(admit([row, row])).toBe(false);
+    for (const edit of [{ actions: ['update'] }, { importing: { id: 'other' } }, { after_unknown: { content: true } },
+      { after: { ...after, content: 'other.example.com' } }, { after: { ...after, zone_id: 'other' } }]) {
+      expect(admit([{ ...row, change: { ...row.change, ...edit } }])).toBe(false);
+    }
+  });
+  it('keeps ambiguous receipts local and refuses repository-supplied ownership', () => {
+    const f = fixture();
+    const pending = { testInboundEmail: { state: 'submitted' }, 'dnsEngine_test-inbound-email': { version: 1 } };
+    const incoming = { testInboundEmail: { state: 'created' } };
+    expect(() => mergeRepoPlatformBindings(pending, incoming)).toThrow();
+    expect(() => mergeRepoPlatformBindings({}, { 'dnsEngine_test-inbound-email': {} })).toThrow();
+    expect(mergeRepoPlatformBindings(pending, {})).toMatchObject(pending);
+    expect(publicPlatformBindings({ ...f.target, platformBindings: pending }, undefined)).toEqual({});
+  });
+  it('refuses an MX action stripped of confirmation or changed to update in a saved review', async () => {
+    const f = fixture();
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(true);
+    const plan = await f.plan();
+    if (!('planRunId' in plan) || !plan.planRunId) throw new Error('missing DNS plan');
+    const doc = f.ctx.repos.runs.findById(plan.planRunId)!.plan as { actions: Record<string, unknown>[] };
+    expect(planRunDocumentSchema.safeParse(doc).success).toBe(true);
+    for (const change of [{ requiresConfirm: false }, { type: 'update' }]) {
+      expect(planRunDocumentSchema.safeParse({ ...doc, actions: [{ ...doc.actions[0], ...change }] }).success).toBe(false);
+    }
+  });
+  it('recovers an interrupted MX write using the exact native ID from saved private engine state', async () => {
+    const f = fixture();
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(true);
+    const plan = await f.plan();
+    if (!('planRunId' in plan) || !plan.planRunId) throw new Error('missing DNS plan');
+    f.loseDnsReceipt();
+    expect(await applyDnsPlan(f.ctx, { ...f.params, planId: plan.planRunId, confirmActions: plan.confirmActions })).toMatchObject({ kind: 'executed', result: { success: false } });
+    const recovery = await f.plan();
+    expect(recovery, JSON.stringify(recovery)).toMatchObject({ state: 'mx_recovery' });
+    if (!('planRunId' in recovery) || !recovery.planRunId) throw new Error('missing DNS recovery');
+    expect(await applyDnsPlan(f.ctx, { ...f.params, planId: recovery.planRunId, confirmActions: recovery.confirmActions })).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(f.tofu.apply).toHaveBeenCalledTimes(1);
+  });
+  it('can replan after OpenTofu confirms the MX apply never started', async () => {
+    const f = fixture();
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(true);
+    const first = await f.plan();
+    if (!('planRunId' in first) || !first.planRunId) throw new Error('missing MX plan');
+    f.dnsNotStarted();
+    expect(await applyDnsPlan(f.ctx, { ...f.params, planId: first.planRunId, confirmActions: first.confirmActions })).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(await f.plan()).toMatchObject({ state: 'mx_creation' });
+  });
+  it('preserves pending DNS ownership if private engine state disappears after the recovery review', async () => {
+    const f = fixture();
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(true);
+    const first = await f.plan();
+    if (!('planRunId' in first) || !first.planRunId) throw new Error('missing MX plan');
+    f.loseDnsReceipt();
+    await applyDnsPlan(f.ctx, { ...f.params, planId: first.planRunId, confirmActions: first.confirmActions });
+    const recover = await f.plan();
+    if (!('planRunId' in recover) || !recover.planRunId) throw new Error('missing recovery');
+    f.loseEngineState();
+    expect(await applyDnsPlan(f.ctx, { ...f.params, planId: recover.planRunId, confirmActions: recover.confirmActions })).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(f.ctx.repos.environments.findById(f.target.id)!.platformBindings['dnsEngine_test-inbound-email']).toHaveProperty('attempt');
+  });
+  it('rechecks the exact route before an approved DNS plan executes', async () => {
+    const f = fixture();
+    expect((await applyTestInbound(f.ctx, await f.first())).success).toBe(true);
+    const plan = await f.plan();
+    if (!('planRunId' in plan) || !plan.planRunId) throw new Error('missing DNS plan');
+    f.setRoute({ ...routeData, url: 'https://foreign.example.com' });
+    expect(await applyDnsPlan(f.ctx, { ...f.params, planId: plan.planRunId, confirmActions: plan.confirmActions })).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(f.tofu.apply).not.toHaveBeenCalled();
+  });
+  it('does not adopt or retry after a lost POST even if the desired route is visible', async () => {
+    const f = fixture(); const reviewed = await f.first(); f.setResponse(0);
+    expect((await applyTestInbound(f.ctx, reviewed)).success).toBe(false);
+    expect(await f.plan()).toMatchObject({ blocked: [expect.stringContaining('Ownership is unknown')] });
+    expect(f.writesBefore()).toHaveLength(1); expect(f.tofu.plan).not.toHaveBeenCalled();
+  });
+  it('allows a new review after a definite access rejection, retaining the prior inbox', async () => {
+    const f = fixture(); const reviewed = await f.first(); f.setResponse(403);
+    expect((await applyTestInbound(f.ctx, reviewed)).success).toBe(false);
+    expect(await f.plan()).toMatchObject({ state: 'route_creation' });
+    expect(f.writesBefore()).toHaveLength(1);
+    expect(f.ctx.repos.environments.findByProjectAndName(f.params.project.id, 'owner')!.platformBindings.email).toMatchObject({ inbound: { hostname: oldHostname } });
+  });
+});

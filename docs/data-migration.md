@@ -319,9 +319,44 @@ You can then remove the source's domain, DNS, forwarding and maintenance intent
 and review its infrastructure retirement separately. The handoff itself keeps
 the source workloads paused and preserves its data. Local plan/apply tests cover
 the transfer and recovery from a lost release acknowledgement. Live handoff
-remains unverified. Removing the permanent edge is currently unavailable, and
-target teardown is blocked while the target owns it. Hypervibe also protects
-the local project, environment and service records that hold the active route.
+remains unverified. Target teardown is blocked while the target forwards the
+hostname. Hypervibe also protects the local project, environment and service
+records that hold the active route.
+
+`hv_status` names the Cloudflare Worker that forwards the hostname. Its name
+starts with `hv-maintenance-` for historical reasons, but it carries live
+traffic: do not delete it in Cloudflare.
+
+### Stop forwarding a moved hostname
+
+To give the hostname up, for example before tearing the target down or
+pointing the address somewhere else, remove `edgeDomain` from the target
+environment with `hv_spec`. Then run `hv_plan env="next" scope="domain-handoff"`
+on the target, review and apply the step, and run the same plan again for the
+second step. Until both are applied, every other plan and the teardown of that
+environment stay blocked and say so. Putting `edgeDomain` back before applying
+the first step keeps forwarding as it was. There is no undo after that; finish
+both steps and point the address where you want it.
+
+1. **Remove the DNS record.** The DNS engine removes the one proxied CNAME
+   Hypervibe manages for the hostname. The address stops working for visitors
+   until you point it somewhere else.
+2. **Remove the Worker and route.** Hypervibe checks that the route in
+   Cloudflare is still the recorded one, removes the route and the Worker,
+   confirms the route is gone, and only then forgets the hostname on both
+   environments.
+
+DNS goes first so that visitors never reach the app through a hostname it does
+not answer to. Both steps are safe to repeat after a lost response or a partial
+failure: an interrupted DNS change is recovered by the next plan, and a route
+or Worker that Cloudflare confirms is already gone lets the second step finish.
+If Cloudflare cannot be read or the route no longer matches the record, the
+step stops, removes nothing and keeps the record. The old environment keeps its
+marker of the move if it has started DNS records of its own since, because
+that marker also keeps those records in a separate state. A missing or
+unreadable local record blocks the release; rebuilding one by observation is
+not implemented. Local plan/apply tests with fakes cover these paths. Stopping
+forwarding has not been run against live Cloudflare.
 
 Before shutting down Railway, run `hv_migrate retirementStatus=true` with the project,
 `from` and `to`. It reads the public route, source workload inventory and

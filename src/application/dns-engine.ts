@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { TEST_INBOUND_OWNER, type TestInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
@@ -60,6 +62,30 @@ export function verifyHandoffDnsPayload(ctx: CommandContext, descriptor: DnsPlan
     && review.verification.some(proof => proof.address === dnsRecordAddress(descriptor.zone, record)
       && proof.id === (record.authority as { nativeId: string }).nativeId && proof.name === record.name));
 }
+/** Verify the saved OpenTofu operations and native MX fields at planning and again immediately before apply. */
+export function exactTestInboundMxCreate(shown: unknown, zone: DnsZoneIdentity, hostname: string, address: string): boolean {
+  const rows = (shown as { resource_changes?: unknown } | null)?.resource_changes;
+  if (!Array.isArray(rows) || rows.length !== 1) return false;
+  const row = rows[0];
+  if (!row || row.mode !== 'managed' || row.address !== address || row.type !== 'cloudflare_dns_record' || row.deposed || row.previous_address
+    || row.change?.importing || row.change?.before !== null || !isDeepStrictEqual(row.change?.actions, ['create'])) return false;
+  const after = row.change.after;
+  const knownFields = ['zone_id', 'name', 'type', 'content', 'priority', 'ttl'];
+  return Boolean(after && !knownFields.some(key => row.change.after_unknown === true || row.change.after_unknown?.[key])
+    && after.zone_id === zone.zoneId && after.name === hostname && after.type === 'MX' && after.priority === 10 && after.ttl === 300
+    && typeof after.content === 'string' && normalized(after.content) === 'mx.sendgrid.net' && after.proxied !== true);
+}
+
+export function verifyTestInboundDnsPayload(ctx: CommandContext, descriptor: DnsPlanDescriptor, review: TestInboundReview, record: DesiredDnsRecord, recoverId?: string): boolean {
+  if (descriptor.owner !== TEST_INBOUND_OWNER || descriptor.domain !== review.hostname || !isDeepStrictEqual(descriptor.zone, review.zone)
+    || descriptor.connectionId !== review.dnsId || descriptor.zoneFingerprint !== review.zoneFingerprint || descriptor.state.projectId !== review.projectId
+    || descriptor.state.environmentId !== `${review.targetId}-${TEST_INBOUND_OWNER}`) return false;
+  const payload = ctx.secretStore.decryptObject<DnsPayload>(descriptor.payloadEncrypted);
+  const expected = { ...record, key: `${TEST_INBOUND_OWNER}:${record.key}.0`, values: normalizedValues(record.type, record.values),
+    authority: recoverId ? { kind: 'managed', nativeId: recoverId, preserveValues: [] } : { kind: 'absent' } };
+  return isDeepStrictEqual(payload.records, [expected]) && payload.retired.length === 0 && Boolean(payload.readOnlyReconciliation) === Boolean(recoverId);
+}
+
 export interface DnsPlanInput {
   trafficChangeNotice?: string;
   requiredCertificateIssuer?: 'digicert.com';
@@ -121,7 +147,7 @@ function sameZone(left: DnsZoneIdentity, right: DnsZoneIdentity): boolean {
   return left.provider === right.provider && left.zoneId === right.zoneId && normalized(left.zoneName) === normalized(right.zoneName)
     && ['accountId', 'projectId', 'subscriptionId', 'resourceGroup'].every(key => left.scope[key as keyof typeof left.scope] === right.scope[key as keyof typeof right.scope]);
 }
-const extraOwner = (owner?: string) => Boolean(owner && /^(?:gcp|aws|azure)-domain-[a-f0-9]{20}$/.test(owner));
+const extraOwner = (owner?: string) => owner === 'test-inbound-email' || Boolean(owner && /^(?:gcp|aws|azure)-domain-[a-f0-9]{20}$/.test(owner));
 const bindingKey = (owner?: string) => extraOwner(owner) || owner === 'edge-domain' ? `dnsEngine_${owner}` : 'dnsEngine';
 
 export function cloudDomainDnsOwner(provider: 'aws' | 'azure', domain: string): string {
@@ -176,6 +202,13 @@ export function hasOwnedDnsRecords(environment: Environment, owner?: string): bo
   const saved = binding(environment, owner);
   return Boolean(saved && (saved.attempt && (!owner || saved.attempt.owner === owner)
     || (owner ? saved.ownedOwners?.includes(owner) : saved.ownedOwners?.length)));
+}
+/** What the DNS state a moved hostname brought with it still holds. An unreadable record throws; it is never read as empty. */
+export function edgeDomainDnsHoldings(environment: Environment): 'missing' | 'records' | 'empty' {
+  const saved = binding(environment, 'edge-domain');
+  if (!saved) return 'missing';
+  // An interrupted attempt counts as held: the next DNS plan recovers it before anything else may proceed.
+  return saved.attempt || saved.ownedOwners?.length ? 'records' : 'empty';
 }
 export function ownedGcpDnsDomains(environment: Environment): string[] {
   return ['gcp-domain', ...Object.keys(environment.platformBindings).filter(key => key.startsWith('dnsEngine_gcp-domain-')).map(key => key.slice(10))]
@@ -414,6 +447,8 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         : [{ ...base, key: `${input.owner}:${record.key}`, values: normalizedValues(record.type, record.values) }];
     });
     owners[input.owner].push(...retained.filter(record => !owners[input.owner]!.some(entry => entry.key === record.key)));
+    // A moved hostname's state arrives holding records under the name of the consumer that created them. Removing it retires all of them.
+    if (input.remove && input.owner === 'edge-domain') for (const key of Object.keys(owners)) owners[key] = [];
     const desired = Object.values(owners).flat();
     if (desired.some(record => !record || !Array.isArray(record.values))) return blocked('Saved DNS consumer records are unreadable.');
     let suggestedDns: DnsSpec | undefined;
@@ -579,7 +614,9 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     }
     const planId = randomUUID();
     const planned = await engine.plan({ backend: dnsEngineBackend(identity), configuration, auth, state, planId,
-      ...(input.adoptOnly ? { verifyPlannedChanges: (shown: unknown) => onlyExactDnsImports(shown, configuration) }
+      ...(input.owner === TEST_INBOUND_OWNER && records.length === 1 && records[0]!.authority.kind === 'absent'
+        ? { verifyPlannedChanges: (shown: unknown) => exactTestInboundMxCreate(shown, identity, input.domain, dnsRecordAddress(identity, records[0]!)) }
+        : input.adoptOnly ? { verifyPlannedChanges: (shown: unknown) => onlyExactDnsImports(shown, configuration) }
         : input.handoff ? { verifyPlannedChanges: (shown: unknown) => exactHandoffDnsChanges(shown, input.handoff!.review, input.handoff!) } : {}) });
     if (!planned.ok) return blocked(redactEngineOutput(planned.error, auth.redact));
     if (planned.blockers.length || planned.unmanagedDeletes.length) return { actions: [], ready: false, blocked: [...planned.blockers.map(value => redactEngineOutput(value, auth.redact)), ...(planned.unmanagedDeletes.length ? ['DNS state includes undeclared resources. Preserve it and reconcile exact ownership before deleting anything.'] : [])] };
@@ -651,12 +688,12 @@ export async function executeDnsOwnershipReconciliation(input: {
     if (connection.connectionId !== d.connectionId) return stop('The DNS connection changed after review.');
     const zone = await connection.observer.observeZone();
     if (zone.status !== 'present' || dnsZoneFingerprint(zone.value) !== d.zoneFingerprint) return stop('The exact DNS zone changed or could not be observed.');
-    if (payload.trafficOnlyDomainId) {
+    if (payload.trafficOnlyDomainId || d.owner === TEST_INBOUND_OWNER) {
       const engine = await deps.engine();
       const inspected = await engine.inspectState({ backend: dnsEngineBackend(d.zone), configuration: payload.configuration,
         auth: connection.auth, state: d.state, project: projectNativeIds });
       if (!inspected.ok || !inspected.present || !exactManagedIds(d.zone, payload.records.filter(record => ownerOf(record.key) === d.owner), inspected.value)) {
-        return stop('The private DNS state no longer contains the reviewed native traffic record IDs.');
+        return stop('The private DNS state no longer contains the reviewed native record IDs.');
       }
     }
     const observations = new Map<string, DnsObservedRecord[]>();
@@ -775,7 +812,18 @@ export async function executeDnsEngineSegment(input: {
     const engine = await deps.engine();
     const auth = { ...connection.auth, redact: sorted([...connection.auth.redact, ...privateValues([...payload.records, ...payload.retired])]) };
     const outcome = await engine.apply({ backend: dnsEngineBackend(d.zone), auth, state: d.state,
-      planId: d.planId, segment: { ...input.segment, addresses }, approvedAddresses: addresses });
+      planId: d.planId, segment: { ...input.segment, addresses }, approvedAddresses: addresses,
+      ...(d.owner === TEST_INBOUND_OWNER && { verifySavedPlan: (shown: unknown) =>
+        addresses.length === 1 && exactTestInboundMxCreate(shown, d.zone, d.domain, addresses[0]!) }) });
+    if (d.owner === TEST_INBOUND_OWNER && addresses.length === 1 && outcome.outcomes[addresses[0]!] === 'not_started') {
+      const fresh = input.ctx.repos.environments.findById(current.id);
+      if (!fresh || binding(fresh, d.owner)?.attempt?.planId !== d.planId) return stop('The DNS attempt changed before its definite non-execution could be recorded.');
+      const restored = { ...fresh.platformBindings };
+      if (old) restored[bindingKey(d.owner)] = old;
+      else delete restored[bindingKey(d.owner)];
+      if (!input.ctx.repos.environments.replacePlatformBindingsIfUnchanged(fresh, restored)) return stop('The DNS journal changed before the non-execution receipt could be saved.');
+      return outcome;
+    }
     const inspected = await engine.inspectState({ backend: dnsEngineBackend(d.zone), configuration: payload.configuration,
       auth, state: d.state, project: projectNativeIds });
     if (!inspected.ok || !inspected.present) return { outcomes: Object.fromEntries(addresses.map(address => [address, 'unknown'])), diagnostics: ['DNS apply finished without readable native ownership state. Preserve the saved attempt and inspect it before retrying.'] };

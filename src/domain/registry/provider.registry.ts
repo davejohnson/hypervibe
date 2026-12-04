@@ -195,6 +195,11 @@ export interface ProviderMetadata {
       envKey: string;
       credentialKeys: string[];
       comment: string;
+      /**
+       * Hypervibe takes this key on its local page (hv_connections action="connect"),
+       * so no slot is written for it unless the same connection also needs a file-only value.
+       */
+      connectPage?: boolean;
     }>;
   };
   /** Existing provider connections whose authentication shape this adapter can reuse. */
