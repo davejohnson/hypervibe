@@ -471,7 +471,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(record(staging).activeLogin).toBe(google.connectionSecrets.get(secretIdOf(staging))!.labels['hv-db-login']);
   });
 
-  it('refuses to migrate a database on the shared server, and plans a move off it or onto it', async () => {
+  it('plans a move off the shared server or onto it, and plans a database that data was migrated into like any other', async () => {
     // Asking for the shared server from a server of its own is no longer refused either: it is planned as the opposite move, which keeps that server as it is meanwhile.
     expect((await sharedDatabase.plan({ ...target(production), binding: { database: { instanceName: 'hv-production-db-a1b2c3' } }, desired: shared }) as { move?: { ownServer?: string; instanceName?: string } }).move)
       .toMatchObject({ ownServer: 'keep', instanceName: 'hv-production-db-a1b2c3' });
@@ -481,8 +481,11 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(await refusal(planFor(production, { provider: 'cloudsql', engine: 'postgres' }))).toMatch(/No service of production uses its database/);
     running = [String(google.connectionSecrets.get(secretIdOf(production))!.versions.length)];
     expect((await planFor(production, { provider: 'cloudsql', engine: 'postgres' }) as { move?: { stage: string } }).move?.stage).toBe('prepare');
-    expect(await refusal(sharedDatabase.plan({ ...target(production), binding: { ...bindings.get(production.id), migration: { copiedAt: 'now' } } as never, desired: shared,
-      secret: { id: secretIdOf(production), labels: labelsOf(production) } }))).toMatch(/Migration is not available yet/);
+    // An environment that data was migrated into keeps that record for good; its database is planned like any other on the server.
+    const migrated = await sharedDatabase.plan({ ...target(production), binding: { ...bindings.get(production.id), migration: { from: 'railway-production', copiedAt: 'now' } } as never, desired: shared,
+      secret: { id: secretIdOf(production), labels: labelsOf(production) } });
+    expect(migrated).not.toHaveProperty('blocked');
+    expect(migrated).toMatchObject({ credential: { ready: true } });
   });
 
   it('blocks instead of guessing when the server cannot be listed, or the recorded one is not there', async () => {

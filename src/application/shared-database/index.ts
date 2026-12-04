@@ -6,7 +6,7 @@ import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { engineSegmentOf } from '../../domain/ports/infrastructure-engine.port.js';
 import type { EnvironmentSpec } from '../../domain/spec/spec.schema.js';
-import { gcpDatabaseOnSharedServer, type GcpDatabaseBinding, type GcpDatabaseHost } from '../gcp-database-location.js';
+import { gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, type GcpDatabaseBinding, type GcpDatabaseHost } from '../gcp-database-location.js';
 import { Stop, blocked } from './administrator.js';
 import { applySwitch, applySwitchToShared, cleanupTarget, confirmMoved, planArrived, planCleanup, planMove, planMoveToShared, type DatabaseMove, type MoveStepContext, type OwnDatabasePause } from './move.js';
 import { pauseDatabase, resumeDatabase } from './pause.js';
@@ -126,6 +126,8 @@ export interface SharedDatabaseEntry {
    */
   pause(request: SharedDatabasePauseRequest): Promise<ActionResult>;
   resume(request: SharedDatabasePauseRequest): Promise<ActionResult>;
+  /** Which database, owned by which role, a copy into this environment may clear and fill; or why none may run now. Reads only the saved record. */
+  migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'gcpProjectId' | 'binding'>): { databaseName: string; owner: string } | { blocked: string };
   applyServerRemoval(request: SharedServerRequest & { action: PlanAction; reviewed: unknown }): Promise<ActionResult>;
 }
 
@@ -181,12 +183,31 @@ async function planServerChange(request: Pick<SharedDatabaseRequest, 'engine'>, 
   return { planId, state, segment: { ...planned.segment, addresses: [...new Set(changes.flatMap((action) => engineSegmentOf(action)?.addresses ?? []))] } };
 }
 
-/** What an environment on the shared server cannot have yet, that only its saved binding shows. What the spec alone shows is refused where specs are checked. */
-function unsupported(request: SharedDatabasePlanRequest): string | undefined {
-  if (request.binding && (request.binding as { migration?: unknown }).migration) {
-    return `${request.environment.name} is part of a migration. Migration is not available yet for a database on the app's shared database server.`;
+/**
+ * For a copy into this environment's database from elsewhere (hv_migrate): the one database on the server the copy may
+ * clear and fill, and the role that owns what is in it. Answered from the saved record alone, and only for a finished
+ * database on the app's own shared server that is not on its way to or from another server.
+ */
+function migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'gcpProjectId' | 'binding'>): { databaseName: string; owner: string } | { blocked: string } {
+  const { environment, binding } = request;
+  const name = environment.name;
+  const record = binding?.database;
+  try {
+    if (!record) return { blocked: `${name}'s database on the app's shared database server is not ready yet. Run hv_migrate again.` };
+    if (!gcpDatabaseOnSharedServer(binding)) {
+      return { blocked: `${name} asks for the app's shared database server, but its database is still on a server of its own (${record.instanceName}). Finish that move with hv_plan and hv_apply, or remove "placement", then run hv_migrate again. Nothing was copied.` };
+    }
+    if (record.hostEnvironment) return { blocked: `Migration is not available yet for a database on the app's shared database server (${name}). Nothing was changed.` };
+    const problem = gcpDatabasePlanBlocker(request.gcpProjectId, binding, environment.id);
+    if (problem) return { blocked: `${problem} Nothing was copied.` };
+    if (record.move || record.movedFrom) return { blocked: `${name}'s database is being moved between database servers. Finish that move with hv_plan and hv_apply before copying data into it. Nothing was copied.` };
+    const identity = tenantFor(environment, binding);
+    if (recordedAllocation(binding, identity) !== 'finished') return { blocked: `${name}'s database on the app's shared database server is not ready yet. Run hv_migrate again.` };
+    return { databaseName: identity.names.database, owner: identity.names.owner };
+  } catch (error) {
+    if (error instanceof Stop) return { blocked: `${error.result.message} Nothing was copied.` };
+    throw error;
   }
-  return undefined;
 }
 
 async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabasePlan | { blocked: string } | undefined> {
@@ -250,8 +271,6 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
       };
     }
 
-    const refused = unsupported(request);
-    if (refused) return { blocked: refused };
     const listed = await cloud.listServers(scope.gcpProjectId);
     if (listed.state === 'unknown') return { blocked: listed.reason };
     const found = findSharedServer(listed.servers, scope);
@@ -453,6 +472,7 @@ export const sharedDatabase: SharedDatabaseEntry = {
   planServerRemoval,
   pause: (request) => pauseDatabase(pauseContext(request)),
   resume: (request) => resumeDatabase(pauseContext(request)),
+  migrationTarget,
   async applyServerRemoval(request) {
     const users = recordedOn(scopeOf(request), request.recorded);
     return users.length ? { success: false, status: 'blocked', message: stillRecorded(users) } : run(request, true);
