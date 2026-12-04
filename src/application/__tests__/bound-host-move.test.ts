@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { resolveDatabaseHost } from '../gcp-database-host.js';
+import { freshHostConsumer, resolveDatabaseHost } from '../gcp-database-host.js';
+import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
+import * as engineShared from '../engine-shared.js';
+import type { SharedDatabaseCloud } from '../shared-database/index.js';
 import * as infrastructure from '../infrastructure-engine.js';
 import type { CommandContext } from '../context.js';
 import type { Project } from '../../domain/entities/project.entity.js';
@@ -45,4 +48,29 @@ it.each([
   const observed = await resolveDatabaseHost(ctx, project, spec, child, false);
   expect(observed).toMatchObject({ blocked: expect.stringMatching(message) });
   expect(reads.sort()).toEqual(['production', 'staging']);
+});
+
+
+it('can finish releasing a hosted tenant after OpenTofu has removed its last resource', async () => {
+  const engine = new OpenTofuEngine({ binary: '/unused', cipher: { encrypt: vi.fn(), decrypt: vi.fn() } });
+  vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue(engine);
+  const context = { environment: { id: 'consumer' }, gcpProjectId: 'consumer-project' } as infrastructure.EngineContext;
+  const listServers = vi.fn().mockResolvedValue({ state: 'listed', servers: [] });
+  const cloud = { listServers } as unknown as SharedDatabaseCloud;
+  // The pinned OpenTofu show -json emits only format_version after removing the last resource.
+  let state: unknown = { format_version: '1.0' };
+  vi.spyOn(engine, 'inspectState').mockImplementation(async input => ({ ok: true, present: true, value: input.project(state) }));
+  expect(await freshHostConsumer(context, cloud)).toBe(true);
+  listServers.mockResolvedValueOnce({ state: 'listed', servers: [{ labels: { 'hv-environment': 'consumer' } }] });
+  expect(await freshHostConsumer(context, cloud)).toBe(false);
+  const source = { project: 'consumer-project', instance: 'db', major: 16, createdAt: '2026-11-01T00:00:00Z',
+    connection: 'consumer-project:us-central1:db', databaseIdentity: 'original', secret: 'url', version: '1' };
+  listServers.mockResolvedValueOnce({ state: 'listed', servers: [{ labels: { 'hv-environment': 'consumer' }, instanceName: source.instance,
+    createdAt: source.createdAt, nativeConnectionName: source.connection, majorVersion: source.major, runnable: true }] });
+  expect(await freshHostConsumer(context, cloud, source)).toBe(false);
+  listServers.mockResolvedValueOnce({ state: 'unknown' });
+  expect(await freshHostConsumer(context, cloud)).toBe(false);
+  for (state of [{}, { format_version: '1.0', values: {} }, { values: { root_module: { resources: [{ type: 'google_sql_user' }] } } }]) {
+    expect(await freshHostConsumer(context, cloud)).toBe(false);
+  }
 });
