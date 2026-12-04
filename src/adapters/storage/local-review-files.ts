@@ -5,9 +5,10 @@ import { parseAccessProbeFileEvidence } from '../providers/gcp/gcp-transfer-prob
 
 export interface ReviewArtifact {
   id: string;
-  kind: 'plan' | 'result';
+  kind: 'plan' | 'result' | 'access';
   title: string;
   project?: string;
+  accessScope?: string;
   createdAt?: string;
   planId?: string;
   report?: PlanReport;
