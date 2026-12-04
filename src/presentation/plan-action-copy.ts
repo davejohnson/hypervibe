@@ -84,6 +84,9 @@ function actionLabel(action: PlanReportAction): string {
   if (kind === 'secret' && action.provider === 'github' && (action.githubSecretTarget || id.startsWith('secret:github:'))) {
     return (type === 'create' || type === 'update' ? 'Set' : verbs[type]) + ' the GitHub Actions secret ' + name;
   }
+  if (id === 'database-host:rehearse-restore' && kind === 'database' && type === 'create' && action.provider === 'gcp') {
+    return 'Test restoring the existing database into a temporary copy';
+  }
   if (isQueueDisconnect(action)) return 'Disconnect the “' + name + '” queue from Hypervibe';
   if (kind === 'queue' && id === 'queue:' + name && type === 'create' && action.reason?.includes('hypervibe wires env vars only; tables are app-managed')) {
     return 'Connect the app to its “' + name + '” PostgreSQL queue';

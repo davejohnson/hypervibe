@@ -312,6 +312,16 @@ or `version` are refused before anything is created. It was run on Google
 Cloud once (2026-11-26, the same small app, about one minute of errors during
 the switch); larger databases are untried.
 
+When an environment already owns a dedicated Cloud SQL database, selecting
+another environment with `database.hostEnvironment` can produce an optional
+restore rehearsal in `hv_plan`. Approval runs one temporary Cloud Run job in
+the source project. It reads up to 256 MiB of source data and tries a restore
+into private scratch storage using the host's PostgreSQL major version. Review
+the source load and runtime cost before applying. The result covers schema
+restore, table contents and source grant checks. Both applications keep their
+existing connections. A successful rehearsal alone cannot switch workloads
+or retire the old instance.
+
 For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
 requires explicit intent to adopt and the exact reviewed mapping.

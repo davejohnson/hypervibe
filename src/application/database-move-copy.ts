@@ -156,6 +156,16 @@ const heredoc = (command: string, lines: string[]) => [`${command} <<'HV_MOVE_SQ
 const quietly = (line: string) => line.replace('2>/tmp/identity-guard.log', '2>/dev/null');
 const UNREADABLE = 'The dump of the source database could not be read back; nothing was changed.';
 
+export const POSTGRES_RESTORE_PROLOGUE = String.raw`# Older servers lack PostgreSQL 17's transaction_timeout. Omit only the generated
+# session default before set_config. Preserve application SQL and COPY data verbatim.
+filter_prologue() { awk -v target="$TARGET_MAJOR" '
+  BEGIN { header=1 }
+  header && /^SELECT pg_catalog[.]set_config[(]/ { header=0 }
+  header && target+0<17 && $0=="SET transaction_timeout = 0;" { next }
+  { print }
+  END { if (header) exit 1 }
+'; }`;
+
 export function databaseMoveCopyScript(): string {
   return [
     'set -eu',
@@ -184,6 +194,9 @@ export function databaseMoveCopyScript(): string {
     '  LAST=$(grep -v -E \'^(--.*)?$\' "$1" | tail -n 1) || LAST=',
     '  if [ -n "$KEY" ] && [ "$LAST" = "\\\\unrestrict $KEY" ]; then sift -v -x -F -e "\\\\restrict $KEY" -e "\\\\unrestrict $KEY" "$1" > "$2"; else cp "$1" "$2"; fi',
     '}',
+    // The first dump header names the server version. Everything after the first SET is application or restore SQL.
+    'definitions() { unkeyed "$1" "$2.raw" || return 1; if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    '  LC_ALL=C awk \'/^(SET |SELECT )/ { sql=1 } !sql && /^-- Dumped from database version / { next } { print }\' "$2.raw" > "$2"; else mv "$2.raw" "$2"; fi; }',
     `rm -rf ${WORK}; mkdir -p ${WORK}`,
 
     // 1. Each connection must lead to one server only, and the two must be exactly the two databases the caller expects, the right way round.
@@ -199,7 +212,9 @@ export function databaseMoveCopyScript(): string {
     'ask() { psql "$1" -X -At -q -v ON_ERROR_STOP=1 -c "$2" 2>/dev/null; }',
     'SRC_VERSION=$(ask "$SOURCE_DATABASE_URL" "SHOW server_version_num") && DST_VERSION=$(ask "$DATABASE_URL" "SHOW server_version_num") && count "$SRC_VERSION" && count "$DST_VERSION" || blocked "The PostgreSQL versions could not be read; nothing was changed."',
     // Definitions are compared as dumped text, which is only the same text within one major version.
-    'if [ "${SRC_VERSION%????}" != "${DST_VERSION%????}" ]; then blocked "The two databases run different PostgreSQL major versions; nothing was changed."; fi',
+    'if [ -n "${MOVE_HOST_SOURCE_MAJOR:-}${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    '  [ "${SRC_VERSION%????}" = "${MOVE_HOST_SOURCE_MAJOR:-}" ] && [ "${DST_VERSION%????}" = "${MOVE_HOST_TARGET_MAJOR:-}" ] || blocked "A reviewed server changed PostgreSQL major version; nothing was changed."',
+    'elif [ "${SRC_VERSION%????}" != "${DST_VERSION%????}" ]; then blocked "The two databases run different PostgreSQL major versions; nothing was changed."; fi',
     'SOURCE_OWNER=$(ask "$SOURCE_DATABASE_URL" "SELECT current_user") && TARGET_OWNER=$(ask "$DATABASE_URL" "SELECT current_user") && plain "$SOURCE_OWNER" && plain "$TARGET_OWNER" || blocked "The roles the copy runs as could not be read; nothing was changed."',
     ...heredoc('created_as() { psql "$1" -X -At -q -v ON_ERROR_STOP=1 2>/dev/null', ['SET search_path = pg_catalog;', CREATED_AS]),
     '}',
@@ -303,7 +318,7 @@ export function databaseMoveCopyScript(): string {
     `sift -Ev "$(standard "$SOURCE_OWNER")" ${WORK}/source.list > ${WORK}/source.entries || blocked "${UNREADABLE}"`,
     // A materialized view's refresh is data: its rows are compared with every table's, and a dump of definitions alone leaves the statement out.
     `sift -Ev '${ENTRY} MATERIALIZED VIEW DATA ' ${WORK}/source.entries > ${WORK}/source.defined || blocked "${UNREADABLE}"`,
-    `pg_restore --schema-only --no-owner --no-privileges -L ${WORK}/source.defined -f ${WORK}/source.rendered ${WORK}/source.dump 2>/dev/null && unkeyed ${WORK}/source.rendered ${WORK}/source.definitions && [ -s ${WORK}/source.definitions ] || blocked "${UNREADABLE}"`,
+    `pg_restore --schema-only --no-owner --no-privileges -L ${WORK}/source.defined -f ${WORK}/source.rendered ${WORK}/source.dump 2>/dev/null && definitions ${WORK}/source.rendered ${WORK}/source.definitions && [ -s ${WORK}/source.definitions ] || blocked "${UNREADABLE}"`,
     ...heredoc('if ! cat >&3 2>/dev/null', [...inventory('source'), `\\o ${WORK}/source.done`, 'SELECT 1;', '\\o', 'COMMIT;']),
     'then blocked "The source database could not be inventoried; nothing was changed."; fi',
     'exec 3>&-',
@@ -325,7 +340,12 @@ export function databaseMoveCopyScript(): string {
 
     // 5. Restore everything except what every database already has. Any error stops it: a partial copy is never accepted.
     'STAGE=restore; CHANGED=true',
-    `if pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -d "$DATABASE_URL" ${WORK}/source.dump 2>/dev/null; then :; else`,
+    POSTGRES_RESTORE_PROLOGUE,
+    'if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    '  TARGET_MAJOR=$MOVE_HOST_TARGET_MAJOR',
+    // Separate commands preserve every exit status in POSIX sh. The transaction rolls back all the restored objects on failure.
+    `  pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -f ${WORK}/restore.sql ${WORK}/source.dump 2>/dev/null && filter_prologue < ${WORK}/restore.sql > ${WORK}/target.sql && psql "$DATABASE_URL" -X -q --single-transaction -v ON_ERROR_STOP=1 -f ${WORK}/target.sql >/dev/null 2>&1 || blocked "The reviewed PostgreSQL host rejected the restore."`,
+    `elif pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -d "$DATABASE_URL" ${WORK}/source.dump 2>/dev/null; then :; else`,
     '  RESTORE=$?; blocked "The copy could not be written to the new database (pg_restore exit $RESTORE)."',
     'fi',
     'RESTORED=$(date +%s)',
@@ -337,7 +357,7 @@ export function databaseMoveCopyScript(): string {
     // The same text PostgreSQL writes for the source's definitions, whole: no line of it is left out of the comparison.
     `pg_dump --format=custom --schema-only "$DATABASE_URL" > ${WORK}/target.dump 2>/dev/null && pg_restore -l ${WORK}/target.dump > ${WORK}/target.list 2>/dev/null \\`,
     `  && sift -Ev "$(standard "$TARGET_OWNER")" ${WORK}/target.list > ${WORK}/target.entries \\`,
-    `  && pg_restore --no-owner --no-privileges -L ${WORK}/target.entries -f ${WORK}/target.rendered ${WORK}/target.dump 2>/dev/null && unkeyed ${WORK}/target.rendered ${WORK}/target.definitions && [ -s ${WORK}/target.definitions ] \\`,
+    `  && pg_restore --no-owner --no-privileges -L ${WORK}/target.entries -f ${WORK}/target.rendered ${WORK}/target.dump 2>/dev/null && definitions ${WORK}/target.rendered ${WORK}/target.definitions && [ -s ${WORK}/target.definitions ] \\`,
     '  || blocked "The new database\'s definitions could not be read after the copy."',
     'DIFFERENT=',
     'for PART in tables sequences largeobjects extensions definitions; do',
@@ -416,6 +436,8 @@ interface MoveSide {
 export function databaseMoveCopyJob(params: {
   /** PostgreSQL major version of both servers; the job uses that version's tools. */
   majorVersion: number;
+  /** Both versions are read again in the copy job; only used after a pinned scratch restore succeeds. */
+  reviewedHostTargetMajor?: number;
   source: MoveSide;
   target: MoveSide;
   /** Refuse a source with any extension beyond plpgsql (moving onto the shared server). */
@@ -425,6 +447,7 @@ export function databaseMoveCopyJob(params: {
   timeoutSeconds?: number;
 }): TransferJob {
   if (!Number.isInteger(params.majorVersion) || params.majorVersion < 15 || params.majorVersion > 18) throw new Error('A database move needs PostgreSQL 15 to 18 on both servers.');
+  if (params.reviewedHostTargetMajor !== undefined && (!Number.isInteger(params.reviewedHostTargetMajor) || params.reviewedHostTargetMajor < 15 || params.reviewedHostTargetMajor > 18)) throw new Error('Unsupported PostgreSQL host version.');
   const connection = /^[a-z][a-z0-9-]{4,28}[a-z0-9]:[a-z]+(?:-[a-z0-9]+)+:[a-z][a-z0-9-]{0,96}[a-z0-9]$/;
   for (const side of [params.source, params.target]) {
     if (!connection.test(side.connectionName) || !/^[A-Za-z0-9_-]{1,255}$/.test(side.secret.secretId) || !/^[1-9][0-9]*$/.test(side.secret.version)) {
@@ -439,6 +462,7 @@ export function databaseMoveCopyJob(params: {
   return {
     purpose: 'database', image: `postgres:${params.majorVersion}-alpine`, script: databaseMoveCopyScript(),
     env: { PGTZ: 'UTC', MOVE_SOURCE_IDENTITY: params.source.identity, MOVE_TARGET_IDENTITY: params.target.identity,
+      ...(params.reviewedHostTargetMajor && { MOVE_HOST_SOURCE_MAJOR: String(params.majorVersion), MOVE_HOST_TARGET_MAJOR: String(params.reviewedHostTargetMajor) }),
       // The target is always a database the move itself made and no app ever wrote to, so what an earlier, unfinished copy left in it may be cleared.
       MOVE_RESET_TARGET: '1', ...(params.blockExtensions ? { MOVE_BLOCK_EXTENSIONS: '1' } : {}),
       ...(ignored.length ? { MOVE_IGNORED_GRANTEES: ignored.join(',') } : {}) },
