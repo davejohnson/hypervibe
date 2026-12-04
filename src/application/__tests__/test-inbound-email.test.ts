@@ -532,6 +532,31 @@ async function replacementFixture() {
 }
 
 describe('retirement of an externally managed replaced disposable receiver', () => {
+  it('retires only the saved test receiver after Google confirmed its environment teardown', async () => {
+    const f = await replacementFixture();
+    const { ctx, target, commands } = f;
+    const args = { project: f.p.project.name, env: target.name, scope: 'test-inbound-retirement', intent: 'remove' };
+    expect(await commands.execute('hv_plan', args)).toMatchObject({ ok: false });
+    const spec = { ...f.p.spec, environments: { ...f.p.spec.environments } };
+    delete spec.environments[target.name];
+    new ProjectSpecRepository().insert(f.p.project.id, 3, spec);
+    const retired = { provider: 'cloudrun', services: {}, engine: {}, gcp: { tornDownAt: new Date().toISOString() } };
+    ctx.repos.environments.updatePlatformBindings(target.id, retired);
+    f.google.mockImplementation(async () => { throw Error('the retired Cloud Run service is absent'); });
+    const mx = await commands.execute('hv_plan', args);
+    expect(mx, JSON.stringify(mx)).toMatchObject({ ok: true, data: { state: 'mx_retirement' } });
+    const saved = mx.data as { planId: string; confirmActions: string[] };
+    const removedMx = await commands.execute('hv_apply', { project: f.p.project.name, planId: saved.planId, confirmActions: saved.confirmActions });
+    expect(removedMx, JSON.stringify(removedMx)).toMatchObject({ ok: true, data: { applied: true } });
+    const route = await commands.execute('hv_plan', args);
+    expect(route, JSON.stringify(route)).toMatchObject({ ok: true, data: { state: 'delete' } });
+    const deletion = route.data as { planId: string; confirmActions: string[] };
+    const removed = await commands.execute('hv_apply', { project: f.p.project.name, planId: deletion.planId, confirmActions: deletion.confirmActions });
+    expect(removed, JSON.stringify(removed)).toMatchObject({ ok: true, data: { applied: true } });
+    expect(f.writesBefore().filter(w => w.startsWith('DELETE'))).toEqual(['DELETE /v3/user/webhooks/parse/settings/' + hostname]);
+    expect(ctx.repos.environments.findById(target.id)?.platformBindings.gcp).toEqual(retired.gcp);
+    expect(await commands.execute('hv_plan', args)).toMatchObject({ ok: true, data: { state: 'retirement_recorded' } });
+  });
   it('requires application evidence, separately reviews the owned MX and permanent route deletion, and preserves other routes and receipts', async () => {
     const f = await replacementFixture();
     const { ctx, p, delivery } = f;

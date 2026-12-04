@@ -7,17 +7,23 @@ export const replacementDelivery = z.object({
   environment: z.string().min(1), hostname: dnsHostnameSchema, callback: z.string().url(),
   receivedAt: z.string().datetime(), evidence: z.string().regex(/^[\w .:/#-]{1,160}$/),
 }).strict();
-export const retirementReview = z.object({
-  original: testInboundReceipt, replacement: testInboundReview, delivery: replacementDelivery,
+const originalReceiver = z.object({
+  original: testInboundReceipt,
   accountId: z.number().int().positive().safe(), nativeId: z.string().min(1), address: z.string().regex(/^cloudflare_dns_record\.record_[a-f0-9]+$/),
   securityPolicy: z.string().regex(/^[a-zA-Z0-9_-]+$/).nullable(),
 }).strict();
+export const retirementReview = z.union([
+  originalReceiver.extend({ replacement: testInboundReview, delivery: replacementDelivery }),
+  originalReceiver.extend({ replacement: z.never().optional(), delivery: z.literal('discard'), tornDownAt: z.string().datetime() }),
+]);
 export type RetirementReview = z.infer<typeof retirementReview>;
 export const retirementJournal = z.object({ review: retirementReview, stage: z.enum(['mx-approved', 'delete-submitted']) }).strict();
 export const retirementOperation = z.enum(['delete', 'record-absence']);
-export function retirementLocks(r: RetirementReview) { return [...new Set([r.replacement.targetId, r.replacement.sourceId])].filter(id => id !== r.original.review.targetId).sort(); }
+export function retirementLocks(r: RetirementReview) { return [...new Set(r.replacement ? [r.replacement.targetId, r.replacement.sourceId] : [r.original.review.sourceId])].filter(id => id !== r.original.review.targetId).sort(); }
 export function retirementReason(r: RetirementReview) {
-  const old = r.original.review, next = r.replacement;
+  const old = r.original.review;
+  if (r.delivery === 'discard') return `Permanently retire the disposable test receiver @${old.hostname} on SendGrid account ${r.accountId}. Its saved destination is ${old.callback}. Google confirmed teardown of ${old.environment} on ${r.tornDownAt}. Mail to this test address will stop.`;
+  const next = r.replacement;
   return `SendGrid account ${r.accountId} serves @${old.hostname} at ${old.callback} (${old.environment}/${old.service}). Confirm that every address on this old hostname is dedicated exclusively to disposable test mail. Its creation receipt is ${r.original.state}. The replacement @${next.hostname} forwards to ${next.callback} (${next.environment}/${next.service}); the operator recorded receipt of a synthetic message at ${r.delivery.receivedAt}, evidence ${r.delivery.evidence}.`;
 }
 export function retiringMxReason(review: RetirementReview, reconcile: boolean) {
