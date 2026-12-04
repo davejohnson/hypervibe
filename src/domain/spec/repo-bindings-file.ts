@@ -46,7 +46,7 @@ const HYPERVIBE_DIR = '.hypervibe';
 const BINDINGS_FILE = 'bindings.json';
 const SENSITIVE_KEY_PATTERN = /(^|_)?(secret|token|password|connectionstring|connectionurl|databaseurl|databaseprivateurl|privateurl|privatekey|apikey)($|_)?/i;
 const LOCAL_ONLY_BINDING_KEYS = new Set([
-  'trafficOnlyDomainId', 'testInboundEmail', 'testInboundRetirement', 'dnsEngine_test-inbound-email',
+  'trafficOnlyDomainId', 'testInboundEmail', 'testInboundRetirement', 'dnsEngine_test-inbound-email', 'dnsEngine_google-https',
   'domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'directDomain', 'directDomainSwitch', 'edgeDomainReleased', 'dnsEngine_edge-domain', 'edgeDomainShared',
   'delegatedEnvBindings',
   'credentialUpdates',
@@ -157,6 +157,7 @@ export function mergeRepoPlatformBindings(
   if ([repoBindings.domainDns, repoBindings.dnsEngine].some(slot => asRecord(slot)?.trafficOnlyDomainId !== undefined)) {
     throw new Error('The DNS adoption receipt must come from the local verified import.');
   }
+  if (Object.hasOwn(repoBindings, 'dnsEngine_google-https')) throw new Error('Google frontend DNS ownership must come from its saved engine state.');
   if (['testInboundEmail', 'testInboundRetirement', 'dnsEngine_test-inbound-email'].some(key => Object.hasOwn(repoBindings, key))) {
     throw new Error('Dedicated test inbox creation receipts and DNS state cannot be imported from repository bindings.');
   }

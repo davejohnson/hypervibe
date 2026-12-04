@@ -1,3 +1,4 @@
+import { googleForwardingMonthlyUsd } from '../domain/spec/google-routing.js';
 import { awsDatabaseServerSettings, azureDatabaseServerSettings, dedicatedAuroraDefaults, sharedDatabaseServerDefaults } from '../domain/spec/database-defaults.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { azureProjectEnvironments, environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
@@ -89,6 +90,9 @@ export function azureCostReview(environment: EnvironmentSpec, _name?: string, sp
 /** Approximate list prices for the resources this path creates (us-central1). Never a quote. */
 export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
   const lines: CostLine[] = [];
+  if (environment.googleHttpsLoadBalancer) lines.push({ item: `Dedicated Google HTTPS frontend for ${environment.googleHttpsLoadBalancer.hostname}`,
+    estimate: `Budget $${googleForwardingMonthlyUsd} for 730 hours of forwarding, plus requests, processing and transfer. Keeping a reserved IP after a partial setup can incur charges.`,
+    fixedMonthlyUsd: googleForwardingMonthlyUsd });
   const web = Object.values(environment.services).filter(service => (service.workloadKind ?? 'web') === 'web' && !service.alwaysOn).length;
   if (web) lines.push({ item: `${web} Cloud Run web service(s) that scale to zero`, estimate: '$0 for compute at zero instances' });
   const jobs = Object.values(environment.services).filter(service => service.workloadKind === 'cron').length;

@@ -4,6 +4,8 @@ import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
@@ -1756,6 +1758,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   domain: z.string().min(1).optional(),
   /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
   domainService: z.string().trim().min(1).optional(),
+  /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
+  googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
@@ -2380,6 +2384,8 @@ export const projectSpecFieldsSchema = z.object({
   gitRemoteUrl: z.string().min(1).optional(),
   primaryEnvironment: z.string().min(1).optional(),
   environmentNames: z.record(z.string().min(1), z.string().regex(/^[a-z][a-z0-9-]{0,62}$/)).optional(),
+  /** USD per modeled month for optional Google frontends across this app. */
+  googleRoutingBudgetUsd: z.number().nonnegative().finite().optional(),
   databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
   projectCare: z.object({
     runtimeObservation: z.boolean(),
@@ -2411,6 +2417,8 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     }
     usedNames.add(name);
   }
+  const routingProblem = googleRoutingBudgetProblem(spec);
+  if (routingProblem) ctx.addIssue({ code: 'custom', path: ['googleRoutingBudgetUsd'], message: routingProblem });
   if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }
@@ -2511,6 +2519,23 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
+    }
+    if (environment.googleHttpsLoadBalancer) {
+      const { hostname, service, dns } = environment.googleHttpsLoadBalancer;
+      const web = environment.services[service];
+      const conflict = Object.entries(spec.environments).some(([name, other]) =>
+        (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)
+          || other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname))
+        || (name === environmentName && other.domains?.some(alias => alias.domain === hostname
+          && (alias.service !== service || !isDeepStrictEqual(alias.dns, dns))))
+        || (name === environmentName && other.domain === hostname));
+      if (environment.hosting.provider !== 'cloudrun' || !web || web.public === false || web.workloadKind !== 'web'
+        || !dnsHostnameBelongsToZone(hostname, dns.zone.name) || dns.policy?.proxy === 'on' || conflict
+        || dns.policy?.tls === 'disabled' || dns.policy?.exposure === 'private' || environment.domainProxy
+        || environment.edgeDomain?.hostname === hostname) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'googleHttpsLoadBalancer'],
+          message: 'Choose one public Cloud Run service and its DNS-only hostname in the selected zone. The hostname can have only one Google frontend.' });
+      }
     }
     if (environment.inboundTestEmail) {
       const { hostname, service, fromEnvironment } = environment.inboundTestEmail;

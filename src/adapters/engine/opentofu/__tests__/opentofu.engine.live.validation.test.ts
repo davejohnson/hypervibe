@@ -187,6 +187,14 @@ describe('OpenTofu engine (real binary, no cloud writes): generated configuratio
     expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
   }, 300_000);
 
+  it('validates a budgeted HTTPS frontend and DNS-authorized certificate against the pinned Google provider', async () => {
+    const configuration = buildCloudRunConfiguration({ projectId: 'demo-project', region: 'us-central1', environmentId: 'budgeted-env',
+      httpsLoadBalancer: { hostname: 'app.example.com', service: 'web', phase: 'serve' },
+      services: [{ logicalName: 'web', resourceName: 'web-prod', workload: 'web', public: true,
+        runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', initialImage: 'gcr.io/demo-project/app@sha256:' + 'a'.repeat(64) }] });
+    expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
+  }, 300_000);
+
   it('validates generated Cloud Run configuration against the pinned Google provider', async () => {
     const configuration = buildCloudRunConfiguration({
       projectId: 'demo-project', region: 'us-central1',

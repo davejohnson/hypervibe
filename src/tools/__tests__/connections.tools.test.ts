@@ -914,6 +914,30 @@ describe('hv_connections', () => {
     await t.close();
   });
 
+  it('uses only the selected environment and the browser decision for Google frontend permissions', async () => {
+    const project = new ProjectRepository().create({ name: 'web-app', defaultPlatform: 'cloudrun' });
+    new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name, environments: {
+      live: { hosting: { provider: 'cloudrun', gcpProjectId: 'web-app-project' }, services: {} },
+    } });
+    const input = { project: project.name, environment: 'live', provider: 'cloudrun', action: 'prepare', frontendAccess: 'lifecycle' };
+    const planId = 'setup-16a21ebf-67bb-4363-9774-d625a84c5b13';
+    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview', planId });
+    const client = await makeClient();
+    try {
+      for (const other of [{ confirm: true }, { gcpSetupPlanId: planId, confirm: true }, { deployServiceAccountEmail: 'other@web-app-project.iam.gserviceaccount.com' }]) {
+        expect((await client.call('hv_connections', { ...input, ...other })).ok).toBe(false);
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      const preview = await client.call('hv_connections', input);
+      expect(preview.confirmation.retryInput).toEqual({ ...input, gcpSetupPlanId: planId });
+      prepare.mockResolvedValueOnce({ success: true, mode: 'confirm' });
+      const applied = await client.call('hv_connections', preview.confirmation.retryInput);
+      expect(applied.ok, applied.error?.message).toBe(true);
+      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, requireBrowserApproval: true,
+        environmentProjectId: 'web-app-project', gcpSetupPlanId: planId }));
+    } finally { prepare.mockRestore(); await client.close(); }
+  });
+
   it.each(['empty-transfer-slot', 'restrict-app-access', 'verify-copy-access', 'verify-export-file-access', 'prepare-bucket-copy'])('previews %s through MCP and confirms only its reviewed plan through the CLI', async migrationAccess => {
     const project = new ProjectRepository().create({ name: 'transfer-app', defaultPlatform: 'cloudrun' });
     new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name, environments: {

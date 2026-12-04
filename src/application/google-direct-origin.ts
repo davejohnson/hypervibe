@@ -30,13 +30,19 @@ export function googleDirectTarget(mapping: Mapping, zone: string): { host: stri
 const addressKey = (value: string) => isIP(value) === 6 ? new URL('https://[' + value + ']').hostname : value;
 const sorted = (list: string[]) => [...new Set(list.map(addressKey))].sort().join(',');
 /** Require the entire public RRset for each address family; an unrelated answer could still receive visitors. */
-export async function directAddresses(host: string, requirements: DesiredDnsRecord[]): Promise<string[]> {
+export async function directAddresses(host: string, requirements: DesiredDnsRecord[], expectedAlias?: string): Promise<string[]> {
   const dns = new PublicDnsClient();
   const addresses: string[] = [];
   for (const [type, number] of [['A', 1], ['AAAA', 28]] as const) {
-    const lookup = await dns.query(host, number, AbortSignal.timeout(10_000));
-    if (lookup.status !== 'known' || lookup.code !== 0 || lookup.answers.some(row => row.type !== number || normalizeDnsName(row.name) !== host)) return [];
-    const values = lookup.answers.map(row => row.data);
+    const lookup = await dns.queryRecords(host, number, AbortSignal.timeout(10_000));
+    if (lookup.status !== 'known' || lookup.code !== 0) return [];
+    const aliases = lookup.answers.filter(row => row.type === 5);
+    const alias = aliases[0];
+    if (alias && (!expectedAlias || aliases.length !== 1 || normalizeDnsName(alias.name) !== host || normalizeDnsName(alias.data) !== expectedAlias)) return [];
+    const addressOwner = alias ? expectedAlias : host;
+    const answers = lookup.answers.filter(row => row !== alias);
+    if (answers.some(row => row.type !== number || normalizeDnsName(row.name) !== addressOwner)) return [];
+    const values = answers.map(row => row.data);
     if (values.some(value => isIP(value) !== (type === 'A' ? 4 : 6))) return [];
     if (requirements.length && sorted(values) !== sorted(requirements.filter(r => r.type === type).flatMap(r => r.values))) return [];
     addresses.push(...values);

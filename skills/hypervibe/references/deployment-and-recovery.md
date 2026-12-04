@@ -331,6 +331,71 @@ any writes made since the switch before proposing a return to the source, and
 never call traffic restoration a data rollback. Verify provider and application
 results for this move; offline tests are not proof of live compatibility.
 
+## Opt in to a dedicated Google HTTPS load balancer
+
+For a public Cloud Run web service, `hv_spec` accepts an environment `googleHttpsLoadBalancer` and an optional app-wide
+`googleRoutingBudgetUsd`.
+The frontend needs a hostname, logical service and an independently selected
+existing DNS zone. For example:
+
+```json
+{
+  "googleRoutingBudgetUsd": 30,
+  "environments": {
+    "production": {
+      "googleHttpsLoadBalancer": {
+        "hostname": "app.example.com",
+        "service": "web",
+        "dns": {
+          "provider": "cloudflare",
+          "zone": { "id": "existing-zone-id", "accountId": "existing-account-id", "name": "example.com" },
+          "policy": { "proxy": "off" }
+        }
+      }
+    }
+  }
+}
+```
+
+Honor the app's ceiling when the owner sets one. Show the cost review for every paid route. Hypervibe models each
+dedicated frontend independently at USD 0.025 per hour for forwarding, about
+USD 18.25 for 730 hours or USD 18.60 for a 31-day month. Processing, transfer,
+the service and other Google charges are additional. The routing budget gates
+the configured fixed estimate. Cloud billing can exceed it with usage. Keep a
+working lower-cost route if the app's ceiling is below these amounts.
+[Google Cloud network pricing](https://cloud.google.com/vpc/network-pricing)
+
+Use `hv_connections provider="cloudrun" action="prepare" frontendAccess="lifecycle"`
+with the selected project and environment to review the Google APIs and the
+deployment identity's project-scoped load-balancing and certificate permissions.
+Use the ordinary target infrastructure plan and apply steps. First Google supplies
+a per-project certificate DNS authorization. The saved DNS plan publishes it and
+Hypervibe waits for public DNS and an issued certificate before preparing the paid
+listener. Traffic uses IPv4, HTTPS on port 443, and the declared regional Cloud
+Run backend. The traffic plan checks the live certificate, Google routing chain
+and direct HTTPS. Review any adoption of an existing IPv4 record. Public DNS and
+the application health check both need to verify before the hostname is serving.
+[Google's serverless load balancer](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless)
+and [DNS-authorized certificates](https://docs.cloud.google.com/certificate-manager/docs/deploy-google-managed-dns-auth).
+
+When Hypervibe owns the forwarding Worker and its traffic record, select the
+same hostname, public Cloud Run service and DNS zone for the load balancer.
+The infrastructure plan stages Google's address on a separate name while the
+Worker serves. Once Google serves healthy HTTPS directly for the public hostname,
+use the domain-handoff plan to move its existing CNAME. After the previous DNS
+TTL and a healthy public HTTPS response, withdraw the Worker route. Review
+`retireForwarder=true` to remove its unused script. The DNS switch review
+includes instructions to restore the Worker before its route is withdrawn.
+
+For a different serving CNAME or IPv6 route, identify its owner and prepare its
+hostname handoff before provisioning the listener. To retire a dedicated
+frontend, first move or release any public traffic that still depends on it. Remove the
+frontend from the spec and apply its reviewed DNS retirement before deleting
+the Google resources. The final ownership check confirms each Google resource is
+gone. The generated configuration and synthetic provider stages are exercised in
+CI. Live provisioning and production traffic require verification in the target
+account.
+
 ## Observe an existing environment on a schedule
 
 When the user requests ongoing cloud runtime observation, set
