@@ -67,6 +67,11 @@ jobs:
             exit 1
           fi
 
+      - name: Configure Google browser sign-in for this build
+        env:
+          HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION: ${{ secrets.HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION }}
+        run: node scripts/configure-google-desktop-client.mjs
+
       - name: Validate release package
         run: npm run release:check
 
@@ -154,6 +159,11 @@ jobs:
           APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
         run: ./scripts/configure-macos-release-signing.sh
 
+      - name: Configure Google browser sign-in for this build
+        env:
+          HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION: ${{ secrets.HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION }}
+        run: node scripts/configure-google-desktop-client.mjs
+
       - name: Build macOS installer
         env:
           ARCH: ${{ matrix.arch }}
@@ -230,6 +240,11 @@ jobs:
 
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11.19.0
+
+      - name: Configure Google browser sign-in for this build
+        env:
+          HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION: ${{ secrets.HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION }}
+        run: node scripts/configure-google-desktop-client.mjs
 
       - name: Publish public package with provenance
         run: npm publish --access public --provenance

@@ -4,6 +4,7 @@ import type { AddressInfo } from 'net';
 import { contextRows, type ConnectContext } from './local-connect-page.js';
 import { escapeHtml, openInBrowser, pageShell } from './local-paste-page.js';
 import { requestingAgent, servingMcpClient } from './requesting-agent.js';
+import { listenForSignInCallback, SIGN_IN_CALLBACK_UNAVAILABLE } from '../utils/sign-in-callback.js';
 
 /**
  * The loopback browser sign-in every cloud shares: an OAuth authorization-code
@@ -173,8 +174,9 @@ ${cloud.connectNotesHtml}`);
       }
       response.writeHead(404).end();
     });
-    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/connect/${nonce}`;
+    const port = await listenForSignInCallback(server);
+    if (port === undefined) return { status: 'failed', message: SIGN_IN_CALLBACK_UNAVAILABLE };
+    const url = `http://127.0.0.1:${port}/connect/${nonce}`;
     // Unapproved after sign-in: report the session so the agent can ask in chat instead.
     setTimeout(() => { if (!finished || (review && !applying)) { server.close(); held.pending = undefined; settle(finished ?? { status: 'failed', message: `The ${cloud.cloud} sign-in page expired.` }); } }, 30 * 60 * 1000).unref();
     held.pending = { url, result };

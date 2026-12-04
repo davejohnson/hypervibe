@@ -37,6 +37,9 @@ function bundle(fault = '') {
   const calls = path.join(directory, 'calls.jsonl');
   for (const location of [server, runtime, path.dirname(launcher), consumer, callerHome]) mkdirSync(location, { recursive: true });
   cpSync(compiled, path.join(server, 'dist'), { recursive: true });
+  if (fault === 'wrong-google-registration') {
+    writeFileSync(path.join(server, 'dist/adapters/providers/gcp/google-desktop-client.json'), '{"clientId":"mismatched-registration"}');
+  }
   cpSync(path.join(root, 'package.json'), path.join(server, 'package.json'));
   if (fault !== 'missing-runtime-template') cpSync(path.join(root, 'templates'), path.join(server, 'templates'), { recursive: true });
   symlinkSync(path.join(root, 'node_modules'), path.join(server, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
@@ -73,13 +76,14 @@ child.on('error',()=>process.exit(1));child.on('exit',code=>process.exit(code??1
 }
 
 describe('macOS packaged launcher smoke', () => {
-  it.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version',
+  it.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version', 'wrong-google-registration',
     'missing-guidance', 'missing-form-label', 'false-current-check'])(
     'rejects %s despite a valid MCP handshake and core tools', fault => {
       const result = bundle(fault).run();
       expect(result.error?.message).toBeUndefined();
       expect(result.status, result.stdout || result.stderr).not.toBe(0);
       expect(result.stderr).toContain('Bundled Hypervibe MCP smoke failed:');
+      if (fault === 'wrong-google-registration') expect(result.stderr).not.toContain('mismatched-registration');
       // A refusal is a short sentence (after at most 8 KB of the server's own output). A comparison that fails by writing out
       // everything it compared takes Node many seconds to put together, which is what timed this case out on busy runners.
       expect(result.stderr.length).toBeLessThan(16_384);
