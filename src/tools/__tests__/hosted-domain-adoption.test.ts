@@ -106,6 +106,45 @@ async function fixture() {
   return { ctx, project, commands, current, observed, adapter, records, plan, apply, enginePlan, engineApply, state, action: (next: string) => { action = next; } };
 }
 
+it('imports a paused source’s verified CNAME while its Worker keeps forwarding to the existing destination', async () => {
+  const f = await fixture();
+  const maintenance = { enabled: true, mode: 'application', page: 'off' };
+  const forwarding = { environment: 'next', service: 'web' };
+  const saved = await f.commands.execute('hv_spec', { project: f.project.name, spec: { environments: {
+    next: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+    staging: { domainTarget: forwarding, maintenance },
+  } } });
+  expect(saved).toMatchObject({ ok: true });
+  f.ctx.repos.environments.updatePlatformBindings(f.current().id, {
+    domainDns: { name: hostname, providerDomainId: 'source-claim', serviceName: 'web', serviceId: 'source-web', environmentId: 'source-env',
+      zoneId, proxied: true, records: [{ type: 'CNAME', name: hostname, target, id: recordId }] },
+    maintenance: { state: 'active', mode: 'application', edge: { hostname, origin: 'https://existing-target.example.net' } },
+  });
+  const persisted = structuredClone(f.current().platformBindings.maintenance);
+  const original = structuredClone(f.records);
+  const status = () => f.commands.execute('hv_status', { project: f.project.name, env: 'staging', scope: 'domain-adoption' });
+  expect(await status()).toMatchObject({ ok: true, data: { hostname, status: 'missing' } });
+  expect(f.enginePlan).not.toHaveBeenCalled();
+  const plan = await f.plan();
+  expect(plan).toMatchObject({ ok: true, data: { scope: 'dns-engine', actions: [{ type: 'update', requiresConfirm: true }] } });
+  const review = plan.data as { planId: string; confirmActions: string[] };
+  expect(await f.apply(review.planId, review.confirmActions)).toMatchObject({ ok: true, data: { applied: true } });
+  expect(await f.plan()).toMatchObject({ ok: true, data: { actions: [] } });
+  expect(await status()).toMatchObject({ ok: true, data: { hostname, status: 'verified' } });
+  expect(f.current().platformBindings.maintenance).toEqual(persisted);
+  expect(new SpecStore().get(f.project)!.spec.environments.staging).toMatchObject({ maintenance, domainTarget: forwarding });
+  expect(f.records).toEqual(original);
+  expect(f.engineApply).toHaveBeenCalledOnce();
+  for (const effect of [f.adapter.deploy, f.adapter.attachCustomDomain, f.adapter.detachCustomDomain]) expect(effect).not.toHaveBeenCalled();
+  const [address] = f.state.keys();
+  f.state.set(address!, 'f'.repeat(32));
+  expect(await status()).toMatchObject({ ok: true, data: { status: 'unknown' } });
+  f.state.set(address!, recordId);
+  f.records[0]!.values = ['different.up.railway.app'];
+  expect(await status()).toMatchObject({ ok: true, data: { status: 'unknown' } });
+  expect(await f.plan()).toMatchObject({ ok: false });
+});
+
 it('adopts the verified source and its unchanged apex CNAME through isolated public plans while CI is pending', async () => {
   const f = await fixture();
   const initialRecords = structuredClone(f.records);

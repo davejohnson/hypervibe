@@ -85,6 +85,9 @@ describe('cloud component changes in the plan review', () => {
       expect(report.type).toBe('update');
       expect(cloudChangeEffects(report)).toEqual(['Bring the PostgreSQL server under Hypervibe management.']);
     }
+    const updated = reportActions(databasePlan, 'gcp', [{ address: 'google_sql_database_instance.db', actions: ['update'],
+      before: { deletion_protection: false }, after: { deletion_protection: true }, importing: { id: 'synthetic-existing-server' } }]);
+    for (const report of updated) expect(cloudChangeEffects(report)).toEqual(['Bring the PostgreSQL server under Hypervibe management and update its settings.']);
   });
 
   it('reports the firewall change and accounts for a database component without a plain label', () => {
