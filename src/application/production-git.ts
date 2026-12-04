@@ -51,7 +51,9 @@ export async function readPublishedSetup(root: string) {
 }
 
 export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
-  { published, localReleaseExport }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean } = {}): Promise<ProductionSource> {
+  { published, localReleaseExport, ownWrites }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean;
+    /** Files this command, or the command that started it, wrote itself after the checkout was found published and clean. Workflows are never among them. */
+    ownWrites?: (admitted: { repository: string; commit: string }) => { bindings?: boolean; spec?: boolean } } = {}): Promise<ProductionSource> {
   const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
   const repository = repositoryIdentity(detectGitRemoteUrl(root));
   if (!repository || !defaultCommit || !defaultBranch || spec?.project !== project || !spec.environments[environment]) {
@@ -77,7 +79,9 @@ export async function verifyProductionCheckout(root: string, project: string, en
     throw new HvError('VALIDATION', 'Production changed since this plan was reviewed. Preview it again before applying.');
   }
   const changes = await git(root, ['status', '--porcelain', '--untracked-files=all', '--', '.hypervibe/spec.json', '.hypervibe/bindings.json', '.github/workflows']);
-  if (!changes.ok || changes.out && !(changes.out === 'M .hypervibe/bindings.json' && localReleaseExport?.(commit))) {
+  const own = changes.ok && changes.out ? ownWrites?.({ repository, commit }) : undefined;
+  const written = (line: string) => (own?.bindings && line.trim() === 'M .hypervibe/bindings.json') || (own?.spec && line.trim() === 'M .hypervibe/spec.json');
+  if (!changes.ok || changes.out && !(changes.out === 'M .hypervibe/bindings.json' && localReleaseExport?.(commit)) && !changes.out.split('\n').every(written)) {
     throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.`);
   }
   return { repository, environment, branch, commit };

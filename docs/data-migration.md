@@ -48,6 +48,19 @@ staging promotion still applies. The guided copy covers PostgreSQL and applicati
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
 
+### Publishing the move's records
+
+A move run from the app's checkout writes its progress to
+`.hypervibe/bindings.json`, and a cutover writes the pause of the environment
+being moved to `.hypervibe/spec.json`. `hv_migrate` continues with those two
+unpublished changes and with no others: any other edit to the setup, and any
+change to a workflow, must be merged first, as for every production change.
+The steps a cutover runs itself (pausing the source, sending visitors to the
+target) are not stopped by what the cutover has just written. Other commands
+still ask for the files to be published. Commit and merge them when the move
+is done or at any convenient pause; teammates do not see the move's progress
+until then.
+
 ### Into a database on the app's shared database server
 
 The Google Cloud environment's database may be one of several on the app's
