@@ -132,7 +132,10 @@ function originalMissing(target: ProjectStateSetup, sources: Review['sources'], 
   if (binding) return binding.partitions.some(p => p.transfer && ![...sources, ...inherited].some(s => samePartition(s, p)));
   const core = target.partitions[0]!;
   const local = target.environment.platformBindings;
-  return Boolean((local.engine as { kind?: string } | undefined)?.kind || Object.keys((local.services ?? {}) as object).length
+  // A migration records the settings it will copy before anything is created. That alone is not infrastructure.
+  const engine = (local.engine ?? {}) as Record<string, unknown>;
+  const created = Boolean(engine.kind) && Object.keys(engine).some(key => key !== 'kind' && key !== 'pendingImportedSecrets');
+  return Boolean(created || Object.keys((local.services ?? {}) as object).length
     || local.aws || local.azure)
     && !sources.some(s => s.partition === core.partition && s.environmentId === core.environmentId);
 }

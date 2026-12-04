@@ -124,3 +124,24 @@ it.each([
   expect(environment.platformBindings.projectState).toMatchObject({stage:'active', partitions:[
     {environmentId: second, lineage: moved}, {environmentId: shared.environmentId, lineage}]});
 });
+
+it.each([
+  { name: 'a new migration target that has only settings waiting to be copied', engine: { kind: 'opentofu', pendingImportedSecrets: ['SESSION_SECRET'] }, missing: false },
+  { name: 'an environment whose recorded database shows infrastructure exists', engine: { kind: 'opentofu', database: { instanceName: 'app-db' } }, missing: true },
+])('treats $name as missing its original state: $missing', async ({ engine, missing }) => {
+  vi.stubEnv('HYPERVIBE_DATA_DIR', mkdtempSync(path.join(tmpdir(), 'hv-new-target-')));
+  const state = { provider: 'azure', projectId: '11111111-1111-4111-8111-111111111111', environmentId: '33333333-3333-4333-8333-333333333333', partition: 'environment' } as const;
+  const environment = { id: state.environmentId, projectId: state.projectId, platformBindings: { engine } };
+  const address = 'azurerm_key_vault.state';
+  const setup = { environment, label: 'new-target', partitions: [state], backend: { provider: 'azure' }, configuration: { files: {}, resources: { [address]: {} } },
+    auth: { env: {}, redact: [] }, administrator: async () => ({ env: {}, redact: [] }), available: async () => 'absent' } as unknown as ProjectStateSetup;
+  const ctx = { repos: { environments: { findByProjectAndName: () => environment, findByProjectId: () => [environment] } } };
+  const params = { project: { id: state.projectId, gitRemoteUrl: 'https://github.com/example/new-target' }, environmentName: 'staging-gcp',
+    specRevision: 1, spec: { environments: { 'staging-gcp': { hosting: { managementState: 'project' } } } } };
+  vi.spyOn(engines, 'openTofuEngine').mockResolvedValue({ plan: async () => ({ ok: true, blockers: [],
+    actions: [{ id: 'project-state:setup', type: 'create', metadata: { engineSegment: { addresses: [address], id: 'opentofu:fixture', engine: 'opentofu', planDigest: 'fixture' } } }] }) } as never);
+  vi.spyOn(engines, 'recordEnginePlan').mockImplementation(input => ({ actions: input.actions } as never));
+  const result = await planProjectManagement(ctx as never, params as never, async () => setup) as { blocked?: string[]; actions?: unknown[] };
+  if (missing) expect(result.blocked?.[0]).toContain('original engine state for this existing environment is missing');
+  else expect(result).toHaveProperty('actions');
+});
