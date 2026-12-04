@@ -917,7 +917,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (invalidSpec) return invalidSpec;
     const outcome = await applyDnsPlan(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions ?? [] });
-    if (outcome.kind === 'blocked') return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] };
+    if (outcome.kind === 'blocked') return { kind: 'blocked', reviewPlanId: outcome.reviewPlanId,
+      applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] };
     const unpublished = movedDnsSource ? await publishMovedDomainRecord(ctx, { project, spec, environmentName: movedDnsSource }) : undefined;
     return { ...outcome, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }

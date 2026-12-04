@@ -903,9 +903,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if ('blocked' in plan) return commandError('VALIDATION', 'The test inbox cannot proceed.', { details: { blocked: plan.blocked } });
         return commandSuccess({ ...('planRunId' in plan && plan.planRunId && { planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId) }),
           scope, state: plan.state, environment: plan.environmentName, confirmActions: plan.confirmActions,
+          ...('routeProvenance' in plan && { routeProvenance: plan.routeProvenance }),
           actions: plan.actions.map(({ metadata: _metadata, ...action }) => action) }, {
           hint: plan.state === 'configured' ? 'Routing is configured. Send and retrieve a synthetic message through the receiving application to check delivery.'
             : plan.state === 'dns_propagation' ? 'The native MX is present. Check this plan again after public DNS propagates.'
+            : 'routeProvenance' in plan && plan.routeProvenance === 'externally_observed' ? 'Open the saved MX review. After browser approval, use hv_apply with useBrowserApproval=true, then run the test inbox plan again.'
             : 'Review this exact step, apply it, then run the test inbox plan again.', next: plan.confirmActions.length ? ['hv_apply'] : [] });
       }
       if (scope === 'domain-handoff') {
@@ -1829,9 +1831,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
 
       const { result, envName } = outcome;
-      const appliedScope = asRecord(ctx.repos.runs.findById(planId)?.plan)?.scope;
+      const appliedPlan = asRecord(ctx.repos.runs.findById(planId)?.plan);
+      const appliedScope = appliedPlan?.scope;
+      const inboxSource = asRecord(asRecord(appliedPlan?.dns)?.source);
       const credentialPlan = appliedScope === 'credentials';
-      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"' : 'hv_plan';
+      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"'
+        : appliedScope === 'test-inbound-email' || inboxSource?.kind === 'test-inbound-email' ? 'hv_plan scope="test-inbound-email"' : 'hv_plan';
       const secretOnly = appliedScope === 'secrets' || credentialPlan;
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
       const pending = result.receipts.filter((r) => r.status === 'pending');
@@ -1870,7 +1875,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(result.error ? { error: result.error } : {}),
         },
         {
-          hint: credentialPlan && !result.success
+          hint: inboxSource?.kind === 'test-inbound-email' && inboxSource.routeProvenance === 'externally_observed'
+            ? `Run ${reviewAgain} on ${envName} to check the SendGrid route and mail DNS.`
+            : credentialPlan && !result.success
             ? `Inspect these credential receipts and resume the same hv_apply planId="${planId}". Retain the frozen replacement; uncertain writes require the explicit retry confirmation identified in the receipt.`
             : skipped.length > 0
             ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`
