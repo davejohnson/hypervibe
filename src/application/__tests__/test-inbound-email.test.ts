@@ -181,7 +181,7 @@ function fixture() {
     setResponse: (value: number) => { response = value; }, blockEnginePlan: (value: string) => { planningBlocker = value; }, loseDnsReceipt: () => { loseDnsReceipt = true; }, dnsNotStarted: () => { dnsDidNotStart = true; },
     loseEngineState: () => { saved = false; },
     changeMxId: () => { records[0]!.id = 'd'.repeat(32); }, unknown: () => { exactFails = true; }, unverifyParent: () => { parentVerified = false; },
-    conflict: (name: string, type: string) => { conflict = [{ id: 'foreign', name, type, content: 'other.example.net' }]; }, propagate: () => { publicMx = true; } };
+    conflict: (name: string, type: string, content = 'other.example.net') => { conflict = [{ id: 'foreign', name, type, content }]; }, propagate: () => { publicMx = true; } };
 }
 
 describe('create-only disposable inbox', () => {
@@ -573,6 +573,15 @@ describe('retirement of an externally managed replaced disposable receiver', () 
     const results = await Promise.all([applyTestInboundRetirement(f.ctx, first), applyTestInboundRetirement(f.ctx, second)]);
     expect(results.filter(r => r.success)).toHaveLength(1);
     expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toHaveLength(1);
+  });
+  it('preserves mail for another hostname that aliases the test receiver', async () => {
+    const f = await replacementFixture();
+    const plan = await f.reviewRetirement();
+    f.conflict('billing.staging.example.com', 'CNAME', hostname.toUpperCase() + '.');
+    const previousApplies = f.tofu.apply.mock.calls.length;
+    expect(await applyDnsPlan(f.ctx, plan)).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(f.tofu.apply).toHaveBeenCalledTimes(previousApplies);
+    expect(await planTestInboundRetirement(f.ctx, f.p, f.delivery)).toMatchObject({ blocked: [expect.stringContaining('points to it')] });
   });
   it('refuses permanent deletion if the old callback changed even after public mail stopped', async () => {
     const f = await replacementFixture();

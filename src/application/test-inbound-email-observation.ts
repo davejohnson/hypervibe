@@ -137,5 +137,6 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     }
   }
   return { intent, dns, targetSpec: targetSpec!, target, review, adapter, receipt, published, publicReady, ownedMx, mxId, recordsAt, query,
-    hasDnsChildren: (hostname: string) => records.some(record => publicName(record.name).endsWith('.' + hostname)) };
+    hasDependentDnsRecords: (hostname: string) => records.some(record => publicName(record.name).endsWith('.' + hostname)
+      || record.type === 'CNAME' && publicName(record.content) === hostname) };
 }

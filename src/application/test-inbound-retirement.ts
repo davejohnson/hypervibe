@@ -65,7 +65,7 @@ async function observe(ctx: CommandContext, p: TestInboundParams, delivery: Deli
   if (route ? route.url !== old.callback || route.spam_check !== true || route.send_raw !== false : journal?.stage !== 'delete-submitted') {
     return stopInbound('The old test route is absent or its native callback or parsing settings changed. Preserve the existing settings.');
   }
-  if (replacement.hasDnsChildren(old.hostname)) return stopInbound('The old mail hostname has DNS descendants and is not an isolated test hostname.');
+  if (replacement.hasDependentDnsRecords(old.hostname)) return stopInbound('Another DNS name is below the old test hostname or points to it. Keep the receiver until those names have moved.');
   const exact = replacement.recordsAt(old.hostname);
   const owned = readDnsOwnedRecords(ctx, source, TEST_INBOUND_OWNER);
   const saved = owned[0] ?? journal?.review;
