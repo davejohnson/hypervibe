@@ -1,3 +1,4 @@
+import { withProductionCheckout } from './production-checkout.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
@@ -1289,6 +1290,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       engine: { planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region, hostRestoreRehearsal: review },
     });
   }
+  const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>) => {
+    const save = () => recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName,
+      specRevision: params.specRevision, actions, warnings, ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
+      engine: { ...engine, ...(host && { databaseHost: host.receipt }) } });
+    // Use the same host that this plan locks, including a recorded host during removal.
+    // Independent stages such as DNS save their own plans without the host lock.
+    return host ? withProductionCheckout(ctx, 'hv_plan', { project: project.id, env: environmentName }, save, [host.receipt.identity.name]) : save();
+  };
   if (host) {
     if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
       return { blocked: ['The consumer already owns a Cloud SQL database, or its state could not be verified. Choose a fresh environment to use the existing host.'] };
@@ -1303,14 +1312,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (step || forget) {
       const action = step ?? forget!;
       action.metadata = { ...action.metadata, gcpProjectId: context.gcpProjectId };
-      return recordEnginePlan({
-        projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
-        lockEnvironmentIds: [host.receipt.identity.id], actions: [action], warnings: ['Run hv_plan again after this step to continue the database attachment or removal.'],
-        engine: {
-          planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-          ...(options.teardown && { teardown: true }), databaseHost: host.receipt,
-          ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
-        }
+      return recordPlan([action], ['Run hv_plan again after this step to continue the database attachment or removal.'], {
+        planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+        ...(options.teardown && { teardown: true }),
+        ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
       });
     }
   }
@@ -1923,24 +1928,21 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const observedGenerations = await serviceGenerations(token, context, environmentName);
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };
-  return withDomainReadiness(recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
-    ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
-    engine: {
-      ...(host && { databaseHost: host.receipt }),
-      planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-      ...(options.teardown ? { teardown: true } : {}),
-      ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
-      ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
-      ...(scopeWorkloads ? { scopeWorkloads } : {}),
-      ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
-      ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
-      ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
-      observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
-      ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
-      ...(imageRepository ? { imageRepository } : {}),
-      ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
-      domainClaims, cancelledDomainProofs,
-    } }), customDomains, primary);
+  return withDomainReadiness(await recordPlan(actions, warnings, {
+    planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+    ...(options.teardown ? { teardown: true } : {}),
+    ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
+    ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
+    ...(scopeWorkloads ? { scopeWorkloads } : {}),
+    ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
+    ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
+    ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
+    observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
+    ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
+    ...(imageRepository ? { imageRepository } : {}),
+    ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
+    domainClaims, cancelledDomainProofs,
+  }), customDomains, primary);
 }
 
 /** Plan action that changes a workload's identity or secret references. */
