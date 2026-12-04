@@ -267,6 +267,18 @@ the app and the ordinary target infrastructure plan for repairs. Verify a
 healthy public response before retiring the source. An unknown attachment or
 changed service identity keeps the transfer pending.
 
+After the move, `hv_status` names the Cloudflare Worker that forwards the
+hostname to the target. It is in use even though its name starts with
+`hv-maintenance-`; never delete it in Cloudflare. To stop forwarding, for
+example before tearing the target down, remove the target's `edgeDomain` with
+`hv_spec` and review `hv_plan scope="domain-handoff"` on the target. Apply the
+step and run the same plan again: the first step removes the DNS record
+Hypervibe manages (the address stops working until the user points it
+elsewhere), the second removes the Worker and route. Tell the user this before
+they confirm. Other plans and teardown stay blocked until both are applied. If
+a step stops because Cloudflare cannot be read or the route changed, nothing
+was removed; fix access and plan again. This path is tested with fakes only.
+
 To show the maintenance page again, change `page` to `"active"` while keeping
 application maintenance enabled and the target declared, then plan and apply.
 This restores the 503 response on the same route without restarting the source

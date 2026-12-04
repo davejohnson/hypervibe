@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
 import { createCommandContext } from '../context.js';
@@ -90,6 +91,23 @@ describe('shared engine plan recording', () => {
     const saved = createCommandContext().repos.runs.findById(result.planRunId)!;
     expect(saved.plan).toMatchObject({ reviewConfirmActions: result.confirmActions });
     expect(readFileSync(runPlanReportPath(saved.id), 'utf8')).toContain('data-badge="confirm"');
+  });
+
+  it('exports the site from the reviewed revision for a plan without DNS changes, including on regeneration', () => {
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'Example' });
+    const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    const specs = new ProjectSpecRepository();
+    const spec = (domain: string) => ({ environments: { staging: { hosting: { provider: 'aws' }, domain } } });
+    specs.insert(project.id, 1, spec('staging.example.com'));
+    const result = recordEnginePlan({ projectId: project.id, environmentId: environment.id, environmentName: environment.name,
+      specRevision: 1, actions, warnings: [], engine: { aws: { accountId: '111122223333' } } });
+    const link = 'href="https://staging.example.com"';
+    expect(readFileSync(runPlanReportPath(result.planRunId), 'utf8')).toContain(link);
+    specs.insert(project.id, 2, spec('replacement.example.com'));
+    const regenerated = readFileSync(ctx.repos.runs.planReport(result.planRunId, true)!.htmlPath, 'utf8');
+    expect(regenerated).toContain(link);
+    expect(regenerated).not.toContain('replacement.example.com');
   });
 
   it.each([

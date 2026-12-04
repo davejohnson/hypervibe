@@ -270,6 +270,16 @@ describe('GcpBootstrapClient', () => {
     }
   });
 
+  it('requests conditional service account policies with Google’s REST query option and an empty POST', async () => {
+    const fetchPolicy: typeof fetch = async (url, init) => {
+      expect(new URL(String(url)).searchParams.get('options.requestedPolicyVersion')).toBe('3');
+      expect(init?.method).toBe('POST');
+      expect(init?.body).toBeUndefined();
+      return Response.json({ etag: 'fixture' });
+    };
+    await expect(client(fetchPolicy).getServiceAccountIamPolicy(PROJECT_ID, '109876543210987654321')).resolves.toMatchObject({ etag: 'fixture' });
+  });
+
   it('rejects uncertain service-account policy state before mutation', async () => {
     const uniqueId = '109876543210987654321';
     const missingEtag = client(vi.fn(async () => Response.json({

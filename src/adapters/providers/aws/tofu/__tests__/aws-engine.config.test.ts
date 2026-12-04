@@ -168,7 +168,10 @@ describe('AWS tasks', () => {
     expect(JSON.stringify(definition)).toContain('"Database":"app_demo"');
     expect(JSON.stringify(definition)).toContain('cluster:hv-app-shared-postgres');
     const policy = JSON.parse((config.files['base.tf.json'] as { resource: { aws_iam_role_policy: { runtime: { policy: string } } } }).resource.aws_iam_role_policy.runtime.policy);
-    expect(policy.Statement.find((statement: { Sid: string }) => statement.Sid === 'WakerCount').Resource).toBe('arn:aws:rds:us-west-2:111122223333:cluster:hv-app-shared-postgres');
+    expect(policy.Statement.find((statement: { Action: string[] | string }) => statement.Action.includes('rds-data:ExecuteStatement')).Resource).toEqual([
+      'arn:aws:rds:us-west-2:111122223333:cluster:hv-app-shared-postgres', 'arn:aws:ecs:us-west-2:111122223333:service/hv-app-aws/*',
+      'arn:aws:scheduler:us-west-2:111122223333:schedule/default/hv-app-aws-*', 'arn:aws:iam::111122223333:role/hypervibe/app/hv-app-aws-runtime',
+    ]);
     expect(definition.States.Route.Default).toBe('Running');
     expect(definition.States.Route.Choices[0]).toMatchObject({ Next: 'Count' });
     expect(definition.States.IsRunning).toMatchObject({ Choices: [{ Next: 'Count' }], Default: 'HasGroups' });
@@ -192,10 +195,19 @@ describe('AWS tasks', () => {
     const container = JSON.parse(String(tasks.aws_ecs_task_definition!.worker!.container_definitions))[0];
     expect(container.secrets).toEqual([{ name: 'JWT_SECRET', valueFrom: 'arn:aws:ssm:us-west-2:111122223333:parameter/hypervibe/env1/JWT_SECRET' }]);
     const runtime = (config.files['base.tf.json'] as { resource: { aws_iam_role_policy: { runtime: { policy: string } } } }).resource.aws_iam_role_policy.runtime.policy;
-    for (const sid of ['WakerCount', 'WakerScale', 'WakerTimer', 'WakerWebRequests', 'StartWakers', 'PassSelf', 'RunTasks']) expect(runtime).toContain(sid);
+    for (const action of ['rds-data:ExecuteStatement', 'ecs:UpdateService', 'ecs:DescribeServices', 'scheduler:UpdateSchedule',
+      'cloudwatch:GetMetricData', 'states:StartExecution', 'iam:PassRole', 'ecs:RunTask']) expect(runtime).toContain(action);
   });
 });
 
+
+it('refuses to group worker permissions with an unverified database ARN', () => {
+  for (const clusterArn of ['*', 'arn:aws:iam::111122223333:role/other', 'arn:aws:rds:us-west-2:111122223333:cluster:*']) {
+    expect(() => buildAwsConfiguration({ ...base, database: { clusterArn, name: 'app' },
+      workers: [{ logicalName: 'worker', resourceName: 'hv-app-aws-worker', initialImageUri: 'x', pendingWorkQuery: 'SELECT 1' }],
+    })).toThrow(/cluster ARN/i);
+  }
+});
 
 describe('private package build token boundary', () => {
   it('mounts only the package token in CodeBuild and scopes its read permission', () => {
