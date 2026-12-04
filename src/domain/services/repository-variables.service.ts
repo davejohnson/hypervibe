@@ -72,10 +72,11 @@ function loadAdapter(spec: ProjectSpec): RepositoryConfigurationPort {
   if (!registration?.repositoryConfiguration || !registration.compatibleCodeProviders.includes(selection.code.provider)) {
     throw new Error('The selected CI provider does not support repository configuration variables.');
   }
-  const connection = new ConnectionRepository().findBestVerifiedMatch(registration.connectionProvider, selection.code.scope);
+  const connections = new ConnectionRepository();
+  const connection = connections.findBestVerifiedMatch(registration.connectionProvider, selection.code.scope);
   if (!connection) throw new Error('Repository variables require a verified connection for the exact repository scope.');
   try {
-    return registration.repositoryConfiguration(getSecretStore().decryptObject<unknown>(connection.credentialsEncrypted));
+    return registration.repositoryConfiguration(getSecretStore().decryptObject<unknown>(connection.credentialsEncrypted), connections.onCredentialRejected(connection));
   } catch {
     throw new Error('The repository configuration connection could not be loaded.');
   }

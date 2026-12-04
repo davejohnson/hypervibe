@@ -59,7 +59,8 @@ function fixture() {
   let condition: 'owned' | 'foreign' | 'unknown' | 'malformed' | 'missing' | 'public' = 'owned';
   let access: 'present' | 'partial' | 'unknown' | 'unsupported-version' = 'present';
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-    if (init?.method && init.method !== 'GET' && !url.endsWith(':getIamPolicy')) throw new Error('Provider infrastructure mutation is forbidden in the admission probe.');
+    const policyRead = new URL(url).pathname.endsWith(':getIamPolicy');
+    if (init?.method && init.method !== 'GET' && !(init.method === 'POST' && policyRead)) throw new Error('Provider infrastructure mutation is forbidden in the admission probe.');
     if (url.includes('cloudresourcemanager.googleapis.com/v3/projects/')) return Response.json({ projectId: gcpProjectId, name: 'projects/123456789', state: 'ACTIVE' });
     if (url.includes('serviceusage.googleapis.com/')) {
       const service = url.split('/').at(-1);
@@ -68,7 +69,7 @@ function fixture() {
     }
     if (url.includes('/serviceAccounts/')) {
       const email = decodeURIComponent(url.split('/serviceAccounts/')[1]!.split(':getIamPolicy')[0]!);
-      if (url.endsWith(':getIamPolicy')) return Response.json({ etag: 'test-etag', bindings: [{ role: 'roles/iam.serviceAccountUser', members: [`serviceAccount:${deploy}`] }, { role: 'roles/iam.serviceAccountTokenCreator', members: [`serviceAccount:${deploy}`] }] });
+      if (policyRead) return Response.json({ etag: 'test-etag', bindings: [{ role: 'roles/iam.serviceAccountUser', members: [`serviceAccount:${deploy}`] }, { role: 'roles/iam.serviceAccountTokenCreator', members: [`serviceAccount:${deploy}`] }] });
       return Response.json({ name: `projects/${gcpProjectId}/serviceAccounts/${email}`, projectId: gcpProjectId, email, uniqueId: email === runtime ? '123456789012345678902' : '123456789012345678901', disabled: false });
     }
     // Both resources hold content, so adoption depends on release evidence, not on being empty.
@@ -84,7 +85,7 @@ function fixture() {
       if (condition === 'unknown') return new Response('{}', { status: 403 });
       return Response.json({ name: condition === 'malformed' ? 'different-bucket' : bucket, projectNumber: '123456789', location: 'US', labels: { 'managed-by': condition === 'foreign' ? 'another-owner' : 'hypervibe' }, iamConfiguration: { uniformBucketLevelAccess: { enabled: true }, publicAccessPrevention: 'enforced' }, lifecycle: { rule: [{ action: { type: 'Delete' }, condition: { age: 14 } }] } });
     }
-    if (url.endsWith(':getIamPolicy')) {
+    if (policyRead) {
       if (condition === 'public') return Response.json({ bindings: [{ role: 'roles/artifactregistry.reader', members: ['allUsers'] }] });
       return Response.json({ etag: 'project-etag', version: 3, bindings: [
         ...profile.requiredRoles.filter(role => !['roles/iam.serviceAccountUser', 'roles/cloudsql.client', 'roles/secretmanager.secretAccessor'].includes(role))

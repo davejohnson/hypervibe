@@ -13,6 +13,7 @@ import { backupAndVerifyPostgres, POSTGRES_BACKUP_FORMAT_VERSION, postgresBackup
 import { createRecoverySet } from '../recovery-set.service.js';
 import { observeManagedRecoverySet, recordRecoveryExecution } from '../recovery-set-health.service.js';
 import { managedBackupTargetHash, type ManagedBackupTarget } from '../managed-backup-target.service.js';
+import { initializeTestPostgres } from '../../../test/postgres-fixture.js';
 
 vi.mock('node:child_process', async importOriginal => ({ ...await importOriginal<typeof import('node:child_process')>() }));
 
@@ -69,7 +70,7 @@ describe('retained PostgreSQL backup and isolated restore (real PostgreSQL)', ()
     process.env.PATH = env.PATH;
     directory = await mkdtemp(join(tmpdir(), 'hvb-source-'));
     await mkdir(join(directory, 'socket'));
-    await execute('initdb', ['-D', join(directory, 'data'), '-U', 'source_admin', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { env });
+    await initializeTestPostgres('initdb', join(directory, 'data'), 'source_admin', env);
     await writeFile(join(directory, 'data', 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${join(directory, 'socket')}'\nunix_socket_permissions = 0700\n`);
     await execute('pg_ctl', ['-D', join(directory, 'data'), '-l', join(directory, 'server.log'), '-w', 'start'], { env });
     sourceStarted = true;

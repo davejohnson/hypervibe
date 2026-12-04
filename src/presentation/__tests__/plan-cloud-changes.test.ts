@@ -8,7 +8,9 @@ import { buildCloudRunConfiguration, secretEngineKey } from '../../adapters/prov
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { actionForReport } from '../../domain/plan/plan-report.js';
 import { describePlanAction } from '../plan-action-copy.js';
-import { cloudChangeEffects } from '../plan-cloud-changes.js';
+import { describeCloudChanges } from '../plan-cloud-changes.js';
+
+const cloudChangeEffects = (action: Parameters<typeof describeCloudChanges>[0]) => describeCloudChanges(action)?.effects ?? [];
 
 const database = dedicatedDatabase({
   projectId: 'sample-project', region: 'us-central1', workerLoginEmail: 'worker@sample-project.iam.gserviceaccount.com',

@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { azureProjectStateNames } from './tofu/azure-state-names.js';
 import { OBSERVER_ARM_READER, OBSERVER_LOG_READER } from './tofu/azure-observer.config.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
+import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { azureCiRoleDefinitions } from './azure-ci-roles.js';
 import { azureDeployToken, inspectAzureCredential, type AzureEngineCredentials, type AzureProjectStateAccess } from './azure-engine.adapter.js';
 import crypto from 'crypto';
@@ -139,7 +140,10 @@ export async function listAzureSubscriptions(session: AzureSignInSession, fetchI
     }
     const listed = ensure(await rest(fetchImpl, token, 'GET', `${ARM}/subscriptions?api-version=2022-12-01`), `Listing subscriptions in directory ${tenantId}`, [200]);
     for (const entry of (listed.body.value ?? []) as Array<{ subscriptionId?: string; displayName?: string; state?: string; tenantId?: string }>) {
-      if (entry.subscriptionId && entry.state === 'Enabled') subscriptions.push({ subscriptionId: entry.subscriptionId, displayName: entry.displayName ?? entry.subscriptionId, tenantId: entry.tenantId ?? tenantId });
+      if (entry.subscriptionId && entry.state === 'Enabled') subscriptions.push({
+        subscriptionId: entry.subscriptionId, tenantId: entry.tenantId ?? tenantId,
+        displayName: redactExactValues(entry.displayName ?? entry.subscriptionId, [token]),
+      });
     }
   }
   return { subscriptions, unreachable };

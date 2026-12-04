@@ -11,6 +11,9 @@ import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.j
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { CLOUD_PREPARE_PROFILES, QUEUE_PREPARE_ADDON } from '../../domain/services/cloud-prepare.js';
+import * as cloudPreparation from '../../domain/services/cloud-prepare.execute.js';
+import { launchEnvironment } from '../launch.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
@@ -69,6 +72,38 @@ function fixture() {
   vi.stubGlobal('fetch', fetch);
   return { ctx, project, environment, spec, configurations, enginePlan, fetch, setState: (value: typeof state) => { state = value; } };
 }
+
+it('guides a queue owner to missing project setup without asking for queue access again', async () => {
+  const { ctx, project, spec, enginePlan } = fixture();
+  spec.environments.staging!.queues = { mail: {} };
+  const profile = CLOUD_PREPARE_PROFILES.cloudrun;
+  const record = { version: profile.version, preparedAt: '2026-01-01', gcpProjectId: 'demo-project',
+    requiredApis: [...QUEUE_PREPARE_ADDON.requiredApis], requiredRoles: [...QUEUE_PREPARE_ADDON.requiredRoles] };
+  const save = (base: boolean) => ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: {
+    ...record, ...(base && { requiredApis: [...profile.requiredApis, ...record.requiredApis],
+      requiredRoles: [...profile.requiredRoles, ...record.requiredRoles], artifactRepositoryRegions: ['us-central1'] }),
+  } } }));
+  const params = { project, spec, specRevision: 1, environmentName: 'staging' };
+  const prepare = vi.spyOn(cloudPreparation, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview' });
+  for (const priorQueueGrant of [false, true]) {
+    if (priorQueueGrant) save(false);
+    const plan = await planInfrastructureEngine(ctx, params);
+    expect(plan).toMatchObject({ blocked: [expect.stringMatching(/project setup.*hv_launch/i)] });
+    expect(JSON.stringify(plan)).not.toContain('queueAccess=');
+    expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'gcp-region' });
+    expect(prepare.mock.lastCall?.[0]).not.toHaveProperty('queueAccess');
+  }
+  save(true);
+  expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'ready' });
+  await planInfrastructureEngine(ctx, params);
+  expect(enginePlan).toHaveBeenCalled();
+  ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: {
+    ...record, requiredApis: profile.requiredApis, requiredRoles: profile.requiredRoles, artifactRepositoryRegions: ['us-central1'],
+  } } }));
+  expect(await planInfrastructureEngine(ctx, params)).toMatchObject({ blocked: [expect.stringContaining('queueAccess="lifecycle"')] });
+  expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'queues' });
+  expect(prepare.mock.lastCall?.[0]).toMatchObject({ queueAccess: 'lifecycle', confirm: false });
+});
 
 it('uses the owned native Google secret version when comparing a private runtime value', async () => {
   const f = fixture();

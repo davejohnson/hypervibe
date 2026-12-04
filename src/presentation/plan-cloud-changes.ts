@@ -75,7 +75,15 @@ const adopt = 'adopt the explicitly selected existing';
 const verbs = { create: 'Create', update: 'Update', delete: 'Remove', replace: 'Replace' } as const;
 type Operation = keyof typeof verbs | typeof adopt;
 
-function componentEffect(address: string, subject: string, operation: Operation): string {
+function componentEffect(address: string, subject: string, operation: Operation, action: PlanReportAction): string {
+  if (operation === 'delete' && action.type === 'destroy') {
+    if (address.startsWith('aws_ecs_express_gateway_service.')) {
+      return `Visitors will no longer be able to reach “${action.name}” at its web address.`;
+    }
+    if (address.startsWith('google_cloud_run_v2_service.') || address.startsWith('azurerm_container_app.') || address.startsWith('aws_ecs_service.')) {
+      return `The “${action.name}” service will stop running. Any requests still sent to it will fail.`;
+    }
+  }
   if (operation === adopt) return 'Bring ' + subject + ' under Hypervibe management.';
   // Older declarations used the same login address with a different deletion policy.
   // Neither the report nor the command includes the policy for the login or the app database.
@@ -91,37 +99,41 @@ function componentEffect(address: string, subject: string, operation: Operation)
 
 /** The command keeps the engine's generated operation list when it omits execution metadata.
  * Accept its exact grammar and agreement with any saved addresses. Only fixed labels reach the reader. */
-export function cloudChangeEffects(action: PlanReportAction): string[] {
+export function describeCloudChanges(action: PlanReportAction): { effects: string[]; title?: string } | undefined {
   const prefix = 'OpenTofu will ';
   const reason = action.reason;
-  if (!action.verified || !reason?.startsWith(prefix) || !reason.endsWith('.') || reason.length > 8192) return [];
+  if (!action.verified || !reason?.startsWith(prefix) || !reason.endsWith('.') || reason.length > 8192) return;
   const subjects = subjectsFor(action);
-  if (!subjects) return [];
+  if (!subjects) return;
 
   const clauses = reason.slice(prefix.length, -1).split(', ');
-  if (action.addresses.length && action.addresses.length !== clauses.length) return [];
+  if (action.addresses.length && action.addresses.length !== clauses.length) return;
   const addresses = new Set<string>();
   const operations = new Set<Operation>();
   const effects: string[] = [];
+  let deletesWebService = false;
   for (const [index, clause] of clauses.entries()) {
     const match = /^(create|update|delete|replace|adopt the explicitly selected existing) ([a-z][a-z0-9_]*\.[a-z_][a-z0-9_]*)( and update its settings)?$/.exec(clause);
-    if (!match || (match[3] && match[1] !== adopt)) return [];
+    if (!match || (match[3] && match[1] !== adopt)) return;
     const operation = match[1] as Operation;
     const address = match[2];
-    if (addresses.has(address) || (action.addresses.length && action.addresses[index] !== address)) return [];
+    if (addresses.has(address) || (action.addresses.length && action.addresses[index] !== address)) return;
     addresses.add(address);
     operations.add(operation);
-    if (Object.hasOwn(subjects, address)) effects.push(match[3]
-      ? 'Bring ' + subjects[address] + ' under Hypervibe management and update its settings.'
-      : componentEffect(address, subjects[address], operation));
+    if (Object.hasOwn(subjects, address)) {
+      effects.push(match[3]
+        ? 'Bring ' + subjects[address] + ' under Hypervibe management and update its settings.'
+        : componentEffect(address, subjects[address], operation, action));
+      if (operation === 'delete' && address.startsWith('aws_ecs_express_gateway_service.')) deletesWebService = true;
+    }
   }
 
   // translateEnginePlan ranks the whole group. A delete plus a create is a replacement
   // even when the two operations refer to different components.
   const groupType = operations.has('delete') ? (operations.has('create') ? 'replace' : 'destroy')
     : operations.has('replace') ? 'replace' : operations.has('create') ? 'create' : 'update';
-  if (action.type !== groupType || !effects.length) return [];
+  if (action.type !== groupType || !effects.length) return;
   const remaining = clauses.length - effects.length;
   if (remaining) effects.push(remaining === 1 ? 'This step includes one other cloud change.' : 'This step includes ' + remaining + ' other cloud changes.');
-  return effects;
+  return { effects, ...(action.type === 'destroy' && deletesWebService && { title: `Delete the “${action.name}” web service` }) };
 }
