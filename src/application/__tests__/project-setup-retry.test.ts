@@ -212,3 +212,31 @@ it('tells the owner to review a new plan when a saved setup plan is retried afte
   expect(apply).not.toHaveBeenCalled();
   expect(outcome.diagnostics?.[0]).toMatch(/already exists.*new plan/i);
 });
+
+it('accepts a store whose only reported difference is its own last-updated time, and refuses any other difference', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hv-store-timestamp-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', dir);
+  const state = { provider: 'gcp', projectId: '11111111-1111-4111-8111-111111111111', environmentId: '44444444-4444-4444-8444-444444444444', partition: 'environment' } as const;
+  const environment = { id: state.environmentId, projectId: state.projectId, platformBindings: {} };
+  const label = 'timestamp-store';
+  const stored = engineStatePaths({ ...state, environmentId: 'project-store-' + canonicalJsonSha256(['gcp', label, 'store']).slice(0, 20), partition: 'project-shared' });
+  mkdirSync(stored.root, { recursive: true });
+  writeFileSync(stored.statePath, 'existing setup state');
+  const bucket = 'google_storage_bucket.state';
+  const setup = { environment, label, partitions: [state], backend: { provider: 'gcp' }, configuration: { files: {}, resources: { [bucket]: {} } },
+    auth: { env: {}, redact: [] }, administrator: async () => ({ env: {}, redact: [] }), available: async () => 'unknown' } as unknown as ProjectStateSetup;
+  const ctx = { repos: { environments: { findByProjectAndName: () => environment, findByProjectId: () => [environment] } } };
+  const params = { project: { id: state.projectId, gitRemoteUrl: 'https://github.com/example/timestamp' }, environmentName: 'staging',
+    specRevision: 1, spec: { environments: { staging: { hosting: { managementState: 'project' } } } } };
+  const before = { name: 'records', updated: '2026-12-04T03:15:00Z', labels: {} };
+  const document = { resource_drift: [{ address: bucket, change: { actions: ['update'], before, after: { ...before, updated: '2026-12-04T03:16:00Z' } as Record<string, unknown> } }],
+    resource_changes: [{ address: bucket, mode: 'managed', change: { actions: ['no-op'] } }] };
+  vi.spyOn(engines, 'openTofuEngine').mockResolvedValue({ plan: async (request: { verifyPlannedChanges: (raw: unknown) => boolean }) =>
+    request.verifyPlannedChanges(document) ? { ok: true, blockers: [], actions: [] } : { ok: false, error: 'native setup graph rejected' } } as never);
+  vi.spyOn(engines, 'recordEnginePlan').mockImplementation(input => ({ actions: input.actions } as never));
+  const plan = () => planProjectManagement(ctx as never, params as never, async () => setup);
+  expect(await plan()).toHaveProperty('actions');
+  document.resource_drift[0]!.change.after.labels = { changed: 'by-hand' };
+  expect(await plan()).toEqual({ blocked: ['native setup graph rejected'] });
+  rmSync(dir, { force: true, recursive: true });
+});

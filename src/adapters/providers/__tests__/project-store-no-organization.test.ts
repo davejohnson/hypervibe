@@ -69,3 +69,14 @@ it('verifies the partly created store for a project without an organization and 
   expect(projectStoreSchema.safeParse({ ...google, denyPolicy: 'absent' }).success).toBe(false);
   expect(projectStoreSchema.parse(google)).toEqual(google);
 });
+
+it('accepts the key ring tag as Google records it, under the project number, and refuses another project', () => {
+  const recorded = (projectNumber: string) => {
+    const state = savedState(alone);
+    const row = state.values.root_module.resources.find(resource => resource.address === 'google_tags_location_tag_binding.ring')!;
+    row.values.parent = `//cloudkms.googleapis.com/projects/${projectNumber}/locations/${alone.region}/keyRings/${bucket}`;
+    return state;
+  };
+  expect(googleProjectStoreFromState(alone, recorded(number), email, number)).toEqual(alone);
+  expect(() => googleProjectStoreFromState(alone, recorded('999999'), email, number)).toThrow(/verified/);
+});
