@@ -432,6 +432,8 @@ Hypervibe says this computer's record differs from the shared copy, ask the
 user which to keep and pass their answer as `sharedRecord` on
 `hv_plan scope="domain-handoff"`; never choose for them.
 
+After a hostname serves HTTPS directly from Google, `hv_plan scope="domain-handoff" retireForwarder=true` reviews removal of its unused Cloudflare Worker script. Use this when the user requests cleanup. Hypervibe verifies the script, its callers and routes before deletion.
+
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.
 Sender, domain and webhook writes remain live-unverified.

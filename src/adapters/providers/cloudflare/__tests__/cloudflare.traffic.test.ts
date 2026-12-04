@@ -118,6 +118,47 @@ describe('Cloudflare retained maintenance route traffic handoff', () => {
     expect(f.routes).toHaveLength(outcome === 'refused' ? 1 : 0);
   });
 
+  it.each(['removed','unknown','changed','another-route','custom-domain','binding','schedule','workers-dev','in-use','partial-routes','partial-subdomain','referenced','ambiguous-404'] as const)('retires only an unused reviewed forwarding script (%s)', async scenario => {
+    const f = setup(), target = { origin: 'https://target.run.app', targetFingerprint: 'target' };
+    const binding = await f.adapter.prepareTrafficEdge(f.hostname, target, f.binding);
+    await f.adapter.ensureTrafficEdge(f.hostname, target, f.binding);
+    let present = true, deletes = 0;
+    const zone = { id: f.binding.zoneId, account: { id: f.binding.accountId } };
+    const list = (result: unknown) => Response.json({ success: true, result });
+    f.fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/zones/zone-1')) return list(zone);
+      if (url.pathname.endsWith('/workers/' + binding.scriptName)) return list({ id: 'native-id', name: binding.scriptName, references: {
+        domains: scenario==='custom-domain'?[{}]:[], workers: scenario==='referenced'?[{}]:[], queues: [], dispatch_namespace_outbounds: [], durable_objects: [],
+      } });
+      if (url.pathname.endsWith('/services/' + binding.scriptName + '/environments/production/routes')) {
+        if (scenario === 'partial-routes') return Response.json({ success: true, result: [], result_info: { total_count: 1 } });
+        return list(scenario === 'another-route' ? [{ pattern: 'other.example.com/*', script: binding.scriptName }] : []);
+      }
+      if (url.pathname.endsWith('/settings')) return list({ bindings: scenario === 'binding' ? [{}] : [] });
+      if (url.pathname.endsWith('/schedules')) return list({ schedules: scenario === 'schedule' ? [{}] : [] });
+      if (url.pathname.endsWith('/subdomain')) return list({ enabled: scenario === 'workers-dev', ...(scenario !== 'partial-subdomain' && { previews_enabled: false }) });
+      if (!url.pathname.endsWith('/scripts/' + binding.scriptName)) throw new Error('Unexpected call');
+      if (init?.method === 'DELETE') {
+        expect(url.searchParams.get('force')).toBe('false');
+        deletes++;
+        if (scenario === 'in-use') return new Response(null, {status: 409});
+        present = false; throw Error('lost response');
+      }
+      if (scenario === 'ambiguous-404') return new Response('missing path', {status:404});
+      return present ? new Response(scenario === 'changed' ? 'changed' : f.source(), {status: scenario === 'unknown' ? 403 : 200}) : Response.json({success:false,errors:[{code:10007}]},{status:404});
+    });
+    if (scenario === 'removed') {
+      await f.adapter.deleteRetiredForwarder(binding);
+      await f.adapter.deleteRetiredForwarder(binding);
+      expect(deletes).toBe(1);
+    } else {
+      await expect(f.adapter.deleteRetiredForwarder(binding)).rejects.toThrow();
+      expect(deletes).toBe(scenario === 'in-use' ? 1 : 0);
+      expect(present).toBe(true);
+    }
+  });
+
   it('observes the public routing marker without writes and restores the page on the same route', async () => {
     const fixture = setup();
     const target = { origin: 'https://target.run.app', targetFingerprint: 'target' };

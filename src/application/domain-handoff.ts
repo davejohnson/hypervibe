@@ -239,11 +239,12 @@ export async function publicEdgeStatus(ctx: CommandContext, params: Params): Pro
 }
 
 function actionFor(review: HandoffReview, step: HandoffStep): PlanAction {
-  const type = step === 'forget-direct' || step === 'withdraw' || step === 'detach' || step === 'release' ? 'destroy' : step === 'verify' || step === 'verify-direct' ? 'noop' : 'update';
+  const type = step === 'retire-forwarder' || step === 'forget-direct' || step === 'withdraw' || step === 'detach' || step === 'release' ? 'destroy' : step === 'verify' || step === 'verify-direct' ? 'noop' : 'update';
   return { id: `domain-handoff:${step}:${review.hostname}`, type, verified: true,
     resource: { kind: 'domain', provider: step === 'detach' ? review.sourceProvider : 'cloudflare', name: review.hostname },
     ...(type !== 'noop' && { requiresConfirm: true }), metadata: { operation: 'domainHandoff', step },
     reason: step === 'verify-direct' ? `Google serves ${review.hostname} directly through its verified domain mapping and DNS-only record.`
+      : step === 'retire-forwarder' ? `Delete the unused forwarding Worker ${review.edge.scriptName} after verifying direct HTTPS for ${review.hostname} and checking the script and its Cloudflare attachments.`
       : step === 'resume-worker' ? `Confirm that the original Worker serves ${review.hostname} again and finish the rollback.`
       : step === 'forget-direct' ? `Finish retiring the transferred DNS record for ${review.hostname}. Review the remaining Google domain mapping and its origin records with the infrastructure plan.`
       : step === 'withdraw' ? `Withdraw the Cloudflare Worker route for ${review.hostname} after checking the public DNS, the Google certificate and the application directly. Its DNS record stays in service.`
@@ -391,10 +392,11 @@ function releasing(ctx: CommandContext, params: Params) {
   return Boolean(target?.platformBindings.edgeDomain ?? target?.platformBindings.directDomain) && !params.spec.environments[params.environmentName]?.edgeDomain;
 }
 
-export async function planDomainHandoff(ctx: CommandContext, params: Params, allowPendingCertificate = false): Promise<SavedDnsPlan | { blocked: string[] }> {
+export async function planDomainHandoff(ctx: CommandContext, params: Params, allowPendingCertificate = false, retireForwarder = false): Promise<SavedDnsPlan | { blocked: string[] }> {
   try {
     const owner = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
     const direct = forwardedDirectRoute(params.spec.environments[params.environmentName], owner);
+    if (retireForwarder && (!owner?.platformBindings.directDomain || !direct || 'blocked' in direct)) return stop('The forwarding route must first be withdrawn and the direct hostname recorded.');
     if (allowPendingCertificate && (params.spec.environments[params.environmentName]?.production !== false || !direct || 'blocked' in direct)) {
       return stop('DNS-first certificate issuance is available only for an explicitly non-production environment moving its existing Worker hostname to Google.');
     }
@@ -419,9 +421,15 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params, all
       if ('blocked' in direct) return blocked(direct.blocked);
       const review = direct.review;
       const observed = await inspectDirectHandoff(ctx, params, review, allowPendingCertificate);
+      if (retireForwarder && (!observed.switched || observed.dns.pending)) return stop('Verify that public DNS points directly to Google before retiring the forwarding script.');
       if (observed.switched && !observed.dns.pending) {
         await verifyPublicDirectRoute(observed);
-        if (owner?.platformBindings.directDomain) return saveStep(ctx, params, observed.target, review, actionFor(review, 'verify-direct'), false);
+        if (owner?.platformBindings.directDomain) {
+          const connection = retireForwarder && getCloudflareAdapter(review.hostname);
+          if (connection && 'error' in connection) return stop(connection.error);
+          const remove = connection && await connection.adapter.inspectRetiredForwarder(review.edge) === 'owned';
+          return saveStep(ctx, params, observed.target, review, actionFor(review, remove ? 'retire-forwarder' : 'verify-direct'), false);
+        }
         await observeReleaseEdge(review.edge);
         return saveStep(ctx, params, observed.target, review, actionFor(review, 'withdraw'), false);
       }
@@ -556,6 +564,15 @@ async function runStep(ctx: CommandContext, params: Params, step: HandoffStep, r
     await confirmWorkerRestore(params, target, review, observed.dns.traffic.modifiedAt);
     if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, directDomainSwitch: undefined })) return stop('The forwarding owner changed since review.');
     return { success: true, message: 'The verified Worker is serving again. Its previous Google mapping can now be retired.' };
+  }
+  if (step === 'retire-forwarder') {
+    const observed = await inspectDirectHandoff(ctx, params, review);
+    if (!isDeepStrictEqual(observed.target.platformBindings.directDomain, review)) return stop('The recorded direct hostname changed.');
+    await verifyPublicDirectRoute(observed);
+    const connection = getCloudflareAdapter(review.hostname);
+    if ('error' in connection) return stop(connection.error);
+    await connection.adapter.deleteRetiredForwarder(review.edge);
+    return { success: true, message: `Cloudflare confirmed removal of ${review.edge.scriptName}. Google serves ${review.hostname} directly.` };
   }
   if (step === 'withdraw') {
     const observed = await inspectDirectHandoff(ctx, params, review);

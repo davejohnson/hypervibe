@@ -381,6 +381,8 @@ To keep this hostname and serve it directly from Google, replace the target
 See [Move the forwarded hostname to native Google HTTPS](../skills/hypervibe/references/deployment-and-recovery.md#move-the-forwarded-hostname-to-native-google-https)
 for certificate eligibility, the reviewed DNS change and rollback.
 
+A hostname already transferred to direct Google HTTPS has a separate cleanup path. Run `hv_plan env="next" scope="domain-handoff" retireForwarder=true` to review removal of its old forwarding script. Hypervibe checks its source, active routes, callers, schedules, bindings and workers.dev endpoints. The plan preserves the direct DNS record. [Cloudflare Worker references](https://developers.cloudflare.com/api/resources/workers/subresources/beta/subresources/workers/methods/get/) · [Cloudflare Worker deletion](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/delete/)
+
 To give the hostname up, for example before tearing the target down or
 pointing the address somewhere else, remove `edgeDomain` from the target
 environment with `hv_spec`. Then run `hv_plan env="next" scope="domain-handoff"`
