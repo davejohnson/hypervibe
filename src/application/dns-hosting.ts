@@ -172,6 +172,12 @@ export async function planHostedDns(ctx: CommandContext, params: {
   for (const input of remove ? [] : requirements ?? []) {
     const record = normalizeProviderDnsRecord(input);
     if (!record || !['A', 'AAAA', 'CNAME', 'TXT', 'CAA', 'MX'].includes(record.type)) return { blocked: ['The hosting provider returned an unsupported or incomplete DNS requirement.'] };
+    // Railway names its ownership record relative to the zone ("_railway-verify.app"). Complete it only
+    // when the result lies at or under the attached hostname; any other name is left for the zone check.
+    const zoneName = spec.dns?.zone.name.toLowerCase();
+    const completed = zoneName && `${record.name}.${zoneName}`;
+    if (completed && record.name !== zoneName && !record.name.endsWith(`.${zoneName}`)
+      && (completed === domain.toLowerCase() || completed.endsWith(`.${domain.toLowerCase()}`))) record.name = completed;
     const key = `${record.name}\0${record.type}`;
     const existing = groups.get(key);
     const proxied = providerDnsRecordShouldBeProxied(record, spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);
