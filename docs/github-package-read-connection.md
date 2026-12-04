@@ -7,12 +7,21 @@ GitHub Packages, so an app hosted on Railway needs one pasted classic key with
 AWS and Azure never need it, and Hypervibe does not ask for it there.
 
 ```text
+hv_connections provider="github" action="connect" role="packageReadToken"
+```
+
+This opens a page on this computer that links to GitHub's key form. The person
+pastes the key there; Hypervibe checks it with GitHub and stores it encrypted.
+The key never goes through chat or into the app's `.env`. A key already kept in
+a private file still works:
+
+```text
 hv_connections provider="github" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"
 ```
 
-The key is added to the saved GitHub connection and leaves its access
+Either way the key is added to the saved GitHub connection and leaves its access
 unchanged. With no `scope` that is the sign-in; when a key saved earlier covers
-the repository, the returned command names that connection's `scope` instead. This is the same command
+the repository, the returned command names that connection's `scope` instead. Both commands are the same
 in MCP and CLI.
 
 The key on the sign-in is shared by every Railway app on this computer. Replacing
@@ -37,7 +46,7 @@ encrypted connection, replace the package role, retain verified status and write
 its field-specific acquisition audit. Concurrent primary rotation blocks the
 write. Rejection, malformed/unknown observations and audit failure preserve the
 old usable connection. Primary-token provenance stays with its original source;
-the new dotenv reference applies only to `packageReadToken`. Credential values
+the new source (the local page, or a dotenv reference) applies only to `packageReadToken`. Credential values
 and credential-derived fingerprints are absent from results and audits.
 
 ## Evidence and limits

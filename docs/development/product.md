@@ -78,6 +78,11 @@ CLI/MCP explanations, approvals and errors:
   uncertainty and material consequences. Reuse unchanged approvals within scope;
   neither friendly copy nor a hidden engine step authorizes additional spending.
 
+Hypercloud’s `assets/styles/app.css` is the visual reference for local browser
+pages. Approvals and credential forms share the [local page theme](../../src/presentation/local-page-theme.ts)
+for the header, action panel, labeled project details and supporting information.
+Keep the approval panel up to 800px wide. Both embed the styles so they work offline.
+
 Before shipping a substantial flow, sketch the user's task, choices and next
 action, inspect the real mobile and desktop screens, and get one bounded,
 separate clarity review. Re-review only changed behavior or unresolved findings.
@@ -199,8 +204,10 @@ requires confirmation for material session, encryption, cost or data consequence
 
 ## DG-092
 
-Prefer safe credential references: exported environment variables, `dotenv:`
-references, local JSON files or supported secret managers. If the user intentionally
+Where Hypervibe has a local page for a key (`hv_connections action="connect"`),
+use it: the person pastes the key there and it is stored encrypted, not in the
+app's files. Otherwise prefer safe credential references: exported environment
+variables, `dotenv:` references, local JSON files or supported secret managers. If the user intentionally
 supplies a raw credential in chat, protect it through the same redaction and
 storage boundaries; never repeat it in output.
 

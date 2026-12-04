@@ -205,6 +205,13 @@ replica. [Azure resource combinations](https://learn.microsoft.com/en-us/azure/c
   - outside keys are collected first (`missingOutsideKeysMessage`)
   - `DATABASE_URL` is written by the login action
 
+  Each Container App or scheduled Job can name its own database variable with
+  `databaseEnvAliases: { APP_DB: DIRECT_URL }`. Both `DATABASE_URL` and
+  `DIRECT_URL` refer to the direct Flexible Server application login. The
+  generated environment entries reference the same Key Vault secret as the
+  canonical login. These references have been checked offline.
+  [Container Apps secret references](https://learn.microsoft.com/en-us/azure/container-apps/environment-variables)
+
   Teardown deletes and purges the environment's secrets, so a recreated environment
   can reuse the names. `engineSecretStore()` (#608) returns this store for Azure
   environments. Key Vault Standard charges $0.03 per 10,000 operations and nothing

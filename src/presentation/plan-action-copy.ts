@@ -1,6 +1,6 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
-import { actionTitle, isSecretReadPermission, databaseLoginScope, providerName } from './plan-report-map.js';
-import { cloudChangeEffects } from './plan-cloud-changes.js';
+import { actionTitle, isSecretReadPermission, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
+import { describeCloudChanges } from './plan-cloud-changes.js';
 import { plainChange, plainReason } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
@@ -26,8 +26,51 @@ const isCloudGroup = (action: PlanReportAction) => action.addresses.length > 0 |
 export const isQueueDisconnect = (action: PlanReportAction) => action.kind === 'queue' && action.type === 'destroy'
   && action.id === 'queue:' + action.name + ':destroy' && action.reason?.endsWith('clearing the binding (postgres tables are app-managed and untouched)');
 
+export function changesSendGridSendingKey(action: PlanReportAction): boolean {
+  // Accepting an existing value or creating an empty secret slot has no effect on mail delivery.
+  return action.kind === 'secret' && action.type === 'update' && action.name === 'SENDGRID_API_KEY'
+    && action.id === 'secret:SENDGRID_API_KEY' && !!action.reason?.startsWith('Converge delegated secret SENDGRID_API_KEY from an explicit plan input owned by ');
+}
+
+function generatedSessionKey(action: PlanReportAction) {
+  if (!action.verified || action.kind !== 'secret' || action.name !== 'SESSION_SECRET' || action.id !== 'secret:SESSION_SECRET'
+    || (action.type !== 'create' && action.type !== 'update')) return;
+  const store = /^Hypervibe will generate SESSION_SECRET and store it in (Secret Manager|Parameter Store|Key Vault) \([^()\s]+\)\.$/.exec(action.reason ?? '')?.[1];
+  if (!store) return;
+  return { title: 'Generate a key to protect sign-in sessions', effect: 'Hypervibe will store the key in ' + store + '.' };
+}
+
+function databaseHostPermissions(action: PlanReportAction, environment: string) {
+  if (!action.verified || !isDatabaseHostAccess(action)) return;
+  const scope = /^Change Google IAM access only to Cloud SQL instance ([a-z0-9-]+):[a-z0-9-]+:[a-z0-9-]+\. (.+)\.$/.exec(action.reason ?? '');
+  if (!scope || scope[1] !== action.name) return;
+  const grants = new Set<string>(), removals = new Set<string>();
+  let account: string | undefined;
+  for (const clause of scope[2].split('. ')) {
+    const row = /^(Grant|Remove) roles\/cloudsql\.(client|instanceUser) for serviceAccount:([a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com)$/.exec(clause);
+    if (!row || (account && row[3] !== account)) return;
+    account = row[3];
+    (row[1] === 'Grant' ? grants : removals).add(row[2]);
+  }
+  const effects: string[] = [];
+  for (const [verb, roles] of [['gains', grants], ['loses', removals]] as const) {
+    if (!roles.size) continue;
+    const connect = roles.has('client');
+    const permission = [connect && 'connect to the shared server', roles.has('instanceUser')
+      && (connect ? 'sign in with its Google account' : 'sign in to the shared server with its Google account')].filter(Boolean).join(' and ');
+    effects.push('The app ' + verb + ' permission to ' + permission + '.');
+  }
+  const verb = grants.size && removals.size ? 'Change' : grants.size ? 'Allow' : 'Remove';
+  return { title: verb + ' database access for ' + environment, effect: effects.join(' ') };
+}
+
 function actionLabel(action: PlanReportAction): string {
   const { id, kind, name, type } = action;
+  if (type === 'update' && kind === 'database' && action.verified) {
+    if (id.startsWith('database-credential-aliases:')) return 'Database connection settings';
+    if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
+  }
+  if (changesSendGridSendingKey(action)) return 'Update the key the app uses to send email through SendGrid';
   // Transfer setup records the exact account, empty container or read grant as its label.
   if (type === 'create' && action.provider === 'gcp' && /^transfer-slot:(?:account|secret|read):/.test(id)) return name;
   if (isSecretReadPermission(action)) {
@@ -84,6 +127,15 @@ function actionLabel(action: PlanReportAction): string {
 function recordedReason(action: PlanReportAction): string | undefined {
   // The provider operation list and the exact record stay in the disclosure. Any cost, migration,
   // cutover or data warning the record carries is kept, in the reader's words where they are known.
+  // Older saved plans predate the planner naming the affected settings.
+  if (action.verified && action.kind === 'database' && action.type === 'update' && action.id.startsWith('database-credential-aliases:')) {
+    if (action.reason === 'Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.') {
+      return 'Use the password saved on the database service for the app’s database connection settings.';
+    }
+    if (action.reason === 'Verify the original database alias repair without repeating an uncertain write.') {
+      return 'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.';
+    }
+  }
   return plainReason(action.reason);
 }
 
@@ -95,11 +147,13 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     && action.type === 'update' && action.name.match(/^Rename Google project [1-9][0-9]* from (“[^”]+”) to (“[^”]+”)$/);
   const login = databaseLoginScope(action);
   const consumer = report?.environment ? '“' + report.environment + '”' : 'this environment';
+  const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action);
+  const cloud = describeCloudChanges(action);
   const title = login === 'database' ? 'Set up the database and app login for ' + consumer
     : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
-    : rename ? `Rename ${rename[1]} to ${rename[2]}` : actionLabel(action);
+    : rename ? `Rename ${rename[1]} to ${rename[2]}` : specific?.title ?? cloud?.title ?? actionLabel(action);
   const facts: string[] = [];
-  const components = cloudChangeEffects(action);
+  const components = cloud?.effects ?? [];
   // An abandoned cloud login leaves management. A generic engine access diff describes
   // its state in the plan and cannot establish that the database revoked access.
   const changes = components.length > 0
@@ -120,7 +174,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     facts.push('The app keeps its PostgreSQL tables.');
   } else {
     facts.push(...components);
-    const reason = recordedReason(action);
+    const reason = specific?.effect ?? recordedReason(action);
     if (reason) facts.push(reason);
     const routine = lightTone && action.verified && !action.billable && !action.dataBearing && !action.requiresConfirm;
     for (const change of changes.slice(0, 3)) {

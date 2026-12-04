@@ -1,3 +1,4 @@
+import { removedPushDeployNotice } from '../domain/services/workflow-deploy-notice.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionReleaseSourceStep } from '../domain/services/production-release-source.js';
 import { effectiveBranchCiAutoDeploy } from '../domain/spec/spec.schema.js';
@@ -248,13 +249,14 @@ export function releaseWorkflowPath(repositoryRoot: string, environmentName: str
 }
 
 /** Writes the workflow into the local repository; returns whether the content changed. */
-export function writeReleaseWorkflow(repositoryRoot: string, environmentName: string, content: string): { path: string; changed: boolean } {
+export function writeReleaseWorkflow(repositoryRoot: string, environmentName: string, content: string): { path: string; changed: boolean; deployNotice?: string } {
   const target = releaseWorkflowPath(repositoryRoot, environmentName);
   const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : undefined;
   if (existing === content) return { path: target, changed: false };
+  const deployNotice = removedPushDeployNotice(existing, content, environmentName);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content);
-  return { path: target, changed: true };
+  return { path: target, changed: true, ...(deployNotice && { deployNotice }) };
 }
 
 /** The first line of every release workflow Hypervibe writes. */

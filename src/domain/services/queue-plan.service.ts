@@ -1,6 +1,6 @@
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { adapterFactory } from './adapter.factory.js';
-import { isCloudPreparedForQueues } from './cloud-prepare.js';
+import { queuePreparationBlocker } from './cloud-prepare.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec, QueueSpec } from '../spec/spec.schema.js';
@@ -188,11 +188,8 @@ export async function planQueues(params: {
   }
 
   // Pub/Sub backend.
-  if (!isCloudPreparedForQueues(params.project, provider, params.environmentSpec.hosting.gcpProjectId)) {
-    warnings.push(
-      'Pub/Sub queues need cloud preparation: preview hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle", then explicitly confirm that same preparation (adds pubsub.googleapis.com and roles/pubsub.editor). Queue actions will fail until then.'
-    );
-  }
+  const blocker = queuePreparationBlocker(params.project, provider, params.environmentSpec.hosting.gcpProjectId);
+  if (blocker) warnings.push(blocker);
 
   if (!supportsManagedQueues(adapter)) {
     const reason = `Hosting provider ${provider} advertises a managed queue backend without implementing the queue lifecycle port`;
@@ -556,13 +553,8 @@ export async function applyQueueAction(params: {
   }
 
   // Pub/Sub backend.
-  if (!isCloudPreparedForQueues(params.project, provider, params.environmentSpec.hosting.gcpProjectId)) {
-    return {
-      success: false,
-      message: 'Pub/Sub is not prepared for queues',
-      error: 'Re-run hv_connections provider="cloudrun" action="prepare" confirm=true (adds pubsub.googleapis.com and roles/pubsub.editor), then re-run hv_plan and hv_apply.',
-    };
-  }
+  const blocker = queuePreparationBlocker(params.project, provider, params.environmentSpec.hosting.gcpProjectId);
+  if (blocker) return { success: false, message: 'Queue setup needs review', error: blocker };
   if (!supportsManagedQueues(adapter)) {
     return {
       success: false,

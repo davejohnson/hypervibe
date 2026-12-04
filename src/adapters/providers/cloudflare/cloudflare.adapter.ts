@@ -1675,6 +1675,7 @@ providerRegistry.register({
           envKey: 'CLOUDFLARE_API_TOKEN',
           credentialKeys: ['apiToken'],
           comment: 'Cloudflare API token for DNS, custom-domain, and account automation',
+          connectPage: true,
         },
         {
           envKey: 'CLOUDFLARE_ACCOUNT_ID',

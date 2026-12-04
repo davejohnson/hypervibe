@@ -108,7 +108,13 @@ may leave some fields manual; report those honestly. The application should
 construct contextual links rather than requiring the agent to recreate a
 provider's permission or URL contract.
 
-Explain where the user should save the credential privately and use the returned
+When the returned `credentialExample` uses `action="connect"`, run it: a local
+page opens where the person signs in or pastes the key, and Hypervibe stores it
+encrypted. Nothing is saved in the app's `.env` and nothing goes through chat.
+Share the returned link and call again when they finish. This covers GitHub,
+AWS, Azure, Cloudflare, SendGrid, Railway and the GitHub package key.
+
+Otherwise explain where the user should save the credential privately and use the returned
 `credentialExample` with its real local path. Prefer `credentialsRef` or the
 declared mapping to local environment variables, a private dotenv/JSON file, or
 a verified secret manager. Never ask for a token pasted into chat. Once the
@@ -234,6 +240,15 @@ plan covers its database, credentials and any additional storage or worker
 costs. Review any changes to the host instance separately with its owner.
 
 ## Application configuration
+
+To save a delegated runtime key to a Google Cloud, AWS or Azure environment,
+run `hv_secrets action="collect" project="..." env="..."`. The private page
+offers each missing key. To replace an existing key, include its name with
+`key="INBOX_TOKEN"`. A delegated key can declare a source such as
+`credential.source="dotenv:.env.staging#INBOX_TOKEN"`. The name after
+`#` must match the key, and the file must be a regular dotenv file at the
+project checkout root. Review the filename, key and cloud destination on the
+page, then choose the file value to save it.
 
 For credential adoption or rotation, first inspect `hv_secrets` with an explicit
 environment and `view="inventory"`. Declare a non-secret `credential` descriptor

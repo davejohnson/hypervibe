@@ -30,12 +30,50 @@ describe('explaining plan actions to an app builder', () => {
     // The provider's own ID stays with the action's details, not in the sentence the reader decides on.
     expect(explanation).not.toContain('bd3d9221');
     expect(text(local.slice(local.indexOf('id="review"')))).toContain('bd3d9221-aefa-4668-871c-e3fd029a6a01');
-    expect(explanation).toContain(warning.replace(/"/g, '&quot;'));
+    expect(explanation).toContain('“staging” will use the shared setting for API_KEY');
     expect(local).toContain('<h3>Check before you approve</h3>');
     expect(explanation).not.toContain('A second plan then covers');
     expect(local.slice(local.indexOf('id="approval"'))).toContain('A second plan then covers the bucket &quot;media&quot;');
-    expect(text(local)).toContain('return to your agent');
+    expect(text(local)).toContain('permission to carry out this plan');
   });
+  it('puts the effect on visitors before approval only when the plan deletes the public web service', () => {
+    const cloudAction = (name: string, address: string) => step('destroy', 'service', name, {
+      id: 'service:' + name, resource: {kind: 'service', name, provider: 'aws'}, reason: 'OpenTofu will delete ' + address + '.',
+    });
+    const actual = cloudAction('storefront', 'aws_ecs_express_gateway_service.storefront');
+    const firstScreen = beforeApproval(decision(report([actual])));
+    expect(firstScreen).toContain('Visitors will no longer be able to reach');
+    expect(firstScreen).toContain('Delete the “storefront” web service');
+    const instructionsOnly = cloudAction('storefront', 'aws_ecs_task_definition.storefront');
+    expect(beforeApproval(decision(report([instructionsOnly])))).not.toContain('Visitors will no longer');
+    const updatesGateway = { ...actual, reason: 'OpenTofu will update aws_ecs_express_gateway_service.storefront, delete aws_ecs_task_definition.storefront.' };
+    expect(beforeApproval(decision(report([updatesGateway])))).not.toMatch(/Delete the “storefront” web service|Visitors will no longer/);
+    expect(beforeApproval(decision(report([{...actual, verified: false}])))).not.toContain('Visitors will no longer');
+  });
+  it('suggests testing email after a small change to the app’s SendGrid sending key', () => {
+    const key = step('update', 'secret', 'SENDGRID_API_KEY', {
+      reason: 'Converge delegated secret SENDGRID_API_KEY from an explicit plan input owned by the app owner',
+    });
+    const extra = step('update', 'service', 'worker');
+    const check = 'send a test email from the app to your own inbox and check that it arrives';
+    for (const actions of [[key], [key, extra, step('noop', 'service', 'web')]]) {
+      const plan = report(actions);
+      const local = decision(plan);
+      expect(beforeApproval(local)).toContain('the key the app uses to send email through SendGrid');
+      expect(beforeApproval(local)).not.toContain('Uses the value you supplied');
+      expect(beforeApproval(local)).not.toContain(check);
+      expect(text(local.slice(local.indexOf('id="approval"')))).toContain(check);
+      expect(text(renderPlanReportHtml(plan))).toContain(check);
+    }
+    for (const plan of [
+      report([key, extra, step('create', 'service', 'jobs')]), report([key], { blocked: ['Missing input'] }),
+      report([{ ...key, type: 'noop' }]), report([{ ...key, type: 'destroy' }]),
+      report([{ ...key, reason: 'Accept the value already in use. Nothing is written.' }]),
+      report([step('update', 'secret', 'HYPERVIBE_SENDGRID_API_KEY')]),
+      report([step('update', 'secret', 'SENDGRID_INBOUND_WEBHOOK_PUBLIC_KEY')]),
+    ]) expect(text(decision(plan))).not.toContain(check);
+  });
+
   it('keeps a data warning for one proposed action on both the approval and export', () => {
     const input = report([step('update', 'database', 'archive', { dataBearing: true, billable: true, requiresConfirm: true })]);
     for (const html of [beforeApproval(decision(input)), text(renderPlanReportHtml(input)).split('Resource map')[0]!]) {
@@ -43,6 +81,27 @@ describe('explaining plan actions to an app builder', () => {
       expect(html).toMatch(/incur charges/);
       expect(html).not.toMatch(/1 proposed action|1 flagged for confirmation|1 may incur charges/);
     }
+  });
+
+  it.each([
+    ['gcp', 'create', 'Secret Manager', 'staging-session-secret'],
+    ['gcp', 'update', 'Secret Manager', 'staging-session-secret'],
+    ['aws', 'create', 'Parameter Store', '/sample/staging/SESSION_SECRET'],
+    ['azure', 'create', 'Key Vault', 'sample-vault/staging-session-secret'],
+  ])('explains generation of a session key on %s for a %s action', (provider, type, store, destination) => {
+    const reason = `Hypervibe will generate SESSION_SECRET and store it in ${store} (${destination}).`;
+    const action = step(type, 'secret', 'SESSION_SECRET', { resource: { kind: 'secret', name: 'SESSION_SECRET', provider }, reason });
+    const input = report([action]);
+    const html = decision(input);
+    for (const summary of [beforeApproval(html), row(renderPlanReportHtml(input), 'secret:SESSION_SECRET')]) {
+      expect(summary).toContain('Generate a key to protect sign-in sessions');
+      expect(summary).toContain('store the key in ' + store);
+      expect(summary).not.toMatch(/SESSION_SECRET|staging-session-secret|sign everyone out/i);
+    }
+    expect(html).toContain(reason);
+    const unknown = 'The owner must choose which value to keep.';
+    expect(beforeApproval(decision(report([{ ...action, reason: unknown }])))).toContain(unknown);
+    expect(beforeApproval(decision(report([{ ...action, reason: unknown }])))).not.toContain('Generate a key');
   });
   it.each(['gcp', 'aws', 'azure'])('keeps the resource map reachable on short %s plans without extra filters', provider => {
     const steps = ['web', 'worker', 'jobs', 'cron'].map(name => step('create', 'service', name, { resource: { kind: 'service', name, provider } }));
@@ -60,6 +119,41 @@ describe('explaining plan actions to an app builder', () => {
       }
     }
     expect(decision(report([step('noop', 'service', 'web')]))).not.toContain('id="resource-map"');
+  });
+
+  it('explains the saved Google database permission change before asking for approval', () => {
+    const id = 'database-host-access:sample';
+    const header = 'Change Google IAM access only to Cloud SQL instance sample-host:us-central1:shared-db. ';
+    const account = ' for serviceAccount:runtime@sample-app.iam.gserviceaccount.com.';
+    const plan = (clauses: string[]) => report([step('update', 'project', 'sample-host', {
+      id, requiresConfirm: true, resource: { kind: 'project', name: 'sample-host', provider: 'gcp' },
+      reason: header + clauses.map(clause => clause + account).join(' '),
+    })], { warnings: ['Run hv_plan again after this step to continue the database attachment or removal.'] });
+    const input = plan(['Grant roles/cloudsql.client', 'Grant roles/cloudsql.instanceUser']);
+    const local = decision(input);
+    for (const summary of [beforeApproval(local), text(renderPlanReportHtml(input)).split('Resource map')[0]!, row(local, id)]) {
+      expect(summary).toContain('Allow database access for “staging”');
+      expect(summary).toContain('connect to the shared server and sign in with its Google account');
+      expect(summary).not.toMatch(/sample-host|cloudsql\.|serviceAccount:|hv_plan|Check before you approve/);
+    }
+    expect(local.split('class="detail"').at(-1)).toContain(header + 'Grant roles/cloudsql.client' + account);
+    expect(local).toContain('Database access');
+    expect(beforeApproval(decision(plan(['Remove roles/cloudsql.client'])))).toContain('loses permission to connect to the shared server');
+    expect(beforeApproval(decision(plan(['Grant roles/cloudsql.client'])))).not.toContain('sign in');
+    const loginOnly = beforeApproval(decision(plan(['Remove roles/cloudsql.instanceUser'])));
+    expect(loginOnly).toContain('loses permission to sign in to the shared server with its Google account');
+    expect(loginOnly).not.toContain('permission to connect');
+    const mixed = beforeApproval(decision(plan(['Grant roles/cloudsql.client', 'Remove roles/cloudsql.instanceUser'])));
+    expect(mixed).toContain('gains permission to connect');
+    expect(mixed).toContain('loses permission to sign in');
+    expect(beforeApproval(decision(plan(['Grant roles/cloudsql.client', 'Grant roles/cloudsql.admin'])))).toContain('roles/cloudsql.admin');
+    const action = input.actions[0]!;
+    for (const other of [{ ...action, verified: false }, { ...action, reason: action.reason!.replace('instance ', 'project ') },
+      { ...action, reason: action.reason!.replace('runtime@', 'second@') }]) {
+      const summary = beforeApproval(decision({ ...input, actions: [other] }));
+      expect(summary).toContain('roles/cloudsql.client');
+      expect(summary).not.toContain('Allow database access');
+    }
   });
 
   it.each(['update', 'destroy'])('explains a saved shared database login %s without asking the reader to decode identifiers', type => {
@@ -109,19 +203,20 @@ describe('explaining plan actions to an app builder', () => {
     expect(beforeApproval(decision(report([...steps, step('update', 'secret', 'API_KEY')])))).not.toContain('no further detail');
     expect(explanation).not.toMatch(/This can incur charges|proposed action|flagged for confirmation|\d+ may incur charges|Review all/);
 
-    // Past a dozen, the page lists the first dozen and says how many changes there are and what they involve.
+    // For a long list, the page previews three groups and says how many changes there are and what they involve.
     const many = Array.from({ length: 14 }, (_, index) => step('create', 'service', 'app' + index, { billable: true, verified: false }));
     const long = beforeApproval(decision(report(many)));
     expect(long).toContain('14 proposed actions.');
     expect(long).toContain('14 may incur charges');
     expect(long).toContain('See all 14 changes');
-    expect(long).toContain('“app11”');
+    expect(long).toContain('“app2”');
+    expect(long).not.toContain('“app3”');
     expect(long).not.toContain('“app12”');
   });
   it('tells the reader the outcome in everyday words and keeps the planner’s record for the details', () => {
     const sha = 'b76ba9048dad725f939481e445b87983d3920133';
     const told = (reason: string, kind = 'service', name = 'web') => beforeApproval(decision(report([step('update', kind, name, { reason })])));
-    expect(told('Converge delegated secret API_KEY from an explicit plan input owned by github:example', 'secret', 'API_KEY')).toContain('Uses the value you supplied.');
+    expect(told('Converge delegated secret API_KEY from an explicit plan input owned by github:example', 'secret', 'API_KEY')).not.toMatch(/Uses the value you supplied|Converge delegated secret/);
     expect(told(`Build ${sha} (${sha}) and release it to web; only the running image changes.`)).toContain('Releases new code (b76ba90). Settings stay the same.');
     expect(told('Service configuration differs.')).not.toContain('differs');
     expect(told('Deploy the reviewed commit ' + sha)).toContain('Deploy the reviewed commit b76ba90.');
@@ -283,6 +378,17 @@ describe('the approval page after a click-through of real saved plans', () => {
     const html = page(plan([act('database:postgres', 'postgres', { kind: 'database',
       fieldChanges: ['Change access from existing access rule to access rule changed, details not reviewed.'] })]));
     expect(html).toContain('Changes an access rule. Hypervibe has not reviewed the details.');
+  });
+
+  it.each([
+    ['Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.',
+      'Use the password saved on the database service for the app’s database connection settings.'],
+    ['Verify the original database alias repair without repeating an uncertain write.',
+      'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.'],
+  ])('explains an older database connection plan on its approval page and export', (reason, expected) => {
+    const saved = plan([act('database-credential-aliases:original', 'postgres', { kind: 'database', provider: 'railway', reason })]);
+    for (const rendered of [page(saved), renderPlanReportHtml(saved)]) expect(rendered).toContain(expected);
+    expect(saved.actions[0]?.reason).toBe(reason);
   });
 
   it('shows a plan saved by an earlier build in today’s words', () => {

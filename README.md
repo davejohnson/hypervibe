@@ -141,6 +141,9 @@ npm ci
 npm run build
 ```
 
+The local form browser tests use an installed Google Chrome. Set `CHROME_BIN` to
+use another Chromium executable.
+
 Use the repository's declared Node.js version for development. Follow the
 [development workflow](docs/development/workflow.md) for focused verification,
 PR handoff and releases. The [installed skill](skills/hypervibe/SKILL.md) is the
