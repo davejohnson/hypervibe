@@ -100,7 +100,8 @@ export async function observeDomainMapping(context: DomainContext, domain: strin
       && certificate?.status === 'True';
     const identity = { uid: body.metadata.uid, namespace: body.metadata.namespace, domain, serviceName: body.spec.routeName, dnsRecords };
     const waitingForCertificate = currentGeneration && readyCondition?.status === 'Unknown'
-      && (readyCondition.reason === 'CertificatePending' || certificate?.reason === 'CertificatePending')
+      && readyCondition.reason === 'CertificatePending'
+      && (!certificate || certificate.status === 'Unknown' && (!certificate.reason || certificate.reason === 'CertificatePending'))
       && !conditions.some(condition => condition.status === 'False');
     return { state: 'present', ...identity, ready, ...(waitingForCertificate && { waitingForCertificate: true }), certificate: certificate?.status === 'True' ? 'issued' : certificate?.reason ?? 'pending',
       sourceFingerprint: hash(identity) };

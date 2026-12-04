@@ -604,11 +604,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     it.each([{ dnsFirst: false, rollback: false }, { dnsFirst: false, rollback: true }, { dnsFirst: true, rollback: false }, { dnsFirst: true, rollback: true }])('switches the DNS record and keeps the Worker until HTTPS is verified (DNS first $dnsFirst, rollback $rollback)', async ({ dnsFirst, rollback }) => {
       const { f, target } = await moved();
       const env = f.params.spec.environments.next!;
-      const original = structuredClone(f.params.spec);
       delete env.edgeDomain;
       delete f.params.spec.environments.production;
       env.domain = hostname;
       env.dns = { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'off' } };
+      const additional = dnsFirst && rollback;
+      if (additional) {
+        env.domains = [{ domain: hostname, service: 'web', dns: env.dns }];
+        env.domain = 'other.example.com';
+      }
       f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
       vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({ environment: target(), adapter: {}, gcpProjectId: 'demo-project', region: 'us-central1' } as engine.EngineContext);
       const mapping = { state: 'present' as const, domain: hostname, uid: 'mapping-1', namespace: 'demo-project', serviceName: 'web-next', ready: false, certificate: 'pending',
@@ -630,7 +634,9 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       const plan = await f.plan(dnsFirst);
       expect(plan.confirmActions).toEqual(['dns:' + f.trafficAddress]);
       if (dnsFirst) {
-        expect(plan.actions.find(action => action.requiresConfirm)?.reason).toMatch(/HTTPS.*unavailable/);
+        const warning = plan.actions.find(action => action.requiresConfirm)?.reason;
+        expect(warning).toMatch(/HTTPS.*unavailable/);
+        expect(warning).toContain(additional ? 'remove the example.com entry from domains' : 'remove the primary domain and its DNS settings');
         Object.assign(mapping, { waitingForCertificate: false });
       } else probe.mockResolvedValue(false);
       expect(await f.apply(plan)).toMatchObject({ result: { success: false } });
@@ -652,8 +658,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(f.mutable.cname).toBe(true);
       f.mutable.modifiedAt = new Date(Date.now() - 310_000).toISOString();
       if (rollback) {
-        f.params.spec = original;
-        f.params.specRevision = new SpecStore().replace(f.params.project, original).revision;
+        env.edgeDomain = { ...route };
+        expect(projectSpecSchema.safeParse(f.params.spec).success).toBe(false);
+        if (additional) env.domains = env.domains!.filter(item => item.domain !== hostname);
+        else {
+          delete env.domain;
+          delete env.dns;
+        }
+        const restored = projectSpecSchema.parse(f.params.spec);
+        f.params.specRevision = new SpecStore().replace(f.params.project, restored).revision;
         f.mutable.script = false;
         await expect(f.plan()).rejects.toThrow(/script/);
         f.mutable.script = true;

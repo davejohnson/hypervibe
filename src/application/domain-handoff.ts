@@ -434,7 +434,7 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params, all
       if (prepared.blocked) return { blocked: prepared.blocked };
       if (prepared.ready || !dnsStepFits(review, observed.dns, 'direct', prepared.actions)) return stop('The DNS plan did not update the one recorded CNAME in place. The current route is kept.');
       for (const action of prepared.actions) if (action.type === 'update') action.reason = observed.awaitingCertificate
-        ? `Point ${review.hostname} to ${dnsStep.googleHost} and disable the Cloudflare proxy so Google can issue the certificate. HTTPS can be unavailable until Google finishes. Retain the Worker for rollback by restoring edgeDomain and reviewing the handoff again.`
+        ? `Point ${review.hostname} to ${dnsStep.googleHost} and disable the Cloudflare proxy so Google can issue the certificate. HTTPS can be unavailable until Google finishes. ${observed.rollback}`
         : `Point the same DNS record for ${review.hostname} to ${dnsStep.googleHost} and turn off the Cloudflare proxy. Google’s certificate and direct health check passed. Keep the Worker route until public DNS and HTTPS verify.`;
       return persistDnsPlanRun(ctx, { ...params, environment: observed.target, prepared, source: { kind: 'domain-handoff', stage: 'direct', review,
         googleHost: dnsStep.googleHost, mapping: observed.mapping.sourceFingerprint, ...(observed.awaitingCertificate && { allowPendingCertificate: true }) } });

@@ -55,11 +55,15 @@ export async function inspectDirectHandoff(ctx: CommandContext, params: EnginePl
   const forward = dns.traffic.proxied === true && dns.traffic.value === new URL(review.edge.origin).hostname;
   const switched = dns.traffic.proxied === false && dns.traffic.value === direct.host;
   if (!forward && !switched) return stop('The current CNAME differs from both the original Worker and the reviewed Google route.');
-  return { target, hostname: review.hostname, direct, mapping, dns, switched, addresses, path, awaitingCertificate };
+  const declaration = env.domain === review.hostname ? 'remove the primary domain and its DNS settings'
+    : `remove the ${review.hostname} entry from domains`;
+  const edgeDomain = { hostname: review.hostname, service: review.targetService, fromEnvironment: review.sourceEnvironment };
+  const rollback = `To restore the Worker, make one hv_spec edit to ${declaration} and set edgeDomain to ${JSON.stringify(edgeDomain)}. Then review scope="domain-handoff".`;
+  return { target, hostname: review.hostname, direct, mapping, dns, switched, addresses, path, awaitingCertificate, rollback };
 }
 
 export async function verifyPublicDirectRoute(observed: Awaited<ReturnType<typeof inspectDirectHandoff>>) {
-  if (!observed.mapping.ready) return stop('DNS points to Google. The certificate is pending. Keep the Worker for rollback until public HTTPS is healthy. To restore the previous route, restore its edgeDomain and plan the handoff again.');
+  if (!observed.mapping.ready) return stop(`DNS points to Google. The certificate is pending. Keep the Worker until public HTTPS is healthy. ${observed.rollback}`);
   if (!observed.switched || observed.dns.pending) return stop('Finish and verify the reviewed DNS-only CNAME change before withdrawing the Worker route.');
   const updatedAt = Date.parse(observed.dns.traffic.modifiedAt ?? '');
   if (!Number.isFinite(updatedAt) || Date.now() - updatedAt < 300_000) return stop('Keep the Worker route until the DNS-only record has been confirmed for at least the previous five-minute Cloudflare TTL.');

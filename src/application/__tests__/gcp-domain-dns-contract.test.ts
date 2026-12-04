@@ -21,7 +21,10 @@ describe('Cloud Run domain source contract', () => {
       return observeDomainMapping(context, mapping.metadata.name);
     };
     expect(await observation([wait])).toMatchObject({ state: 'present', ready: false, waitingForCertificate: true });
-    for (const result of [await observation([wait], 0), await observation([{ ...wait, reason: 'RouteMissing' }]),
+    const pendingCertificate = { type: 'CertificateProvisioned', status: 'Unknown', reason: 'CertificatePending' };
+    for (const result of [await observation([{ ...wait, reason: 'RouteMissing' }, pendingCertificate]),
+      await observation([wait, { ...pendingCertificate, reason: 'CertificateFailed' }]),
+      await observation([wait, { ...pendingCertificate, status: 'True' }]), await observation([wait], 0), await observation([{ ...wait, reason: 'RouteMissing' }]),
       await observation([wait, { type: 'DomainRoutable', status: 'False' }]), await observation([])]) {
       expect(result).not.toHaveProperty('waitingForCertificate');
     }
