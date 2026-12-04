@@ -592,7 +592,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       // The old source still names this target in the spec; that is its own, separate reason.
       const retired = structuredClone(f.params.spec);
       delete retired.environments.production;
-      expect(domainHandoffBlocker(retired, 'next', target(), true)).toBeUndefined();
+      expect(domainHandoffBlocker(retired, 'next', target(), { teardown: true })).toBeUndefined();
       expect(await commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'domain-handoff' })).toMatchObject({ ok: false });
     });
 
