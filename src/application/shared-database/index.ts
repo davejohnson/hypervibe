@@ -1,3 +1,4 @@
+import { sharedCloudSqlConnections } from '../../domain/spec/database-defaults.js';
 import type { MigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -15,7 +16,7 @@ import {
   SERVER_ENGINE_ACTION, allocationProtectionProblem, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
 } from './server.js';
 import {
-  DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, runStep, settled, tenantFor,
+  DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, recordedConnectionLimit, credentialState, recordedAllocation, runStep, settled, tenantFor,
   type ReviewedServerPlan, type RunningSecretVersions, type SharedDatabaseRecord, type SharedDatabaseStep, type StepMetadata,
 } from './tenancy.js';
 
@@ -308,8 +309,8 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
     const generation = desired.passwordGeneration ?? 1;
     const secret = { secretId: request.secret.id, labels: request.secret.labels };
     const finished = recorded === 'finished';
+    const limit = desired.connections ?? DEFAULT_CONNECTION_LIMIT;
     if (!finished || !credential.ready) {
-      const limit = DEFAULT_CONNECTION_LIMIT;
       actions.push({ id: 'shared-database:allocate', type: finished ? 'update' : 'create', resource, verified: true,
         ...(found.state === 'absent' && { dependsOn: ['shared-database:server'] }), ...((scope.host || restoreProtection) && { requiresConfirm: true }),
         reason: restoreProtection
@@ -330,6 +331,13 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
       actions.push({ id: 'shared-database:rotate', type: 'update', resource, verified: true,
         reason: `Rotate ${name}'s database password with no downtime: set a new password on its idle login, then move services to it before switching the old one off. Other environments' logins are not touched.`,
         metadata: metadata('rotate', instanceName, { ...secret, generation }) });
+    }
+    // An interrupted change is finished or undone here: the record cannot say which cap the server holds.
+    if (!scope.host && finished && credential.ready && (recordedConnectionLimit(binding) !== limit || binding?.database?.connectionLimitPending)) {
+      const before = recordedConnectionLimit(binding);
+      actions.push({ id: 'shared-database:connections', type: 'update', resource, verified: true,
+        reason: `${limit === before ? `Finish setting the number of connections ${name}'s database on the app's shared database server accepts to ${limit}.` : `${limit > before ? 'Raise' : 'Lower'} the number of connections ${name}'s database on the app's shared database server accepts from ${before} to ${limit}.`} Connections already open stay open, and the app does not restart. Other environments' databases are not touched.`,
+        metadata: metadata('connections', instanceName, { ...secret, connectionLimit: limit }) });
     }
     const ready = finished && credential.ready;
     return {
@@ -408,6 +416,10 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
     }
     metadata.secretId = request.secret.id;
     metadata.labels = request.secret.labels;
+  }
+  if (metadata.connectionLimit !== undefined ? !Number.isInteger(metadata.connectionLimit) || metadata.connectionLimit < 1 || metadata.connectionLimit > sharedCloudSqlConnections.max || scope.host && metadata.step === 'connections'
+    : metadata.step === 'connections') {
+    return { success: false, status: 'blocked', message: 'The connection cap in this plan is not one the setup can ask for. Nothing was changed. Run hv_plan again.' };
   }
   const record = request.binding?.database;
   const moveContext = (): MoveStepContext => ({ copyLease: request.copyLease, cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },

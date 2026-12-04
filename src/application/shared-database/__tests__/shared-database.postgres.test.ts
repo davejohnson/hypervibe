@@ -358,6 +358,63 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(await reach(latestUrl(production), record(staging).databaseName)).toBe('42501');
   });
 
+  it('changes how many connections one environment\'s database accepts, without touching its neighbour, its login or its data', async () => {
+    const limitsOf = async (environment: { id: string }) => {
+      const name = record(environment).databaseName!;
+      return [(await boot.query('SELECT datconnlimit FROM pg_database WHERE datname = $1', [name])).rows[0].datconnlimit,
+        ...(await boot.query('SELECT rolconnlimit FROM pg_roles WHERE rolname = ANY($1) ORDER BY rolname', [[name + '_a', name + '_b']])).rows.map(row => row.rolconnlimit)];
+    };
+    const before = record(staging);
+    const url = latestUrl(staging);
+    const raise = await planned(planFor(staging, { ...shared, connections: 12 }));
+    expect(raise.actions.map(action => [action.id, action.type, action.billable === true, action.requiresConfirm === true])).toEqual([['shared-database:connections', 'update', false, false]]);
+    expect(raise.actions[0]!.reason).toMatch(/Raise .* from 5 to 12\. Connections already open stay open/);
+    expect(raise.credential).toEqual({ ready: true, version: '1' });
+    expect((await applyAll(staging, raise)).map(result => result.success)).toEqual([true]);
+    expect(await limitsOf(staging)).toEqual([12, 12, 12]);
+    expect(await limitsOf(production)).toEqual([5, 5, 5]);
+    expect(record(staging)).toEqual({ ...before, connectionLimit: 12 });
+    expect(latestUrl(staging)).toBe(url);
+    expect(await reach(url)).toBe(record(staging).databaseName);
+    expect((await planned(planFor(staging, { ...shared, connections: 12 }))).actions).toEqual([]);
+    // Taking the setting away goes back to the default, and the record no longer carries a cap.
+    const lower = await planned(planFor(staging, shared));
+    expect(lower.actions.map(action => action.id)).toEqual(['shared-database:connections']);
+    expect(lower.actions[0]!.reason).toMatch(/Lower .* from 12 to 5/);
+    expect((await applyAll(staging, lower)).map(result => result.success)).toEqual([true]);
+    expect(await limitsOf(staging)).toEqual([5, 5, 5]);
+    expect(record(staging)).toEqual(before);
+    // A change that stopped part way left the server at 12 and the record saying so with a mark. Whatever the setup says next, the plan settles it.
+    await boot.query(`ALTER DATABASE "${before.databaseName}" CONNECTION LIMIT 12`);
+    const interrupted = { database: { ...before, connectionLimit: 12, connectionLimitPending: true as const } };
+    bindings.set(staging.id, interrupted);
+    const finish = await planned(planFor(staging, { ...shared, connections: 12 }));
+    expect(finish.actions.map(action => action.id)).toEqual(['shared-database:connections']);
+    expect(finish.actions[0]!.reason).toMatch(/^Finish setting .* to 12\./);
+    const undo = await planned(planFor(staging, shared));
+    expect(undo.actions[0]!.reason).toMatch(/Lower .* from 12 to 5/);
+    expect((await applyAll(staging, undo)).map(result => result.success)).toEqual([true]);
+    expect(await limitsOf(staging)).toEqual([5, 5, 5]);
+    expect(record(staging)).toEqual(before);
+  });
+
+  it('creates a new environment\'s database with the cap its setup asks for', async () => {
+    const tenant = { id: 'env-wide-cap', name: 'preview' };
+    google.connectionSecrets.set(secretIdOf(tenant), { labels: labelsOf(tenant), versions: [] });
+    try {
+      const plan = await planned(planFor(tenant, { ...shared, connections: 9 }));
+      expect(plan.actions[0]!.reason).toMatch(/up to 9 connections/);
+      expect((await applyAll(tenant, plan)).every(step => step.success)).toBe(true);
+      const name = record(tenant).databaseName!;
+      expect((await boot.query('SELECT datconnlimit FROM pg_database WHERE datname = $1', [name])).rows[0].datconnlimit).toBe(9);
+      expect(record(tenant).connectionLimit).toBe(9);
+      expect((await planned(planFor(tenant, { ...shared, connections: 9 }))).actions).toEqual([]);
+    } finally {
+      if (bindings.has(tenant.id)) await applyAll(tenant, await planned(planFor(tenant, undefined, { teardown: true })));
+      google.connectionSecrets.delete(secretIdOf(tenant));
+    }
+  });
+
   it('keeps no administrator password: each use sets a fresh one, and an older one stops working', async () => {
     expect(google.administratorPasswords.length).toBeGreaterThan(2);
     expect(new Set(google.administratorPasswords).size).toBe(google.administratorPasswords.length);

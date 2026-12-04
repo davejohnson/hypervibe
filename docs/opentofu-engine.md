@@ -878,7 +878,9 @@ That is one run. Not exercised by it, and still unconfirmed:
   the server is busy with another change.
 - Taking over a server whose create was interrupted (the import id format).
 - A list response carrying the warnings field for an unreachable region.
-- That the smallest tier allows about 25 connections.
+- That the smallest tier allows about 25 connections. Hypervibe budgets 20 of
+  them across the app's environments (`database.connections`, 5 each unless
+  set) and refuses a setup that asks for more.
 - Approving a removal plan on the review page (chat approval was used).
 - Deleting the Google project while the server's deletion protection is on.
 - An app spanning more than one Google project or region.
