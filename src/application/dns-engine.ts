@@ -553,9 +553,12 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         } else records.push({ ...record, authority: { kind: 'absent' } });
       }
       const conflicts = cnameConflictTypes(identity, record.name);
+      // A provider may already retain TXT alongside the serving alias. The exact import admits no DNS
+      // change, and the existing TXT snapshot is rechecked before apply. Never create this combination.
+      const retainingAlias = identity.provider === 'cloudflare' && Boolean(input.adoptOnly?.retainedAliasId) && record.name === input.domain;
       if (record.type === 'CNAME') for (const other of conflicts) {
-        if ((await read(record.name, other)).length) return blocked(`Existing ${other} records conflict with the desired CNAME for ${record.name}; preserve them and resolve the conflict explicitly.`);
-      } else if (conflicts.includes(record.type) && (await read(record.name, 'CNAME')).length) return blocked(`An existing CNAME conflicts with ${record.type} at ${record.name}.`);
+        if ((await read(record.name, other)).length && !(retainingAlias && other === 'TXT')) return blocked(`Existing ${other} records conflict with the desired CNAME for ${record.name}; preserve them and resolve the conflict explicitly.`);
+      } else if (conflicts.includes(record.type) && (await read(record.name, 'CNAME')).length && !(retainingAlias && record.type === 'TXT')) return blocked(`An existing CNAME conflicts with ${record.type} at ${record.name}.`);
     }
     const cname = input.requiredCertificateIssuer && input.records.find(r => r.purpose === 'traffic' && r.type === 'CNAME')?.values[0];
     const publicSecurity = input.remove ? undefined : await deps.security(input.domain, cname ? { cnameTarget: cname } : undefined);

@@ -250,6 +250,8 @@ describe('DNS shared application authority', () => {
     const record = { key: 'gcp_domain_cname', name, type: 'CNAME' as const, purpose: 'traffic' as const, values: [alias], ttl: 300, proxied: false };
     const live = { nativeId, name, type: 'CNAME' as const, values: [alias], ttl: 1, proxied: false };
     f.observations.set(name + '|CNAME', { status: 'present', value: [live] });
+    const unrelated = { nativeId: cfZoneId + '/verification', name, type: 'TXT' as const, values: ['unrelated-proof'], ttl: 3600 };
+    f.observations.set(name + '|TXT', { status: 'present', value: [unrelated] });
     f.spec.dns!.adoptRecords = [{ id: cfRecordId, name, type: 'CNAME', values: [alias] }];
     const prepare = (id: string) => prepareDnsEnginePlan({ ctx: f.ctx, project: f.project, environment: f.fresh(), environmentSpec: f.spec,
       owner: 'gcp-domain', domain: name, records: [record], adoptOnly: { mode: 'plan', providerDomainId: 'mapping-uid', retainedAliasId: id } }, f.deps);
@@ -263,6 +265,8 @@ describe('DNS shared application authority', () => {
     expect(checked.verifyPlannedChanges!({ resource_changes: [{ address, mode: 'managed', change: imported }] })).toBe(true);
     expect(checked.verifyPlannedChanges!({ resource_changes: [{ address, mode: 'managed', change: { ...imported, actions: ['update'] } }] })).toBe(false);
     expect(JSON.stringify(checked.configuration.files)).toContain('"ttl":1');
+    expect(JSON.stringify(checked.configuration.files)).not.toContain('unrelated-proof');
+    expect(f.observations.get(name + '|TXT')).toEqual({ status: 'present', value: [unrelated] });
     f.observations.set(name + '|CNAME', { status: 'present', value: [{ ...live, proxied: true }] });
     expect((await prepare(cfRecordId)).blocked).toBeDefined();
     expect(f.apply).not.toHaveBeenCalled();
