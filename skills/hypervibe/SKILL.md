@@ -14,6 +14,9 @@ Help the user bring their existing application to the web and operate it through
 Hypervibe's desired-state engine. Preserve their chosen providers, topology,
 environment policy, and task scope. Describe practical outcomes in plain language.
 
+For topology choices, migrations and consolidation, use the accompanying
+`hypervibe-architecture` skill before choosing the environment or data to move.
+
 The command names here are Hypervibe's canonical names. Use the corresponding
 connected tools as the client exposes them; client-added prefixes may differ.
 Use available Hypervibe MCP tools directly. If the integration is unavailable,

@@ -1,0 +1,16 @@
+---
+name: hypervibe-architecture
+description: Plan a cloud topology or migration for an app managed by Hypervibe. Use when choosing which environments to keep, consolidating resources, changing traffic or data ownership, or comparing designs under a budget.
+---
+
+# Plan the architecture around the running app
+
+Start with the outcome the owner wants. Identify environments by what they serve, the data they hold and their provider identities. A new environment with the desired name can still be the wrong one to keep.
+
+For an existing app, compare the repository's desired state with Hypervibe's read-only observations. Follow a real request from its public hostname to its origin. Locate current writes, jobs, uploads and any other callers of resources the change would affect. The DNS record, a forwarding service and the underlying hosting attachment can have different owners. A successful health check confirms a response; use route evidence to identify which app responded. A copy receipt establishes what matched at its recorded time.
+
+Show the proposed layout in the owner's terms. Say what stays, what moves, what goes away, and why. Prefer changing the serving app in place when its identity and data can be preserved. If a replacement is necessary, identify the dependency it solves. Distinguish a shared database server from shared tables or credentials. Keep the owner's cost ceiling, retention choices and acceptable downtime with the proposal. Check fixed charges and usage separately; omit an optional service that exceeds the ceiling.
+
+Order the move around actual dependencies. For each consequential step explain what could stop working, the evidence behind it, and the check that would allow the next step. Verify a replacement through its intended public path while recovery is still possible. Decide which copy can accept writes during a data move and how new writes would survive a rollback. Retire resources in their exact provider scope, after their consumers have moved. Keep or discard historical copies according to the owner's decision.
+
+Use Hypervibe's operating skill and supported plan and apply workflow. Put app-specific consequences alongside the relevant actions in the review using the facilities available in that version. Identify any material consequence the saved review cannot represent before presenting it for approval. A different operation or a similarly named resource is not a substitute for a missing capability. Report the specific gap and continue independent work.
