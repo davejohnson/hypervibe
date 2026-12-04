@@ -261,14 +261,14 @@ export function gcpReviewPlans(root: string, history: ReviewHistory, wanted?: st
   if (wanted && !/^(probe|setup)-/.test(wanted)) return [];
   const result: NativeReviewArtifact[] = [];
   const engine = path.join(root,'engine');
-  for (const gcp of subdirectories(engine,/^gcp$/)) {
+  for (const gcp of subdirectories(engine,/^(gcp|google-recaptcha)$/)) {
     for (const project of subdirectories(gcp,/^[a-z0-9_-]{1,128}$/i)) {
       for (const target of subdirectories(project,/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/)) {
         const shared = path.join(target,'project-shared');
         const directory = path.join(shared,'plans');
         if (!fs.lstatSync(shared,{throwIfNoEntry:false})?.isDirectory() || !fs.lstatSync(directory,{throwIfNoEntry:false})?.isDirectory()) continue;
         const scope = {projectId:path.basename(project),gcpProjectId:path.basename(target)};
-        if (!wanted || wanted.startsWith('probe-')) {
+        if (path.basename(gcp) === 'gcp' && (!wanted || wanted.startsWith('probe-'))) {
           // A broken journal cannot authorize a check. Other projects and setup reports remain readable.
           try { result.push(...probeReviews(directory,scope,wanted)); } catch { /* No verifiable probe rows. */ }
         }

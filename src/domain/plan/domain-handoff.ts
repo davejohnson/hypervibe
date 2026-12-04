@@ -41,6 +41,13 @@ export function ownedEdgeEndpoint(environment: Environment | null) {
   } catch { return undefined; }
 }
 
+/** OpenTofu marks unknown leaves as true. It also emits empty masks for known arrays and objects. */
+function unknownPlannedField(mask: unknown): boolean {
+  if (mask === undefined || mask === false) return false;
+  if (!mask || typeof mask !== 'object') return true;
+  return Object.values(mask).some(unknownPlannedField);
+}
+
 /** Inspect the provider's complete saved DNS change, including identity and proxy state. TXT content remains private. */
 export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dns: HandoffDnsStage): boolean {
   const { stage } = dns;
@@ -75,7 +82,7 @@ export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dn
         || before.content !== (action === 'update' ? (proxied ? dns.googleHost : new URL(review.edge.origin).hostname) : targetHost)
         || change.after_unknown === true || ['content','proxied','ttl'].some(key => change.after_unknown?.[key])) return false;
       for (const field of ['zone_id','name','type','private_routing','comment','tags','settings','priority','data']) {
-        if (change.after_unknown?.[field] || !isDeepStrictEqual(before[field], after[field])) return false;
+        if (unknownPlannedField(change.after_unknown?.[field]) || !isDeepStrictEqual(before[field], after[field])) return false;
       }
       if (after.id && after.id !== before.id) return false;
       continue;
@@ -85,7 +92,7 @@ export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dn
       || after.content.toLowerCase().replace(/\.$/, '') !== targetHost || action === 'no-op' && !isDeepStrictEqual(before, after)
       || after.id && after.id !== before.id || change.after_unknown === true || change.after_unknown?.content === true) return false;
     for (const field of ['zone_id','name','type','ttl','proxied','private_routing','comment','tags','settings','priority','data']) {
-      if (change.after_unknown?.[field] === true || !isDeepStrictEqual(before[field], after[field])) return false;
+      if (unknownPlannedField(change.after_unknown?.[field]) || !isDeepStrictEqual(before[field], after[field])) return false;
     }
   }
   return seen.has(review.recordAddress) && (stage === 'direct' || stage === 'restore-worker' || stage === 'cleanup' || review.verification.every(record => seen.has(record.address)));

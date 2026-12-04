@@ -17,6 +17,7 @@ import {
 } from '../domain/registry/provider.registry.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
+import { prepareRecaptchaApi } from '../application/recaptcha-api-setup.js';
 import { prepareSecretScopeAccess } from '../application/secret-scope-access.js';
 import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
@@ -313,6 +314,28 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const confirm = requireBrowserApproval || explicitConfirmation;
       if (requireBrowserApproval && !/^(?:setup|probe)-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(gcpSetupPlanId!)) {
         return commandError('VALIDATION', 'Use the exact saved plan ID from the browser review.');
+      }
+      if (action === 'prepare' && provider === recaptchaProvider) {
+        const allowed = ['action', 'provider', 'project', 'scope', 'environment', 'confirm', 'gcpSetupPlanId'];
+        if (!projectRef || suppliedOptionNames(input).some(name => !allowed.includes(name))) {
+          return commandError('VALIDATION', 'Select the app and its reCAPTCHA environment or exact repository#gcp:project scope. This setup uses your current Google sign-in.');
+        }
+        if (explicitConfirmation !== undefined) {
+          return commandError('VALIDATION', 'Approve the saved reCAPTCHA API plan in the browser, then continue with its plan ID.');
+        }
+        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const target = recaptchaConnectionScope(project, environment, scope);
+        if ('error' in target) return commandError('VALIDATION', target.error);
+        const result = await prepareRecaptchaApi(project, target.scope, gcpSetupPlanId);
+        if (result.enabled) return commandSuccess(result, { hint: 'Verify the Google reCAPTCHA connection, then preview the website key.' });
+        if (!result.planId) return commandError('PROVIDER_ERROR', 'Google reCAPTCHA setup did not return a saved plan. Preview again.');
+        const message = `Enable the Google reCAPTCHA API in ${result.gcpProjectId}? This prepares the project for keys and their usage charges. This step turns on the API.`;
+        const retryInput = { project: project.name, provider, action, scope: target.scope, ...(environment && { environment }),
+          gcpSetupPlanId: result.planId };
+        return {
+          ...commandSuccess(result, { agentInstruction: { action: 'ask_user', message } }),
+          confirmation: { message, retryInput, completeInput: true },
+        };
       }
       const transferAccess = migrationAccess && provider ? providerRegistry.get(provider)?.migrationAccess : undefined;
       if ((migrationAccess === 'prepare-bucket-copy') !== (migrationStorage !== undefined) ||

@@ -391,9 +391,13 @@ function releasing(ctx: CommandContext, params: Params) {
   return Boolean(target?.platformBindings.edgeDomain ?? target?.platformBindings.directDomain) && !params.spec.environments[params.environmentName]?.edgeDomain;
 }
 
-export async function planDomainHandoff(ctx: CommandContext, params: Params): Promise<SavedDnsPlan | { blocked: string[] }> {
+export async function planDomainHandoff(ctx: CommandContext, params: Params, allowPendingCertificate = false): Promise<SavedDnsPlan | { blocked: string[] }> {
   try {
     const owner = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+    const direct = forwardedDirectRoute(params.spec.environments[params.environmentName], owner);
+    if (allowPendingCertificate && (params.spec.environments[params.environmentName]?.production !== false || !direct || 'blocked' in direct)) {
+      return stop('DNS-first certificate issuance is available only for an explicitly non-production environment moving its existing Worker hostname to Google.');
+    }
     if (owner?.platformBindings.directDomainSwitch && params.spec.environments[params.environmentName]?.edgeDomain) {
       const restored = await inspectWorkerRestore(ctx, params, owner);
       if (restored.forwarding && !restored.dns.pending) {
@@ -411,11 +415,10 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params): Pr
       for (const action of prepared.actions) if (action.type === 'update') action.reason = 'Restore the original proxied CNAME and forward this hostname through the verified Worker again.';
       return persistDnsPlanRun(ctx, { ...params, environment: owner, prepared, source: { kind: 'domain-handoff', ...handoff } });
     }
-    const direct = forwardedDirectRoute(params.spec.environments[params.environmentName], owner);
     if (direct) {
       if ('blocked' in direct) return blocked(direct.blocked);
       const review = direct.review;
-      const observed = await inspectDirectHandoff(ctx, params, review);
+      const observed = await inspectDirectHandoff(ctx, params, review, allowPendingCertificate);
       if (observed.switched && !observed.dns.pending) {
         await verifyPublicDirectRoute(observed);
         if (owner?.platformBindings.directDomain) return saveStep(ctx, params, observed.target, review, actionFor(review, 'verify-direct'), false);
@@ -430,9 +433,11 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params): Pr
         records: [{ key: observed.dns.traffic.key, name: review.hostname, type: 'CNAME', values: [dnsStep.googleHost], ttl: 1, proxied: false }] });
       if (prepared.blocked) return { blocked: prepared.blocked };
       if (prepared.ready || !dnsStepFits(review, observed.dns, 'direct', prepared.actions)) return stop('The DNS plan did not update the one recorded CNAME in place. The current route is kept.');
-      for (const action of prepared.actions) if (action.type === 'update') action.reason = `Point the same DNS record for ${review.hostname} to ${dnsStep.googleHost} and turn off the Cloudflare proxy. Google’s certificate and direct health check passed. Keep the Worker route until public DNS and HTTPS verify.`;
+      for (const action of prepared.actions) if (action.type === 'update') action.reason = observed.awaitingCertificate
+        ? `Point ${review.hostname} to ${dnsStep.googleHost} and disable the Cloudflare proxy so Google can issue the certificate. HTTPS can be unavailable until Google finishes. ${observed.rollback}`
+        : `Point the same DNS record for ${review.hostname} to ${dnsStep.googleHost} and turn off the Cloudflare proxy. Google’s certificate and direct health check passed. Keep the Worker route until public DNS and HTTPS verify.`;
       return persistDnsPlanRun(ctx, { ...params, environment: observed.target, prepared, source: { kind: 'domain-handoff', stage: 'direct', review,
-        googleHost: dnsStep.googleHost, mapping: observed.mapping.sourceFingerprint } });
+        googleHost: dnsStep.googleHost, mapping: observed.mapping.sourceFingerprint, ...(observed.awaitingCertificate && { allowPendingCertificate: true }) } });
     }
     if (releasing(ctx, params)) return await planRelease(ctx, params);
     const observed = await inspect(ctx, params);
@@ -484,7 +489,7 @@ export async function verifyHandoffDnsSource(ctx: CommandContext, params: Omit<P
   const reviewed = handoffReviewSchema.parse(source.review);
   if (reviewed.sourceId !== descriptor.state.environmentId) return stop('The saved DNS plan has a different handoff source.');
   if (source.stage === 'direct') {
-    const observed = await inspectDirectHandoff(ctx, { ...params, environmentName: reviewed.targetEnvironment }, reviewed);
+    const observed = await inspectDirectHandoff(ctx, { ...params, environmentName: reviewed.targetEnvironment }, reviewed, source.allowPendingCertificate === true);
     if (observed.mapping.sourceFingerprint !== source.mapping || source.googleHost !== observed.direct.host || !dnsStepFits(reviewed, observed.dns, 'direct', actions)
       || !verifyHandoffDnsPayload(ctx, descriptor, reviewed, { stage: 'direct', googleHost: observed.direct.host })) return stop('The Google endpoint or saved CNAME plan changed after review.');
     if (!observed.switched) await verifyWorker(reviewed.edge);

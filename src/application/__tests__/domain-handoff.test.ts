@@ -198,8 +198,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { outcomes: { [address!]: 'succeeded' }, diagnostics: [] };
     });
     const params = { project: app, spec: saved.spec, environmentName: 'next', specRevision: saved.revision };
-    const plan = async () => {
-      const p = await planDomainHandoff(ctx, params);
+    const plan = async (allowPendingCertificate = false) => {
+      const p = await planDomainHandoff(ctx, params, allowPendingCertificate);
       if ('blocked' in p) throw new Error(p.blocked.join(' '));
       return p;
     };
@@ -315,6 +315,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const proof = { address: review.verification[0]!.address, type: 'cloudflare_dns_record', mode: 'managed',
       change: { actions: ['no-op'], before: verification, after: verification } };
     const planShape = (traffic: unknown, txt: unknown) => ({ resource_changes: [traffic, txt] });
+    const dnsFirst = { stage: 'direct' as const, googleHost: 'ghs.googlehosted.com' };
+    const forwarded = { ...record, settings: {}, tags: [], content: f.native };
+    const directChange = { actions: ['update'], before: forwarded, after: { ...forwarded, content: dnsFirst.googleHost, proxied: false } };
+    const switching = (after_unknown: unknown) => ({ resource_changes: [{ ...cname, change: { ...directChange, after_unknown } }] });
+    // OpenTofu retains the shape of known collections in its after_unknown mask.
+    expect(exactHandoffDnsChanges(switching({ tags: [], settings: {}, modified_on: true }), review, dnsFirst)).toBe(true);
+    expect(exactHandoffDnsChanges(switching({ tags: [true] }), review, dnsFirst)).toBe(false);
+    expect(exactHandoffDnsChanges(switching({ settings: { flatten_cname: true } }), review, dnsFirst)).toBe(false);
+
     expect(exactHandoffDnsChanges(planShape(cname, proof), review, { stage: 'route' })).toBe(true);
     expect(exactHandoffDnsChanges(planShape({ ...cname, change: { ...cname.change, after: { ...cname.change.after, content: 'different-origin.example.net' } } }, proof), review, { stage: 'route' })).toBe(false);
     expect(exactHandoffDnsChanges(planShape({ ...cname, change: { ...cname.change, after: { ...cname.change.after, proxied: false } } }, proof), review, { stage: 'route' })).toBe(false);
@@ -592,14 +601,18 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(domainHandoffBlocker(f.params.spec, 'next', target(), true)).toMatch(/hostname|forward/i);
     });
 
-    it.each([false, true])('switches an issued mapping after checking TLS again, preserving the old route for one TTL (rollback %s)', async rollback => {
+    it.each([{ dnsFirst: false, rollback: false }, { dnsFirst: false, rollback: true }, { dnsFirst: true, rollback: false }, { dnsFirst: true, rollback: true }])('switches the DNS record and keeps the Worker until HTTPS is verified (DNS first $dnsFirst, rollback $rollback)', async ({ dnsFirst, rollback }) => {
       const { f, target } = await moved();
       const env = f.params.spec.environments.next!;
-      const original = structuredClone(f.params.spec);
       delete env.edgeDomain;
       delete f.params.spec.environments.production;
       env.domain = hostname;
       env.dns = { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'off' } };
+      const additional = dnsFirst && rollback;
+      if (additional) {
+        env.domains = [{ domain: hostname, service: 'web', dns: env.dns }];
+        env.domain = 'other.example.com';
+      }
       f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
       vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({ environment: target(), adapter: {}, gcpProjectId: 'demo-project', region: 'us-central1' } as engine.EngineContext);
       const mapping = { state: 'present' as const, domain: hostname, uid: 'mapping-1', namespace: 'demo-project', serviceName: 'web-next', ready: false, certificate: 'pending',
@@ -611,22 +624,49 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       vi.spyOn(googleMapping, 'domainHttpsReady').mockResolvedValue(true);
       await expect(f.plan()).rejects.toThrow(/certificate/);
       expect(f.writes).toEqual([]);
-      mapping.ready = true;
-      const plan = await f.plan();
+      if (dnsFirst) {
+        await expect(f.plan(true)).rejects.toThrow(/non-production/);
+        env.production = false;
+        f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
+        await expect(f.plan(true)).rejects.toThrow(/certificate/i);
+        Object.assign(mapping, { waitingForCertificate: true });
+      } else mapping.ready = true;
+      const plan = await f.plan(dnsFirst);
       expect(plan.confirmActions).toEqual(['dns:' + f.trafficAddress]);
-      probe.mockResolvedValue(false);
+      if (dnsFirst) {
+        const warning = plan.actions.find(action => action.requiresConfirm)?.reason;
+        expect(warning).toMatch(/HTTPS.*unavailable/);
+        expect(warning).toContain(additional ? 'remove the example.com entry from domains' : 'remove the primary domain and its DNS settings');
+        Object.assign(mapping, { waitingForCertificate: false });
+      } else probe.mockResolvedValue(false);
       expect(await f.apply(plan)).toMatchObject({ result: { success: false } });
       expect(f.writes).toEqual([]);
-      probe.mockResolvedValue(true);
-      expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
+      Object.assign(mapping, { waitingForCertificate: dnsFirst });
+      probe.mockResolvedValue(!dnsFirst);
+      expect(await f.apply(await f.plan(dnsFirst))).toMatchObject({ result: { success: true } });
       expect(f.writes).toEqual(['switch-cname-in-place']);
-      await expect(f.plan()).rejects.toThrow(/five-minute/);
+      if (dnsFirst) {
+        await expect(f.plan(true)).rejects.toThrow(/certificate/i);
+        expect(f.mutable.script).toBe(true);
+        if (!rollback) {
+          mapping.ready = true;
+          probe.mockResolvedValue(true);
+          await expect(f.plan()).rejects.toThrow(/five-minute/);
+        }
+      } else await expect(f.plan()).rejects.toThrow(/five-minute/);
       expect(f.mutable.script).toBe(true);
       expect(f.mutable.cname).toBe(true);
       f.mutable.modifiedAt = new Date(Date.now() - 310_000).toISOString();
       if (rollback) {
-        f.params.spec = original;
-        f.params.specRevision = new SpecStore().replace(f.params.project, original).revision;
+        env.edgeDomain = { ...route };
+        expect(projectSpecSchema.safeParse(f.params.spec).success).toBe(false);
+        if (additional) env.domains = env.domains!.filter(item => item.domain !== hostname);
+        else {
+          delete env.domain;
+          delete env.dns;
+        }
+        const restored = projectSpecSchema.parse(f.params.spec);
+        f.params.specRevision = new SpecStore().replace(f.params.project, restored).revision;
         f.mutable.script = false;
         await expect(f.plan()).rejects.toThrow(/script/);
         f.mutable.script = true;

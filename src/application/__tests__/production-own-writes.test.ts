@@ -20,8 +20,9 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
 const setup = (staging: Record<string, unknown> = {}) => ({ version: 1, project: 'shop', environments: {
-  staging: { hosting: { provider: 'railway' }, services: { web: {} }, ...staging },
-  'staging-gcp': { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
+  staging: { hosting: { provider: 'railway' }, domain: 'staging.example.com', domainProxy: true, services: { web: {} }, ...staging },
+  'staging-gcp': { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } },
+  elsewhere: { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
 
 /** A published, clean checkout of an app whose staging environment is being moved to another cloud. */
 function moving() {
@@ -56,6 +57,12 @@ it('lets a move continue with the records and the pause it wrote itself, and not
   writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(setup({ maintenance: { enabled: true, mode: 'application', page: 'active' } })));
   expect(await refused('hv_migrate', move)).toBe('admitted');
   expect(await refused('hv_plan', { env: 'staging' })).toEqual(unpublished);
+  // Where the cutover then sends the moved environment's visitors: the environment being moved to, and no other.
+  const paused = { enabled: true, mode: 'application', page: 'off' };
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(setup({ maintenance: paused, domainTarget: { environment: 'staging-gcp', service: 'web' } })));
+  expect(await refused('hv_migrate', move)).toBe('admitted');
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(setup({ maintenance: paused, domainTarget: { environment: 'elsewhere', service: 'web' } })));
+  expect(await refused('hv_migrate', move)).toEqual(unpublished);
   // Any other unpublished edit to the setup still stops the move.
   writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(setup({ maintenance: { enabled: true, mode: 'application', page: 'active' }, services: { web: {}, extra: {} } })));
   expect(await refused('hv_migrate', move)).toEqual(unpublished);

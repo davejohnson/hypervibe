@@ -775,12 +775,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input and base-value syncing; the private .env.<env> scaffold is still prepared. Ignored for repository-only plans, which never load deploy env files.'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database\'s final snapshot (or, for an environment already torn down, plan deleting just that snapshot). Default keeps it so the data can be restored.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
+      allowPendingCertificate: z.boolean().optional().describe('scope="domain-handoff" only. For an explicitly non-production hostname, review switching its DNS to Google before certificate issuance. HTTPS can be unavailable and the Worker stays available for rollback.'),
       sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only, and only when Hypervibe says this computer\'s record of a moved address differs from the copy in the project\'s shared cloud storage. use-shared replaces this computer\'s copy with the shared one; keep-local makes this computer\'s copy the shared one. Ask the user which; never choose for them.'),
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys whose value is already set on the hosting provider by its owner. The plan accepts that value as it stands: it records its fingerprint and writes nothing. Use when the owner set the value directly instead of supplying it here. Needs one readable value that every service agrees on.'),
     },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, replacementDelivery }, sharedNotes) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, replacementDelivery, allowPendingCertificate }, sharedNotes) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (replacementDelivery !== undefined && scope !== 'test-inbound-retirement') return commandError('VALIDATION', 'replacementDelivery only applies to retirement of a test inbox.');
+      if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return commandError('VALIDATION', 'allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
         return commandError('VALIDATION', 'sharedRecord applies to scope="domain-handoff" only.', { next: ['hv_plan'] });
       }
@@ -931,7 +933,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           return commandError('VALIDATION', 'A hostname handoff takes only project, target env and scope.');
         }
         if (!routingSpec) return commandError('NOT_FOUND', 'Declare the target edgeDomain in the project spec first.');
-        const plan = await planDomainHandoff(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment });
+        const plan = await planDomainHandoff(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, allowPendingCertificate);
         if ('blocked' in plan) return commandError('VALIDATION', 'The hostname handoff is blocked.', { details: { blocked: plan.blocked } });
         const pending = plan.actions.some(action => action.type !== 'noop');
         return commandSuccess({ planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId), scope, environment: plan.environmentName,
