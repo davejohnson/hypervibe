@@ -541,11 +541,11 @@ export const planRunDocumentSchema = z.object({
     const step = z.enum(handoffSteps).safeParse(action?.metadata?.step);
     if (!review.success || !step.success || !action || document.actions.length !== 1 || action.metadata?.operation !== 'domainHandoff'
       || action.id !== `domain-handoff:${step.data}:${review.data.hostname}` || action.resource.kind !== 'domain'
-      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy', withdraw: 'destroy', 'verify-direct': 'noop', 'forget-direct': 'destroy', 'resume-worker': 'update' } as const)[step.data] || !action.verified
+      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy', withdraw: 'destroy', 'retire-forwarder': 'destroy', 'verify-direct': 'noop', 'forget-direct': 'destroy', 'resume-worker': 'update' } as const)[step.data] || !action.verified
       || action.resource.name !== review.data.hostname || action.resource.provider !== (step.data === 'detach' ? review.data.sourceProvider : 'cloudflare')
       || action.type !== 'noop' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
       || document.inputRequired?.length || document.environmentName !== review.data.targetEnvironment
-      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], !['verify','verify-direct','release','withdraw','forget-direct','resume-worker'].includes(step.data) ? [review.data.sourceId] : [])) {
+      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], !['verify','verify-direct','release','withdraw','retire-forwarder','forget-direct','resume-worker'].includes(step.data) ? [review.data.sourceId] : [])) {
       ctx.addIssue({ code: 'custom', message: 'A domain handoff requires one exact reviewed action and both environment identities.' });
     }
     return;

@@ -109,6 +109,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     });
     vi.spyOn(cloudflare, 'getCloudflareAdapter').mockImplementation(() => (mutable.cloudflareMissing ? { error: 'No Cloudflare connection found.' } : { adapter: {
       verifyTrafficScript: vi.fn(async () => mutable.script && mutable.edge === 'present'),
+      inspectRetiredForwarder: vi.fn(async () => mutable.script ? 'owned' : 'absent'),
+      deleteRetiredForwarder: vi.fn(async () => { mutable.script = false; writes.push('remove-unused-script'); }),
       withdrawTrafficRoute: vi.fn(async () => { mutable.edge = 'gone'; writes.push('withdraw-route'); return { success: true, message: 'withdrawn' }; }),
       prepareTrafficEdge: vi.fn(async () => { if (mutable.edge !== 'present') throw new Error('The exact retained maintenance route is missing, changed or shadowed.'); }),
       ensureTrafficEdge: vi.fn(), ensureMaintenanceEdge: vi.fn(), removeMaintenanceEdge,
@@ -198,8 +200,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { outcomes: { [address!]: 'succeeded' }, diagnostics: [] };
     });
     const params = { project: app, spec: saved.spec, environmentName: 'next', specRevision: saved.revision };
-    const plan = async (allowPendingCertificate = false) => {
-      const p = await planDomainHandoff(ctx, params, allowPendingCertificate);
+    const plan = async (allowPendingCertificate = false, retireForwarder = false) => {
+      const p = await planDomainHandoff(ctx, params, allowPendingCertificate, retireForwarder);
       if ('blocked' in p) throw new Error(p.blocked.join(' '));
       return p;
     };
@@ -691,6 +693,12 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(complete.confirmActions).toEqual([]);
       expect(complete.actions[0]?.reason).toContain('directly');
       expect(await f.apply(complete)).toMatchObject({ result: { success: true } });
+      const cleanup = await f.plan(false, true);
+      expect(cleanup.confirmActions).toEqual(['domain-handoff:retire-forwarder:' + hostname]);
+      expect(await f.apply(cleanup)).toMatchObject({ result: { success: true } });
+      expect(f.writes.at(-1)).toBe('remove-unused-script');
+      expect(target().platformBindings.directDomain).toBeDefined();
+      expect((await f.plan(false, true)).confirmActions).toEqual([]);
     });
 
     it('refuses to tear down an environment that still forwards a moved hostname and names the way out', async () => {
