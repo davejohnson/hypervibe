@@ -20,7 +20,7 @@ export type EngineFixtureCloud = 'aws' | 'azure' | 'gcp';
 const SPEC_NAMES = {
   aws: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds', placement: 'app' }, storage: 's3' },
   azure: { hosting: { provider: 'azure', engine: 'opentofu' }, database: { provider: 'azure-postgres', placement: 'app', version: 17 }, storage: 'azureblob' },
-  gcp: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql' }, storage: 'gcs' },
+  gcp: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql', deletionProtection: false }, storage: 'gcs' },
 } as const;
 
 /**
