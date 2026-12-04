@@ -1,3 +1,4 @@
+import type { GoogleProjectOperator } from '../spec/project-engine-state.js';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -13,6 +14,7 @@ import { GCP_SECRET_SCOPE_CONTRIBUTION } from './gcp-secret-scope.js';
 import type { Project } from '../entities/project.entity.js';
 import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection } from './gcp-environment-target.js';
 import { getProjectScopeHints } from './project-scope.js';
+import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import {
   BUDGET_APIS, BUDGET_PERMISSIONS, environmentBudgetRole,
   GCS_PREPARE_ADDONS,
@@ -66,6 +68,7 @@ interface ServiceAccountCredentials {
   project_id?: string;
   private_key?: string;
   client_email?: string;
+  client_id?: string;
 }
 
 interface IamBinding {
@@ -140,6 +143,7 @@ export async function runCloudPrepare(params: {
   migrationStorage?: string;
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
+  workerOperator?: GoogleProjectOperator;
   defaultAdminAccessTokenProvider?: () => Promise<string>;
   confirm?: boolean;
 }): Promise<Record<string, unknown> & { success: boolean }> {
@@ -165,16 +169,29 @@ export async function runCloudPrepare(params: {
     return { success: false, error: `Cloud preparation does not support provider: ${provider}` };
   }
 
+  const operator = params.workerOperator;
+  if (operator && (workerAccess !== 'check' || !params.environmentProjectId || !params.environmentName ||
+      (deployServiceAccountEmail && deployServiceAccountEmail !== operator.deployment.email) ||
+      (runtimeServiceAccountEmail && runtimeServiceAccountEmail !== operator.runtime.email))) {
+    return { success: false, error: 'Inspect the worker using the two identities saved for this environment.' };
+  }
   const resolved = resolveGcpBootstrapTarget({
     environmentProjectId: params.environmentProjectId,
     allowRepositoryDefault: params.allowRepositoryDefault,
+    workerOperator: operator,
+    workerAccess,
     project,
     gcpProjectId,
-    deployServiceAccountEmail,
-    runtimeServiceAccountEmail,
+    deployServiceAccountEmail: operator?.deployment.email ?? deployServiceAccountEmail,
+    runtimeServiceAccountEmail: operator?.runtime.email ?? runtimeServiceAccountEmail,
   });
   if (!resolved.success) {
     return { success: false, error: resolved.error };
+  }
+
+  if (workerAccess === 'check' && (confirm || params.gcpSetupPlanId || params.requireBrowserApproval ||
+      gcsAccess || queueAccess || memorystoreAccess || budgetAccess || params.migrationAccess)) {
+    return { success: false, error: 'Check worker access separately. Omit confirmation, saved plans and other preparation options.' };
   }
 
   if ((params.migrationAccess === 'prepare-bucket-copy') !== (params.migrationStorage !== undefined) ||
@@ -338,6 +355,7 @@ export async function runCloudPrepare(params: {
     };
   }
 
+  let workerAccessObservation: Awaited<ReturnType<GcpBootstrapClient['getWorkerAccess']>> | undefined;
   let savedReview: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
   try {
     if (getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.deployServiceAccountEmail)) {
@@ -347,6 +365,21 @@ export async function runCloudPrepare(params: {
       ?? (adminAuth === 'default' || (!confirm && !adminCredentialsJson)
         ? await (params.defaultAdminAccessTokenProvider ?? getDefaultAdminAccessToken)()
         : await getAccessTokenFromServiceAccount(parseAdminCredentials(adminCredentialsJson)));
+    if (!confirm && workerAccess) {
+      const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
+      const isolation = resolved.runtimeServiceAccountEmail
+        ? getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.runtimeServiceAccountEmail) : undefined;
+      const recorded = getCloudPreparation(project, profile.provider, params.environmentProjectId);
+      const previousRuntimeId = recorded?.gcpProjectId === resolved.gcpProjectId &&
+        recorded.runtimeServiceAccountEmail === resolved.runtimeServiceAccountEmail ? recorded.runtimeServiceAccountUniqueId : undefined;
+      workerAccessObservation = await client.getWorkerAccess(resolved, {
+        projectNumber: isolation?.projectNumber,
+        deploymentId: operator?.deployment.id,
+        deploymentClientId: resolved.deploymentClientId,
+        runtimeIds: [isolation?.runtimeUniqueId, previousRuntimeId, operator?.runtime.id].filter((id): id is string => !!id),
+      });
+      if (workerAccess === 'check') return { success: true, mode: 'inspection', workerAccessObservation };
+    }
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
     const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
@@ -365,8 +398,8 @@ export async function runCloudPrepare(params: {
         ...(runtimeMember ? runtimeRevokeRoles.map((role) => projectIamAddress(runtimeMember, role)) : []),
       ] } : {}) });
     savedReview = setup;
-    if (!setup.success) return { ...setup, plan };
-    if (!confirm) return { ...setup, plan, requiresConfirmation: true,
+    if (!setup.success) return { ...setup, plan, ...(workerAccessObservation && { workerAccessObservation }) };
+    if (!confirm) return { ...setup, plan, ...(workerAccessObservation && { workerAccessObservation }), requiresConfirmation: true,
       message: 'Review these exact Google Cloud setup actions, then confirm the saved preview.' };
     const observed = await verifyPreparedInfrastructure(token, plan, project.id);
     const { enabledApis, runtimeServiceAccountIamResult, runtimeSelfIamResult, iamResult, runtimeIamResult } = observed;
@@ -490,6 +523,15 @@ export async function runCloudPrepare(params: {
         ],
     };
   } catch (error) {
+    if (workerAccess === 'check') {
+      return {
+        success: false, mode: 'inspection',
+        error: 'Hypervibe could not authenticate or resolve the selected worker connection.',
+        requiredReadPermissions: ['resourcemanager.projects.get', 'resourcemanager.projects.getIamPolicy',
+          'serviceusage.services.get', 'iam.serviceAccounts.get', 'iam.serviceAccounts.getIamPolicy'],
+        nextStep: 'Use a Google identity that can read the selected project and service accounts. For local sign-in, run "gcloud auth application-default login" or set GOOGLE_APPLICATION_CREDENTIALS to an authorized credential file, then retry the same worker access check.',
+      };
+    }
     const reviewRecorded = savedReview?.finishReview?.('failed');
     const failureCategory = classifyPrepareError(error, adminAuth);
     auditRepo.create({
@@ -559,9 +601,11 @@ function resolveGcpBootstrapTarget(params: {
   gcpProjectId?: string;
   environmentProjectId?: string;
   allowRepositoryDefault?: boolean;
+  workerOperator?: GoogleProjectOperator;
+  workerAccess?: WorkerPrepareAccess;
   deployServiceAccountEmail?: string;
   runtimeServiceAccountEmail?: string;
-}): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
+}): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; deploymentClientId?: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
   const { environmentProjectId } = params;
   if (environmentProjectId !== undefined && !GCP_PROJECT_ID_PATTERN.test(environmentProjectId)) {
     return { success: false, error: 'Select a valid GCP project ID for this environment before preparing it.' };
@@ -569,8 +613,10 @@ function resolveGcpBootstrapTarget(params: {
   if (environmentProjectId !== undefined && params.gcpProjectId !== undefined && params.gcpProjectId !== environmentProjectId) {
     return { success: false, error: 'The requested GCP project differs from the project selected for this environment.' };
   }
-  const cloudRunConnection = environmentProjectId === undefined
-    ? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
+  const workerRepository = params.workerAccess === 'check' && environmentProjectId === undefined && parseGitHubRepoFromRemote(params.project.gitRemoteUrl);
+  const repositoryKey = workerRepository ? connectionRepo.findByProviderAndScope('cloudrun', workerRepository) : undefined;
+  const cloudRunConnection = params.workerOperator ? undefined : environmentProjectId === undefined
+    ? repositoryKey ?? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
     : findPinnedGcpConnection(connectionRepo, getSecretStore(), ['cloudrun'], params.project.gitRemoteUrl, environmentProjectId, params.allowRepositoryDefault);
   if (environmentProjectId !== undefined && cloudRunConnection && cloudRunConnection.status !== 'verified') {
     return { success: false, error: 'Verify the Cloud Run connection for the selected environment project before preparing it.' };
@@ -593,7 +639,8 @@ function resolveGcpBootstrapTarget(params: {
     }
   }
   const gcpProjectId = environmentProjectId ?? params.gcpProjectId ?? cloudRunCreds?.projectId ?? cloudRunCreds?.project_id;
-  const deployServiceAccountEmail = params.deployServiceAccountEmail ?? nestedServiceAccount?.client_email ?? cloudRunCreds?.client_email;
+  const deployCredentials = nestedServiceAccount?.client_email ? nestedServiceAccount : cloudRunCreds;
+  const deployServiceAccountEmail = params.deployServiceAccountEmail ?? deployCredentials?.client_email;
   const runtimeServiceAccountEmail = params.runtimeServiceAccountEmail
     ?? cloudRunCreds?.runtimeServiceAccountEmail;
 
@@ -633,6 +680,7 @@ function resolveGcpBootstrapTarget(params: {
     gcpProjectId,
     deployServiceAccountEmail,
     ...(runtimeServiceAccountEmail ? { runtimeServiceAccountEmail } : {}),
+    ...(deployCredentials?.client_email === deployServiceAccountEmail && { deploymentClientId: deployCredentials.client_id }),
   };
 }
 
