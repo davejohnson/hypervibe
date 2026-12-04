@@ -10,7 +10,7 @@ import { addSavedFiles, localReviewId, nativeId, resolveLocalReview, unreadableR
 import { matchingRunEngineFiles } from './local-review-engine.js';
 import { migrationResults } from './local-review-migration.js';
 import { gcpReviewPlans } from './local-review-gcp.js';
-import { readReviewHistory, recordReviewApproval, regularReviewDatabase, reviewDigest, setupDataDigest } from './review-authorization.js';
+import { readReviewHistory, recordReviewApproval, regularReviewDatabase, reviewDigest, savedAccessReviews, setupDataDigest } from './review-authorization.js';
 
 export { resolveLocalReview, type ReviewArtifact } from './local-review-files.js';
 
@@ -106,9 +106,10 @@ export class LocalReviewCatalog {
     if (!fs.lstatSync(this.dataDir,{throwIfNoEntry:false})?.isDirectory()) return [];
     const history = readReviewHistory(this.dataDir);
     const items = new Map<string,NativeReviewArtifact>();
-    const native = [
+    const native: NativeReviewArtifact[] = [
       ...(!wanted || !/^(setup|probe)-/.test(wanted) ? runReviews(this.dataDir,wanted) : []),
       ...gcpReviewPlans(this.dataDir,history,wanted),
+      ...savedAccessReviews(this.dataDir,wanted),
     ];
     for (const item of native) {
       if (items.has(item.id)) {
@@ -136,6 +137,10 @@ export class LocalReviewCatalog {
 
   get(id: string): ReviewArtifact | undefined {
     if (!localReviewId.test(id)) return;
+    if (/^access-[a-f0-9]{64}$/.test(id)) {
+      const access = savedAccessReviews(this.dataDir,id)[0];
+      if (access) return access;
+    }
     if (nativeId.test(id)) {
       const direct = this.collect(id).find(item => item.id === id);
       if (direct) return direct;

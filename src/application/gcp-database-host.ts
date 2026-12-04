@@ -125,19 +125,21 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
     const unavailable = { blocked: versions + ' Verify the current source database login and identity before rehearsing its restore.' };
     const sourceToken = await child.adapter.engineAccessToken();
     const secret = engineSecretId(child.environment.name, ENGINE_DATABASE_URL_KEY);
-    const current = await observeDatabaseCredential(sourceToken, child.gcpProjectId, secret, source.database.instanceName, child.environment.id.toLowerCase());
+    const sourceLocation = source.database;
+    const hostLocation = observed.database;
+    const current = await observeDatabaseCredential(sourceToken, sourceLocation.gcpProjectId, secret, sourceLocation.instanceName, child.environment.id.toLowerCase());
     if ('blocked' in current || !current.ready || !current.latestVersion || current.retirePending) return unavailable;
     const value = await readSecretVersionValue(sourceToken, child.gcpProjectId, secret, current.latestVersion);
     const login = value.state === 'present' && parseConnectionUrl(value.value);
-    if (!login || login.login !== current.login || login.connectionName !== source.database.connectionName || login.databaseName !== source.database.databaseName) return unavailable;
+    if (!login || login.login !== current.login || login.connectionName !== sourceLocation.connectionName || login.databaseName !== sourceLocation.databaseName) return unavailable;
     const auth = child.adapter.engineConnection();
     const databaseIdentity = await withCloudSqlSession(JSON.parse(auth.credentials) as Record<string, unknown>, login.connectionName, login.login, login.password, login.databaseName,
       async client => parsePostgresDatabaseIdentity((await client.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity), auth.operatorToken).catch(() => undefined);
     if (!databaseIdentity) return unavailable;
     const rehearsal: HostRestoreReview = {
-      source: { project: child.gcpProjectId, instance: source.database.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
+      source: { project: sourceLocation.gcpProjectId, instance: sourceLocation.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
         databaseIdentity, secret, version: current.latestVersion },
-      host: { environment: owner.id, project: ownerContext.gcpProjectId, instance: observed.database.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
+      host: { environment: owner.id, project: hostLocation.gcpProjectId, instance: hostLocation.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
       runtime: child.runtimeServiceAccountEmail,
     };
     return { rehearsal };

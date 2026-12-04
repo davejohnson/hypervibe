@@ -1,3 +1,4 @@
+import { RejectedGitHubToken } from './github-api-fetch.js';
 import { gunzipSync } from 'node:zlib';
 import path from 'node:path';
 import { RepositorySourceError, type RepositorySourceArchive } from '../../../domain/ports/repository-source.port.js';
@@ -81,7 +82,7 @@ export function sourceArchiveDirectory(archive: Buffer): string {
 }
 
 /** GitHub owns ref resolution, authentication, redirects and archive layout. */
-export async function readGitHubSourceArchive(token: string, repository: string, revision: string): Promise<RepositorySourceArchive> {
+export async function readGitHubSourceArchive(token: string, repository: string, revision: string, fetchApi: typeof fetch = fetch): Promise<RepositorySourceArchive> {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || repository.split('/').some(part => part === '.' || part === '..')
     || !revision || revision.length > 255 || /[\x00-\x1f\x7f]/.test(revision)) {
     throw new RepositorySourceError('The GitHub repository or source revision is invalid.');
@@ -89,8 +90,8 @@ export async function readGitHubSourceArchive(token: string, repository: string,
   const signal = AbortSignal.timeout(60_000);
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': API_VERSION };
   const get = async (url: string, authenticated: boolean): Promise<Response> => {
-    try { return await fetch(url, { method: 'GET', redirect: 'manual', signal, ...(authenticated ? { headers } : {}) }); }
-    catch { throw new RepositorySourceError('GitHub source retrieval failed or timed out. Check the repository connection and retry.'); }
+    try { return await (authenticated ? fetchApi : fetch)(url, { method: 'GET', redirect: 'manual', signal, ...(authenticated ? { headers } : {}) }); }
+    catch (error) { throw new RepositorySourceError(error instanceof RejectedGitHubToken ? error.message : 'GitHub source retrieval failed or timed out. Check the repository connection and retry.'); }
   };
   const prefix = `${API}/repos/${repository}`;
   const commitResponse = await get(`${prefix}/commits/${encodeURIComponent(revision)}`, true);

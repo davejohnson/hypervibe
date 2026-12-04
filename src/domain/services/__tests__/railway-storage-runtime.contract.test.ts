@@ -122,6 +122,36 @@ async function applying(outcome: 'true' | 'false' | 'lost', failedService = 'web
 }
 
 describe('Railway storage runtime addressing contract', () => {
+  it('checks the exact disabled archive policy again at apply and clears the binding only on confirmed deletion', async () => {
+    const { project, environment } = fixture();
+    const repository = new EnvironmentRepository();
+    const archive = { provider: 'railway', externalId: 'archive-id', region: 'sjc', instanceScope: scope,
+      purpose: 'backup', services: [], envKeys: [] };
+    repository.updatePlatformBindings(environment.id, { storage: { archive } });
+    const current = repository.findById(environment.id)!;
+    const retireArchive = { name: 'archive', provider: 'railway', externalId: 'archive-id', ...scope };
+    const policy = { mode: 'disabled', reason: 'Provider retired.' };
+    const desired = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: {}, backups: { ...policy, retireArchive } });
+    const action = planStorage({ environment: current, environmentSpec: desired, observed: {
+      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true, projectId: scope.projectId,
+      environmentId: scope.environmentId, services: [], databases: [], partial: false, warnings: [],
+      storage: [{ provider: 'railway', name: 'archive', kind: 'object', externalId: 'archive-id', region: 'sjc', instanceScope: scope, status: 'ready' }],
+    } }).actions[0];
+    const adapter = createRailwayStorageAdapter(new RailwayAdapter());
+    const deletion = vi.spyOn(adapter, 'destroyBucket').mockResolvedValueOnce({ success: false, message: 'Pending removal' })
+      .mockResolvedValueOnce({ success: true, message: 'Exact provider instance removed' });
+    vi.spyOn(adapterFactory, 'getStorageAdapter').mockResolvedValue({ success: true, adapter });
+    const apply = (environmentSpec = desired) => applyStorageAction({ project, envName: environment.name, environmentSpec, action });
+    expect((await apply(environmentSpecSchema.parse({ ...desired, backups: policy }))).status).toBe('blocked');
+    expect(deletion).not.toHaveBeenCalled();
+    expect((await apply()).success).toBe(false);
+    expect(repository.findById(current.id)!.platformBindings.storage).toHaveProperty('archive');
+    expect((await apply()).success).toBe(true);
+    expect(deletion).toHaveBeenLastCalledWith(expect.objectContaining({ id: current.id }), scope, 'archive-id');
+    expect(repository.findById(current.id)!.platformBindings.storage).not.toHaveProperty('archive');
+    expect((await apply()).success).toBe(false);
+    expect(deletion).toHaveBeenCalledTimes(2);
+  });
   it.each(addressing)('preserves reference credentials and canonicalizes observed $nativeStyle addressing', async ({ nativeStyle, canonicalStyle }) => {
     const f = fixture(), provider = transport(nativeStyle);
     const result = await provider.adapter.getRuntimeEnv(f.environment, scope, 'bucket-id', 'documents');

@@ -21,6 +21,7 @@ import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js
 import { deepMergeSpec, SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
+import { retainedAliasMatcher } from './engine-database-alias-imports.js';
 import { gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
@@ -209,7 +210,7 @@ function skippedSettingsNote(from: string, leftOut: string[], notCopied: { confl
 }
 
 /** The runtime settings worth copying from a running source: not managed, not named for the source, not pointing at its data. */
-async function sourceSettings(ctx: CommandContext, params: { project: Project; from: string; to: string; spec: ProjectSpec; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment; retainedDatabaseAliasImports?: string[] }):
+async function sourceSettings(ctx: CommandContext, params: { project: Project; from: string; to: string; spec: ProjectSpec; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment; retainedDatabaseAliasImports?: string[]; secretId?: (key: string) => string }):
 Promise<{ values: Record<string, string>; keys: string[]; leftOut: string[]; notCopied: { conflicting: string[]; unresolved: string[] } } | { blocked: string }> {
   const reads: Parameters<typeof mergeServiceSettings>[0] = [];
   for (const serviceName of Object.keys(params.sourceSpec.services)) {
@@ -227,11 +228,12 @@ Promise<{ values: Record<string, string>; keys: string[]; leftOut: string[]; not
       .filter(([, secret]) => secret.ownership === 'hypervibe' && secret.environments.includes(params.to)).map(([key]) => key),
     ...databaseEnvAliasKeys(params.sourceSpec),
     ...databaseEnvAliasKeys(targetSpec),
-    ...(params.retainedDatabaseAliasImports ?? []),
   ]);
-  const candidates = Object.keys(values).filter((key) => !declared.has(key) && !MANAGED_KEY.test(key) && !pointsAtSourceData(values[key]!)).sort();
+  const retained = retainedAliasMatcher(params.retainedDatabaseAliasImports, params.secretId);
+  const canImport = (key: string) => !declared.has(key) && !MANAGED_KEY.test(key) && !retained(key);
+  const candidates = Object.keys(values).filter((key) => canImport(key) && !pointsAtSourceData(values[key]!)).sort();
   const leftOut = candidates.filter((key) => scopedToEnvironment(key, params.from));
-  return { values, keys: candidates.filter((key) => !leftOut.includes(key)), leftOut, notCopied: { conflicting: conflicting.filter((key) => !declared.has(key) && !MANAGED_KEY.test(key)), unresolved: unresolved.filter((key) => !declared.has(key) && !MANAGED_KEY.test(key)) } };
+  return { values, keys: candidates.filter((key) => !leftOut.includes(key)), leftOut, notCopied: { conflicting: conflicting.filter(canImport), unresolved: unresolved.filter(canImport) } };
 }
 
 /**
@@ -247,8 +249,8 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
   if (!target) return { status: 'blocked', message: `Environment ${params.to} has no local record yet. Run hv_plan scope="infrastructure" first.` };
   const environment = () => ctx.repos.environments.findById(target.id) ?? target;
   const engine = () => (environment().platformBindings as { engine?: EngineBinding }).engine ?? {};
-  const alreadyImported = engine().importedSecrets;
-  const settings = alreadyImported ? undefined : await sourceSettings(ctx, params);
+  const { importedSecrets: alreadyImported, retainedDatabaseAliasImports } = engine();
+  const settings = alreadyImported ? undefined : await sourceSettings(ctx, { ...params, retainedDatabaseAliasImports });
   if (settings && 'blocked' in settings) return { status: 'blocked', message: settings.blocked };
   if ((settings?.keys ?? alreadyImported)?.length === 0) {
     const note = settings && skippedSettingsNote(params.from, settings.leftOut, settings.notCopied).trim();
@@ -618,7 +620,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   }
   if (!(environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets) {
     const settings = await sourceSettings(ctx, { project: params.project, from: params.from, to: params.to, spec, sourceSpec, sourceEnvironment,
-      retainedDatabaseAliasImports: recorded?.retainedDatabaseAliasImports });
+      retainedDatabaseAliasImports: recorded?.retainedDatabaseAliasImports, secretId: key => engineSecretId(params.to, key) });
     if ('blocked' in settings) return { status: 'blocked', message: settings.blocked };
     const { values, keys, leftOut, notCopied } = settings;
     const note = skippedSettingsNote(params.from, leftOut, notCopied);
