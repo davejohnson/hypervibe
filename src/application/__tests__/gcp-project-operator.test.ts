@@ -12,7 +12,8 @@ import { CommandRegistry } from '../commands.js';
 import { registerConnectionsTools } from '../../tools/connections.tools.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { launchEnvironment } from '../launch.js';
-import { resolveEngineContext } from '../infrastructure-engine.js';
+import { engineGcpAdapter, resolveEngineContext } from '../infrastructure-engine.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 
 let directory: string;
 afterEach(() => { SqliteAdapter.resetInstance(); SecretStore.resetInstance(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.unstubAllEnvs(); fs.rmSync(directory, {recursive:true, force:true}); });
@@ -116,6 +117,18 @@ it('opens the cloned Google environment with the teammate’s Google identity an
   expect(ready.auth.env).toEqual({GOOGLE_PROJECT:cloud,GOOGLE_OAUTH_ACCESS_TOKEN:'deployment-token'});
   expect(ready.auth.projectState?.(ready.state)?.backend).toMatchObject({gcs:{bucket}});
   expect(await ready.adapter.engineAccessToken()).toBe('deployment-token');
+  // The owner's computer holds the key of the recorded deployment account itself: it uses the key, with no personal sign-in.
+  const own = ctx.repos.connections.create({ provider:'cloudrun',scope:repository,
+    credentialsEncrypted:ctx.secretStore.encryptObject({ projectId:cloud, credentials:JSON.stringify({ type:'service_account',
+      project_id:cloud,client_email:googleOperator.deployment.email }) }) });
+  ctx.repos.connections.updateStatus(own.id,'verified');
+  const keyed = vi.spyOn(CloudRunAdapter.prototype,'connect').mockResolvedValue(undefined);
+  const before = exchange.mock.calls.length;
+  expect(await engineGcpAdapter(project, spec.environments.staging!.hosting, ctx.repos.environments.findById(environment.id))).toBeInstanceOf(CloudRunAdapter);
+  expect(keyed).toHaveBeenCalledWith(expect.objectContaining({ projectId: cloud }), expect.anything());
+  expect(exchange.mock.calls.length).toBe(before);
+  keyed.mockRestore();
+  ctx.repos.connections.delete(own.id);
   const key = ctx.repos.connections.create({ provider:'cloudrun',scope:repository,
     credentialsEncrypted:ctx.secretStore.encryptObject({ projectId:cloud, credentials:JSON.stringify({ type:'service_account',
       project_id:cloud,client_email:'other-deployer@site-project.iam.gserviceaccount.com' }) }) });

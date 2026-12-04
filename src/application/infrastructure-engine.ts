@@ -296,7 +296,15 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
       return [{store, googleOperator}];
     });
     const target = eligible[0];
-    if (target) {
+    // The computer that holds this very deployment account's key uses it. Signing in as that account through
+    // a personal Google sign-in is for teammates without the key, and needs a grant the key holder may not have.
+    const holdsKey = () => {
+      if (!target || !environmentProjectId || connection?.status !== 'verified') return false;
+      const saved = getSecretStore().decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
+      if (!gcpCredentialsMatchProject(saved, environmentProjectId) || typeof saved.credentials !== 'string') return false;
+      try { return (JSON.parse(saved.credentials) as { client_email?: unknown }).client_email === target.googleOperator.deployment.email; } catch { return false; }
+    };
+    if (target && !holdsKey()) {
       if (eligible.some(e => e.store.project !== target.store.project || e.googleOperator.deployment.id !== target.googleOperator.deployment.id ||
         e.googleOperator.runtime.id !== target.googleOperator.runtime.id)) return undefined;
       const adapter = new CloudRunAdapter();
