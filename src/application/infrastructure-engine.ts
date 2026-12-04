@@ -1,5 +1,7 @@
+import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
+import { acquireMigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
@@ -145,16 +147,19 @@ const DEFAULT_REGION = 'us-central1';
 
 
 // Traffic handoffs (domainTarget) to an engine-managed environment verify its exact live web service.
-registerEngineWebServiceResolver(async ({ project, environment, environmentName, service }) => {
+registerEngineWebServiceResolver(async ({ project, environment, environmentName, service, requireRetainedOwner }) => {
   const spec = new SpecStore().getForInspection(project)?.spec;
   if (!spec) return { unknown: 'The project has no spec.' };
   const context = await resolveEngineContext(createCommandContext(), project, spec, environmentName);
   if ('blocked' in context) return { unknown: context.blocked };
-  const binding = ((environment.platformBindings as { services?: Record<string, { serviceId?: string }> }).services ?? {})[service];
+  const binding = ((environment.platformBindings as { services?: Record<string, { serviceId?: string; resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean }> }).services ?? {})[service];
   if (!binding?.serviceId) return { unknown: `The target service ${service} has not been created yet.` };
   const observed = await cloudRunGet(await context.adapter.engineAccessToken(), context.gcpProjectId, context.region, binding.serviceId);
   if (observed.state !== 'present') return { unknown: `The target service ${service} could not be read from Cloud Run.` };
   const value = observed.value;
+  if (requireRetainedOwner && !retainedGoogleCallbackOwner(binding, value, `projects/${context.gcpProjectId}/locations/${context.region}/services/${binding.serviceId}`, service)) {
+    return { unknown: 'The native Google service no longer matches the retained UID, environment and ownership labels.' };
+  }
   if (!value.uri || !value.uid) return { unknown: `Cloud Run could not verify the native identity and HTTPS endpoint for ${service}.` };
   const latestRevisionReady = value.terminalCondition?.state === 'CONDITION_SUCCEEDED'
     && Boolean(value.latestReadyRevision) && value.latestReadyRevision === value.latestCreatedRevision;
@@ -364,6 +369,11 @@ export async function resolveEngineContext(
   }
   adapter.configureTarget({ region });
   const connection = adapter.engineConnection();
+  if (!environmentProjectId) {
+    const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, connection.projectId, region,
+      { project: project.name, environment: environmentName });
+    if (conflict) return { blocked: conflict };
+  }
   if (!connection.runtimeServiceAccountEmail) {
     return { blocked: 'The GCP connection has no separate runtime identity. Re-run the GCP bootstrap so services never run as the deployment identity.' };
   }
@@ -1226,8 +1236,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   // Secrets limited to named services: each named service needs its own verified identity, or nothing is planned.
-  const secretScope = gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const secretScope = await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
+    accessToken: () => context.adapter.engineAccessToken(),
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   if (secretScope.blocked) return { blocked: [secretScope.blocked] };
 
@@ -1272,7 +1283,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: [`${dependants.join(', ')} still use this environment as their database host. Release their databases before removing or changing the owner database.`] };
   }
   const removingHost = Boolean(options.teardown || !databaseSpec);
-  const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost);
+  const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost, secretScope);
   if (host && 'blocked' in host) return { blocked: [host.blocked!] };
   if (host) {
     if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
@@ -2343,11 +2354,18 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
           return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
         }
-        return sharedDatabase.apply({
-          ...target, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
-          others: ctx.repos.environments.findByProjectId(params.project.id).filter((other) => other.id !== context.environment.id)
-            .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
-          record: (database) => ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...bindingNow().engine, kind: 'opentofu', database: database ?? undefined } }) });
+        const switching = action.metadata?.step === 'switch';
+        const copyLease = switching ? acquireMigrationTargetLease(params.project.id, `database-move:${context.environment.id}`) : undefined;
+        if (switching && !copyLease) return { success: false, status: 'pending', message: 'Another database move is running for this environment. Run hv_plan again when it finishes.' };
+        try {
+          return await sharedDatabase.apply({
+            ...target, copyLease, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
+            others: ctx.repos.environments.findByProjectId(params.project.id).filter((other) => other.id !== context.environment.id)
+              .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
+            record: (database) => ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...bindingNow().engine, kind: 'opentofu', database: database ?? undefined } }) });
+        } finally {
+          copyLease?.close();
+        }
       });
       return { success: false, status: 'blocked', message: `No engine-stage authority exists for ${action.id}.` };
     },
@@ -2501,8 +2519,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   });
   // Say plainly, in the apply result itself, when a limited secret is still readable by other services.
   const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-  const warnings = gcpSecretScopeNotes(ctx, params.project, params.spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const warnings = await gcpSecretScopeNotes(ctx, params.project, params.spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
+    accessToken: async () => token,
     runtimeSecretGrantOrigins: (current.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   if (document.warnings?.includes(GCP_MONITORING_NEXT_STAGE)) warnings.push(GCP_MONITORING_NEXT_STAGE);
   return { kind: 'executed', envName: environmentName, result, ...(warnings.length ? { warnings } : {}) };
@@ -3145,8 +3164,9 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   const token = await context.adapter.engineAccessToken();
   const bound = (context.environment.platformBindings as { services?: Record<string, { workerPoolName?: string }> }).services ?? {};
   const workers: EngineWorkerStatus[] = [];
-  const warnings: string[] = gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const warnings: string[] = await gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
+    accessToken: async () => token,
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
     if (service.workloadKind !== 'worker') continue;

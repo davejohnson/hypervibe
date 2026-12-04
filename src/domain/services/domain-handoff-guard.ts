@@ -9,10 +9,19 @@ export function domainHandoffBlocker(spec: ProjectSpec, name: string, environmen
   const bindings = environment?.platformBindings;
   if (bindings?.edgeDomain) {
     const owned = handoffReviewSchema.safeParse(bindings.edgeDomain);
-    if (!owned.success || owned.data.targetId !== environment?.id || owned.data.projectId !== environment.projectId
-      || desired?.edgeDomain?.hostname !== owned.data.hostname || desired.edgeDomain.service !== owned.data.targetService
-      || desired.edgeDomain.fromEnvironment !== owned.data.sourceEnvironment || teardown) {
-      return 'This environment owns a live Cloudflare hostname. Keep its exact target and DNS ownership while it serves traffic. Moving or removing that permanent edge is a separate operation.';
+    const readable = owned.success && owned.data.targetId === environment?.id && owned.data.projectId === environment.projectId;
+    const stop = 'review and apply hv_plan scope="domain-handoff" for this environment, repeating it until forwarding has stopped';
+    // Removing edgeDomain from the spec is how the owner asks to stop forwarding. Only that plan may run until it is done.
+    if (readable && !desired?.edgeDomain) {
+      return `This environment still forwards ${owned.data.hostname} through a Cloudflare Worker, and edgeDomain is no longer in its spec. To stop forwarding, ${stop}. Other changes wait until then. To keep forwarding, put edgeDomain back.`;
+    }
+    if (!readable) return 'This environment owns a live Cloudflare hostname, but its saved record cannot be read. Keep the environment and its DNS as they are.';
+    if (desired?.edgeDomain?.hostname !== owned.data.hostname || desired.edgeDomain.service !== owned.data.targetService
+      || desired.edgeDomain.fromEnvironment !== owned.data.sourceEnvironment) {
+      return `This environment owns a live Cloudflare hostname. Keep its exact target and DNS ownership while it serves traffic. To stop forwarding instead, remove edgeDomain from this environment with hv_spec, then ${stop}.`;
+    }
+    if (teardown) {
+      return `This environment forwards ${owned.data.hostname} through a Cloudflare Worker it owns. Before tearing it down, remove edgeDomain from this environment with hv_spec, then ${stop}.`;
     }
   } else if (desired?.edgeDomain || bindings?.domainHandoffIncoming) {
     return 'Review the hostname transfer on this target with hv_plan scope="domain-handoff". To cancel before requesting source release, remove the target edgeDomain and review the cancellation there.';
