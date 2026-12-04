@@ -162,7 +162,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
       const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
         ? { bindings: true, spec: true }
         : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites });
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites, moveHint: command === 'hv_apply' || command === 'hv_launch' });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }

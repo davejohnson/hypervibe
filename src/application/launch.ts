@@ -221,7 +221,7 @@ async function runLaunch(ctx: CommandContext, params: {
     if (params.confirmActions?.length) {
       const expected = reviewedPlan.actions.filter((action) => reviewedPlan!.confirmActions.includes(action.id)).map(approvalToken).sort();
       if (JSON.stringify([...params.confirmActions].sort()) !== JSON.stringify(expected)) {
-        return { status: 'blocked', message: 'confirmActions must match the exact actions returned for this saved planId. Review that plan before applying it.' };
+        return { status: 'blocked', message: `confirmActions must match the exact actions returned for this saved planId. ${expected.length ? `It asks for: ${expected.join(', ')}.` : 'It asks for none: pass the planId alone.'} Review that plan before applying it.` };
       }
     }
   }

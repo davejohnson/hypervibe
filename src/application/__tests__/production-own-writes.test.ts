@@ -53,6 +53,9 @@ it('lets a move continue with the records and the pause it wrote itself, and not
   writeFileSync(file('.hypervibe/bindings.json'), '{"environments":{"staging-gcp":{"platformBindings":{"engine":{"migration":{"from":"staging"}}}}}}');
   expect(await refused('hv_migrate', move)).toBe('admitted');
   expect(await refused('hv_plan', { env: 'staging' })).toEqual(unpublished);
+  // Applying one of the move's plans directly is refused, and the refusal says how the move continues.
+  expect(await refused('hv_launch', { env: 'staging' })).toMatch(/Publish the changed project setup.*continue it with hv_migrate and the same planId/);
+  expect(await refused('hv_plan', { env: 'staging' })).not.toMatch(/hv_migrate/);
   // The pause a cutover puts on the environment it is moving.
   writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(setup({ maintenance: { enabled: true, mode: 'application', page: 'active' } })));
   expect(await refused('hv_migrate', move)).toBe('admitted');
