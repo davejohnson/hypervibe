@@ -61,6 +61,7 @@ export interface DatabaseMove {
 }
 
 export interface MovePlanRequest {
+  readSourcePause?: () => string | undefined;
   environment: { id: string; name: string };
   binding: GcpDatabaseBinding | undefined;
   desired: { version?: number; passwordGeneration?: number };
@@ -332,6 +333,10 @@ interface Switch {
 }
 
 /** A verified terminal copy may switch. An unfinished copy keeps the source paused and the destination unused. */
+function labelReviewKey(source: NonNullable<SharedServerScope['moveSource']>, host: string, targetVersion: string) {
+  return JSON.stringify([source.connection, source.databaseIdentity, source.secret, source.version, host, targetVersion]);
+}
+
 async function switchOver(context: MoveStepContext, move: Switch): Promise<ActionResult> {
   const { cloud, scope, copyLease: lease } = context;
   const name = context.environment.name;
@@ -419,6 +424,7 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
   if (scope.moveSource) {
     const source = scope.moveSource;
     const checkpoint = createHash('sha256').update(JSON.stringify([source, move.target, context.metadata.secretVersion])).digest('hex');
+    const review = JSON.stringify({ fingerprint: checkpoint, key: labelReviewKey(source, move.target.connectionName, move.target.secret.version), labels: context.metadata.reviewedNotNullLabels ?? [] });
     let observed: string | undefined;
     try {
       observed = await identityOf(cloud, source.project, source.secret, source.version, source.connection, true);
@@ -426,13 +432,13 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
       if (!refusedLogin(error)) throw error;
       // A lost password-write response can leave both application and former copy passwords unusable.
       // Recover that pause only when this installation verified this exact move before rotating either password.
-      if (lease.sourcePause() !== checkpoint) {
+      if (lease.sourcePause() !== review && lease.sourcePause() !== checkpoint) {
         if (!copyLogin.value.latestVersion || copyLogin.value.unrecorded) throw error;
         observed = await identityOf(cloud, source.project, secretId, copyLogin.value.latestVersion, source.connection, true);
       }
     }
     if (observed !== undefined && observed !== source.databaseIdentity) throw blocked('The original staging database changed after the rehearsal.');
-    lease.recordSourcePause(checkpoint);
+    lease.recordSourcePause(review);
   }
   const paused = await move.pause();
   if (!paused.success && paused.status === 'blocked') {
@@ -555,14 +561,21 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
       return cloud.withSession({ connectionName: ownConnection, user: url.login, password: url.password, database: url.databaseName }, async session =>
         checkedNotNullLabels((await session.query(postgresNotNullLabelsSql)).rows.map(row => String(row.label))));
     };
+    let recovered: string[] | undefined;
     try { reviewedNotNullLabels = await from(secret.id, pinnedVersion); }
     catch (error) {
       if (!refusedLogin(error)) throw error;
       if (copySecret.state === 'present' && copySecret.value.latestVersion && !copySecret.value.unrecorded) {
-        try { reviewedNotNullLabels = await from(copySecretId, copySecret.value.latestVersion); }
+        try { recovered = await from(copySecretId, copySecret.value.latestVersion); }
         catch (copyError) { if (!refusedLogin(copyError)) throw copyError; }
       }
-      // With both logins fenced only the existing pause may recover. A copy without a reviewed label exception still compares every definition.
+      if (recovered === undefined) {
+        const saved = request.readSourcePause?.();
+        const review = saved?.startsWith('{') && JSON.parse(saved);
+        if (!review || review.key !== labelReviewKey(scope.moveSource, prepared.connection.connectionName, prepared.credential.version) || !Array.isArray(review.labels)) throw blocked('The original reviewed constraint names could not be recovered for this source and destination.');
+        recovered = checkedNotNullLabels(review.labels);
+      }
+      reviewedNotNullLabels = recovered;
     }
   }
   const identity = tenantFor(environment, onShared(binding));

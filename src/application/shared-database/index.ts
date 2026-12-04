@@ -58,6 +58,7 @@ export interface SharedDatabaseRequest {
 }
 
 export interface SharedDatabasePlanRequest extends SharedDatabaseRequest {
+  readSourcePause?: () => string | undefined;
   /** The environment's database spec; absent when the database is being removed or the environment torn down. */
   desired: EnvironmentSpec['database'];
   teardown?: boolean;
@@ -228,7 +229,7 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
       return { blocked: 'A database host can only be chosen for a new database. Use a fresh environment, or keep the existing database on its recorded host.' };
     }
   }
-  const moving = { environment, binding, scope: scopeOf(request), secret: request.secret, runningSecretVersions: request.runningSecretVersions, cloud };
+  const moving = { environment, binding, readSourcePause: request.readSourcePause, scope: scopeOf(request), secret: request.secret, runningSecretVersions: request.runningSecretVersions, cloud };
   const move = async (work: () => Promise<DatabaseMove>): Promise<SharedDatabasePlan | { blocked: string }> => {
     try {
       return { actions: [], credential: { ready: false }, warnings: [], reviewed: {}, move: await work() };

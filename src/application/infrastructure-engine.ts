@@ -8,7 +8,7 @@ import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
 import { hostRestoreAction, hostRestoreOperation, hostRestoreJob, rehearsalOutcome, type HostRestoreReview } from './gcp-host-restore-rehearsal.js';
-import { acquireMigrationTargetLease } from '../adapters/db/migration-target-lease.js';
+import { acquireMigrationTargetLease, readMigrationSourcePause } from '../adapters/db/migration-target-lease.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
@@ -1388,6 +1388,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // (actions, the connection for workloads, the secret version) and plans no instance, login or removal of its own.
   const sharedTarget = sharedDatabaseTarget(context, project, token);
   const outcome = await sharedDatabase.plan({
+    readSourcePause: () => readMigrationSourcePause(project.id, 'database-move:' + context.environment.id),
     ...sharedTarget, ...(host && { host: host.attachment, cloud: host.cloud(sharedTarget.cloud) }), binding: engineBinding, desired: databaseSpec, ...(options.teardown ? { teardown: true } : {}),
   });
   if (outcome && 'blocked' in outcome) return { blocked: [outcome.blocked] };

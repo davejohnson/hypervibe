@@ -23,7 +23,7 @@ export function checkedNotNullLabels(labels: string[]): string[] {
  * A second appearance, a missing label, extra clauses or a different SQL line will fail the comparison. */
 export const normalizeNotNullLabels = `BEGIN { FS="|"; }
 FNR==NR { rules[$1 SUBSEP $2]=$3; expected++; next; }
-/^CREATE TABLE / { table=$0; sub(/^CREATE TABLE /,"",table); if (!sub(/ [(]$/,"",table)) table="" }
+/^CREATE (UNLOGGED )?TABLE / { table=$0; sub(/^CREATE (UNLOGGED )?TABLE /,"",table); if (!sub(/ [(]$/,"",table)) table="" }
 /^[)];$/ { table="" }
 {
   if (table!="" && substr($0,1,4)=="    ") {

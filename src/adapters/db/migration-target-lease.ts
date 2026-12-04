@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { existsSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { ensurePrivateDirectory, hardenPrivateFile } from '../storage/paths.js';
 import { getDb } from './sqlite.adapter.js';
@@ -12,6 +13,21 @@ interface JournalEntry extends TransferResources {
   confirmedCopy?: { tables: number; rows: string };
 }
 
+function leaseFile(projectId: string, target: string) {
+  const scope = createHash('sha256').update(JSON.stringify([projectId, target])).digest('hex');
+  return path.join(path.dirname(getDb().name), 'migration-targets', scope + '.db');
+}
+
+export function readMigrationSourcePause(projectId: string, target: string): string | undefined {
+  const file = leaseFile(projectId, target);
+  if (!existsSync(file)) return undefined;
+  const db = new Database(file, { readonly: true, timeout: 0 });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_pause'").get()) return undefined;
+    return (db.prepare('SELECT fingerprint FROM source_pause WHERE id=1').get() as { fingerprint: string } | undefined)?.fingerprint;
+  } finally { db.close(); }
+}
+
 /**
  * One controller in this Hypervibe installation may operate a migration target at a
  * time. A dedicated SQLite file lets unrelated environments and ordinary state writes
@@ -19,10 +35,8 @@ interface JournalEntry extends TransferResources {
  * and releases it when the process exits, including on a crash.
  */
 export function acquireMigrationTargetLease(projectId: string, target: string) {
-  const directory = path.join(path.dirname(getDb().name), 'migration-targets');
-  ensurePrivateDirectory(directory);
-  const scope = createHash('sha256').update(JSON.stringify([projectId, target])).digest('hex');
-  const file = path.join(directory, scope + '.db');
+  const file = leaseFile(projectId, target);
+  ensurePrivateDirectory(path.dirname(file));
   hardenPrivateFile(file);
   const db = new Database(file, { timeout: 0 });
   try {

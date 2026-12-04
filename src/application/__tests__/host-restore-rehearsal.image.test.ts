@@ -54,7 +54,7 @@ it('runs the reviewed hosted copy image between synthetic PostgreSQL 18 and 16 a
     }
     const app = (index: number, statement: string) => docker(['exec', servers[index]!, 'psql', '-U', 'app_owner', '-d', 'app',
       '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', statement]);
-    app(0, "CREATE TABLE invoices (id integer PRIMARY KEY, body text CONSTRAINT historical_required NOT NULL); INSERT INTO invoices VALUES (1,'portable')");
+    app(0, "CREATE UNLOGGED TABLE invoices (id integer PRIMARY KEY, body text CONSTRAINT historical_required NOT NULL); INSERT INTO invoices VALUES (1,'portable')");
     const side = (index: number, project: string) => ({ identity: app(index, POSTGRES_DATABASE_IDENTITY_SQL), secret: { secretId: project, version: '1' },
       connectionName: project + ':us-central1:instance' });
     const sides = { majorVersion: 18, reviewedHostTargetMajor: 16, source: side(0, 'staging-project'), target: side(1, 'host-project') };
