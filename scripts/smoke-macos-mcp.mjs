@@ -73,6 +73,8 @@ try {
   const canonical = skillFiles(path.join(sourceRoot, 'skills/hypervibe'));
   const bundled = skillFiles(path.join(server, 'skills/hypervibe'));
   assert(sameFiles(bundled, canonical), 'Bundled skill does not match the canonical release skill');
+  const architecture = skillFiles(path.join(server, 'skills/hypervibe-architecture'));
+  assert(sameFiles(architecture, skillFiles(path.join(sourceRoot, 'skills/hypervibe-architecture'))), 'Bundled architecture skill differs from the release');
   assert(existsSync(path.join(resources, 'runtime/node')), 'Bundled Node runtime is missing');
   assert(existsSync(path.join(server, 'dist/index.js')), 'Bundled server entrypoint is missing');
 
@@ -171,6 +173,7 @@ try {
   installArguments([]);
   const installed = path.join(home, '.agents/skills/hypervibe');
   assert(sameFiles(skillFiles(installed, true), bundled), 'Installed skill differs from the bundled workflow');
+  assert(sameFiles(skillFiles(path.join(home, '.agents/skills/hypervibe-architecture'), true), architecture), 'Installed architecture skill differs from the release');
   const receipt = readFileSync(path.join(installed, '.hypervibe-install.json'));
   assert.equal(check('current').installedVersion, expectedVersion);
   assert.deepEqual(readFileSync(path.join(installed, '.hypervibe-install.json')), receipt, 'Read-only check changed the receipt');

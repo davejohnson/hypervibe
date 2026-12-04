@@ -24,7 +24,10 @@ const apply = vi.fn(async ({ approvedAddresses }: { approvedAddresses: string[] 
 }));
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-ci-review-'));
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ name: 'projects/456', projectId: access.gcpProjectId, state: 'ACTIVE' })));
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) =>
+    String(url).endsWith('/v3/projects/' + access.gcpProjectId)
+      ? Response.json({ name: 'projects/456', projectId: access.gcpProjectId, state: 'ACTIVE' })
+      : new Response(null, { status: 404 })));
   const run = setup.runGcpProjectSetup;
   vi.spyOn(setup, 'runGcpProjectSetup').mockImplementation(params => run({ ...params, dataDir: directory }, { engine: {
     async plan({ configuration, planId, state }) {

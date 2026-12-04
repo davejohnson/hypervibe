@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../../../../domain/errors/rejected-cloud-credential.js';
 import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
 import type { EngineAuthentication, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { AwsEngineCredentials } from '../aws-engine.adapter.js';
@@ -25,13 +26,21 @@ const AWS_PROVIDER_LOCK_HASHES = [
   'h1:lPMlFm5WfsjVFaDOzMYxnfwcDqfRuHeesiIXUca9oJQ=',
 ];
 
+export function isRejectedAwsKey(error: unknown): boolean {
+  const response = error as { name?: string; $metadata?: { httpStatusCode?: number } } | null;
+  return response?.name === 'InvalidClientTokenId' && response.$metadata?.httpStatusCode === 403;
+}
+
 /**
  * OpenTofu runs as the project's deploy role: Hypervibe's stored key assumes
  * it for one hour and passes only those short-lived credentials to the engine.
  */
-export async function awsEngineAuthentication(connection: AwsEngineCredentials, sessionPolicy?: Record<string, unknown>, signal?: AbortSignal): Promise<EngineAuthentication> {
+export async function awsEngineAuthentication(connection: AwsEngineCredentials, sessionPolicy?: Record<string, unknown>, signal?: AbortSignal, onCredentialRejected?: () => boolean): Promise<EngineAuthentication> {
   const sts = new STSClient({ region: connection.region, credentials: { accessKeyId: connection.accessKeyId, secretAccessKey: connection.secretAccessKey } });
-  const assumed = await sts.send(new AssumeRoleCommand({ RoleArn: connection.roleArn, RoleSessionName: sessionPolicy ? 'hypervibe-database' : 'hypervibe-engine', DurationSeconds: sessionPolicy ? 900 : 3600, ...(sessionPolicy ? { Policy: JSON.stringify(sessionPolicy) } : {}) }), { abortSignal: signal });
+  const assumed = await sts.send(new AssumeRoleCommand({ RoleArn: connection.roleArn, RoleSessionName: sessionPolicy ? 'hypervibe-database' : 'hypervibe-engine', DurationSeconds: sessionPolicy ? 900 : 3600, ...(sessionPolicy ? { Policy: JSON.stringify(sessionPolicy) } : {}) }), { abortSignal: signal }).catch(error => {
+    if (isRejectedAwsKey(error) && onCredentialRejected?.()) throw new RejectedCloudCredential('AWS');
+    throw error;
+  });
   const credentials = assumed.Credentials;
   if (!credentials?.AccessKeyId || !credentials.SecretAccessKey || !credentials.SessionToken) throw new Error('AWS did not return deploy role credentials.');
   return {

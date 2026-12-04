@@ -63,7 +63,7 @@ describe('fresh npm package over stdio', () => {
       const [packed] = JSON.parse(run('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', directory], staging));
       const files = (packed.files as { path: string }[]).map(file => file.path);
       expect(files).toEqual(expect.arrayContaining([
-        'dist/mcp.js', 'skills/hypervibe/SKILL.md',
+        'dist/mcp.js', 'skills/hypervibe/SKILL.md', 'skills/hypervibe-architecture/SKILL.md',
         'node_modules/@azure/identity/package.json', 'node_modules/@azure/msal-node/package.json',
         'dist/agent-plugins/codex/plugin.json', 'dist/agent-plugins/codex/mcp.json',
         'dist/agent-plugins/claude/.claude-plugin/plugin.json', 'dist/agent-plugins/claude/.mcp.json',

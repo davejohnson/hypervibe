@@ -17,7 +17,7 @@ const CLIENTS = {
 type Client = keyof typeof CLIENTS;
 const HELP = `Usage: hypervibe install <claude|codex|opencode> [--skill-only [--check]]
 
-Install the Hypervibe skill and MCP for your user across projects.
+Install the Hypervibe operating and architecture skills and MCP across your projects.
 Requires Node.js/npm and the selected client on PATH; no global Hypervibe CLI.
 Existing conflicting settings and skills are left unchanged.
 Run the same command again to upgrade an unchanged installer-owned release.
@@ -27,7 +27,7 @@ Run the same command again to upgrade an unchanged installer-owned release.
   npx -y @hypervibe/hypervibe@latest install opencode
 
 Use --skill-only when a companion app or another installer already manages MCP.
-This copies only the skill and does not invoke the client or register a server.
+This installs both skills without invoking the client or registering a server.
 Add --check for a read-only JSON skill status; it never installs or updates files.
 `;
 const RECEIPT = '.hypervibe-install.json';
@@ -160,11 +160,11 @@ function skillHash(files: Map<string, Buffer>): string {
   for (const [name, content] of files) hash.update(`${name.length}:${name}:${content.length}:`).update(content);
   return hash.digest('hex');
 }
-function prepareSkill(client: Client) {
+function prepareSkill(client: Client, name: 'hypervibe' | 'hypervibe-architecture') {
   // This relative layout is identical in src/ and the published dist/ tree.
   let source: Map<string, Buffer>;
   try {
-    source = readSkill(fileURLToPath(new URL('../../../skills/hypervibe/', import.meta.url)));
+    source = readSkill(fileURLToPath(new URL(`../../../skills/${name}/`, import.meta.url)));
     if (source.has(RECEIPT)) fail('The packaged skill includes a reserved installation receipt.');
   } catch (error) {
     throw new SkillSourceError(error instanceof InstallError ? error.message : 'The packaged Hypervibe skill could not be read; installation is unavailable.');
@@ -174,7 +174,7 @@ function prepareSkill(client: Client) {
   const root = client === 'claude' ? path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'skills')
     : client === 'codex' ? path.join(home, '.agents', 'skills')
       : path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode', 'skills');
-  const destination = path.join(root, 'hypervibe');
+  const destination = path.join(root, name);
   if (statIfPresent(root)?.isSymbolicLink()) fail('The skill directory is a symbolic link; it was left unchanged.');
   const existed = Boolean(statIfPresent(destination));
   const previousHash = existed ? skillHash(readSkill(destination, true)) : undefined;
@@ -227,10 +227,20 @@ function prepareSkill(client: Client) {
         if (existed && !statIfPresent(destination)) renameSync(backup, destination);
         throw error;
       }
-      if (existed) {
-        try { rmSync(backup, { recursive: true }); }
-        catch { return true; } // Installation succeeded; keep the backup if cleanup fails.
-      }
+      return {
+        finish() { if (existed) rmSync(backup, { recursive: true }); },
+        rollback() {
+          if (skillHash(readSkill(destination, true)) !== sourceHash
+            || readConfig(path.join(destination, RECEIPT)) !== `${JSON.stringify(next)}\n`) {
+            fail(`The installed ${name} skill changed and could not be restored.`);
+          }
+          const removed = path.join(path.dirname(root), `.hypervibe-restore-${randomUUID()}`);
+          renameSync(destination, removed);
+          try { if (existed) renameSync(backup, destination); }
+          catch (error) { if (!statIfPresent(destination)) renameSync(removed, destination); throw error; }
+          rmSync(removed, { recursive: true });
+        },
+      };
     },
     dispose() { if (staged) rmSync(staged, { recursive: true, force: true }); },
   };
@@ -374,7 +384,11 @@ export async function runInstall(
   }
   if (check) {
     let status: SkillStatus;
-    try { status = prepareSkill(client).status; }
+    try {
+      status = prepareSkill(client, 'hypervibe').status;
+      const architecture = prepareSkill(client, 'hypervibe-architecture').status;
+      if (architecture.state !== status.state) status.state = 'updateAvailable';
+    }
     catch (error) {
       status = { schema: 1, client, state: error instanceof InstallError && !(error instanceof SkillSourceError) ? 'modified' : 'unavailable', packageVersion: HYPERVIBE_VERSION };
     }
@@ -383,12 +397,16 @@ export async function runInstall(
   }
   let mcpReady = false;
   let skill: ReturnType<typeof prepareSkill> | undefined;
+  let architecture: ReturnType<typeof prepareSkill> | undefined;
+  const installed: NonNullable<ReturnType<ReturnType<typeof prepareSkill>['commit']>>[] = [];
   let mcp: McpInstall | undefined;
   try {
-    skill = prepareSkill(client);
+    skill = prepareSkill(client, 'hypervibe');
+    architecture = prepareSkill(client, 'hypervibe-architecture');
+    skill.stage();
+    architecture.stage();
     if (!skillOnly) {
       const version = clientRun(client, ['--version']);
-      skill.stage();
       // Native Windows needs a command interpreter to launch npx.cmd.
       const launcher = (options.platform ?? process.platform) === 'win32' ? ['cmd', '/c', 'npx'] : ['npx'];
       const command = [...launcher, '-y', `@hypervibe/hypervibe@${HYPERVIBE_VERSION}`, 'mcp'];
@@ -396,11 +414,20 @@ export async function runInstall(
       else if (client === 'codex') mcp = installCodex(command, skill.owner);
       else mcp = installOpenCode(command, version, skill.owner);
       mcpReady = true;
-    } else skill.stage();
-    if (skill.commit(skillOnly ? skill.owner : mcp?.ownership)) io.writeErr('Installation succeeded, but the previous skill backup could not be removed.\n');
-    io.writeOut(`Hypervibe ${skillOnly ? 'skill is' : 'skill and MCP are'} installed for ${CLIENTS[client].name} across your projects.\nRestart ${CLIENTS[client].name} to load the skill${skillOnly ? '' : ' and connect MCP'}. Project or managed settings can override user settings.\n`);
+    }
+    const architectureChange = architecture.commit();
+    if (architectureChange) installed.push(architectureChange);
+    const primaryChange = skill.commit(skillOnly ? skill.owner : mcp?.ownership);
+    if (primaryChange) installed.push(primaryChange);
+    for (const change of installed) {
+      try { change.finish(); } catch { io.writeErr('Installation succeeded, but a previous skill backup could not be removed.\n'); }
+    }
+    io.writeOut(`Hypervibe ${skillOnly ? 'skills are' : 'skills and MCP are'} installed for ${CLIENTS[client].name} across your projects.\nRestart ${CLIENTS[client].name} to load the skills${skillOnly ? '' : ' and connect MCP'}. Project or managed settings can override user settings.\n`);
     return 0;
   } catch (error) {
+    for (const change of installed.reverse()) {
+      try { change.rollback(); } catch { io.writeErr('A skill changed or could not be restored after a partial installation. Inspect it before retrying.\n'); }
+    }
     if (mcp?.rollback) {
       try { mcp.rollback(); mcpReady = false; }
       catch { io.writeErr('The MCP configuration changed or could not be restored after a partial installation. Inspect it before retrying.\n'); }
@@ -409,6 +436,8 @@ export async function runInstall(
     if (mcpReady) io.writeErr('MCP is configured, but skill installation is incomplete. Check the skill directory before retrying.\n');
     return 1;
   } finally {
-    try { skill?.dispose(); } catch { io.writeErr('A temporary skill staging directory could not be removed.\n'); }
+    for (const prepared of [skill, architecture]) {
+      try { prepared?.dispose(); } catch { io.writeErr('A temporary skill staging directory could not be removed.\n'); }
+    }
   }
 }

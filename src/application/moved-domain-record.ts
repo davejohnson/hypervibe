@@ -1,3 +1,5 @@
+import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
+import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { z } from 'zod';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -48,8 +50,9 @@ const MARKER = 'edgeDomainShared';
 const DNS = 'dnsEngine_edge-domain';
 const markerSchema = z.object({ generation: z.string().regex(/^\d+$/), dnsLineage: projectStateLineageSchema.optional() }).strict();
 const releasedSchema = z.object({ hostname: z.string().min(1), targetId: z.string().min(1), sourceService: z.string().min(1) }).strict();
+const directSwitchSchema = z.object({ hostname: dnsHostnameSchema, googleHost: dnsHostnameSchema }).strict();
 const sharedSchema = z.object({ version: z.literal(1), environment: z.string().min(1), record: z.object({
-  edgeDomain: handoffReviewSchema, released: releasedSchema.nullable(), dns: z.record(z.string(), z.unknown()).nullable(),
+  edgeDomain: handoffReviewSchema, serving: z.literal('google').optional(), directSwitch: directSwitchSchema.optional(), released: releasedSchema.nullable(), dns: z.record(z.string(), z.unknown()).nullable(),
   dnsLineage: projectStateLineageSchema.nullable() }).strict().nullable() }).strict();
 type SharedRecord = NonNullable<z.infer<typeof sharedSchema>['record']>;
 
@@ -135,18 +138,22 @@ const fingerprint = (record: SharedRecord | null) => canonicalJsonSha256(record 
 type Local = { state: 'none' } | { state: 'released' } | { state: 'busy' | 'unreadable' } | { state: 'held'; record: SharedRecord };
 function localCopy(ctx: CommandContext, target: Environment): Local {
   const marker = markerSchema.safeParse(target.platformBindings[MARKER]);
-  const saved = target.platformBindings.edgeDomain;
+  const saved = target.platformBindings.edgeDomain ?? target.platformBindings.directDomain;
   // A marker without a record means this computer stopped the forwarding and has not yet cleared the shared copy.
   if (saved === undefined) return { state: marker.success ? 'released' : 'none' };
   const review = handoffReviewSchema.safeParse(saved);
   if (!review.success || review.data.targetId !== target.id || review.data.projectId !== target.projectId) return { state: 'unreadable' };
+  const directSwitch = directSwitchSchema.safeParse(target.platformBindings.directDomainSwitch);
+  if (target.platformBindings.edgeDomain && target.platformBindings.directDomain || target.platformBindings.directDomainSwitch !== undefined
+    && (!directSwitch.success || directSwitch.data.hostname !== review.data.hostname || target.platformBindings.directDomain)) return { state: 'unreadable' };
   const dns = target.platformBindings[DNS];
   // A DNS change that was interrupted can only be finished where it started: its saved plan is on this computer.
   if (dns && typeof dns === 'object' && (dns as { attempt?: unknown }).attempt) return { state: 'busy' };
   const source = ctx.repos.environments.findByProjectAndName(target.projectId, review.data.sourceEnvironment);
   const released = releasedSchema.safeParse(source?.platformBindings.edgeDomainReleased);
   try {
-    return { state: 'held', record: { edgeDomain: review.data, released: released.success ? released.data : null,
+    return { state: 'held', record: { edgeDomain: review.data, ...(target.platformBindings.directDomain !== undefined && { serving: 'google' as const }),
+      ...(directSwitch.success && { directSwitch: directSwitch.data }), released: released.success ? released.data : null,
       dns: dns && typeof dns === 'object' ? portableDns(ctx, dns as Record<string, unknown>) : null,
       dnsLineage: marker.success ? marker.data.dnsLineage ?? null : null } };
   } catch { return { state: 'unreadable' }; }
@@ -154,14 +161,15 @@ function localCopy(ctx: CommandContext, target: Environment): Local {
 
 function saveLocal(ctx: CommandContext, target: Environment, record: SharedRecord | null, generation: string, connectionId?: string): boolean {
   const next: Record<string, unknown> = { ...target.platformBindings };
-  for (const key of ['edgeDomain', DNS, MARKER]) delete next[key];
+  for (const key of ['edgeDomain', 'directDomain', 'directDomainSwitch', DNS, MARKER]) delete next[key];
   if (record) {
-    next.edgeDomain = { ...record.edgeDomain, ...(connectionId && { dnsConnectionId: connectionId }) };
+    if (record.directSwitch) next.directDomainSwitch = record.directSwitch;
+    next[record.serving === 'google' ? 'directDomain' : 'edgeDomain'] = { ...record.edgeDomain, ...(connectionId && { dnsConnectionId: connectionId }) };
     if (record.dns) next[DNS] = localDns(ctx, record.dns);
     next[MARKER] = { generation, ...(record.dnsLineage && { dnsLineage: record.dnsLineage }) };
   }
   if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, next)) return false;
-  const review = record?.edgeDomain ?? handoffReviewSchema.safeParse(target.platformBindings.edgeDomain).data;
+  const review = record?.edgeDomain ?? handoffReviewSchema.safeParse(target.platformBindings.edgeDomain ?? target.platformBindings.directDomain).data;
   const source = review && ctx.repos.environments.findByProjectAndName(target.projectId, review.sourceEnvironment);
   if (!source || source.id === target.id) return true;
   const held = releasedSchema.safeParse(source.platformBindings.edgeDomainReleased);
@@ -192,7 +200,8 @@ async function publish(ctx: CommandContext, params: Params, target: Environment,
 function relevant(params: Params, target: Environment | null): target is Environment {
   // Only an environment that forwards an address, is meant to, or has shared one before is ever looked up in the store.
   return Boolean(target && (params.spec.environments[params.environmentName]?.edgeDomain || target.platformBindings.edgeDomain !== undefined
-    || target.platformBindings[MARKER] !== undefined));
+    || target.platformBindings.directDomain !== undefined || target.platformBindings[MARKER] !== undefined
+    || params.spec.environments[params.environmentName]?.hosting.managementState === 'project' && environmentDomains(params.spec.environments[params.environmentName]!).length > 0));
 }
 
 /**
@@ -227,14 +236,16 @@ async function reconcile(ctx: CommandContext, params: Params, choice: SharedReco
   if (read.status === 'unknown') return unreadable(read.reason);
   const parsed = read.status === 'present' ? sharedSchema.safeParse(read.value) : undefined;
   if (parsed && (!parsed.success || parsed.data.environment !== target.id || parsed.data.record
-    && (parsed.data.record.edgeDomain.targetId !== target.id || parsed.data.record.edgeDomain.projectId !== target.projectId))) {
+    && (parsed.data.record.edgeDomain.targetId !== target.id || parsed.data.record.edgeDomain.projectId !== target.projectId
+      || parsed.data.record.directSwitch && (parsed.data.record.directSwitch.hostname !== parsed.data.record.edgeDomain.hostname || parsed.data.record.serving === 'google')))) {
     return unreadable('The copy stored there is not a record Hypervibe can read for this environment.');
   }
   const shared = parsed?.success ? { record: parsed.data.record, generation: (read as { generation: string }).generation } : undefined;
   const address = (local.state === 'held' ? local.record : shared?.record)?.edgeDomain.hostname ?? 'the address';
+  const sharedRoute = shared?.record?.serving === 'google' ? `${address} serves directly from Google for ${name}` : `${address} is forwarded to ${name}`;
   if (reportOnly) {
     const next = `Status changed nothing. The next hv_plan for ${name}`;
-    if (local.state === 'none') return { notes: shared?.record ? [`A teammate saved a record that ${address} is forwarded to ${name}. It is in the project's shared cloud storage but not on this computer yet. ${next} will bring it here.`] : [] };
+    if (local.state === 'none') return { notes: shared?.record ? [`A teammate saved a record that ${sharedRoute}. It is in the project's shared cloud storage but not on this computer yet. ${next} will bring it here.`] : [] };
     if (!shared) return { notes: [`The record of ${address} for ${name} is only on this computer, not in the project's shared cloud storage. ${next} will save it there for your teammates.`] };
     const agree = local.state === 'held' ? Boolean(shared.record) && fingerprint(local.record) === fingerprint(shared.record) : !shared.record;
     return { notes: agree ? [] : [`This computer's record of the moved address ${address} differs from the copy in the project's shared cloud storage. ${next} will ask which one to keep.`] };
@@ -243,7 +254,7 @@ async function reconcile(ctx: CommandContext, params: Params, choice: SharedReco
     const record = shared!.record;
     const connectionId = record ? await movedDomainRecordDeps.localConnectionId(ctx, params.project, record).catch(() => undefined) : undefined;
     if (!saveLocal(ctx, target, record, shared!.generation, connectionId)) return { notes: [], blocked: `${name} changed on this computer while its record was being updated. Nothing was replaced. Try again.` };
-    return { notes: [`${lead} ${record ? `${address} is forwarded to ${name}; that record is now on this computer too.` : `${address} is no longer forwarded to ${name}, and this computer's record of it was removed.`}`] };
+    return { notes: [`${lead} ${record ? `${sharedRoute}; that record is now on this computer too.` : `${address} is no longer forwarded to ${name}, and this computer's record of it was removed.`}`] };
   };
   const send = async (lead: string, generation: string, mustSucceed: boolean) => {
     if (local.state !== 'held' && local.state !== 'released') return { notes: [] };

@@ -145,17 +145,15 @@ async function finishSetup(project: Project, session: AzureSignInSession, plan: 
   const recorded = connections.find(c => c.scope?.toLowerCase() === scope.toLowerCase() && c.credentials.tenantId === plan.tenantId &&
     c.credentials.subscriptionId === plan.subscriptionId && c.credentials.resourceGroup === plan.resourceGroup)?.credentials;
   const reusableUntil = Date.now() + 30 * 24 * 3600_000;
+  const expected = plan.operatorEnrollment ?? plan.workloadIdentity;
+  const matchesIdentity = expected && recorded?.clientId === expected.clientId && recorded.deployPrincipalId === expected.principalId;
+  const candidate = plan.stateOperator ? (matchesIdentity ? recorded : undefined) : recorded ?? connections.find(c =>
+    c.credentials.tenantId === plan.tenantId && c.credentials.subscriptionId === plan.subscriptionId && c.credentials.resourceGroup === plan.resourceGroup)?.credentials;
   let stored;
-  if (plan.stateOperator) {
-    const expected = plan.operatorEnrollment ?? plan.workloadIdentity;
-    if (expected && recorded?.clientId === expected.clientId && recorded.deployPrincipalId === expected.principalId && Date.parse(recorded.clientSecretExpiresAt) > reusableUntil) {
-      const status = await inspectAzureCredential(recorded);
-      if (status === 'unknown') return { status: 'failed', message: 'Azure could not verify this computer’s existing deployment credential. Check the connection and retry.' };
-      if (status === 'verified') stored = recorded;
-    }
-  } else {
-    stored = connections.map(c => c.credentials).find(credentials => credentials.subscriptionId === plan.subscriptionId && credentials.resourceGroup === plan.resourceGroup &&
-      Date.parse(credentials.clientSecretExpiresAt) > reusableUntil);
+  if (candidate && Date.parse(candidate.clientSecretExpiresAt) > reusableUntil) {
+    const status = await inspectAzureCredential(candidate);
+    if (status === 'unknown') return { status: 'failed', message: 'Azure could not verify this computer’s existing deployment credential. Check the connection and retry.' };
+    if (status === 'verified') stored = candidate;
   }
   const applied = await applyAzureSetup(session, plan, { createSecret: !stored, ...(plan.stateOperator && recorded?.projectStateAccess && { storedOperator: recorded.projectStateAccess }) });
   let persisted = false;

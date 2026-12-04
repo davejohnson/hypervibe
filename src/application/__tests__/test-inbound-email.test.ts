@@ -307,7 +307,7 @@ describe('create-only disposable inbox', () => {
     registerHvDevxTools(f.commands, f.ctx);
     for (const command of [await f.commands.execute('hv_plan', { project: f.params.project.name, env: 'next', scope: 'test-inbound-email' }),
       await f.commands.execute('hv_runs', { project: f.params.project.name, action: 'report', runId: planId })]) {
-      expect(command).toMatchObject({ data: { reviewStatus: 'Awaiting approval' }, agentInstruction: { action: 'ask_user' } });
+      expect(command).toMatchObject({ data: { reviewStatus: 'Awaiting approval', waitForApproval: { planId: expect.any(String), reviewDigest: expect.any(String) } }, next: ['hv_review_wait'], agentInstruction: { action: 'continue' } });
       expect(command.hint).toContain('After browser approval');
       expect(command.agentInstruction?.message).not.toContain('in chat');
     }

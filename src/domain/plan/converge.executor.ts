@@ -447,7 +447,7 @@ export const planRunDocumentSchema = z.object({
     const descriptor = document.dns?.descriptor;
     const handoff = document.dns?.source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(document.dns.source.review) : undefined;
     // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
-    const releasing = document.dns?.source?.stage === 'release';
+    const releasing = ['release','direct','restore-worker'].includes(String(document.dns?.source?.stage));
     const handoffLocks = handoff?.success && descriptor?.domain === handoff.data.hostname
       && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
       && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
@@ -507,11 +507,11 @@ export const planRunDocumentSchema = z.object({
     const step = z.enum(handoffSteps).safeParse(action?.metadata?.step);
     if (!review.success || !step.success || !action || document.actions.length !== 1 || action.metadata?.operation !== 'domainHandoff'
       || action.id !== `domain-handoff:${step.data}:${review.data.hostname}` || action.resource.kind !== 'domain'
-      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy' } as const)[step.data] || !action.verified
+      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy', withdraw: 'destroy', 'verify-direct': 'noop', 'forget-direct': 'destroy', 'resume-worker': 'update' } as const)[step.data] || !action.verified
       || action.resource.name !== review.data.hostname || action.resource.provider !== (step.data === 'detach' ? review.data.sourceProvider : 'cloudflare')
-      || step.data !== 'verify' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
+      || action.type !== 'noop' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
       || document.inputRequired?.length || document.environmentName !== review.data.targetEnvironment
-      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], step.data !== 'verify' && step.data !== 'release' ? [review.data.sourceId] : [])) {
+      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], !['verify','verify-direct','release','withdraw','forget-direct','resume-worker'].includes(step.data) ? [review.data.sourceId] : [])) {
       ctx.addIssue({ code: 'custom', message: 'A domain handoff requires one exact reviewed action and both environment identities.' });
     }
     return;
@@ -520,7 +520,7 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A domain handoff requires its own plan.' });
   }
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
-  const engineOperations = ['gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
+  const engineOperations = ['gcpDatabaseHostRestoreRehearsal', 'gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
@@ -545,6 +545,16 @@ export const planRunDocumentSchema = z.object({
     const host = (engine as { databaseHost?: { identity?: { id?: string } } } | undefined)?.databaseHost;
     const hostLock = host === undefined ? !document.lockEnvironmentIds?.length : typeof host?.identity?.id === 'string'
       && isDeepStrictEqual(document.lockEnvironmentIds, [host.identity.id]);
+    const restore = document.actions.find(a => a.metadata?.operation === 'gcpDatabaseHostRestoreRehearsal' || a.id === 'database-host:rehearse-restore');
+    if (restore || (engine as { hostRestoreRehearsal?: unknown })?.hostRestoreRehearsal) {
+      if (!restore || !(engine as { hostRestoreRehearsal?: unknown }).hostRestoreRehearsal || document.actions.length !== 1
+        || !restore.verified || !restore.billable || !restore.requiresConfirm || restore.type !== 'create' || restore.id !== 'database-host:rehearse-restore'
+        || restore.metadata?.operation !== 'gcpDatabaseHostRestoreRehearsal' || restore.metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId
+        || restore.resource.kind !== 'database' || restore.resource.provider !== 'gcp' || restore.resource.name !== 'restore-rehearsal'
+        || engineSegmentOf(restore) || host || document.lockEnvironmentIds?.length || restore.dependsOn?.length) {
+        ctx.addIssue({ code: 'custom', message: 'A disposable database restore requires its exact, separately confirmed staging job.' });
+      }
+    }
     const hostStage = document.actions.find(action => ['gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
     if (hostStage && (!host || document.actions.length !== 1 || !hostStage.verified || hostStage.resource.provider !== 'gcp'
       || hostStage.resource.kind !== 'environment' || engineSegmentOf(hostStage)
@@ -921,6 +931,9 @@ export const DEFAULT_MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
  */
 export function fingerprintObservedState(observed: ObservedState): string {
   const essence = {
+    ...(observed.databaseTeardownVolume ? { databaseTeardownVolume: {
+      volumeId: observed.databaseTeardownVolume.volumeId, state: observed.databaseTeardownVolume.state,
+    } } : {}),
     ...(observed.serviceVolumes && Object.keys(observed.serviceVolumes).length > 0 ? {
       serviceVolumes: Object.fromEntries(Object.entries(observed.serviceVolumes).sort(([a], [b]) => a.localeCompare(b))),
     } : {}),

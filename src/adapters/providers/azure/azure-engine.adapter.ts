@@ -1,3 +1,4 @@
+import { azureClientToken, AZURE_SCOPES, InvalidAzureClientSecret } from './azure-ops.client.js';
 import type { Project } from '../../../domain/entities/project.entity.js';
 import type { EngineDatabaseObservationOptions, IEngineDatabaseAccess } from '../../../domain/ports/engine-database-access.port.js';
 import { AzureWorkloadDiagnostics } from './azure-diagnostics.client.js';
@@ -39,22 +40,10 @@ export type AzureDeployAccess = Pick<AzureEngineCredentials, 'tenantId' | 'subsc
 
 type Fetch = typeof fetch;
 
-class InvalidAzureClientSecret extends Error {}
-
 /** A Resource Manager token for the deploy app (client credentials). */
 export async function azureDeployToken(access: Pick<AzureDeployAccess, 'tenantId' | 'clientId' | 'clientSecret'>, fetchImpl: Fetch = fetch,
-  signal = AbortSignal.timeout(20_000)): Promise<string> {
-  const response = await fetchImpl(`https://login.microsoftonline.com/${access.tenantId}/oauth2/v2.0/token`, {
-    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: access.clientId, client_secret: access.clientSecret, grant_type: 'client_credentials', scope: 'https://management.azure.com/.default' }).toString(),
-    signal,
-  });
-  const body = (await response.json().catch(() => ({}))) as { access_token?: unknown; error?: string; error_codes?: unknown };
-  if (response.ok && typeof body.access_token === 'string' && body.access_token) return body.access_token;
-  const message = `Microsoft did not issue a deploy token (HTTP ${response.status}${body.error ? `, ${body.error}` : ''}).`;
-  if ([400, 401].includes(response.status) && body.error === 'invalid_client' && Array.isArray(body.error_codes) &&
-    body.error_codes.some(code => code === 7000215 || code === 7000222)) throw new InvalidAzureClientSecret(message);
-  throw new Error(message);
+  signal = AbortSignal.timeout(20_000), onCredentialRejected?: () => boolean): Promise<string> {
+  return (await azureClientToken(access, AZURE_SCOPES.arm, fetchImpl, signal, onCredentialRejected)).token;
 }
 
 /** A role failure, an unreadable group, and an Entra outage do not establish that a password is invalid. */
@@ -104,36 +93,39 @@ export class AzureEngineAdapter implements IEngineDatabaseAccess {
   readonly capabilities = { supportedBuilders: ['dockerfile'], supportedComponents: [], supportsAutoWiring: false, supportsHealthChecks: true };
   private credentials: AzureEngineCredentials | null = null;
 
-  async connect(credentials: unknown): Promise<void> {
+  private onCredentialRejected?: () => boolean;
+
+  async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    this.onCredentialRejected = onCredentialRejected;
     this.credentials = AzureEngineCredentialsSchema.parse(credentials);
   }
 
   readProviderLogs(request: ProviderRuntimeLogsRequest) {
     if (!this.credentials) throw new Error('Not connected.');
-    return new AzureWorkloadDiagnostics(this.credentials).readProviderLogs(request);
+    return new AzureWorkloadDiagnostics(this.credentials, this.onCredentialRejected).readProviderLogs(request);
   }
 
   readDeployment(environment: Environment, serviceName: string) {
     if (!this.credentials) throw new Error('Not connected.');
-    return new AzureWorkloadDiagnostics(this.credentials).readDeployment(environment, serviceName);
+    return new AzureWorkloadDiagnostics(this.credentials, this.onCredentialRejected).readDeployment(environment, serviceName);
   }
 
   async acquireManagedDatabaseAccess(project: Project, environment: Environment) {
     if (!this.credentials) throw new Error('Not connected.');
     const { acquireNativeEngineDatabaseAccess } = await import('../database/engine-database-access.js');
-    return acquireNativeEngineDatabaseAccess(project, environment, { provider: 'azure', credentials: this.credentials });
+    return acquireNativeEngineDatabaseAccess(project, environment, { provider: 'azure', credentials: this.credentials, onCredentialRejected: this.onCredentialRejected });
   }
 
   async observeManagedDatabase(project: Project, environment: Environment, options?: EngineDatabaseObservationOptions) {
     if (!this.credentials) throw new Error('Not connected.');
     const { observeNativeEngineDatabase } = await import('../database/engine-database-access.js');
-    return observeNativeEngineDatabase(project, environment, { provider: 'azure', credentials: this.credentials }, options);
+    return observeNativeEngineDatabase(project, environment, { provider: 'azure', credentials: this.credentials, onCredentialRejected: this.onCredentialRejected }, options);
   }
 
   async recoverManagedDatabaseBinding(project: Project, environment: Environment) {
     if (!this.credentials) throw new Error('Not connected.');
     const { recoverNativeEngineDatabaseBinding } = await import('../database/engine-database-state.js');
-    return recoverNativeEngineDatabaseBinding(project, environment, 'azure', this.credentials);
+    return recoverNativeEngineDatabaseBinding(project, environment, 'azure', this.credentials, this.onCredentialRejected);
   }
 
   async verify(): Promise<VerifyResult> {
@@ -158,9 +150,9 @@ providerRegistry.register({
       },
     },
   },
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new AzureEngineAdapter();
-    await adapter.connect(credentials);
+    await adapter.connect(credentials, onCredentialRejected);
     return adapter as never;
   },
 });

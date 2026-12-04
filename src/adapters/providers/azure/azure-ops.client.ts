@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
 import { scramVerifier } from '../../../utils/scram.js';
 import crypto from 'crypto';
 import { AZURE_DATABASE_ROOTS } from './azure-database-roots.js';
@@ -28,25 +29,37 @@ export const AZURE_SCOPES = {
   postgres: 'https://ossrdbms-aad.database.windows.net/.default',
 } as const;
 
+export class InvalidAzureClientSecret extends Error {}
+
+export async function azureClientToken(access: AzureAccess, scope: string, fetchImpl: Fetch, signal: AbortSignal, onCredentialRejected?: () => boolean) {
+  const response = await fetchImpl(`https://login.microsoftonline.com/${access.tenantId}/oauth2/v2.0/token`, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: access.clientId, client_secret: access.clientSecret, grant_type: 'client_credentials', scope }).toString(), signal,
+  });
+  const body = await response.json().catch(() => ({})) as { access_token?: string; expires_in?: number; error?: string; error_codes?: unknown };
+  if (response.ok && typeof body.access_token === 'string' && body.access_token) return { token: body.access_token, expiresIn: body.expires_in };
+  const message = `Microsoft did not issue a deploy token (HTTP ${response.status}).`;
+  if (!response.redirected && [400, 401].includes(response.status) && body.error === 'invalid_client' && Array.isArray(body.error_codes)
+    && body.error_codes.some(code => code === 7000215 || code === 7000222)) {
+    if (onCredentialRejected?.()) throw new RejectedCloudCredential('Azure');
+    throw new InvalidAzureClientSecret(message);
+  }
+  throw new Error(message);
+}
+
 export interface AzureTokenProvider { get(scope: string): Promise<string>; readonly fetchImpl: typeof fetch }
 
 /** Client-credentials tokens for the deploy identity, one per resource, reused until five minutes before expiry. */
 export class AzureTokens {
   private readonly cache = new Map<string, { token: string; expiresAt: number }>();
-  constructor(private readonly access: AzureAccess, readonly fetchImpl: Fetch = fetch) {}
+  constructor(private readonly access: AzureAccess, readonly fetchImpl: Fetch = fetch, private readonly onCredentialRejected?: () => boolean) {}
 
   async get(scope: string): Promise<string> {
     const cached = this.cache.get(scope);
     if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
-    const response = await this.fetchImpl(`https://login.microsoftonline.com/${this.access.tenantId}/oauth2/v2.0/token`, {
-      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ client_id: this.access.clientId, client_secret: this.access.clientSecret, grant_type: 'client_credentials', scope }).toString(),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const body = (await response.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; error?: string };
-    if (!response.ok || !body.access_token) throw new Error(`Microsoft did not issue a deploy token for ${new URL(scope).host} (HTTP ${response.status}${body.error ? `, ${body.error}` : ''}).`);
-    this.cache.set(scope, { token: body.access_token, expiresAt: Date.now() + (body.expires_in ?? 3600) * 1000 });
-    return body.access_token;
+    const body = await azureClientToken(this.access, scope, this.fetchImpl, AbortSignal.timeout(20_000), this.onCredentialRejected);
+    this.cache.set(scope, { token: body.token, expiresAt: Date.now() + (body.expiresIn ?? 3600) * 1000 });
+    return body.token;
   }
 }
 
@@ -120,8 +133,8 @@ export function azureKeyVaultSecretStore(tokens: AzureTokenProvider, vaultUri: s
           next = body.nextLink;
         }
         return { unknown: 'Key Vault did not return complete secret metadata.' };
-      } catch {
-        return { unknown: 'Key Vault could not be read.' };
+      } catch (error) {
+        return { unknown: RejectedCloudCredential.reason(error, 'Key Vault could not be read.') };
       }
     },
     async read(key) {
@@ -136,8 +149,8 @@ export function azureKeyVaultSecretStore(tokens: AzureTokenProvider, vaultUri: s
           return { error: 'Key Vault did not return the requested secret value.' };
         }
         return { value: body.value };
-      } catch {
-        return { error: 'Key Vault could not read the secret value.' };
+      } catch (error) {
+        return { error: RejectedCloudCredential.reason(error, 'Key Vault could not read the secret value.') };
       }
     },
     async write(key, value) {
@@ -148,7 +161,7 @@ export function azureKeyVaultSecretStore(tokens: AzureTokenProvider, vaultUri: s
         if (code === 'ObjectIsDeletedButRecoverable') return `${key} was deleted from Key Vault recently and cannot be written until its 7-day retention ends.`;
         return `Key Vault did not save ${key} (HTTP ${response.status}${code ? ` ${code}` : ''}).`;
       } catch (error) {
-        return `Key Vault did not save ${key} (${error instanceof Error ? error.name : 'error'}).`;
+        return RejectedCloudCredential.reason(error, `Key Vault did not save ${key} (${error instanceof Error ? error.name : 'error'}).`);
       }
     },
   };

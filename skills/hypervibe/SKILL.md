@@ -14,6 +14,9 @@ Help the user bring their existing application to the web and operate it through
 Hypervibe's desired-state engine. Preserve their chosen providers, topology,
 environment policy, and task scope. Describe practical outcomes in plain language.
 
+For topology choices, migrations and consolidation, use the accompanying
+`hypervibe-architecture` skill before choosing the environment or data to move.
+
 The command names here are Hypervibe's canonical names. Use the corresponding
 connected tools as the client exposes them; client-added prefixes may differ.
 Use available Hypervibe MCP tools directly. If the integration is unavailable,
@@ -77,6 +80,13 @@ lands after preview, update the checkout and preview production again.
    Also show the plan in chat in plain words. The user may approve in chat or in
    the browser; either way, use the returned continuation. Google Cloud setup and
    access checks are approved in the browser only.
+   After sharing the link, call `hv_review_wait` with the returned
+   `waitForApproval` fields. Follow the returned instruction. The agent watches
+   for up to five minutes. If the user leaves the review open, stop waiting and
+   leave the link available. On a later return, check the same review. When approved, use the
+   original command’s browser continuation immediately, without asking the user
+   to reply in chat. If the user declines, stop. If the exact review becomes
+   unavailable, check its outcome before preparing a replacement.
    Reopening the review checks its status without running it.
    `hypervibe reviews` prints a link to the local library. When the server is unavailable,
    `htmlPath` identifies the saved export. To reopen an older plan, use
@@ -229,6 +239,8 @@ govern ongoing backups. Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
+For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. If the Google environment declares a replacement disposable inbox, use `hv_plan scope="test-inbound-email"` there. Switch the actual test consumers and verify that a message sent through each changed workflow reaches the Google app. Other senders may still use the old mailbox. Keep its receiver available until its route has moved or been deliberately retired through a separately supported operation. Hypervibe's test inbox plan creates a new route and MX only. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
+
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
 the pause and the final copy, finishes the target release, then forwards traffic.
@@ -299,6 +311,16 @@ has deletion protection on. Extensions beyond `plpgsql` and non-default `size`
 or `version` are refused before anything is created. It was run on Google
 Cloud once (2026-11-26, the same small app, about one minute of errors during
 the switch); larger databases are untried.
+
+When an environment already owns a dedicated Cloud SQL database, selecting
+another environment with `database.hostEnvironment` can produce an optional
+restore rehearsal in `hv_plan`. Approval runs one temporary Cloud Run job in
+the source project. It reads up to 256 MiB of source data and tries a restore
+into private scratch storage using the host's PostgreSQL major version. Review
+the source load and runtime cost before applying. The result covers schema
+restore, table contents and source grant checks. Both applications keep their
+existing connections. A successful rehearsal alone cannot switch workloads
+or retire the old instance.
 
 For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
@@ -470,11 +492,13 @@ describe that gap rather than claiming a proven live path.
   asks for approval again, show the current preview before continuing.
 - Decide routine choices (region, sizes, names) and state them; ask only for what
   only the person can do.
-- Follow each result's `agentInstruction`. After blocked, failed, pending, or
-  confirmation-required work, report the stopping point and next decision.
-  Continue only within an explicit bounded continuation, or the user's explicit
-  request to investigate or iterate. Do not bypass a blocker through provider
-  CLIs, direct APIs, another connector, or an unrelated command.
+- Follow each result's `agentInstruction` for that operation and any work that
+  depends on it. Continue independent, authorized steps through their own
+  reviewed plans. When action from the owner is necessary, name the affected
+  resource, the consequence and the decision or manual step they can take.
+  Reuse an existing decision within its scope. Resume the blocked operation
+  only through its permitted continuation. Never bypass its controls through a
+  provider CLI, API or another connector.
 - Keep credential values out of chat, logs, URLs, and repository files. Use the
   returned safe local reference or private handoff flow. Ask only for external
   secrets the current plan actually requires; let Hypervibe generate secrets it

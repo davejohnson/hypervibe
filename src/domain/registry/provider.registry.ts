@@ -264,6 +264,8 @@ export interface ProviderMetadata {
     };
     /** Engines this provider can reconcile through its database adapter. */
     databaseEngines?: string[];
+    /** A database disk can outlive its service and requires separate identity review. */
+    databaseTeardownVolume?: true;
     /**
      * Hosting providers whose workloads can reach this database through the
      * implemented networking contract. Omit only when connectivity is
@@ -960,3 +962,9 @@ export class ProviderRegistry {
 
 // Export singleton instance
 export const providerRegistry = new ProviderRegistry();
+
+/** Display name when the bound database provider requires a separate disk review. */
+export function databaseTeardownVolumeProvider(provider: string): string | undefined {
+  const metadata = providerRegistry.getMetadata(provider);
+  return metadata?.lifecycle?.databaseTeardownVolume ? metadata.displayName : undefined;
+}

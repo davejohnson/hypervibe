@@ -84,6 +84,9 @@ function actionLabel(action: PlanReportAction): string {
   if (kind === 'secret' && action.provider === 'github' && (action.githubSecretTarget || id.startsWith('secret:github:'))) {
     return (type === 'create' || type === 'update' ? 'Set' : verbs[type]) + ' the GitHub Actions secret ' + name;
   }
+  if (id === 'database-host:rehearse-restore' && kind === 'database' && type === 'create' && action.provider === 'gcp') {
+    return 'Test restoring the existing database into a temporary copy';
+  }
   if (isQueueDisconnect(action)) return 'Disconnect the “' + name + '” queue from Hypervibe';
   if (kind === 'queue' && id === 'queue:' + name && type === 'create' && action.reason?.includes('hypervibe wires env vars only; tables are app-managed')) {
     return 'Connect the app to its “' + name + '” PostgreSQL queue';
@@ -103,6 +106,9 @@ function actionLabel(action: PlanReportAction): string {
     return ({ create: 'Add', update: 'Update', replace: 'Replace', destroy: 'Delete' } as const)[type] + ' the ' + record[2] + ' DNS record for ' + record[1];
   }
   const title = actionTitle(action);
+  if (type === 'update' && action.verified && /^OpenTofu will adopt the explicitly selected existing [\w.[\]"-]+(?: and update its settings)?\.$/.test(action.reason ?? '')) {
+    return 'Bring ' + title + ' under Hypervibe management' + (action.reason?.endsWith(' and update its settings.') ? ' and update its settings' : '');
+  }
   if (kind === 'project' && /^Enable [a-z0-9-]+\.googleapis\.com$/i.test(name)) {
     return (type === 'create' ? 'Enable' : type === 'destroy' ? 'Disable' : verbs[type]) + ' the ' + title;
   }
@@ -114,9 +120,6 @@ function actionLabel(action: PlanReportAction): string {
   // One cloud action can cover several components of a named app resource. A deletion inside
   // that group does not establish that the entire logical resource will disappear.
   if (isCloudGroup(action) && type !== 'noop') {
-    if (type === 'update' && /^OpenTofu will adopt the explicitly selected existing [\w.[\]"-]+\.$/.test(action.reason ?? '')) {
-      return 'Bring ' + subject + ' under Hypervibe management';
-    }
     if (type === 'destroy') return 'Remove resources from the cloud configuration for ' + subject;
     if (type === 'replace') return 'Replace part of the cloud setup for ' + subject;
     if (type === 'create') return 'Add cloud resources for ' + subject;

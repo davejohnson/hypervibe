@@ -1,6 +1,9 @@
+import { googleAuthError } from '../providers/gcp/google-key-rejection.js';
+import { RejectedCloudCredential } from '../../domain/errors/rejected-cloud-credential.js';
+import { isRejectedAwsKey } from '../providers/aws/tofu/aws-engine.backend.js';
+import { azureDeployToken } from '../providers/azure/azure-engine.adapter.js';
 import { createHash } from 'node:crypto';
 import { GoogleAuth } from 'google-auth-library';
-import { ClientSecretCredential } from '@azure/identity';
 import { defaultProvider } from '@aws-sdk/credential-provider-node';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { Route53Client } from '@aws-sdk/client-route-53';
@@ -42,7 +45,7 @@ export interface DnsAuthenticationDependencies {
 }
 
 /** Private material is returned only to engine orchestration, never a command result. */
-export async function dnsAuthentication(provider: DnsProvider, values: Record<string, unknown>, dependencies: DnsAuthenticationDependencies = {}): Promise<{
+export async function dnsAuthentication(provider: DnsProvider, values: Record<string, unknown>, dependencies: DnsAuthenticationDependencies = {}, onCredentialRejected?: () => boolean): Promise<{
   auth: EngineAuthentication; token?: string; awsAccountId?: string; route53?: Route53Client; projectId?: string; subscriptionId?: string;
 }> {
   if (provider === 'cloudflare') {
@@ -53,7 +56,9 @@ export async function dnsAuthentication(provider: DnsProvider, values: Record<st
     const credentials = gcpDnsCredentialsSchema.parse(values);
     const serviceAccount = credentials.credentials ? JSON.parse(credentials.credentials) as Record<string, unknown> : undefined;
     const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'], ...(serviceAccount ? { credentials: serviceAccount } : {}) });
-    const token = dependencies.googleToken ? await dependencies.googleToken(credentials) : await auth.getAccessToken();
+    const token = await (dependencies.googleToken ? dependencies.googleToken(credentials) : auth.getAccessToken()).catch(error => {
+      throw googleAuthError(error, serviceAccount ? onCredentialRejected : undefined);
+    });
     if (!token) throw new Error('Google authentication did not return an access token.');
     let projectId = credentials.projectId;
     if (!projectId && dependencies.discoverGoogleProject) {
@@ -67,8 +72,11 @@ export async function dnsAuthentication(provider: DnsProvider, values: Record<st
     const saved = route53CredentialsSchema.parse(values);
     const credentials = saved.authMode === 'default' ? await (dependencies.awsCredentials ?? defaultProvider())()
       : { accessKeyId: saved.accessKeyId!, secretAccessKey: saved.secretAccessKey!, ...(saved.sessionToken ? { sessionToken: saved.sessionToken } : {}) };
-    const account = dependencies.awsAccount ? await dependencies.awsAccount(credentials)
-      : (await new STSClient({ region: 'us-east-1', credentials }).send(new GetCallerIdentityCommand({}))).Account;
+    const account = await (dependencies.awsAccount ? dependencies.awsAccount(credentials)
+      : new STSClient({ region: 'us-east-1', credentials }).send(new GetCallerIdentityCommand({})).then(result => result.Account)).catch(error => {
+        if (saved.authMode !== 'default' && !credentials.sessionToken && isRejectedAwsKey(error) && onCredentialRejected?.()) throw new RejectedCloudCredential('AWS');
+        throw error;
+      });
     if (!account || !/^\d{12}$/.test(account) || (saved.accountId && saved.accountId !== account)) throw new Error('AWS account identity could not be verified.');
     const env = { AWS_ACCESS_KEY_ID: credentials.accessKeyId, AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
       AWS_REGION: 'us-east-1', AWS_DEFAULT_REGION: 'us-east-1', ...(credentials.sessionToken ? { AWS_SESSION_TOKEN: credentials.sessionToken } : {}) };
@@ -79,7 +87,7 @@ export async function dnsAuthentication(provider: DnsProvider, values: Record<st
   // An ARM bearer token cannot authenticate the AzureRM engine. Do not silently use the CLI or invent an access-token environment variable.
   if (saved.authMode === 'default') throw new Error('Azure DNS engine authentication requires a verified saved service principal; the Azure default credential chain is not yet supported by the engine.');
   const token = dependencies.azureToken ? await dependencies.azureToken(saved)
-    : (await new ClientSecretCredential(saved.tenantId!, saved.clientId!, saved.clientSecret!).getToken('https://management.azure.com/.default'))?.token;
+    : await azureDeployToken({ tenantId: saved.tenantId!, clientId: saved.clientId!, clientSecret: saved.clientSecret! }, dependencies.fetch ?? fetch, undefined, onCredentialRejected);
   if (!token) throw new Error('Azure authentication did not return an access token.');
   return { token, subscriptionId: saved.subscriptionId, auth: { env: { ARM_SUBSCRIPTION_ID: saved.subscriptionId,
     ARM_TENANT_ID: saved.tenantId!, ARM_CLIENT_ID: saved.clientId!, ARM_CLIENT_SECRET: saved.clientSecret!, ARM_USE_CLI: 'false' },
@@ -127,12 +135,12 @@ export async function resolveDnsConnection(input: {
     if (zone.provider === 'azure' && values.subscriptionId !== zone.scope.subscriptionId)
       return { blocked: 'The saved Azure connection belongs to another subscription.' };
     if (zone.provider === 'azure' && values.authMode === 'default') return { blocked: 'Azure DNS currently needs a saved service principal connection for both observation and the infrastructure engine. The default credential chain cannot yet authenticate both.' };
-    const material = await dnsAuthentication(zone.provider, values, input.dependencies);
+    const material = await dnsAuthentication(zone.provider, values, input.dependencies, input.context.repos.connections.onCredentialRejected(selected.connection));
     if (zone.provider === 'aws' && material.awsAccountId !== zone.scope.accountId) return { blocked: 'The authenticated AWS account differs from the selected DNS account.' };
     const observer = zone.provider === 'aws' ? new AwsDnsObserver(zone, material.route53!, material.awsAccountId!)
       : new HttpDnsObserver(zone, material.token!, input.dependencies?.fetch);
     return { observer, auth: material.auth, connectionId: selected.connection.id, connectionProvider: selected.connection.provider };
-  } catch { return { blocked: 'The selected DNS connection could not authenticate. Reconnect this DNS provider and retry; no DNS records were changed.' }; }
+  } catch (error) { return { blocked: RejectedCloudCredential.reason(error, 'The selected DNS connection could not authenticate. Reconnect this DNS provider and retry; no DNS records were changed.') }; }
 }
 
 /** Safe coherence evidence; credential values and unrelated zone data never enter the digest. */
