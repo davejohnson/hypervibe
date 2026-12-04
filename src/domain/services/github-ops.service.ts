@@ -51,7 +51,7 @@ export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter; 
   const secretStore = getSecretStore();
   const credentials = secretStore.decryptObject<GitHubCredentials>(connection.credentialsEncrypted);
   const adapter = new GitHubAdapter();
-  adapter.connect(credentials);
+  adapter.connect(credentials, connectionRepo.onCredentialRejected(connection));
 
   return { adapter, connectionScope: connection.scope };
 }

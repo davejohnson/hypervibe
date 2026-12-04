@@ -71,10 +71,12 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
+import { applyDatabaseAliasImports, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
+export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
@@ -236,18 +238,6 @@ export interface EngineBinding {
     release?: { commit: string; specRevision: number; status: 'pending' } | { commit: string; specRevision: number; status: 'complete'; urls: Record<string, string> };
     finalCopy?: import('./migration-cutover-readiness.js').FinalCopyReceipt;
     previousCopy?: MigrationCopyEvidence;
-  };
-}
-
-/** Preserve existing containers while permanently dropping superseded imports from runtime and transfer lists. */
-export function retainDatabaseAliasImports(binding: EngineBinding, keys: Iterable<string>): EngineBinding {
-  const selected = new Set([...keys, ...(binding.retainedDatabaseAliasImports ?? [])]);
-  const superseded = [...(binding.importedSecrets ?? []), ...(binding.pendingImportedSecrets ?? [])].filter(key => selected.has(key));
-  if (!superseded.length) return binding;
-  return { ...binding,
-    ...(binding.importedSecrets ? { importedSecrets: binding.importedSecrets.filter(key => !selected.has(key)) } : {}),
-    ...(binding.pendingImportedSecrets ? { pendingImportedSecrets: binding.pendingImportedSecrets.filter(key => !selected.has(key)) } : {}),
-    retainedDatabaseAliasImports: [...new Set([...(binding.retainedDatabaseAliasImports ?? []), ...superseded])].sort(),
   };
 }
 
@@ -1218,7 +1208,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: ['Review Google project billing warning access with hv_launch, or hv_connections provider="cloudrun" action="prepare" budgetAccess=true.'] };
   }
   const checkStorage = !!Object.keys(environmentSpec!.storage ?? {}).length && !isCloudPreparedForStorage(preparation, environmentProjectId);
-  const checkQueues = !!Object.keys(environmentSpec!.queues ?? {}).length && !isCloudPreparedForQueues(preparation, 'cloudrun', environmentProjectId);
+  const queueBlocker = Object.keys(environmentSpec!.queues ?? {}).length ? queuePreparationBlocker(preparation, 'cloudrun', environmentProjectId) : undefined;
+  const checkQueues = Boolean(queueBlocker);
   const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues)
     ? await readGoogleProjectManagementAccess({ project: context.gcpProjectId, deployment: JSON.parse(context.adapter.engineConnection().credentials).client_email,
       runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues }) : undefined;
@@ -1231,8 +1222,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (Object.values(environmentSpec!.services).some((service) => service.onDemand) && !isCloudPreparedForWorkerWake(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_WORKER_ACCESS_BLOCKER] };
   }
-  if (checkQueues && !sharedAccess?.queues) {
-    return { blocked: ['Queues need one more Google Cloud permission for Hypervibe. Approve it with hv_launch approveAccess=["queues"], or run hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle" (preview, then confirm).'] };
+  if (queueBlocker && !sharedAccess?.queues) {
+    return { blocked: [queueBlocker] };
   }
 
   // Secrets limited to named services: each named service needs its own verified identity, or nothing is planned.
@@ -2242,21 +2233,8 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       if (operation === 'gcpRuntimeObserverSetup') return applyToTarget(() => applyGcpRuntimeObserver(ctx,
         { project: params.project, spec: params.spec, environmentName }, action, params.confirmActions));
-      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() => {
-        const keys = action.metadata?.keys;
-        const current = ctx.repos.environments.findById(context.environment.id);
-        if (!current || !Array.isArray(keys) || !keys.every(key => typeof key === 'string')) {
-          return { success: false, status: 'blocked', message: 'The reviewed database alias imports are unavailable. Run hv_plan again.' };
-        }
-        const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
-        const next = retainDatabaseAliasImports(saved, databaseEnvAliasKeys(params.spec.environments[environmentName]!));
-        if (JSON.stringify(next.retainedDatabaseAliasImports) !== JSON.stringify(keys)
-          || !ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: next })) {
-          return { success: false, status: 'blocked', message: 'The database alias imports changed since review. Run hv_plan again.' };
-        }
-        ctx.repos.environments.syncRepoBindingsForId(current.id);
-        return { success: true, message: 'Removed previous database alias imports from active runtime settings.' };
-      });
+      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() =>
+        applyDatabaseAliasImports(ctx, context.environment.id, params.spec.environments[environmentName]!, action.metadata?.keys));
       if (operation === 'gcpDomainForget') {
         const domain = typeof action.metadata?.domain === 'string' ? action.metadata.domain : '';
         const selected = reviewed.domainClaims?.[domain];

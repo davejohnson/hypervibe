@@ -363,6 +363,28 @@ unreadable local record blocks the release; rebuilding one by observation is
 not implemented. Local plan/apply tests with fakes cover these paths. Stopping
 forwarding has not been run against live Cloudflare.
 
+**Working from another computer.** The record of a moved address is never
+written to the committed bindings file, so that a file in the repository cannot
+claim an address. When the destination is on Google Cloud with
+`hosting.managementState: project`, Hypervibe also keeps the record, and the
+DNS state behind it, in the project's own cloud storage next to the
+infrastructure state. A record made before this existed is published the next
+time that environment is planned, launched or applied (`hv_status` only reads
+both copies and says how they compare); the
+result says so. A teammate's computer with no record then uses the shared one,
+and either computer can stop the forwarding. Stopping it clears the shared
+copy. If a computer's copy and the shared copy differ, Hypervibe stops and asks
+which to use; answer with `hv_plan scope="domain-handoff"` and
+`sharedRecord="use-shared"` or `sharedRecord="keep-local"`. If the shared copy
+cannot be read, plans for that environment stop until it can.
+
+A DNS change that was interrupted must be finished on the computer that started
+it. A destination that keeps its records on one computer
+(`managementState: local`) works as before: only that computer can see or
+change the record. The shared copy is covered by tests with a fake store. It
+has not been read from or written to live Google Cloud Storage, and the DNS
+state has not been used from the project store against live Cloudflare.
+
 Before shutting down Railway, run `hv_migrate retirementStatus=true` with the project,
 `from` and `to`. It reads the public route, source workload inventory and
 recorded copy, then lists callback, write, shared-resource and billing checks

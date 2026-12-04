@@ -7,7 +7,7 @@ import { dnsEngineBackend, buildDnsConfiguration, dnsRecordAddress, dnsRecordNat
 import { resolveDnsConnection, dnsZoneFingerprint } from '../adapters/dns-observation/connections.js';
 import type { DnsObserver } from '../adapters/dns-observation/http-observer.js';
 import { cnameConflictTypes, isCloudFrontAlias, type DnsRecordIntent, type DnsRecordType, type DnsObservedRecord, type DnsZoneIdentity } from '../domain/ports/dns.port.js';
-import type { EngineActionSegment, EngineConfiguration, EngineSegmentResult, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
+import type { EngineActionSegment, EngineAuthentication, EngineConfiguration, EngineSegmentResult, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -22,6 +22,9 @@ import { additionalGcpDomainDnsOwner } from '../domain/services/domain-scope.js'
 import { certificateIssuerProblem, effectiveCaaRecords, inspectDomainSecurity } from '../domain/services/domain-security.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
+import fs from 'node:fs';
+import { engineStatePaths, fileDigest } from '../adapters/engine/opentofu/workspace.js';
+import { sharedDnsStateAccess, type SharedDnsStateAccess } from './moved-domain-record.js';
 
 export const DNS_ENGINE_OPERATION = 'dnsEngine';
 export const DNS_RECONCILE_OPERATION = 'dnsOwnershipReconcile';
@@ -148,6 +151,27 @@ function sameZone(left: DnsZoneIdentity, right: DnsZoneIdentity): boolean {
   return left.provider === right.provider && left.zoneId === right.zoneId && normalized(left.zoneName) === normalized(right.zoneName)
     && ['accountId', 'projectId', 'subscriptionId', 'resourceGroup'].every(key => left.scope[key as keyof typeof left.scope] === right.scope[key as keyof typeof right.scope]);
 }
+/** Once the record of a moved address is shared, its DNS state is read and written in the project store, from any teammate's computer. */
+async function withSharedState<T extends { auth: EngineAuthentication }>(ctx: CommandContext, project: Project, environment: Environment, owner: string | undefined, connection: T): Promise<T> {
+  if (owner !== 'edge-domain') return connection;
+  const shared = await sharedDnsStateAccess(ctx, project, environment);
+  return shared ? { ...connection, auth: { ...connection.auth, env: { ...connection.auth.env, ...shared.env },
+    redact: [...connection.auth.redact, ...shared.redact], projectState: shared.projectState } } : connection;
+}
+
+/** Copies the DNS state of a moved address from this computer into the project store. The local file is left as it was. */
+export async function publishEdgeDomainDnsState(_ctx: CommandContext, _project: Project, environment: Environment, access: SharedDnsStateAccess,
+  deps: Pick<DnsEngineDependencies, 'engine'> = defaults): Promise<{ lineage: string } | { failed: string }> {
+  const saved = binding(environment, 'edge-domain');
+  if (!saved) return { failed: 'this computer has no DNS record of the address' };
+  const state = dnsEngineState(environment, saved.zone.provider, 'edge-domain');
+  const { statePath } = engineStatePaths(state);
+  if (!fs.existsSync(statePath)) return { failed: 'the DNS state for the address is not on this computer' };
+  const moved = await (await deps.engine()).migrateProjectState({ backend: dnsEngineBackend(saved.zone), state, sourceDigest: fileDigest(statePath),
+    auth: { env: access.env, redact: access.redact, projectState: access.projectState } });
+  return moved.ok ? { lineage: moved.lineage } : { failed: moved.error };
+}
+
 const extraOwner = (owner?: string) => owner === 'test-inbound-email' || Boolean(owner && /^(?:gcp|aws|azure)-domain-[a-f0-9]{20}$/.test(owner));
 const bindingKey = (owner?: string) => extraOwner(owner) || owner === 'edge-domain' ? `dnsEngine_${owner}` : 'dnsEngine';
 
@@ -297,9 +321,10 @@ export async function observeEdgeDomainDns(ctx: CommandContext, project: Project
   if (traffic.length !== 1 || observation !== 'direct' && !traffic[0]!.intent.proxied || canonical.some(record => record !== traffic[0] && record.intent.type !== 'TXT')) {
     throw new DomainHandoffBlocked('The private DNS state must own one proxied hostname CNAME and only its source verification TXT records.');
   }
-  const connection = await deps.connect({ context: ctx, zone: saved.zone, connectionScope: saved.connectionScope,
+  const found = await deps.connect({ context: ctx, zone: saved.zone, connectionScope: saved.connectionScope,
     scopeHints: lookupHints(project, hostname, saved.zone) });
-  if ('blocked' in connection) throw new DomainHandoffBlocked('The saved DNS connection is unavailable.');
+  if ('blocked' in found) throw new DomainHandoffBlocked('The saved DNS connection is unavailable.');
+  const connection = await withSharedState(ctx, project, environment, slot, found);
   const zone = await connection.observer.observeZone();
   if (zone.status !== 'present' || zone.value.visibility !== 'public' || !sameZone(zone.value.identity, saved.zone)
     || zone.value.providerNativeId !== saved.zoneNativeId || dnsZoneFingerprint(zone.value) !== saved.zoneFingerprint) throw new DomainHandoffBlocked('The public DNS zone changed or cannot be verified.');
@@ -377,9 +402,10 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const identity = { provider: effective.dns.provider, zoneId: effective.dns.zone.id, zoneName: effective.dns.zone.name,
       scope: Object.fromEntries(Object.entries(effective.dns.zone).filter(([key]) => key !== 'id' && key !== 'name')) } as DnsZoneIdentity;
     if (saved && !sameZone(saved.zone, identity)) return blocked('The selected DNS zone differs from the retained DNS ownership. Remove or explicitly migrate the old DNS contribution before changing providers or zones.');
-    const connection = await deps.connect({ context: input.ctx, zone: identity, connectionScope: effective.dns.connectionScope,
+    const found = await deps.connect({ context: input.ctx, zone: identity, connectionScope: effective.dns.connectionScope,
       scopeHints: lookupHints(input.project, input.domain, identity) });
-    if ('blocked' in connection) return blocked(connection.blocked);
+    if ('blocked' in found) return blocked(found.blocked);
+    const connection = await withSharedState(input.ctx, input.project, current, input.owner, found);
     const zone = await connection.observer.observeZone();
     if (zone.status !== 'present') return blocked(zone.status === 'unknown' ? zone.reason : 'The exact DNS zone is absent. Zone creation is not implemented by this workflow.');
     if (!sameZone(identity, zone.value.identity)) return blocked('The observed DNS zone differs from the selected native identity.');
@@ -686,8 +712,9 @@ export async function executeDnsOwnershipReconciliation(input: {
     if (!saved || hash(saved) !== payload.bindingFingerprint) return stop('DNS ownership changed after review. Run hv_plan again.');
     const overlap = otherOwnership(input.ctx, current, d.owner, d.zone, [...payload.records, ...payload.retired]);
     if (overlap) return stop(overlap);
-    const connection = await deps.connect({ context: input.ctx, zone: d.zone, connectionScope: d.connectionScope, scopeHints: lookupHints(input.project, d.domain, d.zone) });
-    if ('blocked' in connection) return stop(connection.blocked);
+    const found = await deps.connect({ context: input.ctx, zone: d.zone, connectionScope: d.connectionScope, scopeHints: lookupHints(input.project, d.domain, d.zone) });
+    if ('blocked' in found) return stop(found.blocked);
+    const connection = await withSharedState(input.ctx, input.project, current, d.owner, found);
     if (connection.connectionId !== d.connectionId) return stop('The DNS connection changed after review.');
     const zone = await connection.observer.observeZone();
     if (zone.status !== 'present' || dnsZoneFingerprint(zone.value) !== d.zoneFingerprint) return stop('The exact DNS zone changed or could not be observed.');
@@ -785,9 +812,10 @@ export async function executeDnsEngineSegment(input: {
     if (!d || d.version !== 1 || d.segment.id !== input.segment.id || !/^[a-z][a-z0-9_-]{0,40}$/.test(d.owner)
       || JSON.stringify(d.state) !== JSON.stringify(dnsEngineState(input.environment, d.zone.provider, d.owner))) return stop('The saved DNS plan targets a different environment or segment.');
     if (input.members.some(member => member.metadata?.operation !== DNS_ENGINE_OPERATION)) return stop('This segment contains non-DNS actions.');
-    const connection = await deps.connect({ context: input.ctx, zone: d.zone, connectionScope: d.connectionScope,
+    const found = await deps.connect({ context: input.ctx, zone: d.zone, connectionScope: d.connectionScope,
       scopeHints: lookupHints(input.project, d.domain, d.zone) });
-    if ('blocked' in connection) return stop(connection.blocked);
+    if ('blocked' in found) return stop(found.blocked);
+    const connection = await withSharedState(input.ctx, input.project, input.environment, d.owner, found);
     if (connection.connectionId !== d.connectionId) return stop('The DNS connection changed after review. Generate a new plan.');
     const zone = await connection.observer.observeZone();
     if (zone.status !== 'present' || dnsZoneFingerprint(zone.value) !== d.zoneFingerprint) return stop('The DNS zone identity or security posture changed after review. Generate a new plan.');

@@ -1,3 +1,5 @@
+import { directDatabaseAliasEntries } from '../../../../domain/services/database-env.js';
+import type { ServiceSpec } from '../../../../domain/spec/spec.schema.js';
 import { addAzureRecoveryCopy, type AzureRecoverySource } from './azure-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAzureMonitoring, addAzureDatabaseMonitoring, dedicatedServerAlertMapping } from './azure-monitoring.config.js';
@@ -109,6 +111,7 @@ interface AzureWorkloadInput {
   initialImage: string;
   /** Non-secret configuration only; secrets come from Key Vault references. */
   env?: Record<string, string>;
+  databaseEnvAliases?: ServiceSpec['databaseEnvAliases'];
   command?: string[];
   /** vCPU and GiB; consumption pairs them (0.25/0.5, 0.5/1, ...). */
   cpu?: number;
@@ -473,6 +476,8 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   }
 
   const container = (workload: AzureWorkloadInput, extra: Record<string, unknown> = {}, scaleRule = false) => {
+    const runtimeSecrets = secretsOf(workload.logicalName, scaleRule).filter(({ key }) => key !== WAKER_SECRET_KEY);
+    const database = runtimeSecrets.find(({ key }) => key === 'DATABASE_URL');
     const conflicts = Object.keys(workload.env ?? {}).filter((name) => secretKeys.includes(name) || name === 'AZURE_CLIENT_ID');
     if (conflicts.length) throw new Error(`${conflicts.join(', ')} ${conflicts.length === 1 ? 'is' : 'are'} set by Hypervibe; remove ${conflicts.length === 1 ? 'it' : 'them'} from envVars.`);
     return {
@@ -483,7 +488,8 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
         ...Object.entries(workload.env ?? {}).filter(([key]) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value: value.replace(/([$%])\{/g, '$1$1{') })),
         // DefaultAzureCredential picks the runtime identity with this; it is an id, not a secret.
         { name: 'AZURE_CLIENT_ID', value: `\${azurerm_user_assigned_identity.${identityOf(workload.logicalName)}.client_id}` },
-        ...secretsOf(workload.logicalName, scaleRule).filter(({ key }) => key !== WAKER_SECRET_KEY).map(({ key, name }) => ({ name: key, secret_name: name })),
+        ...runtimeSecrets.map(({ key, name }) => ({ name: key, secret_name: name })),
+        ...directDatabaseAliasEntries(database?.name, workload.databaseEnvAliases).map(([name, secret_name]) => ({ name, secret_name })),
       ],
       ...extra,
     };
