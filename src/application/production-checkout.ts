@@ -12,10 +12,18 @@ import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.
 import type { CommandContext } from './context.js';
 import { matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
+import { isDeepStrictEqual } from 'node:util';
 
 type Input = Record<string, unknown>;
 function production(name: unknown, spec?: ProjectSpec): name is string {
   return typeof name === 'string' && (!spec || !!spec.environments[name] && requiresPublishedSource(spec.environments[name].production));
+}
+
+/** A move records its pause on the environment it is moving. Nothing else in the setup may differ from what is published. */
+function onlyPauseDiffers(local: ProjectSpec | undefined, published: ProjectSpec | undefined, source: unknown): boolean {
+  if (!local || !published || typeof source !== 'string' || !local.environments[source] || !published.environments[source]) return false;
+  const withoutPause = (spec: ProjectSpec) => ({ ...spec, environments: { ...spec.environments, [source]: { ...spec.environments[source], maintenance: undefined } } });
+  return isDeepStrictEqual(withoutPause(local), withoutPause(published));
 }
 
 function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): unknown[] {
@@ -141,7 +149,14 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
         return !!env && matchesLocalReleaseExport(root, name, env, commit,
           publicPlatformBindings(env, spec?.environments[environment]?.backups, () => ctx.repos.components.findByEnvironmentId(env.id)));
       } : undefined;
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease });
+      // A command wrote these files itself in two cases, and neither is a reason to stop it part way:
+      // it was started by a command already admitted at this commit (a cutover planning its own pause),
+      // or it is the move continuing, with its records and its pause not yet published.
+      const admitted = productionSource.getStore();
+      const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
+        ? { bindings: true, spec: true }
+        : command === 'hv_migrate' ? { bindings: true, spec: onlyPauseDiffers(file?.spec, published?.spec, input.from) } : {};
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }
