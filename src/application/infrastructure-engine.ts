@@ -1352,6 +1352,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const sharedTarget = sharedDatabaseTarget(context, project, token);
   const placed = await sharedDatabase.plan({
     ...sharedTarget, ...(host && { host: host.attachment, cloud: host.cloud(sharedTarget.cloud) }), binding: engineBinding, desired: databaseSpec, ...(options.teardown ? { teardown: true } : {}),
+    others: ctx.repos.environments.findByProjectId(project.id).filter((other) => other.id !== context.environment.id)
+      .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
   });
   if (placed && 'blocked' in placed) return { blocked: [placed.blocked] };
   const boundDatabase = placed ? undefined : gcpDatabaseLocation(context.gcpProjectId, engineBinding);

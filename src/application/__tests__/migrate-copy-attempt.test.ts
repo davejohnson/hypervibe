@@ -1043,10 +1043,11 @@ describe('private source values of a Railway copy', () => {
         expect(transfer.runTransferJob).not.toHaveBeenCalled();
       });
 
-      it('refuses a newer source version in plain words instead of proposing a version the shared server cannot have', async () => {
+      it('offers to upgrade the whole shared server for a newer source version, instead of sending the environment to a server of its own', async () => {
         const f = sharedTarget(170002);
         expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
-        expect(await f.migrate({ refreshData: true })).toEqual({ status: 'blocked', message: expect.stringMatching(/source runs PostgreSQL 17.*shared database server runs PostgreSQL 16.*Nothing was copied/) });
+        expect(await f.migrate({ refreshData: true })).toMatchObject({ status: 'needs_setup_approval', confirmSetup: expect.stringMatching(/^postgres-17:/),
+          message: expect.stringMatching(/Save PostgreSQL 17.*shared database server, so the whole server is upgraded in place.*unless it already runs that version.*nothing is upgraded by saving this/) });
         expect(f.exports()).toEqual([]);
       });
 

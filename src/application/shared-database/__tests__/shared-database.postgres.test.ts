@@ -61,12 +61,14 @@ const google = {
 
 const stateKey = (state: { projectId: string; environmentId: string; partition: string }) => `${state.projectId}/${state.environmentId}/${state.partition}`;
 const instanceOf = (configuration: EngineConfiguration) => (configuration.files['shared-database.tf.json'] as { resource: { google_sql_database_instance: {
-  shared: { name: string; region: string; settings: Array<{ deletion_protection_enabled: boolean; user_labels: Record<string, string> }> } } } }).resource.google_sql_database_instance.shared;
+  shared: { name: string; region: string; database_version: string; settings: Array<{ deletion_protection_enabled: boolean; user_labels: Record<string, string> }> } } } }).resource.google_sql_database_instance.shared;
 const ADDRESS = 'google_sql_database_instance.shared';
 
+/** The rest of a server OpenTofu shows on both sides of a change to an existing one. */
+const whole = { project: 'demo-project', region: 'us-central1', deletion_protection: true, settings: [{ deletion_protection_enabled: true }] };
 /** What OpenTofu's own JSON plan would say about the server: the operation, and the server's name in saved state and in configuration. */
-const shownPlan = (type: string, before: string | undefined, after: string | undefined, importing: boolean) => ({ format_version: '1.2', resource_changes: [{ address: ADDRESS, type: 'google_sql_database_instance',
-  change: { actions: [type === 'destroy' ? 'delete' : type === 'noop' ? 'no-op' : type], before: before ? { name: before } : null, after: after ? { name: after } : null, ...(importing ? { importing: { id: 'x' } } : {}) } }] });
+const shownPlan = (type: string, before: string | undefined, after: string | undefined, importing: boolean, versions?: [number, number]) => ({ format_version: '1.2', resource_changes: [{ address: ADDRESS, type: 'google_sql_database_instance',
+  change: { actions: [type === 'destroy' ? 'delete' : type === 'noop' ? 'no-op' : type], before: before ? { name: before, ...(versions && { database_version: `POSTGRES_${versions[0]}`, ...whole }) } : null, after: after ? { name: after, ...(versions && { database_version: `POSTGRES_${versions[1]}`, ...whole }) } : null, ...(importing ? { importing: { id: 'x' } } : {}) } }] });
 
 /** Plans what OpenTofu would: a create when saved state has no server, a takeover for an import, an update when protection differs. */
 const engine: SharedDatabaseEngine = {
@@ -79,10 +81,13 @@ const engine: SharedDatabaseEngine = {
     const imported = JSON.stringify(configuration.files['imports.tf.json'] ?? {}).includes(`"to":"${ADDRESS}"`);
     const reprotect = live !== undefined && live.deletionProtection !== instance.settings[0]!.deletion_protection_enabled;
     const mapping = configuration.resources[ADDRESS]!;
-    const type = destroy ? (known.has(ADDRESS) ? 'destroy' : 'noop') : !known.has(ADDRESS) && !imported ? 'create' : imported || reprotect ? 'update' : 'noop';
+    const wanted = Number(/^POSTGRES_(\d+)$/.exec(instance.database_version)![1]);
+    // Google changes a version in place; it never lowers one.
+    const reversion = !destroy && live?.majorVersion !== undefined && live.majorVersion !== wanted;
+    const type = destroy ? (known.has(ADDRESS) ? 'destroy' : 'noop') : !known.has(ADDRESS) && !imported ? 'create' : imported || reprotect || reversion ? 'update' : 'noop';
     // Saved state remembers the server it made, whatever the configuration now says.
     const inState = known.has(ADDRESS) ? google.stateNames.get(stateKey(state)) : imported ? instance.name : undefined;
-    const shown = shownPlan(type, inState, destroy ? undefined : instance.name, imported);
+    const shown = shownPlan(type, inState, destroy ? undefined : instance.name, imported, live?.majorVersion !== undefined ? [live.majorVersion, wanted] : undefined);
     if (!review(shown)) return { ok: false, error: 'The saved engine plan does not match the reviewed change.' };
     google.plans.set(planId, { configuration, destroy: destroy === true, shown });
     const segment = { id: `opentofu:${planId}`, engine: 'opentofu' as const, planDigest: 'digest', configurationDigest: 'digest', engineVersion: '1', providerVersions: {} };
@@ -104,7 +109,8 @@ const engine: SharedDatabaseEngine = {
       known.add(ADDRESS);
       google.stateNames.set(stateKey(state), instance.name);
       const live = google.servers.find((server) => server.instanceName === instance.name);
-      const seen = { instanceName: instance.name, region: instance.region, runnable: true, deletionProtection: instance.settings[0]!.deletion_protection_enabled, labels: instance.settings[0]!.user_labels };
+      const seen = { instanceName: instance.name, region: instance.region, runnable: true, deletionProtection: instance.settings[0]!.deletion_protection_enabled, labels: instance.settings[0]!.user_labels,
+        majorVersion: Number(/^POSTGRES_(\d+)$/.exec(instance.database_version)![1]) };
       if (live) Object.assign(live, seen); else google.servers.push(seen);
     }
     return { outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'succeeded' as const])), diagnostics: [] };
@@ -348,6 +354,39 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(google.engineApplies).toBe(1);
     const limits = (await boot.query(`SELECT datname, datconnlimit FROM pg_database WHERE datname LIKE 'app\\_%' ORDER BY 1`)).rows.map((row) => [row.datname, row.datconnlimit]);
     expect(limits).toEqual([[record(production).databaseName, 5], [record(staging).databaseName, 5]].sort());
+  });
+
+  it('upgrades the whole server in place when one environment asks for a newer PostgreSQL, names every database it touches, and never lowers the version', async () => {
+    const others = [{ environment: production.name, binding: bindings.get(production.id) }];
+    expect(google.servers[0]!.majorVersion).toBe(16);
+    const plan = await planned(planFor(staging, { ...shared, version: 18 }, { others }));
+    expect(plan.actions.map((action) => [action.id, action.type, action.requiresConfirm === true, action.dataBearing === true])).toEqual([['shared-database:upgrade-server', 'update', true, true]]);
+    expect(plan.actions[0]!.reason).toMatch(/from PostgreSQL 16 to 18, in place\. Every database on it is upgraded with it \(production, staging\).*cannot be undone/);
+    const saved = google.plans.get((plan.reviewed as { server: { planId: string } }).server.planId)!;
+    // A saved plan that would do anything else to the server (here: replace it) is refused when applied.
+    const honest = saved.shown;
+    saved.shown = { ...honest, resource_changes: [{ ...honest.resource_changes[0]!, change: { ...honest.resource_changes[0]!.change, actions: ['delete', 'create'] } }] } as typeof honest;
+    expect((await applyOne(staging, plan.actions[0]!, plan.reviewed)).message).toMatch(/would not upgrade exactly/);
+    expect(google.servers[0]!.majorVersion).toBe(16);
+    saved.shown = honest;
+    const before = await databases();
+    expect((await applyAll(staging, plan)).map((result) => [result.success, result.message])).toEqual([[true, expect.stringMatching(/now runs PostgreSQL 18/)]]);
+    expect(google.servers[0]).toMatchObject({ majorVersion: 18, deletionProtection: true });
+    expect(await databases()).toEqual(before);
+    // Nothing more to do for either environment, whether or not it names the version.
+    expect((await planned(planFor(staging, { ...shared, version: 18 }, { others }))).actions).toEqual([]);
+    expect((await planned(planFor(production, shared))).actions).toEqual([]);
+    // An older version in another environment's setup changes nothing: the server has one version and it never goes down.
+    const older = await planned(planFor(production, { ...shared, version: 16 }));
+    expect([older.actions, older.warnings]).toEqual([[], [expect.stringMatching(/production's setup names PostgreSQL 16.*shared database server, which runs PostgreSQL 18/)]]);
+    // A plan that carried anything else along with the version is refused.
+    google.servers[0]!.majorVersion = 17;
+    const again = await planned(planFor(staging, { ...shared, version: 18 }, { others }));
+    const carried = google.plans.get((again.reviewed as { server: { planId: string } }).server.planId)!;
+    (carried.shown.resource_changes[0]!.change as { after_unknown?: unknown }).after_unknown = { settings: [{ tier: true }] };
+    expect((await applyOne(staging, again.actions[0]!, again.reviewed)).message).toMatch(/would not upgrade exactly/);
+    google.servers[0]!.majorVersion = 18;
+    expect(await refusal(planFor(production, { ...shared, version: 19 }))).toMatch(/does not offer PostgreSQL 19/);
   });
 
   it('each environment\'s secret opens its own database and not the other\'s', async () => {

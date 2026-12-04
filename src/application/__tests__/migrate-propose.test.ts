@@ -53,6 +53,8 @@ describe('proposed migration target', () => {
   it('gives a newly proposed standalone Google database the same explicit defaults as a new declaration', () => {
     const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, database: {} });
     expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only' });
+    // An app that already has a shared database server keeps one server, and so one PostgreSQL version.
+    expect(proposeTargetEnvironment(source, { joinSharedServer: true }).database).toEqual({ provider: 'cloudsql', placement: 'app' });
     const retained = proposeTargetEnvironment(source, { existingDatabase: true }).database;
     expect(retained).not.toHaveProperty('placement');
     expect(retained).not.toHaveProperty('version');

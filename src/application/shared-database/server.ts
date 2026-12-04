@@ -92,6 +92,8 @@ export function findSharedServer(servers: SeenServer[], scope: SharedServerScope
  * does not track: OpenTofu reads the import from its own file.
  */
 export function sharedServerConfiguration(params: { scope: SharedServerScope; instanceName: string; adopt?: boolean;
+  /** The version Google reports for an existing server, or the one an upgrade moves it to. A new server gets the default. */
+  majorVersion?: number;
   /** False only while an empty server is being removed. */
   protect?: boolean }): EngineConfiguration {
   const { scope, instanceName } = params;
@@ -103,7 +105,7 @@ export function sharedServerConfiguration(params: { scope: SharedServerScope; in
         resource: {
           google_sql_database_instance: { shared: {
             name: instanceName, project: scope.gcpProjectId, region: scope.region,
-            database_version: `POSTGRES_${SHARED_SERVER_MAJOR_VERSION}`,
+            database_version: `POSTGRES_${params.majorVersion ?? SHARED_SERVER_MAJOR_VERSION}`,
             deletion_protection: params.protect !== false,
             // Backup policy and edition are preserved once set, as for an environment's own instance.
             lifecycle: [{ ignore_changes: ['settings[0].backup_configuration', 'settings[0].edition'] }],
@@ -142,18 +144,23 @@ export function sharedServerProtection(): string {
   return `It starts with ${RETAINED_BACKUPS} daily backups and ${TRANSACTION_LOG_DAYS} days of point-in-time recovery, and deletion protection is on.`;
 }
 
-export type ServerOperation = 'create' | 'update' | 'protect' | 'delete';
+/** What Google itself recomputes when the version changes; none of it is a setting Hypervibe chose. */
+const UPGRADE_PATHS = new Set<string>(['database_version', 'settings.0.version', 'maintenance_version', 'available_maintenance_versions', 'upgradable_database_versions']);
+
+export type ServerOperation = 'create' | 'update' | 'protect' | 'delete' | 'upgrade';
+/** The newest PostgreSQL version Cloud SQL offers that Hypervibe has run. */
+export const NEWEST_SERVER_MAJOR_VERSION = 18;
 
 /**
  * Checks the engine's own plan: it changes the shared server and nothing else, does exactly `operation` to it, and the
  * server it names (in its saved state for an update or delete, in the configuration for a create) is `instanceName`,
  * the one found by its label in Google's list. A plan that only takes the server over counts as an update.
  */
-export function serverPlanReview(operation: ServerOperation, instanceName: string, scope: SharedServerScope): (shownPlan: unknown) => boolean {
+export function serverPlanReview(operation: ServerOperation, instanceName: string, scope: SharedServerScope, upgradeTo?: number): (shownPlan: unknown) => boolean {
   return (shownPlan) => {
     const rows = (shownPlan as { resource_changes?: unknown } | null)?.resource_changes;
     if (!Array.isArray(rows)) return false;
-    type Instance = { name?: unknown; project?: unknown; region?: unknown; deletion_protection?: boolean; settings?: Array<{ deletion_protection_enabled?: boolean }> };
+    type Instance = { name?: unknown; project?: unknown; region?: unknown; database_version?: unknown; deletion_protection?: boolean; settings?: Array<{ deletion_protection_enabled?: boolean }> };
     type Change = { actions?: unknown; before?: Instance | null; after?: Instance | null; importing?: unknown; after_unknown?: unknown };
     const changing = (rows as Array<{ address?: unknown; change?: Change }>).filter((row) => {
       const actions = row.change?.actions;
@@ -172,8 +179,20 @@ export function serverPlanReview(operation: ServerOperation, instanceName: strin
         && changedPaths(change.before, change.after, undefined).every(path =>
           ['deletion_protection', 'settings.0.deletion_protection_enabled', 'settings.0.version'].includes(path.join('.')));
     }
+    if (operation === 'upgrade') {
+      // In place only: a replacement would be a new, empty server. Nothing but the version may differ.
+      const major = (side: Instance | null | undefined) => Number(/^POSTGRES_(\d+)$/.exec(String(side?.database_version))?.[1]);
+      return actions === 'update' && !change.importing && change.before?.name === instanceName && change.after?.name === instanceName
+        && change.after.project === scope.gcpProjectId && change.after.region === scope.region
+        && change.after.deletion_protection === true && change.after.settings?.length === 1 && change.after.settings[0]?.deletion_protection_enabled === true
+        && upgradeTo !== undefined && major(change.after) === upgradeTo && major(change.before) < upgradeTo
+        // Unknown-after-apply values count as changes too, so nothing unreviewed rides along.
+        && changedPaths(change.before, change.after, change.after_unknown).every(path => UPGRADE_PATHS.has(path.join('.')) || UPGRADE_PATHS.has(String(path[0])) && path[0] !== 'settings');
+    }
     if (!(actions === operation || (operation === 'update' && takeover))) return false;
     const named = (side: { name?: unknown } | null | undefined) => side?.name === instanceName;
+    // Only the upgrade may change the version; no other change to an existing server carries one along.
+    if (operation === 'update' && change.before?.database_version !== undefined && change.before.database_version !== change.after?.database_version) return false;
     return operation === 'create' ? named(change.after) && change.before == null
       : operation === 'delete' ? named(change.before) && change.after == null
         : named(change.before) && named(change.after);
