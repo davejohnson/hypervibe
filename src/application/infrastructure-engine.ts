@@ -1406,8 +1406,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Migration imports keep their private transfer stage instead of opening a collection page.
   // A teardown keeps nothing, imported values included.
   const pendingImportedSecrets = options.teardown ? [] : importBinding.pendingImportedSecrets ?? [];
-  const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets)
-    .filter((key) => !pendingImportedSecrets.includes(key));
+  const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets);
   const retainedAliasIds = new Set((options.teardown ? [] : importBinding.retainedDatabaseAliasImports ?? []).map(key => engineSecretId(environmentName, key)));
   const reused = retainedImportConflict(environmentName, retainedAliasIds, [...desiredKeys, ...importedSecrets, ...pendingImportedSecrets]);
   if (reused) return { blocked: [reused] };
@@ -1424,8 +1423,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       }
     } else outsideContainersMissing = true;
     if (observed.state !== 'present' || !observed.value.hasEnabledVersion || !observed.value.latestVersion) {
-      // required: false means the app runs without it: no value never blocks, and services simply do not receive it.
-      if (!optionalOutsideKeys(spec, environmentName).includes(key)) missingKeys.push(key);
+      // A pending import supplies its own value. Keep an existing verified version wired until then.
+      if (!pendingImportedSecrets.includes(key) && !optionalOutsideKeys(spec, environmentName).includes(key)) missingKeys.push(key);
       continue;
     }
     secretVersions[key] = observed.value.latestVersion;
