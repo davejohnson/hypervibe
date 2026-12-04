@@ -172,6 +172,12 @@ export async function planHostedDns(ctx: CommandContext, params: {
   for (const input of remove ? [] : requirements ?? []) {
     const record = normalizeProviderDnsRecord(input);
     if (!record || !['A', 'AAAA', 'CNAME', 'TXT', 'CAA', 'MX'].includes(record.type)) return { blocked: ['The hosting provider returned an unsupported or incomplete DNS requirement.'] };
+    // Railway names its ownership record relative to the zone ("_railway-verify.app"). Complete it only
+    // when the result lies at or under the attached hostname; any other name is left for the zone check.
+    const zoneName = spec.dns?.zone.name.toLowerCase();
+    const completed = zoneName && `${record.name}.${zoneName}`;
+    if (completed && record.name !== zoneName && !record.name.endsWith(`.${zoneName}`)
+      && (completed === domain.toLowerCase() || completed.endsWith(`.${domain.toLowerCase()}`))) record.name = completed;
     const key = `${record.name}\0${record.type}`;
     const existing = groups.get(key);
     const proxied = providerDnsRecordShouldBeProxied(record, spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);
@@ -322,7 +328,10 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
   const descriptor = loaded.document.dns?.descriptor;
   const environmentName = loaded.document.environmentName;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, environmentName);
-  const spec = params.spec.environments[environmentName];
+  const savedSource = loaded.document.dns?.source;
+  const retiring = savedSource?.kind === 'test-inbound-retirement' && retirementReview.safeParse(savedSource.review).data?.delivery === 'discard';
+  const spec = params.spec.environments[environmentName] ?? (environment && retiring
+    ? (await import('./test-inbound-retirement.js')).retiredInboxEnvironment(environment)?.spec : undefined);
   if (loaded.document.scope !== 'dns-engine' || !descriptor || !environment || !spec
     || loaded.run.projectId !== params.project.id || loaded.run.environmentId !== environment.id
     || descriptor.state.projectId !== params.project.id || descriptor.state.environmentId !== dnsEngineState(environment, descriptor.zone.provider, descriptor.owner).environmentId) {

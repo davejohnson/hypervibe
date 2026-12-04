@@ -21,21 +21,21 @@ const parentEvidence = z.object({ authorization: z.object({ mode: z.literal('dom
   dns: z.object({ zoneId: z.string().min(1) }) });
 const providerRecord = z.object({ id: z.string().min(1), name: z.string().min(1), type: z.string().min(1), content: z.string(), priority: z.number().nullish(), ttl: z.number().optional(), proxied: z.boolean().optional() });
 
+function recordedAuthority(ctx: CommandContext, previous: z.infer<typeof testInboundReview>) {
+  const connection = ctx.repos.connections.findById(previous.dnsId);
+  if (!connection || connection.provider !== 'cloudflare' || connection.status !== 'verified') return stopInbound('Verify the original DNS connection for this receiver.');
+  return { parent: previous.parent, authorizationId: previous.authorizationId, sendgrid: ctx.repos.connections.findById(previous.sendgridId),
+    dns: { provider: 'cloudflare' as const, zone: { id: previous.zone.zoneId, name: previous.zone.zoneName, accountId: previous.zone.scope.accountId },
+      connectionScope: connection.scope ?? undefined } };
+}
+
 function selectEmailOwner(ctx: CommandContext, p: TestInboundParams, target: Environment, hostname: string, sourceName: string) {
   const raw = target.platformBindings.testInboundEmail;
   const receipt = raw === undefined ? undefined : testInboundReceipt.parse(raw);
   const published = hasPublishedDomainDns(target, TEST_INBOUND_OWNER, hostname);
-  if (receipt && published) {
-    const previous = receipt.review;
-    const connection = ctx.repos.connections.findById(previous.dnsId);
-    if (sourceName !== previous.source || !connection || connection.provider !== 'cloudflare' || connection.status !== 'verified') {
-      return stopInbound('The completed test inbox needs its original owner reference and verified DNS connection.');
-    }
-    // The target retains the original attempt and its own MX ownership after the donor retires.
-    return { receipt, published, parent: previous.parent, authorizationId: previous.authorizationId, sourceName, sourceId: previous.sourceId,
-      sendgrid: ctx.repos.connections.findById(previous.sendgridId), dns: { provider: 'cloudflare' as const,
-        zone: { id: previous.zone.zoneId, name: previous.zone.zoneName, accountId: previous.zone.scope.accountId },
-        connectionScope: connection.scope ?? undefined } };
+  if (receipt && (published || !p.spec.environments[sourceName]?.domain)) {
+    if (sourceName !== receipt.review.source) return stopInbound('The recorded mail owner changed.');
+    return { receipt, published, sourceName, sourceId: receipt.review.sourceId, ...recordedAuthority(ctx, receipt.review) };
   }
   const owner = ctx.repos.environments.findByProjectAndName(p.project.id, sourceName);
   const source = p.spec.environments[sourceName];
@@ -49,17 +49,8 @@ function selectEmailOwner(ctx: CommandContext, p: TestInboundParams, target: Env
     sendgrid: ctx.repos.connections.findBestVerifiedMatchFromHints('sendgrid', [parent, ...getProjectScopeHints(p.project)]) };
 }
 
-/** An HTTPS callback is meaningful only on its verified native web service. Prior authorization and zone bindings belong to the declared donor. */
-export async function observeTestInbound(ctx: CommandContext, p: TestInboundParams) {
-  const targetSpec = p.spec.environments[p.environmentName];
-  const intent = targetSpec?.inboundTestEmail;
-  const target = ctx.repos.environments.findByProjectAndName(p.project.id, p.environmentName);
-  if (!intent || !target || targetSpec!.production !== false || targetSpec!.hosting.provider !== 'cloudrun') return stopInbound('Select a declared nonproduction Google Cloud test mailbox.');
-  const { receipt, published, parent, authorizationId, sourceName, sourceId, dns, sendgrid } =
-    selectEmailOwner(ctx, p, target, intent.hostname, intent.fromEnvironment);
-  const google = await observeEngineDomainOrigin(p.project, target, targetSpec!, intent.hostname, intent.service, true);
-  if (google.state !== 'ready' || !google.target) return stopInbound('The selected Google service or its native HTTPS origin is not ready.');
-  const callback = new URL(intent.path, google.target.origin).href;
+async function observeMailAuthority(ctx: CommandContext, p: TestInboundParams,
+  { parent, authorizationId, dns, sendgrid }: Pick<ReturnType<typeof selectEmailOwner>, 'parent' | 'authorizationId' | 'dns' | 'sendgrid'>) {
   const hints = [parent, ...getProjectScopeHints(p.project)];
   if (!sendgrid || sendgrid.status !== 'verified' || sendgrid.provider !== 'sendgrid') return stopInbound('The authenticated parent needs its verified SendGrid connection.');
   const adapter = new SendGridAdapter();
@@ -80,28 +71,6 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     || !isDeepStrictEqual(ns.answers.filter(a => a.type === 2).map(a => publicName(a.data)).sort(), nativeZone.value.nameservers.map(publicName).sort())) {
     return stopInbound('Public DNS does not confirm the selected Cloudflare nameservers.');
   }
-  const review = testInboundReview.parse({ hostname: intent.hostname, parent, source: sourceName, environment: target.name,
-    targetId: target.id, sourceId, projectId: p.project.id, service: intent.service, targetFingerprint: google.target.targetFingerprint,
-    callback, sendgridId: sendgrid.id, authorizationId: authId, dnsId: connection.connectionId, zoneFingerprint: dnsZoneFingerprint(nativeZone.value), zone });
-  if (receipt && !isDeepStrictEqual(receipt.review, review)) return stopInbound('An existing test-inbox receipt belongs to a different hostname, service or provider identity. Preserve it.');
-  const listed = z.array(z.looseObject({ hostname: z.string().min(1) })).parse(await adapter.listInboundParseWebhooks())
-    .filter(item => publicName(item.hostname) === review.hostname);
-  const route = await adapter.readInboundParseForCreation(review.hostname);
-  if (listed.length !== (route ? 1 : 0)) return stopInbound('The SendGrid account list and exact-hostname read disagree. Preserve the route.');
-  const matches = route?.url === callback && route.spam_check === true && route.send_raw === false;
-  if (receipt?.state === 'submitted') {
-    if (!route) return stopInbound('SendGrid does not currently list a route for this hostname. Its original creation remains unconfirmed. Check the original account before planning again.');
-    const accountRoute = listed[0]!;
-    if (!matches || accountRoute.url !== callback || accountRoute.spam_check !== true || accountRoute.send_raw !== false) {
-      return stopInbound('SendGrid reports a different callback or mail settings in the account list or exact route. Check the original route before planning again.');
-    }
-    // The submitted create requested no security-policy attachment. Omission is not proof of unsigned delivery.
-    if (route.security_policy !== undefined || Object.hasOwn(accountRoute, 'security_policy')) {
-      return stopInbound('SendGrid reports a security policy outside the original test inbox request. Check its policy before using this route.');
-    }
-  }
-  if (!receipt && route) return stopInbound('A SendGrid route already exists at this hostname. Choose an unused test hostname.');
-  if (receipt && !matches) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');
   const cf = ctx.repos.connections.findById(connection.connectionId);
   if (!cf || cf.provider !== 'cloudflare' || cf.status !== 'verified') return stopInbound('The DNS connection changed.');
   const cloudflare = new CloudflareAdapter();
@@ -121,6 +90,54 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     }
     return records.filter(r => publicName(r.name) === hostname);
   };
+  return { dns, adapter, sendgridId: sendgrid.id, zone, connectionId: connection.connectionId, zoneFingerprint: dnsZoneFingerprint(nativeZone.value),
+    recordsAt, query, hasDependentDnsRecords: (hostname: string) => records.some(record => publicName(record.name).endsWith('.' + hostname)
+      || record.type === 'CNAME' && publicName(record.content) === hostname) };
+}
+
+export async function observeRetiredInboxAuthority(ctx: CommandContext, p: TestInboundParams, old: z.infer<typeof testInboundReview>) {
+  const authority = await observeMailAuthority(ctx, p, recordedAuthority(ctx, old));
+  if (authority.connectionId !== old.dnsId || authority.zoneFingerprint !== old.zoneFingerprint || !isDeepStrictEqual(authority.zone, old.zone)) {
+    return stopInbound('The recorded Cloudflare account, zone or connection changed.');
+  }
+  return authority;
+}
+
+/** An HTTPS callback is meaningful only on its verified native web service. Prior authorization and zone bindings belong to the declared donor. */
+export async function observeTestInbound(ctx: CommandContext, p: TestInboundParams) {
+  const targetSpec = p.spec.environments[p.environmentName];
+  const intent = targetSpec?.inboundTestEmail;
+  const target = ctx.repos.environments.findByProjectAndName(p.project.id, p.environmentName);
+  if (!intent || !target || targetSpec!.production !== false || targetSpec!.hosting.provider !== 'cloudrun') return stopInbound('Select a declared nonproduction Google Cloud test mailbox.');
+  const { receipt, published, parent, authorizationId, sourceName, sourceId, dns, sendgrid } =
+    selectEmailOwner(ctx, p, target, intent.hostname, intent.fromEnvironment);
+  const google = await observeEngineDomainOrigin(p.project, target, targetSpec!, intent.hostname, intent.service, true);
+  if (google.state !== 'ready' || !google.target) return stopInbound('The selected Google service or its native HTTPS origin is not ready.');
+  const callback = new URL(intent.path, google.target.origin).href;
+  const authority = await observeMailAuthority(ctx, p, { parent, authorizationId, dns, sendgrid });
+  const { adapter, zone, connectionId, zoneFingerprint, recordsAt, query } = authority;
+  const review = testInboundReview.parse({ hostname: intent.hostname, parent, source: sourceName, environment: target.name,
+    targetId: target.id, sourceId, projectId: p.project.id, service: intent.service, targetFingerprint: google.target.targetFingerprint,
+    callback, sendgridId: authority.sendgridId, authorizationId, dnsId: connectionId, zoneFingerprint, zone });
+  if (receipt && !isDeepStrictEqual(receipt.review, review)) return stopInbound('An existing test-inbox receipt belongs to a different hostname, service or provider identity. Preserve it.');
+  const listed = z.array(z.looseObject({ hostname: z.string().min(1) })).parse(await adapter.listInboundParseWebhooks())
+    .filter(item => publicName(item.hostname) === review.hostname);
+  const route = await adapter.readInboundParseForCreation(review.hostname);
+  if (listed.length !== (route ? 1 : 0)) return stopInbound('The SendGrid account list and exact-hostname read disagree. Preserve the route.');
+  const matches = route?.url === callback && route.spam_check === true && route.send_raw === false;
+  if (receipt?.state === 'submitted') {
+    if (!route) return stopInbound('SendGrid does not currently list a route for this hostname. Its original creation remains unconfirmed. Check the original account before planning again.');
+    const accountRoute = listed[0]!;
+    if (!matches || accountRoute.url !== callback || accountRoute.spam_check !== true || accountRoute.send_raw !== false) {
+      return stopInbound('SendGrid reports a different callback or mail settings in the account list or exact route. Check the original route before planning again.');
+    }
+    // The submitted create requested no security-policy attachment. Omission is not proof of unsigned delivery.
+    if (route.security_policy !== undefined || Object.hasOwn(accountRoute, 'security_policy')) {
+      return stopInbound('SendGrid reports a security policy outside the original test inbox request. Check its policy before using this route.');
+    }
+  }
+  if (!receipt && route) return stopInbound('A SendGrid route already exists at this hostname. Choose an unused test hostname.');
+  if (receipt && !matches) return stopInbound('The acknowledged SendGrid route is missing or differs from the reviewed callback. Preserve the current settings.');
   const exact = recordsAt(intent.hostname);
   const ownedMx = exact.length === 1 && exact[0]!.type === 'MX' && publicName(exact[0]!.content) === 'mx.sendgrid.net' && exact[0]!.priority === 10;
   if (exact.length && (!receipt || !ownedMx)) return stopInbound('The hostname already has DNS records. Preserve them and select a different test hostname.');
@@ -137,6 +154,5 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
     }
   }
   return { intent, dns, targetSpec: targetSpec!, target, review, adapter, receipt, published, publicReady, ownedMx, mxId, recordsAt, query,
-    hasDependentDnsRecords: (hostname: string) => records.some(record => publicName(record.name).endsWith('.' + hostname)
-      || record.type === 'CNAME' && publicName(record.content) === hostname) };
+    hasDependentDnsRecords: authority.hasDependentDnsRecords };
 }

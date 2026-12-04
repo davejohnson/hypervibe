@@ -57,3 +57,10 @@ Run the following on the old environment with the original local profile. Supply
 3. Apply that plan. Hypervibe checks the account's route list and the exact old hostname before releasing the old local receipts. An interrupted operation needs a new plan. Once disappearance is independently verified, the recovery review only records the result. An indeterminate deletion with a remaining route, foreign DNS records, a different callback, missing native identity or an unreadable account keeps the receiver in place.
 
 A previous `submitted` creation receipt can identify the old disposable receiver. The separate permanent-deletion review authorizes its removal. The old callback cannot be safely retargeted in place when the associated security policy is unknown. SendGrid documents hostname-based deletion; it offers no conditional delete tied to the observed callback. Avoid concurrent out-of-band changes during these reviews. [Parse settings](https://www.twilio.com/docs/sendgrid/api-reference/settings-inbound-parse/delete-a-parse-setting) and [webhook security policies](https://www.twilio.com/docs/sendgrid/for-developers/parsing-email/securing-your-parse-webhooks).
+
+
+## Remove a disposable address after Google staging is gone
+
+Use `hv_plan` with the retired environment name, `scope="test-inbound-retirement"` and `intent="remove"` when the owner wants to stop receiving mail at its dedicated test address. Hypervibe checks Google's recorded teardown, the former nonproduction configuration, the private receiver receipt and the current SendGrid account, callback and Cloudflare MX identity. The review names the exact address that will stop receiving mail.
+
+Apply the MX removal review first. After public DNS confirms removal, run the same plan to review deletion of the old SendGrid route. Hypervibe retains the original receipt through retries and releases the environment name once the external records are gone.
