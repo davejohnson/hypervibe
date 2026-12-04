@@ -47,7 +47,7 @@ const BINDINGS_FILE = 'bindings.json';
 const SENSITIVE_KEY_PATTERN = /(^|_)?(secret|token|password|connectionstring|connectionurl|databaseurl|databaseprivateurl|privateurl|privatekey|apikey)($|_)?/i;
 const LOCAL_ONLY_BINDING_KEYS = new Set([
   'trafficOnlyDomainId', 'testInboundEmail', 'dnsEngine_test-inbound-email',
-  'domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'edgeDomainReleased', 'dnsEngine_edge-domain',
+  'domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'edgeDomainReleased', 'dnsEngine_edge-domain', 'edgeDomainShared',
   'delegatedEnvBindings',
   'credentialUpdates',
   'runtimeRollouts',
@@ -159,7 +159,7 @@ export function mergeRepoPlatformBindings(
   if (['testInboundEmail', 'dnsEngine_test-inbound-email'].some(key => Object.hasOwn(repoBindings, key))) {
     throw new Error('Dedicated test inbox creation receipts and DNS state cannot be imported from repository bindings.');
   }
-  if (['domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'edgeDomainReleased', 'dnsEngine_edge-domain'].some(key => Object.hasOwn(repoBindings, key))) {
+  if (['domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'edgeDomainReleased', 'dnsEngine_edge-domain', 'edgeDomainShared'].some(key => Object.hasOwn(repoBindings, key))) {
     throw new Error('Private hostname transfer receipts and DNS state cannot be imported from repository bindings.');
   }
   if (Object.hasOwn(repoBindings, 'runtimeObserverCleanup')) throw new Error('Pending runtime observer cleanup is local only and cannot be imported.');

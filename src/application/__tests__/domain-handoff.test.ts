@@ -12,6 +12,7 @@ import * as origin from '../../domain/services/domain-target.service.js';
 import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
 import * as dns from '../dns-engine.js';
 import { planDomainHandoff } from '../domain-handoff.js';
+import { movedDomainRecordDeps } from '../moved-domain-record.js';
 import { executePlanApply } from '../apply-plan.js';
 import { domainHandoffBlocker } from '../../domain/services/domain-handoff-guard.js';
 import { mergeRepoPlatformBindings } from '../../domain/spec/repo-bindings-file.js';
@@ -593,6 +594,31 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       delete retired.environments.production;
       expect(domainHandoffBlocker(retired, 'next', target(), true)).toBeUndefined();
       expect(await commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'domain-handoff' })).toMatchObject({ ok: false });
+    });
+
+    it('shares each step with teammates when the environment keeps its records in the project store', async () => {
+      const { f, target, removeFromSpec, step, review } = await moved();
+      const shared = { value: undefined as any, generation: 0 };
+      vi.spyOn(movedDomainRecordDeps, 'store').mockResolvedValue({
+        read: async () => shared.value === undefined ? { status: 'absent' } : { status: 'present', value: structuredClone(shared.value), generation: String(shared.generation) },
+        write: async (value, generation) => {
+          if (generation !== String(shared.generation)) return { ok: false, reason: 'changed' };
+          shared.value = structuredClone(value);
+          return { ok: true, generation: String(++shared.generation) };
+        },
+      });
+      vi.spyOn(movedDomainRecordDeps, 'publishDnsState').mockResolvedValue({ lineage: '0f0e0d0c-0b0a-0908-0706-050403020100' });
+      // The record was made before sharing existed: the next plan publishes it and says so.
+      expect(await review()).toMatchObject({ ok: true, warnings: [expect.stringMatching(/now saved in the project's shared cloud storage/)] });
+      expect(shared.value).toMatchObject({ record: { edgeDomain: { hostname }, released: { hostname } } });
+      expect(await review()).not.toHaveProperty('warnings');
+      removeFromSpec();
+      await step(`dns:${f.trafficAddress}`);
+      expect(shared.value).toMatchObject({ record: { edgeDomain: { hostname } } });
+      await step(releaseStep);
+      expect(shared.value).toEqual({ version: 1, environment: f.targetEnv.id, record: null });
+      expect(target().platformBindings).not.toHaveProperty('edgeDomainShared');
+      expect(f.writes).toEqual(['remove-cname', 'remove-worker-route']);
     });
 
     it('keeps forwarding when the owner puts edgeDomain back before applying anything', async () => {

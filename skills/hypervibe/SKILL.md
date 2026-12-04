@@ -375,6 +375,14 @@ competing routes require separate review. Verification values stay private.
 DNS ownership state currently requires the installation that managed the
 records. Project-owned DNS state for teammates is tracked in
 [the DNS ownership issue](https://github.com/davejohnson/hypervibe/issues/953).
+One exception: the record of an address moved from another host to a Google
+Cloud environment with `hosting.managementState: project` is shared through the
+project's cloud storage, so a teammate's installation can plan that environment
+and stop the forwarding. This is not yet verified against a live account. With
+`managementState: local` it still needs the original installation. If
+Hypervibe says this computer's record differs from the shared copy, ask the
+user which to keep and pass their answer as `sharedRecord` on
+`hv_plan scope="domain-handoff"`; never choose for them.
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.
