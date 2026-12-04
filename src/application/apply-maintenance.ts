@@ -7,6 +7,7 @@ import {
   supportsEdgeTraffic,
   supportsWorkloadMaintenance,
   type MaintenanceEdgeBinding,
+  type MaintenanceEdgeObservation,
   type MaintenanceWorkloadSnapshot,
 } from '../domain/ports/maintenance.port.js';
 import type { IProviderAdapter } from '../domain/ports/provider.port.js';
@@ -32,6 +33,22 @@ import type { CommandContext } from './context.js';
 function stringField(action: PlanAction, key: string): string | undefined {
   const value = action.metadata?.[key];
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Cloudflare spreads a new route or script across its network over a few seconds, so the first public
+ * read after a write can still show the old answer. Read again for a short while before calling the
+ * change unverified; only a missing marker is waited for, never a changed route or a refused read.
+ */
+export const edgeSettle = { attempts: 12, pauseMs: 5000 };
+async function settled(observe: () => Promise<MaintenanceEdgeObservation>): Promise<MaintenanceEdgeObservation> {
+  let seen = await observe();
+  for (let attempt = 0; attempt < edgeSettle.attempts && seen.state === 'unknown'
+    && (seen.reason === 'maintenance_edge_marker_unverified' || seen.reason === 'traffic_edge_marker_unverified'); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, edgeSettle.pauseMs));
+    seen = await observe();
+  }
+  return seen;
 }
 
 function blocked(message: string, error: string): ActionResult {
@@ -135,7 +152,7 @@ export async function applyMaintenanceAction(params: {
       pendingEdge: proposed, updatedAt: new Date().toISOString() });
     const receipt = await result.adapter.ensureTrafficEdge(hostname, target, proposed);
     if (!receipt.success) return blocked('Traffic switch was not verified', receipt.error ?? receipt.message);
-    const verified = await result.adapter.observeTrafficEdge(hostname, target, proposed);
+    const verified = await settled(() => result.adapter.observeTrafficEdge(hostname, target, proposed));
     if (verified.state !== 'active' || !verified.markerVerified) {
       return blocked('Traffic switch is still being verified', 'The proposed route is saved. Re-plan to reconcile this same destination.');
     }
@@ -188,7 +205,7 @@ export async function applyMaintenanceAction(params: {
         pendingEdge: undefined,
         updatedAt: new Date().toISOString(),
       });
-      const verified = await result.adapter.observeMaintenanceEdge(hostname, edge);
+      const verified = await settled(() => result.adapter.observeMaintenanceEdge(hostname, edge));
       if (verified.state !== 'active' || !verified.markerVerified) {
         return blocked(
           'Maintenance edge marker was not verified',
