@@ -6,7 +6,7 @@ import { createServer, get } from 'node:https';
 import type { TLSSocket } from 'node:tls';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
-import { directAddresses, verifyDirectHttps } from '../google-direct-origin.js';
+import { directAddresses, googleDirectTarget, verifyDirectHttps } from '../google-direct-origin.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
 
 describe('direct Google HTTPS evidence', () => {
@@ -35,6 +35,16 @@ describe('direct Google HTTPS evidence', () => {
         expect(seen).toEqual([[hostname, hostname, '/healthy'], [hostname, hostname, '/broken']]);
       } finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
     } finally { rmSync(path, { recursive: true, force: true }); }
+  });
+
+  it('stages an in-zone Google address target when a subdomain mapping supplies IPs', () => {
+    const mapping = { state: 'present' as const, domain: 'web.example.com', uid: 'uid', namespace: 'project', serviceName: 'web', ready: true,
+      certificate: 'issued', sourceFingerprint: 'observed', dnsRecords: [
+        { name: 'web.example.com', key: 'gcp_domain_a', type: 'A' as const, values: ['216.239.32.21'], ttl: 300, proxied: false },
+      ] };
+    const target = googleDirectTarget(mapping, 'example.com');
+    expect(target?.host).toMatch(/^hv-origin-[0-9a-f]+\.example\.com$/);
+    expect(target?.records).toEqual([{ ...mapping.dnsRecords[0], name: target!.host }]);
   });
 
   it('accepts equivalent IPv6 spelling and rejects extra or unrelated DNS answers', async () => {

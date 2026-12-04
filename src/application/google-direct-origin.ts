@@ -9,13 +9,13 @@ import type { DomainMappingObservation } from './infrastructure-engine-domain.js
 
 type Mapping = Extract<DomainMappingObservation, { state: 'present' }>;
 
-/** A Cloudflare apex CNAME resolves to the addresses on its target. Stage those in the same zone first
+/** A Cloudflare apex or same-zone CNAME resolves to the addresses on its target. Stage those in the same zone first
  * so switching the exact serving CNAME never needs a delete/create gap. */
 export function googleDirectTarget(mapping: Mapping, zone: string): { host: string; records: DesiredDnsRecord[] } | undefined {
   const domain = mapping.domain;
   const records = mapping.dnsRecords;
   if (!records?.length || records.some(record => record.name !== domain || !record.values.length || record.proxied)) return;
-  if (domain !== zone) {
+  if (domain !== zone && records.some(record => record.type === 'CNAME')) {
     const host = records.length === 1 && records[0]!.type === 'CNAME' && records[0]!.values.length === 1 && records[0]!.values[0];
     // Cloud Run documents ghs.googlehosted.com for custom subdomains.
     return host === 'ghs.googlehosted.com' ? { host, records: [] } : undefined;
