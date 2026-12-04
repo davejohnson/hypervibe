@@ -3779,6 +3779,40 @@
       "hv_ci_status"
     ]
   },
+  "renamedTopology": {
+    "ok": true,
+    "data": {
+      "project": {
+        "name": "companion-refresh"
+      },
+      "revision": 2,
+      "spec": {
+        "environments": {
+          "live": {
+            "hosting": {
+              "provider": "cloudrun"
+            },
+            "services": {
+              "web": {
+                "workloadKind": "web"
+              }
+            },
+            "database": {
+              "provider": "cloudsql",
+              "engine": "postgres"
+            },
+            "email": {
+              "enabled": false
+            },
+            "envVars": {}
+          }
+        }
+      },
+      "environmentKeys": {
+        "live": "production"
+      }
+    }
+  },
   "removed": {
     "ok": true,
     "data": {

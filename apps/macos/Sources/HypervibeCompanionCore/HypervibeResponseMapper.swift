@@ -23,6 +23,7 @@ enum HypervibeResponseMapper {
             .map { name, environment in
                 EnvironmentSnapshot(
                     name: name,
+                    environmentKey: payload.environmentKeys?[name],
                     specRevision: payload.revision,
                     resources: resources(for: environment),
                     production: environment.production,
@@ -602,6 +603,7 @@ private struct ToolError: Decodable {
 }
 
 private struct SpecToolData: Decodable {
+    let environmentKeys: [String: String]?
     let project: ProjectReference
     let revision: Int
     let spec: DesiredProjectSpec

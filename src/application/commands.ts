@@ -1,3 +1,4 @@
+import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
@@ -165,7 +166,7 @@ export class CommandRegistry implements CommandRegistrar {
       // interfaces cannot accidentally grant mutation through a loose policy.
       access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
       execute: context
-        ? wrapCommandHandler(input => withProductionCheckout(context, name, input, () => execute(input)))
+        ? wrapCommandHandler(input => withEnvironmentNames(context, name, input, scoped => withProductionCheckout(context, name, scoped, () => execute(scoped))))
         : execute,
     });
   }

@@ -56,6 +56,18 @@ Keep resource naming in the shared deterministic naming policy. Provider adapter
 
 Treat naming changes as lifecycle changes, not cosmetic string edits. Audit spec, plan, apply, observation/status, import, uncertain-write recovery, runtime wiring, generated CI, and teardown together. Existing provider IDs, recorded physical names, explicit names, and recovery markers outrank new defaults; never automatically rename or replace them. Legacy-name discovery is read-only and must block unknown or ambiguous ownership before a new create.
 
+An environment rename is a desired-state edit. The committed top-level
+`environmentNames` maps an immutable environment key to its public name. Keys
+remain authoritative for provider and CI identities, including GitHub environment
+secret destinations, dotenv files, release contracts, ownership records and
+engine partitions. CLI and MCP show public names in the editable spec and accept
+them as environment selectors. The companion selects its existing release workflow
+by immutable key. Hosted v1 receipts keep their authorization key in `name` and
+supply `displayName` for a renamed environment. An occupied destination is
+blocked. A Google teardown row may retain its history under the original key
+after verified cleanup with empty resource bindings. Other retained bindings
+require a different public name or their own verified retirement.
+
 ## DG-045
 
 A cross-provider naming change is incomplete until tests cover the affected native namespaces, two environments with the same logical names, normalization/truncation collisions, preserved legacy bindings, and mutation-free noop. Exercise real adapters and shared plan/apply paths with independently sourced provider contracts where available; a formatter snapshot, source-string assertion, or matching mock alone is not lifecycle or live API evidence. Extend these cases when adding a provider instead of copying its predecessor's naming code.
