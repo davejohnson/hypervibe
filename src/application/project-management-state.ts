@@ -1,3 +1,5 @@
+import { findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
+import { HvError } from './results.js';
 import { hasCreateAttempt } from '../adapters/engine/opentofu/create-attempt.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { currentBinding, samePartition, sharedProjectPartitions, type Partition } from './project-state-partitions.js';
@@ -6,11 +8,12 @@ import { randomUUID } from 'node:crypto';
 import { hardenPrivateFile } from '../adapters/storage/paths.js';
 import { azureDomainBackend } from '../adapters/providers/azure/tofu/azure-domain.config.js';
 import { withBackupEnrollmentProvider } from '../adapters/providers/backup-enrollment-witness.js';
-import { isAzureDomainPartition, isDedicatedAwsDatabasePartition, isEnvironmentBackupPartition, projectStateConfiguration } from '../adapters/providers/project-engine-state.js';
+import { isAzureDomainPartition, isDedicatedAwsDatabasePartition, isEnvironmentBackupPartition, projectStateConfiguration, withProjectState } from '../adapters/providers/project-engine-state.js';
 import { engineStatePaths, fileDigest, configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { engineSegmentOf, engineStateKey, type EngineAuthentication, type EngineConfiguration, type EngineStateIdentity, type EngineRetirementScope, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { projectStateBindingSchema, projectStateReviewSchema, type ProjectStateReview as Review, type ProjectStateBinding, type ProjectStore } from '../domain/spec/project-engine-state.js';
+import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
@@ -62,6 +65,24 @@ function sourcesFor(target: ProjectStateSetup, inherited: Partition[]): Review['
     hardenPrivateFile(localFile(state)) ? [{ environmentId: state.environmentId, partition: state.partition, digest: fileDigest(localFile(state)) }] : []);
 }
 const bindingDigest = (target: ProjectStateSetup) => canonicalJsonSha256(currentBinding(target.environment) ?? null);
+
+/** Match deployment's choice between a saved Cloud Run key and the selected environment's portable operator. */
+export function selectedWorkerOperator(ctx: CommandContext, project: Project, selected: Environment, declaredProjectId: string | undefined, region: string) {
+  if (selected.platformBindings.projectState === undefined) return;
+  const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl);
+  if (declaredProjectId) {
+    if (findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, ['cloudrun'], project.gitRemoteUrl, declaredProjectId, false)) return;
+  } else if (repository && ctx.repos.connections.findByProviderAndScope('cloudrun', repository)?.status === 'verified') {
+    return;
+  }
+  const state = projectStateBindingSchema.safeParse(selected.platformBindings.projectState);
+  if (!state.success) throw new HvError('VALIDATION', 'The project state for the selected environment could not be verified.');
+  if (!state.data.googleOperator || state.data.store.provider !== 'gcp') return;
+  if (state.data.stage !== 'active') throw new HvError('VALIDATION', 'The selected environment’s Google operator is not active.');
+  const environmentProjectId = declaredProjectId ?? state.data.store.project;
+  withProjectState({ env: {}, redact: [] }, selected, repository, { provider: 'gcp', project: environmentProjectId, region }, project.name);
+  return { environmentProjectId, workerOperator: state.data.googleOperator, allowRepositoryDefault: false };
+}
 
 export function recordProjectStateLineage(ctx: CommandContext, envId: string) {
   return (state: EngineStateIdentity, lineage: string) => {
