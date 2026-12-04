@@ -459,11 +459,13 @@ describe that gap rather than claiming a proven live path.
   asks for approval again, show the current preview before continuing.
 - Decide routine choices (region, sizes, names) and state them; ask only for what
   only the person can do.
-- Follow each result's `agentInstruction`. After blocked, failed, pending, or
-  confirmation-required work, report the stopping point and next decision.
-  Continue only within an explicit bounded continuation, or the user's explicit
-  request to investigate or iterate. Do not bypass a blocker through provider
-  CLIs, direct APIs, another connector, or an unrelated command.
+- Follow each result's `agentInstruction` for that operation and any work that
+  depends on it. Continue independent, authorized steps through their own
+  reviewed plans. When action from the owner is necessary, name the affected
+  resource, the consequence and the decision or manual step they can take.
+  Reuse an existing decision within its scope. Resume the blocked operation
+  only through its permitted continuation. Never bypass its controls through a
+  provider CLI, API or another connector.
 - Keep credential values out of chat, logs, URLs, and repository files. Use the
   returned safe local reference or private handoff flow. Ask only for external
   secrets the current plan actually requires; let Hypervibe generate secrets it
