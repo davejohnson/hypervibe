@@ -229,19 +229,22 @@ public struct ProjectStatus: Equatable, Sendable {
         let liveURL = liveURL(in: snapshot)
         guard let worst = issues.first else {
             let headline: String
-            let level: StatusLevel
-            if environments.contains(where: { $0.label == "Live" }) {
-                (level, headline) = (.good, "Everything is running")
-            } else if environments.contains(where: { $0.level == .good }) {
-                (level, headline) = (.good, "Everything is up to date")
+            let allVerified = !environments.isEmpty && snapshot.environments.allSatisfy { $0.observation?.verified == true }
+            let allGood = allVerified && environments.allSatisfy { $0.level == .good }
+            if allGood {
+                headline = environments.allSatisfy { $0.label == "Live" } ? "Everything is running" : "Everything is up to date"
             } else if !environments.isEmpty,
                 environments.allSatisfy({ $0.label == "Not deployed yet" }) {
-                (level, headline) = (.unknown, "Not deployed yet")
+                headline = "Not deployed yet"
+            } else if allVerified && environments.contains(where: { $0.label == "Not deployed yet" }) {
+                headline = "Not all environments are deployed yet"
+            } else if environments.contains(where: { $0.level == .good }) {
+                headline = "Environment checks are incomplete"
             } else {
-                (level, headline) = (.unknown, "Not checked yet")
+                headline = "Not checked yet"
             }
             return ProjectStatus(
-                level: level,
+                level: allGood ? .good : .unknown,
                 headline: headline,
                 detail: nil,
                 issues: [],

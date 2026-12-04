@@ -4,7 +4,7 @@ import Testing
 
 // Shapes follow what hv_status returns today (src/tools/core.tools.ts); the JSON
 // here is written by hand, not captured.
-struct DashboardStatusEvidenceTests {
+struct CurrentCoreDashboardStatusEvidenceTests {
     private func status(_ observation: ObservationSummary) -> EnvironmentStatus {
         EnvironmentStatus.evaluate(
             EnvironmentSnapshot(name: "production", specRevision: 1, resources: [], observation: observation),
