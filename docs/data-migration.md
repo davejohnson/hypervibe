@@ -234,6 +234,14 @@ Independent installations do not share this local execution lock.
 
 ### Hold a destination worker before restoring queued work
 
+`hv_migrate` refuses to replace an earlier copy (`refreshData`, or the final
+copy of a cutover) while the target has a fixed-size worker that is not held on
+Google Cloud or AWS. A running worker writes to the target database while the
+new copy is restored and checked, so the check would fail, and in a cutover
+that would happen with the source already paused. The refusal comes before
+anything is paused or copied. Hold the worker as below, publish the change,
+run the move, then resume the worker once visitors reach the target.
+
 Let current jobs finish first. On Google Cloud and AWS, a fixed-size worker
 can be held at zero with `services.<name>.workerPaused: true` in `hv_spec`.
 Review the count change in the infrastructure plan and apply it. On Google

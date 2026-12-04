@@ -96,6 +96,19 @@ function fixture(kind: 'database' | 'files' | 'both') {
   return { ctx, project, target, current, migrate, releaseCalls };
 }
 
+it('stops a replacement copy before anything is paused while the target runs a fixed worker', async () => {
+  const f = fixture('database');
+  const worker = (workerPaused?: boolean) => new SpecStore().merge(f.project, { environments: { target: { services: {
+    worker: { workloadKind: 'worker', public: false, ...(workerPaused === undefined ? {} : { workerPaused }) } } } } });
+  worker();
+  for (const options of [{ copyData: true, refreshData: true }, { cutover: true }]) {
+    expect(await f.migrate(options)).toMatchObject({ status: 'blocked', message: expect.stringMatching(/target's worker \(worker\).*workerPaused to true.*Nothing was paused or copied/) });
+  }
+  expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  worker(true);
+  expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'migrated' });
+});
+
 describe('cutover under a verified pause', () => {
   function cutover(kind: 'database' | 'both' = 'database') {
     const f = fixture(kind);
