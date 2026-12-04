@@ -38,6 +38,8 @@ export async function executeRollback(params: {
     && (environmentSpec.deploy.trigger ?? 'ci') === 'ci';
 
   if (!usesManagedCi) {
+    if (params.redeployCurrent) return { ok: false, reason: 'unsupported', provider: project.defaultPlatform,
+      error: `Restarting the verified running image requires a managed CI release. ${environment.name} does not use managed CI.` };
     return {
       ok: false,
       reason: 'unsupported',
@@ -65,6 +67,7 @@ export async function executeRollback(params: {
   const ciProvider = storedSpec ? resolveDevOpsSelection(storedSpec)?.ci?.provider : undefined;
   const registration = ciProvider ? devOpsProviderRegistry.ciProvider(ciProvider) : undefined;
   if (!registration) {
+    if (params.redeployCurrent) return { ok: false, reason: 'unsupported', error: `Restarting the verified running image is unavailable for ${ciProvider ?? 'the selected CI provider'}.` };
     return {
       ok: false,
       reason: 'unsupported',

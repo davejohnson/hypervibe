@@ -252,6 +252,14 @@ export class ConnectionRepository {
     return this.findById(id);
   }
 
+  /** Bound to the saved row and credential used for one adapter, including when scopes fall back. */
+  onCredentialRejected(connection: Connection): () => boolean {
+    return () => connection.status === 'verified' && this.recordVerificationIfUnchanged(connection, 'failed', connection.credentialsEncrypted, {
+      action: 'connection.failed', resourceType: 'connection', resourceId: connection.id,
+      details: { provider: connection.provider, scope: connection.scope, reason: 'provider-rejected-credential' },
+    });
+  }
+
   /** Apply the provider's result and audit only to the credential snapshot it checked. */
   recordVerificationIfUnchanged(expected: Connection, status: 'verified' | 'failed', credentialsEncrypted: string,
     audit?: CreateAuditEventInput): boolean {
@@ -329,6 +337,15 @@ export class ConnectionRepository {
       return this.updateCredentials(existing.id, input.credentialsEncrypted)!;
     }
     return this.create(input);
+  }
+
+  /** Preserve a connection replaced while a provider operation was in flight. */
+  upsertIfUnchanged(input: CreateConnectionInput, expected: Connection | null): Connection | null {
+    return getDb().transaction(() => {
+      const current = this.findByProviderAndScope(input.provider, normalizeConnectionScope(input.scope));
+      if (current?.id !== expected?.id || current?.credentialsEncrypted !== expected?.credentialsEncrypted) return null;
+      return this.upsert(input);
+    }).immediate();
   }
 
   /**

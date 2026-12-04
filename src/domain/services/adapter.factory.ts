@@ -324,7 +324,7 @@ export class AdapterFactory {
       if (target && !gcpCredentialsMatchProject(credentials, target.projectId, { allowLegacyKey: !target.scope })) {
         return { success: false, error: `The selected ${providerName} connection does not identify Google Cloud project ${target.projectId}.` };
       }
-      const adapter = await providerRegistry.createAdapter<T>(providerName, credentials);
+      const adapter = await providerRegistry.createAdapter<T>(providerName, credentials, this.connectionRepo.onCredentialRejected(connection));
       if (target?.region && providerName === 'cloudrun') {
         await (adapter as IHostingAdapter).configureTarget?.({ region: target.region });
       }

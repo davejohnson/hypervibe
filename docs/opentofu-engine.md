@@ -387,25 +387,37 @@ secret, not on whether you consider it new:
   value before then.** If the secret already holds a real value, treat it as
   known to the other services and rotate it after step 3.
 
-When in doubt, read the setup result: a secret is enforced only when it is
-absent from `notYetEnforced`.
+A successful setup lists limits still waiting on the rollout in
+`notYetEnforced`. Run `hv_plan` or `hv_status` for a current access check.
 
 After a confirmed setup Hypervibe reads, with the administrator sign-in:
 
 - the project IAM policy: each identity has exactly one Secret Accessor
   binding with exactly the reviewed condition, and no workload identity holds
   Owner, Editor, Secret Manager Admin, Service Account User, Token Creator,
-  Service Account Admin, Workload Identity User, Security Admin, Project IAM
-  Admin, Cloud Run Admin or Cloud Run Developer on the project;
+  Service Account Admin, Service Account Key Admin, Workload Identity User, Security
+  Admin, Project IAM Admin, Cloud Run Admin or Cloud Run Developer on the project;
 - the IAM policy of each limited secret that exists: no excluded identity (and
   not everyone) holds any role directly on it;
 - each service identity: present, enabled, and no other workload identity (and
   not everyone) holds any role on it, so none can act as it or mint its tokens.
 
-Anything that cannot be read counts as not enforced. Not checked: custom
-roles, bindings inherited from a folder or the organisation, and changes made
-in Google Cloud after the check. The check runs when setup is confirmed, not on
-every plan.
+Ordinary plans for a Google project with limited secrets repeat these reads.
+Status and the apply result also check current access before reporting an
+enforced limit. These checks use the deployment connection. The service identity
+setup approval gives it read access to the project's IAM policy and the
+policies on the service accounts in that setup. Its existing Secret Manager
+role covers the secret policies. If an older setup already allows these reads,
+planning continues. Otherwise preview and confirm the service identity setup
+once to add the missing grants.
+
+Planning stops when access has changed or any required policy is unreadable.
+The check covers directly attached policies at the time of the read, including
+grants to all service accounts in the project. A grant to service accounts in
+a folder or organization can include the app, so Hypervibe cannot confirm the
+limit from that policy alone.
+Custom roles and policies inherited from a folder or organisation are outside
+its scope.
 
 A missing local workload record never reopens a secret: an exclusion the saved
 setup already has is kept.
@@ -464,7 +476,7 @@ identity keeps no role on a limited secret or on any scope that contains it.
 All of this is in the environment's own plan. Each plan with a limited secret
 also lists the shared identity's role assignments in Azure and is blocked if a
 built-in role that reads vault secrets, changes access or uses other
-identities (Key Vault Secrets User/Officer/Administrator, Owner, Contributor,
+identities (Key Vault Secrets User/Officer/Administrator, Key Vault Data Access Administrator, Owner, Contributor,
 User Access Administrator, RBAC Administrator, Managed Identity
 Operator/Contributor) sits at the secret, its vault, the resource group or the
 subscription. Custom roles, roles held through a group and management-group
@@ -529,7 +541,10 @@ Hypervibe checks the selected project's own connection first. If none is saved,
 it can use a verified Cloud Run or Cloud SQL connection for the exact repository
 when the service-account key identifies the selected project. Project setup,
 access reviews and environment resource ownership keep their existing scopes.
-Environments that omit the field keep using the repository connection.
+Environments that omit the field keep using the repository connection. If its
+project changes, use `hv_spec` to set `hosting.gcpProjectId` to the project's
+ID recorded in the environment binding. When migration proposes missing setup
+for an already bound Google environment, the proposal retains its project and region.
 Moving a deployed environment requires a separate migration target.
 
 Environment resources use environment-owned engine state. Operational helpers

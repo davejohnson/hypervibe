@@ -54,7 +54,8 @@ import { requiredConnectionChecklist } from '../application/spec-connections.js'
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope } from '../application/results.js';
+import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application/moved-domain-record.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
 import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
@@ -176,6 +177,15 @@ function nativeDeployConfirmationHint(changes: Array<{ environment: string; prov
   ));
   const providerDetail = providerDetails.length ? ` ${providerDetails.join(' ')}` : '';
   return `Provider-native branch deploys are provider-specific and are not Hypervibe's portable default. Do not switch from trigger="ci" to trigger="native" to avoid GitHub package-read/image credentials.${providerDetail} If the user explicitly wants provider-native deploys, rerun hv_spec with confirmNativeDeploy=true.`;
+}
+
+/** Adds what happened to the shared record of a moved address to whatever the command reports. */
+function withSharedRecordNotes<Args>(run: (args: Args, notes: string[]) => Promise<CommandEnvelope> | CommandEnvelope) {
+  return async (args: Args): Promise<CommandEnvelope> => {
+    const notes: string[] = [];
+    const result = await run(args, notes);
+    return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
+  };
 }
 
 function summarizeActions(actions: PlanAction[]) {
@@ -740,10 +750,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input and base-value syncing; the private .env.<env> scaffold is still prepared. Ignored for repository-only plans, which never load deploy env files.'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database\'s final snapshot (or, for an environment already torn down, plan deleting just that snapshot). Default keeps it so the data can be restored.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
+      sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only, and only when Hypervibe says this computer\'s record of a moved address differs from the copy in the project\'s shared cloud storage. use-shared replaces this computer\'s copy with the shared one; keep-local makes this computer\'s copy the shared one. Ask the user which; never choose for them.'),
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys whose value is already set on the hosting provider by its owner. The plan accepts that value as it stands: it records its fingerprint and writes nothing. Use when the owner set the value directly instead of supplying it here. Needs one readable value that every service agrees on.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot }) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord }, sharedNotes) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
+      if (sharedRecord !== undefined && scope !== 'domain-handoff') {
+        return commandError('VALIDATION', 'sharedRecord applies to scope="domain-handoff" only.', { next: ['hv_plan'] });
+      }
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
         return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }
@@ -780,6 +794,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
       const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || ctx.resolveEnvironmentOrThrow(project).name;
+      // A moved address is decided from the copy teammates share. Agree the two copies before any plan reads the record.
+      if (routingSpec && scope !== 'repository') {
+        const shared = await syncMovedDomainRecord(ctx, { project, spec: routingSpec.spec, environmentName: routingEnvironment }, sharedRecord);
+        if (shared.blocked) {
+          return commandError('VALIDATION', 'The record of a moved address needs a decision before this environment can be planned.', { details: { blocked: [shared.blocked] },
+            agentInstruction: { action: 'stop_and_report', message: 'Report the blocker in plain language. If it asks which copy to use, the decision belongs to the user. Use what they have already said they are doing to recommend one copy and say why, then ask; do not choose for them.' }, next: ['hv_plan'] });
+        }
+        sharedNotes.push(...shared.notes, ...(scope === 'domain-handoff' && shared.singleComputer ? [shared.singleComputer] : []));
+      }
       const cloudRunEnvironment = routingSpec?.spec.environments[routingEnvironment]?.hosting.provider === 'cloudrun';
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, routingEnvironment);
       const selected = routingSpec?.spec.environments[routingEnvironment];
@@ -1205,20 +1228,22 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : {}),
         }
       );
-    })
+    }))
   );
 
   commands.register(
     'hv_status',
     'Show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
     { project: projectField, env: envField },
-    wrapCommandHandler(async ({ project: projectRef, env }) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env }, sharedNotes) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
         return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'Define one with hv_spec.' });
       }
       const envName = commandEnvironment(specResult.spec, env);
+      // Status only reads. It says how this computer's record of a moved address compares with the shared copy and leaves both as they are.
+      sharedNotes.push(...await describeMovedDomainRecord(ctx, { project, spec: specResult.spec, environmentName: envName }));
       const envSpec = specResult.spec.environments[envName];
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
       const access = () => ownerAccessReview(ctx, project.id, retainedEnvironment, specResult.spec, envName);
@@ -1717,7 +1742,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               : undefined,
         }
       );
-    })
+    }))
   );
 
   commands.register(
