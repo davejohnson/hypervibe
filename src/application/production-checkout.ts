@@ -19,11 +19,17 @@ function production(name: unknown, spec?: ProjectSpec): name is string {
   return typeof name === 'string' && (!spec || !!spec.environments[name] && requiresPublishedSource(spec.environments[name].production));
 }
 
-/** A move records its pause on the environment it is moving. Nothing else in the setup may differ from what is published. */
-function onlyPauseDiffers(local: ProjectSpec | undefined, published: ProjectSpec | undefined, source: unknown): boolean {
+/**
+ * A move records its pause on the environment it is moving, then where that environment's visitors go:
+ * the environment being moved to, and nowhere else. Nothing else in the setup may differ from what is published.
+ */
+function onlyMoveDiffers(local: ProjectSpec | undefined, published: ProjectSpec | undefined, source: unknown, target: unknown): boolean {
   if (!local || !published || typeof source !== 'string' || !local.environments[source] || !published.environments[source]) return false;
-  const withoutPause = (spec: ProjectSpec) => ({ ...spec, environments: { ...spec.environments, [source]: { ...spec.environments[source], maintenance: undefined } } });
-  return isDeepStrictEqual(withoutPause(local), withoutPause(published));
+  const sent = local.environments[source].domainTarget;
+  if (sent && sent.environment !== target && !isDeepStrictEqual(sent, published.environments[source].domainTarget)) return false;
+  const withoutMove = (spec: ProjectSpec) => ({ ...spec, environments: { ...spec.environments,
+    [source]: { ...spec.environments[source], maintenance: undefined, domainTarget: undefined } } });
+  return isDeepStrictEqual(withoutMove(local), withoutMove(published));
 }
 
 function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): unknown[] {
@@ -155,7 +161,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
       const admitted = productionSource.getStore();
       const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
         ? { bindings: true, spec: true }
-        : command === 'hv_migrate' ? { bindings: true, spec: onlyPauseDiffers(file?.spec, published?.spec, input.from) } : {};
+        : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
       const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
