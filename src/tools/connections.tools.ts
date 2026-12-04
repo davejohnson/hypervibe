@@ -215,7 +215,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       gcpSetupPlanId: z.string().min(1).optional().describe('Exact saved Google Cloud setup or access-check plan. Supply it without confirm to continue using its recorded browser approval.'),
       deployServiceAccountEmail: z.string().optional().describe('action="prepare": deploy service account email (defaults to the Cloud Run connection service account)'),
       gcsAccess: z.enum(['inspect', 'lifecycle', 's3']).optional().describe('action="prepare" for cloudrun: explicitly add project-scoped GCS access. "inspect" grants the deploy identity roles/storage.viewer; "lifecycle" grants it roles/storage.admin and grants the distinct configured runtime identity roles/storage.objectUser in this GCP project with any approved migration exclusions preserved; "s3" grants it roles/storage.hmacKeyAdmin so S3-compatible bucket access keys can be created.'),
-      frontendAccess: z.literal('lifecycle').optional().describe('Prepare the deployment identity for a separately budgeted Google-managed HTTPS frontend.'),
+      frontendAccess: z.literal('lifecycle').optional().describe('Prepare the deployment identity for a Google-managed HTTPS frontend in the selected project.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly add Memorystore access to the reused service account. "inspect" grants roles/redis.viewer; "lifecycle" grants roles/redis.admin.'),
       queueAccess: z.enum(['lifecycle', 'remove']).optional().describe('action="prepare" for cloudrun: explicitly grant Pub/Sub queue lifecycle access or remove that exact role from the reused service account.'),
       migrationAccess: z.enum(migrationAccessModes).optional().describe('With action="prepare" and provider="cloudrun", reserve an empty secret and copy account, restrict app access, test both accounts with disposable data, retest file access, or prepare a documents copy job for one selected storage bucket. Select project, migrationSourceEnvironment and destination environment. Each operation has its own saved plan and uses existing Google Application Default Credentials.'),
@@ -637,7 +637,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'Select the project and environment. Use the saved deployment identity and approve HTTPS frontend access on the review page.');
       }
       if (frontendAccess && (provider !== 'cloudrun' || requestedAction !== 'prepare' || secretScopeAccess || migrationAccess || queueAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
-        return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a budgeted HTTPS frontend.');
+        return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a Google HTTPS frontend.');
       }
       if (requestedAction === 'prepare' && memorystoreAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'memorystoreAccess is supported only when preparing the shared cloudrun connection.');

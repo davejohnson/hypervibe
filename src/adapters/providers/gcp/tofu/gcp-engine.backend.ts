@@ -109,7 +109,7 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
-  httpsLoadBalancer?: { hostname: string; service: string; phase?: 'authorize' | 'certificate' | 'serve' };
+  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve' };
   retiredHttpsLoadBalancer?: string;
   recoveryCopy?: GoogleRecoverySource;
   spendWarning?: SpendWarning;

@@ -333,8 +333,8 @@ results for this move; offline tests are not proof of live compatibility.
 
 ## Opt in to a dedicated Google HTTPS load balancer
 
-For a public Cloud Run web service, `hv_spec` accepts an app-wide
-`googleRoutingBudgetUsd` and an optional environment `googleHttpsLoadBalancer`.
+For a public Cloud Run web service, `hv_spec` accepts an environment `googleHttpsLoadBalancer` and an optional app-wide
+`googleRoutingBudgetUsd`.
 The frontend needs a hostname, logical service and an independently selected
 existing DNS zone. For example:
 
@@ -357,7 +357,7 @@ existing DNS zone. For example:
 }
 ```
 
-Review the app's ceiling before proposing the paid route. Hypervibe models each
+Honor the app's ceiling when the owner sets one. Show the cost review for every paid route. Hypervibe models each
 dedicated frontend independently at USD 0.025 per hour for forwarding, about
 USD 18.25 for 730 hours or USD 18.60 for a 31-day month. Processing, transfer,
 the service and other Google charges are additional. The routing budget gates
@@ -378,8 +378,18 @@ the application health check both need to verify before the hostname is serving.
 [Google's serverless load balancer](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless)
 and [DNS-authorized certificates](https://docs.cloud.google.com/certificate-manager/docs/deploy-google-managed-dns-auth).
 
-A retained forwarding Worker, a serving CNAME or an IPv6 route needs its own
-hostname handoff. Leave it serving while handling that transfer. Remove the
+When Hypervibe owns the forwarding Worker and its traffic record, select the
+same hostname, public Cloud Run service and DNS zone for the load balancer.
+The infrastructure plan stages Google's address on a separate name while the
+Worker serves. Once Google serves healthy HTTPS directly for the public hostname,
+use the domain-handoff plan to move its existing CNAME. After the previous DNS
+TTL and a healthy public HTTPS response, withdraw the Worker route. Review
+`retireForwarder=true` to remove its unused script. The DNS switch review
+includes instructions to restore the Worker before its route is withdrawn.
+
+For a different serving CNAME or IPv6 route, identify its owner and prepare its
+hostname handoff before provisioning the listener. To retire a dedicated
+frontend, first move or release any public traffic that still depends on it. Remove the
 frontend from the spec and apply its reviewed DNS retirement before deleting
 the Google resources. The final ownership check confirms each Google resource is
 gone. The generated configuration and synthetic provider stages are exercised in

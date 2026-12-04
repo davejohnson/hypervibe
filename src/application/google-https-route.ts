@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { get } from 'node:https';
-import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
+import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { googleFrontendName } from '../adapters/providers/gcp/tofu/gcp-https-load-balancer.js';
@@ -13,16 +13,21 @@ import type { EngineContext } from './infrastructure-engine.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
-import { getDnsOwnedDomain, prepareDnsEnginePlan, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
+import { getDnsBindingSelection, getDnsOwnedDomain, prepareDnsEnginePlan, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
 import { persistDnsPlanRun } from './dns-hosting.js';
 import { domainHttpsReady } from './infrastructure-engine-domain.js';
+import { directAddresses } from './google-direct-origin.js';
 import { openTofuEngine } from './engine-shared.js';
 import { PublicDnsClient, normalizeDnsName } from '../adapters/dns/public-dns.client.js';
+
+import { resolveDnsConnection } from '../adapters/dns-observation/connections.js';
+import type { DnsZoneIdentity } from '../domain/ports/dns.port.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 
 const owner = 'google-https';
 const sourceKind = 'google-https-frontend';
 type Desired = NonNullable<EnvironmentSpec['googleHttpsLoadBalancer']>;
-export type FrontendReceipt = Pick<Desired, 'hostname' | 'service'>;
+export type FrontendReceipt = Pick<Desired, 'hostname' | 'service'> & { zone?: DnsZoneIdentity; connectionScope?: string; proofName?: string; dnsPublication?: 'unstarted' | 'attempted' };
 const stateSchema = z.object({ format_version: z.string(), values: z.object({ root_module: z.object({ resources: z.array(
   z.object({ address: z.string(), mode: z.string(), tainted: z.boolean().optional(), values: z.record(z.string(), z.unknown()) })) }) }).optional() });
 const dnsRecord = z.object({ name: z.string(), type: z.literal('CNAME'), data: z.string() });
@@ -30,7 +35,7 @@ const authSchema = z.object({ name: z.string(), domain: z.string(), type: z.lite
 const certSchema = z.object({ managed: z.object({ domains: z.array(z.string()), state: z.string(), dnsAuthorizations: z.array(z.string()) }) });
 const forwardSchema = z.object({ id: z.string(), IPAddress: z.string(), IPProtocol: z.literal('TCP'), portRange: z.string(), target: z.string() });
 const proofError = 'The saved Google certificate authorization and its current DNS proof differ. Preserve the current DNS.';
-type Observation = { phase: 'authorize' | 'certificate' | 'serve'; records: DesiredDnsRecord[]; fingerprint: string; publicReady: boolean };
+export type FrontendObservation = { phase: 'authorize' | 'certificate' | 'serve'; records: DesiredDnsRecord[]; fingerprint: string; publicReady: boolean };
 const fingerprint = (values: unknown) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const name = normalizeDnsName;
 
@@ -54,7 +59,7 @@ function directHealth(hostname: string, path: string, address: string): Promise<
 }
 
 /** Correlate the live project-scoped native objects with the original private OpenTofu resource identities. */
-export async function observeGoogleHttps(context: EngineContext, selected: Desired, path: string, engine: Pick<OpenTofuEngine, 'inspectState'>, probe = directHealth): Promise<Observation> {
+export async function observeGoogleHttps(context: EngineContext, selected: Desired, path: string, engine: Pick<OpenTofuEngine, 'inspectState'>, probe = directHealth, trafficHostname = selected.hostname): Promise<FrontendObservation> {
   const project = context.gcpProjectId;
   const short = googleFrontendName(context.environment.id, selected.hostname);
   const certificateRoot = 'projects/' + project + '/locations/global';
@@ -87,8 +92,11 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const stamp = [authId, label, name(proof.data)];
   const cert = await providerGet(certificate('certificates'), token);
   const forward = await providerGet(compute('forwardingRules'), token);
-  const result: Observation = { phase: 'serve', publicReady: false, records, fingerprint: fingerprint(stamp) };
   const c = cert === undefined ? undefined : certSchema.parse(cert).managed;
+  if (c && (c.domains.length !== 1 || c.domains[0] !== selected.hostname || c.dnsAuthorizations.length !== 1
+    || !certMatches(c.dnsAuthorizations[0]!, 'dnsAuthorizations/' + short))) throw new Error(proofError);
+  stamp.push(c?.state ?? 'no-certificate', String(forward !== undefined));
+  const result: FrontendObservation = { phase: 'serve', publicReady: false, records, fingerprint: fingerprint(stamp) };
   // With per-project DNS authorization the certificate can be issued before the paid IPv4 listener exists.
   // A previously running listener is kept if Google temporarily cannot confirm renewal.
   if (!c || c.state !== 'ACTIVE') return { ...result, phase: forward ? 'serve' : 'certificate' };
@@ -96,8 +104,7 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const f = forwardSchema.parse(forward);
   const rule = state.value.find(r => r.address === 'google_compute_global_forwarding_rule.https');
   const expectedRule = 'projects/' + project + '/global/forwardingRules/' + short;
-  if (c.domains.length !== 1 || c.domains[0] !== selected.hostname || c.dnsAuthorizations.length !== 1 || !certMatches(c.dnsAuthorizations[0]!, 'dnsAuthorizations/' + short)
-    || rule?.id !== expectedRule || String(rule.native) !== f.id || !['443','443-443'].includes(f.portRange)
+  if (rule?.id !== expectedRule || String(rule.native) !== f.id || !['443','443-443'].includes(f.portRange)
     || !f.target.endsWith('/projects/' + project + '/global/targetHttpsProxies/' + short) || !await probe(selected.hostname, path, f.IPAddress)) {
     throw new Error('The managed certificate, retained Google forwarding rule or direct HTTPS health response could not be verified. Keep the current traffic records.');
   }
@@ -119,9 +126,17 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
     || neg.cloudRun.service !== serviceResourceName(context, context.environment.name, selected.service) || neg.cloudRun.tag || neg.cloudRun.urlMask) {
     throw new Error('The Google HTTPS frontend no longer points exclusively to the reviewed Cloud Run service and managed certificate. Preserve its DNS.');
   }
-  records.push({ key: 'traffic', name: selected.hostname, type: 'A', purpose: 'traffic', values: [f.IPAddress], ttl: 300, proxied: false });
-  const publicA = await new PublicDnsClient().query(selected.hostname, 1, AbortSignal.timeout(10_000));
-  const publicV6 = await new PublicDnsClient().query(selected.hostname, 28, AbortSignal.timeout(10_000));
+  records.push({ key: 'traffic', name: trafficHostname, type: 'A', purpose: 'traffic', values: [f.IPAddress], ttl: 300, proxied: false });
+  // During a Worker transfer, its existing owner keeps the public record. This DNS owner stages
+  // the dedicated address on a separate name. The handoff independently checks the public RRset.
+  if (trafficHostname !== selected.hostname) {
+    const traffic = records.filter(record => record.purpose === 'traffic');
+    const publicReady = Boolean(context.environment.platformBindings.directDomain)
+      && (await directAddresses(selected.hostname, traffic, trafficHostname)).length > 0 && await domainHttpsReady(selected.hostname, path);
+    return { ...result, publicReady, fingerprint: fingerprint([...stamp, f.id, f.IPAddress]) };
+  }
+  const publicA = await new PublicDnsClient().queryRecords(selected.hostname, 1, AbortSignal.timeout(10_000));
+  const publicV6 = await new PublicDnsClient().queryRecords(selected.hostname, 28, AbortSignal.timeout(10_000));
   if (publicV6.status !== 'known' || ![0, 3].includes(publicV6.code) || publicV6.answers.length) {
     throw new Error('The dedicated IPv4 Google frontend requires an unambiguous public IPv6 lookup. Preserve any existing AAAA or CNAME traffic.');
   }
@@ -131,19 +146,69 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   return { ...result, publicReady, fingerprint: fingerprint([...stamp, f.id, f.IPAddress]) };
 }
 
-export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePlanParams, context: EngineContext, prior?: FrontendReceipt): Promise<{ observed?: Observation; stage?: ReturnType<typeof persistDnsPlanRun> }> {
+export function loadBalancerOrigin(env: EnvironmentSpec, target: EngineContext['environment']): string | undefined {
+  if (!target.platformBindings.edgeDomain && !target.platformBindings.directDomain) return;
+  const intent = forwardedDirectRoute(env, target);
+  if (intent && 'blocked' in intent) throw new Error(intent.blocked);
+  if (!intent?.review || !intent.loadBalancer) return;
+  return stagedOrigin(intent.review.hostname, intent.review.zone.zoneName);
+}
+
+function stagedOrigin(hostname: string, zoneName: string) {
+  return 'hv-lb-' + fingerprint(hostname).slice(0, 12) + '.' + zoneName;
+}
+
+/** A missing local DNS journal is common after a fresh checkout. Verify the original zone
+ * directly before releasing the global address, even on the computer that created it. */
+export async function verifyFrontendRelease(ctx: CommandContext, params: EnginePlanParams, context: EngineContext, prior: FrontendReceipt, removingDns: boolean) {
+  const local = getDnsBindingSelection(context.environment, owner);
+  const zone = prior.zone ?? local?.zone;
+  if (!zone || local && !isDeepStrictEqual(zone, local.zone)) throw new Error('Restore the original Google frontend DNS zone receipt before retiring it.');
+  const connection = await resolveDnsConnection({ context: ctx, zone, connectionScope: prior.connectionScope ?? local?.connectionScope,
+    scopeHints: [parseGitHubRepoFromRemote(params.project.gitRemoteUrl), prior.hostname, zone.zoneName].filter((s): s is string => Boolean(s)) });
+  if ('blocked' in connection) throw new Error(connection.blocked);
+  const verifiedZone = await connection.observer.observeZone();
+  if (verifiedZone.status !== 'present' || verifiedZone.value.visibility !== 'public') throw new Error('The original public DNS zone could not be verified.');
+  const values = async (host: string, type: 'A' | 'CNAME') => {
+    const rrset = await connection.observer.observeRecordSets(host, type);
+    if (rrset.status === 'unknown') throw new Error('Google frontend DNS records could not be verified.');
+    return rrset.status === 'absent' ? [] : rrset.value.flatMap(record => record.values.map(name));
+  };
+  const staged = stagedOrigin(prior.hostname, zone.zoneName);
+  if ((await values(prior.hostname, 'CNAME')).includes(staged)) throw new Error('The public hostname still points to the staged load balancer address. Restore or release its traffic record before removing the frontend.');
+  if (removingDns) return;
+  if (getDnsOwnedDomain(context.environment, owner)) throw new Error('Finish the reviewed Google frontend DNS retirement before releasing its address.');
+  const short = googleFrontendName(context.environment.id, prior.hostname);
+  const token = await context.adapter.engineAccessToken();
+  const project = context.gcpProjectId;
+  const [auth, address] = await Promise.all([
+    providerGet(new URL('https://certificatemanager.googleapis.com/v1/projects/' + project + '/locations/global/dnsAuthorizations/' + short), token),
+    providerGet(new URL('https://compute.googleapis.com/compute/v1/projects/' + project + '/global/addresses/' + short), token),
+  ]);
+  const proof = auth === undefined ? prior.proofName : name(authSchema.parse(auth).dnsResourceRecord.name);
+  if (!proof && !local && (prior.dnsPublication !== 'unstarted' || address !== undefined)) throw new Error('The original DNS proof could not be identified. Restore the DNS ownership journal to verify its retirement.');
+  if (proof && (!proof.startsWith('_acme-challenge_') || !proof.endsWith('.' + prior.hostname) || (await values(proof, 'CNAME')).length)) {
+    throw new Error('The original certificate verification record must be released through its DNS ownership plan.');
+  }
+  if ((await values(staged, 'A')).length) throw new Error('The staged load balancer address still has a DNS record in its original zone.');
+  if (address !== undefined && (await values(prior.hostname, 'A')).includes(z.object({ address: z.string().refine(value => isIP(value) === 4) }).parse(address).address)) {
+    throw new Error('The original public DNS record still sends traffic to this Google address. Retire its DNS ownership first.');
+  }
+}
+
+export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePlanParams, context: EngineContext, prior?: FrontendReceipt): Promise<{ observed?: FrontendObservation; stage?: ReturnType<typeof persistDnsPlanRun> }> {
   const env = params.spec.environments[params.environmentName]!;
   const selected = env.googleHttpsLoadBalancer;
-  const moved = handoffReviewSchema.safeParse(context.environment.platformBindings.edgeDomain);
-  if (selected && moved.success && selected.hostname === moved.data.hostname) throw new Error('The adopted Worker still owns this hostname. Keep it serving and use the dedicated hostname handoff workflow before changing its DNS owner.');
+  const staged = selected && loadBalancerOrigin(env, context.environment);
   if (selected && prior && (selected.hostname !== prior.hostname || selected.service !== prior.service)) throw new Error('Retire the previously owned Google HTTPS frontend before changing its hostname or service.');
   const domain = getDnsOwnedDomain(context.environment, owner);
   if (domain && selected && domain !== selected.hostname || domain && prior && domain !== prior.hostname) throw new Error('The retained Google HTTPS DNS ownership differs from the current hostname.');
+  if (!selected && prior) await verifyFrontendRelease(ctx, params, context, prior, Boolean(domain));
   if (!selected && !domain) return {};
   if (!selected && !prior) throw new Error('The retained Google HTTPS DNS has no matching original frontend ownership.');
   const engine = await openTofuEngine();
   if ('blocked' in engine) throw new Error(engine.blocked);
-  const observed = selected ? await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine) : undefined;
+  const observed = selected ? await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine, undefined, staged) : undefined;
   if (observed?.phase === 'authorize') {
     if (domain) throw new Error('The previous certificate authorization disappeared while DNS was still held. Preserve existing traffic.');
     return { observed };
@@ -152,16 +217,22 @@ export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePl
     domain: selected?.hostname ?? domain!, environmentSpec: selected ? { ...env, domain: selected.hostname, dns: selected.dns } : env,
     records: observed?.records ?? [], remove: !selected, ...(selected && { retainExistingTypes: ['A'] }) });
   if (prepared.blocked) throw new Error(prepared.blocked.join(' '));
-  if (prepared.ready && selected && observed && observed.records.length === 1) {
+  if (prepared.ready && selected && observed) await verifyFrontendPrerequisites(selected, observed, staged);
+  return { observed, ...(!prepared.ready && { stage: persistDnsPlanRun(ctx, { ...params, environment: context.environment, prepared,
+    source: { kind: sourceKind, domain: selected?.hostname ?? domain, fingerprint: observed?.fingerprint, remove: !selected } }) }) };
+}
+
+export async function verifyFrontendPrerequisites(selected: Desired, observed: FrontendObservation, staged?: string) {
+  if (observed.records.length === 1) {
     const proof = observed.records[0]!;
-    const lookup = await new PublicDnsClient().query(proof.name, 5, AbortSignal.timeout(10_000));
+    const lookup = await new PublicDnsClient().queryRecords(proof.name, 5, AbortSignal.timeout(10_000));
     const row = lookup.status === 'known' && lookup.code === 0 && lookup.answers.length === 1 && lookup.answers[0];
     if (!row || row.type !== 5 || name(row.name) !== proof.name || name(row.data) !== proof.values[0]) throw new Error('Wait for public DNS to resolve Google’s certificate authorization before reviewing the dedicated HTTPS frontend.');
     const caa = await inspectDomainSecurity(selected.hostname);
     if (certificateIssuerProblem(caa?.caa, 'pki.goog')) throw new Error('Google Trust Services (pki.goog) must be allowed by the effective public CAA policy before preparing this certificate.');
   }
-  if (selected && prepared.ready && observed?.phase === 'serve' && !observed.records.some(r => r.purpose === 'traffic')) {
-    const lookups = await Promise.all(([1, 5, 28] as const).map(type => new PublicDnsClient().query(selected.hostname, type, AbortSignal.timeout(10_000))));
+  if (!staged && observed.phase === 'serve' && !observed.records.some(r => r.purpose === 'traffic')) {
+    const lookups = await Promise.all(([1, 5, 28] as const).map(type => new PublicDnsClient().queryRecords(selected.hostname, type, AbortSignal.timeout(10_000))));
     const [a, cname, aaaa] = lookups;
     if (lookups.some(r => r.status !== 'known' || ![0, 3].includes(r.code)) || !a || a.status !== 'known'
       || cname?.status !== 'known' || cname.answers.length || aaaa?.status !== 'known' || aaaa.answers.length
@@ -169,8 +240,6 @@ export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePl
       throw new Error('Before provisioning a paid listener, confirm a vacant public hostname or explicitly adopt its current IPv4 record. Existing CNAME and IPv6 routes stay in service.');
     }
   }
-  return { observed, ...(!prepared.ready && { stage: persistDnsPlanRun(ctx, { ...params, environment: context.environment, prepared,
-    source: { kind: sourceKind, domain: selected?.hostname ?? domain, fingerprint: observed?.fingerprint, remove: !selected } }) }) };
 }
 
 export async function checkGoogleHttpsDns(ctx: CommandContext, params: EnginePlanParams, descriptor: DnsPlanDescriptor, source: Record<string, unknown>) {
@@ -181,14 +250,25 @@ export async function checkGoogleHttpsDns(ctx: CommandContext, params: EnginePla
   const selected = env.googleHttpsLoadBalancer;
   if (descriptor.owner !== owner || descriptor.domain !== source.domain || source.remove !== !selected) throw new Error('The reviewed Google frontend DNS intent changed.');
   if (!selected) {
+    const prior = (context.environment.platformBindings.engine as { httpsFrontend?: FrontendReceipt } | undefined)?.httpsFrontend;
+    if (!prior || prior.hostname !== descriptor.domain) throw new Error('The original frontend receipt must match the reviewed DNS retirement.');
+    await verifyFrontendRelease(ctx, params, context, prior, true);
     if (getDnsOwnedDomain(context.environment, owner) !== descriptor.domain) throw new Error('The retired frontend DNS is no longer owned by this environment.');
     return;
   }
   if (selected.hostname !== descriptor.domain || !isDeepStrictEqual(dnsZoneIdentity(selected.dns), descriptor.zone)) throw new Error('The selected Google hostname or DNS zone changed.');
   const engine = await openTofuEngine();
   if ('blocked' in engine) throw new Error(engine.blocked);
-  const observation = await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine);
+  const observation = await observeGoogleHttps(context, selected, env.services[selected.service]!.healthCheckPath ?? '/', engine, undefined, loadBalancerOrigin(env, context.environment));
   if (observation.fingerprint !== source.fingerprint) throw new Error('Google’s certificate authorization or public route changed after review.');
+  const proofName = observation.records.find(record => record.purpose === 'verification')?.name;
+  const current = ctx.repos.environments.findById(context.environment.id);
+  const binding = current?.platformBindings.engine as { httpsFrontend?: FrontendReceipt } | undefined;
+  if (!current || !proofName || binding?.httpsFrontend?.hostname !== selected.hostname) throw new Error('The original Google authorization receipt must match this DNS change.');
+  // Journal the proof name before the first provider write, including a write whose acknowledgement is lost.
+  if ((binding.httpsFrontend.proofName !== proofName || binding.httpsFrontend.dnsPublication !== 'attempted')
+    && !ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: { ...binding,
+      httpsFrontend: { ...binding.httpsFrontend, proofName, dnsPublication: 'attempted' } } })) throw new Error('The Google DNS publication receipt changed. Review a fresh plan.');
 }
 
 /** A lost delete acknowledgement or already-absent native graph can finish only after all component reads agree. */

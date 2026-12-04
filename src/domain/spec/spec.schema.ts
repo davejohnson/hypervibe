@@ -4,6 +4,7 @@ import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
 import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
@@ -2523,8 +2524,11 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       const { hostname, service, dns } = environment.googleHttpsLoadBalancer;
       const web = environment.services[service];
       const conflict = Object.entries(spec.environments).some(([name, other]) =>
-        other.domain?.toLowerCase().replace(/\.$/, '') === hostname || other.domains?.some(alias => alias.domain === hostname)
-        || name !== environmentName && (other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname));
+        (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)
+          || other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname))
+        || (name === environmentName && other.domains?.some(alias => alias.domain === hostname
+          && (alias.service !== service || !isDeepStrictEqual(alias.dns, dns))))
+        || (name === environmentName && other.domain === hostname));
       if (environment.hosting.provider !== 'cloudrun' || !web || web.public === false || web.workloadKind !== 'web'
         || !dnsHostnameBelongsToZone(hostname, dns.zone.name) || dns.policy?.proxy === 'on' || conflict
         || dns.policy?.tls === 'disabled' || dns.policy?.exposure === 'private' || environment.domainProxy

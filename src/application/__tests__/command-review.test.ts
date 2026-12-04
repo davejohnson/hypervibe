@@ -7,6 +7,13 @@ const pending = { digest: 'ab'.repeat(32) };
 const approved = { ...pending, approvedAt: '2026-01-01T00:00:00Z' };
 
 describe('where a saved plan can be approved', () => {
+  it('resumes the browser-approved HTTPS setup using the saved identity', () => {
+    const id = 'setup-' + planId;
+    const guidance = approvalGuidance('hv_connections', id, { planId: id }, { action: 'prepare', provider: 'cloudrun', frontendAccess: 'lifecycle' }, pending)!;
+    expect(guidance.hint).toContain(id);
+    expect(guidance.hint).not.toContain('adminAuth');
+  });
+
   it('offers chat and the review page for an ordinary plan, with the exact chat call', () => {
     const guidance = approvalGuidance('hv_plan', planId, { planId, confirmActions: ['database:postgres', 'service:old'] }, {}, pending)!;
     expect(guidance.agentInstruction.action).toBe('continue');

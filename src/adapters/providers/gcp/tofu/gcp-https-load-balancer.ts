@@ -7,7 +7,7 @@ export function googleFrontendName(environmentId: string, hostname: string): str
 
 /** The frontend is independent of serving DNS. DNS authorization permits certificate issuance while the previous route serves. */
 export function addGoogleHttpsLoadBalancer(configuration: EngineConfiguration, environmentId: string, project: string,
-  region: string, hostname: string, serviceKey?: string, phase: 'authorize' | 'certificate' | 'serve' = 'serve') {
+  region: string, hostname: string, serviceKey?: string, phase: 'authorize' | 'certificate' | 'serve' = 'authorize') {
   const name = googleFrontendName(environmentId, hostname);
   const reference = (type: string, field = 'id') => '${' + type + '.https.' + field + '}';
   const resource: Record<string, { https: object }> = {};

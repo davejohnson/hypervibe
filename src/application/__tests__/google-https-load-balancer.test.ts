@@ -7,19 +7,38 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { buildEngineInput } from '../infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { gcpCostReview } from '../environment-costs.js';
+import { googleRoutingBudgetProblem } from '../../domain/spec/google-routing.js';
 
 const hostname = 'app.example.com';
 function spec(budget?: number) {
   return projectSpecSchema.safeParse({ version: 1, project: 'sample', googleRoutingBudgetUsd: budget, environments: { staging: { hosting: { provider: 'cloudrun', region: 'us-central1' },
     services: { web: {} }, ...(budget !== undefined && { googleHttpsLoadBalancer: { hostname, service: 'web', dns: { provider: 'cloudflare', zone: { id: 'zone', accountId: 'account', name: 'example.com' } } } }) } } });
 }
-it('requires an explicit routing budget sufficient for an independent Google frontend before saving its intent', () => {
+it('honors a configured routing budget when opting into a Google frontend', () => {
+  const selected = spec(30);
+  if (!selected.success) throw new Error('invalid frontend fixture');
+  delete selected.data.googleRoutingBudgetUsd;
+  expect(projectSpecSchema.safeParse(selected.data).success).toBe(true);
   expect(spec(18.40).success).toBe(false);
   expect(spec(18.60).success).toBe(true);
+  expect(googleRoutingBudgetProblem({ ...selected.data, googleRoutingBudgetUsd: 20 }, ['retiring'])).toContain('$37.20');
+  expect(googleRoutingBudgetProblem({ ...selected.data, googleRoutingBudgetUsd: 20 }, ['staging'])).toBeUndefined();
   const result = spec(5);
   expect(result.success).toBe(false);
   if (!result.success) expect(result.error.issues.map(issue => issue.message).join(' ')).toContain('$18.25');
 });
+it('allows a pending native hostname and a replacement load balancer for the same service and DNS zone', () => {
+  const existing = spec(30);
+  expect(existing.success).toBe(true);
+  if (!existing.success) return;
+  const env = existing.data.environments.staging!;
+  const route = env.googleHttpsLoadBalancer!;
+  env.domains = [{ domain: hostname, service: route.service, dns: route.dns }];
+  expect(projectSpecSchema.safeParse(existing.data).success).toBe(true);
+  env.domains[0]!.service = 'unrelated';
+  expect(projectSpecSchema.safeParse(existing.data).success).toBe(false);
+});
+
 it('generates a billable approved HTTPS frontend only when explicitly selected and prices it in the shared plan review', () => {
   for (const budget of [undefined, 30]) {
     const result = spec(budget);
@@ -27,7 +46,9 @@ it('generates a billable approved HTTPS frontend only when explicitly selected a
     if (!result.success) return;
     const context = { resourceNameFor: (name: string) => name, gcpProjectId: 'demo-project', region: 'us-central1', runtimeServiceAccountEmail: 'app@demo-project.iam.gserviceaccount.com' };
     const input = buildEngineInput(result.data, 'staging', context);
-    const config = buildCloudRunConfiguration({ ...input, environmentId: 'ENV1' });
+    const desired = result.data.environments.staging!.googleHttpsLoadBalancer;
+    const config = buildCloudRunConfiguration({ ...input, environmentId: 'ENV1',
+      ...(desired && { httpsLoadBalancer: { hostname: desired.hostname, service: desired.service, phase: 'serve' as const } }) });
     const frontend = Object.entries(config.resources).filter(([address]) => address.startsWith('google_compute_global_forwarding_rule.'));
     expect(frontend).toHaveLength(budget === undefined ? 0 : 1);
     if (budget === undefined) continue;
@@ -71,7 +92,7 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     if (url.hostname === 'dns.google') {
       const type = Number(url.searchParams.get('type'));
       return json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ type, name: hostname }], Answer: type === 1 || fixture.ipv6
-        ? [{ type, name: hostname, data: type === 1 ? '192.0.2.1' : '2001:db8::1' }] : [] });
+        ? [{ type, name: hostname, data: type === 1 ? '192.0.2.1' : '2001:db8::1' }, { type: 46, name: hostname, data: 'RRSIG fixture' }] : [] });
     }
     if (url.hostname === hostname && url.pathname === '/health') return new Response('healthy');
     throw new Error('Unexpected test endpoint ' + url.pathname);
@@ -95,6 +116,15 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     fixture.backend = 'web-staging';
     fixture.ipv6 = true;
     await expect(observe()).rejects.toThrow(/IPv6/);
+    const stagedHost = 'hv-lb-origin.example.com';
+    const staged = await observeGoogleHttps(ctx, desired, '/health', engine, probe, stagedHost);
+    expect(staged.publicReady).toBe(false);
+    expect(staged.records.filter(record => record.purpose === 'traffic')).toEqual([
+      expect.objectContaining({ name: stagedHost, type: 'A', values: ['192.0.2.1'] }),
+    ]);
+    ctx.environment.platformBindings.directDomain = { hostname };
+    fixture.ipv6 = false;
+    expect(await observeGoogleHttps(ctx, desired, '/health', engine, probe, stagedHost)).toMatchObject({ publicReady: true });
     state.values.root_module.resources[0]!.values.id = 'foreign-authorization';
     await expect(observe()).rejects.toThrow(/DNS proof differ/);
   } finally { vi.unstubAllGlobals(); }

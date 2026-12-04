@@ -7,10 +7,11 @@ const longestMonthUsd = 744 * hourlyUsd;
 export function googleRoutingBudgetProblem(spec: {
   googleRoutingBudgetUsd?: number;
   environments: Record<string, { googleHttpsLoadBalancer?: unknown }>;
-}): string | undefined {
-  const count = Object.values(spec.environments).filter(env => env.googleHttpsLoadBalancer).length;
+}, retainedEnvironments: readonly string[] = []): string | undefined {
+  const declared = Object.keys(spec.environments).filter(key => spec.environments[key]!.googleHttpsLoadBalancer);
+  const count = new Set([...declared, ...retainedEnvironments]).size;
   const modeled = count * googleForwardingMonthlyUsd;
-  if (count && (spec.googleRoutingBudgetUsd === undefined || spec.googleRoutingBudgetUsd < count * longestMonthUsd)) {
-    return `The selected Google HTTPS frontend(s) need a routing budget of at least $${modeled.toFixed(2)} per 730-hour month, rising to $${(count * longestMonthUsd).toFixed(2)} for 31 days before traffic charges. The app's googleRoutingBudgetUsd is ${spec.googleRoutingBudgetUsd === undefined ? 'unset' : '$' + spec.googleRoutingBudgetUsd}. Keep the existing route or remove googleHttpsLoadBalancer.`;
+  if (count && spec.googleRoutingBudgetUsd !== undefined && spec.googleRoutingBudgetUsd < count * longestMonthUsd) {
+    return `The selected Google HTTPS frontend(s) need a routing budget of at least $${modeled.toFixed(2)} per 730-hour month, rising to $${(count * longestMonthUsd).toFixed(2)} for 31 days before traffic charges. The app's googleRoutingBudgetUsd is $${spec.googleRoutingBudgetUsd}. Keep the existing route or remove googleHttpsLoadBalancer.`;
   }
 }

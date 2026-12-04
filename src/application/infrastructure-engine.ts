@@ -6,7 +6,7 @@ import { hostMoveJobsIdle, hostedWorkloadConnection, type HostMoveConnection } f
 import { withProductionCheckout } from './production-checkout.js';
 import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
 import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
-import { planGoogleHttpsRoute, googleHttpsAbsent, type FrontendReceipt } from './google-https-route.js';
+import { planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
@@ -432,6 +432,13 @@ export function gcpStorageSettings(storage: { versioning?: boolean; browserUploa
   };
 }
 
+function frontendBudgetProblem(ctx: CommandContext, project: Project, spec: ProjectSpec) {
+  if (spec.googleRoutingBudgetUsd === undefined) return;
+  const held = ctx.repos.environments.findByProjectId(project.id)
+    .filter(env => (env.platformBindings.engine as EngineBinding | undefined)?.httpsFrontend).map(env => env.name);
+  return googleRoutingBudgetProblem(spec, held);
+}
+
 export function buildEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'runtimeServiceAccountEmail'> & {
   resourceNameFor: (service: string) => string;
   databaseWired?: boolean;
@@ -504,7 +511,6 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
   const primaryName = gcpReleaseServiceName(environmentSpec);
   const primary = services.find(service => service.logicalName === primaryName);
   return {
-    ...(environmentSpec.googleHttpsLoadBalancer && { httpsLoadBalancer: environmentSpec.googleHttpsLoadBalancer }),
     ...(environmentSpec.billingExport ? { labelForBillingExport: true as const } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning,
       budgetDisplayName: `Hypervibe ${spec.project} / ${environmentName}`.slice(0, 60).replace(/[$%]\{/g, '(') } : {}),
@@ -1247,7 +1253,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const environmentSpec = spec.environments[environmentName];
   const problems = engineEnvironmentProblems(spec, environmentName);
   if (problems.length) return { blocked: problems };
-  const budget = googleRoutingBudgetProblem(spec);
+  const budget = environmentSpec?.googleHttpsLoadBalancer && frontendBudgetProblem(ctx, project, spec);
   if (budget) return { blocked: [budget] };
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
@@ -2052,6 +2058,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(options.teardown ? { teardown: true, teardownResourceIds: plannedTeardownIds } : {}),
     ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
     ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
+    ...(googleHttps.observed && { frontend: { phase: googleHttps.observed.phase, fingerprint: googleHttps.observed.fingerprint } }),
     ...(scopeWorkloads ? { scopeWorkloads } : {}),
     ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
     ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
@@ -2237,6 +2244,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
     teardown?: boolean; teardownResourceIds?: string[]; retiredHostSource?: { sourcePlan: string; host: HostReceipt['identity'] }; hostedSourceChange?: HostedSourceChange; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
+    frontend?: Pick<FrontendObservation, 'phase' | 'fingerprint'>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
     sharedDatabase?: unknown;
@@ -2451,6 +2459,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           || !await googleHttpsAbsent({ ...context, environment: current }, saved.httpsFrontend.hostname, engine)) {
           return { success: false, status: 'blocked', message: 'The original DNS, Google resources and private engine state must confirm complete retirement.' };
         }
+        await verifyFrontendRelease(ctx, { ...params, environmentName }, { ...context, environment: current }, saved.httpsFrontend, false);
         const { httpsFrontend: _removed, ...rest } = saved;
         if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: rest })) return { success: false, status: 'blocked', message: 'The retained Google frontend changed during verification.' };
         return { success: true, message: 'Google confirmed the HTTPS frontend has been removed.' };
@@ -2693,9 +2702,24 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         const hostname = desired?.hostname ?? saved.httpsFrontend?.hostname;
         if (!hostname || frontendMembers.some(member => member.id !== 'google-https:' + hostname || member.requiresConfirm !== true
           || (member.type === 'destroy') === Boolean(desired))) return stop('The saved Google HTTPS frontend and current intent differ.');
-        const budget = googleRoutingBudgetProblem(params.spec);
-        if (budget) return stop(budget);
-        if (desired) ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: { hostname, service: desired.service } } });
+        const preparation = ctx.repos.projects.findById(params.project.id) ?? params.project;
+        if (!isCloudPreparedForHttps(preparation, envSpec.hosting.gcpProjectId)) return stop('The Google frontend permissions changed. Review its project access again.');
+        const currentContext = { ...context, environment: current };
+        if (desired) {
+          const budget = frontendBudgetProblem(ctx, params.project, params.spec);
+          if (budget) return stop(budget);
+          const staged = loadBalancerOrigin(envSpec, current);
+          const observation = await observeGoogleHttps(currentContext, desired, envSpec.services[desired.service]!.healthCheckPath ?? '/', engine, undefined, staged);
+          if (reviewed.frontend?.phase !== observation.phase || reviewed.frontend.fingerprint !== observation.fingerprint) return stop('The Google certificate or listener changed after review. Prepare a fresh plan.');
+          await verifyFrontendPrerequisites(desired, observation, staged);
+          const proofName = observation.records.find(r => r.purpose === 'verification')?.name ?? saved.httpsFrontend?.proofName;
+          ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: {
+            hostname, service: desired.service, zone: dnsZoneIdentity(desired.dns), connectionScope: desired.dns.connectionScope, proofName,
+            dnsPublication: saved.httpsFrontend?.dnsPublication ?? (observation.phase === 'authorize' && !proofName ? 'unstarted' : 'attempted'),
+          } } });
+        } else if (saved.httpsFrontend) {
+          await verifyFrontendRelease(ctx, { ...params, environmentName }, currentContext, saved.httpsFrontend, false);
+        }
       }
       const attemptingDomains = members.filter(member => member.id.startsWith('domain:') && member.type !== 'destroy').map(member => member.resource.name);
       if (attemptingDomains.length) {
