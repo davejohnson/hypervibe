@@ -1,4 +1,4 @@
-import { DATABASE_MOVE_FACTS, DATABASE_MOVE_PRIVILEGES } from './database-move-copy.js';
+import { DATABASE_MOVE_FACTS, DATABASE_MOVE_PRIVILEGES, POSTGRES_RESTORE_PROLOGUE } from './database-move-copy.js';
 import { POSTGRES_TRANSFER_MANIFEST_SQL, type TransferJob } from './migration-transfer-gcp.js';
 import { POSTGRES_DATABASE_IDENTITY_SQL, parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
 
@@ -45,15 +45,7 @@ HV_INVENTORY
 
 inventory src "$work/source" && [ -s "$work/source" ] || result inventory
 PGOPTIONS="-c default_transaction_read_only=on" "$CLIENT_BIN/pg_dump" --format=custom --quote-all-identifiers -f "$work/archive" "$SOURCE_DATABASE_URL" 2>/dev/null || result dump
-# Older servers lack PostgreSQL 17's transaction_timeout. Omit only the generated
-# session default before set_config. Preserve application SQL and COPY data verbatim.
-filter_prologue() { awk -v target="$TARGET_MAJOR" '
-  BEGIN { header=1 }
-  header && /^SELECT pg_catalog[.]set_config[(]/ { header=0 }
-  header && target+0<17 && $0=="SET transaction_timeout = 0;" { next }
-  { print }
-  END { if (header) exit 1 }
-'; }
+${POSTGRES_RESTORE_PROLOGUE}
 "$CLIENT_BIN/pg_restore" --no-owner --no-privileges -f - "$work/archive" 2>/dev/null | filter_prologue | dst --single-transaction -f - >/dev/null || result restore
 inventory dst "$work/target" && inventory src "$work/after" || result inventory
 cmp -s "$work/source" "$work/after" || result changed
