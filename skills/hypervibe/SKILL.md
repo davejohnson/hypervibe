@@ -236,6 +236,8 @@ govern ongoing backups. Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
+For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. If the Google environment declares a replacement disposable inbox, use `hv_plan scope="test-inbound-email"` there. Switch the actual test consumers and verify that a message sent through each changed workflow reaches the Google app. Other senders may still use the old mailbox. Keep its receiver available until its route has moved or been deliberately retired through a separately supported operation. Hypervibe's test inbox plan creates a new route and MX only. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
+
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
 the pause and the final copy, finishes the target release, then forwards traffic.
