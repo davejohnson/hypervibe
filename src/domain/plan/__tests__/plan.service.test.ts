@@ -1,4 +1,3 @@
-import { diffEnvironment } from '../diff.engine.js';
 import type { IProviderLifecycleAdapter } from '../../ports/provider.port.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../registry/provider.registry.js';
@@ -1765,7 +1764,9 @@ describe('PlanService.plan', () => {
     const service = new PlanService();
     const result = await service.observeEnvironment(project, environment, spec);
     expect(result.observed?.databaseTeardownVolume).toEqual({ volumeId: 'disk', state });
-    const plan = diffEnvironment({ spec, envName: 'staging', observed: result.observed, local: service.buildLocalSnapshot(project, environment) });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: spec } });
+    const plan = await service.plan(project, 'staging');
+    if ('error' in plan) throw new Error(plan.error);
     const action = plan.actions.find(action => action.id === 'database:railway:destroy');
     expect(action?.verified).toBe(state === 'absent');
     expect(action?.metadata).toMatchObject(state === 'absent' ? { verifyAbsentVolumeId: 'disk' } : { blockedReason: 'database_volume_deletion_unverified' });

@@ -8534,6 +8534,7 @@ providerRegistry.register({
         databaseInitializationTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
         serviceVolumes: { workloadKinds: ['web'], retention: 'retain-only' } },
       databaseEngines: ['postgres'],
+      databaseTeardownVolume: true,
       databaseConnectivity: nativeDatabaseConnectivity.railway,
       dailyBackups: { database: true, volume: true },
       databaseResilience: { checkpoints: true },

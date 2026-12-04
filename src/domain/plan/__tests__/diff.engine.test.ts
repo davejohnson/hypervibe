@@ -945,21 +945,24 @@ describe('diffEnvironment — provider switches', () => {
 
   it('destroys a retained previous database before the current database when both are removed', () => {
     const previousBindings = {
-      provider: 'cloudsql',
-      instanceId: 'cloudsql-legacy-1',
+      provider: 'fixture-retired-db',
+      instanceId: 'retired-db-1',
+      volumeId: 'retired-disk',
       providerScope: { projectId: 'gcp-project', region: 'us-west1' },
     };
     const currentBindings = {
       provider: 'fixture-current-db',
       instanceId: 'fixture-current-db-current-1',
       resourceKind: 'postgres',
+      volumeId: 'current-disk',
       providerScope: { organizationId: 'fixture-current-db-org', projectRef: 'fixture-current-db-project' },
-      previousProvider: 'cloudsql',
-      previousExternalId: 'cloudsql-legacy-1',
+      previousProvider: 'fixture-retired-db',
+      previousExternalId: 'retired-db-1',
       previousBindings,
     };
     const result = diffEnvironment({
       spec: spec({ database: undefined }),
+      databaseTeardownVolumeProvider: name => name === 'fixture-retired-db' ? 'Retired provider' : undefined,
       envName: 'production',
       observed: observed({
         databases: [{
@@ -980,7 +983,7 @@ describe('diffEnvironment — provider switches', () => {
       }),
     });
 
-    const previousDestroy = result.actions.find((action) => action.id === 'database:cloudsql:destroy')!;
+    const previousDestroy = result.actions.find((action) => action.id === 'database:fixture-retired-db:destroy')!;
     const currentDestroy = result.actions.find((action) => action.id === 'database:fixture-current-db:destroy')!;
     expect(previousDestroy).toMatchObject({
       type: 'destroy',
@@ -988,9 +991,10 @@ describe('diffEnvironment — provider switches', () => {
       dataBearing: true,
       requiresConfirm: true,
       metadata: {
-        externalId: 'cloudsql-legacy-1',
+        externalId: 'retired-db-1',
         providerScope: { projectId: 'gcp-project', region: 'us-west1' },
         bindingsFingerprint: bindingIdentityFingerprint(previousBindings),
+        reviewedVolumeId: 'retired-disk',
       },
     });
     expect(currentDestroy.dependsOn).toContain(previousDestroy.id);
@@ -1001,11 +1005,12 @@ describe('diffEnvironment — provider switches', () => {
         provider: 'fixture-current-db',
         instanceId: 'fixture-current-db-current-1',
         resourceKind: 'postgres',
+        volumeId: 'current-disk',
         providerScope: { organizationId: 'fixture-current-db-org', projectRef: 'fixture-current-db-project' },
       }),
     });
     expect(confirmGatedActionIds(result.actions)).toEqual([
-      'database:cloudsql:destroy',
+      'database:fixture-retired-db:destroy',
       'database:fixture-current-db:destroy',
     ]);
   });
@@ -1031,6 +1036,7 @@ describe('diffEnvironment — provider switches', () => {
     const result = diffEnvironment({
       spec: spec({ database: undefined }), envName: 'production',
       observed: observed({ databases: [] }), local: local({ components: [component] }),
+      databaseTeardownVolumeProvider: provider => provider === 'railway' ? 'Railway' : undefined,
     });
     const action = result.actions.find(action => action.id === 'database:railway:destroy');
     expect(action?.reason).toMatch(/service.*absent/i);

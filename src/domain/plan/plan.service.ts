@@ -32,7 +32,7 @@ import { planBackupPolicy } from '../services/backup-policy-plan.service.js';
 import { observeBackupHealth } from '../services/backup-health.service.js';
 import { assessBackupReadiness, backupEvidenceSummary, type BackupReadiness } from '../services/backup-readiness.js';
 import { resolveBackupStrategy, withBackupStorageDefaults } from '../services/backup-strategy.service.js';
-import { providerRegistry } from '../registry/provider.registry.js';
+import { databaseTeardownVolumeProvider, providerRegistry } from '../registry/provider.registry.js';
 import { firstProviderSpecValidationFailure } from '../services/provider-spec-validation.js';
 import { SpecStore, type SpecResult } from '../spec/spec.store.js';
 import { domainHandoffBlocker } from '../services/domain-handoff-guard.js';
@@ -563,7 +563,7 @@ export class PlanService {
 
       // The hosting inventory can prove a database service is gone while its disk
       // still exists. Both hv_status and hv_plan use this exact read-only check.
-      if (!environmentSpec.database && localDatabaseProvider === 'railway' && localDatabase
+      if (!environmentSpec.database && localDatabaseProvider && databaseTeardownVolumeProvider(localDatabaseProvider) && localDatabase
         && typeof localDatabase.bindings.volumeId === 'string' && localDatabase.bindings.volumeId
         && observed.completeness.databases === 'complete'
         && !observed.databases.some(db => db.externalId === localDatabaseExternalId)) {
@@ -2432,6 +2432,7 @@ export class PlanService {
       observed,
       local,
       providerBehavior: hostingMetadata?.orchestration?.diff,
+      databaseTeardownVolumeProvider,
       previousHostingTeardownBoundary,
       hostingServiceDeleteScope: hostingMetadata?.lifecycle?.hosting?.teardownBoundary === 'environment'
         ? 'environment'

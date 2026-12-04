@@ -66,11 +66,11 @@ function serviceDeleteMetadata(input: {
   };
 }
 
-function databaseDestroyBindingMetadata(provider: string | undefined, bindings: Record<string, unknown> | null | undefined) {
+function databaseDestroyBindingMetadata(volumeProvider: string | undefined, bindings: Record<string, unknown> | null | undefined) {
   const volumeId = bindings?.volumeId;
   return {
     bindingsFingerprint: bindingIdentityFingerprint(bindings),
-    ...(provider === 'railway' && typeof volumeId === 'string' && volumeId.trim() ? { reviewedVolumeId: volumeId } : {}),
+    ...(volumeProvider && typeof volumeId === 'string' && volumeId.trim() ? { reviewedVolumeId: volumeId } : {}),
   };
 }
 
@@ -213,6 +213,8 @@ export function diffEnvironment(input: {
     workloadKindObservation?: 'exact' | 'cron-only';
     presenceOnlyManagedEnvVar?: (params: { key: string; value: string }) => boolean;
   };
+  /** Looks up disk review behavior by the current or retained database provider. */
+  databaseTeardownVolumeProvider?: (provider: string) => string | undefined;
   /** Provider-declared ownership boundary for the retained, abandoned host. */
   previousHostingTeardownBoundary?: 'services' | 'environment' | 'project';
   /** Provider-declared context required to delete one bound service. */
@@ -880,6 +882,8 @@ export function diffEnvironment(input: {
   const previousDbProvider = localDb
     ? String(localDbBindings?.previousProvider ?? '') || undefined
     : undefined;
+  const localVolumeProvider = localDbProvider && input.databaseTeardownVolumeProvider?.(localDbProvider);
+  const previousVolumeProvider = previousDbProvider && input.databaseTeardownVolumeProvider?.(previousDbProvider);
   const previousDbBindings = localDbBindings?.previousBindings
     && typeof localDbBindings.previousBindings === 'object'
     && !Array.isArray(localDbBindings.previousBindings)
@@ -1069,7 +1073,7 @@ export function diffEnvironment(input: {
         metadata: {
           externalId: localDbExternalId,
           providerScope: localDbDestroyScope,
-          ...databaseDestroyBindingMetadata(localDbProvider, localDbBindings),
+          ...databaseDestroyBindingMetadata(localVolumeProvider, localDbBindings),
           incompleteProvision: true,
         },
       });
@@ -1306,7 +1310,7 @@ export function diffEnvironment(input: {
             metadata: {
               externalId: previousDbExternalId,
               providerScope: previousDbDestroyScope,
-              ...databaseDestroyBindingMetadata(previousDbProvider, previousDbBindings),
+              ...databaseDestroyBindingMetadata(previousVolumeProvider, previousDbBindings),
             },
           });
         } else {
@@ -1419,7 +1423,7 @@ export function diffEnvironment(input: {
             metadata: {
               externalId: previousDbExternalId,
               providerScope: previousDbDestroyScope,
-              ...databaseDestroyBindingMetadata(previousDbProvider, previousDbBindings),
+              ...databaseDestroyBindingMetadata(previousVolumeProvider, previousDbBindings),
             },
           });
         } else {
@@ -1442,14 +1446,14 @@ export function diffEnvironment(input: {
         delete currentBindingsForDestroy.previousBindings;
       }
 
-      const disk = !observedDb && destroyDbProvider === 'railway' ? observed?.databaseTeardownVolume : undefined;
+      const disk = !observedDb && localVolumeProvider ? observed?.databaseTeardownVolume : undefined;
       const diskBlocked = disk && disk.state !== 'absent' && disk.state !== 'present';
       let destroyReason = observedDb
         ? 'Database removed from spec. Data will be lost — confirm to destroy.'
         : 'Database removed from spec and its exact bound provider identity is already absent. Confirm the idempotent teardown to clear the durable local binding.';
-      if (!observedDb && destroyDbProvider === 'railway') {
+      if (!observedDb && localVolumeProvider) {
         const volumeId = currentBindingsForDestroy.volumeId;
-        const serviceStatus = dbVerified ? 'The Railway database service is already absent.' : 'The Railway database service has not been verified.';
+        const serviceStatus = dbVerified ? `The ${localVolumeProvider} database service is already absent.` : `The ${localVolumeProvider} database service has not been verified.`;
         if (typeof volumeId === 'string' && volumeId.trim()) {
           destroyReason = `${serviceStatus} Confirmation authorizes Hypervibe to verify and permanently delete disk ${volumeId} if it still exists.`;
         } else if (currentBindingsForDestroy.volumeTarget !== undefined || currentBindingsForDestroy.retainedCleanup === true || volumeId !== undefined) {
@@ -1462,13 +1466,13 @@ export function diffEnvironment(input: {
       if (disk) {
         switch (disk.state) {
           case 'absent':
-            destroyReason = `Railway confirms the database service and disk ${disk.volumeId} are gone. Confirm to recheck and clear the local record.`;
+            destroyReason = `${localVolumeProvider} confirms the database service and disk ${disk.volumeId} are gone. Confirm to recheck and clear the local record.`;
             break;
           case 'definition-only':
-            destroyReason = `Railway still lists disk ${disk.volumeId} without an active attachment. ${disk.detail ?? 'The project disk has no deletion status.'} Use hv_status to recheck.`;
+            destroyReason = `${localVolumeProvider} still lists disk ${disk.volumeId} without an active attachment. ${disk.detail ?? 'The project disk has no deletion status.'} Use hv_status to recheck.`;
             break;
           case 'pending':
-            destroyReason = `Railway reports the instance of disk ${disk.volumeId} is pending deletion. Use hv_status to recheck until the project no longer lists the disk.`;
+            destroyReason = `${localVolumeProvider} reports the instance of disk ${disk.volumeId} is pending deletion. Use hv_status to recheck until the project no longer lists the disk.`;
             break;
           case 'unknown':
             destroyReason = `Hypervibe could not verify disk ${disk.volumeId} and its database service. The cleanup record is preserved. Use hv_status to recheck.`;
@@ -1490,7 +1494,7 @@ export function diffEnvironment(input: {
           providerScope: localDbDestroyScope,
           ...(diskBlocked || disk?.state === 'absent'
             ? { bindingsFingerprint: bindingIdentityFingerprint(currentBindingsForDestroy) }
-            : databaseDestroyBindingMetadata(destroyDbProvider, currentBindingsForDestroy)),
+            : databaseDestroyBindingMetadata(localVolumeProvider, currentBindingsForDestroy)),
         },
         dependsOn: [
           ...(retainedPreviousDestroyId ? [retainedPreviousDestroyId] : []),

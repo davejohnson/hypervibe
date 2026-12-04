@@ -135,7 +135,7 @@ import type {
   HostingServiceDeleteScope,
   IProviderAdapter,
 } from '../domain/ports/provider.port.js';
-import { providerRegistry } from '../domain/registry/provider.registry.js';
+import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
 import { runEnvironmentTask } from '../domain/services/environment-task.service.js';
 import {
   buildDatabaseAliasEnvVars,
@@ -4039,10 +4039,11 @@ async function destroyDatabase(
     return { success: false, message: 'Database adapter unavailable', error: adapterResult.error };
   }
 
+  const volumeProvider = databaseTeardownVolumeProvider(action.resource.provider);
   const verifyAbsentVolumeId = actionMetadata?.verifyAbsentVolumeId;
   if (verifyAbsentVolumeId !== undefined) {
     const observer = adapterResult.adapter;
-    if (action.resource.provider !== 'railway' || typeof verifyAbsentVolumeId !== 'string'
+    if (!volumeProvider || typeof verifyAbsentVolumeId !== 'string'
       || verifyAbsentVolumeId !== targetBindings.volumeId || !observer.observeTeardownVolume) {
       return { success: false, status: 'blocked', message: 'The reviewed disk absence cannot be verified.' };
     }
@@ -4051,9 +4052,9 @@ async function destroyDatabase(
       return { success: false, status: 'blocked', message: 'The database service and disk are no longer verified absent. The local record was preserved.' };
     }
   } else {
-    if (action.resource.provider === 'railway' && typeof targetBindings.volumeId === 'string'
+    if (volumeProvider && typeof targetBindings.volumeId === 'string'
       && actionMetadata?.reviewedVolumeId !== targetBindings.volumeId) {
-      return { success: false, status: 'blocked', message: 'This plan did not review deletion of the recorded Railway disk. Run hv_plan to review the disk before applying.' };
+      return { success: false, status: 'blocked', message: `This plan did not review deletion of the recorded ${volumeProvider} disk. Run hv_plan to review the disk before applying.` };
     }
     const destroyed = await adapterResult.adapter.destroy(componentToDestroy);
     if (!destroyed.success) {
