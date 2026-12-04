@@ -110,7 +110,7 @@ describe('one saved project setup plan', () => {
     const coarseClock = status === 'interrupted terminal write' || status === 'legacy failed';
     if (coarseClock) {
       vi.useFakeTimers({ toFake: ['Date'] });
-      vi.setSystemTime(new Date('2026-07-01T12:00:00.001Z'));
+      vi.setSystemTime(new Date(status === 'legacy failed' ? '2026-07-01T12:00:00.009Z' : '2026-07-01T12:00:00.001Z'));
       onTestFinished(() => { vi.useRealTimers(); });
     }
     const target = { projectId: 'example-project', targetRegion: 'us-central1', sourceEnvironmentId: 'source',
@@ -207,7 +207,7 @@ describe('one saved project setup plan', () => {
           recordStateWrite(paths, planId);
         }
         fs.writeFileSync(paths.statePath, 'resulting encrypted state');
-        // A filesystem with 10 ms precision records this write 1 ms before its own receipt.
+        // A 10 ms filesystem clock rounds the current or legacy write down within the same tick.
         const writtenAt = new Date(coarseClock ? Math.floor(Date.now() / 10) * 10 : Date.now());
         fs.utimesSync(paths.statePath, writtenAt, writtenAt);
         return apply(input);
@@ -257,8 +257,15 @@ describe('one saved project setup plan', () => {
         const mtime = fs.statSync(currentState).mtime;
         fs.utimesSync(paths.statePath, mtime, mtime);
         expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
-        fs.writeFileSync(paths.statePath, 'older encrypted state without the required grant');
+        fs.writeFileSync(paths.statePath, 'older encrypted state with the same job and both grants');
         fs.utimesSync(paths.statePath, 1, 1);
+        expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        if (coarseClock) {
+          const previousTick = new Date(mtime.getTime() - 10);
+          fs.utimesSync(paths.statePath, previousTick, previousTick);
+          expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
+        }
+        fs.utimesSync(paths.statePath, mtime, mtime);
         const missingGrant = rows.pop()!;
         expect((await runGcpProjectSetup(retry, deps)).success).toBe(false);
         rows.push(missingGrant);
