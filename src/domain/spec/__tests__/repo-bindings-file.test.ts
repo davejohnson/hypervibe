@@ -11,9 +11,22 @@ import type { ServiceVolumeBinding, ServiceVolumeComponentBinding, ServiceVolume
 import { parseHostingBindings } from '../../ports/hosting.port.js';
 import {
   mergeRepoPlatformBindings,
+  publicPlatformBindings,
   readRepoBindingsFile,
   writeRepoBindingsForEnvironment,
 } from '../repo-bindings-file.js';
+
+it('keeps an in-flight database move worker pause with its original environment through checkout hydration', () => {
+  const hostMoveWake = { phase: 'pausing', workers: [{ pool: 'worker', uid: 'uid', workflowCreated: 'time', enabled: true, instances: 0 }] };
+  const base = { kind: 'opentofu', databaseHost: { identity: { id: 'host' } }, database: { instanceName: 'source' } };
+  const local = { engine: { ...base, hostMoveWake } };
+  const env: Environment = { id: 'child', projectId: 'project', name: 'staging', platformBindings: local, createdAt: new Date(0), updatedAt: new Date(0) };
+  const portable = publicPlatformBindings(env, undefined);
+  expect(portable).toEqual({ engine: base });
+  expect(mergeRepoPlatformBindings(local, portable)).toEqual(local);
+  expect(() => mergeRepoPlatformBindings({}, local)).toThrow(/worker pause/i);
+  expect(() => mergeRepoPlatformBindings(local, { engine: { ...base, database: { instanceName: 'other' } } })).toThrow(/worker pause/i);
+});
 
 describe('staged service-volume binding merge', () => {
   const target = { projectId: 'project', environmentId: 'staging', serviceId: 'web', mountPath: '/data', instanceScope: { region: 'west' } };

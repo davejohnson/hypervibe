@@ -19,6 +19,7 @@ export interface SharedServerScope {
   gcpProjectId: string;
   region: string;
   host?: GcpDatabaseHost;
+  moveSource?: import('../gcp-host-restore-rehearsal.js').HostRestoreReview['source'];
   administrator?: string;
   workerLogin?: string;
 }

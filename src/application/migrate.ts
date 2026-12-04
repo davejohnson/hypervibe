@@ -652,6 +652,20 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const completedCopy = Boolean(migration()?.copiedAt) && !incomplete;
   const reuseCopy = completedCopy && !params.refreshData;
 
+  // After an earlier copy the app on the target may be running. Its fixed worker writes to the database
+  // (queue bookkeeping at least) while a replacement copy is restored and checked, so that check cannot pass.
+  // Say so before the source is paused, not after.
+  const replacesCopy = Boolean(migration()?.copiedAt || migration()?.copyAttempt)
+    && (params.cutover ? sourceSpec.domainTarget?.environment !== params.to : Boolean(params.copyData && params.refreshData));
+  const runningWorkers = sourceSpec.database && replacesCopy && ['cloudrun', 'aws'].includes(targetSpec.hosting.provider)
+    ? Object.entries(targetSpec.services).filter(([, service]) => service.workloadKind === 'worker' && !service.onDemand && service.workerPaused !== true).map(([name]) => name)
+    : [];
+  if (runningWorkers.length) {
+    return { status: 'blocked', message: `${params.to}'s worker (${runningWorkers.join(', ')}) would write to the database while the new copy is restored and checked, and the check would fail. `
+      + `Hold it first: set services.${runningWorkers[0]}.workerPaused to true for ${params.to}, apply and publish that change, then run this again. `
+      + `Set it back to false once the move is done. Nothing was paused or copied.` };
+  }
+
   if (completedCopy && (params.cutover || reuseCopy) && !evidenceMatchesSelection(migration()!)) {
     if (sourceSpec.domainTarget?.environment === params.to) return { status: 'blocked', message: `Current transfer evidence for the routed target is incomplete. ${targetWriteRecovery}` };
     if (!params.cutover || !migration()?.finalCopy?.continuation) return { status: 'blocked', message: 'The saved copy does not prove that every requested database and file bucket matched. Run hv_migrate with copyData=true and refreshData=true to make a verified copy before releasing or moving traffic.' };
