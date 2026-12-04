@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { DomainHandoffBlocked, type HandoffReview } from '../domain/plan/domain-handoff.js';
 import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
-import { observeEngineDomainIdentity } from '../domain/services/domain-target.service.js';
+import { observeEngineDomainIdentity, observeEngineTargetHealth } from '../domain/services/domain-target.service.js';
 import { domainHttpsReady, observeDomainMapping } from './infrastructure-engine-domain.js';
 import { verifyGcpDomainEngineOwnership } from './gcp-domain-ownership.js';
 import { directAddresses, googleDirectTarget, verifyDirectHttps } from './google-direct-origin.js';
@@ -13,7 +13,7 @@ import type { EnginePlanParams } from './cloud-engines.js';
 const stop = (message: string): never => { throw new DomainHandoffBlocked(message); };
 
 /** First prove the hostname directly at Google. The existing Worker can still answer public health checks. */
-export async function inspectDirectHandoff(ctx: CommandContext, params: EnginePlanParams, review: HandoffReview) {
+export async function inspectDirectHandoff(ctx: CommandContext, params: EnginePlanParams, review: HandoffReview, allowPendingCertificate = false) {
   const env = params.spec.environments[params.environmentName]!;
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
   const intent = forwardedDirectRoute(env, target);
@@ -34,12 +34,20 @@ export async function inspectDirectHandoff(ctx: CommandContext, params: EnginePl
   if (!ownership.ready) return stop(ownership.reason ?? 'The Cloud Run mapping identity is unknown.');
   const direct = googleDirectTarget(mapping, review.zone.zoneName);
   if (!direct) return stop('Google has not returned a complete supported DNS target for the hostname. Keep the existing route.');
-  if (!mapping.ready) return stop('Cloud Run has not issued and reconciled the certificate for this hostname. Its preview domain mapping can require public DNS to change before issuance. The current Worker stays in service.');
+  const awaitingCertificate = !mapping.ready && mapping.waitingForCertificate === true;
+  if (!mapping.ready && !(allowPendingCertificate && awaitingCertificate && env.production === false)) {
+    return stop('Cloud Run has not issued the certificate for this hostname. A non-production hostname waiting on DNS can use scope="domain-handoff" with allowPendingCertificate=true to review moving DNS first and interrupting HTTPS.');
+  }
   const addresses = await directAddresses(direct.host, direct.records);
+  if (!addresses.length) return stop('The Google DNS target does not resolve to the expected addresses.');
   const path = env.services[review.targetService]!.healthCheckPath ?? '/';
-  const probes = await Promise.all(addresses.map(ip => verifyDirectHttps(review.hostname, path, ip)));
-  if (!probes.includes(true) || probes.includes(false)) {
-    return stop('The Google endpoint must present a valid certificate for this hostname and answer its health check directly. Check the infrastructure plan for the staged DNS records. The existing route is kept.');
+  if (awaitingCertificate) {
+    if ((await observeEngineTargetHealth(identity, path)).state !== 'ready') return stop('The native Google application must be healthy before moving its DNS for certificate issuance.');
+  } else {
+    const probes = await Promise.all(addresses.map(ip => verifyDirectHttps(review.hostname, path, ip)));
+    if (!probes.includes(true) || probes.includes(false)) {
+      return stop('The Google endpoint must present a valid certificate for this hostname and answer its health check directly. Check the infrastructure plan for the staged DNS records. The existing route is kept.');
+    }
   }
   const dns = await observeEdgeDomainDns(ctx, params.project, target, review.hostname, true, undefined, 'direct');
   if (!isDeepStrictEqual(dns.zone, review.zone) || dns.connectionId !== review.dnsConnectionId || dns.traffic.id !== review.recordId
@@ -47,10 +55,11 @@ export async function inspectDirectHandoff(ctx: CommandContext, params: EnginePl
   const forward = dns.traffic.proxied === true && dns.traffic.value === new URL(review.edge.origin).hostname;
   const switched = dns.traffic.proxied === false && dns.traffic.value === direct.host;
   if (!forward && !switched) return stop('The current CNAME differs from both the original Worker and the reviewed Google route.');
-  return { target, hostname: review.hostname, direct, mapping, dns, switched, addresses, path };
+  return { target, hostname: review.hostname, direct, mapping, dns, switched, addresses, path, awaitingCertificate };
 }
 
 export async function verifyPublicDirectRoute(observed: Awaited<ReturnType<typeof inspectDirectHandoff>>) {
+  if (!observed.mapping.ready) return stop('DNS points to Google. The certificate is pending. Keep the Worker for rollback until public HTTPS is healthy. To restore the previous route, restore its edgeDomain and plan the handoff again.');
   if (!observed.switched || observed.dns.pending) return stop('Finish and verify the reviewed DNS-only CNAME change before withdrawing the Worker route.');
   const updatedAt = Date.parse(observed.dns.traffic.modifiedAt ?? '');
   if (!Number.isFinite(updatedAt) || Date.now() - updatedAt < 300_000) return stop('Keep the Worker route until the DNS-only record has been confirmed for at least the previous five-minute Cloudflare TTL.');

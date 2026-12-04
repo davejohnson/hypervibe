@@ -198,8 +198,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { outcomes: { [address!]: 'succeeded' }, diagnostics: [] };
     });
     const params = { project: app, spec: saved.spec, environmentName: 'next', specRevision: saved.revision };
-    const plan = async () => {
-      const p = await planDomainHandoff(ctx, params);
+    const plan = async (allowPendingCertificate = false) => {
+      const p = await planDomainHandoff(ctx, params, allowPendingCertificate);
       if ('blocked' in p) throw new Error(p.blocked.join(' '));
       return p;
     };
@@ -592,7 +592,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(domainHandoffBlocker(f.params.spec, 'next', target(), true)).toMatch(/hostname|forward/i);
     });
 
-    it.each([false, true])('switches an issued mapping after checking TLS again, preserving the old route for one TTL (rollback %s)', async rollback => {
+    it.each([{ dnsFirst: false, rollback: false }, { dnsFirst: false, rollback: true }, { dnsFirst: true, rollback: false }, { dnsFirst: true, rollback: true }])('switches the DNS record and keeps the Worker until HTTPS is verified (DNS first $dnsFirst, rollback $rollback)', async ({ dnsFirst, rollback }) => {
       const { f, target } = await moved();
       const env = f.params.spec.environments.next!;
       const original = structuredClone(f.params.spec);
@@ -611,16 +611,34 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       vi.spyOn(googleMapping, 'domainHttpsReady').mockResolvedValue(true);
       await expect(f.plan()).rejects.toThrow(/certificate/);
       expect(f.writes).toEqual([]);
-      mapping.ready = true;
-      const plan = await f.plan();
+      if (dnsFirst) {
+        await expect(f.plan(true)).rejects.toThrow(/non-production/);
+        env.production = false;
+        f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
+        await expect(f.plan(true)).rejects.toThrow(/certificate/i);
+        Object.assign(mapping, { waitingForCertificate: true });
+      } else mapping.ready = true;
+      const plan = await f.plan(dnsFirst);
       expect(plan.confirmActions).toEqual(['dns:' + f.trafficAddress]);
-      probe.mockResolvedValue(false);
+      if (dnsFirst) {
+        expect(plan.actions.find(action => action.requiresConfirm)?.reason).toMatch(/HTTPS.*unavailable/);
+        Object.assign(mapping, { waitingForCertificate: false });
+      } else probe.mockResolvedValue(false);
       expect(await f.apply(plan)).toMatchObject({ result: { success: false } });
       expect(f.writes).toEqual([]);
-      probe.mockResolvedValue(true);
-      expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
+      Object.assign(mapping, { waitingForCertificate: dnsFirst });
+      probe.mockResolvedValue(!dnsFirst);
+      expect(await f.apply(await f.plan(dnsFirst))).toMatchObject({ result: { success: true } });
       expect(f.writes).toEqual(['switch-cname-in-place']);
-      await expect(f.plan()).rejects.toThrow(/five-minute/);
+      if (dnsFirst) {
+        await expect(f.plan(true)).rejects.toThrow(/certificate/i);
+        expect(f.mutable.script).toBe(true);
+        if (!rollback) {
+          mapping.ready = true;
+          probe.mockResolvedValue(true);
+          await expect(f.plan()).rejects.toThrow(/five-minute/);
+        }
+      } else await expect(f.plan()).rejects.toThrow(/five-minute/);
       expect(f.mutable.script).toBe(true);
       expect(f.mutable.cname).toBe(true);
       f.mutable.modifiedAt = new Date(Date.now() - 310_000).toISOString();
