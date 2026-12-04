@@ -147,7 +147,7 @@ function sameZone(left: DnsZoneIdentity, right: DnsZoneIdentity): boolean {
   return left.provider === right.provider && left.zoneId === right.zoneId && normalized(left.zoneName) === normalized(right.zoneName)
     && ['accountId', 'projectId', 'subscriptionId', 'resourceGroup'].every(key => left.scope[key as keyof typeof left.scope] === right.scope[key as keyof typeof right.scope]);
 }
-const extraOwner = (owner?: string) => owner === 'test-inbound-email' || Boolean(owner && /^(?:gcp|aws|azure)-domain-[a-f0-9]{20}$/.test(owner));
+const extraOwner = (owner?: string) => owner === 'test-inbound-email' || owner === 'google-https' || Boolean(owner && /^(?:gcp|aws|azure)-domain-[a-f0-9]{20}$/.test(owner));
 const bindingKey = (owner?: string) => extraOwner(owner) || owner === 'edge-domain' ? `dnsEngine_${owner}` : 'dnsEngine';
 
 export function cloudDomainDnsOwner(provider: 'aws' | 'azure', domain: string): string {

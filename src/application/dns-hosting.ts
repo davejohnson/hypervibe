@@ -326,12 +326,16 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
     const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
-  } else if (source && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email') {
+  } else if (source && source.kind !== 'google-https-frontend' && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email') {
     const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
     const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
   } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
   const checkSource = async () => {
+    if (source.kind === 'google-https-frontend') {
+      const { checkGoogleHttpsDns } = await import('./google-https-route.js');
+      await checkGoogleHttpsDns(ctx, { ...params, environmentName }, descriptor, source);
+    }
     if (source.kind === 'cloud-domain') {
       const { cloudEngineFor } = await import('./cloud-engines.js');
       const { verifyCloudDomainDns } = await import('./cloud-domain.js');

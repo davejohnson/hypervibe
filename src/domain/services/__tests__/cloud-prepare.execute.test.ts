@@ -391,6 +391,15 @@ describe('runCloudPrepare', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it('prepares Google HTTPS access as a separate deployment identity contribution', async () => {
+    const project = seedProject();
+    const preview = await runCloudPrepare({ project, provider: 'cloudrun', frontendAccess: 'lifecycle' });
+    expect(preview.plan).toMatchObject({ frontendAccess: 'lifecycle', enableApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
+      grantRoles: ['roles/certificatemanager.owner','roles/compute.loadBalancerAdmin'], runtimeGrantRoles: [] });
+    const mixed = await runCloudPrepare({ project, provider: 'cloudrun', frontendAccess: 'lifecycle', queueAccess: 'lifecycle' });
+    expect(mixed).toMatchObject({ success: false });
+  });
+
   it('keeps Memorystore and Pub/Sub preparation independently explicit', async () => {
     const project = seedProject();
 

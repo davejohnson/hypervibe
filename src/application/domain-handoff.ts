@@ -288,6 +288,10 @@ async function observeReleaseEdge(edge: HandoffReview['edge']) {
 
 async function inspectRelease(ctx: CommandContext, params: Params) {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const paidRoute = params.spec.environments[params.environmentName]?.googleHttpsLoadBalancer;
+  if (paidRoute && handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain).data?.hostname === paidRoute.hostname) {
+    return stop('The Google HTTPS frontend requests the hostname that the recorded Worker is still serving. Keep the DNS record and review the dedicated handoff.');
+  }
   const saved = handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain);
   if (!target || !saved.success || saved.data.projectId !== params.project.id || saved.data.targetId !== target.id
     || saved.data.targetEnvironment !== target.name || saved.data.edge.hostname !== saved.data.hostname) {

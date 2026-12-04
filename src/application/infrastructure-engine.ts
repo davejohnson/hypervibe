@@ -1,3 +1,6 @@
+import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
+import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
+import { planGoogleHttpsRoute, googleHttpsAbsent, type FrontendReceipt } from './google-https-route.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
@@ -194,6 +197,7 @@ export interface EngineBinding {
   database?: NonNullable<GcpDatabaseBinding['database']> & { connectionName?: string };
   domains?: string[];
   /** Retained before attempting a mapping, including cancellation before DNS starts. */
+  httpsFrontend?: FrontendReceipt;
   domainClaims?: Record<string, { zone: DnsZoneIdentity; connectionScope?: string; owner?: string }>;
   storage?: string[];
   cache?: { instanceName: string };
@@ -403,7 +407,7 @@ export async function resolveEngineContext(
   };
 }
 
-function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
+export function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
   const binding = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services?.[serviceName];
   const bound = binding?.serviceId ?? binding?.jobName ?? binding?.workerPoolName;
   return bound ?? resourceName(serviceName, { maxLength: 49, scope: [context.gcpProjectId, environmentName] });
@@ -490,6 +494,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
   const primaryName = gcpReleaseServiceName(environmentSpec);
   const primary = services.find(service => service.logicalName === primaryName);
   return {
+    ...(environmentSpec.googleHttpsLoadBalancer && { httpsLoadBalancer: environmentSpec.googleHttpsLoadBalancer }),
     ...(environmentSpec.billingExport ? { labelForBillingExport: true as const } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning,
       budgetDisplayName: `Hypervibe ${spec.project} / ${environmentName}`.slice(0, 60).replace(/[$%]\{/g, '(') } : {}),
@@ -1181,6 +1186,7 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   if (monitorsEnvironment(declared) || gcpObserverNeedsRevocation(params.project.id, name, receipt)) return {
     blocked: [`Remove runtimeObservation from ${name} and apply its saved Google monitoring removal with hv_plan and hv_apply before tearing down the environment.`],
   };
+  if (declared.googleHttpsLoadBalancer || (receipt?.engine as EngineBinding | undefined)?.httpsFrontend) return { blocked: ['Remove the Google HTTPS frontend from the spec and apply its reviewed DNS and frontend retirement before tearing down this environment.'] };
   if (environmentDomains(declared).length) {
     return { blocked: [`Remove ${name}'s custom domains from the spec and apply that first; teardown does not change DNS.`] };
   }
@@ -1203,6 +1209,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const environmentSpec = spec.environments[environmentName];
   const problems = engineEnvironmentProblems(spec, environmentName);
   if (problems.length) return { blocked: problems };
+  const budget = googleRoutingBudgetProblem(spec);
+  if (budget) return { blocked: [budget] };
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
   // The spec check above reads declarations; where the source database really is comes from its saved record.
@@ -1274,6 +1282,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const databaseSpec = environmentSpec!.database;
   const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
   const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
+  const selectedFrontend = environmentSpec!.googleHttpsLoadBalancer;
+  let googleHttps: Awaited<ReturnType<typeof planGoogleHttpsRoute>> = {};
+  if (selectedFrontend || engineBinding.httpsFrontend) {
+    if (!isCloudPreparedForHttps(preparation, environmentProjectId)) return { blocked: ['Review hv_connections provider="cloudrun" action="prepare" frontendAccess="lifecycle" for the selected Google project before managing its HTTPS frontend.'] };
+    try { googleHttps = await planGoogleHttpsRoute(ctx, params, context, engineBinding.httpsFrontend); }
+    catch (error) { return { blocked: [error instanceof Error ? error.message : 'The Google HTTPS frontend could not be verified.'] }; }
+    if (googleHttps.stage) return googleHttps.stage;
+  }
   const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   // Reuse a recorded identity before inventing one: an interrupted create may have succeeded on Google.
   const dependants = hostDependants(ctx, project, spec, context.environment);
@@ -1461,7 +1477,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   // DNS and hosting use separate saved engine stages: proof, claim, traffic, readiness.
   const desiredDomains = environmentDomains(environmentSpec!);
-  const customDomains: DomainReadiness[] = [];
+  const customDomains: DomainReadiness[] = selectedFrontend ? [{ name: selectedFrontend.hostname,
+    status: googleHttps.observed?.publicReady ? 'serving' : 'pending' }] : [];
   const primary = environmentSpec!.domain && desiredDomains[0]?.domain;
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region };
   const nativeDomains: NonNullable<GcpCloudRunEngineInput['domains']> = [];
@@ -1575,6 +1592,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       owner: recoverySource.owner } } : {}),
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,
+    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, phase: googleHttps.observed?.phase ?? 'authorize' } }
+      : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname } : {}),
     ...input,
     retiredServices: boundServices.filter((name) => !environmentSpec!.services[name]),
     ...(placed?.connection ? { databaseConnection: placed.connection } : {}),
@@ -1876,7 +1895,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     reason: `Stop using previous imports for database aliases (${importBinding.retainedDatabaseAliasImports!.join(', ')}). Keep their existing secret containers.`,
     metadata: { operation: 'gcpRetainDatabaseAliasImports', gcpProjectId: context.gcpProjectId, keys: importBinding.retainedDatabaseAliasImports },
   }];
-  const ordinary = [...moveFirst, ...retireImports, ...imageRepositoryActions, ...domainBefore, ...serviceActions, ...secretActions, ...credentialActions, ...placedActions, ...wakeGrantActions, ...cacheCredentialActions, ...s3CredentialActions, ...domainAfter, ...forgottenDomains, ...moveLast];
+  const forgetFrontend: PlanAction[] = !selectedFrontend && engineBinding.httpsFrontend ? [{
+    id: 'google-https-forget:' + engineBinding.httpsFrontend.hostname, type: 'update', verified: true, requiresConfirm: true,
+    resource: { kind: 'domain', provider: 'gcp', name: engineBinding.httpsFrontend.hostname },
+    dependsOn: serviceActions.filter(action => action.id === 'google-https:' + engineBinding.httpsFrontend!.hostname).map(action => action.id),
+    reason: 'Confirm Google has removed the complete HTTPS frontend and release its local ownership receipt.',
+    metadata: { operation: 'gcpHttpsForget' },
+  }] : [];
+  const ordinary = [...forgetFrontend, ...moveFirst, ...retireImports, ...imageRepositoryActions, ...domainBefore, ...serviceActions, ...secretActions, ...credentialActions, ...placedActions, ...wakeGrantActions, ...cacheCredentialActions, ...s3CredentialActions, ...domainAfter, ...forgottenDomains, ...moveLast];
   // A database placed elsewhere is not an instance of this environment's to find gone: its own removal step, which the
   // cleanup waits for like every other change, is the proof.
   let actions = options.teardown ? gcpTeardownActions(ordinary, context, environmentName, placed ? { ...engineBinding, database: undefined } : engineBinding) : ordinary;
@@ -2238,6 +2264,18 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         ctx.repos.environments.syncRepoBindingsForId(current.id);
         return { success: true, message: 'Removed previous database alias imports from active runtime settings.' };
       });
+      if (operation === 'gcpHttpsForget') {
+        const current = ctx.repos.environments.findById(context.environment.id);
+        const saved = current?.platformBindings.engine as EngineBinding | undefined;
+        if (!current || !saved?.httpsFrontend || params.spec.environments[environmentName]?.googleHttpsLoadBalancer
+          || action.id !== 'google-https-forget:' + saved.httpsFrontend.hostname || action.resource.name !== saved.httpsFrontend.hostname
+          || !await googleHttpsAbsent({ ...context, environment: current }, saved.httpsFrontend.hostname, engine)) {
+          return { success: false, status: 'blocked', message: 'The original DNS, Google resources and private engine state must confirm complete retirement.' };
+        }
+        const { httpsFrontend: _removed, ...rest } = saved;
+        if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: rest })) return { success: false, status: 'blocked', message: 'The retained Google frontend changed during verification.' };
+        return { success: true, message: 'Google confirmed the HTTPS frontend has been removed.' };
+      }
       if (operation === 'gcpDomainForget') {
         const domain = typeof action.metadata?.domain === 'string' ? action.metadata.domain : '';
         const selected = reviewed.domainClaims?.[domain];
@@ -2452,6 +2490,19 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       const conflict = claimTarget();
       if (conflict) return stop(conflict);
+      const frontendMembers = members.filter(member => member.id.startsWith('google-https:'));
+      if (frontendMembers.length) {
+        const envSpec = params.spec.environments[environmentName]!;
+        const desired = envSpec.googleHttpsLoadBalancer;
+        const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+        const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
+        const hostname = desired?.hostname ?? saved.httpsFrontend?.hostname;
+        if (!hostname || frontendMembers.some(member => member.id !== 'google-https:' + hostname || member.requiresConfirm !== true
+          || (member.type === 'destroy') === Boolean(desired))) return stop('The saved Google HTTPS frontend and current intent differ.');
+        const budget = googleRoutingBudgetProblem(params.spec);
+        if (budget) return stop(budget);
+        if (desired) ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: { hostname, service: desired.service } } });
+      }
       const attemptingDomains = members.filter(member => member.id.startsWith('domain:') && member.type !== 'destroy').map(member => member.resource.name);
       if (attemptingDomains.length) {
         const environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;

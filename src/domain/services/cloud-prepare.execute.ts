@@ -33,6 +33,7 @@ import {
   type WorkerPrepareAccess,
   type GcsPrepareAccess,
   type MemorystorePrepareAccess,
+  HTTPS_FRONTEND_ACCESS,
   type QueuePrepareAccess,
 } from './cloud-prepare.js';
 
@@ -107,6 +108,7 @@ interface CloudPreparePlan {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   workerAccess?: WorkerPrepareAccess;
+  frontendAccess?: 'lifecycle';
   budgetAccess?: true;
 }
 
@@ -134,6 +136,7 @@ export async function runCloudPrepare(params: {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   workerAccess?: WorkerPrepareAccess;
+  frontendAccess?: 'lifecycle';
   budgetAccess?: true;
   migrationAccess?: MigrationAccess;
   migrationSourceEnvironment?: string;
@@ -156,7 +159,7 @@ export async function runCloudPrepare(params: {
     gcsAccess,
     memorystoreAccess,
     queueAccess,
-    workerAccess, budgetAccess,
+    workerAccess, budgetAccess, frontendAccess,
     confirm = false,
   } = params;
 
@@ -187,7 +190,7 @@ export async function runCloudPrepare(params: {
     }
     if (!params.environmentName || !params.migrationSourceEnvironment || params.environmentName === params.migrationSourceEnvironment ||
       ((isMigrationAccessCheck(params.migrationAccess) || params.migrationAccess === 'prepare-bucket-copy') && (runtimeServiceAccountEmail || adminCredentialSource)) ||
-      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || deployServiceAccountEmail ||
+      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || deployServiceAccountEmail ||
       adminCredentialsJson || adminAccessToken || adminAuth || (confirm !== !!params.gcpSetupPlanId)) {
       return { success: false, error: 'Select distinct source and target environments for the transfer slot. Confirm only with the saved migration setup plan ID.' };
     }
@@ -209,6 +212,9 @@ export async function runCloudPrepare(params: {
     });
   }
 
+  if (frontendAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || params.migrationAccess)) {
+    return { success: false, error: 'Review the optional Google HTTPS frontend access separately.' };
+  }
   if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || params.migrationAccess)) {
     return { success: false, error: 'Review project billing warning access as a separate setup operation.' };
   }
@@ -223,7 +229,7 @@ export async function runCloudPrepare(params: {
   const queueAddon = queueAccess === 'lifecycle' ? QUEUE_PREPARE_ADDON : undefined;
   const removalOnly = queueAccess === 'remove';
   const workerAddon = workerAccess === 'lifecycle' ? WORKER_WAKE_PREPARE_ADDON : undefined;
-  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !workerAccess && !budgetAccess;
+  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !workerAccess && !budgetAccess && !frontendAccess;
   // Every add-on is explicit and independently reviewable. A GCS or
   // Memorystore preparation must never broaden queue permissions, and vice
   // versa.
@@ -233,6 +239,7 @@ export async function runCloudPrepare(params: {
     ...(gcsAddon?.requiredApis ?? []),
     ...(memorystoreAddon?.requiredApis ?? []),
     ...(workerAddon?.requiredApis ?? []),
+    ...(frontendAccess ? HTTPS_FRONTEND_ACCESS.requiredApis : []),
     ...(budgetAccess ? BUDGET_APIS : []),
   ]));
   const runtimeBaseRoles = new Set<string>(CLOUD_RUN_RUNTIME_BASE_ROLES);
@@ -252,6 +259,7 @@ export async function runCloudPrepare(params: {
     ...(gcsAddon?.requiredRoles ?? []),
     ...(memorystoreAddon?.requiredRoles ?? []),
     ...(workerAddon?.requiredRoles ?? []),
+    ...(frontendAccess ? HTTPS_FRONTEND_ACCESS.requiredRoles : []),
     ...(budgetAccess ? [environmentBudgetRole(resolved.gcpProjectId)] : []),
   ]));
   const revokeRoles: string[] = Array.from(new Set<string>([
@@ -324,6 +332,7 @@ export async function runCloudPrepare(params: {
     ...(memorystoreAccess ? { memorystoreAccess } : {}),
     ...(queueAccess ? { queueAccess } : {}),
     ...(workerAccess ? { workerAccess } : {}),
+    ...(frontendAccess ? { frontendAccess } : {}),
     ...(budgetAccess ? { budgetAccess, budgetPermissions: BUDGET_PERMISSIONS } : {}),
   };
 
@@ -350,7 +359,7 @@ export async function runCloudPrepare(params: {
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
     const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
-      : queueAccess ? 'prepare-queues' : workerAccess ? 'prepare-workers' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
+      : queueAccess ? 'prepare-queues' : workerAccess ? 'prepare-workers' : frontendAccess ? 'prepare-https-frontend' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
     const adoption = basePreparation ? await reviewGcpPreparationAdoption({ project: projectRepo.findById(project.id) ?? project,
       environmentProjectId: params.environmentProjectId, target: plan, token, contributionId, configuration }) : undefined;
     if (adoption) configuration = adoption.configuration;
@@ -523,7 +532,7 @@ export async function runCloudPrepare(params: {
         gcsAccess,
         memorystoreAccess,
         queueAccess,
-        workerAccess, budgetAccess,
+        workerAccess, budgetAccess, frontendAccess,
         requiredAdminPermissions,
         requiredAdminRoles,
         runtimeServiceAccountEmail: resolved.runtimeServiceAccountEmail,
@@ -709,6 +718,7 @@ function cloudPrepareAuditDetails(params: {
     ...(params.plan.memorystoreAccess ? { memorystoreAccess: params.plan.memorystoreAccess } : {}),
     ...(params.plan.queueAccess ? { queueAccess: params.plan.queueAccess } : {}),
     ...(params.plan.budgetAccess ? { budgetAccess: true } : {}),
+    ...(params.plan.frontendAccess ? { frontendAccess: params.plan.frontendAccess } : {}),
     ...(params.plan.workerAccess ? { workerAccess: params.plan.workerAccess } : {}),
     authenticationSource: params.authenticationSource,
     ...(params.failureCategory ? { failureCategory: params.failureCategory } : {}),
@@ -726,6 +736,7 @@ function cloudPrepareAdminCredentialSetup(params: {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   workerAccess?: WorkerPrepareAccess;
+  frontendAccess?: 'lifecycle';
   budgetAccess?: true;
   requiredAdminPermissions: string[];
   requiredAdminRoles: string[];
@@ -742,6 +753,7 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.memorystoreAccess ? { memorystoreAccess: params.memorystoreAccess } : {}),
     ...(params.queueAccess ? { queueAccess: params.queueAccess } : {}),
     ...(params.budgetAccess ? { budgetAccess: true } : {}),
+    ...(params.frontendAccess ? { frontendAccess: params.frontendAccess } : {}),
     ...(params.workerAccess ? { workerAccess: params.workerAccess } : {}),
     adminAuth: 'default',
     confirm: true,
@@ -758,6 +770,7 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.memorystoreAccess ? [`memorystoreAccess="${params.memorystoreAccess}"`] : []),
     ...(params.queueAccess ? [`queueAccess="${params.queueAccess}"`] : []),
     ...(params.budgetAccess ? ['budgetAccess=true'] : []),
+    ...(params.frontendAccess ? [`frontendAccess="${params.frontendAccess}"`] : []),
     ...(params.workerAccess ? [`workerAccess="${params.workerAccess}"`] : []),
     'adminAuth="default"',
     'confirm=true',
