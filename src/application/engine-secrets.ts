@@ -1,3 +1,5 @@
+import { retainedAliasConflict, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
+import type { EngineBinding } from './infrastructure-engine.js';
 import { recaptchaInputGuidance } from '../domain/spec/recaptcha.js';
 import fs from 'fs';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
@@ -34,6 +36,8 @@ export interface EngineSecretStore {
    * Optional for stores that do not support owner reveal.
    */
   read?(key: string): Promise<{ value: string } | { error: string }>;
+  /** Checks whether any selected destination still contains a retired database alias import. */
+  retainedAliasConflict?(keys: string[]): string | undefined;
   /** Exact native destination for a delegated runtime setting, including its cloud scope. */
   nativeSecretId?(key: string): string;
   /** Private comparison. null means verified absent. undefined means unknown. */
@@ -53,7 +57,25 @@ export function withRuntimeInspection<T extends EngineSecretStore>(store: T, nat
 
 export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
   const { cloudEngineFor, gcpEngine } = await import('./cloud-engines.js');
-  return (cloudEngineFor(spec, environmentName) ?? gcpEngine).secretStore(ctx, project, spec, environmentName);
+  const store = await (cloudEngineFor(spec, environmentName) ?? gcpEngine).secretStore(ctx, project, spec, environmentName);
+  if ('blocked' in store) return store;
+  const aliases = databaseEnvAliasKeys(spec.environments[environmentName]!);
+  const conflict = (keys: string[]) => {
+    const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
+    const saved = environment?.platformBindings.engine as EngineBinding | undefined;
+    const retained = retainDatabaseAliasImports(saved ?? {}, aliases).retainedDatabaseAliasImports;
+    return retainedAliasConflict(retained, keys, store.nativeSecretId);
+  };
+  // A local collection or reveal page can outlive the apply that retires an import.
+  const { read, inspectValueHash } = store;
+  return { ...store, retainedAliasConflict: conflict,
+    write: async (key, value) => conflict([key]) ?? store.write(key, value),
+    ...(read && { read: async (key: string) => {
+      const error = conflict([key]);
+      return error ? { error } : read(key);
+    } }),
+    ...(inspectValueHash && { inspectValueHash: async (key: string) => conflict([key]) ? undefined : inspectValueHash(key) }),
+  };
 }
 
 /**
@@ -161,6 +183,8 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   }
   const named = params.keys?.length ? params.keys : undefined;
   let keys = named ?? outside;
+  const conflict = store.retainedAliasConflict?.(keys);
+  if (conflict) return { status: 'blocked', message: conflict };
   const missingOnly = !named || params.missingOnly === true;
   if (missingOnly) {
     const missing = await missingOutsideKeys(store, keys);
@@ -273,6 +297,8 @@ export async function revealGeneratedSecret(ctx: CommandContext, params: {
   }
   const store = params.store ?? await engineSecretStore(ctx, params.project, params.spec, params.environmentName);
   if ('blocked' in store) return { status: 'blocked', message: store.blocked };
+  const conflict = store.retainedAliasConflict?.([params.key]);
+  if (conflict) return { status: 'blocked', message: conflict };
   if (!store.read) return { status: 'blocked', message: `Copying a generated secret is not available for ${store.name} yet.` };
   const present = await store.observe(params.key);
   if (present !== 'present') {

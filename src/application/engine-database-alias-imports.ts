@@ -48,10 +48,13 @@ export function applyDatabaseAliasImports(ctx: CommandContext, environmentId: st
   return { success: true, message: 'Removed previous database alias imports from active runtime settings.' };
 }
 
-export function retainedAliasConflict(retained: string[] | undefined, active: string[], secretId: (key: string) => string = key => key): string | undefined {
-  if (!retained?.length) return;
-  const retainedIds = new Set(retained.map(secretId));
-  const reused = active.find(key => retainedIds.has(secretId(key)));
+export function retainedAliasMatcher(retained: string[] | undefined, secretId: (key: string) => string = key => key): (key: string) => boolean {
+  const retainedIds = new Set(retained?.map(secretId));
+  return key => retainedIds.size > 0 && retainedIds.has(secretId(key));
+}
+
+export function retainedAliasConflict(retained: string[] | undefined, active: string[], secretId?: (key: string) => string): string | undefined {
+  const reused = active.find(retainedAliasMatcher(retained, secretId));
   if (reused) return `Secret name ${reused} belongs to a previous database alias import. Choose a separate name for the new runtime secret.`;
 }
 
