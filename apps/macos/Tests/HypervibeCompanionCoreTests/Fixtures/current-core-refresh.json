@@ -529,37 +529,6 @@
           {
             "name": "github",
             "displayName": "GitHub",
-            "credentialFields": [
-              {
-                "name": "apiToken",
-                "label": "API Token",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "secret"
-              },
-              {
-                "name": "login",
-                "label": "Login",
-                "required": false,
-                "sensitive": false,
-                "inputKind": "text"
-              },
-              {
-                "name": "username",
-                "label": "Username",
-                "required": false,
-                "sensitive": false,
-                "inputKind": "text"
-              },
-              {
-                "name": "packageReadToken",
-                "label": "Package Read Token",
-                "required": false,
-                "sensitive": true,
-                "inputKind": "secret"
-              }
-            ],
-            "defaultScalarKey": "apiToken",
             "localSetup": {
               "cloud": "github",
               "connectionAction": "connect"
@@ -2276,37 +2245,6 @@
           {
             "name": "github",
             "displayName": "GitHub",
-            "credentialFields": [
-              {
-                "name": "apiToken",
-                "label": "API Token",
-                "required": true,
-                "sensitive": true,
-                "inputKind": "secret"
-              },
-              {
-                "name": "login",
-                "label": "Login",
-                "required": false,
-                "sensitive": false,
-                "inputKind": "text"
-              },
-              {
-                "name": "username",
-                "label": "Username",
-                "required": false,
-                "sensitive": false,
-                "inputKind": "text"
-              },
-              {
-                "name": "packageReadToken",
-                "label": "Package Read Token",
-                "required": false,
-                "sensitive": true,
-                "inputKind": "secret"
-              }
-            ],
-            "defaultScalarKey": "apiToken",
             "localSetup": {
               "cloud": "github",
               "connectionAction": "connect"
@@ -3602,43 +3540,94 @@
     },
     "hint": "Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action=\"describe\", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance. This list is credential discovery only, not completed scoped setup. If a concrete task is blocked, use hv_connections with provider only when a safe credentialsRef is already available, the provider declares a native/default credential chain, or the user requested the bounded first-GCP bootstrap. Otherwise offer to help connect credentials the user already controls or prepare a value-free handoff naming the provider, scope, and blocked task for the person who manages that access. Do not assume provider membership or run hv_plan, hv_apply, or hv_deploy to bypass the missing connection."
   },
+  "gitHubWaiting": {
+    "ok": true,
+    "data": {
+      "status": "waiting",
+      "userCode": "ABCD-EFGH",
+      "verificationUrl": "https://github.com/login/device",
+      "expiresAt": "2026-11-17T12:15:00.000Z"
+    },
+    "agentInstruction": {
+      "action": "ask_user",
+      "message": "Ask the user to open https://github.com/login/device, enter the code ABCD-EFGH and click Authorize."
+    },
+    "hint": "Show the user the code ABCD-EFGH and the link https://github.com/login/device (it should have opened in their browser). They enter the code and click Authorize. Then call action=\"connect\" provider=\"github\" again; it waits for the approval.",
+    "next": [
+      "hv_connections"
+    ]
+  },
+  "gitHubready": {
+    "ok": true,
+    "data": {
+      "status": "connected",
+      "login": "octo",
+      "accounts": [
+        "example"
+      ],
+      "chooseUrl": "https://github.com/apps/hypervibe-auth/installations/new",
+      "repositoryAccess": {
+        "state": "ready",
+        "repository": "example/companion-refresh"
+      }
+    },
+    "next": [
+      "hv_launch",
+      "hv_plan"
+    ]
+  },
+  "gitHubchoose": {
+    "ok": true,
+    "data": {
+      "status": "connected",
+      "login": "octo",
+      "accounts": [
+        "example"
+      ],
+      "chooseUrl": "https://github.com/apps/hypervibe-auth/installations/new",
+      "repositoryAccess": {
+        "state": "choose",
+        "repository": "example/companion-refresh",
+        "chooseUrl": "https://github.com/apps/hypervibe-auth/installations/new"
+      }
+    },
+    "agentInstruction": {
+      "action": "ask_user",
+      "message": "Ask the user to open https://github.com/apps/hypervibe-auth/installations/new, choose the account that owns example/companion-refresh, and include that repository."
+    },
+    "hint": "GitHub is connected as octo, but Hypervibe has not been let into example/companion-refresh. Give the user this link to choose repositories: https://github.com/apps/hypervibe-auth/installations/new . Then call action=\"connect\" provider=\"github\" again to check.",
+    "next": [
+      "hv_connections"
+    ]
+  },
+  "gitHubunknown": {
+    "ok": true,
+    "data": {
+      "status": "connected",
+      "login": "octo",
+      "accounts": [
+        "example"
+      ],
+      "chooseUrl": "https://github.com/apps/hypervibe-auth/installations/new",
+      "repositoryAccess": {
+        "state": "unknown",
+        "repository": "example/companion-refresh"
+      }
+    },
+    "warnings": [
+      "GitHub is connected, but access to example/companion-refresh could not be checked just now."
+    ],
+    "next": [
+      "hv_launch",
+      "hv_plan"
+    ]
+  },
   "guidance": {
     "ok": true,
     "data": {
       "provider": {
         "name": "github",
         "displayName": "GitHub",
-        "credentialFields": [
-          {
-            "name": "apiToken",
-            "label": "API Token",
-            "required": true,
-            "sensitive": true,
-            "inputKind": "secret"
-          },
-          {
-            "name": "login",
-            "label": "Login",
-            "required": false,
-            "sensitive": false,
-            "inputKind": "text"
-          },
-          {
-            "name": "username",
-            "label": "Username",
-            "required": false,
-            "sensitive": false,
-            "inputKind": "text"
-          },
-          {
-            "name": "packageReadToken",
-            "label": "Package Read Token",
-            "required": false,
-            "sensitive": true,
-            "inputKind": "secret"
-          }
-        ],
-        "defaultScalarKey": "apiToken",
         "localSetup": {
           "cloud": "github",
           "connectionAction": "connect"

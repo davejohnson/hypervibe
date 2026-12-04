@@ -458,7 +458,7 @@ describe that gap rather than claiming a proven live path.
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and
   chooses repositories, then call it again. Never ask the person to create or
-  paste a GitHub token. The one exception is an app hosted on Railway: when
+  paste a GitHub token. For a Railway deployment that pulls its image from GitHub, when
   `connectionSetup` asks for the `read:packages` key Railway needs to pull the
   app's private image, run its exact command
   (`hv_connections provider="github" action="connect" role="packageReadToken"`);

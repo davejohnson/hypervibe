@@ -117,6 +117,22 @@ struct CurrentCoreStatusContractTests {
 
     // The rest of a refresh: spec, recent runs and connections, captured from the
     // current commands. A changed answer shape must fail here, not in the app.
+    @Test func githubShowsTheDeviceCodeAndRepositoryDecision() throws {
+        let waiting = try HypervibeResponseMapper.decodeGitHubSignIn(refreshFixture("gitHubWaiting"))
+        guard case let .waiting(code, page, expires) = waiting else { Issue.record("Missing GitHub device code"); return }
+        #expect(code == "ABCD-EFGH")
+        #expect(page.absoluteString == "https://github.com/login/device")
+        #expect(expires == ISO8601DateFormatter().date(from: "2026-11-17T12:15:00Z"))
+        for state in [GitHubSignInStep.RepositoryAccess.State.ready, .choose, .unknown] {
+            let connected = try HypervibeResponseMapper.decodeGitHubSignIn(refreshFixture("gitHub" + state.rawValue))
+            guard case let .connected(login, repositories, access) = connected else { Issue.record("Missing GitHub sign-in"); return }
+            #expect(login == "octo")
+            #expect(repositories.host == "github.com")
+            #expect(access?.repository == "example/companion-refresh")
+            #expect(access?.state == state)
+        }
+    }
+
     private func refreshFixture(_ name: String) throws -> Data {
         let url = try #require(Bundle.module.url(forResource: "current-core-refresh", withExtension: "json"))
         let captured = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])

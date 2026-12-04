@@ -294,6 +294,15 @@ public actor HypervibeMCPClient {
         }
     }
 
+    public func connectGitHub(project: CompanionProject, projectName: String?) async throws -> GitHubSignInStep {
+        try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
+            var arguments: [String: Value] = ["provider": .string("github"), "action": .string("connect")]
+            if let projectName { arguments["project"] = .string(projectName) }
+            let data = try await self.call(client: client, tool: "hv_connections", arguments: arguments)
+            return try HypervibeResponseMapper.decodeGitHubSignIn(data)
+        }
+    }
+
     public func addConnection(
         project: CompanionProject,
         request: ConnectionRequest

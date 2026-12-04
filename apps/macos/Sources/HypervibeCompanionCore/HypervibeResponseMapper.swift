@@ -367,6 +367,14 @@ enum HypervibeResponseMapper {
         )
     }
 
+    static func decodeGitHubSignIn(_ data: Data) throws -> GitHubSignInStep {
+        let envelope: ToolEnvelope<GitHubSignInStep> = try decodeEnvelope(data)
+        guard let step = envelope.data else {
+            throw HypervibeClientError.malformedResponse("Hypervibe returned no GitHub sign-in result.")
+        }
+        return step
+    }
+
     static func decodeConnectionMutation(_ data: Data) throws -> ConnectionMutationResult {
         let envelope: ToolEnvelope<ConnectionMutationToolData> = try decodeEnvelope(data)
         guard let payload = envelope.data else {

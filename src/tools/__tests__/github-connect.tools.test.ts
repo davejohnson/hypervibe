@@ -1,12 +1,14 @@
 import '../../application/providers.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { createCommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import * as signIn from '../../application/github-sign-in.js';
 
 let directory: string;
@@ -48,4 +50,19 @@ it('reports a sign-in that did not complete as an error, and an unchecked reposi
   expect(await connect()).toMatchObject({ ok: false, error: { message: expect.stringContaining('ran out') } });
   step.mockResolvedValueOnce({ status: 'connected', login: 'dave', accounts: ['dave'], chooseUrl: 'x', repositoryAccess: { state: 'unknown', repository: 'dave/shop' } });
   expect(await connect('dave/shop')).toMatchObject({ ok: true, warnings: [expect.stringContaining('could not be checked')] });
+});
+
+it('checks a matching checkout when the named project predates its GitHub remote', async () => {
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  execFileSync('git', ['init', '-q', directory]);
+  execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', 'https://github.com/acme/shop']);
+  mkdirSync(join(directory, '.hypervibe'));
+  writeFileSync(join(directory, '.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'shop', environments: {} }));
+  const ctx = createCommandContext();
+  ctx.repos.projects.create({ name: 'shop' });
+  const commands = createCommandRegistry(ctx);
+  const check = vi.spyOn(signIn, 'connectGitHub').mockResolvedValue({ status: 'failed', message: 'offline' });
+  await runWithWorkspaceDirectories([directory], () => commands.execute('hv_connections', { provider: 'github', action: 'connect', project: 'shop' }));
+  expect(check).toHaveBeenCalledWith({ repository: 'acme/shop' });
+  expect(ctx.repos.projects.findByName('shop')?.gitRemoteUrl).toBeFalsy();
 });
