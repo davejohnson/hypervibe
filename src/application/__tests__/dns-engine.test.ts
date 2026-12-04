@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
-import { cloudDomainDnsOwner, dnsEngineState, observeEdgeDomainDns, ownedCloudDnsDomains, ownedGcpDnsDomains } from '../dns-engine.js';
+import { cloudDomainDnsOwner, dnsEngineState, edgeDomainDnsHoldings, observeEdgeDomainDns, ownedCloudDnsDomains, ownedGcpDnsDomains } from '../dns-engine.js';
 import type { HandoffReview } from '../../domain/plan/domain-handoff.js';
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { redactEngineOutput } from '../../adapters/engine/opentofu/runner.js';
@@ -332,6 +332,17 @@ describe('DNS shared application authority', () => {
     expect(await inspect(transferred, true)).toMatchObject({ traffic: { id: nativeId, address } });
     expect(f.inspectState.mock.lastCall?.[0]).toMatchObject({ state: { projectId: f.project.id, environmentId: f.environment.id } });
     expect(dnsEngineState(f.fresh(), 'cloudflare').environmentId).not.toBe(f.environment.id);
+    // Stopping the forwarding retires every record the moved state holds, whatever consumer name they were created under.
+    expect(edgeDomainDnsHoldings(transferred)).toBe('records');
+    f.actionType('destroy');
+    const removal = await prepareDnsEnginePlan({ ctx: f.ctx, project: f.project, environment: transferred, environmentSpec: f.spec,
+      owner: 'edge-domain', domain: name, records: [], remove: true }, f.deps);
+    expect(removal.blocked).toBeUndefined();
+    const releasePayload = f.ctx.secretStore.decryptObject<{ records: unknown[]; retired: Array<{ name: string; type: string; authority: { nativeId: string } }> }>(removal.descriptor!.payloadEncrypted);
+    expect(releasePayload.records).toEqual([]);
+    expect(releasePayload.retired).toMatchObject([{ name, type: 'CNAME', authority: { nativeId } }]);
+    expect(removal.descriptor).toMatchObject({ owner: 'edge-domain', state: { environmentId: f.environment.id } });
+    expect(removal.actions).toMatchObject([{ type: 'destroy', requiresConfirm: true, metadata: { engineSegment: { addresses: [address] } } }]);
     f.observations.set(`${name}|CNAME`, { status: 'present', value: [{ ...live, proxied: false }] });
     await expect(inspect(transferred, true)).rejects.toThrow(/identity|proxy/);
     f.observations.set(`${name}|CNAME`, { status: 'present', value: [live] });

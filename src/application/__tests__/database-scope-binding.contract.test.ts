@@ -102,6 +102,8 @@ describe('reviewed legacy database scope binding', () => {
         provider: 'railway', primaryExternalId: f.component.externalId, providerScope: { projectId, environmentId: stagingId },
         resourceIdentity: { volumeId: f.volume.id, volumeInstanceId: f.volume.instance.id },
       } } });
+    expect(result.actions[0].reason).toContain('find this database during recovery');
+    expect(result.actions[0].reason).toContain('.hypervibe/bindings.json');
     expect(JSON.stringify(result)).not.toContain('synthetic:private');
     expect(ctx.repos.components.findById(f.component.id)).toEqual(f.component);
     expect(await executePlanApply(ctx, { project: f.project, spec: f.spec, specRevision: result.specRevision,
@@ -148,6 +150,8 @@ describe('reviewed legacy database scope binding', () => {
     if ('error' in bindingPlan) throw new Error(bindingPlan.error);
     expect(bindingPlan.scope).toBe('database-bindings');
     expect(bindingPlan.actions).toHaveLength(1);
+    expect(bindingPlan.actions[0].reason).toContain('DATABASE_URL holds this database’s address');
+    expect(bindingPlan.actions[0].reason).toContain('find this database during recovery');
     const bindingDocument = ctx.repos.runs.findById(bindingPlan.planRunId)!.plan;
     expect(bindingDocument).not.toHaveProperty('overrides');
     expect(bindingDocument).not.toHaveProperty('inputRequired');

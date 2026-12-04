@@ -263,6 +263,7 @@ External sender verification remains pending until observed complete. Follow
 [delivery-event signing](../sendgrid-webhook-signing.md) and
 [Inbound Parse signing](../sendgrid-inbound-signing.md); their unsupported security
 transitions must not be replaced with deletion and recreation.
+[Disposable test inboxes](../disposable-inbound-email.md) use separate create-only SendGrid and DNS approvals for a new Google staging hostname.
 
 Declared generic webhooks are configuration only; they do not authorize vendor
 API calls. Compose callbacks from the exact public-service binding and a
