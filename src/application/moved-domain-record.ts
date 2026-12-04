@@ -29,7 +29,7 @@ import { googleRecordStore, type SharedRecordRead, type SharedRecordStore } from
  *   both, different                  -> stop and ask one question: use the shared copy, or keep this computer's copy
  *
  * Hypervibe does not try to work out which copy is right, and changes made at a provider by hand are not modelled.
- * People coordinate changes to a shared environment themselves. The only guard is that a write replaces exactly the
+ * People coordinate their own changes; no environment is treated as special. The only guard is that a write replaces exactly the
  * shared copy this computer last saw, so two changes cannot both land.
  *
  * Stopping the forwarding leaves `record: null` rather than deleting the object. A computer that still holds the old

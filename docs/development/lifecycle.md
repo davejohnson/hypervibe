@@ -184,7 +184,9 @@ Planning and source inspection use the recorded setup and provider identities. R
 
 ## Records shared between computers
 
-Several people work on one app. Everyday work, such as setting up your own test environment, needs no coordination. Changes to an environment people share, such as production or staging, are coordinated by the people making them. Hypervibe adds one basic guard: a write to a shared record replaces exactly the copy that computer last read, so two changes cannot both land.
+Several people work on one app, and every environment is treated the same. Hypervibe's code does not single out an environment by its name. How much an environment matters is a judgement: Hypervibe reports the signals (name, addresses, age, traffic, database size, what the person said it is for) and the assistant weighs them together before a risky change such as a deletion. People coordinate their own changes. Hypervibe adds one basic guard: a write to a shared record replaces exactly the copy that computer last read, so two changes cannot both land.
+
+When something was changed at a provider outside Hypervibe, Hypervibe does not guess. It says what it found, suggests what to do, and follows the person's decision. Before asking which copy to use, it uses what the person has already said they are doing to suggest the answer.
 
 For an environment with `hosting.managementState: project`, the copy in the project's cloud storage is the one everyone works from, and a computer's own records are a working copy. A computer with no copy uses the shared one and says so. A computer holding the only copy publishes it. When both exist and differ, Hypervibe does not work out which is right: it stops and asks one question, use the shared copy or keep this computer's copy, and the answer is given explicitly (`sharedRecord="use-shared"` or `"keep-local"`). A shared copy that cannot be read is unknown, never absent, and stops whatever depends on it. Changes made by hand at a provider are not modelled.
 
