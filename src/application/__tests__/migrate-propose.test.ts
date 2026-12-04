@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pointsAtSourceData, proposeTargetEnvironment, scopedToEnvironment } from '../migrate.js';
+import { pointsAtSourceData, proposeTargetEnvironment } from '../migrate.js';
 import { environmentSpecSchema, type EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 
 describe('proposed migration target', () => {
@@ -103,11 +103,4 @@ describe('migrated settings', () => {
     expect(pointsAtSourceData('sk-ant-abc')).toBe(false);
   });
 
-  it('leaves settings named for the source environment behind', () => {
-    expect(scopedToEnvironment('STAGING_AUTH_TEST_INBOX_TOKEN', 'staging')).toBe(true);
-    expect(scopedToEnvironment('PREVIEW_APP_TOKEN', 'preview-app')).toBe(true);
-    expect(scopedToEnvironment('PRODUCTION_KEY', 'staging')).toBe(false);
-    expect(scopedToEnvironment('PREVIEW_APP_TOKEN', 'preview')).toBe(true);
-    expect(scopedToEnvironment('SESSION_SECRET', 'staging')).toBe(false);
-  });
 });

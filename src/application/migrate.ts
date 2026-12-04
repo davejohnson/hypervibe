@@ -95,7 +95,7 @@ export type MigrateResult = (
   | { status: 'needs_release_approval'; confirmRelease: string; message: string }
   | { status: 'setup_saved'; message: string }
   | { status: 'source_inspected'; source: string; inventory: MigrationSourceInventory }
-  | { status: 'needs_secret_import'; keys: string[]; leftOut?: string[]; message: string }
+  | { status: 'needs_secret_import'; keys: string[]; message: string }
   | { status: 'needs_copy_approval'; database?: { tables: number; rows: string; version: string }; storage: string[]; message: string }
   | {
       status: 'migrated';
@@ -130,16 +130,6 @@ const MANAGED_KEY = /^(DATABASE_URL|DATABASE_PUBLIC_URL|DATABASE_PRIVATE_URL|PG[
  */
 export function pointsAtSourceData(value: string): boolean {
   return /^(postgres(ql)?|mysql|redis|rediss|mongodb(\+srv)?|amqps?):\/\//i.test(value.trim());
-}
-
-/**
- * A setting named for the source environment (STAGING_* when moving staging) is
- * that environment's own credential, often guarded to its hostname. It is left
- * out and listed, never copied.
- */
-export function scopedToEnvironment(key: string, environmentName: string): boolean {
-  const prefix = environmentName.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
-  return prefix.length > 0 && key.startsWith(`${prefix}_`);
 }
 
 /** A target environment equivalent to the source on OpenTofu-managed Google Cloud. */
@@ -205,15 +195,17 @@ export function mergeServiceSettings(reads: Array<{ service: string; variables: 
 }
 
 /** Explain skipped names without disclosing their runtime values. */
-function skippedSettingsNote(from: string, leftOut: string[], notCopied: { conflicting: string[]; unresolved: string[] }): string {
-  return (leftOut.length ? ` ${leftOut.join(', ')} ${leftOut.length === 1 ? 'is' : 'are'} named for ${from} and stay${leftOut.length === 1 ? 's' : ''} there.` : '')
-    + (notCopied.conflicting.length ? ` Not copied because services use different values: ${notCopied.conflicting.join(', ')}. Set ${notCopied.conflicting.length === 1 ? 'it' : 'them'} on the target yourself.` : '')
+function skippedSettingsNote(notCopied: { conflicting: string[]; unresolved: string[] }): string {
+  return (notCopied.conflicting.length ? ` Not copied because services use different values: ${notCopied.conflicting.join(', ')}. Set ${notCopied.conflicting.length === 1 ? 'it' : 'them'} on the target yourself.` : '')
     + (notCopied.unresolved.length ? ` Not copied because the source could not provide the real value: ${notCopied.unresolved.join(', ')}.` : '');
 }
 
-/** The runtime settings worth copying from a running source: not managed, not named for the source, not pointing at its data. */
+/**
+ * The runtime settings worth copying from a running source: not managed and not pointing at its data.
+ * A setting named after the source (STAGING_* when moving staging) is copied too: the target takes its place.
+ */
 async function sourceSettings(ctx: CommandContext, params: { project: Project; from: string; to: string; spec: ProjectSpec; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment; retainedDatabaseAliasImports?: string[]; secretId?: (key: string) => string }):
-Promise<{ values: Record<string, string>; keys: string[]; leftOut: string[]; notCopied: { conflicting: string[]; unresolved: string[] } } | { blocked: string }> {
+Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicting: string[]; unresolved: string[] } } | { blocked: string }> {
   const reads: Parameters<typeof mergeServiceSettings>[0] = [];
   for (const serviceName of Object.keys(params.sourceSpec.services)) {
     const service = ctx.repos.services.findByProjectAndName(params.project.id, serviceName);
@@ -234,8 +226,7 @@ Promise<{ values: Record<string, string>; keys: string[]; leftOut: string[]; not
   const retained = retainedAliasMatcher(params.retainedDatabaseAliasImports, params.secretId);
   const canImport = (key: string) => !declared.has(key) && !MANAGED_KEY.test(key) && !retained(key);
   const candidates = Object.keys(values).filter((key) => canImport(key) && !pointsAtSourceData(values[key]!)).sort();
-  const leftOut = candidates.filter((key) => scopedToEnvironment(key, params.from));
-  return { values, keys: candidates.filter((key) => !leftOut.includes(key)), leftOut, notCopied: { conflicting: conflicting.filter(canImport), unresolved: unresolved.filter(canImport) } };
+  return { values, keys: candidates, notCopied: { conflicting: conflicting.filter(canImport), unresolved: unresolved.filter(canImport) } };
 }
 
 /**
@@ -255,19 +246,19 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
   const settings = alreadyImported ? undefined : await sourceSettings(ctx, { ...params, retainedDatabaseAliasImports });
   if (settings && 'blocked' in settings) return { status: 'blocked', message: settings.blocked };
   if ((settings?.keys ?? alreadyImported)?.length === 0) {
-    const note = settings && skippedSettingsNote(params.from, settings.leftOut, settings.notCopied).trim();
+    const note = settings && skippedSettingsNote(settings.notCopied).trim();
     return { status: 'blocked', message: `There are no runtime settings to import into ${params.to}. Continue with hv_plan scope="infrastructure", hv_apply and hv_deploy. Copying data to this cloud is not available yet.`,
       ...(note && { warnings: [note] }) };
   }
   const store = await engineSecretStore(ctx, params.project, params.spec, params.to);
   if ('blocked' in store) return { status: 'blocked', message: store.blocked };
   if (settings) {
-    const { values, keys, leftOut, notCopied } = settings;
+    const { values, keys, notCopied } = settings;
     if (!params.importSecrets) {
       return {
-        status: 'needs_secret_import', keys, ...(leftOut.length ? { leftOut } : {}),
+        status: 'needs_secret_import', keys,
         message: `Hypervibe will copy ${keys.length} runtime setting(s) from ${params.from} into ${store.name} for ${params.to}. Values are copied directly and never shown.`
-          + skippedSettingsNote(params.from, leftOut, notCopied),
+          + skippedSettingsNote(notCopied),
       };
     }
     for (const key of keys) {
@@ -615,25 +606,17 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const aliasKeys = databaseEnvAliasKeys(spec.environments[params.to]!);
   // Keep superseded imports in the saved plan until its reviewed action retires them.
   const pendingAliases = (binding: EngineBinding) => (binding.pendingImportedSecrets ?? []).filter(key => aliasKeys.has(key));
-  const sourceScoped = (key: string) => !aliasKeys.has(key) && scopedToEnvironment(key, params.from);
-  const retired = recorded?.importedSecrets?.filter(sourceScoped) ?? [];
   const reviewRetiredSettings = (keys: string[]): MigrateResult => ({ status: 'needs_secret_import', keys,
     message: `Remove these obsolete setting names from the saved import list for ${params.to}: ${keys.join(', ')}.` });
-  if (retired.length && recorded?.importedSecrets) {
-    if (!params.importSecrets) return reviewRetiredSettings(retired);
-    ctx.repos.environments.updatePlatformBindings(context.environment.id, {
-      engine: { ...recorded, importedSecrets: recorded.importedSecrets.filter(key => !sourceScoped(key)) },
-    });
-  }
   if (!(environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets) {
     const settings = await sourceSettings(ctx, { project: params.project, from: params.from, to: params.to, spec, sourceSpec, sourceEnvironment,
       retainedDatabaseAliasImports: recorded?.retainedDatabaseAliasImports, secretId: key => engineSecretId(params.to, key) });
     if ('blocked' in settings) return { status: 'blocked', message: settings.blocked };
-    const { values, keys, leftOut, notCopied } = settings;
-    const note = skippedSettingsNote(params.from, leftOut, notCopied);
+    const { values, keys, notCopied } = settings;
+    const note = skippedSettingsNote(notCopied);
     if (keys.length && !params.importSecrets) {
       return {
-        status: 'needs_secret_import', keys, ...(leftOut.length ? { leftOut } : {}),
+        status: 'needs_secret_import', keys,
         message: `Hypervibe will copy ${keys.length} runtime setting(s) from ${params.from} into Google Secret Manager for ${params.to}. Values are copied directly and never shown.` + note,
       };
     }
