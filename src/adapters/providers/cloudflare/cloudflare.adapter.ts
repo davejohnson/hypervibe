@@ -551,6 +551,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
           existing = await (await this.rawRequest('GET', `/accounts/${scope.accountId}/workers/scripts/${encodeURIComponent(expected.name)}`)).text();
         } catch (error) {
           if (!(error instanceof CloudflareApiError) || error.status !== 404) {
+            if (error instanceof CloudflareApiError && error.status === 403) {
+              throw new Error(`The Cloudflare access saved for ${hostname} is not allowed to read Workers in its account. The maintenance page and traffic forwarding need a token with Workers Scripts and Workers Routes edit permission; connect a new token for this domain, then retry. Nothing was written.`);
+            }
             throw new Error(`Whether a Cloudflare Worker named ${expected.name} already exists could not be read. Nothing was written.`);
           }
         }
