@@ -41,6 +41,16 @@ export function privateEngineProjectPath(provider: string, projectId: string): s
   return fs.statSync(root, { throwIfNoEntry: false }) ? root : undefined;
 }
 
+export function savedEngineProjectPaths(projectId: string): string[] {
+  const engineRoot = path.join(getDataDir(), 'engine');
+  if (!fs.statSync(engineRoot, { throwIfNoEntry: false })) return [];
+  return fs.readdirSync(engineRoot, { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .map(entry => privateEngineProjectPath(entry.name, projectId))
+    .filter(projectPath => projectPath !== undefined)
+    .sort();
+}
+
 export function engineStatePaths(identity: EngineStateIdentity, dataDir = getDataDir()): EngineStatePaths {
   const root = path.join(dataDir, 'engine', ...engineStateKey(identity).split('/'));
   return {

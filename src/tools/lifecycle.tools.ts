@@ -1,5 +1,4 @@
-import { privateEngineProjectPath } from '../adapters/engine/opentofu/workspace.js';
-import { cloudEngines } from '../application/cloud-engines.js';
+import { savedEngineProjectPaths } from '../adapters/engine/opentofu/workspace.js';
 import { credentialRecoveryDeletionOwners } from '../domain/services/credential-lifecycle.service.js';
 import { domainHandoffDeletionOwners } from '../domain/services/domain-handoff-guard.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -112,7 +111,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
         const services = ctx.repos.services.findByProjectId(project.id);
         const warnings: string[] = [];
         try {
-          const retained = cloudEngines.map(({ id }) => privateEngineProjectPath(id, project.id)).filter(path => path !== undefined);
+          const retained = savedEngineProjectPaths(project.id);
           if (retained.length) warnings.push('Saved cloud resource records and plans may be needed to finish cloud teardown. Hypervibe keeps them in ' + retained.join(', ') + '.');
         } catch {
           warnings.push('Hypervibe could not check which cloud resource records are on this computer. Local project removal keeps those files.');

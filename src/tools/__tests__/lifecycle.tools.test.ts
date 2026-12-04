@@ -344,7 +344,7 @@ describe('hv_destroy', () => {
     const t = await makeClient();
     try {
       const project = new ProjectRepository().create({ name: 'sample-app' });
-      const folders = ['aws', 'azure', 'gcp'].map(provider => path.join(tempDir, 'engine', provider, project.id));
+      const folders = ['aws', 'azure', 'gcp', 'dns-cloudflare', 'dns-gcp'].map(provider => path.join(tempDir, 'engine', provider, project.id));
       const other = path.join(tempDir, 'engine', 'gcp', 'other-project');
       for (const dir of [...folders, other]) {
         mkdirSync(dir, { recursive: true });
@@ -365,7 +365,7 @@ describe('hv_destroy', () => {
   it('can remove local project records even if the saved cloud files cannot be inspected', async () => {
     const t = await makeClient();
     const project = new ProjectRepository().create({ name: 'local-only' });
-    vi.spyOn(engineWorkspace, 'privateEngineProjectPath').mockImplementation(() => { throw new Error('Cannot inspect directory'); });
+    vi.spyOn(engineWorkspace, 'savedEngineProjectPaths').mockImplementation(() => { throw new Error('Cannot inspect directory'); });
     const result = await t.call('hv_destroy', { project: project.name, scope: 'project', confirm: true });
     expect(result.ok).toBe(true);
     expect(result.warnings?.join(' ')).toContain('could not check');
