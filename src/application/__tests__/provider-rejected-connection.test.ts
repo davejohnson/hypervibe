@@ -123,14 +123,12 @@ it.each([['api_key_expired', 'failed'], ['permission_error', 'verified']])('hand
   const f = fixture('stripe', { secretKey });
   const selected = getStripeAdapter('example/shop', { mode: 'sandbox' });
   if ('error' in selected) throw new Error(selected.error);
-  vi.stubGlobal('fetch', () => Response.json({ error: { type: 'invalid_request_error', code, message: code === 'api_key_expired' ? secretKey : 'The request failed' } }, { status: 401 }));
+  vi.stubGlobal('fetch', () => Response.json({ error: { type: 'invalid_request_error', code, message: 'Stripe rejected ' + secretKey } }, { status: 401 }));
   const products = selected.adapter.listProducts(selected.mode);
   await expect(products).rejects.toThrow();
   expect(f.status()).toBe(status);
-  if (status === 'failed') {
-    await expect(products).rejects.toThrow(/replace.*sandbox.*key/i);
-    await expect(products).rejects.not.toThrow(secretKey);
-  }
+  await expect(products).rejects.not.toThrow(secretKey);
+  if (status === 'failed') await expect(products).rejects.toThrow(/replace.*sandbox.*key/i);
 });
 
 it('reports which key expired in a paired Stripe connection and leaves separately saved credentials alone', async () => {

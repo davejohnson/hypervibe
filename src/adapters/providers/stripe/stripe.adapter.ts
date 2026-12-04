@@ -1,3 +1,4 @@
+import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
 
@@ -295,7 +296,7 @@ export class StripeAdapter {
     }
     if (!response.ok) {
       throw new StripeApiError(
-        payload.error?.message || `Stripe API error: ${response.status}`,
+        redactExactValues(payload.error?.message || `Stripe API error: ${response.status}`, [apiKey]),
         response.status
       );
     }
