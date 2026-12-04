@@ -41,7 +41,8 @@ const projectSpecRepo = new ProjectSpecRepository();
  * Get a GitHub adapter, using scoped connection if available.
  * @param scopeHint - Optional scope hint (e.g., "owner/repo" or "owner/*") for finding scoped tokens
  */
-export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter } | { error: string } {
+/** `connectionScope` is the scope of the saved connection that matched (null for the unscoped one), not the repository asked about. */
+export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter; connectionScope: string | null } | { error: string } {
   const connection = connectionRepo.findBestVerifiedMatch('github', scopeHint);
   if (!connection) {
     return { error: `No verified GitHub connection found. ${formatConnectionGuidance('github', { scope: scopeHint })}` };
@@ -50,9 +51,9 @@ export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter }
   const secretStore = getSecretStore();
   const credentials = secretStore.decryptObject<GitHubCredentials>(connection.credentialsEncrypted);
   const adapter = new GitHubAdapter();
-  adapter.connect(credentials);
+  adapter.connect(credentials, connectionRepo.onCredentialRejected(connection));
 
-  return { adapter };
+  return { adapter, connectionScope: connection.scope };
 }
 
 /** Usage is read-only and optional: a missing connection or permission is an answer, not a failure. */

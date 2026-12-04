@@ -33,6 +33,10 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   }
   if (command === 'hv_migrate') return [input.from, input.to];
   if (command === 'hv_plan' && input.scope === 'shared-database' && !input.env) return envs.map(([name]) => name);
+  if (command === 'hv_plan' && input.scope === 'test-inbound-email') {
+    const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, input.scope) : undefined;
+    return [name, name && spec?.environments[name]?.inboundTestEmail?.fromEnvironment];
+  }
   if (command === 'hv_plan' && input.scope === 'domain-handoff') {
     const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : undefined;
     return [name, name && spec?.environments[name]?.edgeDomain?.fromEnvironment];
@@ -82,7 +86,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     }
   }
   const knownTargets = [...savedTargets, input.env, input.from, input.to];
-  const crossEnvironment = ['credentials', 'domain-handoff', 'shared-database'].includes(String(input.scope));
+  const crossEnvironment = ['credentials', 'domain-handoff', 'test-inbound-email', 'shared-database'].includes(String(input.scope));
 
   const roots = new Set((currentWorkspaceDirectories() ?? [process.cwd()]).map(dir => findRepoRoot(dir)));
   const stored = project ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(project.id)?.document) : undefined;

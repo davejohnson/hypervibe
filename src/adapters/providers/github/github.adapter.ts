@@ -1,3 +1,5 @@
+import { gitHubApiFetch, GitHubApiError, RejectedGitHubToken } from './github-api-fetch.js';
+export { GitHubApiError } from './github-api-fetch.js';
 import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
 import type { ReleaseArtifact, ReleaseRun, RollbackHistoryReader, WorkflowAttemptJob, WorkflowHistory } from '../../../domain/ports/github-workflow-history.port.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
@@ -46,6 +48,8 @@ export const GitHubCredentialsSchema = z.object({
   packageReadToken: z.string().min(1).optional(),
   // Set by the browser sign-in (src/application/github-sign-in.ts); apiToken is then renewed access, not a pasted key.
   refreshToken: z.string().min(1).optional(),
+  // GitHub's number for the signed-in account. A pasted package key stays only with this account.
+  userId: z.number().int().positive().safe().optional(),
   accessExpiresAt: z.iso.datetime().optional(),
   refreshExpiresAt: z.iso.datetime().optional(),
 }).strict();
@@ -80,17 +84,6 @@ export interface GitHubActionsVariable {
   updated_at?: string;
 }
 
-export class GitHubApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly documentationUrl?: string
-  ) {
-    super(message);
-    this.name = 'GitHubApiError';
-  }
-}
-
 function isGitHubNotFound(error: unknown): error is GitHubApiError {
   return error instanceof GitHubApiError && error.status === 404;
 }
@@ -101,20 +94,26 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   readonly name = 'github';
   private credentials: GitHubCredentials | null = null;
 
-  connect(credentials: unknown): void {
+  private fetchApi = gitHubApiFetch();
+  private onCredentialRejected?: () => boolean;
+
+  connect(credentials: unknown, onCredentialRejected?: () => boolean): void {
     this.credentials = credentials as GitHubCredentials;
+    // The sign-in renewal path owns the durable status of a refreshable credential.
+    this.onCredentialRejected = this.credentials?.refreshToken ? undefined : onCredentialRejected;
+    this.fetchApi = gitHubApiFetch(this.onCredentialRejected);
   }
 
   readSourceArchive(repository: string, revision: string) {
     if (!this.credentials) throw new Error('The GitHub repository connection is unavailable.');
-    return readGitHubSourceArchive(this.credentials.apiToken, repository, revision);
+    return readGitHubSourceArchive(this.credentials.apiToken, repository, revision, this.fetchApi);
   }
 
   /** This month's Actions usage for the account that owns the repository. Read-only; never throws. */
   async readActionsUsage(owner: string, repo: string, now = new Date()): Promise<import('./github-actions-usage.js').ActionsUsageReport> {
     if (!this.credentials) return { state: 'unknown', reason: 'The GitHub repository connection is unavailable.' };
     const { readGitHubActionsUsage } = await import('./github-actions-usage.js');
-    return readGitHubActionsUsage({ token: this.credentials.apiToken, owner, repo, now });
+    return readGitHubActionsUsage({ token: this.credentials.apiToken, owner, repo, now, fetchImpl: this.fetchApi });
   }
 
   async inspectRepositoryVariables(scope: string, name: string | undefined, limit: number): Promise<Record<string, unknown>> {
@@ -122,11 +121,11 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     try {
       if (!this.credentials) throw new Error('Unconnected');
       const { GitHubRepositoryVariablesAdapter } = await import('./github-repository-variables.adapter.js');
-      const variables = new GitHubRepositoryVariablesAdapter(this.credentials);
+      const variables = new GitHubRepositoryVariablesAdapter(this.credentials, this.onCredentialRejected);
       const selected = name === undefined ? undefined : variables.normalizeName(name);
       const observed = await variables.observe(scope);
       if (observed.state !== 'present') return { resource, observation: 'unknown', variables: [], truncated: false, partial: true,
-        reason: 'Complete repository-variable inventory could not be verified.' };
+        reason: observed.state === 'unknown' ? observed.reason : 'Complete repository-variable inventory could not be verified.' };
       const matches = selected ? observed.value.variables.filter(variable => variable.name === selected) : observed.value.variables;
       return { resource, observation: matches.length ? 'present' : 'absent',
         repositoryId: observed.value.repository.nativeId, repository: observed.value.repository.path,
@@ -167,7 +166,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       options.body = JSON.stringify(body);
     }
 
-    const response = await fetch(`${GITHUB_API_URL}${endpoint}`, options);
+    const response = await this.fetchApi(`${GITHUB_API_URL}${endpoint}`, options);
 
     if (!response.ok) {
       let errorMessage = `GitHub API error: ${response.status} ${response.statusText}`;
@@ -203,7 +202,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       throw new Error('Not connected. Call connect() first.');
     }
 
-    const response = await fetch(`${GITHUB_API_URL}${endpoint}`, {
+    const response = await this.fetchApi(`${GITHUB_API_URL}${endpoint}`, {
       method,
       headers: {
         Authorization: `Bearer ${this.credentials.apiToken}`,
@@ -234,7 +233,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       if (!this.credentials) {
         throw new Error('Not connected. Call connect() first.');
       }
-      const response = await fetch(`${GITHUB_API_URL}/user`, {
+      const response = await this.fetchApi(`${GITHUB_API_URL}/user`, {
         method: 'GET',
         redirect: 'error',
         signal: AbortSignal.timeout(10_000),
@@ -1020,11 +1019,12 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     const signal = AbortSignal.timeout(15_000);
     let redirect: Response;
     try {
-      redirect = await fetch(`${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifactId}/zip`, {
+      redirect = await this.fetchApi(`${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifactId}/zip`, {
         method: 'GET', redirect: 'manual', signal,
         headers: { Authorization: `Bearer ${this.credentials.apiToken}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': GITHUB_API_VERSION },
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof RejectedGitHubToken) throw error;
       throw new Error('Could not read the release artifact download receipt.');
     }
     if (redirect.status !== 302) throw new Error(`Artifact download unavailable (${redirect.status}).`);
@@ -1364,17 +1364,17 @@ providerRegistry.register({
     displayName: 'GitHub',
     category: 'deployment',
     credentialsSchema: GitHubCredentialsSchema,
-    setupHelpUrl: 'https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages&description=Hypervibe%20CI%20deploys',
     credentials: {
       defaultScalarKey: 'apiToken',
+      guidedSetupAction: 'connect',
       localEnvInputs: localConnectionRoleInputs('github'),
       // Written only by the browser sign-in; never asked for or accepted in a form.
-      agentManagedKeys: ['refreshToken', 'accessExpiresAt', 'refreshExpiresAt'],
+      agentManagedKeys: ['refreshToken', 'userId', 'accessExpiresAt', 'refreshExpiresAt'],
     },
   },
-  factory: (credentials) => {
+  factory: (credentials, onCredentialRejected) => {
     const adapter = new GitHubAdapter();
-    adapter.connect(credentials);
+    adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
   credentialUpdate: githubPackageReadCredentialUpdate(async apiToken => {

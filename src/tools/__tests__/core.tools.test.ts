@@ -783,6 +783,20 @@ describe('hv_spec', () => {
       });
       expect(new ProjectRepository().findByName('fresh-agent-app')).toBeNull();
 
+      // A file left by an earlier version: one empty connection slot, one in use, one under the owner's own comment.
+      const oldSlotHint = '; add the value locally, then reference this key with hv_connections.';
+      writeFileSync(path.join(repoDir, '.env'), [
+        `# Hypervibe: Key that lets Railway pull the app's private image from GitHub${oldSlotHint}`,
+        'HYPERVIBE_GITHUB_PACKAGES_TOKEN=',
+        '',
+        `# Hypervibe: Manage deployments through the selected Railway workspace connection.${oldSlotHint}`,
+        'HYPERVIBE_RAILWAY_TOKEN=railway-value-in-use',
+        '',
+        '# mine',
+        'HYPERVIBE_SENDGRID_API_KEY=',
+        '',
+      ].join('\n'), { mode: 0o600 });
+
       const initialized = await t.call('hv_spec', {
         project: 'fresh-agent-app',
         spec: {
@@ -832,16 +846,14 @@ describe('hv_spec', () => {
         project: 'fresh-agent-app',
         runtime: { kind: 'node', version: '24' },
       });
+      // Connection keys are pasted on Hypervibe's local page: no slot is written, and the old empty one is cleared.
       const initializedLocalEnv = readFileSync(path.join(repoDir, '.env'), 'utf8');
-      for (const key of ['HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_GITHUB_TOKEN', 'HYPERVIBE_RAILWAY_TOKEN']) {
-        expect(initializedLocalEnv).toMatch(new RegExp(`# Hypervibe: [^\\n]+\\n${key}=`));
-      }
-      expect(initialized.data.localEnv.addedKeys).toEqual([
-        'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-        'HYPERVIBE_GITHUB_TOKEN',
-        'HYPERVIBE_RAILWAY_TOKEN',
-      ]);
-      expect(initializedLocalEnv).toContain('GitHub API token for repository and workflow management');
+      expect(initializedLocalEnv).not.toContain('HYPERVIBE_GITHUB_PACKAGES_TOKEN');
+      expect(initializedLocalEnv).toContain(`${oldSlotHint}\nHYPERVIBE_RAILWAY_TOKEN=railway-value-in-use\n`);
+      expect(initializedLocalEnv).toContain('# mine\nHYPERVIBE_SENDGRID_API_KEY=\n');
+      expect(initialized.data.localEnv.removedKeys).toEqual(['HYPERVIBE_GITHUB_PACKAGES_TOKEN']);
+      expect(initialized.data.localEnv.addedKeys).toEqual([]);
+      expect(initializedLocalEnv).not.toContain('HYPERVIBE_GITHUB_TOKEN');
 
       rmSync(path.join(repoDir, '.env'));
 
@@ -1794,7 +1806,7 @@ describe('hv_spec', () => {
     await t.close();
   });
 
-  it('checks the package role before a managed private image pull, including a combined PAT', async () => {
+  it('checks the package key before a managed private image pull, including an older key covering both', async () => {
     const t = await makeClient();
     const scope = 'acme/private-image-app';
     const envPath = path.join(tempDir, '.env');
@@ -1821,7 +1833,7 @@ describe('hv_spec', () => {
     const missing = saved.data.connections.missing.find((item: { provider: string }) => item.provider === 'github');
     expect(missing).toMatchObject({
       scope, environments: ['production'], missingCredentialKeys: ['packageReadToken'],
-      guidance: expect.stringContaining('packageReadToken'),
+      guidance: expect.stringContaining('Railway needs one pasted GitHub key (read:packages)'),
     });
     expect(JSON.stringify(missing)).not.toContain('fixture-combined-pat');
     expect((await connect(scope, true)).ok).toBe(true);
@@ -1866,7 +1878,7 @@ describe('hv_spec', () => {
         const listed = await t.call('hv_connections', { project, view: 'requirements', environment: 'production' });
         const github = listed.data.connections.find((item: { provider: string }) => item.provider === 'github');
         const missing = saved.data.connections.missing.find((item: { provider: string }) => item.provider === 'github');
-        const slots = saved.data.localEnv.addedKeys.filter((key: string) => key.startsWith('HYPERVIBE_GITHUB'));
+        const slots = (saved.data.localEnv?.addedKeys ?? []).filter((key: string) => key.startsWith('HYPERVIBE_GITHUB'));
         if (state === 'wildcard with package access') {
           expect(missing).toBeUndefined();
           expect(github.status).toBe('verified');
@@ -1890,22 +1902,39 @@ describe('hv_spec', () => {
           expect(reread.data.connections.missing).toContainEqual(expect.objectContaining({ scope, missingCredentialKeys: ['packageReadToken'] }));
           return;
         }
-        const exact = state === 'exact';
         const needPrimary = state === 'new';
+        // The key goes on the connection that holds GitHub access; the browser sign-in has no scope.
+        const keyScope = state === 'exact' ? scope : state === 'owner wildcard' ? 'acme/*' : undefined;
         expect(missing.environments).toEqual(needPrimary ? ['production', 'staging'] : ['production']);
         expect(missing.missingCredentialKeys).toEqual(needPrimary ? ['apiToken', 'packageReadToken'] : ['packageReadToken']);
-        expect(slots).toEqual(exact ? ['HYPERVIBE_GITHUB_PACKAGES_TOKEN'] : ['HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_GITHUB_TOKEN']);
+        // The key is pasted on the local page, so no file slot is written for it.
+        expect(slots).toEqual([]);
         expect(missing.connectionAction).toEqual(github.connectionAction);
-        const described = await t.call('hv_connections', github.connectionAction);
-        const setup = described.data.connectionSetup;
-        expect(setup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(exact ? ['packageReadToken'] : ['apiToken', 'packageReadToken']);
+        let action = github.connectionAction;
+        if (needPrimary) {
+          const first = (await t.call('hv_connections', action)).data.connectionSetup;
+          expect(first.credentialExample).toBe(`hv_connections project="${project}" provider="github" scope="${scope}" action="connect"`);
+          expect(JSON.stringify(first)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|github\.com\/settings\//);
+          expect(missing.guidance).toContain('Railway then needs one pasted GitHub key (read:packages)');
+          // The person signs in through the browser.
+          new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null,
+            credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'signed-in-access', login: 'acme-owner' }) }]);
+          action = (await t.call('hv_spec', { project })).data.connections.missing.find((item: { provider: string }) => item.provider === 'github').connectionAction;
+        }
+        expect(action).toEqual({ project, provider: 'github', action: 'describe', role: 'packageReadToken', ...(keyScope ? { scope: keyScope } : {}) });
+        const setup = (await t.call('hv_connections', action)).data.connectionSetup;
+        expect(setup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(['packageReadToken']);
+        expect(new URL(setup.recommendedSetupUrl).searchParams.get('scopes')).toBe('read:packages');
         const example = setup.credentialExample;
-        expect(example).toContain(`scope="${scope}"`);
-        expect(example).toContain(exact ? 'credentialsKey="packageReadToken"' : 'credentialsMap=');
-        writeFileSync(path.join(tempDir, '.env'), 'HYPERVIBE_GITHUB_TOKEN=api-value\nHYPERVIBE_GITHUB_PACKAGES_TOKEN=packages-value\n');
-        const credentialsRef = /credentialsRef="([^"]+)"/.exec(example)![1].replace('/absolute/path', tempDir);
-        const keys = exact ? { credentialsKey: 'packageReadToken' } : { credentialsMap: JSON.parse(/credentialsMap=(\{[^}]+\})/.exec(example)![1]) };
-        expect((await t.call('hv_connections', { provider: 'github', project, scope, credentialsRef, ...keys })).ok).toBe(true);
+        expect(example).toContain('action="connect" role="packageReadToken"');
+        expect(example).not.toContain('credentialsRef');
+        if (keyScope) expect(example).toContain(`scope="${keyScope}"`);
+        else expect(example).not.toContain('scope=');
+        // A key already kept in a private file still works through its reference.
+        writeFileSync(path.join(tempDir, '.env'), 'HYPERVIBE_GITHUB_PACKAGES_TOKEN=packages-value\n');
+        const credentialsRef = `dotenv:${path.join(tempDir, '.env')}#HYPERVIBE_GITHUB_PACKAGES_TOKEN`;
+        expect((await t.call('hv_connections', { provider: 'github', project, ...(keyScope ? { scope: keyScope } : {}),
+          credentialsRef, credentialsKey: 'packageReadToken' })).ok).toBe(true);
         const reread = await t.call('hv_spec', { project });
         expect(reread.data.connections.missing).not.toContainEqual(expect.objectContaining({ provider: 'github' }));
       } finally {
@@ -2280,6 +2309,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
   }
 
   function mockPendingGitHubPublication(_projectName: string, pullRequestNumber: number) {
+    // GitHub has no applied deployment marker for this fixture yet.
+    vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue(null);
     const getFileContent = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
@@ -3226,6 +3257,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
   });
 
   it.each(['repository', 'global'])('returns actionable package setup for a %s GitHub primary when plan/apply need a Railway image pull', async primary => {
+    const unexpectedRequest = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request in the package setup fixture'));
     const t = await makeClient();
     await t.call('hv_spec', {
       spec: {
@@ -3247,7 +3279,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const primaryConnection = repo.create({ provider: 'github', scope: primary === 'repository' ? scope : null,
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'gh-token', login: 'davejohnson' }) });
     repo.updateStatus(primaryConnection.id, 'verified');
-    const expectedKeys = primary === 'repository' ? ['packageReadToken'] : ['apiToken', 'packageReadToken'];
+    // Either saved connection already holds GitHub access; only the Railway image key is missing.
+    const expectedKeys = ['packageReadToken'];
     const project = new ProjectRepository().findByName('ci-missing-image-token-app')!;
     bindObservedRailwayWeb(project);
     const { getFileContent, setSecret } = mockPendingGitHubPublication(
@@ -3307,14 +3340,16 @@ describe('hv_plan / hv_status / hv_apply', () => {
       provider: 'github',
       scope, requiredCredentialKeys: expectedKeys,
     }));
-    expect(syncPlan.warnings).toContainEqual(expect.stringContaining(primary === 'repository' ? 'credentialsKey="packageReadToken"' : 'credentialsMap='));
+    expect(syncPlan.warnings).toContainEqual(expect.stringContaining('action="connect" role="packageReadToken"'));
     expect(syncPlan.next).toEqual(['hv_connections', 'hv_plan']);
     const setup = expectActionableConnectionSetup(syncPlan.data.connectionSetup, {
       provider: 'github',
       project: 'ci-missing-image-token-app',
-      scope: 'davejohnson/ci-missing-image-token-app',
+      ...(primary === 'repository' ? { scope } : {}),
     });
     expect(setup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(expectedKeys);
+    // The command names the connection that receives the key; a connection without a scope gets none.
+    if (primary === 'global') expect(setup.credentialExample).not.toContain('scope=');
     expect(syncPlan.agentInstruction).toMatchObject({ action: 'ask_user' });
     expect(syncPlan.agentInstruction.message).toContain('exact clickable setup links');
     expect(syncPlan.agentInstruction.message).toContain('offer to open');
@@ -3331,15 +3366,16 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expectActionableConnectionSetup(apply.error.details.connectionSetup, {
       provider: 'github',
       project: 'ci-missing-image-token-app',
-      scope: 'davejohnson/ci-missing-image-token-app',
+      ...(primary === 'repository' ? { scope } : {}),
     });
-    if (primary === 'repository') expect(apply.hint).not.toContain('combined classic PAT');
-    else expect(apply.hint).toContain('combined classic PAT');
-    expect(apply.hint).toContain('read:packages');
+    expect(apply.hint).not.toMatch(/combined|classic PAT|HYPERVIBE_GITHUB_TOKEN/);
+    expect(apply.hint).toContain('Railway needs one pasted GitHub key (read:packages)');
     expect(apply.hint).toContain('connectionSetup');
     expect(apply.next).toEqual(['hv_connections', 'hv_plan', 'hv_apply']);
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'RAILWAY_API_TOKEN', 'railway-token');
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'IMAGE_REGISTRY_TOKEN', expect.any(String));
+    expect(repo.findById(primaryConnection.id)?.status).toBe('verified');
+    expect(unexpectedRequest).not.toHaveBeenCalled();
     await t.close();
   });
 

@@ -36,6 +36,11 @@ struct CurrentCoreConnectionsContractTests {
             let catalog = try await client.connectionCatalog(project: project)
             #expect(catalog.connections == [saved])
             #expect(catalog.providers.contains { $0.name == "railway" })
+            // GitHub is a browser sign-in: the app offers guided setup, not a required token field.
+            let github = try #require(catalog.providers.first { $0.name == "github" })
+            #expect(github.requiresAgentSetup)
+            #expect(github.localSetup?.connectionAction == "connect")
+            #expect(github.setupLinks.isEmpty)
         }
     }
 }

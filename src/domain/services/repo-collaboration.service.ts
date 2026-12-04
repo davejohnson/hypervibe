@@ -6,7 +6,7 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import type { Project } from '../entities/project.entity.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import type { CollaborationSpec, ProjectSpec } from '../spec/spec.schema.js';
-import { formatConnectionGuidance } from './connection-guidance.js';
+import { formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import {
   canonicalPullRequestTemplateContent,
   GITHUB_PULL_REQUEST_TEMPLATE,
@@ -268,7 +268,7 @@ export function isGitHubCollaborationAction(action: PlanAction): boolean {
 
 export function githubCollaborationPermissionProblem(
   verification: { scopes?: string[] },
-  options: { repo?: string } = {}
+  options: { connectionScope: string | null }
 ): { missingScopes: string[]; hint: string } | null {
   if (!verification.scopes?.length) return null;
   const scopes = new Set(verification.scopes);
@@ -276,14 +276,7 @@ export function githubCollaborationPermissionProblem(
   if (missingScopes.length === 0) return null;
   return {
     missingScopes,
-    hint: [
-      `The GitHub apiToken is verified but missing classic PAT scope(s): ${missingScopes.join(', ')}.`,
-      'Repository collaboration setup needs repo access to write issue templates, labels, pull request templates, and branch protection.',
-      formatConnectionGuidance('github', {
-        scope: options.repo,
-        intro: 'Reconnect GitHub with repository collaboration permissions.',
-      }),
-    ].join(' '),
+    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'write issue templates, labels, pull request templates and branch protection', options.connectionScope),
   };
 }
 
@@ -446,7 +439,7 @@ export async function applyGitHubCollaboration(params: {
       error: verification.error ?? 'GitHub connection verification failed',
     };
   }
-  const permissionProblem = githubCollaborationPermissionProblem(verification, { repo });
+  const permissionProblem = githubCollaborationPermissionProblem(verification, { connectionScope: adapterResult.connectionScope });
   if (permissionProblem) {
     return {
       success: false,

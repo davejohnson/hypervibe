@@ -2,6 +2,8 @@ import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import { requiresActionConfirmation, type PlanActionType } from './plan.types.js';
 import { githubFileReviewComments } from '../services/github-file-review.js';
 import { reportField } from './plan-report-fields.js';
+import { parse as parseDomain } from 'tldts';
+import { dnsHostnameSchema } from '../spec/dns.schema.js';
 
 export const transferAccessCheckScope = 'Google Cloud transfer access check';
 export const transferFileAccessCheckScope = 'Google Cloud export file access check';
@@ -43,6 +45,8 @@ export interface PlanReport {
   planId: string;
   project: string;
   environment?: string;
+  hostingProvider?: 'cloudrun' | 'aws' | 'azure' | 'railway';
+  siteHostname?: string;
   scope: string;
   setupPurpose?: 'google-project-rename' | 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
   bucketCopy?: { storageName: string; sourceBucket: string; targetBucket: string; copyAccount: string };
@@ -61,6 +65,14 @@ export interface PlanReport {
 }
 
 const actionTypes = new Set<unknown>(['create', 'update', 'replace', 'destroy', 'noop']);
+
+/** Link only an exact public hostname. Saved specs may predate hostname validation. */
+export function reportSiteHostname(value: unknown): string | undefined {
+  const hostname = dnsHostnameSchema.safeParse(value).data;
+  if (!hostname) return;
+  const parsed = parseDomain(hostname);
+  if (parsed.isIcann && parsed.domain && !hostname.endsWith('.arpa')) return hostname;
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -88,10 +100,9 @@ function strings(value: unknown, format = display): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string').map(format) : [];
 }
 
-function repositoryPath(value: string): string {
-  const valid = value.length <= 512 && !/[^A-Za-z0-9._/-]/.test(value)
+export function isReportRepositoryPath(value: string): boolean {
+  return value.length <= 512 && !/[^A-Za-z0-9._/-]/.test(value)
     && value.split('/').every(part => part && part !== '.' && part !== '..');
-  return valid ? display(value) : 'Unrecognized file path';
 }
 
 // Older plan records embed unrestricted shell commands in these descriptions.
@@ -159,7 +170,8 @@ export function actionForReport(value: unknown, confirmIds?: ReadonlySet<string>
       continue;
     }
     if (publication && entry.field.startsWith('file:')) {
-      const path = repositoryPath(entry.field.slice(5));
+      const candidate = entry.field.slice(5);
+      const path = isReportRepositoryPath(candidate) ? display(candidate) : 'Unrecognized file path';
       repositoryFiles.push({ path, comments: githubFileReviewComments(entry) });
       fields.push('file:' + path);
     } else {
@@ -208,6 +220,7 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
   confirmActions?: readonly string[] | 'all';
 }): PlanReport {
   const bucketCopy = input.setupPurpose === 'railway-bucket-copy' ? reportBucketCopy(input.bucketCopy) : undefined;
+  const siteHostname = reportSiteHostname(input.siteHostname);
   const warnings = strings(input.warnings, reviewMessage);
   const blocked = new Set(strings(input.blocked, reviewMessage));
   const actions: PlanReportAction[] = [];
@@ -228,6 +241,8 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
   return {
     planId: input.planId, project: display(input.project), scope: display(input.scope),
     ...(input.environment ? { environment: display(input.environment) } : {}),
+    ...(siteHostname && { siteHostname }),
+    ...(input.hostingProvider && { hostingProvider: input.hostingProvider }),
     ...(input.target ? { target: display(input.target) } : {}),
     ...(input.cloudTarget ? { cloudTarget: displayCloudTarget(input.cloudTarget) } : {}),
     ...(input.billingAccount ? { billingAccount: display(input.billingAccount) } : {}),

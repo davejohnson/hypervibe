@@ -8,14 +8,15 @@ export interface CredentialRole {
   creationUrl: string;
 }
 
+/** GitHub's form for the one key still pasted: read:packages, so Railway can pull the app's private image. */
+export const GITHUB_PACKAGE_KEY_URL = 'https://github.com/settings/tokens/new?scopes=read:packages';
+
 const roles: Record<string, CredentialRole[]> = {
   github: [
-    { issuer: 'GitHub', sourceVariable: 'HYPERVIBE_GITHUB_TOKEN', credentialKey: 'apiToken', destinationRole: 'provider-management',
-      description: 'GitHub API token for repository and workflow management through the Hypervibe connection', permissions: ['repo', 'workflow'],
-      creationUrl: 'https://github.com/settings/tokens/new?scopes=repo,workflow' },
+    // Repository access comes from the browser sign-in. This is the one key still pasted.
     { issuer: 'GitHub', sourceVariable: 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', credentialKey: 'packageReadToken', destinationRole: 'package-read',
-      description: 'GitHub Packages read token for private package and image pulls. GitHub issues GITHUB_TOKEN per job. A build may receive this package credential as NODE_AUTH_TOKEN',
-      permissions: ['read:packages'], creationUrl: 'https://github.com/settings/tokens/new?scopes=read:packages' },
+      description: 'Key that lets Railway pull the app\'s private image from GitHub. Needed only for apps hosted on Railway: the GitHub sign-in cannot read GitHub Packages',
+      permissions: ['read:packages'], creationUrl: GITHUB_PACKAGE_KEY_URL },
   ],
   sendgrid: [
     { issuer: 'SendGrid', sourceVariable: 'HYPERVIBE_SENDGRID_API_KEY', credentialKey: 'apiKey', destinationRole: 'provider-management',
@@ -35,8 +36,9 @@ export function connectionRoles(provider: string, selected?: readonly string[]):
   return (roles[provider] ?? []).filter(role => !selected || (role.credentialKey && selected.includes(role.credentialKey)));
 }
 
+/** Each of these keys is pasted on Hypervibe's local page; the name stays valid for an existing file reference. */
 export function localConnectionRoleInputs(provider: string) {
   return connectionRoles(provider).flatMap(role => role.credentialKey ? [{
-    envKey: role.sourceVariable, credentialKeys: [role.credentialKey], comment: role.description,
+    envKey: role.sourceVariable, credentialKeys: [role.credentialKey], comment: role.description, connectPage: true,
   }] : []);
 }

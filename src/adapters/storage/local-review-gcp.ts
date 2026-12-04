@@ -139,6 +139,24 @@ function bootstrapNeedsDisclosure(saved: SavedSetup, report: PlanReport): boolea
     action.type !== 'noop' && action.addresses.some(address => Object.hasOwn(resources,address)));
 }
 
+function historicalSetupReport(scope: Scope, value: PlanReport): PlanReport {
+  const connection = reviewRecord(value.bootstrapConnection);
+  return makePlanReport({
+    planId:value.planId, project:value.project, scope:'Google Cloud project setup', target:scope.gcpProjectId,
+    cloudTarget:{provider:'gcp',projectId:scope.gcpProjectId}, approval:'whole-plan',
+    createdAt:typeof value.createdAt === 'string' ? value.createdAt : undefined,
+    setupPurpose:value.setupPurpose, bucketCopy:value.bucketCopy, warnings:value.warnings, blocked:value.blocked, ciReleaseAccess:value.ciReleaseAccess, runtimeObservationAccess:value.runtimeObservationAccess,
+    billingAccount:typeof value.billingAccount === 'string' && /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/.test(value.billingAccount) ? value.billingAccount : undefined,
+    bootstrapConnection:typeof connection.scope === 'string' && typeof connection.deploymentAccount === 'string'
+      ? {scope:connection.scope,deploymentAccount:connection.deploymentAccount} : undefined,
+    actions:value.actions.map(action => ({
+      id:action.id,type:action.type,verified:action.verified,reason:action.reason,billable:action.billable,dataBearing:action.dataBearing,
+      resource:{kind:action.kind,name:action.name,provider:action.provider}, dependsOn:action.dependsOn,
+      diff:action.fields?.map(field => ({field})),metadata:{engineSegment:{addresses:action.addresses}},
+    })),
+  });
+}
+
 function setupReviews(directory: string, scope: Scope, history: ReviewHistory, wanted?: string): NativeReviewArtifact[] {
   const entries = files(directory).filter(entry => entry.isFile());
   const previews = new Map<string,SavedSetup>();
@@ -154,37 +172,45 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
   for (const id of new Set([...previews.keys(), ...reportIds])) {
     try {
       const saved = previews.get(id);
-      const snapshot = reviewJson(path.join(directory,id+'.report.json'));
-      let report: PlanReport | undefined;
+      const reportFile = path.join(directory,id+'.report.json');
+      const snapshot = reviewJson(reportFile);
+      if (!snapshot && fs.lstatSync(reportFile,{throwIfNoEntry:false})) {
+        result.push(unreadableReview(id));
+        continue;
+      }
+      const original = saved && setupReport(scope,saved);
+      const nativeDigest = saved && reviewDigest('setup',scope.projectId,scope.gcpProjectId,id,saved);
+      const record = history.setups.find(row => row.projectId === scope.projectId && row.targetId === scope.gcpProjectId && row.planId === id
+        && (!saved || row.digest === nativeDigest));
+      let approvedArchiveDigest: string | undefined;
+      let report = original;
       if (snapshot) {
         const value = snapshot.report as PlanReport | undefined;
         if (snapshot.projectId !== scope.projectId || value?.planId !== id || value.target !== scope.gcpProjectId ||
             typeof value.project !== 'string' || snapshot.checksum !== setupReportChecksum(scope.projectId,value) || !Array.isArray(value.actions) || !Array.isArray(value.blocked)) continue;
-        // This sidecar holds only the deliberately redacted display model written by saveSetupReport.
-        const connection = reviewRecord(value.bootstrapConnection);
-        report = makePlanReport({
-          planId:id, project:value.project, scope:'Google Cloud project setup', target:scope.gcpProjectId,
-          cloudTarget:{provider:'gcp',projectId:scope.gcpProjectId}, approval:'whole-plan',
-          createdAt:typeof value.createdAt === 'string' ? value.createdAt : undefined,
-          setupPurpose:value.setupPurpose, bucketCopy:value.bucketCopy, warnings:value.warnings, blocked:value.blocked, ciReleaseAccess:value.ciReleaseAccess, runtimeObservationAccess:value.runtimeObservationAccess,
-          billingAccount:typeof value.billingAccount === 'string' && /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/.test(value.billingAccount) ? value.billingAccount : undefined,
-          bootstrapConnection:typeof connection.scope === 'string' && typeof connection.deploymentAccount === 'string'
-            ? {scope:connection.scope,deploymentAccount:connection.deploymentAccount} : undefined,
-          actions:value.actions.map(action => ({
-            id:action.id,type:action.type,verified:action.verified,reason:action.reason,billable:action.billable,dataBearing:action.dataBearing,
-            resource:{kind:action.kind,name:action.name,provider:action.provider}, dependsOn:action.dependsOn,
-            diff:action.fields?.map(field => ({field})),metadata:{engineSegment:{addresses:action.addresses}},
-          })),
-        });
+        if (original && !isDeepStrictEqual(original,value)) {
+          result.push(unreadableReview(id));
+          continue;
+        }
+        if (!original) {
+          // An archived snapshot can reproduce the exact display a person previously approved.
+          // Older approvals need an execution record identifying the owner and target.
+          const displayDigest = setupDataDigest(value);
+          const approval = history.approvals.find(row => row.planId === id && (record
+            ? row.digest === record.digest
+            : row.ownerId === scope.projectId && row.displayDigest === displayDigest));
+          if (approval && (approval.displayDigest !== displayDigest || (approval.ownerId && approval.ownerId !== scope.projectId))) {
+            result.push(unreadableReview(id));
+            continue;
+          }
+          approvedArchiveDigest = approval?.digest;
+          report = approvedArchiveDigest ? value : historicalSetupReport(scope,value);
+        }
       }
-      const original = saved && setupReport(scope,saved);
-      report ??= original;
       if (!report) continue;
       const item = reportArtifact(report,'Historical plan');
-      const record = history.setups.find(row => row.projectId === scope.projectId && row.targetId === scope.gcpProjectId && row.planId === id
-        && (!saved || row.digest === reviewDigest('setup',scope.projectId,scope.gcpProjectId,id,saved)));
       item.ownerId = scope.projectId;
-      item.originalDigest = saved ? reviewDigest('setup',scope.projectId,scope.gcpProjectId,id,saved) : record?.digest;
+      item.originalDigest = nativeDigest ?? record?.digest ?? approvedArchiveDigest;
       item.archivedSetup = !saved && !record;
       if (record?.verification) {
         const approved = history.approvals.find(row => row.planId === id && row.digest === record.digest);
@@ -203,7 +229,7 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
           item.status = {running:'Running',applied:'Applied',failed:'Failed'}[record.status];
           item.details.push('Approved for this project setup. Last recorded update '+record.updatedAt+'.');
         }
-      } else if (saved && original && isDeepStrictEqual(original,report) && currentSetup(directory,saved) &&
+      } else if (saved && original && currentSetup(directory,saved) &&
           !report.blocked.length && (report.bootstrapConnection || report.setupPurpose === 'google-project-rename' || report.actions.some(a => a.type !== 'noop')) && report.actions.every(a => a.verified || a.type === 'noop')) {
         item.status = 'Awaiting approval';
         item.approval = {digest:item.originalDigest!};

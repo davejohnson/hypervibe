@@ -464,7 +464,8 @@ describe('PlanService.plan', () => {
     expect(productionPlan.blocked).toEqual([
       expect.objectContaining({ provider: 'github', scope: 'davejohnson/plan-test' }),
     ]);
-    expect(productionPlan.blocked[0]?.reason).toContain('https://github.com/settings/tokens');
+    expect(productionPlan.blocked[0]?.reason).toContain('provider="github" scope="davejohnson/plan-test" action="connect"');
+    expect(productionPlan.blocked[0]?.reason).not.toContain('github.com/settings/tokens');
 
     const staging = await new PlanService().plan(project, 'staging');
     expect(staging).not.toHaveProperty('error');

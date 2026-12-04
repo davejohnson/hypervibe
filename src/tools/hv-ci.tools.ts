@@ -86,7 +86,7 @@ async function canonicalCiContextOrNull(
     });
   }
   const codeCredentials = getSecretStore().decryptObject<unknown>(codeConnection.credentialsEncrypted);
-  const code = codeRegistration.create(codeCredentials);
+  const code = codeRegistration.create(codeCredentials, ctx.repos.connections.onCredentialRejected(codeConnection));
   const observed = await code.observeRepository(spec.devops.code.scope);
   if (observed.state !== 'present') {
     throw new HvError('PROVIDER_ERROR', observed.state === 'absent'
@@ -115,7 +115,7 @@ async function canonicalCiContextOrNull(
   const ciCredentials = getSecretStore().decryptObject<unknown>(ciConnection.credentialsEncrypted);
   return {
     repository: observed.value,
-    ci: ciRegistration.create(ciCredentials),
+    ci: ciRegistration.create(ciCredentials, ctx.repos.connections.onCredentialRejected(ciConnection)),
     ciProvider: spec.devops.ci.provider,
   };
 }

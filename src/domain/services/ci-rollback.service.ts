@@ -1,3 +1,4 @@
+import { CI_ROLLBACK_NOTE } from '../plan/plan-notes.js';
 import { releaseSource, rollbackArtifactsForAttempt, rollbackHistory } from './github-release-source.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
@@ -24,8 +25,7 @@ const FULL_SHA = /^[0-9a-f]{40}$/i;
 
 type WorkflowRun = Awaited<ReturnType<GitHubAdapter['listWorkflowRuns']>>['workflow_runs'][number];
 
-export const CI_ROLLBACK_NOTE =
-  'Managed CI rollback restores application code from a previously verified exact Git SHA. It does not reverse database migrations or provider-side manual configuration; startup and release-command migrations must remain backward-compatible.';
+export { CI_ROLLBACK_NOTE } from '../plan/plan-notes.js';
 
 export type CiRollbackFailureReason =
   | 'already_current'
@@ -110,7 +110,7 @@ async function releaseEvidenceForRun(params: {
     params.repo,
     params.run.id
   );
-  if (artifacts.total_count !== artifacts.artifacts.length) throw new Error('Rollback release artifact listing is incomplete.');
+  if (artifacts.total_count !== artifacts.artifacts.length) throw new Error('The release artifact listing is incomplete.');
   const producer = await params.adapter.getWorkflowRun(params.owner, params.repo, params.run.id);
   if (producer.id !== params.run.id || producer.head_sha !== params.run.head_sha || producer.run_attempt !== params.run.run_attempt) return null;
   const prefix = managedCiReleaseArtifactPrefix(params.environmentName);
@@ -120,7 +120,7 @@ async function releaseEvidenceForRun(params: {
   const distinctShas = new Set(matches.map(entry => entry.sha));
   if (distinctShas.size > 1) {
     throw new Error(
-      `Workflow run ${params.run.id} emitted ambiguous production release evidence for ${Array.from(distinctShas).join(', ')}`
+      `Workflow run ${params.run.id} emitted ambiguous ${params.environmentName} release evidence for ${Array.from(distinctShas).join(', ')}`
     );
   }
   const selected = matches.sort((left, right) => (
@@ -167,6 +167,10 @@ function alreadyCurrentRelease(sha: string, environmentName: string): CiRollback
   };
 }
 
+function retryCommand(environment: string, restart?: boolean): string {
+  return restart ? `hv_deploy env=${JSON.stringify(environment)} redeployCurrent=true` : 'hv_rollback';
+}
+
 async function observeManagedCiRollback(params: {
   project: Project;
   environment: Environment;
@@ -174,6 +178,8 @@ async function observeManagedCiRollback(params: {
   /** Restore the newest verified release again instead of an earlier one. */
   redeployCurrent?: boolean;
 }): Promise<CiRollbackFailure | { ok: true; observation: ManagedCiRollbackObservation }> {
+  const retry = retryCommand(params.environment.name, params.redeployCurrent);
+  const operation = params.redeployCurrent ? 'Restart' : 'Managed rollback';
   const storedSpec = new SpecStore().get(params.project);
   const environmentSpec = storedSpec?.spec.environments[params.environment.name];
   if (!storedSpec || !environmentSpec) {
@@ -223,7 +229,7 @@ async function observeManagedCiRollback(params: {
       reason: contract.reason === 'bindings-incomplete' ? 'workflow_drift' : 'invalid_target',
       error: contract.error,
       ...(contract.reason === 'bindings-incomplete'
-        ? { hint: 'Reconcile the exact provider bindings with hv_plan and hv_apply, then retry hv_rollback.' }
+        ? { hint: `Reconcile the exact provider bindings with hv_plan and hv_apply, then retry ${retry}.` }
         : {}),
     };
   }
@@ -233,7 +239,7 @@ async function observeManagedCiRollback(params: {
       ok: false,
       reason: 'unsupported',
       provider: environmentSpec.hosting.provider,
-      error: `Managed rollback is unavailable because ${environmentSpec.hosting.provider} does not expose a verifiable immutable deployment artifact.`,
+      error: `${operation} is unavailable because ${environmentSpec.hosting.provider} does not expose a verifiable immutable deployment artifact.`,
     };
   }
   const adapterResult = getGitHubAdapter(repository);
@@ -261,21 +267,25 @@ async function observeManagedCiRollback(params: {
       ? {
           ok: false,
           reason: 'workflow_drift',
-          error: `Managed rollback is blocked because ${workflow.path} is missing or differs from the current desired workflow.`,
-          hint: 'Run hv_plan and hv_apply, merge the generated GitHub infrastructure pull request, then retry hv_rollback.',
+          error: params.redeployCurrent ? `Restart of ${params.environment.name} is blocked. ${workflowObservation.driftReason}`
+            : `Managed rollback is blocked because ${workflow.path} is missing or differs from the current desired workflow.`,
+          hint: params.redeployCurrent
+            ? `Run hv_plan to review the workflow changes. Use hv_apply to open the infrastructure pull request, review and merge it, then retry ${retry}.`
+            : 'Run hv_plan and hv_apply, merge the generated GitHub infrastructure pull request, then retry hv_rollback.',
         }
       : !liveWorkflow || liveWorkflow.state !== 'active'
         ? {
             ok: false,
             reason: 'workflow_inactive',
-            error: `Managed rollback is blocked because ${workflow.path} is not active.`,
+            error: `${operation} is blocked because ${workflow.path} is not active.`,
+            ...(params.redeployCurrent && { hint: `Check the workflow's status in GitHub Actions, then retry ${retry} once it is active.` }),
           }
         : !workflowRefSha || !FULL_SHA.test(workflowRefSha)
           ? {
               ok: false,
               reason: 'workflow_drift',
-              error: `Managed rollback is blocked because GitHub branch ${workflow.branch} has no exact commit.`,
-              hint: 'Restore the configured deploy branch, then retry hv_rollback.',
+              error: `${operation} is blocked because GitHub branch ${workflow.branch} has no exact commit.`,
+              hint: `Restore the configured deploy branch, then retry ${retry}.`,
             }
           : undefined;
     if (workflowBlock || !workflowRefSha) {
@@ -296,14 +306,14 @@ async function observeManagedCiRollback(params: {
       return {
         ok: false,
         reason: 'no_target_release',
-        error: `No production workflow runs exist for ${workflow.path}.`,
+        error: `No ${params.redeployCurrent ? params.environment.name : 'production'} workflow runs exist for ${workflow.path}.`,
       };
     }
     if (latestRun.status !== 'completed') {
       return {
         ok: false,
         reason: 'rollback_in_progress',
-        error: `Workflow run ${latestRun.id} is ${latestRun.status}; wait for it to finish before starting a rollback.`,
+        error: `Workflow run ${latestRun.id} is ${latestRun.status}; wait for it to finish before starting a ${params.redeployCurrent ? 'restart' : 'rollback'}.`,
       };
     }
 
@@ -315,7 +325,7 @@ async function observeManagedCiRollback(params: {
         return {
           ok: false,
           reason: 'observation_failed',
-          error: `Latest successful workflow run ${latestRun.id} has no unexpired Hypervibe release evidence, so the current production release is unknown.`,
+          error: `Latest successful workflow run ${latestRun.id} has no unexpired Hypervibe release evidence, so the current ${params.redeployCurrent ? params.environment.name : 'production'} release is unknown.`,
         };
       }
       currentRelease = current;
@@ -417,7 +427,7 @@ async function observeManagedCiRollback(params: {
     return {
       ok: false,
       reason: 'observation_failed',
-      error: `Could not verify managed rollback evidence: ${error instanceof Error ? error.message : String(error)}`,
+      error: `Could not verify ${params.redeployCurrent ? 'the running release for restart' : 'managed rollback evidence'}: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
@@ -451,6 +461,8 @@ export async function executeManagedCiRollback(params: {
   const observed = await observeManagedCiRollback(params);
   if (!observed.ok) return observed;
   const planned = observed.observation;
+  const operation = params.redeployCurrent ? 'Restart' : 'Rollback';
+  const retry = retryCommand(params.environment.name, params.redeployCurrent);
   const repository = `${planned.owner}/${planned.repo}`;
   const actionId = `ci:github-actions:${params.environment.name}:rollback`;
   const action: PlanAction = {
@@ -483,7 +495,7 @@ export async function executeManagedCiRollback(params: {
     specRevision: planned.specRevision,
     observedFingerprint: null,
     actions: [action],
-    warnings: [CI_ROLLBACK_NOTE],
+    warnings: params.redeployCurrent ? [] : [CI_ROLLBACK_NOTE],
   };
   const planRun = runRepo.create({
     projectId: params.project.id,
@@ -513,8 +525,8 @@ export async function executeManagedCiRollback(params: {
       return {
         success: false,
         status: 'blocked',
-        message: `Rollback action ${candidate.id} has stale mutation authority`,
-        error: 'The reviewed repository, workflow, release evidence, or target SHA does not match this rollback. Start a new hv_rollback.',
+        message: `${operation} action ${candidate.id} has stale mutation authority`,
+        error: `The reviewed repository, workflow, release evidence, or target SHA does not match this ${operation.toLowerCase()}. Start a new ${retry}.`,
       };
     }
 
@@ -523,16 +535,16 @@ export async function executeManagedCiRollback(params: {
       return {
         success: false,
         status: 'blocked',
-        message: `Rollback evidence could not be re-verified for ${candidate.id}`,
-        error: freshResult.error,
+        message: `${operation} evidence could not be re-verified for ${candidate.id}`,
+        error: params.redeployCurrent && freshResult.hint ? `${freshResult.error} ${freshResult.hint}` : freshResult.error,
       };
     }
     if (!sameAuthorizedObservation(planned, freshResult.observation)) {
       return {
         success: false,
         status: 'blocked',
-        message: `Rollback evidence changed after plan ${planRun.id}`,
-        error: 'A newer workflow run or different release target was observed. Start a new hv_rollback.',
+        message: `${operation} evidence changed after plan ${planRun.id}`,
+        error: `A newer workflow run or different release target was observed. Start a new ${retry}.`,
       };
     }
 
@@ -550,11 +562,11 @@ export async function executeManagedCiRollback(params: {
         success: false,
         status: 'blocked',
         message: reason === 'default-branch'
-          ? `Rollback default branch changed after plan ${planRun.id}`
+          ? `${operation} default branch changed after plan ${planRun.id}`
           : reason === 'branch'
-            ? `Rollback workflow branch changed after plan ${planRun.id}`
-            : `Rollback workflow branch could not be re-verified for ${candidate.id}`,
-        error: `${error}${reason === 'observation-failed' ? '' : ' Start a new hv_rollback.'}`,
+            ? `${operation} workflow branch changed after plan ${planRun.id}`
+            : `${operation} workflow branch could not be re-verified for ${candidate.id}`,
+        error: `${error}${reason === 'observation-failed' ? '' : ` Start a new ${retry}.`}`,
       };
     }
 
@@ -589,7 +601,7 @@ export async function executeManagedCiRollback(params: {
     return {
       success: false,
       status: 'pending',
-      message: `Rollback workflow dispatched for verified release ${planned.targetRelease.sha}`,
+      message: `${operation} workflow dispatched for verified release ${planned.targetRelease.sha}`,
       data: {
         repository,
         workflow: planned.workflow,

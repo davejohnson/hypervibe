@@ -1,3 +1,4 @@
+import { applyTestInbound } from './test-inbound-email.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
@@ -49,6 +50,8 @@ import { cloudEngineFor } from './cloud-engines.js';
 import { anyBucketBackupDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import { applyDnsPlan } from './dns-hosting.js';
 import { applyDomainHandoff } from './domain-handoff.js';
+import { publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
+import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { getDnsBindingIdentity, hasOwnedDnsRecords } from './dns-engine.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
@@ -108,7 +111,7 @@ import {
   connectionSetupDetails,
   type ConnectionGuidanceContext,
 } from '../domain/services/connection-guidance.js';
-import { githubPackagePullSetupKeys } from '../adapters/providers/github/package-pull.js';
+import { githubPackagePullSetup } from '../adapters/providers/github/package-pull.js';
 import { removeServiceBinding, serviceBindingFor } from '../domain/services/spec.service.js';
 import { removeHostingEnvVars, syncHostingEnvVars } from '../domain/services/hosting-env.service.js';
 import {
@@ -404,7 +407,12 @@ function requiredCredentialKeys(block: ConnectionBlock): string[] {
     : [];
 }
 
-/** Select only dotenv inputs relevant to the exact missing credential roles. */
+/**
+ * Select only dotenv inputs relevant to the exact missing credential roles.
+ * A key Hypervibe takes on its local page gets no slot, unless the same
+ * connection also needs a value only a file can supply: one file reference
+ * then reads them all.
+ */
 export function connectionLocalEnvInputs(
   blocks: ConnectionBlock[]
 ): ConnectionLocalEnvInput[] {
@@ -413,8 +421,10 @@ export function connectionLocalEnvInputs(
     const required = new Set(requiredCredentialKeys(block));
     if (required.size === 0) continue;
     for (const provider of providerRegistry.connectionProviders(block.provider)) {
-      for (const input of providerRegistry.getMetadata(provider)?.credentials?.localEnvInputs ?? []) {
-        if (!input.credentialKeys.some((key) => required.has(key))) continue;
+      const inputs = (providerRegistry.getMetadata(provider)?.credentials?.localEnvInputs ?? [])
+        .filter((input) => input.credentialKeys.some((key) => required.has(key)));
+      if (inputs.every((input) => input.connectPage)) continue;
+      for (const input of inputs) {
         if (!byKey.has(input.envKey)) {
           byKey.set(input.envKey, {
             envKey: input.envKey,
@@ -428,16 +438,26 @@ export function connectionLocalEnvInputs(
   return [...byKey.values()].sort((left, right) => left.envKey.localeCompare(right.envKey));
 }
 
+/** Every connection key Hypervibe takes on its local page instead of a `.env` slot. */
+export function connectPageEnvKeys(): string[] {
+  return [...new Set(providerRegistry.all().flatMap((provider) =>
+    (provider.metadata.credentials?.localEnvInputs ?? []).filter((input) => input.connectPage).map((input) => input.envKey)))].sort();
+}
+
 function providerConnectionSetup(
   block: ConnectionBlock,
   options: { project?: string; gitRemoteUrl?: string } = {}
 ) {
-  const scope = block.scope
+  const keys = requiredCredentialKeys(block);
+  const repository = block.scope
     ?? (block.provider === 'github' ? parseGitHubRepoFromRemote(options.gitRemoteUrl) ?? undefined : undefined);
+  // With only GitHub's package key missing, the command names the saved connection that receives it.
+  const scope = block.provider === 'github' && keys.length === 1 && keys[0] === 'packageReadToken'
+    ? githubPackagePullSetup(repository).scope : repository;
   const details = connectionSetupDetails(block.provider, {
     scope,
     project: options.project,
-    requiredCredentialKeys: requiredCredentialKeys(block),
+    requiredCredentialKeys: keys,
   });
   const localEnvInputs = connectionLocalEnvInputs([block]);
   return {
@@ -461,10 +481,12 @@ export function connectionRecoveryHint(
   const packageRoles = uniqueBlocks.filter(block => block.provider === 'github')
     .map(requiredCredentialKeys).find(keys => keys.includes('packageReadToken'));
   const packageReadHint = !packageRoles ? '' : packageRoles.includes('apiToken')
-    ? ' For GitHub Actions image deploys, a combined classic PAT with repo, workflow and read:packages can be explicitly mapped to both roles.'
-    : ' For GitHub Actions image deploys, add the read:packages token to the existing repository connection.';
+    ? ' After the GitHub sign-in, Railway also needs one pasted GitHub key (read:packages) to pull the app\'s private image; connectionSetup shows how.'
+    : ' Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image; add it to the saved GitHub connection.';
   const after = options.after ? ` ${options.after}` : '';
-  return `This task needs provider access that is not connected on this Mac (${providers}).${setupPages ? ` Recommended credential page(s): ${setupPages}.` : ''} Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use the exact connection command shown in connectionSetup: ${commands}.${packageReadHint} Replace /absolute/path with the real local path. Do not call this an abstract "Hypervibe credential flow"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies.${after}`;
+  // A browser sign-in has nothing to save or paste.
+  const pasted = commands.includes('credentialsRef=');
+  return `This task needs provider access that is not connected on this Mac (${providers}).${setupPages ? ` Recommended credential page(s): ${setupPages}.` : ''} ${pasted ? 'Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use' : 'Use'} the exact connection command shown in connectionSetup: ${commands}.${packageReadHint}${pasted ? ' Replace /absolute/path with the real local path.' : ''} Do not call this an abstract "Hypervibe credential flow"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies.${after}`;
 }
 
 export function connectionRecoveryDetails(
@@ -603,7 +625,7 @@ export function splitActionScopedConnectionBlocks(
     const blocks: ConnectionBlock[] = [];
     if (registry.length) blocks.push({
       provider: 'github', ...(repository ? { scope: repository } : {}),
-      requiredCredentialKeys: githubPackagePullSetupKeys(repository),
+      requiredCredentialKeys: githubPackagePullSetup(repository).requiredCredentialKeys,
       reason: missingProviderSecretsMessage(provider, registry, { project: context.project, scope: repository }),
     });
     if (providerSecrets.length) blocks.push({
@@ -853,10 +875,24 @@ export async function executePlanApply(ctx: CommandContext, params: {
       || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
     return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
   }
+  if (planScope === 'test-inbound-email') {
+    if (invalidSpec) return invalidSpec;
+    const result = await applyTestInbound(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  // A moved address is decided from the copy teammates share. Bring this computer's copy up to date before any step reads it.
+  const movedDnsSource = planScope === 'dns-engine' && loaded.document.dns?.source?.kind === 'domain-handoff'
+    ? handoffReviewSchema.safeParse(loaded.document.dns.source.review).data?.targetEnvironment : undefined;
+  const movedTarget = movedDnsSource ?? envName;
+  for (const environmentName of new Set([envName, movedTarget])) {
+    const shared = await syncMovedDomainRecord(ctx, { project, spec, environmentName });
+    if (shared.blocked) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: shared.blocked }] };
+  }
   if (planScope === 'domain-handoff') {
     if (invalidSpec) return invalidSpec;
     const result = await applyDomainHandoff(ctx, { ...params, environmentName: envName });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+    const unpublished = await publishMovedDomainRecord(ctx, { project, spec, environmentName: envName });
+    return { kind: 'executed', envName, result, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
   if (planScope !== 'dns-engine' || loaded.document.dns?.source?.kind !== 'domain-handoff') {
     const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
@@ -881,9 +917,9 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (invalidSpec) return invalidSpec;
     const outcome = await applyDnsPlan(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions ?? [] });
-    return outcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
-      : { ...outcome, actionScopedWarnings: [] };
+    if (outcome.kind === 'blocked') return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] };
+    const unpublished = movedDnsSource ? await publishMovedDomainRecord(ctx, { project, spec, environmentName: movedDnsSource }) : undefined;
+    return { ...outcome, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
   if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;

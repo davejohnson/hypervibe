@@ -10,7 +10,7 @@ import * as signIn from '../azure-sign-in.js';
 import * as cloud from '../../adapters/providers/azure/azure-setup.client.js';
 import * as adapter from '../../adapters/providers/azure/azure-engine.adapter.js';
 
-const project = { name: 'site', gitRemoteUrl: 'https://github.com/example/site' };
+const project = { id: 'site', name: 'site', gitRemoteUrl: 'https://github.com/example/site' };
 const tenantId = '11111111-1111-4111-8111-111111111111', subscriptionId = '22222222-2222-4222-8222-222222222222';
 const clientId = '33333333-3333-4333-8333-333333333333', deployPrincipalId = '44444444-4444-4444-8444-444444444444';
 const operator = { resourceGroup: 'hv-state-' + '1'.repeat(20), clientId: '55555555-5555-4555-8555-555555555555', principalId: '66666666-6666-4666-8666-666666666666',
@@ -25,6 +25,13 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); SecretStore.resetInstance(); rmSync(directory, { recursive: true, force: true });
 });
+
+async function approveCurrentSetup(spec: Parameters<typeof connectAzure>[0]['spec']) {
+  const params = { project: project as never, subscriptionId, ...(spec && { spec }) };
+  const preview = await connectAzure(params);
+  if (preview.status !== 'needs_approval') throw new Error('Expected an Azure setup preview');
+  return connectAzure({ ...params, approved: true, setupPreviewId: preview.setupPreviewId });
+}
 
 it('encrypts the operator access alongside the app connection and retains it across ordinary setup', async () => {
   vi.spyOn(signIn, 'signInToAzure').mockResolvedValue({ status: 'signed_in', session: { accessToken: 'fixture', tenantId, username: 'human' } } as never);
@@ -42,13 +49,13 @@ it('encrypts the operator access alongside the app connection and retains it acr
   }));
   vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('login.microsoftonline.com') ?
     Response.json({ access_token: 'live-test-token' }) : Response.json({ id: '/subscriptions/' + subscriptionId + '/resourceGroups/hv-site' })));
-  const run = (shared: boolean) => connectAzure({ project: project as never, approved: true, subscriptionId,
-    spec: { environments: { production: { services: {}, hosting: { provider: 'azure', ...(shared && { managementState: 'project' }) } } } } as never });
+  const run = (shared: boolean) => approveCurrentSetup({ environments: {
+    production: { services: {}, hosting: { provider: 'azure', ...(shared && { managementState: 'project' }) } } } } as never);
   const first = await run(true);
   expect(first).toMatchObject({ status: 'connected' }); expect(preview.mock.calls[0]![1]).toHaveProperty('projectState', true);
   const ordinary = await run(false);
   expect(ordinary).toMatchObject({ status: 'connected' });
-  expect(preview.mock.calls[1]![1]).not.toHaveProperty('projectState');
+  expect(preview.mock.lastCall![1]).not.toHaveProperty('projectState');
   expect(apply.mock.calls[1]![2]).toEqual({ createSecret: false });
   for (const secret of [operator.clientSecret, releaseSecret]) expect(JSON.stringify([first, ordinary])).not.toContain(secret);
   const connection = new ConnectionRepository().findByProviderAndScope('azure', 'example/site')!;
@@ -98,8 +105,8 @@ it.each(['revoked', 'unavailable', 'disabled application', 'wrong group response
     }));
     vi.spyOn(adapter, 'verifyAzureDeployAccess').mockImplementation(async access =>
       access.clientSecret === replacement || reuse ? { ok: true } : { ok: false, message: 'inaccessible' });
-    const result = await connectAzure({ project: project as never, approved: true, subscriptionId, spec: { environments: {
-      production: { services: {}, hosting: { provider: 'azure', managementState: 'project' } } } } as never });
+    const result = await approveCurrentSetup({ environments: {
+      production: { services: {}, hosting: { provider: 'azure', managementState: 'project' } } } } as never);
     if (scenario === 'unavailable' || scenario === 'wrong group response' || scenario === 'disabled application') {
       expect(result.status).toBe('failed');
       expect(apply).not.toHaveBeenCalled();

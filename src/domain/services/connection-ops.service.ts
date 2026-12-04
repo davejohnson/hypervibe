@@ -5,7 +5,7 @@ import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { githubCiDeployPermissionProblem } from './ci-deploy.service.js';
-import { normalizeConnectionScope } from '../entities/connection.entity.js';
+import { normalizeConnectionScope, type Connection } from '../entities/connection.entity.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 
 const connectionRepo = new ConnectionRepository();
@@ -39,7 +39,7 @@ export async function saveConnection(
   provider: string,
   credentials: Record<string, unknown>,
   scope?: string,
-  options: { credentialsSource?: string; credentialsRef?: string; credentialsKey?: string; credentialsMap?: Record<string, string>;
+  options: { expectedConnection?: Connection | null; credentialsSource?: string; credentialsRef?: string; credentialsKey?: string; credentialsMap?: Record<string, string>;
     credentialsResolution?: Record<string, { resolvedRef: string; sourceKey?: string; sourceField?: string }> } = {}
 ): Promise<SaveConnectionOutcome> {
   scope = normalizeConnectionScope(scope) ?? undefined;
@@ -110,11 +110,10 @@ export async function saveConnection(
   const credentialsEncrypted = secretStore.encryptObject(storage ? storage.encode(validation.data) : validation.data);
 
   // Upsert connection
-  const connection = connectionRepo.upsert({
-    provider,
-    scope: scope || null,
-    credentialsEncrypted,
-  });
+  const input = { provider, scope: scope || null, credentialsEncrypted };
+  const connection = options.expectedConnection === undefined ? connectionRepo.upsert(input)
+    : connectionRepo.upsertIfUnchanged(input, options.expectedConnection);
+  if (!connection) return { success: false, error: 'The saved connection changed during setup. Preview its current access before retrying.' };
 
   // Run provider dependency installation if needed
   let depsResult: { installed: string[]; errors: string[] } | undefined;
@@ -285,7 +284,7 @@ export async function verifyConnection(provider: string, scope?: string): Promis
         message += ` (v${result.version})`;
       }
       const githubPermissionProblem = provider === 'github'
-        ? githubCiDeployPermissionProblem({ scopes: result.scopes }, { repo: scope })
+        ? githubCiDeployPermissionProblem({ scopes: result.scopes }, { connectionScope: scope ?? null })
         : null;
       const warning = [
         result.warning,

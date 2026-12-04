@@ -78,6 +78,11 @@ CLI/MCP explanations, approvals and errors:
   uncertainty and material consequences. Reuse unchanged approvals within scope;
   neither friendly copy nor a hidden engine step authorizes additional spending.
 
+Hypercloud’s `assets/styles/app.css` is the visual reference for local browser
+pages. Approvals and credential forms share the [local page theme](../../src/presentation/local-page-theme.ts)
+for the header, action panel, labeled project details and supporting information.
+Keep the approval panel up to 800px wide. Both embed the styles so they work offline.
+
 Before shipping a substantial flow, sketch the user's task, choices and next
 action, inspect the real mobile and desktop screens, and get one bounded,
 separate clarity review. Re-review only changed behavior or unresolved findings.
@@ -93,10 +98,10 @@ still needs input or consent. Never invent URL parameters or put secrets in URLs
 
 ## DG-002
 
-Prefer provider-owned browser authentication and automated setup. When a GitHub
-PAT is required, provide a role-specific pre-filled creation link and regression
-coverage for that role. For other credential-template links, use only documented
-fields and identify permissions the template cannot express.
+Prefer provider-owned browser authentication and automated setup. GitHub access
+is the browser sign-in; never tell a person to create a GitHub key for it. For
+credential-template links, use only documented fields and identify permissions
+the template cannot express.
 
 ## DG-003
 
@@ -199,8 +204,10 @@ requires confirmation for material session, encryption, cost or data consequence
 
 ## DG-092
 
-Prefer safe credential references: exported environment variables, `dotenv:`
-references, local JSON files or supported secret managers. If the user intentionally
+Where Hypervibe has a local page for a key (`hv_connections action="connect"`),
+use it: the person pastes the key there and it is stored encrypted, not in the
+app's files. Otherwise prefer safe credential references: exported environment
+variables, `dotenv:` references, local JSON files or supported secret managers. If the user intentionally
 supplies a raw credential in chat, protect it through the same redaction and
 storage boundaries; never repeat it in output.
 
@@ -219,9 +226,11 @@ never widen a sending key to satisfy management or diagnostic checks.
 
 ## DG-132
 
-Every required GitHub PAT role needs a pre-filled creation URL with its known name,
-description and permissions, plus regression coverage. A generic token-settings
-page is not sufficient guidance.
+The one GitHub key a person still creates is the `read:packages` key an app
+hosted on Railway needs to pull its private image. Offer it only for such a
+host, with a pre-filled creation URL carrying its known description and
+permission, plus regression coverage. A generic token-settings page is not
+sufficient guidance.
 
 ## DG-133
 
