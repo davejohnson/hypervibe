@@ -1,3 +1,4 @@
+import { mayIncludeAllProjectServiceAccounts } from './gcp-iam-principals.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -63,11 +64,9 @@ function validatePolicyVersion(observed: z.infer<typeof policy>) {
 }
 
 function includesRuntimeOrPublic(member: string, scope: TransferIsolationScope): boolean {
-  if (member === 'serviceAccount:' + scope.runtimeEmail || member === 'allUsers' || member === 'allAuthenticatedUsers') return true;
-  if (member === 'principal://iam.googleapis.com/projects/-/serviceAccounts/' + scope.runtimeUniqueId) return true;
-  // A folder/organization service-account set could contain this project's identity.
-  const set = /^principalSet:\/\/cloudresourcemanager\.googleapis\.com\/(projects|folders|organizations)\/([^/]+)\/type\/ServiceAccount$/.exec(member);
-  return !!set && (set[1] !== 'projects' || [scope.projectNumber, scope.target.projectId].includes(set[2]!));
+  return member === 'serviceAccount:' + scope.runtimeEmail
+    || member === 'principal://iam.googleapis.com/projects/-/serviceAccounts/' + scope.runtimeUniqueId
+    || mayIncludeAllProjectServiceAccounts(member, scope.target.projectId, scope.projectNumber);
 }
 
 function touchesTransfer(permission: string): boolean {

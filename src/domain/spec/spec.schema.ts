@@ -1740,7 +1740,13 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
       fileReferenceQueries: z.array(z.object({ storageName: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),
         query: z.string().trim().min(1).max(16000) }).strict()).max(32).optional(),
     }).strict(),
-    z.object({ mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500) }).strict(),
+    z.object({
+      mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500),
+      retireArchive: z.object({
+        name: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/), provider: z.literal('railway'),
+        externalId: z.string().trim().min(1), projectId: z.string().trim().min(1), environmentId: z.string().trim().min(1),
+      }).strict().optional(),
+    }).strict(),
   ]).optional(),
   cache: cacheSpecSchema.optional(),
   domain: z.string().min(1).optional(),
@@ -1754,6 +1760,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Route this hostname through its owned Cloudflare Worker to a verified service in a separate environment. */
   domainTarget: z.object({ environment: z.string().min(1), service: z.string().min(1) }).strict().optional(),
   /** Continue serving a previously forwarded hostname on its existing Cloudflare Worker. */
+  /** A dedicated new test-mail hostname using an existing environment's DNS and SendGrid authorization. */
+  inboundTestEmail: z.object({
+    hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1),
+    path: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/, 'Enter an absolute callback path without query parameters.'),
+  }).strict().optional(),
   edgeDomain: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1) }).strict().optional(),
   /** One-time custom-domain replacement revision. A new value plans a confirmation-gated provider delete/recreate. */
   domainRecreateRevision: z.string().min(1).max(100).optional(),
@@ -1879,6 +1890,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (databaseBootstrap && !Object.hasOwn(environment.services, databaseBootstrap.service)) {
     ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization', 'bootstrap', 'service'],
       message: 'Database bootstrap requires an explicitly declared application service.' });
+  }
+  if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
+    ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
   }
   if (environment.backups?.mode === 'daily') {
     const destination = environment.backups.destination;
@@ -2468,6 +2482,21 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
+    }
+    if (environment.inboundTestEmail) {
+      const { hostname, service, fromEnvironment } = environment.inboundTestEmail;
+      const owner = spec.environments[fromEnvironment];
+      const web = environment.services[service];
+      const conflicts = Object.entries(spec.environments).some(([name, candidate]) =>
+        candidate.domain?.toLowerCase() === hostname || candidate.email.inbound?.hostname.toLowerCase() === hostname
+        || candidate.edgeDomain?.hostname === hostname || candidate.domains?.some(extra => extra.domain === hostname)
+        || name !== environmentName && candidate.inboundTestEmail?.hostname === hostname);
+      if (environment.production !== false || environment.hosting.provider !== 'cloudrun' || !web || web.workloadKind !== 'web'
+        || web.public === false || environmentName === fromEnvironment || conflicts
+        || owner?.domain && (owner.dns?.provider !== 'cloudflare' || !owner.email.enabled || !hostname.endsWith(`.${owner.domain.toLowerCase().replace(/\.$/, '')}`))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
+          message: 'Choose an unused subdomain of a separate email-enabled Cloudflare domain owner and a public nonproduction Cloud Run web service.' });
+      }
     }
     if (environment.edgeDomain) {
       const { hostname, service, fromEnvironment } = environment.edgeDomain;

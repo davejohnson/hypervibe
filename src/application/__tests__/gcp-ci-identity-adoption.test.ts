@@ -54,7 +54,13 @@ function google(override: Record<string, unknown> = {}) {
     const url = new URL(input);
     const path = decodeURIComponent(url.pathname);
     calls.push((init?.method ?? 'GET') + ' ' + path);
-    if (init?.method === 'POST' && (!path.endsWith(':getIamPolicy') || JSON.parse(String(init.body)).options.requestedPolicyVersion !== 3)) throw new Error('Unexpected write');
+    if (init?.method === 'POST') {
+      if (!path.endsWith(':getIamPolicy')) throw new Error('Unexpected write');
+      const requestedVersion = path.includes('/serviceAccounts/')
+        ? url.searchParams.get('options.requestedPolicyVersion')
+        : JSON.parse(String(init.body)).options.requestedPolicyVersion;
+      if (String(requestedVersion) !== '3') throw new Error('Expected IAM policy version 3');
+    }
     if (init?.method && !['GET', 'POST'].includes(init.method)) throw new Error('Unexpected change');
     if (path.endsWith('/keys') && url.searchParams.get('keyTypes') !== 'USER_MANAGED') throw new Error('Expected user-managed keys only');
     const value = native[path];

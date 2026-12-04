@@ -77,7 +77,7 @@ export class AzureResourceManagerClient {
   private accessTokenPromise: Promise<string> | null = null;
   private readonly defaultCredential: DefaultAzureCredential | null;
 
-  constructor(readonly credentials: AzureResourceManagerCredentials) {
+  constructor(readonly credentials: AzureResourceManagerCredentials, private readonly armToken?: () => Promise<string>) {
     this.defaultCredential = credentials.authMode === 'default'
       ? new DefaultAzureCredential()
       : null;
@@ -195,7 +195,9 @@ export class AzureResourceManagerClient {
       const body: AzureCollection<T> = await this.request<AzureCollection<T>>(
         'GET',
         next,
-        apiVersion
+        apiVersion,
+        undefined,
+        { status: 200, signal: AbortSignal.timeout(60_000) }
       );
       if (!Array.isArray(body?.value)) {
         throw new Error(
@@ -219,6 +221,9 @@ export class AzureResourceManagerClient {
         if (id) resourceIds.add(id);
       }
       output.push(...body.value);
+      if (body.nextLink != null && (typeof body.nextLink !== 'string' || !body.nextLink.trim())) {
+        throw new Error('Azure Resource Manager returned an invalid continuation link.');
+      }
       next = body.nextLink ?? null;
       if (next) this.assertContinuationUrl(next, path);
     }
@@ -263,7 +268,8 @@ export class AzureResourceManagerClient {
     method: string,
     pathOrUrl: string,
     apiVersion: string,
-    body?: unknown
+    body?: unknown,
+    expected?: { status: number; signal: AbortSignal }
   ): Promise<T> {
     const token = await this.getAccessToken();
     const versioned = this.withApiVersion(pathOrUrl, apiVersion);
@@ -274,6 +280,7 @@ export class AzureResourceManagerClient {
     const response = await fetch(url, {
       method,
       redirect: 'error',
+      signal: expected?.signal,
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${token}`,
@@ -286,7 +293,7 @@ export class AzureResourceManagerClient {
         : { body: JSON.stringify(body) }),
     });
     const text = response.status === 204 ? '' : await response.text();
-    if (!response.ok) {
+    if (!response.ok || (expected && response.status !== expected.status)) {
       throw new AzureResourceManagerError(response.status);
     }
     const operation = response.headers.get('azure-asyncoperation')
@@ -304,6 +311,7 @@ export class AzureResourceManagerClient {
   }
 
   private async getAccessToken(): Promise<string> {
+    if (this.armToken) return this.armToken();
     if (this.accessToken) return this.accessToken;
     if (this.accessTokenPromise) return this.accessTokenPromise;
     this.accessTokenPromise = this.requestAccessToken();

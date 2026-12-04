@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import HypervibeCompanionCore
 
-struct ProjectStatusTests {
+struct CurrentCoreProjectStatusTests {
     private let projectID = UUID()
     private let appURL = URL(string: "https://app.example.com")!
 
@@ -18,6 +18,21 @@ struct ProjectStatusTests {
         #expect(status.headline == "Everything is running")
         #expect(status.issues.isEmpty)
         #expect(status.liveURL == appURL)
+    }
+
+    @Test
+    func aCheckedEnvironmentCannotSpeakForAnUncheckedOne() {
+        let preview = environment("preview", health: .unverified)
+        let live = environment("live", health: .inSync, endpointOK: true, url: appURL, production: true)
+        let checked = environment("jobs", health: .inSync)
+        let responding = environment("preview", health: .unverified, endpointOK: true)
+        for environments in [[live, preview], [preview, checked], [live, responding]] {
+            let status = evaluate(environments)
+            #expect(status.level == .unknown)
+            #expect(status.headline == "Environment checks are incomplete")
+            #expect(status.issues.isEmpty)
+        }
+        #expect(evaluate([live, preview]).liveURL == appURL)
     }
 
     @Test

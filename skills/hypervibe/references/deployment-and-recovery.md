@@ -143,6 +143,13 @@ disabled. That scoped proposal changes only its selected backup program. To
 retire a managed program, declare backups disabled and review a backup-scoped
 removal; retained data and native snapshots remain untouched.
 
+When the owner also wants an old Railway archive deleted, retire its backup
+workflow first. Remove the bucket from desired storage and set
+`backups.retireArchive` on the disabled policy to its bound `name`, `provider`,
+`externalId`, `projectId` and `environmentId`. The ordinary environment plan
+reviews deletion of that one archive and its contents. Disabling backups alone
+keeps existing archives.
+
 The managed workflow schedules one backup per day. Each backup verifies its
 restore and reports its outcome in GitHub Actions. Inspect the run with
 `hv_ci_status` and its receipt artifact when available. To inspect retained
@@ -266,6 +273,18 @@ transferring ownership even if the app is unhealthy. Use `hv_status` to check
 the app and the ordinary target infrastructure plan for repairs. Verify a
 healthy public response before retiring the source. An unknown attachment or
 changed service identity keeps the transfer pending.
+
+After the move, `hv_status` names the Cloudflare Worker that forwards the
+hostname to the target. It is in use even though its name starts with
+`hv-maintenance-`; never delete it in Cloudflare. To stop forwarding, for
+example before tearing the target down, remove the target's `edgeDomain` with
+`hv_spec` and review `hv_plan scope="domain-handoff"` on the target. Apply the
+step and run the same plan again: the first step removes the DNS record
+Hypervibe manages (the address stops working until the user points it
+elsewhere), the second removes the Worker and route. Tell the user this before
+they confirm. Other plans and teardown stay blocked until both are applied. If
+a step stops because Cloudflare cannot be read or the route changed, nothing
+was removed; fix access and plan again. This path is tested with fakes only.
 
 To show the maintenance page again, change `page` to `"active"` while keeping
 application maintenance enabled and the target declared, then plan and apply.

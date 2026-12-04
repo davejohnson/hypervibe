@@ -17,7 +17,8 @@ export const handoffReviewSchema = z.object({
   edge: z.object({ hostname: id, accountId: id, zoneId: id, routeId: id, scriptName: id, contentHash: id, origin: id, targetFingerprint: digest }).strict(),
 }).strict();
 export type HandoffReview = z.infer<typeof handoffReviewSchema>;
-export const handoffSteps = ['detach', 'claim', 'verify', 'cancel'] as const;
+/** `release` stops forwarding a moved hostname: it removes the Worker and route, then forgets the hostname. */
+export const handoffSteps = ['detach', 'claim', 'verify', 'cancel', 'release'] as const;
 export type HandoffStep = typeof handoffSteps[number];
 
 export type HandoffDnsStage = { stage: 'route' | 'cleanup' } | { stage: 'restore'; sourceHost: string };

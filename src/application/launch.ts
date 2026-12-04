@@ -31,6 +31,7 @@ import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { syncMovedDomainRecord } from './moved-domain-record.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
@@ -72,7 +73,7 @@ import {
   type DomainReadiness,
 } from './infrastructure-engine.js';
 
-type LaunchWorkflow = { path: string; changed: boolean; branch: string; filesToCommit?: string[] };
+type LaunchWorkflow = ReturnType<typeof writeReleaseWorkflow> & { branch: string; filesToCommit?: string[] };
 
 /**
  * One guided path from a desired spec to a working app on an OpenTofu-managed
@@ -165,6 +166,8 @@ async function runLaunch(ctx: CommandContext, params: {
 }): Promise<LaunchResult> {
   const environmentSpec = params.spec.environments[params.environmentName];
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
+  const sharedRecord = await syncMovedDomainRecord(ctx, params);
+  if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);
@@ -419,8 +422,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId,
     ...(adapter?.usesProjectOperator && { allowRepositoryDefault: false }),
   } : {};
+  const repositoryDefault = environmentProjectId ? undefined : { project: params.project.name, environment: params.environmentName };
   if (binding?.projectId && adapter && !environmentProjectId) {
-    const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region);
+    const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
@@ -429,7 +433,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
     if (!target) return { status: 'blocked', message: 'GCP setup could not choose a project id.', details: preview };
-    const conflict = gcpEnvironmentBindingConflict(binding, target, region);
+    const conflict = gcpEnvironmentBindingConflict(binding, target, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
     if (!params.billingAccountName) {
       if (accounts.length === 0) {
