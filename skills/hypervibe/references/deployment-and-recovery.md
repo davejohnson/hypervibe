@@ -277,7 +277,35 @@ the app and the ordinary target infrastructure plan for repairs. Verify a
 healthy public response before retiring the source. An unknown attachment or
 changed service identity keeps the transfer pending.
 
-After the move, `hv_status` names the Cloudflare Worker that forwards the
+### Move the forwarded hostname to native Google HTTPS
+
+Once the target owns the forwarding route, use `hv_spec` to replace its
+`edgeDomain` with the same hostname as a native `domain` or additional domain,
+the same public Cloud Run service and the same Cloudflare zone with DNS-only
+routing. Keep other native aliases and their adopted DNS records in the spec.
+Run the target's `hv_plan scope="infrastructure"` and review each saved stage.
+Hypervibe verifies domain ownership and stages the Google mapping. For a
+zone apex, it stages the returned Google addresses at a separate origin name
+so Cloudflare can flatten the existing CNAME without deleting the serving record.
+
+Use `hv_plan scope="domain-handoff"` on the target. The switch requires a
+current Google-issued certificate for the hostname and a successful HTTPS
+health response when connected directly to Google's addresses. Google labels
+native mappings Preview, discourages them for production, and may need the
+serving DNS changed before it can issue the certificate. If this prevents
+verification, the Worker continues serving and the direct cutover stays blocked.
+Discuss this limitation before choosing native mapping for a production apex.
+[Google's requirements and limits](https://docs.cloud.google.com/run/docs/mapping-custom-domains)
+
+After a reviewed in-place DNS switch, Hypervibe waits at least the previous
+five-minute DNS TTL, verifies public DNS and HTTPS again, and offers to withdraw
+only the original Worker route. Its script remains installed. To roll back
+before that withdrawal, restore the original target spec with `edgeDomain`;
+review and apply the target handoff plan again. Retain the Google mapping while
+cached clients finish switching back. Removing the hostname from the spec
+altogether requests retirement and can interrupt service.
+
+While forwarding remains enabled, `hv_status` names the Cloudflare Worker that forwards the
 hostname to the target. It is in use even though its name starts with
 `hv-maintenance-`; never delete it in Cloudflare. To stop forwarding, for
 example before tearing the target down, remove the target's `edgeDomain` with
