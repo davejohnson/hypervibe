@@ -1,4 +1,5 @@
 import { recaptchaInputGuidance, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
+import { turnstileInputGuidance, type TurnstileSpec } from '../domain/spec/turnstile.js';
 import { projectOwnsSharedPartition } from './project-state-partitions.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
@@ -150,9 +151,9 @@ export async function openTofuEngine(options: { timeoutMs?: number } = {}): Prom
 }
 
 /** A plan stops on missing outside keys with the one command that collects them all. */
-export function missingOutsideKeysMessage(environmentName: string, keys: string[], recaptcha?: RecaptchaSpec): string {
-  const googleKeys = recaptchaInputGuidance(recaptcha, keys, environmentName);
-  if (googleKeys) return googleKeys;
+export function missingOutsideKeysMessage(environmentName: string, keys: string[], recaptcha?: RecaptchaSpec, turnstile?: TurnstileSpec): string {
+  const issuedKeys = recaptchaInputGuidance(recaptcha, keys, environmentName) ?? turnstileInputGuidance(turnstile, keys, environmentName);
+  if (issuedKeys) return issuedKeys;
   return `${environmentName} needs ${keys.length === 1 ? 'a key' : `${keys.length} keys`} Hypervibe cannot create: ${keys.join(', ')}. `
     + `Run hv_secrets action="collect" env="${environmentName}" to add ${keys.length === 1 ? 'it' : 'them all'} on one local page (hv_launch does this itself), then plan again.`;
 }
@@ -168,6 +169,7 @@ export async function planEngineSecrets(params: {
   generated: string[];
   outside: string[];
   recaptcha?: RecaptchaSpec;
+  turnstile?: TurnstileSpec;
   /** Outside keys the spec declares required: false. Without a value they never block; they are returned in unset so workloads leave them out. */
   optional?: string[];
   observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
@@ -180,7 +182,7 @@ export async function planEngineSecrets(params: {
     if (typeof observed === 'object') return { blocked: [observed.unknown] };
     if (observed === 'absent') (params.optional?.includes(key) ? unset : missing).push(key);
   }
-  if (missing.length) return { blocked: [missingOutsideKeysMessage(params.environmentName, missing, params.recaptcha)], missingOutsideKeys: missing };
+  if (missing.length) return { blocked: [missingOutsideKeysMessage(params.environmentName, missing, params.recaptcha, params.turnstile)], missingOutsideKeys: missing };
   const actions: PlanAction[] = [];
   for (const key of params.generated) {
     const observed = await params.observe(key);

@@ -12,7 +12,7 @@ import type { PlanAction } from './plan.types.js';
 export function isScopedSecretAction(action: PlanAction): boolean {
   const metadata = action.metadata;
   const services = metadata?.services;
-  const recaptcha = metadata?.privatePairSource === 'recaptcha';
+  const recaptcha = metadata?.privatePairSource === 'recaptcha' || metadata?.privatePairSource === 'turnstile';
   return action.resource.kind === 'secret' && action.id === `secret:${action.resource.name}`
     && ['update', 'noop'].includes(action.type) && action.verified
     && !action.dependsOn?.length && !action.billable && !action.dataBearing

@@ -284,6 +284,18 @@ declared runtime slots have separate approvals. Verify actual Google settings
 and both runtime values before reporting convergence. See the
 [customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#google-recaptcha-for-a-website).
 
+Cloudflare Turnstile widgets follow the same shape: a separate encrypted local
+OpenTofu partition per app environment, bound to the exact Cloudflare account
+and immutable site key. A widget has no labels, so its locally built name is
+the ownership record. A name or hostname match blocks creation and never
+authorizes adoption. Import an explicitly selected widget in place before
+reviewing its name, mode and hostname changes. Send the widget's other live
+settings back unchanged on an update. Disallow destroy and replacement. Reviews
+read the widget list, which omits secrets. The private read of the secret and
+its installation into the two declared runtime slots have separate approvals.
+See the
+[customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#cloudflare-turnstile-for-a-website).
+
 Stripe price replacement must move declared consumers to the new price before
 confirmed archival of the old one. Customers, subscriptions and test fixtures
 remain application data. Webhook creation must durably account for its one-time

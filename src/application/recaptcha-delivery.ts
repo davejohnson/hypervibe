@@ -2,6 +2,7 @@ import { hashEnvValue } from '../domain/ports/observe.port.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { recaptchaSlotAvailable, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
+import { issuedPairLabel, issuedPairSlots, type IssuedPairSource } from '../domain/spec/turnstile.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { protectedRuntimeKeys } from '../domain/services/infrastructure-env-keys.js';
 import { isReservedRuntimeEnvKey } from '../domain/services/runtime-env-policy.js';
@@ -15,12 +16,13 @@ type Blocked = { kind: 'blocked'; message: string };
 type DeliveryReview = Blocked | { kind: 'engine'; evidence: string; changedSlots: string[] }
   | { kind: 'railway'; planId: string; changedSlots: string[] };
 
-function destinationProblem({ spec, environmentName }: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair): string | undefined {
+function destinationProblem({ spec, environmentName }: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair, source: IssuedPairSource): string | undefined {
   const env = spec.environments[environmentName];
-  const declared = env?.recaptcha;
+  const declared = issuedPairSlots(env, source);
+  const issuer = issuedPairLabel[source];
   if (!declared || slots.siteKeySlot !== declared.siteKeySlot || slots.legacySecretSlot !== declared.legacySecretSlot
     || slots.siteKeySlot === slots.legacySecretSlot || !pair.siteKey?.trim() || !pair.legacySecret?.trim() || pair.siteKey === pair.legacySecret) {
-    return 'The verified Google pair and the two declared runtime slots are required.';
+    return `The verified ${issuer} pair and the two declared runtime slots are required.`;
   }
   const managed = protectedRuntimeKeys(env);
   for (const key of [slots.siteKeySlot, slots.legacySecretSlot]) {
@@ -29,9 +31,9 @@ function destinationProblem({ spec, environmentName }: RecaptchaDeliveryTarget, 
       || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length
       || isReservedRuntimeEnvKey(key) || isBuildTokenKey(key) || !recaptchaSlotAvailable(env, key, managed)
       || env.removeEnvVars?.includes(key) || Object.hasOwn(env.envVars ?? {}, key) || Object.values(env.services).some(service => service.removeEnvVars?.includes(key))) {
-      return 'Both destinations must be delegated runtime settings for this environment and available for reCAPTCHA.';
+      return `Both destinations must be delegated runtime settings for this environment and available for ${issuer}.`;
     }
-    if (slot.services) return 'Private reCAPTCHA installation currently supports environment-wide runtime slots. The narrower service access boundary cannot be verified by this operation.';
+    if (slot.services) return `Private ${issuer} installation currently supports environment-wide runtime slots. The narrower service access boundary cannot be verified by this operation.`;
   }
 }
 
@@ -64,14 +66,15 @@ async function engineDelivery(ctx: CommandContext, target: RecaptchaDeliveryTarg
   return { kind: 'engine' as const, store, selected, desired, evidence };
 }
 
-/** A verified Google result is supplied in memory by the separately approved private retrieval. */
-export async function previewRecaptchaDelivery(ctx: CommandContext, target: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair): Promise<DeliveryReview> {
+/** A verified issuer result is supplied in memory by the separately approved private retrieval. */
+export async function previewRecaptchaDelivery(ctx: CommandContext, target: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair,
+  source: IssuedPairSource = 'recaptcha'): Promise<DeliveryReview> {
   try {
-    const problem = destinationProblem(target, slots, pair);
+    const problem = destinationProblem(target, slots, pair, source);
     if (problem) return blocked(problem);
     if (target.spec.environments[target.environmentName]!.hosting.provider === 'railway') {
       const { PlanService } = await import('../domain/plan/plan.service.js');
-      const plan = await new PlanService().planRecaptchaSecrets(target.project, target.environmentName, target.specRevision, slots, pair);
+      const plan = await new PlanService().planRecaptchaSecrets(target.project, target.environmentName, target.specRevision, slots, pair, source);
       if ('error' in plan) {
         if (target.spec.environments[target.environmentName]!.deploy?.trigger !== 'ci') return blocked('Private Railway installation requires an existing app deployed through managed CI.');
         return blocked('The two existing Railway runtime destinations could not be verified. Check the Railway connection and hosting bindings.');
@@ -85,10 +88,11 @@ export async function previewRecaptchaDelivery(ctx: CommandContext, target: Reca
 }
 
 /** Run only inside the reserved and confirmed apply. Never start a rollout. */
-export async function applyRecaptchaDelivery(ctx: CommandContext, target: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair, evidence: string): Promise<{ success: boolean; message: string }> {
+export async function applyRecaptchaDelivery(ctx: CommandContext, target: RecaptchaDeliveryTarget, slots: Slots, pair: RecaptchaPair, evidence: string,
+  source: IssuedPairSource = 'recaptcha'): Promise<{ success: boolean; message: string }> {
   const partial = { success: false, message: 'Installation could not verify both runtime settings. A value may have been saved. Prepare a fresh private installation to review the remaining changes before releasing the app.' };
   try {
-    const problem = destinationProblem(target, slots, pair);
+    const problem = destinationProblem(target, slots, pair, source);
     if (problem) return { success: false, message: problem };
     const review = await engineDelivery(ctx, target, slots, pair);
     if (review.kind === 'blocked' || review.evidence !== evidence) return { success: false, message: 'The runtime settings, their destinations, or the reviewed pair changed. Prepare a fresh private installation.' };
@@ -100,6 +104,6 @@ export async function applyRecaptchaDelivery(ctx: CommandContext, target: Recapt
       if (failure || await store.inspectValueHash!(slot.key) !== slot.desired) return partial;
     }
     for (const slot of review.selected) if (await store.inspectValueHash!(slot.key) !== slot.desired) return partial;
-    return { success: true, message: 'Both runtime settings match the verified Google pair. Activate them through the environment’s normal release workflow.' };
+    return { success: true, message: `Both runtime settings match the verified ${source === 'turnstile' ? 'Cloudflare' : 'Google'} pair. Activate them through the environment’s normal release workflow.` };
   } catch { return partial; }
 }

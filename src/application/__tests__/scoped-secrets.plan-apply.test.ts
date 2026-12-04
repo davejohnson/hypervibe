@@ -174,6 +174,53 @@ describe('explicit secret-only plans', () => {
     expect(f.wire.contractErrors).toEqual([]);
   });
 
+  it('stages a Cloudflare Turnstile pair on Railway only after re-verifying it with Cloudflare, never with Google', async () => {
+    const f = await fixture();
+    const slots = { siteKeySlot: 'TURNSTILE_SITE_KEY', legacySecretSlot: 'TURNSTILE_SECRET_KEY' };
+    const pair = { siteKey: 'synthetic-widget-site', legacySecret: 'synthetic-widget-private' };
+    const declared = { ownership: 'delegated', principal: 'vendor:cloudflare', environments: ['staging'] };
+    const spec = new SpecStore().merge(f.project, {
+      secrets: { [slots.siteKeySlot]: declared, [slots.legacySecretSlot]: declared },
+      environments: { staging: { turnstile: { siteKeySlot: slots.siteKeySlot, secretKeySlot: slots.legacySecretSlot,
+        cloudflareAccountId: 'a'.repeat(32), allowedDomains: ['app.example.org'] } } },
+    });
+    const target = { project: f.project, spec: spec.spec, environmentName: 'staging', specRevision: spec.revision };
+    const { previewRecaptchaDelivery } = await import('../recaptcha-delivery.js');
+    const google = vi.spyOn(await import('../recaptcha.js'), 'verifyRecaptchaInstallSource');
+    const verify = vi.spyOn(await import('../turnstile.js'), 'verifyTurnstileInstallSource');
+    // The environment declares no Google key, so the same slots are refused as a Google pair.
+    expect(await previewRecaptchaDelivery(ctx, target, slots, pair)).toMatchObject({ kind: 'blocked' });
+    const prepare = async () => {
+      const result = await previewRecaptchaDelivery(ctx, target, slots, pair, 'turnstile');
+      if (result.kind !== 'railway') throw new Error('Missing Railway review');
+      const saved = ctx.repos.runs.findById(result.planId)!;
+      for (const value of Object.values(pair)) expect(JSON.stringify([saved, result])).not.toContain(value);
+      expect(planRunDocumentSchema.safeParse(saved.plan).success).toBe(true);
+      expect((saved.plan as { actions: { metadata: { privatePairSource: string } }[] }).actions.map(action => action.metadata.privatePairSource))
+        .toEqual(['turnstile', 'turnstile']);
+      return result;
+    };
+    const apply = (planId: string, confirmActions: string[]) => executePlanApply(ctx, { ...target, planId, confirmActions });
+    const actions = Object.values(slots).map(name => 'secret:' + name);
+    const stale = await prepare();
+    verify.mockResolvedValue(false);
+    expect(await apply(stale.planId, actions)).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(f.wire.mutations).toEqual([]);
+    const current = await prepare();
+    verify.mockResolvedValue(true);
+    const installed = await apply(current.planId, actions);
+    expect(installed).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(verify).toHaveBeenLastCalledWith(ctx, target, pair);
+    expect(google).not.toHaveBeenCalled();
+    for (const value of Object.values(pair)) expect(JSON.stringify(installed)).not.toContain(value);
+    for (const service of ['web', 'worker']) expect(f.wire.variables.get(`staging-${service}/${stagingId}`)).toMatchObject({
+      KEEP_ME: 'unchanged', [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret,
+    });
+    expect(f.wire.variables.get(`production-web/${productionId}`)).toEqual({ OPENAI_API_KEY: 'synthetic-production-value' });
+    expect(await previewRecaptchaDelivery(ctx, target, slots, pair, 'turnstile')).toMatchObject({ kind: 'railway', changedSlots: [] });
+    expect(f.wire.contractErrors).toEqual([]);
+  });
+
   it('installs a separate sending key while keeping email setup credentials out of runtime', async () => {
     // Twilio recommends a restricted mail.send-only application credential:
     // https://www.twilio.com/docs/sendgrid/for-developers/sending-email/quickstart-nodejs#create-and-store-a-sendgrid-api-key

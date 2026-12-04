@@ -198,6 +198,50 @@ private installation. This workflow does not grant IAM roles or enable billing.
 Google can charge for assessment usage. [Google website keys](https://docs.cloud.google.com/recaptcha/docs/create-key-website)
 and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys/retrieveLegacySecretKey).
 
+
+## Cloudflare Turnstile for a website
+
+Use this flow when the app's public forms need a bot check. Cloudflare owns the
+widget whichever cloud hosts the app. Ask which Cloudflare account and
+environment should own it if the repository does not identify them.
+
+1. In `hv_spec`, declare both runtime slots under project `secrets` with
+   `ownership: "delegated"`, their principal and the selected environment.
+   Set that environment's `turnstile` declaration, for example:
+
+   ```json
+   {
+     "cloudflareAccountId": "0123456789abcdef0123456789abcdef",
+     "allowedDomains": ["staging.example.com"],
+     "siteKeySlot": "TURNSTILE_SITE_KEY",
+     "secretKeySlot": "TURNSTILE_SECRET_KEY"
+   }
+   ```
+
+   `mode` defaults to `managed`; `non-interactive` and `invisible` are also
+   accepted. To use a widget that already exists, include its site key as
+   `existingWidget`. Use a separate widget per app environment. Cloudflare
+   allows all subdomains of each named hostname, up to ten hostnames.
+2. Hypervibe uses the verified Cloudflare connection saved for one of the
+   widget's hostnames. If there is none, run
+   `hv_connections provider="cloudflare" action="connect" scope="<hostname>"`.
+   The token needs Account > Turnstile > Edit as well as its DNS permissions;
+   an older DNS-only token must be replaced.
+3. Run `hv_plan scope="turnstile"` for the environment and approve the exact
+   action with `hv_apply`. A new widget takes one step. An existing widget is
+   imported unchanged first; plan again to review its new name, mode and
+   hostnames. Its other settings are kept.
+4. Run `hv_plan scope="turnstile-install"`. Approval permits the private read
+   of the site key and secret and returns a destination plan. Review that plan
+   and approve it separately to store both values in the declared runtime
+   slots. Values never appear in chat, plans or reports.
+5. Release the app through its normal workflow so it picks up the values.
+
+Setup alone is not protection. Confirm the app shows the widget on each
+protected form and verifies every response on its server before saying the
+forms are protected. Hypervibe does not delete a widget; remove one in
+Cloudflare after the app no longer uses it.
+
 ## API key and webhook services
 
 Most third-party services (for example Twilio, Slack, OpenAI, Anthropic,

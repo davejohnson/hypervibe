@@ -1,0 +1,216 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import '../providers.js';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { createCommandContext } from '../context.js';
+import { createCommandRegistry } from '../commands.js';
+import * as tofu from '../engine-shared.js';
+import * as secrets from '../engine-secrets.js';
+import { hashEnvValue } from '../../domain/ports/observe.port.js';
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
+import { CloudflareTurnstile, turnstileWidgetName } from '../../adapters/providers/cloudflare/turnstile.client.js';
+import { reviewTurnstilePlan, turnstileConfiguration, type TurnstileWidgetIntent } from '../../adapters/providers/cloudflare/tofu/turnstile-widget.js';
+import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+
+const project = 'website', account = 'c'.repeat(32), token = 'fixture-cloudflare-token';
+const siteKey = '0x4AAAAAAAexample', secret = 'example_private_widget_secret';
+const selected = { cloudflareAccountId: account, allowedDomains: ['staging.example.org'], siteKeySlot: 'WIDGET_ID', secretKeySlot: 'SERVER_KEY' };
+const fields = { WIDGET_ID: { ownership: 'delegated', principal: 'cloudflare', environments: ['staging'] },
+  SERVER_KEY: { ownership: 'delegated', principal: 'cloudflare', environments: ['staging'] } };
+const environment = { hosting: { provider: 'aws' }, services: { web: {} }, turnstile: selected };
+const widgets = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/challenges/widgets';
+const dirs: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function start(prefix: string) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix)); dirs.push(dir);
+  vi.stubEnv('HYPERVIBE_DATA_DIR', dir);
+  SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(dir, 'state.db')).migrate();
+  const ctx = createCommandContext(), commands = createCommandRegistry(ctx);
+  ctx.repos.projects.create({ name: project, gitRemoteUrl: 'https://github.com/example/website.git', defaultPlatform: 'aws' });
+  const connect = (scope: string, credentials: Record<string, unknown> = { apiToken: token }, status: 'verified' | 'failed' = 'verified') => {
+    const connection = ctx.repos.connections.create({ provider: 'cloudflare', scope, credentialsEncrypted: ctx.secretStore.encryptObject(credentials) });
+    ctx.repos.connections.updateStatus(connection.id, status);
+  };
+  return { ctx, commands, connect };
+}
+const owner = canonicalJsonSha256(['example/website', 'staging']).slice(0, 48);
+const owned = { sitekey: siteKey, name: turnstileWidgetName('staging', owner), domains: selected.allowedDomains, mode: 'managed',
+  bot_fight_mode: false, region: 'world', created_on: '2026-01-02T15:01:02Z', modified_on: '2026-01-02T15:01:02Z' };
+const listed = (rows: unknown[]) => Response.json({ success: true, result: rows, result_info: { page: 1, total_pages: 1 } });
+
+it('previews retrieval without reading the secret, then privately prepares and verifies a separately approved installation', async () => {
+  const { ctx, commands, connect } = start('hv-widget-workflow-');
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const out = await commands.execute(name, { project, ...args });
+    for (const value of [secret, siteKey, token]) expect(JSON.stringify(out)).not.toContain(value);
+    expect(out.ok, JSON.stringify(out.error)).toBe(true);
+    return out.data as { applied?: boolean; planId: string; confirmActions: string[];
+      receipts?: { status: string; data?: { destinationPlanId: string; confirmActions: string[]; changedSlots: string[]; htmlPath?: string } }[] };
+  };
+  await call('hv_spec', { spec: { gitRemoteUrl: 'https://github.com/example/website.git', environments: { staging: environment }, secrets: fields } });
+  let privateReads = 0;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (new Headers(init?.headers).get('authorization') !== 'Bearer ' + token) return Response.json({ success: false }, { status: 403 });
+    if (url === widgets + '?page=1&per_page=100') return listed([owned]);
+    if (url === widgets + '/' + siteKey) { privateReads++; return Response.json({ success: true, result: { ...owned, secret } }); }
+    throw new Error('Unexpected fixture request.');
+  }));
+  vi.spyOn(tofu, 'openTofuEngine').mockResolvedValue({ inspectState: async () => ({ ok: true, present: true, value: siteKey }) } as never);
+  const values = new Map<string, string>();
+  vi.spyOn(secrets, 'engineSecretStore').mockResolvedValue({ name: 'AWS Parameter Store', observe: async () => 'absent',
+    nativeSecretId: key => 'arn:aws:ssm:us-west-2:123456789012:parameter/web/staging/' + key,
+    inspectValueHash: async key => values.has(key) ? hashEnvValue(values.get(key)!) : null,
+    write: async (key, value) => { values.set(key, value); return undefined; } });
+
+  const unconnected = await commands.execute('hv_plan', { project, env: 'staging', scope: 'turnstile-install' });
+  expect(unconnected.error?.message).toContain('hv_connections provider="cloudflare" action="connect" scope="staging.example.org"');
+  connect('staging.example.org');
+
+  const prepare = await call('hv_plan', { env: 'staging', scope: 'turnstile-install' });
+  expect(privateReads).toBe(0);
+  const denied = await call('hv_apply', { planId: prepare.planId, confirmActions: [] });
+  expect(denied.receipts?.[0]?.status).toBe('skipped_requires_confirm');
+  expect(privateReads).toBe(0);
+  const prepared = await call('hv_apply', { planId: prepare.planId, confirmActions: prepare.confirmActions });
+  expect(prepared.applied, JSON.stringify(prepared)).toBe(true);
+  expect(privateReads).toBe(1);
+  const destination = prepared.receipts![0]!.data!;
+  expect(new Set(destination.changedSlots)).toEqual(new Set(['WIDGET_ID', 'SERVER_KEY']));
+  expect(values.size).toBe(0);
+  const saved = ctx.repos.runs.findById(destination.destinationPlanId)!;
+  const report = readFileSync(destination.htmlPath!, 'utf8');
+  for (const value of [siteKey, secret]) {
+    expect(JSON.stringify(saved.plan)).not.toContain(value);
+    expect(report).not.toContain(value);
+  }
+  const installed = await call('hv_apply', { planId: destination.destinationPlanId, confirmActions: destination.confirmActions });
+  expect(installed.applied, JSON.stringify(installed)).toBe(true);
+  expect(values).toEqual(new Map([['WIDGET_ID', siteKey], ['SERVER_KEY', secret]]));
+  // The app resolves missing keys through this flow, never by asking the owner to paste them.
+  const collected = await secrets.collectOutsideKeys({} as never, { project: { name: project, id: 'local' } as never,
+    spec: projectSpecSchema.parse({ version: 1, project, secrets: fields, environments: { staging: environment } }), environmentName: 'staging',
+    keys: ['SERVER_KEY'], openBrowser: () => { throw new Error('No page should open.'); }, store: { name: 'Fixture', observe: async () => 'absent', write: async () => undefined } });
+  expect(collected).toMatchObject({ status: 'needs_secrets', message: expect.stringContaining('scope="turnstile-install"') });
+});
+
+it('uses only a verified connection for the widget’s own hostname and account, and refuses a widget another environment owns', async () => {
+  const { commands, connect } = start('hv-widget-access-');
+  const spec = (turnstile: Record<string, unknown>) => commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git',
+    environments: { staging: { ...environment, turnstile } }, secrets: fields } });
+  expect((await spec(selected)).ok).toBe(true);
+  const requests = vi.fn(async () => listed([{ ...owned, name: turnstileWidgetName('staging', 'f'.repeat(48)) }]));
+  vi.stubGlobal('fetch', requests);
+  vi.spyOn(tofu, 'openTofuEngine').mockResolvedValue({ inspectState: async () => ({ ok: true, present: false }) } as never);
+  const preview = async () => (await commands.execute('hv_plan', { project, env: 'staging', scope: 'turnstile' })).error?.message ?? 'planned';
+
+  connect('other.example.org');
+  connect('example.org');
+  expect(await preview()).toContain('Connect Cloudflare for one of the widget’s hostnames');
+  expect(requests).not.toHaveBeenCalled();
+  connect('staging.example.org', { apiToken: token, accountId: 'd'.repeat(32) });
+  expect(await preview()).toContain('different account');
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it('refuses a failed connection and a widget named for another environment', async () => {
+  const failed = start('hv-widget-failed-');
+  await failed.commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git', environments: { staging: environment }, secrets: fields } });
+  failed.connect('staging.example.org', { apiToken: token }, 'failed');
+  expect((await failed.commands.execute('hv_plan', { project, env: 'staging', scope: 'turnstile' })).error?.message).toContain('Verify the saved Cloudflare connection');
+  SqliteAdapter.resetInstance();
+
+  const { commands, connect } = start('hv-widget-foreign-');
+  await commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git',
+    environments: { staging: { ...environment, turnstile: { ...selected, existingWidget: siteKey } } }, secrets: fields } });
+  connect('staging.example.org');
+  vi.stubGlobal('fetch', vi.fn(async () => listed([{ ...owned, name: turnstileWidgetName('production', 'f'.repeat(48)) }])));
+  vi.spyOn(tofu, 'openTofuEngine').mockResolvedValue({ inspectState: async () => ({ ok: true, present: false }) } as never);
+  expect((await commands.execute('hv_plan', { project, env: 'staging', scope: 'turnstile' })).error?.message).toContain('belongs to another app environment');
+});
+
+it('validates the account, hostnames, mode and distinct delegated runtime slots', () => {
+  const spec = { version: 1, project, secrets: fields, environments: { staging: environment } };
+  const parsed = projectSpecSchema.parse(spec);
+  expect(parsed.environments.staging!.turnstile!.mode).toBe('managed');
+  for (const invalid of [{ allowedDomains: [] }, { allowedDomains: ['https://example.org'] }, { allowedDomains: ['*.example.org'] },
+    { siteKeySlot: 'SERVER_KEY' }, { siteKeySlot: 'OTHER_KEY' }, { cloudflareAccountId: 'not-an-account' }, { mode: 'score' }, { existingWidget: 'has spaces' }]) {
+    expect(projectSpecSchema.safeParse({ ...spec, environments: { staging: { ...environment, turnstile: { ...selected, ...invalid } } } }).success).toBe(false);
+  }
+  // One widget serves one environment, and it cannot share runtime slots with a Google key.
+  expect(projectSpecSchema.safeParse({ ...spec, secrets: { WIDGET_ID: { ...fields.WIDGET_ID, environments: ['staging', 'production'] },
+    SERVER_KEY: { ...fields.SERVER_KEY, environments: ['staging', 'production'] } },
+    environments: { staging: { ...environment, turnstile: { ...selected, existingWidget: siteKey } },
+      production: { ...environment, turnstile: { ...selected, existingWidget: siteKey } } } }).success).toBe(false);
+  expect(projectSpecSchema.safeParse({ ...spec, environments: { staging: { ...environment,
+    recaptcha: { googleProjectId: 'fixture-project', allowedDomains: ['staging.example.org'], siteKeySlot: 'WIDGET_ID', legacySecretSlot: 'SERVER_KEY' } } } }).success).toBe(false);
+});
+
+it('refuses malformed answers, a missing widget and errors that echo a secret', async () => {
+  const client = (body: unknown, status = 200) => new CloudflareTurnstile(account, 'fixture', vi.fn(async () => Response.json(body, { status })));
+  await expect(client({ success: true, result: [owned], result_info: { page: 2 } }).list()).rejects.toThrow(/could not verify/);
+  await expect(client({ success: true, result: [owned, owned], result_info: { page: 1 } }).list()).rejects.toThrow(/could not verify/);
+  await expect(client({ success: true, result: [{ ...owned, domains: ['https://bad'] }], result_info: { page: 1 } }).list()).rejects.toThrow(/could not verify/);
+  await expect(client({ success: true, result: [], result_info: { page: 1 } }).read(siteKey)).rejects.toThrow(/could not verify/);
+  await expect(client({ success: true, result: { ...owned, sitekey: 'other', secret } }).pair(siteKey)).rejects.toThrow(/^((?!example_private_widget_secret).)*$/);
+  await expect(client({ success: false, errors: [{ message: secret }] }, 403).pair(siteKey)).rejects.toThrow(/^((?!example_private_widget_secret).)*$/);
+  expect(() => new CloudflareTurnstile('not-an-account', 'fixture')).toThrow(/could not verify/);
+  // The secret and timestamps stay out of the fingerprint used to detect a changed widget.
+  const first = await client({ success: true, result: [owned], result_info: { page: 1 } }).read(siteKey);
+  const later = await client({ success: true, result: [{ ...owned, modified_on: '2026-02-02T00:00:00Z', secret }], result_info: { page: 1 } }).read(siteKey);
+  expect(later).toEqual(first);
+  expect(JSON.stringify(later)).not.toContain(secret);
+});
+
+it('approves only the reviewed widget change and keeps settings the environment does not choose', () => {
+  const before = { siteKey, name: 'Existing website', domains: ['old.example.org'], mode: 'invisible' as const, kept: { bot_fight_mode: true, clearance_level: 'no_clearance', region: 'world' as const },
+    preservedFingerprint: 'f'.repeat(64) };
+  const intent: TurnstileWidgetIntent = { account, owner, name: turnstileWidgetName('staging', owner), domains: ['staging.example.org'], mode: 'managed', stage: 'manage', before };
+  const file = turnstileConfiguration(intent).files['widget.tf.json'] as { resource: Record<string, { website: Record<string, unknown> }> };
+  expect(file.resource.cloudflare_turnstile_widget!.website).toMatchObject({ bot_fight_mode: true, clearance_level: 'no_clearance', region: 'world', lifecycle: { prevent_destroy: true } });
+  expect(file.resource.cloudflare_turnstile_widget!.website).not.toHaveProperty('offlabel');
+  const live = { account_id: account, id: siteKey, sitekey: siteKey, name: before.name, domains: before.domains, mode: before.mode,
+    bot_fight_mode: true, clearance_level: 'no_clearance', region: 'world', offlabel: false, ephemeral_id: false };
+  const planned = { account_id: account, id: siteKey, sitekey: siteKey, name: intent.name, domains: intent.domains, mode: 'managed',
+    bot_fight_mode: true, clearance_level: 'no_clearance', region: 'world' };
+  const unknown = { created_on: true, modified_on: true, secret: true, offlabel: true, ephemeral_id: true, domains: [false] };
+  const shown = (after: Record<string, unknown>, after_unknown: Record<string, unknown> = unknown, actions = ['update'], extra: Record<string, unknown> = {}) => ({
+    resource_changes: [{ address: 'cloudflare_turnstile_widget.website', mode: 'managed', type: 'cloudflare_turnstile_widget',
+      provider_name: 'registry.opentofu.org/cloudflare/cloudflare', change: { before: live, after, after_unknown, actions, ...extra } }] });
+  expect(reviewTurnstilePlan(shown(planned), intent)).toBe(true);
+  expect(reviewTurnstilePlan(shown({ ...planned, bot_fight_mode: false }), intent)).toBe(false);
+  expect(reviewTurnstilePlan(shown({ ...planned, region: 'china' }), intent)).toBe(false);
+  expect(reviewTurnstilePlan(shown({ ...planned, domains: ['staging.example.org', 'extra.example.org'] }), intent)).toBe(false);
+  expect(reviewTurnstilePlan(shown({ ...planned, id: 'other', sitekey: 'other' }), intent)).toBe(false);
+  expect(reviewTurnstilePlan(shown({ ...planned, account_id: 'e'.repeat(32) }), intent)).toBe(false);
+  const { bot_fight_mode: _dropped, ...withoutKept } = planned;
+  expect(reviewTurnstilePlan(shown(withoutKept, { ...unknown, bot_fight_mode: true }), intent)).toBe(false);
+  expect(reviewTurnstilePlan(shown(planned, unknown, ['delete', 'create']), intent)).toBe(false);
+  expect(reviewTurnstilePlan(shown(planned, unknown, ['update'], { importing: { id: account + '/' + siteKey } }), intent)).toBe(false);
+  expect(reviewTurnstilePlan({ resource_changes: [...shown(planned).resource_changes, ...shown(planned).resource_changes] }, intent)).toBe(false);
+  // An enterprise setting that is on must be planned as on, never left for Cloudflare to decide.
+  const branded = { ...intent, before: { ...before, kept: { ...before.kept, offlabel: true } } };
+  expect(reviewTurnstilePlan(shown(planned), branded)).toBe(false);
+});
+
+it('accepts a private installation plan only when both secret actions name one issuer', () => {
+  const action = (name: string, privatePairSource: string) => ({ id: 'secret:' + name, type: 'update', verified: true, requiresConfirm: true,
+    resource: { kind: 'secret', name, provider: 'railway' }, reason: 'Update the delegated secret.',
+    metadata: { operation: 'delegatedSecretSync', principal: 'cloudflare', inputProvided: true, driftPolicy: 'preserve', services: ['web'],
+      deferDeployment: true, targetFingerprint: 'a'.repeat(64), privatePairSource } });
+  const document = (sources: [string, string]) => ({ kind: 'hv_plan', scope: 'secrets', environmentName: 'staging', specRevision: 1,
+    observedFingerprint: 'b'.repeat(64), actions: [action('WIDGET_ID', sources[0]), action('SERVER_KEY', sources[1])],
+    overrides: { delegatedSecretKeys: ['SERVER_KEY', 'WIDGET_ID'], recaptchaRuntimePairEncrypted: 'encrypted' } });
+  const problems = (sources: [string, string]) => planRunDocumentSchema.safeParse(document(sources)).error?.issues.map(issue => issue.message) ?? [];
+  expect(problems(['turnstile', 'recaptcha']).some(message => message.includes('one issuer'))).toBe(true);
+  expect(problems(['turnstile', 'turnstile']).some(message => message.includes('one issuer'))).toBe(false);
+  const widgetPlan = { kind: 'hv_plan', scope: 'secrets', environmentName: 'staging', specRevision: 1, observedFingerprint: 'b'.repeat(64),
+    actions: [{ ...action('WIDGET_ID', 'turnstile'), id: 'turnstile:create:' + 'c'.repeat(64) }], turnstileEncrypted: 'encrypted' };
+  expect(planRunDocumentSchema.safeParse(widgetPlan).error?.issues.some(issue => issue.message.includes('Only a scoped Turnstile plan'))).toBe(true);
+});
