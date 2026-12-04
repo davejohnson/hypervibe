@@ -117,6 +117,11 @@ hypervibe apply --plan-id <plan-id>
 hypervibe status --env staging
 ```
 
+From the checkout, `hypervibe diagram --env staging` draws the configured hostnames,
+services and data resources. Omit `--env` to see every environment. Use
+`hypervibe diagram --plan <plan-id>` to see the changes and dependencies from a
+saved approval page in the terminal. Both views work offline.
+
 Saved plans and test results have private browser links on this computer. Run
 `hypervibe reviews` for a link to the library. A plan page shows whether it is awaiting
 approval, approved or already used. Approve the plan there, then continue the

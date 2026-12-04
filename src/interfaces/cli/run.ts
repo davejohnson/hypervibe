@@ -45,6 +45,10 @@ export async function runCli(
       return 1;
     }
   }
+  if (argv[0] === 'diagram') {
+    const { runDiagram } = await import('./diagram.js');
+    return runDiagram(argv.slice(1), io);
+  }
   if (argv[0] === 'reviews') {
     const { runReviews } = await import('./reviews.js');
     return runReviews(argv.slice(1), io);

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CommandRegistry } from '../../../application/commands.js';
@@ -8,6 +8,7 @@ import { commandError, commandSuccess } from '../../../application/results.js';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../../adapters/secrets/secret-store.js';
 import { toMcpToolResponse } from '../../mcp/adapter.js';
+import { runWithWorkspaceDirectories } from '../../../lib/workspace-context.js';
 import { runCli } from '../run.js';
 import type { CliIo } from '../io.js';
 
@@ -90,6 +91,38 @@ function makeRegistry(): CommandRegistry {
 }
 
 describe('Hypervibe CLI', () => {
+  it.each([['cloudrun', 'Google Cloud', 'gcs'], ['aws', 'AWS', 's3'], ['azure', 'Azure', 'azureblob']])(
+    'draws the selected %s environment from a checkout without cloud access', async (provider, title, bucketProvider) => {
+      const root = mkdtempSync(path.join(tmpdir(), 'hv-cli-diagram-'));
+      try {
+        vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+        vi.stubEnv('HYPERVIBE_DATA_DIR', path.join(root, 'unused'));
+        mkdirSync(path.join(root, '.git'));
+        mkdirSync(path.join(root, '.hypervibe'));
+        const spec = { version: 1, project: 'sample', environmentNames: { old: 'preview' }, environments: {
+          old: { hosting: { provider }, services: { site: {}, batch: { workloadKind: 'worker' } },
+            domain: 'shop.example.com', database: { placement: 'app' },
+            envVars: { PRIVATE_VALUE: 'never-print-this' },
+            storage: { uploads: { provider: bucketProvider, type: 'bucket', region: 'west', injectInto: ['site'] } } },
+          other: { hosting: { provider }, services: { unrelated: {} } },
+        } };
+        writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
+        const output = makeIo();
+        const code = await runWithWorkspaceDirectories([root], () => runCli(['diagram', '--env', 'preview'], { io: output.io }));
+        expect(code, output.stderr()).toBe(0);
+        expect(output.stdout()).toContain('sample / preview / ' + title);
+        expect(output.stdout()).toContain('shop.example.com --> site');
+        expect(output.stdout()).toContain('site (web service)\n  |-- preview PostgreSQL database (app-shared server)\n  \\-- Bucket uploads');
+        expect(output.stdout()).toContain('batch (worker)\n  \\-- preview PostgreSQL database (app-shared server)');
+        expect(output.stdout()).not.toMatch(/never-print-this|unrelated/);
+        expect(existsSync(path.join(root, 'unused'))).toBe(false);
+        expect(await runWithWorkspaceDirectories([root], () => runCli(['diagram', '--env', 'missing'], { io: output.io }))).toBe(1);
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
   it('routes friendly nested commands and coerces schema-backed flags', async () => {
     const output = makeIo();
     const exitCode = await runCli(
