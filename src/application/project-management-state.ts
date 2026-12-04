@@ -43,11 +43,18 @@ export interface ProjectStateSetup {
 export type PrepareProjectState = (ctx: CommandContext, params: EnginePlanParams, repository: string) => Promise<ProjectStateSetup | { blocked: string }>;
 /** On retry, OpenTofu must retain each existing address unchanged. At apply,
  * compare against the exact creates in the saved and approved segment. */
+/** A provider moves a resource's own last-updated time when a tag or grant is attached to it. Nothing else may differ. */
+function onlyTimestampMoved(row: unknown): boolean {
+  const change = (row as { change?: { actions?: string[]; before?: Record<string, unknown>; after?: Record<string, unknown> } }).change;
+  if (!change?.before || !change.after || change.actions?.length !== 1 || change.actions[0] !== 'update') return false;
+  const keys = new Set([...Object.keys(change.before), ...Object.keys(change.after)]);
+  return [...keys].every(key => key === 'updated' || canonicalJsonSha256([change.before![key] ?? null]) === canonicalJsonSha256([change.after![key] ?? null]));
+}
 function setupChanges(configuration: EngineConfiguration, creates?: ReadonlySet<string>) {
   return (raw: unknown) => {
     const remaining = new Set(Object.keys(configuration.resources));
     const plan = raw as {resource_drift?: unknown[]; resource_changes?: Array<{mode: string; address: string; change: {actions: string[]; importing?: unknown}}>};
-    if (plan.resource_drift?.length || !Array.isArray(plan.resource_changes)) return false;
+    if (plan.resource_drift?.some(row => !onlyTimestampMoved(row)) || !Array.isArray(plan.resource_changes)) return false;
     const reviewed = plan.resource_changes.every(row => {
       if (row.mode === 'data') return true;
       const [action] = row.change.actions;
