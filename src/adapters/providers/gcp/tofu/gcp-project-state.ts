@@ -187,9 +187,10 @@ export function googleProjectStoreFromState(store: Store, raw: unknown, email: s
     ring.id === ringId && key.id === ringId + '/cryptoKeys/engine' && key.key_ring === ringId && key.purpose === 'ENCRYPT_DECRYPT' &&
     bucketGrant.member === member && [store.bucket, 'b/' + store.bucket].includes(String(bucketGrant.bucket)) && bucketGrant.role === 'roles/storage.objectAdmin' &&
     keyGrant.member === member && keyGrant.crypto_key_id === key.id && keyGrant.role === 'roles/cloudkms.cryptoKeyEncrypterDecrypter');
+  // Google records the key ring's tag binding under the project number, whichever form was sent.
   requireStoreEvidence(tag.parent === 'projects/' + number && tag.short_name === store.bucket && /^tagKeys\/\d+$/.test(String(tag.id)) &&
     tagValue.short_name === 'private' && tagValue.parent === tag.id && /^tagValues\/\d+$/.test(String(tagValue.id)) &&
-    bucketTag.parent === '//storage.googleapis.com/projects/_/buckets/' + store.bucket && ringTag.parent === '//cloudkms.googleapis.com/' + ringId &&
+    bucketTag.parent === '//storage.googleapis.com/projects/_/buckets/' + store.bucket && ['//cloudkms.googleapis.com/' + ringId, '//cloudkms.googleapis.com/' + ringId.replace('projects/' + store.project + '/', 'projects/' + number + '/')].includes(String(ringTag.parent)) &&
     [bucketTag, ringTag].every(binding => binding.tag_value === tagValue.id && binding.location === store.region));
   // The reviewed graph for a project without an organization has no policy row, and any extra row is rejected above.
   if (store.denyPolicy === 'no-organization') return store;
