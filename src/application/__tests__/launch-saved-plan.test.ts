@@ -164,7 +164,7 @@ describe('launch exact saved-plan approval', () => {
         const segment = { id: planId, engine: 'opentofu' as const, planDigest: 'digest', configurationDigest: 'config', engineVersion: '1', providerVersions: {} };
         return { ok: true, segmentId: planId, planFile: 'encrypted.tfplan', segment, blockers: [], unmanagedDeletes: [],
           actions: [...new Set(Object.values(configuration.resources).map(resource => resource.actionId))].map(id => ({
-            id, type: current || id !== 'ci-access:ci_github' ? 'noop' : 'update', verified: true, reason: 'Reconcile workflow trust',
+            id, type: current || id !== 'ci-access:google_iam_workload_identity_pool_provider:ci_github' ? 'noop' : 'update', verified: true, reason: 'Reconcile workflow trust',
             resource: { kind: 'ci', name: 'workflow trust', provider: 'gcp' }, metadata: { engineSegment: { ...segment, addresses: [address] } },
           })) };
       },

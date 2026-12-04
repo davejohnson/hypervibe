@@ -1,3 +1,4 @@
+import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
@@ -670,8 +671,14 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     if (!ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const browser = browserAccessPlan(params, 'ci-release');
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
+      const recordedIdentities = releases.flatMap(scope => {
+        const member = ctx.repos.environments.findByProjectAndName(params.project.id, scope.environmentName);
+        const existing = (member?.platformBindings.engine as EngineBinding | undefined)?.ci;
+        return existing ? [{ ...existing, ...scope }] : [];
+      });
       const granted = await grantCiReleaseAccess({
-        ...access, projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
+        ...access, recordedIdentities, verifyLegacyWorkflows: () => verifyPublishedGcpWorkflows(github.adapter, repository, observed.default_branch, recordedIdentities),
+        projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
       });
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',
