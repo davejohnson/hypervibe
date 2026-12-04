@@ -50,7 +50,28 @@ function generate(spec: ProjectSpec) {
 // parameter, start a task that holds it, or hand its role to anything.
 
 // Generated from the code at 060dd723, before AWS could limit a secret. Never regenerate it from current code.
-const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/aws-unscoped-secrets.configuration.json', import.meta.url), 'utf8'));
+const historical = JSON.parse(fs.readFileSync(new URL('./fixtures/aws-unscoped-secrets.configuration.json', import.meta.url), 'utf8'));
+// Apply only the reviewed in-place changes to the original release: mark its existing login before narrowing its role.
+const fixture = structuredClone(historical);
+for (const config of [fixture.ci, fixture.privateWeb]) {
+  const inline = config.environment.files['base.tf.json'].resource.aws_iam_role_policy.runtime;
+  const policy = JSON.parse(inline.policy);
+  const read = policy.Statement.find((s: { Sid: string }) => s.Sid === 'WakerLogin');
+  expect(read.Resource).toBe(`arn:aws:secretsmanager:${region}:${account}:secret:hypervibe/${prefix}/*`);
+  read.Resource = `arn:aws:secretsmanager:${region}:${account}:secret:hypervibe/${prefix}/*-waker-??????`;
+  read.Condition = { StringEquals: { 'aws:ResourceTag/managed-by': 'hypervibe', 'aws:ResourceTag/hv-environment': 'env-123',
+    'aws:ResourceTag/hv-worker-login': 'true' } };
+  inline.depends_on = ['aws_secretsmanager_secret.mailer_waker'];
+  config.environment.files['tasks.tf.json'].resource.aws_secretsmanager_secret.mailer_waker.tags = { 'hv-worker-login': 'true' };
+  // AWS authorizes each of these actions only on its corresponding resource type.
+  const group = ['WakerCount', 'WakerScale', 'WakerTimer', 'PassSelf'].map(sid =>
+    policy.Statement.find((s: { Sid: string }) => s.Sid === sid));
+  const metrics = policy.Statement.find((s: { Sid: string }) => s.Sid === 'WakerWebRequests');
+  policy.Statement = [...policy.Statement.filter((s: { Sid: string }) => !group.includes(s) && s !== metrics),
+    { Effect: 'Allow', Action: group.flatMap(s => s.Action), Resource: group.map(s => s.Resource) },
+    { Effect: metrics.Effect, Action: metrics.Action, Resource: metrics.Resource }];
+  inline.policy = JSON.stringify(policy);
+}
 const unscoped = { SOURCE_KEY: delegated, SIGNING_KEY: generated, PLAIN: delegated };
 const parameter = (key: string) => `arn:aws:ssm:${region}:${account}:parameter/hypervibe/env-123/${key}`;
 
@@ -192,7 +213,7 @@ function expectBoundary(configuration: Generated, scopes: Record<string, string[
 }
 
 describe('an AWS environment whose secrets name no services', () => {
-  it('generates exactly the configuration it did before secrets could name services', () => {
+  it('preserves the original resources while marking the worker login and narrowing its read permission', () => {
     expect(awsEngineProblems(parse(unscoped), 'preview')).toEqual([]);
     expect({ ci: generate(parse(unscoped)), privateWeb: generate(parse(unscoped, 'private-web')) }).toEqual(fixture);
   });
@@ -208,6 +229,102 @@ describe('an AWS environment whose secrets name no services', () => {
     expect(granting(roles.runtime!, 'iam:PassRole', roles.runtime!.arn)).toHaveLength(1);
     expect(() => expectBoundary(configuration, { SOURCE_KEY: ['catchup'] }, {})).toThrow();
   });
+});
+
+const loginTags = { 'managed-by': 'hypervibe', 'hv-environment': 'env-123', 'hv-worker-login': 'true' };
+const secretsManager = `arn:aws:secretsmanager:${region}:${account}:secret:`;
+const loginArn = (name: string) => secretsManager + name + '-AbC123';
+
+it.each([false, true])('keeps the worker login grant within the AWS role quota with 80 workers (separate service identities: %s)', limited => {
+  const app = document(limited ? { ...unscoped, SOURCE_KEY: { ...delegated, services: ['web'] } } : unscoped);
+  const configuration = () => {
+    const spec = projectSpecSchema.parse(app);
+    expect(awsEngineProblems(spec, 'preview')).toEqual([]);
+    return generate(spec).environment.files;
+  };
+  const roleKey = limited ? 'control' : 'runtime';
+  const renderedPolicy = (files: Generated['environment']['files']) => {
+    const declarations = files['tasks.tf.json'].resource.aws_secretsmanager_secret;
+    return files['base.tf.json'].resource.aws_iam_role_policy[roleKey].policy.replace(
+      /\$\{aws_secretsmanager_secret\.(\w+)\.arn\}/g, (_: string, key: string) => loginArn(declarations[key].name));
+  };
+  const oneWorker = renderedPolicy(configuration());
+  for (let i = 1; i < 80; i++) Object.assign(app.environments.preview.services, {
+    ['fulfillment-queue-partition-' + i]: app.environments.preview.services.mailer,
+  });
+  const files = configuration();
+  const policy = renderedPolicy(files);
+  expect(policy.length).toBeLessThanOrEqual(10_240);
+  const grant = (policy: string) => JSON.parse(policy).Statement.find((s: Statement) => s.Sid === 'WakerLogin');
+  expect(grant(policy)).toEqual(grant(oneWorker));
+  expect(Object.keys(files['tasks.tf.json'].resource.aws_secretsmanager_secret)).toHaveLength(80);
+});
+
+it('keeps a previously deployable control role under quota with 107 workers and the same exact start permissions', () => {
+  const app = document({ SOURCE_KEY: { ...delegated, services: ['web'] } });
+  const { web, mailer } = app.environments.preview.services;
+  const names = Array.from({ length: 107 }, (_, index) => 'worker' + index);
+  const spec = projectSpecSchema.parse({ ...app, environments: { preview: { ...app.environments.preview, services: {
+    web, ...Object.fromEntries(names.map(name => [name, mailer])),
+  } } } });
+  expect(awsEngineProblems(spec, 'preview')).toEqual([]);
+  const { control } = rolesOf(generate(spec));
+  const nativeArns = names.map(name => `arn:aws:states:${region}:${account}:stateMachine:${prefix}-${name}-waker`);
+  expect(control!.statements.flatMap(s => list(s.Action).includes('states:StartExecution') ? list(s.Resource) : []).sort()).toEqual(nativeArns.sort());
+  expect(JSON.stringify({ Version: '2012-10-17', Statement: control!.statements }).length).toBeLessThanOrEqual(10_240);
+});
+
+it.each([false, true])('lets the scheduler read only marked worker logins in this environment (separate service identities: %s)', limited => {
+  const spec = parse(limited ? { ...unscoped, SOURCE_KEY: { ...delegated, services: ['web'] } } : unscoped);
+  const services = spec.environments.preview!.services;
+  services.reminders = { ...services.mailer! };
+  const roleKey = limited ? 'control' : 'runtime';
+  const configuration = generate(spec);
+  const files = configuration.environment.files;
+  const secrets = files['tasks.tf.json'].resource.aws_secretsmanager_secret;
+  const defaultTags = files['provider.tf.json'].provider.aws[0].default_tags[0].tags;
+  expect(Object.keys(secrets).sort()).toEqual(['mailer_waker', 'reminders_waker']);
+  for (const secret of Object.values<any>(secrets)) expect({ ...defaultTags, ...secret.tags }).toEqual(loginTags);
+  expect(files['database-access.tf.json'].resource.aws_secretsmanager_secret.database_query.tags).not.toHaveProperty('hv-worker-login');
+  const addresses = Object.keys(secrets).map(key => 'aws_secretsmanager_secret.' + key);
+  const inline = files['base.tf.json'].resource.aws_iam_role_policy[roleKey];
+  expect(inline.depends_on).toEqual(addresses);
+  expect(configuration.environment.resources['aws_iam_role_policy.' + roleKey].actionId).toBe('identity:runtime');
+  for (const [key, secret] of Object.entries<any>(secrets)) {
+    const address = 'aws_secretsmanager_secret.' + key;
+    expect(configuration.environment.resources[address].actionId).toBe('service:' + key.replace('_waker', ''));
+    expect(files['tasks.tf.json'].resource.aws_sfn_state_machine[key].definition).toContain('${' + address + '.arn}');
+    expect(secret.recovery_window_in_days).toBe(0);
+  }
+  const roles = rolesOf(configuration);
+  const readsLogin = (arn: string, tags: Record<string, string>, role = roles[roleKey]!) => granting(role, 'secretsmanager:GetSecretValue', arn).some(s => {
+    expect(Object.keys(s.Condition ?? {})).toEqual(['StringEquals']);
+    return Object.entries(s.Condition!.StringEquals!).every(([key, value]) => key.startsWith('aws:ResourceTag/')
+      && tags[key.slice('aws:ResourceTag/'.length)] === value);
+  });
+  const arn = loginArn(secrets.mailer_waker.name);
+  expect(readsLogin(arn, loginTags)).toBe(true);
+  expect(readsLogin(loginArn(secrets.reminders_waker.name), loginTags)).toBe(true);
+  for (const key of Object.keys(loginTags)) {
+    expect(readsLogin(arn, Object.fromEntries(Object.entries(loginTags).filter(([k]) => k !== key)))).toBe(false);
+    expect(readsLogin(arn, { ...loginTags, [key]: 'other' })).toBe(false);
+  }
+  for (const other of [arn.replace(region, 'us-east-1'), arn.replace(account, '111122223334'), arn.replace('/' + prefix + '/', '/' + prefix + '-sibling/'),
+    arn.replace('-waker-', '-query-'), arn + 'x']) expect(readsLogin(other, loginTags)).toBe(false);
+  for (const role of Object.values(roles).filter(r => r.key !== roleKey)) expect(granting(role, 'secretsmanager:GetSecretValue', arn)).toEqual([]);
+  expect(granting(roles[roleKey]!, 'secretsmanager:TagResource', arn)).toEqual([]);
+
+  delete services.mailer;
+  const oneLeft = generate(spec);
+  const remaining = oneLeft.environment.files;
+  expect(Object.keys(remaining['tasks.tf.json'].resource.aws_secretsmanager_secret)).toEqual(['reminders_waker']);
+  expect(remaining['base.tf.json'].resource.aws_iam_role_policy[roleKey].depends_on).toEqual(['aws_secretsmanager_secret.reminders_waker']);
+  // A restored or externally marked login still qualifies until it is deleted or unmarked.
+  expect(readsLogin(arn, loginTags, rolesOf(oneLeft)[roleKey]!)).toBe(true);
+  delete services.reminders;
+  const removed = generate(spec);
+  expect(removed.environment.files['tasks.tf.json'].resource.aws_secretsmanager_secret).toBeUndefined();
+  expect(granting(rolesOf(removed)[roleKey]!, 'secretsmanager:GetSecretValue', arn)).toEqual([]);
 });
 
 describe('a secret limited to named services on AWS', () => {
@@ -257,7 +374,11 @@ describe('a secret limited to named services on AWS', () => {
     for (const other of ['web', 'worker', 'mailer']) expect(granting(control, 'ecs:RunTask', `arn:aws:ecs:${region}:${account}:task-definition/${prefix}-${other}:1`)).toEqual([]);
     expect(statement('PassTaskRoles')).toEqual({ Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: [roles.service_catchup!.arn],
       Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } });
-    expect(statement('PassSelf').Resource).toBe(control.arn);
+    expect(control.statements.filter(s => list(s.Action).includes('iam:PassRole') && !s.Condition)).toEqual([{
+      Effect: 'Allow', Action: ['rds-data:ExecuteStatement', 'ecs:UpdateService', 'ecs:DescribeServices', 'scheduler:UpdateSchedule', 'iam:PassRole'],
+      Resource: [context.shared.clusterArn, `arn:aws:ecs:${region}:${account}:service/${prefix}/*`,
+        `arn:aws:scheduler:${region}:${account}:schedule/default/${prefix}-*`, control.arn],
+    }]);
     expect(statement('StartWakers').Resource).toEqual([`arn:aws:states:${region}:${account}:stateMachine:${prefix}-mailer-waker`]);
     expect(Object.values(roles).filter((role) => granting(role, 'iam:PassRole', roles.service_web!.arn).length).map((role) => role.key)).toEqual(['ci']);
     // Schedules, the waker and its event run as it; containers never do.

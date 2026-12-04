@@ -2,7 +2,7 @@ import { azureCiRoleDefinitions } from '../azure-ci-roles.js';
 import { azureSelectedBuildRegistry } from '../azure-ci-registry.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { assertEngineCiIntent } from '../../../../domain/spec/engine-ci.js';
-import { azureKey, type AzureEngineInput } from './azure-engine.config.js';
+import { azureCiReleaseKey, azureKey, type AzureEngineInput } from './azure-engine.config.js';
 
 /** Branch-scoped federation on an environment-specific identity, separate from local deploy access. */
 export function addAzureCiConfiguration(input: AzureEngineInput, files: EngineConfiguration['files'], resources: Record<string, EngineResourceMapping>): void {
@@ -14,8 +14,8 @@ export function addAzureCiConfiguration(input: AzureEngineInput, files: EngineCo
     scope, role_definition_id: role === 'ci_release' ? roles.release.id : roles.build.id,
     principal_id: '${azurerm_user_assigned_identity.ci.principal_id}', principal_type: 'ServicePrincipal',
   }; };
-  for (const service of [...(input.services ?? []), ...(input.workers ?? [])]) assign(`ci_${azureKey(service.logicalName)}`, `\${azurerm_container_app.${azureKey(service.logicalName)}.id}`, 'ci_release');
-  for (const job of input.jobs ?? []) assign(`ci_job_${azureKey(job.logicalName)}`, `\${azurerm_container_app_job.${azureKey(job.logicalName)}.id}`, 'ci_release');
+  for (const service of [...(input.services ?? []), ...(input.workers ?? [])]) assign(azureCiReleaseKey(service.logicalName, false), `\${azurerm_container_app.${azureKey(service.logicalName)}.id}`, 'ci_release');
+  for (const job of input.jobs ?? []) assign(azureCiReleaseKey(job.logicalName, true), `\${azurerm_container_app_job.${azureKey(job.logicalName)}.id}`, 'ci_release');
   assign('ci_build', azureSelectedBuildRegistry(input).id, 'ci_build');
   files['ci.tf.json'] = { resource: {
     azurerm_user_assigned_identity: { ci: { name: `${input.prefix}-ci`, resource_group_name: input.resourceGroup, location: input.location,

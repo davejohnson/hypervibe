@@ -1,3 +1,4 @@
+import { testInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { CommandContext } from './context.js';
@@ -35,7 +36,8 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
   }
   const document: PlanRunDocument = {
     kind: 'hv_plan', scope: 'dns-engine', environmentName: params.environmentName, specRevision: params.specRevision,
-    ...(params.source?.kind === 'domain-handoff' && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
+    ...(params.source?.kind === 'test-inbound-email' && { lockEnvironmentIds: [testInboundReview.parse(params.source.review).sourceId] }),
+    ...(params.source?.kind === 'domain-handoff' && params.source.stage !== 'release' && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
     observedFingerprint: null, actions: params.prepared.actions,
     dns: { descriptor: params.prepared.descriptor, ...(params.source ? { source: params.source } : {}) },
   };
@@ -288,6 +290,9 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     return { kind: 'blocked', reason: 'The saved DNS plan does not match this project and environment. Run hv_plan again.' };
   }
   const source = loaded.document.dns?.source;
+  if ((descriptor.owner === 'test-inbound-email') !== (source?.kind === 'test-inbound-email')) {
+    return { kind: 'blocked', reason: 'A dedicated test inbox DNS plan requires its recorded create-only source.' };
+  }
   if (source?.kind === 'hosting-domain') {
     const adapterResult = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, params.project);
     if (!adapterResult.success || !adapterResult.adapter?.observe) return { kind: 'blocked', reason: 'The hosting attachment cannot be re-observed before DNS apply.' };
@@ -316,12 +321,12 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       return { kind: 'blocked', reason: 'The hosting removal intent changed. Run hv_plan again.' };
     }
   } else if (source?.kind === 'domain-handoff') {
-    if (descriptor.owner !== HOSTING_DNS_OWNER || descriptor.domain !== handoffReviewSchema.parse(source.review).hostname) return { kind: 'blocked', reason: 'The DNS transfer does not name the reviewed source record.' };
+    if (descriptor.owner !== (source.stage === 'release' ? 'edge-domain' : HOSTING_DNS_OWNER) || descriptor.domain !== handoffReviewSchema.parse(source.review).hostname) return { kind: 'blocked', reason: 'The DNS transfer does not name the reviewed source record.' };
   } else if (source?.kind === 'gcp-domain') {
     const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
     const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
-  } else if (source && source.kind !== 'cloud-domain') {
+  } else if (source && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email') {
     const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
     const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
@@ -332,6 +337,11 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       const { verifyCloudDomainDns } = await import('./cloud-domain.js');
       const issue = await verifyCloudDomainDns(ctx, { ...params, environmentName }, descriptor, source, cloudEngineFor(params.spec, environmentName)?.observeDomain);
       if (issue) throw new Error(issue);
+    }
+    if (source.kind === 'test-inbound-email') {
+      const { verifyTestInboundMx } = await import('./test-inbound-email.js');
+      try { await verifyTestInboundMx(ctx, { ...params, environmentName }, source, descriptor); }
+      catch { throw new Error('The saved test inbox, fresh MX absence or Cloudflare identity could not be verified. Preserve existing DNS.'); }
     }
     if (source.kind === 'domain-handoff') {
       const { verifyHandoffDnsSource } = await import('./domain-handoff.js');
