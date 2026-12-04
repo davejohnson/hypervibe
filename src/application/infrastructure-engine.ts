@@ -1,3 +1,4 @@
+import { boundTeardownIds, rememberTeardownIds, reviewedTeardownIds } from './engine-teardown.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
@@ -50,7 +51,7 @@ import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretC
 import {
   cloudRunGet, latestWakerExecution, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
+import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds, gcpTeardownTypes } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
@@ -1140,7 +1141,7 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
     else if (response.status !== 404) return { success: false, status: 'blocked', message: `Reading ${name} returned HTTP ${response.status}; whether it is gone is unknown.` };
   }
   const recorded = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-  const ids = new Set([...(recorded.platformBindings.engine as EngineBinding | undefined)?.teardownResourceIds ?? [], ...reviewedIds]);
+  const ids = new Set([...boundTeardownIds(recorded), ...reviewedIds]);
   for (const id of ids) {
     const response = await readTeardownResource(token, context.gcpProjectId, context.region, id);
     if (response.ok) left.push(id);
@@ -2177,23 +2178,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   }
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
-  const teardownIds = new Set(reviewed.teardownResourceIds);
-  if (reviewed.teardown) {
-    // A pre-upgrade deletion may have already removed these IDs from both the bindings and OpenTofu state.
-    const earlier = ctx.repos.runs.unfinishedGoogleTeardowns(params.project.id, context.environment.id, context.gcpProjectId, context.region);
-    const legacy = earlier.map(run => run.plan as unknown as typeof document);
-    if (!reviewed.teardownResourceIds) legacy.push(document);
-    for (const previous of legacy) {
-      const planId = previous.engine?.planId;
-      const segment = previous.actions.map(engineSegmentOf).find(item => item?.addresses.some(address =>
-        /^(google_cloud_scheduler_job|google_workflows_workflow|google_pubsub_subscription)\./.test(address)));
-      if (!planId || !segment) continue;
-      const retained = await engine.inspectReviewedPlan({ backend: gcpEngineBackend, state: context.state, auth: context.auth, planId, segment,
-        project: shown => teardownResourceIds(shown, context.gcpProjectId, context.region) });
-      if (!retained.ok) return { kind: 'blocked', reason: `Hypervibe needs the saved Google teardown plan ${planId} to identify its schedules, workflows and subscriptions. Retry from the computer holding that plan. ${retained.error}` };
-      for (const id of retained.value) teardownIds.add(id);
-    }
-  }
+  const teardownIds = await reviewedTeardownIds(ctx, document, engine, context, { backend: gcpEngineBackend, provider: 'gcp', account: context.gcpProjectId,
+    region: context.region, types: gcpTeardownTypes, identify: shown => teardownResourceIds(shown, context.gcpProjectId, context.region) });
+  if ('blocked' in teardownIds) return { kind: 'blocked', reason: teardownIds.blocked };
   const token = await context.adapter.engineAccessToken();
 
   const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
@@ -2575,12 +2562,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding, secretMetadata,
           secrets: [...new Set([...(binding.secrets ?? []), ...secretMembers.map((member) => member.resource.name)])].sort() } });
       }
-      if (reviewed.teardown && teardownIds.size) {
-        const current = ctx.repos.environments.findById(context.environment.id)!;
-        const binding = current.platformBindings.engine as EngineBinding | undefined;
-        ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding,
-          teardownResourceIds: [...new Set([...(binding?.teardownResourceIds ?? []), ...teardownIds])] } });
-      }
+      if (reviewed.teardown) rememberTeardownIds(ctx, context.environment.id, teardownIds);
       // Applying a saved plan can refresh retained state for unchanged resources too.
       await preserveLegacyReleaseIdentities(ctx, context, params.spec.environments[environmentName]!.services, engine);
       let changes: ReturnType<typeof releaseWorkloadChanges> = new Map();

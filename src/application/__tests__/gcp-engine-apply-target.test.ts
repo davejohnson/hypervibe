@@ -124,7 +124,7 @@ it('recovers the subscriptions from an older attempted teardown before a cleanup
   const missingConfirmation = 'Requires explicit confirmation: pass confirmActions: ["queue:events"]';
   f.runs.addReceipt(unconfirmed.id, { step: 'queue:events', status: 'blocked', result: { message: missingConfirmation }, timestamp: new Date().toISOString() });
   f.runs.updateStatus(unconfirmed.id, 'blocked', missingConfirmation);
-  expect(f.runs.unfinishedGoogleTeardowns(f.project.id, f.environment.id, production, region)).toEqual([]);
+  expect(f.runs.unfinishedTeardowns(f.project.id, f.environment.id, 'gcp', production, region)).toEqual([]);
   const retry = f.runs.reserveApply({ ...scope, planRunId: old.id, environmentName: f.environment.name, specRevision: 1 });
   if (!retry.reserved) throw new Error(retry.reason);
   const interrupted = retry.run;
@@ -145,7 +145,7 @@ it('recovers the subscriptions from an older attempted teardown before a cleanup
   expect(f.read()).not.toHaveProperty('gcp.tornDownAt');
   // Once cleanup finishes, later environments with the same name do not inherit the old plan.
   f.runs.addReceipt(interrupted.id, { step: cleanup.id, status: 'success', timestamp: new Date().toISOString() });
-  expect(f.runs.unfinishedGoogleTeardowns(f.project.id, f.environment.id, production, region)).toEqual([]);
+  expect(f.runs.unfinishedTeardowns(f.project.id, f.environment.id, 'gcp', production, region)).toEqual([]);
 });
 
 it('requires the original project binding for an explicit selector when earlier environment state survives', async () => {
