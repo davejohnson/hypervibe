@@ -1,4 +1,4 @@
-import { grantHostWorker } from './host-worker.js';
+import { grantHostWorker, verifyHostRoles } from './host-worker.js';
 import crypto from 'node:crypto';
 import {
   TENANT_WRITER_LOCK, TenantBusyError, TenantRefusedError, dropTenant, ensureTenant, listTenants, observeTenant, retireTenantLogin, setTenantLoginPassword, tenantNames,
@@ -42,6 +42,7 @@ export interface StepMetadata {
   secretVersion?: string;
   /** The reviewed switch keeps the source paused if a submitted copy fails. */
   pauseOnCopyFailure?: true;
+  reviewedNotNullLabels?: string[];
   /**
    * A move's steps: the environment's own server, both servers' PostgreSQL version, and the secret version holding the
    * connection the workloads are switched to (`secretVersion` above is the one they run now).
@@ -131,7 +132,7 @@ export function credentialState(seen: Seen<SeenConnectionSecret>, target: { secr
 }
 
 /** `unsettled`: workloads that could not be found, or whose newest revision is not the one serving. Only a step that deletes data asks. */
-export type RunningSecretVersions = () => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
+export type RunningSecretVersions = (expected?: import('../../adapters/providers/gcp/gcp-host-move-workloads.js').HostMoveConnection) => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
 
 export interface StepContext {
   cloud: SharedDatabaseCloud;
@@ -297,7 +298,8 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
         }
         if (recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
       });
-      if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
+      if (scope.host && scope.moveSource && scope.workerLogin) await verifyHostRoles(tenants.admin, identity, scope.workerLogin);
+      else if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
       const current = await credential();
       if (current.ready) {
         context.record(recordOf(context, identity, { activeLogin: current.login! }));

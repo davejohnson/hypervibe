@@ -23,6 +23,7 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext, type CommandContext } from '../context.js';
 import * as hosts from '../gcp-database-host.js';
+import * as retirement from '../gcp-host-move-retirement.js';
 import * as transfer from '../migration-transfer-gcp.js';
 import type { HostRestoreReview } from '../gcp-host-restore-rehearsal.js';
 import * as access from '../gcp-database-host-access.js';
@@ -490,6 +491,33 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
       const next = await planGcpInfrastructureEngine(ctx, { project, spec, specRevision: ++revision, environmentName: 'populated' });
       expect(next).toMatchObject({ blocked: [expect.stringMatching(/cutover/)] });
     } finally { job.mockRestore(); observer.mockRestore(); }
+  });
+  it('recovers a completed source deletion through a saved plan without issuing another provider mutation', async () => {
+    const child = ctx.repos.environments.create({ projectId: project.id, name: 'moved' });
+    const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host-recovery' });
+    const spec = specFor({ moved: { hostEnvironment: owner.name }, [owner.name]: { appAccess: 'database-only', placement: undefined } });
+    const identity = { id: owner.id, name: owner.name, gcpProjectId: 'host-project', region: REGION, instanceName: 'shared',
+      createdAt: '2026-10-01T00:00:00Z' };
+    const tenant = { placement: 'app', instanceName: identity.instanceName, gcpProjectId: identity.gcpProjectId, databaseName: 'isolated', hostEnvironment: identity };
+    const source = { instanceName: 'retired', removalPlanId: crypto.randomUUID() };
+    ctx.repos.environments.updatePlatformBindings(child.id, { provider: 'cloudrun', environmentId: REGION, projectId: GCP,
+      engine: { kind: 'opentofu', databaseHost: { identity }, database: { ...tenant, movedFrom: source } } });
+    const scope = { sourcePlan: source.removalPlanId, host: identity };
+    const observed = vi.spyOn(retirement, 'inspectRetiredHostSource').mockResolvedValue(scope);
+    const native = vi.spyOn(OpenTofuEngine.prototype, 'apply');
+    const callsBeforeRecovery = native.mock.calls.length;
+    try {
+      const first = await plan(spec, child.name);
+      expect(changes(first)).toEqual(['update database-host:record-source-removal']);
+      observed.mockResolvedValueOnce({ blocked: 'Unverified target' });
+      expect((await apply(first)).success).toBe(false);
+      const latest = () => (ctx.repos.environments.findById(child.id)!.platformBindings.engine as { database: unknown }).database;
+      expect(latest()).toMatchObject({ movedFrom: source });
+      const next = await plan(spec, child.name);
+      expect((await apply(next)).success).toBe(true);
+      expect(latest()).toEqual(tenant);
+      expect(native).toHaveBeenCalledTimes(callsBeforeRecovery);
+    } finally { observed.mockRestore(); }
   });
   it('routes the saved consumer plan and releases its data before forgetting the owner lock', async () => {
     const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });

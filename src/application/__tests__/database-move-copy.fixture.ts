@@ -135,8 +135,8 @@ export interface Run { result: DatabaseMoveCopyResult; output: string; code: num
  * the target once the real restore has finished; `path` puts other stand-ins first. Whatever happens, the job must exit 0
  * and print exactly one line: its result. Anything else in its output could be a database message.
  */
-export async function copy(source: Database, target: Database, env: Record<string, string> = {}, afterRestore?: string, before = ''): Promise<Run> {
-  const script = databaseMoveCopyScript().replaceAll('/tmp/hv-move', work);
+export async function copy(source: Database, target: Database, env: Record<string, string> = {}, afterRestore?: string, before = '', program = databaseMoveCopyScript()): Promise<Run> {
+  const script = program.replaceAll('/tmp/hv-move', work);
   const { output, code } = await new Promise<{ output: string; code: number | null }>((resolve) => {
     const child = spawn(shell, ['-c', script], { env: { PATH: `${before}${afterRestore || env.WRAP_KEYS ? `${shims}:` : ''}${bin}:${process.env.PATH}`, SOURCE_DATABASE_URL: source.url, DATABASE_URL: target.url, PGTZ: 'UTC',
       MOVE_SOURCE_IDENTITY: source.identity, MOVE_TARGET_IDENTITY: target.identity, REAL_BIN: bin, ...(afterRestore ? { AFTER_RESTORE: afterRestore } : {}), ...env } });

@@ -1,9 +1,9 @@
-import { DATABASE_MOVE_FACTS, DATABASE_MOVE_PRIVILEGES, POSTGRES_RESTORE_PROLOGUE } from './database-move-copy.js';
+import { workerMoveFacts, workerMoveGrants, workerMovePrivileges, POSTGRES_RESTORE_PROLOGUE } from './database-move-copy.js';
 import { POSTGRES_TRANSFER_MANIFEST_SQL, type TransferJob } from './migration-transfer-gcp.js';
 import { POSTGRES_DATABASE_IDENTITY_SQL, parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
 
 export interface HostRestoreReview {
-  source: { project: string; instance: string; createdAt: string; connection: string; major: number; databaseIdentity: string; secret: string; version: string };
+  source: { project: string; instance: string; createdAt: string; connection: string; major: number; databaseIdentity: string; secret: string; version: string; worker?: string };
   host: { environment: string; project: string; instance: string; createdAt: string; major: number };
   runtime: string;
 }
@@ -15,7 +15,7 @@ const localMajor = (major: number) => Number.isInteger(major) && major >= 15 && 
 
 // The only writable database URL is constructed from a newly initialized private socket.
 // The raw dump, SQL diagnostics, role names, table names and row hashes stay in the job.
-export function hostRestoreScript(): string {
+export function hostRestoreScript(worker?: string): string {
   return String.raw`set -eu -o pipefail
 umask 077
 export PGTZ=UTC LC_ALL=C
@@ -51,12 +51,16 @@ inventory dst "$work/target" && inventory src "$work/after" || result inventory
 cmp -s "$work/source" "$work/after" || result changed
 cmp -s "$work/source" "$work/target" || result data
 
+${worker ? `[ "$(src <<'HV_WORKER'
+${workerMoveGrants(worker)}
+HV_WORKER
+)" = t ] || result grants` : ''}
 facts=$(src <<'HV_FACTS'
-${DATABASE_MOVE_FACTS}
+${workerMoveFacts(worker)}
 HV_FACTS
 ) || result grants
 src > "$work/privileges" <<'HV_PRIVILEGES' || result grants
-${DATABASE_MOVE_PRIVILEGES}
+${workerMovePrivileges(worker)}
 HV_PRIVILEGES
 [ "$facts" = "0|0|0|0|0|0" ] && [ ! -s "$work/privileges" ] || result grants
 printf 'HV_TRANSFER_RESULT {"ok":true,"stage":"restored"}\n'`;
@@ -79,7 +83,7 @@ export function hostRestoreJob(review: HostRestoreReview): TransferJob {
       '    printf \'HV_TRANSFER_RESULT {"ok":false,"stage":"tools"}\\n\'; exit 0',
       '  fi',
       'fi',
-      "exec gosu postgres /bin/bash <<'HV_REHEARSE'", hostRestoreScript(), 'HV_REHEARSE',
+      "exec gosu postgres /bin/bash <<'HV_REHEARSE'", hostRestoreScript(source.worker), 'HV_REHEARSE',
     ].join('\n'),
   };
 }
