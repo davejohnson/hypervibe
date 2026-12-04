@@ -169,6 +169,41 @@ it('plans both newly declared databases on one private Flexible Server and retir
   expect(plan.mock.calls.some(([request]) => request.state.partition === 'project-shared')).toBe(false);
 });
 
+it('refuses a service-only secret when the shared runtime identity can grant data access to its vault', async () => {
+  const f = fixture(true);
+  f.connect();
+  const spec = projectSpecSchema.parse({ ...f.spec, secrets: { SIGNING_KEY: { ownership: 'hypervibe',
+    generator: 'random-base64url-32-v1', generation: 1, environments: ['testing'], services: ['nightly'] } } });
+  const role = '8b54135c-b56d-4d72-a534-26097cfdc8d8';
+  let scope = f.layout.vault.id;
+  let paginated = false;
+  let lastPage: Response | undefined;
+  const fallback = fetch;
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    const request = new URL(url);
+    if (request.hostname === new URL(f.layout.vault.uri).hostname && request.pathname === '/secrets') return Response.json({ value: [] });
+    if (request.pathname.endsWith('/userAssignedIdentities/' + f.layout.prefix + '-runtime')) return Response.json({ properties: { principalId: uuid } });
+    if (request.pathname.endsWith('/roleAssignments') && request.searchParams.get('$filter') === `principalId eq '${uuid}'`) {
+      if (paginated && !request.searchParams.has('page')) return Response.json({ value: [], nextLink: request.href + '&page=2' });
+      if (lastPage) return lastPage;
+      return Response.json({ value: [{ properties: { principalId: uuid, scope, roleDefinitionId: '/providers/Microsoft.Authorization/roleDefinitions/' + role } }] });
+    }
+    return fallback(url, init);
+  });
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async () => ({ ok: true, blockers: [], actions: [] }) } as never);
+  const plan = () => azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'testing' });
+  expect(await plan()).toEqual({ blocked: [expect.stringMatching(/Key Vault Data Access Administrator.*SIGNING_KEY/)] });
+  paginated = true;
+  expect(await plan()).toEqual({ blocked: [expect.stringMatching(/Key Vault Data Access Administrator.*SIGNING_KEY/)] });
+  scope += '-other';
+  expect(await plan()).toHaveProperty('actions');
+  for (const incomplete of [new Response(null, { status: 503 }), Response.json({ value: [] }, { status: 206 }),
+    Response.json({ value: [], nextLink: false })]) {
+    lastPage = incomplete;
+    expect(await plan()).toEqual({ blocked: [expect.stringContaining('complete list of roles')] });
+  }
+});
+
 it.each(['server ID', 'environment scope', 'missing scope'])('checks the production shared server %s before provisioning staging in another Azure subscription', async evidence => {
   const f = fixture(false, 'production');
   f.connect();
