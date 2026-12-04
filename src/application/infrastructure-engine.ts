@@ -1,6 +1,7 @@
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
+import { hostRestoreAction, hostRestoreOperation, hostRestoreJob, rehearsalOutcome, type HostRestoreReview } from './gcp-host-restore-rehearsal.js';
 import { acquireMigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
@@ -184,6 +185,7 @@ export interface MigrationCopyEvidence {
 }
 
 export interface EngineBinding {
+  hostRestoreReview?: HostRestoreReview;
   databaseHost?: HostReceipt;
   kind?: 'opentofu';
   /**
@@ -1285,6 +1287,18 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const removingHost = Boolean(options.teardown || !databaseSpec);
   const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost, secretScope);
   if (host && 'blocked' in host) return { blocked: [host.blocked!] };
+  if (host && 'rehearsal' in host && host.rehearsal) {
+    const review = host.rehearsal;
+    if (isDeepStrictEqual(review, engineBinding.hostRestoreReview)) {
+      return { blocked: ['The source passed its disposable restore rehearsal. Moving this bound environment onto the selected host still requires a separately supported copy, permission verification and workload cutover. The source continues serving the application.'] };
+    }
+    const reason = `Read a snapshot of ${project.name}'s ${environmentName} data on PostgreSQL ${review.source.major} and restore it into disposable PostgreSQL ${review.host.major} inside a temporary Cloud Run job in ${context.gcpProjectId}. Check the schema restore, table checksums and source grants before considering a move to ${databaseSpec!.hostEnvironment}. All restore writes stay in the job. Its scratch data disappears when it ends, including after a failed test. The job connects only to the source, and the application keeps its current database. Google may bill for this temporary compute. The job accepts sources up to 256 MiB. It uses 2 CPUs and 4 GiB for up to 30 minutes and can increase read load on the source.`;
+    return recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
+      actions: [{ id: hostRestoreAction, type: 'create', verified: true, requiresConfirm: true, billable: true, resource: { kind: 'database', name: 'restore-rehearsal', provider: 'gcp' },
+        reason, metadata: { operation: hostRestoreOperation, gcpProjectId: context.gcpProjectId } }], warnings: [],
+      engine: { planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region, hostRestoreRehearsal: review },
+    });
+  }
   if (host) {
     if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
       return { blocked: ['The consumer already owns a Cloud SQL database, or its state could not be verified. Choose a fresh environment to use the existing host.'] };
@@ -2100,7 +2114,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
+    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2137,6 +2151,48 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
   const host = await resolveDatabaseHost(ctx, params.project, params.spec, context, removingHost);
   if (host && 'blocked' in host) return { kind: 'blocked', reason: host.blocked! };
+  if (host?.rehearsal || reviewed.hostRestoreRehearsal) {
+    const job = reviewed.hostRestoreRehearsal;
+    const [step] = document.actions;
+    if (!job || !host?.rehearsal || !isDeepStrictEqual(job, host.rehearsal) || document.actions.length !== 1
+      || document.lockEnvironmentIds?.length || step?.id !== hostRestoreAction || step.type !== 'create' || !step.requiresConfirm
+      || step.metadata?.operation !== hostRestoreOperation || step.metadata?.gcpProjectId !== context.gcpProjectId) {
+      return { kind: 'blocked', reason: 'The source, host or restore rehearsal changed. Review a new plan.' };
+    }
+    const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
+      handler: async () => {
+        if (!params.confirmActions.includes(hostRestoreAction)) return { success: false, status: 'blocked', message: 'Confirm the temporary restore rehearsal before running it.' };
+        const current = ctx.repos.environments.findById(context.environment.id);
+        const changed = { success: false, status: 'blocked' as const, message: 'The database binding or rehearsal changed. Review a new plan.' };
+        if (!current || !isDeepStrictEqual(current.platformBindings, context.environment.platformBindings)) return changed;
+        const now = await resolveDatabaseHost(ctx, params.project, params.spec, { ...context, environment: current }, false);
+        if (!isDeepStrictEqual(now?.rehearsal, job)) return changed;
+        const binding = current.platformBindings.engine as EngineBinding;
+        if (isDeepStrictEqual(binding.hostRestoreReview, job)) return { success: true, message: 'The completed restore rehearsal is recorded.' };
+        const lease = acquireMigrationTargetLease(params.project.id, 'host-restore:' + current.id);
+        if (!lease) return { success: false, status: 'pending', message: 'Another restore rehearsal is running for this environment.' };
+        try {
+          const { recoverTerminalTransferResources, runTransferJob } = await import('./migration-transfer-gcp.js');
+          const transfer = { token: () => context.adapter.engineAccessToken(), gcpProjectId: context.gcpProjectId, region: context.region,
+            runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, environmentLabel: labelValue(current.id), recordTransferResources: lease.record };
+          const earlier = lease.pending();
+          const waiting = { success: false, status: 'pending' as const, message: 'The previous restore job or its cleanup is still unverified. Run the reviewed rehearsal again to continue.' };
+          if (earlier) {
+            if (!await recoverTerminalTransferResources(transfer, earlier)) return waiting;
+            lease.record(null);
+          }
+          const response = await runTransferJob(transfer, hostRestoreJob(job));
+          if (lease.pending()) return waiting;
+          const outcome = rehearsalOutcome(response);
+          if (outcome.success) {
+            if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: { ...binding, hostRestoreReview: job } })) return changed;
+            ctx.repos.environments.syncRepoBindingsForId(current.id);
+          }
+          return outcome;
+        } finally { lease.close(); }
+      } });
+    return { kind: 'executed', envName: environmentName, result };
+  }
   if (!isDeepStrictEqual(host?.receipt, reviewed.databaseHost) || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], host ? [host.receipt.identity.id] : [])) {
     return { kind: 'blocked', reason: 'The owner or consumer of the reviewed database changed. Run hv_plan again.' };
   }
@@ -2167,7 +2223,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     const current = ctx.repos.environments.findById(context.environment.id);
     if (!current) return 'The database consumer no longer exists.';
     const seen = await resolveDatabaseHost(ctx, params.project, params.spec, { ...context, environment: current }, removingHost);
-    if (!seen || 'blocked' in seen || !isDeepStrictEqual(seen.receipt, host.receipt)) return 'The owner, consumer or database permissions changed during apply. Run hv_plan again.';
+    if (!seen || 'blocked' in seen || seen.rehearsal || !isDeepStrictEqual(seen.receipt, host.receipt)) return 'The owner, consumer or database permissions changed during apply. Run hv_plan again.';
     if (!removingHost && !await freshHostConsumer(context, sharedDatabaseTarget(context, params.project, token).cloud)) {
       return 'The consumer now owns a database or its native scope could not be verified. Run hv_plan again.';
     }
