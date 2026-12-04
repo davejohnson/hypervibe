@@ -14,7 +14,7 @@ import {
 } from '../adapters/providers/gcp/tofu/secret-scope-setup.js';
 import { observeSecretScope, readAppliedWorkloads, readVerifiedSecretScope, recordVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
 import { ciReleaseIdentity } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
-import { readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
+import { readGcpProjectNumber } from '../adapters/providers/gcp/gcp-data.client.js';
 
 /** The release command's workload record; not a legal service name. */
 export const RELEASE_WORKLOAD = '@release';
@@ -185,7 +185,7 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
   if (problems.length) return { success: false, error: problems.join(' ') };
   try {
     const token = await params.adminToken();
-    const projectNumber = await (params.dependencies?.projectNumber ?? ((value: string) => readProjectNumber(value, gcpProjectId)))(token);
+    const projectNumber = await (params.dependencies?.projectNumber ?? ((value: string) => readGcpProjectNumber(value, gcpProjectId)))(token);
     if (!projectNumber) return { success: false, error: 'The Google Cloud project identity could not be verified.' };
     const input = expectedSecretScopeInput(ctx, project, spec, { gcpProjectId, projectNumber,
       runtimeServiceAccountEmail, deployServiceAccountEmail: preparation.deployServiceAccountEmail, environmentProjectId, selectedEnvironment: environmentName });
@@ -223,14 +223,6 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : 'Service identity setup failed.' };
   }
-}
-
-async function readProjectNumber(token: string, gcpProjectId: string): Promise<string | undefined> {
-  const response = await readGcpProject(token, gcpProjectId);
-  if (!response.ok) return undefined;
-  const body = await response.json() as { name?: string; projectId?: string; state?: string };
-  return /^projects\/[1-9][0-9]*$/.test(body.name ?? '') && body.projectId === gcpProjectId && body.state === 'ACTIVE'
-    ? body.name!.slice('projects/'.length) : undefined;
 }
 
 /** What an operator must know about limited secrets right now, for status and for the result of an apply. */
