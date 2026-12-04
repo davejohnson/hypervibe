@@ -41,6 +41,31 @@ function matchesCurrentScopes(input: { repository: string; repositoryId: string;
   return false;
 }
 
+function workflowScopes(condition: string): GcpCiReleaseScope[] {
+  return [...condition.matchAll(/\(assertion\.environment == '([A-Za-z0-9_-]+)' && assertion\.ref == 'refs\/heads\/([A-Za-z0-9_./-]+)'/g)]
+    .flatMap(([, environmentName, branch]) => [false, true].map(autoDeploy => ({ environmentName: environmentName!, branch: branch!, autoDeploy })));
+}
+
+/** A new environment cannot be isolated while the old shared identity still trusts its workflow. */
+export async function verifyScopedReleaseBoundary(input: {
+  number: string; token: string; repository: string; repositoryId: string; environmentName: string;
+}): Promise<void> {
+  const name = ciWorkloadIdentityProvider(input.number);
+  const response = await fetchWithRetry('https://iam.googleapis.com/v1/' + name, { headers: { Authorization: 'Bearer ' + input.token } });
+  if (response.status === 404) return;
+  if (!response.ok) throw new Error(nativeUnknown + ' Google returned HTTP ' + response.status + '.');
+  const provider = checked(z.object({ name: z.literal(name), state: z.string(), disabled: z.boolean().optional(),
+    attributeCondition: z.string().optional(), attributeMapping: z.record(z.string(), z.string()).optional() }), await response.json());
+  if (provider.disabled || provider.state === 'DELETED') return;
+  const condition = provider.attributeCondition ?? '';
+  const releases = workflowScopes(condition);
+  if (provider.state !== 'ACTIVE' || !isDeepStrictEqual(provider.attributeMapping, numericMapping)
+    || !matchesCurrentScopes({ ...input, releases }, condition)
+    || releases.some(release => release.environmentName === input.environmentName)) {
+    throw new Error('The existing Google deploy account can still accept this environment’s workflow. Run hv_launch for the live environment to update its GitHub access, then launch this environment again.');
+  }
+}
+
 export async function reviewCiIdentityAdoption(input: {
   project: string; number: string; repository: string; repositoryId: string; releases: GcpCiReleaseScope[];
   runtimeServiceAccountEmail: string; token: string; configuration: EngineConfiguration;
@@ -86,8 +111,7 @@ export async function reviewCiIdentityAdoption(input: {
   // its normal in-place update is eligible; an unrecognized scope cannot be imported.
   const managedUpdateOnly = !legacy && !matchesCurrentScopes(input, trust.attributeCondition);
   if (managedUpdateOnly) {
-    const priorScopes = [...trust.attributeCondition.matchAll(/\(assertion\.environment == '([A-Za-z0-9_-]+)' && assertion\.ref == 'refs\/heads\/([A-Za-z0-9_./-]+)'/g)]
-      .flatMap(([, environmentName, branch]) => [false, true].map(autoDeploy => ({ environmentName: environmentName!, branch: branch!, autoDeploy })));
+    const priorScopes = workflowScopes(trust.attributeCondition);
     if (!input.previouslySubmitted || !matchesCurrentScopes({ ...input, releases: priorScopes }, trust.attributeCondition)) throw new Error(nativeUnknown);
   }
   if (role !== undefined) {

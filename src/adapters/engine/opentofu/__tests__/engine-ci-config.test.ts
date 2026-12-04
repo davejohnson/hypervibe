@@ -11,6 +11,8 @@ import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.b
 import { buildGcpObserverConfiguration, googleObserverBinding, observerKey } from '../../../providers/gcp/tofu/gcp-observer.config.js';
 import { buildGcpPreparationConfiguration, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
+import { buildCiReleaseConfiguration, ciReleaseIdentity, scopedCiId } from '../../../providers/gcp/tofu/gcp-ci.backend.js';
+import { composeGcpProjectConfiguration } from '../../../providers/gcp/tofu/project-setup-executor.js';
 import { BUDGET_APIS, environmentBudgetRole } from '../../../../domain/services/cloud-prepare.js';
 import { gcpRuntimeEmail, gcpRuntimeSetupConfiguration } from '../../../../application/gcp-environment-runtime.js';
 import { projectSpecSchema } from '../../../../domain/spec/spec.schema.js';
@@ -76,6 +78,60 @@ describe('CI identity graphs with pinned provider binaries', () => {
       services: [], queues: [{ name: 'events', topicId: 'preview-events' }],
     });
     expect(await engine.validate(gcpEngineBackend, config)).toEqual({ ok: true });
+  }, 300_000);
+  it('validates GitHub releases to a shared-project preview using only its own accounts and workloads', async () => {
+    const projectId = 'demo-project';
+    const region = 'us-central1';
+    const environment = { id: 'ENV2', projectId, name: 'preview', platformBindings: {}, createdAt: new Date(), updatedAt: new Date() };
+    const scope = scopedCiId(environment.id);
+    const runtime = gcpRuntimeEmail(projectId, environment);
+    const account = ciReleaseIdentity(projectId, scope);
+    const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { preview: {
+      hosting: { provider: 'cloudrun' }, services: { web: {} }, deploy: { strategy: 'branch', branch: 'preview' },
+    } } });
+    const setup = gcpRuntimeSetupConfiguration(projectId, environment, spec.environments.preview!, 'deploy@demo-project.iam.gserviceaccount.com');
+    const request = { projectId, projectNumber: '123456789', repository: 'owner/app', repositoryId: '12' };
+    const staging = buildCiReleaseConfiguration({ ...request, runtimeServiceAccountEmail: runtime,
+      releases: [{ environmentName: 'preview', branch: 'preview', autoDeploy: true }],
+    }, { environmentId: environment.id, region });
+    const live = buildCiReleaseConfiguration({ ...request, runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com',
+      releases: [{ environmentName: 'live', branch: 'main', autoDeploy: false }],
+    });
+    const scopedProjectAccess = composeGcpProjectConfiguration({ setup, staging });
+    const policy = (scopedProjectAccess.files['project-setup.tf.json'] as { resource: Record<string, Record<string, { member: string }>> }).resource;
+    expect(Object.values(policy.google_project_iam_member ?? {}).map(grant => grant.member)).toEqual([`serviceAccount:${runtime}`]);
+    const binding = Object.values(policy.google_service_account_iam_member ?? {}).find(grant => grant.member === `serviceAccount:${account}`);
+    expect(binding).toMatchObject({ role: 'roles/iam.serviceAccountUser', service_account_id: `projects/${projectId}/serviceAccounts/${runtime}` });
+    const combined = composeGcpProjectConfiguration({ setup, staging, live });
+    const federation = (combined.files['ci-release.tf.json'] as { resource: Record<string, Record<string, Record<string, unknown>>> }).resource;
+    const key = scope.replaceAll('-', '_');
+    expect(federation.google_iam_workload_identity_pool_provider?.[key]).toMatchObject({
+      workload_identity_pool_id: scope, attribute_condition: expect.stringContaining('hypervibe-release-preview.yml@refs/heads/preview'),
+    });
+    expect(federation.google_iam_workload_identity_pool_provider?.ci_github?.attribute_condition).not.toContain('preview');
+    expect(federation.google_service_account_iam_member?.[`${key}_github`]).toMatchObject({
+      member: `principalSet://iam.googleapis.com/projects/${request.projectNumber}/locations/global/workloadIdentityPools/${scope}/attribute.repository_id/${request.repositoryId}`,
+      service_account_id: `projects/${projectId}/serviceAccounts/${account}`,
+    });
+    expect(federation.google_artifact_registry_repository_iam_member?.[key]).toMatchObject({
+      member: `serviceAccount:${account}`, role: 'roles/artifactregistry.writer', repository: scope,
+    });
+    expect(await engine.validate(gcpSetupBackend, combined)).toEqual({ ok: true });
+    const base = { runtimeServiceAccountEmail: runtime, public: false, initialImage: `${region}-docker.pkg.dev/${projectId}/hypervibe/app@sha256:${'a'.repeat(64)}` };
+    const workloads = buildCloudRunConfiguration({ projectId, region, environmentId: environment.id, isolatedRuntime: true, ciReleaseAccount: account,
+      services: [
+        { ...base, logicalName: 'web', resourceName: 'preview-web', workload: 'web' },
+        { ...base, logicalName: 'worker', resourceName: 'preview-worker', workload: 'worker' },
+        { ...base, logicalName: 'nightly', resourceName: 'preview-nightly', workload: 'job', jobCommand: 'node job.js', schedule: '0 1 * * *' },
+      ],
+      releaseJob: { ...base, logicalName: 'release', resourceName: 'preview-release', workload: 'worker', jobCommand: 'node migrate.js' },
+    });
+    const workloadGrants = Object.values(workloads.files).flatMap(file =>
+      Object.entries((file as { resource?: Record<string, Record<string, unknown>> }).resource ?? {})
+        .filter(([type]) => type.endsWith('_iam_member')).flatMap(([, entries]) => Object.values(entries)));
+    expect(workloadGrants.filter(grant => (grant as { member?: string }).member === `serviceAccount:${account}`)).toHaveLength(4);
+    expect(workloads.resources).toHaveProperty(['google_cloud_run_v2_job_iam_member.release_command_ci_release']);
+    expect(await engine.validate(gcpEngineBackend, workloads)).toEqual({ ok: true });
   }, 300_000);
   it('validates the Cloud Run dashboard, service and job alarms, read identity and exact-job access together', async () => {
     const key = observerKey('demo-project', ci.environmentName);

@@ -25,7 +25,8 @@ import { CommandRegistry } from '../commands.js';
 import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import * as infrastructure from '../infrastructure-engine.js';
-import { buildCiReleaseConfiguration, ciWorkloadIdentityProvider, ciReleaseIdentity } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import { buildCiReleaseConfiguration, ciWorkloadIdentityProvider, ciReleaseIdentity, scopedCiId } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import { gcpRuntimeEmail } from '../gcp-environment-runtime.js';
 import * as setup from '../../domain/services/gcp-project-setup.service.js';
 import * as ciAccess from '../infrastructure-engine-ci.js';
 import * as repository from '../local-repository.js';
@@ -103,6 +104,35 @@ describe('launch exact saved-plan approval', () => {
     const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
     return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
   }
+  it('publishes the preview workflow with the reviewed environment account and image repository', async () => {
+    const f = ciFixture({ staging: currentProject });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    const scope = scopedCiId(env.id);
+    const runtime = gcpRuntimeEmail(currentProject, env);
+    const account = ciReleaseIdentity(currentProject, scope);
+    const provider = ciWorkloadIdentityProvider('987654321', scope);
+    f.spec.environments.staging!.deploy!.autoDeploy = true;
+    new ProjectSpecRepository().insert(f.project.id, 3, f.spec);
+    f.ctx.repos.environments.updatePlatformBindings(env.id, {
+      gcpRuntime: { projectId: currentProject, email: runtime, queues: false, onDemand: false, ci: true },
+      services: { web: { serviceId: 'preview-web' } },
+    });
+    vi.mocked(infrastructure.resolveEngineContext).mockResolvedValue({
+      environment: env, gcpProjectId: currentProject, runtimeServiceAccountEmail: runtime, ciReleaseAccount: account, region: 'us-central1',
+    } as never);
+    f.grant.mockResolvedValue({ success: true, planId: 'scope-review', mode: 'confirm', projectNumber: '987654321',
+      provider, releaseIdentity: account, imageRepository: scope });
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access', accessId: 'ci-release' });
+    const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', approveAccess: ['ci-release'] });
+    expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'live', ciWorkflow: { changed: true, branch: 'main' } });
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, scoped: { environmentId: env.id, region: 'us-central1' },
+      runtimeServiceAccountEmail: runtime, releases: [{ environmentName: 'staging', branch: 'main', autoDeploy: true }],
+    }));
+    const workflow = readFileSync(path.join(directory, '.github/workflows/hypervibe-release-staging.yml'), 'utf8');
+    expect(workflow).toContain(`service_account: ${account}`);
+    expect(workflow).toContain(`workload_identity_provider: ${provider}`);
+    expect(workflow).toContain(`/${scope}/staging-web`);
+  });
   it.each([true, false])('keeps a new branch out of the shared release account (verified default: %s)', async verified => {
     const f = ciFixture({ staging: currentProject, partner: currentProject, standard: null, storefront: otherProject });
     f.ctx.repos.environments.create({ projectId: f.project.id, name: 'partner',

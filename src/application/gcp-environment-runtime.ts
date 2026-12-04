@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { GcpBootstrapClient } from '../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { buildGcpPreparationConfiguration } from '../adapters/providers/gcp/tofu/gcp-setup.backend.js';
+import { scopedCiId } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
@@ -14,11 +15,10 @@ import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 
-type RuntimeSettings = { queues: boolean; onDemand: boolean };
+type RuntimeSettings = { queues: boolean; onDemand: boolean; ci?: true };
 type RuntimeBinding = RuntimeSettings & { projectId: string; email: string };
 const useRuntimeRole = 'roles/iam.serviceAccountUser';
 const queueRoleId = 'hypervibeQueueRuntimeAccess';
-export const gcpSharedBranchBlocker = 'GitHub releases need a dedicated Google project for this environment. Use manual deploy to share the project.';
 
 export function gcpRuntimeSecretScopeBlocker(spec: ProjectSpec, name: string): string | undefined {
   if (Object.keys(gcpScopedSecrets(spec, name)).length) {
@@ -37,6 +37,7 @@ function settings(spec: EnvironmentSpec, previous?: RuntimeBinding): RuntimeSett
   return {
     queues: Boolean(previous?.queues || Object.keys(spec.queues ?? {}).length),
     onDemand: Boolean(previous?.onDemand || Object.values(spec.services).some(service => service.onDemand)),
+    ...(previous?.ci || spec.deploy?.strategy === 'branch' ? { ci: true } : {}),
   };
 }
 
@@ -44,7 +45,7 @@ export function gcpRuntimeBinding(environment: Environment, projectId: string): 
   const value = environment.platformBindings.gcpRuntime as Partial<RuntimeBinding> | undefined;
   if (value?.projectId !== projectId || value.email !== gcpRuntimeEmail(projectId, environment)
     || typeof value.queues !== 'boolean' || typeof value.onDemand !== 'boolean') return;
-  return { projectId, email: value.email, queues: value.queues, onDemand: value.onDemand };
+  return { projectId, email: value.email, queues: value.queues, onDemand: value.onDemand, ...(value.ci === true && { ci: true }) };
 }
 
 /** Existing Cloud Run environments keep their current account. New previews sharing the live project get their own. */
@@ -52,7 +53,7 @@ export function needsGcpRuntime(ctx: Pick<CommandContext, 'repos'>, project: Pro
   if (environment?.platformBindings.gcpRuntime !== undefined) {
     const binding = gcpRuntimeBinding(environment, projectId);
     const desired = settings(spec.environments[name]!);
-    return !binding || (desired.queues && !binding.queues) || (desired.onDemand && !binding.onDemand);
+    return !binding || (desired.queues && !binding.queues) || (desired.onDemand && !binding.onDemand) || (desired.ci && !binding.ci);
   }
   if (environment?.platformBindings.provider || environment?.platformBindings.projectId) return false;
   const binding = (env: string) => ctx.repos.environments.findByProjectAndName(project.id, env)?.platformBindings;
@@ -86,6 +87,21 @@ export function gcpRuntimeSetupConfiguration(projectId: string, environment: Env
     project: projectId, account_id: runtimeAccountId(environment), display_name: `Hypervibe runtime for ${environment.name}`.slice(0, 100),
   } };
   configuration.resources[account] = { actionId: `project-setup:${account}`, kind: 'project', name: `Runtime account for ${environment.name}` };
+  if (flags.ci) {
+    const ci = scopedCiId(environment.id);
+    const ciKey = ci.replaceAll('-', '_');
+    const ciAccount = `google_service_account.${ciKey}`;
+    const ciGrant = `google_service_account_iam_member.${ciKey}`;
+    resource.google_service_account[ciKey] = {
+      project: projectId, account_id: ci, display_name: `GitHub deploy account for ${environment.name}`.slice(0, 100),
+    };
+    resource.google_service_account_iam_member![ciKey] = {
+      service_account_id: `projects/${projectId}/serviceAccounts/${runtime}`,
+      role: useRuntimeRole, member: `serviceAccount:${ci}@${projectId}.iam.gserviceaccount.com`, depends_on: [account, ciAccount],
+    };
+    configuration.resources[ciAccount] = { actionId: `project-setup:${ciAccount}`, kind: 'ci', name: `GitHub deploy account for ${environment.name}` };
+    configuration.resources[ciGrant] = { actionId: `project-setup:${ciGrant}`, kind: 'ci', name: `Let GitHub deploy using the ${environment.name} runtime account` };
+  }
   if (flags.queues) {
     const role = 'google_project_iam_custom_role.queue_runtime_access';
     const grant = 'google_project_iam_member.queue_runtime_access';
@@ -124,6 +140,13 @@ export async function prepareGcpEnvironmentRuntime(ctx: Pick<CommandContext, 're
   const account = await google.getServiceAccount(gcpProjectId, runtimeAccountId(environment));
   if (account?.email !== email || account.projectId !== gcpProjectId || account.disabled) {
     return { success: false as const, error: 'Google did not verify the environment runtime account.' };
+  }
+  if (settings(spec, previous).ci) {
+    const id = scopedCiId(environment.id);
+    const release = await google.getServiceAccount(gcpProjectId, id);
+    if (release?.email !== `${id}@${gcpProjectId}.iam.gserviceaccount.com` || release.projectId !== gcpProjectId || release.disabled) {
+      return { success: false as const, error: 'Google did not verify the environment GitHub deploy account.' };
+    }
   }
   const current = ctx.repos.environments.findById(environment.id);
   if (!current || (current.platformBindings.projectId && current.platformBindings.projectId !== gcpProjectId)

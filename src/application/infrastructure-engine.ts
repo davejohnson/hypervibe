@@ -61,6 +61,7 @@ export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { gcpRuntimeBinding, gcpRuntimeSecretScopeBlocker, needsGcpRuntime } from './gcp-environment-runtime.js';
+import { scopedCiId } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
 import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
@@ -236,7 +237,7 @@ export interface EngineBinding {
   /** Non-secret credential metadata bound to an acknowledged exact Secret Manager version. */
   secretMetadata?: Record<string, { gcpProjectId: string; version: string; labels: Record<string, string> }>;
   /** Keyless CI release trust granted for this exact repository. */
-  ci?: { repository: string; trust?: string; provider: string; releaseIdentity: string };
+  ci?: { repository: string; trust?: string; provider: string; releaseIdentity: string; imageRepository?: string };
   /** Current copy evidence is cleared before replacement; prior evidence is historical only. */
   migration?: MigrationCopyEvidence & {
     from: string;
@@ -265,6 +266,7 @@ export interface EngineContext {
   runtimeServiceAccountEmail: string;
   /** The base project account invokes scheduled Workflows for an isolated environment. */
   schedulerServiceAccountEmail?: string;
+  ciReleaseAccount?: string;
   auth: EngineAuthentication;
   state: EngineStateIdentity;
 }
@@ -408,6 +410,9 @@ export async function resolveEngineContext(
     region,
     runtimeServiceAccountEmail: runtime?.email ?? connection.runtimeServiceAccountEmail,
     ...(runtime && { schedulerServiceAccountEmail: connection.runtimeServiceAccountEmail }),
+    ...(runtime?.ci && environmentSpec.deploy?.strategy === 'branch' && {
+      ciReleaseAccount: `${scopedCiId(environment.id)}@${connection.projectId}.iam.gserviceaccount.com`,
+    }),
     auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'gcp', project: connection.projectId, region }, project.name, recordProjectStateLineage(ctx, environment.id)),
     state: gcpEnvironmentState(environment),
   };
@@ -430,6 +435,7 @@ export function gcpStorageSettings(storage: { versioning?: boolean; browserUploa
 
 export function buildEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'runtimeServiceAccountEmail'> & {
   schedulerServiceAccountEmail?: string;
+  ciReleaseAccount?: string;
   resourceNameFor: (service: string) => string;
   databaseWired?: boolean;
   cacheWired?: boolean;
@@ -509,6 +515,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
     ...(context.schedulerServiceAccountEmail ? {
       gcpRuntimeSecretGrants: 'per-secret' as const, isolatedRuntime: true as const, schedulerServiceAccountEmail: context.schedulerServiceAccountEmail,
     } : environmentSpec.hosting.gcpRuntimeSecretGrants ? { gcpRuntimeSecretGrants: environmentSpec.hosting.gcpRuntimeSecretGrants } : {}),
+    ...(context.ciReleaseAccount && { ciReleaseAccount: context.ciReleaseAccount }),
     services,
     ...(command && primary ? { releaseJob: {
       ...primary, logicalName: 'release', resourceName: context.resourceNameFor('release-command'), workload: 'worker' as const,

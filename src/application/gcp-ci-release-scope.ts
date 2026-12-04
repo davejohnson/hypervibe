@@ -7,7 +7,7 @@ import { GCP_PROJECT_ID_PATTERN, gcpCredentialsMatchProject } from '../domain/se
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import type { GcpCiReleaseScope } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { gcpUnboundStateConflict } from './infrastructure-engine.js';
-import { gcpRuntimeBinding, gcpSharedBranchBlocker, needsGcpRuntime } from './gcp-environment-runtime.js';
+import { gcpRuntimeBinding, needsGcpRuntime } from './gcp-environment-runtime.js';
 import type { CommandContext } from './context.js';
 
 /** Match the engine's exact repository connection. A selected environment may instead use its own portable store. */
@@ -57,7 +57,6 @@ export function gcpCiReleaseScopes(ctx: CommandContext, project: Project, spec: 
     }
     if (ids.size > 1) throw new Error(`The Google project for ${name} conflicts with its recorded placement. Restore its existing project selection before updating release access.`);
     if ((member && gcpRuntimeBinding(member, projectId)) || needsGcpRuntime(ctx, project, spec, name, projectId, member)) {
-      if (name === selected) throw new Error(gcpSharedBranchBlocker);
       continue;
     }
     releases.push({ environmentName: name, branch: env.deploy!.branch ?? 'main',

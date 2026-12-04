@@ -128,6 +128,7 @@ export interface GcpCloudRunEngineInput {
   gcpRuntimeSecretGrants?: 'per-secret';
   isolatedRuntime?: true;
   schedulerServiceAccountEmail?: string;
+  ciReleaseAccount?: string;
   /** Cloud SQL Postgres owned by the engine. Users and passwords stay with Hypervibe. */
   database?: GcpCloudSqlInput;
   /** A database this environment previously created that is no longer desired. */
@@ -654,6 +655,25 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   if (input.releaseJob || input.retiredReleaseJob) {
     resources[`google_cloud_run_v2_job.${RELEASE_JOB_KEY}`] = { actionId: 'release-job:migrations', kind: 'service', name: 'release command' };
   }
+  if (input.isolatedRuntime) {
+    const workloads = new Map([...input.services.map(service => service.logicalName), ...input.retiredServices ?? []]
+      .map(name => [engineKey(name), name]));
+    for (const [type, entries, grants] of [
+      ['service', services, iam], ['job', jobs, jobIam], ['worker_pool', workerPools, poolIam],
+    ] as const) {
+      const names = type === 'job' && (input.releaseJob || input.retiredReleaseJob)
+        ? [...workloads, [RELEASE_JOB_KEY, 'release command'] as const] : workloads;
+      for (const [key, name] of names) {
+        const address = `google_cloud_run_v2_${type}`;
+        const grantKey = `${key}_ci_release`;
+        resources[`${address}_iam_member.${grantKey}`] = { actionId: `ci-workload:${key}`, kind: 'ci', name: `GitHub deploy access for ${name}` };
+        if (entries[key] && input.ciReleaseAccount) {
+          grants[grantKey] = { project: input.projectId, location: input.region, name: `\${${address}.${key}.name}`,
+            role: 'roles/run.developer', member: `serviceAccount:${input.ciReleaseAccount}` };
+        }
+      }
+    }
+  }
   const redis: Record<string, unknown> = {};
   const cacheMapping: EngineResourceMapping = { actionId: 'cache:redis', kind: 'cache', name: 'redis', billable: true, dataBearing: true, costAttributes: ['memory_size_gb', 'tier'] };
   if (input.cache) {
@@ -879,7 +899,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       'workerpools.tf.json': Object.keys(workerPools).length ? {
         resource: {
           google_cloud_run_v2_worker_pool: workerPools,
-          ...(Object.keys(workflows).length ? { google_workflows_workflow: workflows, google_cloud_run_v2_worker_pool_iam_member: poolIam } : {}),
+          ...(Object.keys(workflows).length ? { google_workflows_workflow: workflows } : {}),
+          ...(Object.keys(poolIam).length ? { google_cloud_run_v2_worker_pool_iam_member: poolIam } : {}),
         },
       } : {},
       'cloudrun.tf.json': Object.keys(services).length ? {

@@ -198,7 +198,29 @@ it('does not let a preview branch into the live GitHub deployment account', () =
     rehearsal: { ...cloud, deploy: { strategy: 'branch', branch: 'preview' } },
   } });
   expect(gcpCiReleaseScopes(ctx, project, spec, repository, 'site', production).map(scope => scope.environmentName)).toEqual(['site']);
-  expect(() => gcpCiReleaseScopes(ctx, project, spec, repository, 'rehearsal', production)).toThrow(/dedicated Google project/);
+  expect(gcpCiReleaseScopes(ctx, project, spec, repository, 'rehearsal', production).map(scope => scope.environmentName)).toEqual(['site']);
+});
+
+it('allows a GitHub release to prepare after verifying the preview runtime', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const preview = ctx.repos.environments.create({ projectId: project.id, name: 'rehearsal' });
+  ctx.repos.environments.updatePlatformBindings(preview.id, { gcpRuntime: {
+    projectId: production, email: gcpRuntimeEmail(production, preview), queues: false, onDemand: false, ci: true,
+  } });
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site', environments: {
+    site: { ...cloud, deploy: { strategy: 'branch', branch: 'main' } },
+    rehearsal: { ...cloud, deploy: { strategy: 'branch', branch: 'preview' } },
+  } });
+  vi.spyOn(preparation, 'isCloudPreparedForRegion').mockReturnValue(true);
+  expect(await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'rehearsal', stopAfter: 'prepare' })).toMatchObject({
+    status: 'ready', phase: 'prepare',
+  });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('isolates the default and dedicated connections and checks their native target', async () => {
