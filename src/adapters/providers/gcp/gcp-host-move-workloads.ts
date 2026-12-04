@@ -1,5 +1,5 @@
-import type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { fetchWithRetry } from '../utils/fetch-retry.js';
+import type { WorkloadKind } from './gcp-cloud-run.client.js';
+import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 
 export interface HostMoveConnection { secretId: string; connectionName: string }
 interface WorkloadTemplate {

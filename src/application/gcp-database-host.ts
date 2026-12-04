@@ -149,6 +149,8 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       ...env, database: { provider: 'cloudsql', engine: 'postgres' },
     }, child.adapter);
     if (!source || !observed) return { blocked: 'Verify the owned dedicated source and destination Cloud SQL instances before rehearsing a database move.' };
+    const sourceLocation = source.database;
+    const hostLocation = observed.database;
     const versions = `${child.environment.name} runs PostgreSQL ${source.majorVersion}; ${name} runs PostgreSQL ${observed.majorVersion}.`;
     if (![source, observed].every(item => item.majorVersion >= 15 && item.majorVersion <= 18 && item.createdAt && Number.isFinite(Date.parse(item.createdAt)))
       || (env.database?.version && env.database.version !== observed.majorVersion)) {
@@ -159,27 +161,27 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       return { blocked: 'Finish the current data migration before moving this database to another host.' };
     }
     if (moveSource) {
-      if (source.database.instanceName !== moveSource.instance || source.majorVersion !== moveSource.major || source.createdAt !== moveSource.createdAt
-        || source.database.connectionName !== moveSource.connection || source.database.gcpProjectId !== moveSource.project || binding?.hostRestoreReview?.host.major !== observed.majorVersion
+      if (sourceLocation.instanceName !== moveSource.instance || source.majorVersion !== moveSource.major || source.createdAt !== moveSource.createdAt
+        || sourceLocation.connectionName !== moveSource.connection || sourceLocation.gcpProjectId !== moveSource.project || binding?.hostRestoreReview?.host.major !== observed.majorVersion
         || !isDeepStrictEqual(binding.hostRestoreReview.source, moveSource)) return { blocked: changed };
     } else {
       const unavailable = { blocked: versions + ' Verify the current source database login and identity before rehearsing its restore.' };
       const sourceToken = await child.adapter.engineAccessToken();
       const secret = engineSecretId(child.environment.name, ENGINE_DATABASE_URL_KEY);
-      const current = await observeDatabaseCredential(sourceToken, source.database.gcpProjectId, secret, source.database.instanceName, child.environment.id.toLowerCase());
+      const current = await observeDatabaseCredential(sourceToken, sourceLocation.gcpProjectId, secret, sourceLocation.instanceName, child.environment.id.toLowerCase());
       if ('blocked' in current || !current.ready || !current.latestVersion || current.retirePending) return unavailable;
       const value = await readSecretVersionValue(sourceToken, child.gcpProjectId, secret, current.latestVersion);
       const login = value.state === 'present' && parseConnectionUrl(value.value);
-      if (!login || login.login !== current.login || login.connectionName !== source.database.connectionName || login.databaseName !== source.database.databaseName) return unavailable;
+      if (!login || login.login !== current.login || login.connectionName !== sourceLocation.connectionName || login.databaseName !== sourceLocation.databaseName) return unavailable;
       const auth = child.adapter.engineConnection();
       const databaseIdentity = await withCloudSqlSession(JSON.parse(auth.credentials) as Record<string, unknown>, login.connectionName, login.login, login.password, login.databaseName,
         async client => parsePostgresDatabaseIdentity((await client.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity), auth.operatorToken).catch(() => undefined);
       if (!databaseIdentity) return unavailable;
       const rehearsal: HostRestoreReview = {
-        source: { project: source.database.gcpProjectId, instance: source.database.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
+        source: { project: sourceLocation.gcpProjectId, instance: sourceLocation.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
           databaseIdentity, secret, version: current.latestVersion,
           ...(Object.values(env.services).some(s => s.workloadKind === 'worker' && s.onDemand) && { worker: iamDatabaseUser(child.runtimeServiceAccountEmail) }) },
-        host: { environment: owner.id, project: observed.database.gcpProjectId, instance: observed.database.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
+        host: { environment: owner.id, project: hostLocation.gcpProjectId, instance: hostLocation.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
         runtime: child.runtimeServiceAccountEmail,
       };
       if (!isDeepStrictEqual(binding?.hostRestoreReview, rehearsal)) return { rehearsal };

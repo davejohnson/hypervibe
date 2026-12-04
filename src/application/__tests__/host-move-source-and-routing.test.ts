@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { reviewHostedSourceChange } from '../gcp-host-move-source.js';
-import { hostedWorkloadConnection } from '../gcp-host-move-workloads.js';
+import { hostedWorkloadConnection } from '../../adapters/providers/gcp/gcp-host-move-workloads.js';
 
 describe('the dedicated instance a hosted move may change', () => {
   const source = { project: 'child-project', instance: 'source', connection: 'child-project:us-central1:source',

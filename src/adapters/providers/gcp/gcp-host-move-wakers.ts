@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { engineKey, wakerWorkflow } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
-import { fetchWithRetry } from '../utils/fetch-retry.js';
+import { engineKey, wakerWorkflow } from './tofu/gcp-engine.backend.js';
+import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 
 type InitialWorker = { pool: string; uid: string; workflowCreated: string; enabled: boolean; instances: number };
 export interface HostMoveWakeState { phase: 'pausing' | 'paused' | 'resuming'; workers: InitialWorker[] }

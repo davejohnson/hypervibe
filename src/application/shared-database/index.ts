@@ -33,7 +33,7 @@ import {
  * (`record`, called by a step whenever that changes).
  */
 export { googleSharedDatabaseCloud } from './google.js';
-export type { DatabaseMove, OwnDatabasePause } from './move.js';
+export type { DatabaseMove, HostMoveWakers, OwnDatabasePause } from './move.js';
 export type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 
 export interface SharedDatabaseRequest {

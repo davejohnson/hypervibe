@@ -1,6 +1,6 @@
 import { reviewHostedSourceChange, type HostedSourceChange } from './gcp-host-move-source.js';
-import { reconcileHostMoveWakers, type HostMoveWakeState } from './gcp-host-move-wakers.js';
-import { hostMoveJobsIdle, hostedWorkloadConnection, type HostMoveConnection } from './gcp-host-move-workloads.js';
+import { reconcileHostMoveWakers, type HostMoveWakeState } from '../adapters/providers/gcp/gcp-host-move-wakers.js';
+import { hostMoveJobsIdle, hostedWorkloadConnection, type HostMoveConnection } from '../adapters/providers/gcp/gcp-host-move-workloads.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
@@ -71,7 +71,7 @@ import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan,
 import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
 import { gcpDatabaseRecoverySource, gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, gcpOwnInstanceRecord, gcpRecordWithoutOwnInstance, type GcpDatabaseBinding, type GcpDatabaseLocation } from './gcp-database-location.js';
-import { googleSharedDatabaseCloud, sharedDatabase, type SharedDatabaseEngine } from './shared-database/index.js';
+import { googleSharedDatabaseCloud, sharedDatabase, type SharedDatabaseEngine, type HostMoveWakers } from './shared-database/index.js';
 import { imageRepositoryConfiguration, imageRepositoryState, observeImageRepository } from '../adapters/providers/gcp/gcp-image-repository.js';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -2461,7 +2461,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
           return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
         }
-        const hostWakers: import('./shared-database/move.js').HostMoveWakers = async (operation, database, recoveringPause) => {
+        const hostWakers: HostMoveWakers = async (operation, database, recoveringPause) => {
           const env = params.spec.environments[environmentName]!;
           const workers = workerWakeNames(env).map(name => ({ name, pool: boundWorkloads(context.environment).find(w => w.name === name && w.kind === 'workerPools')?.resource ?? '',
             query: env.services[name]!.onDemand!.pendingWorkQuery }));

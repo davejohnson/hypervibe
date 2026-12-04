@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { reconcileHostMoveWakers, type HostMoveWakeState } from '../gcp-host-move-wakers.js';
+import { reconcileHostMoveWakers, type HostMoveWakeState } from '../../adapters/providers/gcp/gcp-host-move-wakers.js';
 import { wakerWorkflow } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 
 it('retains the original schedule through a queued execution and a lost pause response, then resumes the same bound worker', async () => {

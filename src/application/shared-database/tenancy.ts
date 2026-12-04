@@ -131,7 +131,7 @@ export function credentialState(seen: Seen<SeenConnectionSecret>, target: { secr
 }
 
 /** `unsettled`: workloads that could not be found, or whose newest revision is not the one serving. Only a step that deletes data asks. */
-export type RunningSecretVersions = (expected?: import('../gcp-host-move-workloads.js').HostMoveConnection) => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
+export type RunningSecretVersions = (expected?: import('../../adapters/providers/gcp/gcp-host-move-workloads.js').HostMoveConnection) => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
 
 export interface StepContext {
   cloud: SharedDatabaseCloud;
