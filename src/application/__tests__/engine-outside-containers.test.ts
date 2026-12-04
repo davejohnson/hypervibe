@@ -1,5 +1,5 @@
 import { hashEnvValue } from '../../domain/ports/observe.port.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -276,13 +276,41 @@ describe('outside keys under the engine container boundary', () => {
     expect(JSON.stringify(f.configurations.at(-1)!.files['cloudrun.tf.json'])).not.toContain('secret_key_ref');
   });
 
-  it('preserves the migration container round before its private value transfer', async () => {
+  it('keeps the running app’s secret version and access grant while a replacement value is waiting for import', async () => {
+    const f = fixture();
+    f.spec.environments.staging!.hosting.gcpRuntimeSecretGrants = 'per-secret';
+    f.setState('ready');
+    const params = { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' };
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { pendingImportedSecrets: ['API_KEY'] } });
+    const plan = await planInfrastructureEngine(f.ctx, params);
+    if ('blocked' in plan) throw new Error(plan.blocked.join(', '));
+    // Captured from 823a010e before the import was requested, with the same enabled secret version.
+    const previous = JSON.parse(readFileSync(new URL('./fixtures/gcp-before-secret-import.json', import.meta.url), 'utf8'));
+    expect(f.configurations.at(-1)!.files).toMatchObject(previous);
+
+    f.setState('foreign');
+    expect(await planInfrastructureEngine(f.ctx, params)).toMatchObject({ blocked: [expect.stringContaining('ownership')] });
+    expect(f.configurations).toHaveLength(1);
+  });
+
+  it.each(['absent', 'empty'] as const)('keeps an %s secret out of the app until its migration value arrives', async state => {
     const f = fixture();
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { pendingImportedSecrets: ['API_KEY'] } });
-    f.setState('empty');
+    f.setState(state);
     const planned = await planInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' });
     expect(planned).not.toHaveProperty('blocked');
     expect(JSON.stringify(f.configurations.at(-1)!.files['cloudrun.tf.json'])).not.toContain('secret_key_ref');
+  });
+
+  it('leaves a new import out of the app even if an owned container already has a version', async () => {
+    const f = fixture();
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { pendingImportedSecrets: ['NEW_IMPORT'] } });
+    f.setState('ready');
+    const plan = await planInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' });
+    expect(plan).not.toHaveProperty('blocked');
+    const web = JSON.stringify(f.configurations.at(-1)!.files['cloudrun.tf.json']);
+    expect(web).toContain('"API_KEY"');
+    expect(web).not.toContain('NEW_IMPORT');
   });
 
   it.each(['absent', 'unknown', 'foreign'] as const)('blocks collection before opening a page for %s containers', async (state) => {
