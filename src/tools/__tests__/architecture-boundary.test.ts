@@ -44,8 +44,8 @@ const providerApiMarkers = [
 ];
 
 const hostingProviderBranches = [
-  /provider\s*={2,3}\s*['"](railway|cloudrun)['"]/,
-  /provider\s*!={1,2}\s*['"](railway|cloudrun)['"]/,
+  /provider\s*={2,3}\s*['"](railway|cloudrun)['"]/i,
+  /provider\s*!={1,2}\s*['"](railway|cloudrun)['"]/i,
   /case\s+['"](railway|cloudrun)['"]/,
 ];
 

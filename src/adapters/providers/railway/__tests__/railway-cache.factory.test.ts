@@ -145,7 +145,7 @@ describe('Railway cache adapter', () => {
       pendingDeletion: false,
     }));
     const adapter = createRailwayCacheAdapter({
-      hostingAdapter: { deleteService, deleteVolume, resolveServiceVolume } as never,
+      hostingAdapter: { deleteService, datastoreVolumeCleanup: { deleteVolume, resolveServiceVolume } } as never,
       envRepo: { findById: vi.fn(() => environment()) } as never,
     });
     const component: Component = {
@@ -170,7 +170,7 @@ describe('Railway cache adapter', () => {
     expect(deleteVolume).not.toHaveBeenCalled();
   });
 
-  it('resolves an uncertain Redis volume marker before service deletion', async () => {
+  it('preserves a Redis service with a volume marker but no durable volume ID', async () => {
     const resolveServiceVolume = vi.fn(async () => ({
       success: true as const,
       state: 'present' as const,
@@ -180,7 +180,7 @@ describe('Railway cache adapter', () => {
     const deleteService = vi.fn(async () => ({ success: true }));
     const deleteVolume = vi.fn(async () => ({ success: true }));
     const adapter = createRailwayCacheAdapter({
-      hostingAdapter: { resolveServiceVolume, deleteService, deleteVolume } as never,
+      hostingAdapter: { datastoreVolumeCleanup: { resolveServiceVolume, deleteVolume }, deleteService } as never,
       envRepo: { findById: vi.fn(() => environment()) } as never,
     });
     const volumeTarget = {
@@ -206,18 +206,11 @@ describe('Railway cache adapter', () => {
 
     const result = await adapter.destroy(component);
 
-    expect(result.success).toBe(true);
-    expect(resolveServiceVolume).toHaveBeenCalledWith(volumeTarget, undefined);
-    expect(deleteService).toHaveBeenCalledWith(
-      'redis-service-1',
-      {
-        scope: 'environment',
-        projectId: 'rail-project-1',
-        environmentId: 'rail-environment-1',
-      },
-      { allowMutation: true }
-    );
-    expect(deleteVolume).toHaveBeenCalledWith('redis-volume-recovered', volumeTarget);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('no disk ID');
+    expect(resolveServiceVolume).not.toHaveBeenCalled();
+    expect(deleteService).not.toHaveBeenCalled();
+    expect(deleteVolume).not.toHaveBeenCalled();
   });
 
   it('blocks Redis service deletion when volume marker observation is unknown', async () => {
@@ -228,7 +221,7 @@ describe('Railway cache adapter', () => {
     const deleteService = vi.fn(async () => ({ success: true }));
     const deleteVolume = vi.fn(async () => ({ success: true }));
     const adapter = createRailwayCacheAdapter({
-      hostingAdapter: { resolveServiceVolume, deleteService, deleteVolume } as never,
+      hostingAdapter: { datastoreVolumeCleanup: { resolveServiceVolume, deleteVolume }, deleteService } as never,
       envRepo: { findById: vi.fn(() => environment()) } as never,
     });
     const component: Component = {
@@ -239,6 +232,7 @@ describe('Railway cache adapter', () => {
       bindings: {
         provider: 'railway',
         resourceKind: 'service',
+        volumeId: 'reviewed-volume',
         providerScope: { projectId: 'rail-project-1' },
         volumeTarget: {
           projectId: 'rail-project-1',
@@ -279,7 +273,7 @@ describe('Railway cache adapter', () => {
       .mockResolvedValueOnce({ success: false, error: 'volume deletion not yet verified' })
       .mockResolvedValueOnce({ success: true });
     const adapter = createRailwayCacheAdapter({
-      hostingAdapter: { resolveServiceVolume, deleteService, deleteVolume } as never,
+      hostingAdapter: { datastoreVolumeCleanup: { resolveServiceVolume, deleteVolume }, deleteService } as never,
       envRepo: { findById: vi.fn(() => environment()) } as never,
     });
     const component: Component = {
@@ -291,6 +285,7 @@ describe('Railway cache adapter', () => {
         provider: 'railway',
         resourceKind: 'service',
         retainedCleanup: true,
+        volumeId: 'redis-volume-1',
         providerScope: {
           projectId: 'rail-project-1',
           environmentId: 'rail-environment-1',
@@ -308,8 +303,8 @@ describe('Railway cache adapter', () => {
       message: expect.stringContaining('failed to delete its volume'),
     });
     expect(second.success).toBe(true);
-    expect(resolveServiceVolume).toHaveBeenNthCalledWith(1, target, undefined);
-    expect(resolveServiceVolume).toHaveBeenNthCalledWith(2, target, undefined);
+    expect(resolveServiceVolume).toHaveBeenNthCalledWith(1, target, 'redis-volume-1');
+    expect(resolveServiceVolume).toHaveBeenNthCalledWith(2, target, 'redis-volume-1');
     expect(deleteService).toHaveBeenCalledTimes(2);
     expect(deleteVolume).toHaveBeenNthCalledWith(1, 'redis-volume-1', target);
     expect(deleteVolume).toHaveBeenNthCalledWith(2, 'redis-volume-1', target);

@@ -135,7 +135,7 @@ import type {
   HostingServiceDeleteScope,
   IProviderAdapter,
 } from '../domain/ports/provider.port.js';
-import { providerRegistry } from '../domain/registry/provider.registry.js';
+import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
 import { runEnvironmentTask } from '../domain/services/environment-task.service.js';
 import {
   buildDatabaseAliasEnvVars,
@@ -4039,9 +4039,27 @@ async function destroyDatabase(
     return { success: false, message: 'Database adapter unavailable', error: adapterResult.error };
   }
 
-  const destroyed = await adapterResult.adapter.destroy(componentToDestroy);
-  if (!destroyed.success) {
-    return { success: false, message: destroyed.message, error: destroyed.error };
+  const volumeProvider = databaseTeardownVolumeProvider(action.resource.provider);
+  const verifyAbsentVolumeId = actionMetadata?.verifyAbsentVolumeId;
+  if (verifyAbsentVolumeId !== undefined) {
+    const observer = adapterResult.adapter;
+    if (!volumeProvider || typeof verifyAbsentVolumeId !== 'string'
+      || verifyAbsentVolumeId !== targetBindings.volumeId || !observer.observeTeardownVolume) {
+      return { success: false, status: 'blocked', message: 'The reviewed disk absence cannot be verified.' };
+    }
+    const disk = await observer.observeTeardownVolume(environment, componentToDestroy);
+    if (disk.volumeId !== verifyAbsentVolumeId || disk.state !== 'absent') {
+      return { success: false, status: 'blocked', message: 'The database service and disk are no longer verified absent. The local record was preserved.' };
+    }
+  } else {
+    if (volumeProvider && typeof targetBindings.volumeId === 'string'
+      && actionMetadata?.reviewedVolumeId !== targetBindings.volumeId) {
+      return { success: false, status: 'blocked', message: `This plan did not review deletion of the recorded ${volumeProvider} disk. Run hv_plan to review the disk before applying.` };
+    }
+    const destroyed = await adapterResult.adapter.destroy(componentToDestroy);
+    if (!destroyed.success) {
+      return { success: false, message: destroyed.message, error: destroyed.error };
+    }
   }
   if (destroysPrevious) {
     const nextBindings = { ...bindings };
@@ -4081,7 +4099,9 @@ async function destroyDatabase(
     };
   }
   ctx.repos.components.delete(component.id);
-  return { success: true, message: `Destroyed ${action.resource.provider} ${action.resource.name} and removed local component` };
+  return { success: true, message: verifyAbsentVolumeId !== undefined
+    ? `Verified database service and disk ${verifyAbsentVolumeId} are gone and removed the local record`
+    : `Destroyed ${action.resource.provider} ${action.resource.name} and removed local component` };
 }
 
 function sortedRecordJson(record: Record<string, unknown>): string {

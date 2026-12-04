@@ -25,7 +25,7 @@ import { observeBackupHealth } from '../domain/services/backup-health.service.js
 import { assessBackupReadiness, backupEvidenceSummary } from '../domain/services/backup-readiness.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
-import { providerRegistry } from '../domain/registry/provider.registry.js';
+import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
 import { canonicalizeLegacyGitHubSpec, deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import {
   currentProjectSpecSchema, effectiveBranchCiAutoDeploy, projectSpecFieldsSchema,
@@ -1391,6 +1391,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         observed,
         local,
         providerBehavior: hostingMetadata?.orchestration?.diff,
+        databaseTeardownVolumeProvider,
         customDomainManagement: hostingMetadata?.lifecycle?.hosting?.customDomains,
         customDomainRetarget: hostingMetadata?.lifecycle?.hosting?.customDomainRetarget,
         customDomainTrafficProxy: hostingMetadata?.lifecycle?.hosting?.domainTrafficProxy,
