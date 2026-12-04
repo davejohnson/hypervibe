@@ -7,7 +7,7 @@ import { OpenTofuEngine, type EnginePlanResult, type EngineStepFailure } from '.
 import { configurationDigest, engineStatePaths, ensureEngineStateDirectories, fileDigest, type EngineStatePaths } from '../../../engine/opentofu/workspace.js';
 import { getSecretStore } from '../../../secrets/secret-store.js';
 import { preserveSetupReport, saveSetupReport, setupPlansDirectory } from '../../../storage/gcp-setup-report.js';
-import { readReviewApproval, recordSetupReviewExecution, reviewDigest, setupDataDigest as digest } from '../../../storage/review-authorization.js';
+import { readReviewApproval, readReviewHistory, recordSetupReviewExecution, reviewDigest, setupDataDigest as digest } from '../../../storage/review-authorization.js';
 import type { PlanReport } from '../../../../domain/plan/plan-report.js';
 import { getDataDir, hardenPrivateFile } from '../../../storage/paths.js';
 import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
@@ -506,11 +506,14 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         || scopes.length && digest(preview.manifest) !== digest(manifest)) {
         return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       }
-      // An interrupted apply may have recorded the intent and enabled the API.
-      if (observeRecaptcha && await observeRecaptcha()) {
-        recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, preview.planId, originalReviewDigest, 'applied');
-        fs.unlinkSync(previewFile);
-        return { success: true, mode, planId: preview.planId };
+      if (observeRecaptcha) {
+        const attempt = readReviewHistory(dataDir).setups.find(run => run.projectId === params.projectId &&
+          run.targetId === params.gcpProjectId && run.planId === preview.planId && run.digest === originalReviewDigest);
+        if (await observeRecaptcha()) {
+          if (attempt?.status !== 'applied') recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, preview.planId, originalReviewDigest, 'applied');
+          return { success: true, mode, planId: preview.planId };
+        }
+        if (attempt) return fail('The reCAPTCHA API is still off. Preview a new setup review before trying to enable it again.');
       }
       if (preview.baseline !== baseline) return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       saved = { ...preview, createdAt: preview.createdAt ?? fs.statSync(previewFile).mtime.toISOString() };
@@ -791,7 +794,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       try { recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, outcome); return true; }
       catch { return false; }
     };
-    // Keep the approved plan until its result is recorded if this setup can verify a retry.
+    // Keep approved plans that can verify a retry from live state.
     if (!bucketJob && !observeRecaptcha) fs.unlinkSync(previewFile);
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
@@ -799,7 +802,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       writeJson(manifestFile, { ...saved.manifest, verifiedCiRelease: configurationDigest(params.contribution.configuration) });
     }
     executing = undefined;
-    if (bucketJob || observeRecaptcha) fs.unlinkSync(previewFile);
+    if (bucketJob) fs.unlinkSync(previewFile);
     return { success: true, mode, planId: saved.planId, actions: saved.planned.actions, ...report,
       ...(params.reviewAfterVerification && { finishReview }) };
   } catch (error) {

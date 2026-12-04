@@ -124,6 +124,10 @@ describe('one saved project setup plan', () => {
         resources: { ['google_project_service.' + name]: { actionId: 'enable-recaptcha', kind: 'project' as const, name: 'Enable reCAPTCHA' } },
       } },
     };
+    const paths = engineStatePaths({ provider: 'google-recaptcha', projectId: params.projectId,
+      environmentId: params.gcpProjectId, partition: 'project-shared' }, directory);
+    ensureEngineStateDirectories(paths);
+    fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { 'recaptcha-api': params.contribution.configuration } }));
     const plan = await runGcpProjectSetup(params, { engine: managed });
     expect(plan.success).toBe(true);
     const id = plan.planId!;
@@ -147,8 +151,15 @@ describe('one saved project setup plan', () => {
 
     expect(enabled).toBe(true);
     expect(await runGcpProjectSetup({ ...confirm, gcpSetupPlanId: 'setup-incorrect' }, { engine: managed })).toMatchObject({ success: false });
+    enabled = false;
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
+    expect(managed.apply).toHaveBeenCalledTimes(1);
+    enabled = true;
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId: id });
-    expect(readReviewHistory(directory).setups).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
+    const history = readReviewHistory(directory).setups;
+    expect(history).toEqual([expect.objectContaining({ planId: id, status: 'applied', digest })]);
+    expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: true, planId: id });
+    expect(readReviewHistory(directory).setups).toEqual(history);
     expect(managed.apply).toHaveBeenCalledTimes(1);
   });
   it.each(['normal', 'failed', 'running', 'interrupted terminal write', 'legacy failed'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
