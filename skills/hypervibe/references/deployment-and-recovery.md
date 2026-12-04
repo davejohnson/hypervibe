@@ -143,6 +143,13 @@ disabled. That scoped proposal changes only its selected backup program. To
 retire a managed program, declare backups disabled and review a backup-scoped
 removal; retained data and native snapshots remain untouched.
 
+When the owner also wants an old Railway archive deleted, retire its backup
+workflow first. Remove the bucket from desired storage and set
+`backups.retireArchive` on the disabled policy to its bound `name`, `provider`,
+`externalId`, `projectId` and `environmentId`. The ordinary environment plan
+reviews deletion of that one archive and its contents. Disabling backups alone
+keeps existing archives.
+
 The managed workflow schedules one backup per day. Each backup verifies its
 restore and reports its outcome in GitHub Actions. Inspect the run with
 `hv_ci_status` and its receipt artifact when available. To inspect retained
