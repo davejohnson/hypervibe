@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { resolveDatabaseHost } from '../gcp-database-host.js';
+import { freshHostConsumer, resolveDatabaseHost } from '../gcp-database-host.js';
+import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
+import * as engineShared from '../engine-shared.js';
+import type { SharedDatabaseCloud } from '../shared-database/index.js';
 import * as infrastructure from '../infrastructure-engine.js';
 import type { CommandContext } from '../context.js';
 import type { Project } from '../../domain/entities/project.entity.js';
@@ -40,4 +43,24 @@ it('uses the verified source and host major versions for a populated consumer, e
   const observed = await resolveDatabaseHost(ctx, project, spec, child, false);
   expect(observed).toMatchObject({ blocked: expect.stringMatching(/staging.*PostgreSQL 18.*production.*PostgreSQL 16/) });
   expect(reads.sort()).toEqual(['production', 'staging']);
+});
+
+
+it('can finish releasing a hosted tenant after OpenTofu has removed its last resource', async () => {
+  const engine = new OpenTofuEngine({ binary: '/unused' });
+  vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue(engine);
+  const context = { environment: { id: 'consumer' }, gcpProjectId: 'consumer-project' } as infrastructure.EngineContext;
+  const listServers = vi.fn().mockResolvedValue({ state: 'listed', servers: [] });
+  const cloud = { listServers } as unknown as SharedDatabaseCloud;
+  // The pinned OpenTofu show -json emits only format_version after removing the last resource.
+  let state: unknown = { format_version: '1.0' };
+  vi.spyOn(engine, 'inspectState').mockImplementation(async input => ({ ok: true, present: true, value: input.project(state) }));
+  expect(await freshHostConsumer(context, cloud)).toBe(true);
+  listServers.mockResolvedValueOnce({ state: 'listed', servers: [{ labels: { 'hv-environment': 'consumer' } }] });
+  expect(await freshHostConsumer(context, cloud)).toBe(false);
+  listServers.mockResolvedValueOnce({ state: 'unknown' });
+  expect(await freshHostConsumer(context, cloud)).toBe(false);
+  for (state of [{}, { format_version: '1.0', values: {} }, { values: { root_module: { resources: [{ type: 'google_sql_user' }] } } }]) {
+    expect(await freshHostConsumer(context, cloud)).toBe(false);
+  }
 });

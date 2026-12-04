@@ -76,6 +76,7 @@ export async function freshHostConsumer(context: EngineContext, cloud: SharedDat
     backend: gcpEngineBackend, state: context.state, auth: context.auth,
     configuration: gcpEngineBackend.buildAuthenticationProbe({ projectId: context.gcpProjectId }),
     project: state => {
+      if (isDeepStrictEqual(state, { format_version: '1.0' })) return true;
       const root = (state as { values?: { root_module?: { resources?: Array<{ type?: string }>; child_modules?: unknown[] } } }).values?.root_module;
       if (!root || typeof root !== 'object' || root.child_modules?.length || root.resources !== undefined && !Array.isArray(root.resources)) return false;
       return !(root.resources ?? []).some(resource =>
