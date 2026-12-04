@@ -1,7 +1,10 @@
 // Run from an extracted test package, using its regular administrator sign-in entry point.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { once } from 'node:events';
+import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
 import { GoogleAuth } from 'google-auth-library';
 
 const [clientId, clientSecret] = process.argv.slice(2);
@@ -34,4 +37,18 @@ assert.deepEqual(configuredGoogleOAuthClient({ HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID:
 GoogleAuth.prototype.getClient = async () => ({ getAccessToken: async () => ({ token: 'existing-login' }) });
 assert.equal(await getDefaultAdminAccessToken(), 'existing-login');
 GoogleAuth.prototype.getClient = async () => { throw new Error('No existing Google credentials'); };
+
+// Force a real OS bind error, then retry the same installed sign-in without restarting.
+const occupied = net.createServer().listen(0, '127.0.0.1');
+await once(occupied, 'listening');
+const listen = http.Server.prototype.listen;
+try {
+  http.Server.prototype.listen = function (_port, ...args) {
+    return listen.call(this, occupied.address().port, ...args);
+  };
+  await assert.rejects(getDefaultAdminAccessToken(), /local callback.*retry/i);
+} finally {
+  http.Server.prototype.listen = listen;
+  await new Promise(resolve => occupied.close(resolve));
+}
 assert.equal(await getDefaultAdminAccessToken(), 'test-access');

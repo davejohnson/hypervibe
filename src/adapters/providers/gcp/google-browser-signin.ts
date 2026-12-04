@@ -1,6 +1,7 @@
 import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { LOCAL_PAGE_ICON_LINK } from '../../../utils/local-page-icon.js';
+import { listenForSignInCallback, SIGN_IN_CALLBACK_UNAVAILABLE } from '../../../utils/sign-in-callback.js';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import packagedClient from './google-desktop-client.json' with { type: 'json' };
@@ -111,8 +112,9 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
       }
     });
     const timer = setTimeout(() => finish(new Error('Google sign-in timed out. Ask your assistant to try again.')), options.timeoutMs ?? 5 * 60 * 1000);
-    server.listen(0, '127.0.0.1', () => {
-      const redirectUri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/callback`;
+    void listenForSignInCallback(server).then(port => {
+      if (port === undefined) return finish(new Error(SIGN_IN_CALLBACK_UNAVAILABLE));
+      const redirectUri = `http://127.0.0.1:${port}/callback`;
       const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge });
       options.onUrl?.(url);
       (options.openBrowser ?? openInBrowser)(url);
