@@ -5,6 +5,7 @@
  * disposable PostgreSQL. Google's interfaces are answered by an in-memory fake
  * and the lifecycle engine by a stand-in; no cloud is contacted.
  */
+import { gcpRuntimeEmail } from '../gcp-environment-runtime.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -248,7 +249,14 @@ beforeAll(async () => {
     credentials: JSON.stringify({ type: 'service_account', project_id: GCP, client_email: `deployer@${GCP}.iam.gserviceaccount.com`, private_key: 'synthetic-key' }) }) });
   ctx.repos.connections.updateStatus(connection.id, 'verified');
   for (const name of ['production', 'staging']) environments[name] = ctx.repos.environments.create({ projectId: project.id, name });
+  prepareRuntime(environments.staging!);
 }, 60_000);
+
+function prepareRuntime(environment: (typeof environments)[string]) {
+  ctx.repos.environments.updatePlatformBindings(environment.id, {
+    gcpRuntime: { projectId: GCP, email: gcpRuntimeEmail(GCP, environment), queues: false, onDemand: false },
+  });
+}
 
 afterAll(async () => {
   try {
@@ -348,7 +356,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
 
   it('plans nothing when Google\'s list of servers is incomplete', async () => {
     google.listWarning = true;
-    ctx.repos.environments.create({ projectId: project.id, name: 'preview' });
+    prepareRuntime(ctx.repos.environments.create({ projectId: project.id, name: 'preview' }));
     await expect(plan(specFor({ production: {}, staging: {}, preview: {} }), 'preview')).rejects.toThrow(/could not reach every region.*list may be incomplete/);
     await expect(plan(both(), 'production')).rejects.toThrow(/could not reach every region/);
     google.listWarning = false;

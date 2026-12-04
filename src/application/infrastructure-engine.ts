@@ -1230,14 +1230,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const environmentSpec = spec.environments[environmentName];
   const problems = engineEnvironmentProblems(spec, environmentName);
   if (problems.length) return { blocked: problems };
-  const context = await resolveEngineContext(ctx, project, spec, environmentName);
-  if ('blocked' in context) return { blocked: [context.blocked] };
   // The spec check above reads declarations; where the source database really is comes from its saved record.
-  const copy = environmentSpec!.dataMigration;
+  const copy = environmentSpec?.dataMigration;
   const copySource = copy?.include.database ? ctx.repos.environments.findByProjectAndName(project.id, copy.fromEnvironment) : undefined;
   if (copySource && gcpDatabaseOnSharedServer((copySource.platformBindings as { engine?: EngineBinding }).engine)) {
     return { blocked: [`dataMigration copies the database of ${copySource.name}, which is on the app's shared database server. That is not available yet.`] };
   }
+  const context = await resolveEngineContext(ctx, project, spec, environmentName);
+  if ('blocked' in context) return { blocked: [context.blocked] };
   const preparation = ctx.repos.projects.findById(project.id) ?? project;
   const environmentProjectId = context.preparationProjectId;
   if (environmentSpec!.spendWarning && !isCloudPreparedForBudgets(preparation, environmentProjectId)) {

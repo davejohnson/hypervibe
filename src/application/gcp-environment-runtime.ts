@@ -59,6 +59,8 @@ export function needsGcpRuntime(ctx: Pick<CommandContext, 'repos'>, project: Pro
   const binding = (env: string) => ctx.repos.environments.findByProjectAndName(project.id, env)?.platformBindings;
   const cloudEnvironments = Object.keys(spec.environments).filter(name => spec.environments[name]?.hosting.provider === 'cloudrun');
   if (cloudEnvironments.some(other => other !== name && recordedGcpProjectId(binding(other)) === projectId)) return true;
+  // A hosted database uses its own cross-project placement check, even before either environment has a local binding.
+  if (spec.environments[name]?.database?.hostEnvironment) return false;
   const primary = primaryEnvironment(spec) ?? cloudEnvironments[0];
   if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return false;
   const live = recordedGcpProjectId(binding(primary)) ?? gcpEnvironmentProject(spec, primary, binding)
