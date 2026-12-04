@@ -27,8 +27,8 @@ import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/wo
 
 interface ProjectResolutionOptions {
   project?: string;
-  /** True requires recorded state. 'existing' also allows a new checkout to initialize its local project and bindings. */
-  readOnly?: boolean | 'existing';
+  /** True verifies recorded state. 'existing' can initialize a checkout. 'identity' only locates a project and its workspace. */
+  readOnly?: boolean | 'existing' | 'identity';
 }
 
 export interface Repos {
@@ -219,6 +219,7 @@ export function createCommandContext(): CommandContext {
     requireCheckoutOwner(origin, existing?.gitRemoteUrl, repoSpec.spec.gitRemoteUrl);
     const gitRemoteUrl = origin ?? undefined;
     if (existing) return existing;
+    if (readOnly === 'identity') return null;
     const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
     if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
@@ -249,13 +250,14 @@ export function createCommandContext(): CommandContext {
     return project;
   };
 
-  const hydrateAndReturn = (project: Project | null, startDir?: string, readOnly = false): Project | null => {
+  const hydrateAndReturn = (project: Project | null, startDir?: string, readOnly: ProjectResolutionOptions['readOnly'] = false): Project | null => {
     if (project && startDir) {
       const spec = readRepoSpecFile(startDir)?.spec;
       const origin = detectGitRemoteUrl(startDir);
       if (spec) requireCheckoutOwner(origin, project.gitRemoteUrl, spec.gitRemoteUrl);
-      const bindings = readRepoBindingsOrThrow(project.name, startDir);
       selectWorkspaceDirectory(startDir);
+      if (readOnly === 'identity') return project;
+      const bindings = readRepoBindingsOrThrow(project.name, startDir);
       if (spec?.project === project.name && !project.gitRemoteUrl && !readOnly && origin && repositoryIdentity(origin)) {
         const id = project.id;
         return getDb().transaction(() => {
@@ -266,7 +268,7 @@ export function createCommandContext(): CommandContext {
           return owner;
         }).immediate();
       }
-      hydrateRepoBindings(project, bindings, readOnly);
+      hydrateRepoBindings(project, bindings, Boolean(readOnly));
     }
     return project;
   };
@@ -321,14 +323,14 @@ export function createCommandContext(): CommandContext {
       }
       if (resolved.size === 1) {
         const selection = [...resolved.values()][0]!;
-        return hydrateAndReturn(selection.project, selection.startDir, Boolean(readOnly));
+        return hydrateAndReturn(selection.project, selection.startDir, readOnly);
       }
       if (resolved.size > 1 || repositoryIdentityFound || currentWorkspaceDirectories() !== undefined) {
         // Client workspace roots and repository identities are stronger than
         // the legacy single-project fallback. Never select unrelated state.
         return null;
       }
-      return hydrateAndReturn(resolveProject({}), undefined, Boolean(readOnly));
+      return hydrateAndReturn(resolveProject({}), undefined, readOnly);
     }
     // Accept either a project id or name in one field.
     const stored = repos.projects.findById(ref) ?? repos.projects.findByName(ref);
@@ -340,7 +342,7 @@ export function createCommandContext(): CommandContext {
         const origin = repositoryIdentity(detectGitRemoteUrl(startDir));
         if (named && named !== stored.name) continue;
         if (named && !stored.gitRemoteUrl || owner && origin === owner) {
-          return hydrateAndReturn(stored, startDir, Boolean(readOnly));
+          return hydrateAndReturn(stored, startDir, readOnly);
         }
         if (named) conflictingName = true;
       }

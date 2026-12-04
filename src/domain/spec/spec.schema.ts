@@ -2370,6 +2370,7 @@ export const projectSpecFieldsSchema = z.object({
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
   primaryEnvironment: z.string().min(1).optional(),
+  environmentNames: z.record(z.string().min(1), z.string().regex(/^[a-z][a-z0-9-]{0,62}$/)).optional(),
   databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
   projectCare: z.object({
     runtimeObservation: z.boolean(),
@@ -2393,6 +2394,14 @@ export const projectSpecFieldsSchema = z.object({
 
 // A spec edit fills defaults before validating relationships between environments.
 export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spec, ctx) => {
+  const usedNames = new Set<string>();
+  for (const [key, name] of Object.entries(spec.environmentNames ?? {})) {
+    if (!Object.hasOwn(spec.environments, key) || Object.hasOwn(spec.environments, name)
+      || name === 'repository' || Object.hasOwn(Object.prototype, name) || usedNames.has(name)) {
+      ctx.addIssue({ code: 'custom', path: ['environmentNames', key], message: 'Each public name must identify one declared environment and leave all existing keys unambiguous.' });
+    }
+    usedNames.add(name);
+  }
   if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }

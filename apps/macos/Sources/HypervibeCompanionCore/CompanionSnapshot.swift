@@ -317,6 +317,8 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var id: String { name }
 
     public let name: String
+    public let environmentKey: String?
+    public var releaseKey: String { environmentKey ?? name }
     /// Older caches and unmarked specs have no recorded live role.
     public let production: Bool?
     public let isPrimary: Bool
@@ -332,6 +334,7 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         name: String,
+        environmentKey: String? = nil,
         specRevision: Int,
         resources: [ResourceSummary],
         production: Bool? = nil,
@@ -342,6 +345,7 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         publicEndpointHealth: [PublicEndpointHealth]? = nil
     ) {
         self.name = name
+        self.environmentKey = environmentKey
         self.production = production
         self.isPrimary = isPrimary
         self.specRevision = specRevision
@@ -353,12 +357,13 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, production, isPrimary, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
+        case name, environmentKey, production, isPrimary, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decode(String.self, forKey: .name)
+        environmentKey = try container.decodeIfPresent(String.self, forKey: .environmentKey)
         production = try container.decodeIfPresent(Bool.self, forKey: .production)
         isPrimary = try container.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
         specRevision = try container.decode(Int.self, forKey: .specRevision)
@@ -542,6 +547,7 @@ public struct ProjectSnapshot: Codable, Equatable, Sendable {
                 }
                 return EnvironmentSnapshot(
                     name: environment.name,
+                    environmentKey: environment.environmentKey,
                     specRevision: environment.specRevision,
                     resources: environment.resources,
                     production: environment.production,

@@ -1,3 +1,4 @@
+import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
@@ -167,7 +168,7 @@ export class CommandRegistry implements CommandRegistrar {
       access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
       // Waiting only reads the local review. The usual command wrapper can renew a GitHub sign-in.
       execute: context && name !== 'hv_review_wait'
-        ? wrapCommandHandler(input => withProductionCheckout(context, name, input, () => execute(input)))
+        ? wrapCommandHandler(input => withEnvironmentNames(context, name, input, scoped => withProductionCheckout(context, name, scoped, () => execute(scoped))))
         : execute,
     });
   }
