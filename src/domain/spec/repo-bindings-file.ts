@@ -167,7 +167,7 @@ export function mergeRepoPlatformBindings(
   const repoEngine = asRecord(repoBindings.engine);
   if (Object.hasOwn(repoEngine ?? {}, 'hostMoveWake')) throw new Error('A database move worker pause must be recorded locally before changing the worker.');
   const localEngine = asRecord(existing.engine);
-  if (localEngine?.hostMoveWake && Object.hasOwn(repoBindings, 'engine')) {
+  if (localEngine?.hostMoveWake && asRecord(localEngine.hostMoveWake)?.phase !== 'resumed' && Object.hasOwn(repoBindings, 'engine')) {
     const localDatabase = asRecord(localEngine.database), incomingDatabase = asRecord(repoEngine?.database);
     if (!repoEngine || repoEngine.tornDownAt || repoEngine.kind !== localEngine.kind
       || localDatabase?.instanceName !== incomingDatabase?.instanceName

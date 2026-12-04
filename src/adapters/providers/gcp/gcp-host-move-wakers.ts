@@ -4,7 +4,7 @@ import { engineKey, wakerWorkflow } from './tofu/gcp-engine.backend.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 
 type InitialWorker = { pool: string; uid: string; workflowCreated: string; enabled: boolean; instances: number };
-export interface HostMoveWakeState { phase: 'pausing' | 'paused' | 'resuming'; workers: InitialWorker[] }
+export interface HostMoveWakeState { phase: 'pausing' | 'paused' | 'resuming' | 'resumed'; resumedDatabase?: Inputs['database']; workers: InitialWorker[] }
 interface Inputs {
   projectId: string; region: string; environmentId: string; runtime: string; token: string;
   workers: { name: string; pool: string; query: string; resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean }[];
@@ -85,11 +85,16 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
       return { success: true, message: 'Verified the worker resources and execution inventory.' };
     }
     if (input.operation === 'resume' && !input.saved) {
-      return { success: true, message: 'Verified the current worker schedules and database queries.' };
+      return limited('The original worker schedule has no saved pause or completed resume record.');
     }
-    const original = input.saved?.workers ?? workers.map(w => w.initial);
+    const startingPause = input.operation === 'pause' && input.saved?.phase === 'resumed';
+    const original = (!startingPause && input.saved ? input.saved.workers : workers.map(w => w.initial));
     if (original.length !== workers.length || original.some((w, i) => w.pool !== workers[i]!.initial.pool || w.uid !== workers[i]!.pool.uid || w.workflowCreated !== workers[i]!.initial.workflowCreated)) {
       return limited('The worker resources changed during the move. Their schedules and scale were preserved.');
+    }
+    if (input.operation === 'resume' && input.saved?.phase === 'resumed') {
+      if (!isDeepStrictEqual(input.saved.resumedDatabase, input.database) || workers.some((w,i) => w.initial.enabled !== original[i]!.enabled)) return limited('The verified worker schedule or database changed after the previous resume.');
+      return { success: true, message: 'Verified the previously restored worker schedules and database queries.' };
     }
     if (!input.save({ phase: input.operation === 'pause' ? 'pausing' : 'resuming', workers: original })) return limited('The reviewed worker state changed. Replan the move.');
     for (const [i, worker] of workers.entries()) {
@@ -104,12 +109,13 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
       const current = await get(worker.poolUrl);
       if (current.uid !== originalWorker.uid || current.reconciling || !current.generation || current.observedGeneration !== current.generation
         || current.terminalCondition?.state !== 'CONDITION_SUCCEEDED' || (current.scaling?.manualInstanceCount ?? 0) !== desired) return limited('Waiting for the reviewed worker pool scale to take effect.');
-      if (input.operation === 'resume' && originalWorker.enabled && worker.scheduler.state === 'PAUSED') {
-        await change(worker.scheduleUrl + ':resume', 'POST', {});
-        if ((await get(worker.scheduleUrl)).state !== 'ENABLED') return limited('Waiting for the worker schedule to resume.');
+      if (input.operation === 'resume') {
+        const expectedState = originalWorker.enabled ? 'ENABLED' : 'PAUSED';
+        if (worker.scheduler.state !== expectedState) await change(worker.scheduleUrl + (originalWorker.enabled ? ':resume' : ':pause'), 'POST', {});
+        if ((await get(worker.scheduleUrl)).state !== expectedState) return limited('Waiting for the original worker schedule to be restored.');
       }
     }
-    if (!input.save(input.operation === 'pause' ? { phase: 'paused', workers: original } : undefined)) return limited('The worker state changed during verification. Replan the move.');
+    if (!input.save(input.operation === 'pause' ? { phase: 'paused', workers: original } : { phase: 'resumed', workers: original, resumedDatabase: input.database })) return limited('The worker state changed during verification. Replan the move.');
     return { success: true, message: input.operation === 'pause' ? 'The workers and their schedules are paused.' : 'The previous worker scale and schedule state were restored.' };
   } catch (error) {
     if (error instanceof WorkerRequestError) return limited(error.message);

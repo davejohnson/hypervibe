@@ -62,7 +62,7 @@ it('retains the original schedule through a queued execution and a lost pause re
     expect(scale).toBe(0);
     drift = false;
     expect((await run('resume')).success).toBe(true);
-    expect([scale, paused, saved]).toEqual([1,false,undefined]);
+    expect([scale, paused, saved?.phase]).toEqual([1,false,'resumed']);
     const afterResume = [...writes];
     drift = true;
     expect((await run('resume')).success).toBe(false);
@@ -72,7 +72,10 @@ it('retains the original schedule through a queued execution and a lost pause re
     expect(writes.filter(w => w.endsWith(':pause'))).toHaveLength(1);
     paused = true;
     expect((await run('pause')).success).toBe(true);
+    paused = false;
     expect((await run('resume')).success).toBe(true);
     expect(paused).toBe(true);
+    saved = undefined;
+    expect((await run('resume')).success).toBe(false);
   } finally { mock.mockRestore(); }
 });

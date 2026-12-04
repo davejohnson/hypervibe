@@ -168,6 +168,8 @@ export function workerMovePrivileges(worker?: string): string {
   return DATABASE_MOVE_PRIVILEGES.replace('WHERE x.grantee <> x.owner', `WHERE (r.rolname IS DISTINCT FROM ${workerRoleLiteral(worker)}) AND x.grantee <> x.owner`);
 }
 const PRIVILEGES = DATABASE_MOVE_PRIVILEGES;
+const PUBLIC_SCHEMA_USAGE = `SELECT EXISTS (SELECT FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
+  WHERE a.grantee=0 AND a.privilege_type='USAGE') FROM pg_catalog.pg_namespace n WHERE n.nspname='public';`;
 
 /**
  * The same judgement the job makes of those counts, for a caller that can read them before anything is paused.
@@ -304,7 +306,7 @@ export function databaseMoveCopyScript(hostWorker?: string): string {
     'HOLD=$!',
     `exec 3> ${WORK}/hold`,
     'said() { i=0; while [ ! -s "$1" ]; do i=$((i + 1)); if [ "$i" -gt "$2" ] || ! kill -0 "$HOLD" 2>/dev/null; then return 1; fi; sleep 1; done; }',
-    ...heredoc('if ! cat >&3 2>/dev/null', [...PINNED, `\\o ${WORK}/snapshot`, 'SELECT pg_export_snapshot();', `\\o ${WORK}/privileges`, PRIVILEGES, ...(hostWorker ? [`\\o ${WORK}/worker`, workerMoveGrants(hostWorker)] : []), `\\o ${WORK}/facts`, workerMoveFacts(hostWorker), '\\o']),
+    ...heredoc('if ! cat >&3 2>/dev/null', [...PINNED, `\\o ${WORK}/public_usage`, PUBLIC_SCHEMA_USAGE, `\\o ${WORK}/snapshot`, 'SELECT pg_export_snapshot();', `\\o ${WORK}/privileges`, PRIVILEGES, ...(hostWorker ? [`\\o ${WORK}/worker`, workerMoveGrants(hostWorker)] : []), `\\o ${WORK}/facts`, workerMoveFacts(hostWorker), '\\o']),
     `then blocked "The source database could not be read at one point in time; nothing was changed."; fi`,
     `if ! said ${WORK}/snapshot 60 || ! said ${WORK}/facts 60; then blocked "The source database could not be read at one point in time; nothing was changed."; fi`,
     `SNAPSHOT=$(cat ${WORK}/snapshot)`,
@@ -333,6 +335,12 @@ export function databaseMoveCopyScript(hostWorker?: string): string {
     `sift -E '^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES) ' ${WORK}/source.full > ${WORK}/source.grants || blocked "${UNREADABLE}"`,
     // A statement the new database already has, word for word, is not something the copy loses: what a provider grants on every database is there on both.
     `if [ -s ${WORK}/target.grants ]; then sift -v -x -F -f ${WORK}/target.grants ${WORK}/source.grants > ${WORK}/source.grants.kept && mv ${WORK}/source.grants.kept ${WORK}/source.grants || blocked "${UNREADABLE}"; fi`,
+    'if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    `  SOURCE_USAGE=$(cat ${WORK}/public_usage); TARGET_USAGE=$(ask "$DATABASE_URL" "${PUBLIC_SCHEMA_USAGE}") || blocked "The destination schema permissions could not be read."`,
+    '  case "$SOURCE_USAGE:$TARGET_USAGE" in f:t|f:f|t:t) ;; *) blocked "The public schema permissions cannot be preserved without adding access." ;; esac',
+    // PostgreSQL may emit a baseline REVOKE and separate GRANTs. Only this fixed statement is handled here.
+    `  sift -v -x -F 'REVOKE USAGE ON SCHEMA public FROM PUBLIC;' ${WORK}/source.grants > ${WORK}/source.filtered && mv ${WORK}/source.filtered ${WORK}/source.grants || blocked "${UNREADABLE}"`,
+    'fi',
     `READABLE=$(sift -Ec '${ENTRY} (TABLE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE) public ' ${WORK}/source.all) || blocked "${UNREADABLE}"`,
     'OLDIFS=$IFS; IFS=,',
     'for ROLE in ${MOVE_IGNORED_GRANTEES:-}; do',
@@ -373,7 +381,8 @@ export function databaseMoveCopyScript(hostWorker?: string): string {
     ...guardedTargetReset(false, { keepCloudSqlSchemaGrant: true }).map((line) => quietly(line).replace('blocked "The target database could not be safely prepared; its identity must remain verified and different from the source."',
       'blocked "The new database could not be cleared; its identity must remain verified and different from the source."')),
     // As every new database has it, so that an emptied target reads as an empty one.
-    '  ask "$DATABASE_URL" "GRANT USAGE ON SCHEMA public TO PUBLIC; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null || blocked "The new database could not be cleared."',
+    '  SCHEMA_ACCESS="GRANT USAGE ON SCHEMA public TO PUBLIC"; if [ "${SOURCE_USAGE:-t}" = f ]; then SCHEMA_ACCESS="REVOKE USAGE ON SCHEMA public FROM PUBLIC"; fi',
+    '  ask "$DATABASE_URL" "$SCHEMA_ACCESS; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null || blocked "The new database could not be cleared."',
     'fi',
     'if ! EXISTING=$(target_extra) || [ "$EXISTING" != 0 ]; then blocked "The new database is not empty just before the copy; nothing was written to it by this step."; fi',
 
@@ -383,13 +392,16 @@ export function databaseMoveCopyScript(hostWorker?: string): string {
     'if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
     '  TARGET_MAJOR=$MOVE_HOST_TARGET_MAJOR',
     // Separate commands preserve every exit status in POSIX sh. The transaction rolls back all the restored objects on failure.
-    `  pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -f ${WORK}/restore.sql ${WORK}/source.dump 2>/dev/null && filter_prologue < ${WORK}/restore.sql > ${WORK}/target.sql && psql "$DATABASE_URL" -X -q --single-transaction -v ON_ERROR_STOP=1 -f ${WORK}/target.sql >/dev/null 2>&1 || blocked "The reviewed PostgreSQL host rejected the restore."`,
+    `  pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -f ${WORK}/restore.sql ${WORK}/source.dump 2>/dev/null && filter_prologue < ${WORK}/restore.sql > ${WORK}/target.sql || blocked "The reviewed PostgreSQL dump could not be prepared."`,
+    `  if [ "$SOURCE_USAGE" = f ]; then printf '%s\\n' 'REVOKE USAGE ON SCHEMA public FROM PUBLIC;' >> ${WORK}/target.sql; fi`,
+    `  psql "$DATABASE_URL" -X -q --single-transaction -v ON_ERROR_STOP=1 -f ${WORK}/target.sql >/dev/null 2>&1 || blocked "The reviewed PostgreSQL host rejected the restore."`,
     `elif pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -d "$DATABASE_URL" ${WORK}/source.dump 2>/dev/null; then :; else`,
     '  RESTORE=$?; blocked "The copy could not be written to the new database (pg_restore exit $RESTORE)."',
     'fi',
     'RESTORED=$(date +%s)',
 
     'STAGE=verify',
+    `if [ -n "\${MOVE_HOST_TARGET_MAJOR:-}" ] && [ "$(ask "$DATABASE_URL" "${PUBLIC_SCHEMA_USAGE}")" != "$SOURCE_USAGE" ]; then blocked "The restored public schema permissions differ from the source."; fi`,
     ...heredoc('if ! psql "$DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 > /dev/null 2> /dev/null', [...PINNED, ...inventory('target'), 'COMMIT;']),
     'then blocked "The new database could not be inventoried after the copy."; fi',
     `split_counted ${WORK}/target || blocked "The new database could not be inventoried after the copy."`,

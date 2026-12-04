@@ -275,12 +275,15 @@ export async function cleanupTarget(context: MoveStepContext): Promise<{ binding
   return { binding: left(context.binding), record: (database) => { if (database === null) context.record({ instanceName: own }); } };
 }
 
-async function identityOf(cloud: SharedDatabaseCloud, gcpProjectId: string, secretId: string, version: string, connectionName: string): Promise<string> {
+async function identityOf(cloud: SharedDatabaseCloud, gcpProjectId: string, secretId: string, version: string, connectionName: string, onlyDatabase = false): Promise<string> {
   const stored = await cloud.readSecretVersion(gcpProjectId, secretId, version);
   const url = stored.state === 'present' ? parseConnectionUrl(stored.value) : undefined;
   if (!url || url.connectionName !== connectionName) throw blocked(`Version ${version} of ${secretId} is not a connection to the database server it was reviewed for.`);
   const identity = await cloud.withSession({ connectionName, user: url.login, password: url.password, database: url.databaseName },
-    async (session) => parsePostgresDatabaseIdentity((await session.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity));
+    async session => {
+      if (onlyDatabase) await verifySoleDatabase(session);
+      return parsePostgresDatabaseIdentity((await session.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity);
+    });
   if (!identity) throw blocked(`The database behind version ${version} of ${secretId} could not be identified.`);
   return identity;
 }
@@ -411,6 +414,17 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
     lease.record(null);
   }
 
+  if (scope.moveSource) {
+    const source = scope.moveSource;
+    let observed: string;
+    try {
+      observed = await identityOf(cloud, source.project, source.secret, source.version, source.connection, true);
+    } catch (error) {
+      if (!refusedLogin(error) || !copyLogin.value.latestVersion || copyLogin.value.unrecorded) throw error;
+      observed = await identityOf(cloud, source.project, secretId, copyLogin.value.latestVersion, source.connection, true);
+    }
+    if (observed !== source.databaseIdentity) throw blocked('The original staging database changed after the rehearsal.');
+  }
   const paused = await move.pause();
   if (!paused.success && paused.status === 'blocked') {
     return retrying ? { ...paused, message: `${paused.message} The app may still be paused from the earlier copy.` } : paused;
@@ -529,7 +543,12 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
       metadata: metadata as unknown as Record<string, unknown> }] };
 }
 
-async function hostedCopyEvidence(context: Pick<MovePlanRequest, 'scope' | 'cloud' | 'secret'>, targetVersion: string) {
+async function verifySoleDatabase(session: { query(sql: string): Promise<{ rows: unknown[] }> }) {
+  const others = await session.query("SELECT FROM pg_catalog.pg_database WHERE NOT datistemplate AND datname NOT IN (current_database(),'postgres','cloudsqladmin') LIMIT 1");
+  if (others.rows.length) throw blocked('The original instance contains another database and must be retained.');
+}
+
+async function hostedCopyEvidence(context: Pick<MovePlanRequest, 'scope' | 'cloud' | 'secret'>, targetVersion: string, forRetirement = false) {
   const { cloud, scope, secret } = context;
   const source = scope.moveSource;
   const target = hostedConnection(context);
@@ -548,8 +567,7 @@ async function hostedCopyEvidence(context: Pick<MovePlanRequest, 'scope' | 'clou
       const db = (await session.query('SELECT oid::text AS oid FROM pg_database WHERE datname=current_database()')).rows[0]?.oid;
       if (!identity || !db || original && identity !== source.databaseIdentity) throw blocked('A database in the copy could not be identified.');
       if (!original) return { identity, oid: db };
-      const other = await session.query("SELECT FROM pg_database WHERE NOT datistemplate AND datname NOT IN (current_database(),'postgres','cloudsqladmin') LIMIT 1");
-      if (other.rows.length) throw blocked('The original instance contains another database and must be retained.');
+      if (forRetirement) await verifySoleDatabase(session);
       const manifest = (await session.query(`SELECT (m::jsonb - 'version')::text AS contents FROM (${POSTGRES_TRANSFER_MANIFEST_SQL}) t(m)`)).rows[0]?.contents;
       if (typeof manifest !== 'string' || !manifest.length) throw blocked('The retained source data could not be verified.');
       return { identity, oid: db, tablesDigest: createHash('sha256').update(manifest).digest('hex') };
@@ -570,7 +588,7 @@ async function verifyRetainedCopy(context: Pick<MovePlanRequest, 'scope' | 'clou
     throw blocked('The original application login still works. Its server must be retained.');
   } catch (error) { if (!refusedLogin(error)) throw error; }
   const saved = context.binding?.database?.movedFrom?.verifiedCopy;
-  if (!saved || !isDeepStrictEqual(saved, await hostedCopyEvidence(context, version))) throw blocked('The retained source or destination changed after the verified hosted copy. The original server is retained.');
+  if (!saved || !isDeepStrictEqual(saved, await hostedCopyEvidence(context, version, true))) throw blocked('The retained source or destination changed after the verified hosted copy. The original server is retained.');
 }
 
 function hostedConnection(context: Pick<MovePlanRequest, 'scope' | 'secret'>) {
@@ -579,7 +597,7 @@ function hostedConnection(context: Pick<MovePlanRequest, 'scope' | 'secret'>) {
 }
 
 /** Check the actual target login (including both tenant roles) before the switch and before retiring the source. */
-async function verifyHostedTarget(context: Pick<MovePlanRequest, 'environment' | 'cloud' | 'scope' | 'secret'>, binding: GcpDatabaseBinding, version: string) {
+async function verifyHostedTarget(context: Pick<MovePlanRequest, 'environment' | 'cloud' | 'scope' | 'secret'>, binding: GcpDatabaseBinding, version: string, checkWorkerGrants = true) {
   const { scope, cloud } = context;
   if (!scope.host || !scope.moveSource) return;
   const tenant = tenantFor(context.environment, binding);
@@ -603,7 +621,7 @@ async function verifyHostedTarget(context: Pick<MovePlanRequest, 'environment' |
       throw blocked('The selected tenant login, database owner or database access differs from the reviewed isolation.');
     }
     await verifyHostRoles(session, tenant, scope.workerLogin);
-    if (scope.workerLogin && (await session.query(workerMoveGrants(scope.workerLogin))).rows[0]?.limited !== true) throw blocked('The destination worker cannot read every current and future table or has additional permissions.');
+    if (checkWorkerGrants && scope.workerLogin && (await session.query(workerMoveGrants(scope.workerLogin))).rows[0]?.limited !== true) throw blocked('The destination worker cannot read every current and future table or has additional permissions.');
   });
 }
 
@@ -683,6 +701,7 @@ export async function applySwitchToShared(context: MoveStepContext & { ownPause:
   const credential = credentialState(await cloud.observeConnectionSecret(consumer, secret.id),
     { secretId: secret.id, environmentLabel: secret.labels['hv-environment'] ?? '', instanceName: made.instanceName, names: identity.names });
   if (!credential.ready || credential.latestVersion !== own.secretVersion || credential.login !== made.activeLogin || credential.retirePending) return stale();
+  await verifyHostedTarget(context, arriving, own.secretVersion, false);
   const connectionName = (instanceName: string) => `${scope.gcpProjectId}:${scope.region}:${instanceName}`;
   const target = { identity: await identityOf(cloud, consumer, secret.id, own.secretVersion, connectionName(made.instanceName)),
     secret: { secretId: secret.id, version: own.secretVersion }, connectionName: connectionName(made.instanceName) };

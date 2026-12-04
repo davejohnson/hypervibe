@@ -2528,7 +2528,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           const targets = hostedWorkerTargets(context, env);
           if (!host?.receipt.onDemand || !targets.workers.length || !host.receipt.moveSource?.worker) return { success: false, message: 'The bound on-demand workers changed after review.' };
           let expected = bindingNow().engine?.hostMoveWake;
-          if (recoveringPause && (!expected || expected.phase === 'resuming')) return { success: false, message: 'The original worker pause could not be confirmed for this copy.' };
+          if (recoveringPause && (!expected || !['paused', 'pausing'].includes(expected.phase))) return { success: false, message: 'The original worker pause could not be confirmed for this copy.' };
           return reconcileHostMoveWakers({ ...targets, operation, database, token, saved: expected, save(next) {
               const current = ctx.repos.environments.findById(context.environment.id);
               const binding = current?.platformBindings.engine as EngineBinding | undefined;

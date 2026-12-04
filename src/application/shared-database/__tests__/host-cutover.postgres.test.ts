@@ -23,6 +23,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   const copySource = { ...source, login: copyRole, url: source.url.replace(source.login + ':', copyRole + ':') };
   const worker = 'worker@staging-project.iam';
   for (const server of [servers.own, servers.shared]) await server.boot.query('CREATE ROLE "' + worker + '" LOGIN');
+  await scalar(source, 'REVOKE USAGE ON SCHEMA public FROM PUBLIC');
   await scalar(source, 'GRANT USAGE ON SCHEMA public TO "' + worker + '"');
   await scalar(source, 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "' + worker + '"');
   await scalar(source, 'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO "' + worker + '"');
@@ -46,6 +47,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   let loseArrival = true;
   const changed = vi.fn<MigrationTargetLease['record']>(entry => { journal = entry ?? undefined; });
   let underCopy = false, failedCopy = true, workersPaused = false, result: GcpDatabaseBinding['database'];
+  let wrongTenant = false;
   const cloud: Partial<SharedDatabaseCloud> = {
     listServers: async id => ({ state: 'listed', servers: [{ instanceName: id === project ? sourceName : hostName, region, majorVersion: major,
       labels: { 'managed-by': 'hypervibe', 'hv-environment': id === project ? child.id : host.id }, deletionProtection: true,
@@ -59,7 +61,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
       expect(id).toBe(project);
       if (key === secret.id && version === '1') return { state: 'present', value: connectionUrl(source.login, PASSWORD, source.name, sourceSocket) };
       if (key === copyId && version === '1') return { state: 'present', value: connectionUrl(copyRole, PASSWORD, source.name, sourceSocket) };
-      if (key === secret.id && version === '2') return { state: 'present', value: connectionUrl(targetLogin, PASSWORD, database, targetSocket) };
+      if (key === secret.id && version === '2') return { state: 'present', value: connectionUrl(targetLogin, PASSWORD, wrongTenant ? 'postgres' : database, targetSocket) };
       throw Error('unreviewed secret');
     },
     setServerLogin: async (id, instance, role, password) => {
@@ -118,6 +120,14 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
     ownPause: async (_db: unknown, undo: boolean) => { underCopy = !undo;
       await servers.own.boot.query(`ALTER ROLE ${source.login} PASSWORD '${undo ? PASSWORD : 'scrambled'}'`);
       return { success: true, message: 'fixture', data: { copySecretId: copyId, copySecretVersion: '1' } }; } };
+  wrongTenant = true;
+  await expect(applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0])).rejects.toThrow('reviewed tenant');
+  expect([workersPaused, underCopy, failedCopy]).toEqual([false,false,true]);
+  wrongTenant = false;
+  await servers.own.boot.query('CREATE DATABASE other_app');
+  await expect(applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0])).rejects.toThrow('another database');
+  expect([workersPaused, underCopy, failedCopy]).toEqual([false,false,true]);
+  await servers.own.boot.query('DROP DATABASE other_app');
   const rejected = await applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0]);
   expect(rejected, rejected.message).toMatchObject({ success: false, message: expect.stringContaining('original staging login was restored') });
   expect([workersPaused, underCopy, result]).toEqual([false,false,undefined]);
@@ -129,6 +139,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   expect(moved, moved.message).toMatchObject({ success: true });
   expect(workersPaused).toBe(true);
   expect(result).toMatchObject({ instanceName: hostName, movedFrom: { instanceName: sourceName }, hostEnvironment: host });
+  expect(await scalar(target, "SELECT NOT EXISTS (SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE n.nspname='public' AND a.grantee=0 AND a.privilege_type='USAGE')")).toBe(true);
   expect(await scalar(target, 'SELECT amount FROM invoices')).toBe('43.21');
   expect(await scalar(target, `SELECT has_table_privilege('${worker}','invoices','SELECT') AND NOT has_table_privilege('${worker}','invoices','UPDATE')`)).toBe(true);
   expect(await scalar(copySource, 'SELECT amount FROM invoices')).toBe('43.21');
