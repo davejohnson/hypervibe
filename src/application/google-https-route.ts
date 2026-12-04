@@ -14,7 +14,7 @@ import type { EngineContext } from './infrastructure-engine.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
-import { getDnsBindingSelection, getDnsOwnedDomain, prepareDnsEnginePlan, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
+import { getDnsBindingSelection, getDnsOwnedDomain, prepareDnsEnginePlan, readDnsOwnedRecords, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
 import { persistDnsPlanRun } from './dns-hosting.js';
 import { domainHttpsReady } from './infrastructure-engine-domain.js';
 import { directAddresses } from './google-direct-origin.js';
@@ -28,7 +28,7 @@ import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 const owner = 'google-https';
 const sourceKind = 'google-https-frontend';
 type Desired = NonNullable<EnvironmentSpec['googleHttpsLoadBalancer']>;
-export type FrontendReceipt = Pick<Desired, 'hostname' | 'service'> & { zone?: DnsZoneIdentity; connectionScope?: string; proofName?: string; dnsPublication?: 'unstarted' | 'attempted' };
+export type FrontendReceipt = Pick<Desired, 'hostname' | 'service'> & { zone?: DnsZoneIdentity; connectionScope?: string; proofName?: string; dnsPublication?: 'unstarted' | 'attempted'; redirectHttpAttempted?: boolean };
 const stateSchema = z.object({ format_version: z.string(), values: z.object({ root_module: z.object({ resources: z.array(
   z.object({ address: z.string(), mode: z.string(), tainted: z.boolean().optional(), values: z.record(z.string(), z.unknown()) })) }) }).optional() });
 const dnsRecord = z.object({ name: z.string(), type: z.literal('CNAME'), data: z.string() });
@@ -36,7 +36,7 @@ const authSchema = z.object({ name: z.string(), domain: z.string(), type: z.lite
 const certSchema = z.object({ managed: z.object({ domains: z.array(z.string()), state: z.string(), dnsAuthorizations: z.array(z.string()) }) });
 const forwardSchema = z.object({ id: z.string(), IPAddress: z.string(), IPProtocol: z.literal('TCP'), portRange: z.string(), target: z.string() });
 const proofError = 'The saved Google certificate authorization and its current DNS proof differ. Preserve the current DNS.';
-export type FrontendObservation = { phase: 'authorize' | 'certificate' | 'serve'; records: DesiredDnsRecord[]; fingerprint: string; publicReady: boolean };
+export type FrontendObservation = { phase: 'authorize' | 'certificate' | 'serve'; records: DesiredDnsRecord[]; fingerprint: string; publicReady: boolean; httpReady?: boolean };
 const fingerprint = (values: unknown) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const name = normalizeDnsName;
 
@@ -71,12 +71,12 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const label = name(proof.name);
   if (!label.endsWith('.' + selected.hostname) || !/^_acme-challenge_[a-z0-9-]+\./.test(label) || !name(proof.data).endsWith('.authorize.certificatemanager.goog')) throw new Error(proofError);
   const state = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth, configuration: { files: {}, resources: {} },
-    project: value => stateSchema.parse(value).values?.root_module.resources.filter(r => r.address.endsWith('.https') && r.mode === 'managed' && !r.tainted)
-      .map(r => ({ address: r.address, id: r.values.id, native: r.values.forwarding_rule_id, dns: r.values.dns_resource_record })) ?? [] });
+    project: value => stateSchema.parse(value).values?.root_module.resources.filter(r => (r.address.endsWith('.https') || r.address.endsWith('.http_redirect')) && r.mode === 'managed')
+      .map(r => ({ address: r.address, tainted: r.tainted, id: r.values.id, native: r.values.forwarding_rule_id, dns: r.values.dns_resource_record })) ?? [] });
   if (!state.ok || !state.present) throw new Error(proofError);
   const saved = state.value.find(r => r.address === 'google_certificate_manager_dns_authorization.https');
   const storedProof = z.array(dnsRecord).length(1).safeParse(saved?.dns);
-  if (saved?.id !== authId || !storedProof.success || name(storedProof.data[0]!.name) !== label || name(storedProof.data[0]!.data) !== name(proof.data)) throw new Error(proofError);
+  if (saved?.tainted || saved?.id !== authId || !storedProof.success || name(storedProof.data[0]!.name) !== label || name(storedProof.data[0]!.data) !== name(proof.data)) throw new Error(proofError);
   const records: DesiredDnsRecord[] = [{ key: 'certificate', purpose: 'verification', name: label, type: 'CNAME', values: [name(proof.data)], ttl: 300, proxied: false }];
   const stamp = [authId, label, name(proof.data)];
   const cert = await google.read('certificates');
@@ -88,12 +88,19 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const result: FrontendObservation = { phase: 'serve', publicReady: false, records, fingerprint: fingerprint(stamp) };
   // With per-project DNS authorization the certificate can be issued before the paid IPv4 listener exists.
   // A previously running listener is kept if Google temporarily cannot confirm renewal.
-  if (!c || c.state !== 'ACTIVE') return { ...result, phase: forward ? 'serve' : 'certificate' };
+  if (!c || c.state !== 'ACTIVE') {
+    if (!forward && state.value.some(resource => resource.address.endsWith('.http_redirect'))) {
+      throw new Error(c
+        ? 'The HTTP redirect is already owned. Wait for the Google certificate to be active before reconciling the listeners.'
+        : 'The HTTPS certificate and listener are absent while Google redirect resources remain. Use the reviewed frontend retirement and recreation steps after moving any remaining traffic to a working route.');
+    }
+    return { ...result, phase: forward ? 'serve' : 'certificate' };
+  }
   if (!forward) return result;
   const f = forwardSchema.parse(forward);
   const rule = state.value.find(r => r.address === 'google_compute_global_forwarding_rule.https');
   const expectedRule = 'projects/' + project + '/global/forwardingRules/' + short;
-  if (rule?.id !== expectedRule || String(rule.native) !== f.id || !['443','443-443'].includes(f.portRange)
+  if (rule?.tainted || rule?.id !== expectedRule || String(rule.native) !== f.id || !['443','443-443'].includes(f.portRange)
     || !f.target.endsWith('/projects/' + project + '/global/targetHttpsProxies/' + short) || !await probe(selected.hostname, path, f.IPAddress)) {
     throw new Error('The managed certificate, retained Google forwarding rule or direct HTTPS health response could not be verified. Keep the current traffic records.');
   }
@@ -115,12 +122,37 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
     || neg.cloudRun.service !== serviceResourceName(context, context.environment.name, selected.service) || neg.cloudRun.tag || neg.cloudRun.urlMask) {
     throw new Error('The Google HTTPS frontend no longer points exclusively to the reviewed Cloud Run service and managed certificate. Preserve its DNS.');
   }
+  if (selected.redirectHttp) {
+    const redirect = await google.readRedirect('forwardingRules');
+    result.httpReady = false;
+    if (redirect !== undefined) {
+      const redirectRule = forwardSchema.parse(redirect);
+      const name = short + '-http';
+      const ruleReceipt = state.value.find(r => r.address === 'google_compute_global_forwarding_rule.http_redirect');
+      const [proxy, map] = await Promise.all([
+        google.readRedirect('targetHttpProxies').then(v => z.object({ urlMap: z.string() }).parse(v)),
+        google.readRedirect('urlMaps').then(v => z.object({ hostRules: z.array(z.unknown()).default([]), defaultUrlRedirect: z.object({
+          hostRedirect: z.string(), httpsRedirect: z.literal(true), stripQuery: z.literal(false).default(false), redirectResponseCode: z.literal('PERMANENT_REDIRECT'),
+          pathRedirect: z.string().optional(), prefixRedirect: z.string().optional(),
+        }) }).parse(v)),
+      ]);
+      if (ruleReceipt?.tainted || ruleReceipt?.id !== 'projects/' + project + '/global/forwardingRules/' + name || String(ruleReceipt.native) !== redirectRule.id
+        || !['80', '80-80'].includes(redirectRule.portRange) || redirectRule.IPAddress !== f.IPAddress
+        || !redirectRule.target.endsWith('/projects/' + project + '/global/targetHttpProxies/' + name)
+        || !proxy.urlMap.endsWith('/projects/' + project + '/global/urlMaps/' + name) || map.hostRules.length
+        || map.defaultUrlRedirect.hostRedirect !== selected.hostname || map.defaultUrlRedirect.pathRedirect || map.defaultUrlRedirect.prefixRedirect) {
+        throw new Error('The managed HTTP listener does not redirect the selected hostname to HTTPS on the same Google address.');
+      }
+      result.httpReady = true;
+      stamp.push(redirectRule.id);
+    }
+  }
   records.push({ key: 'traffic', name: trafficHostname, type: 'A', purpose: 'traffic', values: [f.IPAddress], ttl: 300, proxied: false });
   // During a Worker transfer, its existing owner keeps the public record. This DNS owner stages
   // the dedicated address on a separate name. The handoff independently checks the public RRset.
   if (trafficHostname !== selected.hostname) {
     const traffic = records.filter(record => record.purpose === 'traffic');
-    const publicReady = Boolean(context.environment.platformBindings.directDomain)
+    const publicReady = result.httpReady !== false && Boolean(context.environment.platformBindings.directDomain)
       && (await directAddresses(selected.hostname, traffic, trafficHostname)).length > 0 && await domainHttpsReady(selected.hostname, path);
     return { ...result, publicReady, fingerprint: fingerprint([...stamp, f.id, f.IPAddress]) };
   }
@@ -129,7 +161,7 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   if (publicV6.status !== 'known' || ![0, 3].includes(publicV6.code) || publicV6.answers.length) {
     throw new Error('The dedicated IPv4 Google frontend requires an unambiguous public IPv6 lookup. Preserve any existing AAAA or CNAME traffic.');
   }
-  const publicReady = publicA.status === 'known' && publicA.code === 0 && publicA.answers.length === 1 && publicA.answers[0]?.type === 1
+  const publicReady = result.httpReady !== false && publicA.status === 'known' && publicA.code === 0 && publicA.answers.length === 1 && publicA.answers[0]?.type === 1
     && name(publicA.answers[0].name) === selected.hostname && publicA.answers[0].data === f.IPAddress && publicV6.status === 'known'
     && publicV6.code === 0 && !publicV6.answers.length && await domainHttpsReady(selected.hostname, path);
   return { ...result, publicReady, fingerprint: fingerprint([...stamp, f.id, f.IPAddress]) };
@@ -198,9 +230,12 @@ export async function planGoogleHttpsRoute(ctx: CommandContext, params: EnginePl
     if (domain) throw new Error('The previous certificate authorization disappeared while DNS was still held. Preserve existing traffic.');
     return { observed };
   }
+  const records = observed?.records ?? [];
+  const protectNewPublicDns = !staged && selected?.redirectHttp && observed?.httpReady === false
+    && !readDnsOwnedRecords(ctx, context.environment, owner).some(record => record.type === 'A' && record.name === selected.hostname);
   const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment: context.environment, owner,
     domain: selected?.hostname ?? domain!, environmentSpec: selected ? { ...env, domain: selected.hostname, dns: selected.dns } : env,
-    records: observed?.records ?? [], remove: !selected, ...(selected && { retainExistingTypes: ['A'] }) });
+    records: protectNewPublicDns ? records.filter(record => record.purpose !== 'traffic') : records, remove: !selected, ...(selected && { retainExistingTypes: ['A'] }) });
   if (prepared.blocked) throw new Error(prepared.blocked.join(' '));
   if (prepared.ready && selected && observed) await verifyFrontendPrerequisites(selected, observed, staged);
   return { observed, ...(!prepared.ready && { stage: persistDnsPlanRun(ctx, { ...params, environment: context.environment, prepared,
@@ -257,12 +292,12 @@ export async function checkGoogleHttpsDns(ctx: CommandContext, params: EnginePla
 }
 
 /** A lost delete acknowledgement or already-absent native graph can finish only after all component reads agree. */
-export async function googleHttpsAbsent(context: EngineContext, hostname: string, engine: Pick<OpenTofuEngine, 'inspectState'>): Promise<boolean> {
+export async function googleHttpsAbsent(context: EngineContext, receipt: FrontendReceipt, engine: Pick<OpenTofuEngine, 'inspectState'>): Promise<boolean> {
   if (getDnsOwnedDomain(context.environment, owner)) return false;
-  const short = googleFrontendName(context.environment.id, hostname);
+  const short = googleFrontendName(context.environment.id, receipt.hostname);
   const google = new GoogleHttpsFrontendReader(context.gcpProjectId, context.region, short, await context.adapter.engineAccessToken());
-  if (!await google.allAbsent()) return false;
+  if (!await google.allAbsent(receipt.redirectHttpAttempted === true)) return false;
   const state = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth, configuration: { files: {}, resources: {} },
-    project: value => stateSchema.parse(value).values?.root_module.resources.some(row => row.address.endsWith('.https')) ?? false });
+    project: value => stateSchema.parse(value).values?.root_module.resources.some(row => (row.address.endsWith('.https') || row.address.endsWith('.http_redirect'))) ?? false });
   return state.ok && (!state.present || state.value === false);
 }

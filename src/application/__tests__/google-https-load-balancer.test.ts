@@ -49,12 +49,30 @@ it('generates a billable approved HTTPS frontend only when explicitly selected a
     const desired = result.data.environments.staging!.googleHttpsLoadBalancer;
     const config = buildCloudRunConfiguration({ ...input, environmentId: 'ENV1',
       ...(desired && { httpsLoadBalancer: { hostname: desired.hostname, service: desired.service, phase: 'serve' as const } }) });
-    const frontend = Object.entries(config.resources).filter(([address]) => address.startsWith('google_compute_global_forwarding_rule.'));
+    const frontend = Object.entries(config.resources).filter(([address]) => address === 'google_compute_global_forwarding_rule.https');
     expect(frontend).toHaveLength(budget === undefined ? 0 : 1);
     if (budget === undefined) continue;
     expect(frontend[0]![1]).toMatchObject({ billable: true, requiresConfirm: true, name: hostname });
     expect(gcpCostReview(result.data.environments.staging!).items).toContainEqual(expect.objectContaining({ fixedMonthlyUsd: 18.25 }));
     expect(Object.keys(config.resources).some(address => address.startsWith('google_cloud_run_domain_mapping.'))).toBe(false);
+  }
+});
+
+it('uses the HTTPS address for an optional HTTP redirect only when opening the listener', () => {
+  for (const phase of ['authorize', 'certificate', 'serve'] as const) {
+    const config = buildCloudRunConfiguration({ projectId: 'demo-project', region: 'us-central1', environmentId: 'ENV1',
+      httpsLoadBalancer: { hostname, service: 'web', phase, redirectHttp: true },
+      services: [{ logicalName: 'web', resourceName: 'web', workload: 'web', public: true, runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', initialImage: 'gcr.io/demo-project/initial@sha256:' + 'a'.repeat(64) }] });
+    const file = config.files['https-load-balancer.tf.json'];
+    if (phase !== 'serve') {
+      expect(config.resources).not.toHaveProperty(['google_compute_global_forwarding_rule.http_redirect']);
+      continue;
+    }
+    expect(file).toMatchObject({ resource: {
+      google_compute_url_map: { http_redirect: { default_url_redirect: [{ https_redirect: true, strip_query: false, redirect_response_code: 'PERMANENT_REDIRECT' }] } },
+      google_compute_target_http_proxy: { http_redirect: { url_map: '${google_compute_url_map.http_redirect.id}' } },
+      google_compute_global_forwarding_rule: { http_redirect: { port_range: '80', ip_address: '${google_compute_global_address.https.address}' } },
+    } });
   }
 });
 
@@ -75,7 +93,7 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     { mode: 'managed', address: 'google_compute_global_forwarding_rule.https', values: { id: 'projects/' + project + '/global/forwardingRules/' + short, forwarding_rule_id: '123' } },
   ] } }, format_version: '1.0' };
   const engine = { inspectState: async (input: { project: (value: unknown) => unknown }) => ({ ok: true, present: true, value: input.project(state) }) } as Pick<OpenTofuEngine, 'inspectState'>;
-  const fixture = { authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false };
+  const fixture = { authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname };
   const read = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     expect(init?.method ?? 'GET').toBe('GET');
@@ -83,6 +101,13 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     if (url.pathname.includes('/dnsAuthorizations/')) return fixture.authorize
       ? json({ name: authId, domain: hostname, type: 'PER_PROJECT_RECORD', dnsResourceRecord: cname }) : new Response(null, { status: 404 });
     if (url.pathname.includes('/certificates/')) return json({ managed: { state: fixture.certificate ? 'ACTIVE' : 'PROVISIONING', domains: [hostname], dnsAuthorizations: [authId] } });
+    if (url.pathname.endsWith('-http')) {
+      const redirectLink = (path: string) => link(path) + '-http';
+      if (!fixture.redirect) return new Response(null, { status: 404 });
+      if (url.pathname.includes('/forwardingRules/')) return json({ id: '456', IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '80', target: redirectLink('global/targetHttpProxies') });
+      if (url.pathname.includes('/targetHttpProxies/')) return json({ urlMap: redirectLink('global/urlMaps') });
+      if (url.pathname.includes('/urlMaps/')) return json({ defaultUrlRedirect: { hostRedirect: fixture.redirectHost, httpsRedirect: true, redirectResponseCode: 'PERMANENT_REDIRECT' } });
+    }
     if (url.pathname.includes('/forwardingRules/')) return !fixture.forward ? new Response(null, { status: 404 }) : json({ id: '123', IPAddress: '192.0.2.1', IPProtocol: 'TCP', portRange: '443-443', target: link('global/targetHttpsProxies') });
     if (url.pathname.includes('/targetHttpsProxies/')) return json({ urlMap: link('global/urlMaps'), certificateMap: '//certificatemanager.googleapis.com/' + prefix + 'certificateMaps/' + short });
     if (url.pathname.includes('/urlMaps/')) return json({ defaultService: link('global/backendServices') });
@@ -125,6 +150,19 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     ctx.environment.platformBindings.directDomain = { hostname };
     fixture.ipv6 = false;
     expect(await observeGoogleHttps(ctx, desired, '/health', engine, probe, stagedHost)).toMatchObject({ publicReady: true });
+    const withRedirect = () => observeGoogleHttps(ctx, { ...desired, redirectHttp: true }, '/health', engine, probe, stagedHost);
+    expect(await withRedirect()).toMatchObject({ httpReady: false, publicReady: false, records: expect.arrayContaining([expect.objectContaining({ type: 'A' })]) });
+    fixture.redirect = true;
+    state.values.root_module.resources.push({ mode: 'managed', address: 'google_compute_global_forwarding_rule.http_redirect',
+      values: { id: 'projects/' + project + '/global/forwardingRules/' + short + '-http', forwarding_rule_id: '456' } });
+    expect(await withRedirect()).toMatchObject({ httpReady: true, publicReady: true });
+    fixture.redirectHost = 'other.example.com';
+    await expect(withRedirect()).rejects.toThrow(/does not redirect/);
+    fixture.certificate = false;
+    fixture.forward = false;
+    await expect(withRedirect()).rejects.toThrow(/HTTP redirect is already owned/);
+    fixture.certificate = true;
+    fixture.forward = true;
     state.values.root_module.resources[0]!.values.id = 'foreign-authorization';
     await expect(observe()).rejects.toThrow(/DNS proof differ/);
   } finally { vi.unstubAllGlobals(); }

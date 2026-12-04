@@ -4,7 +4,7 @@ import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js
 import { observeEngineDomainIdentity, observeEngineTargetHealth } from '../domain/services/domain-target.service.js';
 import { domainHttpsReady, observeDomainMapping } from './infrastructure-engine-domain.js';
 import { verifyGcpDomainEngineOwnership } from './gcp-domain-ownership.js';
-import { directAddresses, googleDirectTarget, verifyDirectHttps } from './google-direct-origin.js';
+import { directAddresses, googleDirectTarget, verifyDirectHttpRedirect, verifyDirectHttps } from './google-direct-origin.js';
 import { gcpDomainDnsOwner, observeEdgeDomainDns } from './dns-engine.js';
 import { PublicDnsClient, normalizeDnsName } from '../adapters/dns/public-dns.client.js';
 import type { CommandContext } from './context.js';
@@ -29,6 +29,8 @@ async function resolveDirectTarget(context: EngineContext, env: EnvironmentSpec,
     const result = await observeGoogleHttps(context, selected, path, engine, undefined, host);
     const traffic = result.records.find(record => record.purpose === 'traffic' && record.name === host);
     if (!traffic) return stop('The Google load balancer is waiting for its certificate and HTTPS listener. Keep the Worker serving.');
+    if (selected.redirectHttp && !result.httpReady) return stop('Wait for the Google HTTP listener to redirect the public hostname to HTTPS.');
+    if (selected.redirectHttp && !await verifyDirectHttpRedirect(selected.hostname, path, traffic.values[0]!)) return stop('Wait for the Google address to return the HTTP-to-HTTPS redirect for this hostname.');
     return { direct: { host, records: [traffic] }, mapping: { ready: true, sourceFingerprint: result.fingerprint }, awaitingCertificate: false };
   }
   const { serviceResourceName } = await import('./infrastructure-engine.js');

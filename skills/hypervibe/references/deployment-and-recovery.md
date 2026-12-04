@@ -372,7 +372,9 @@ Use the ordinary target infrastructure plan and apply steps. First Google suppli
 a per-project certificate DNS authorization. The saved DNS plan publishes it and
 Hypervibe waits for public DNS and an issued certificate before preparing the paid
 listener. Traffic uses IPv4, HTTPS on port 443, and the declared regional Cloud
-Run backend. The traffic plan checks the live certificate, Google routing chain
+Run backend. Set `redirectHttp: true` when existing HTTP links should redirect to
+the same hostname over HTTPS. Hypervibe checks that redirect directly at Google
+before moving an existing Worker route. The redirect adds a forwarding rule to the same IP address. Google’s forwarding-rule tier determines any additional cost. The traffic plan checks the live certificate, Google routing chain
 and direct HTTPS. Review any adoption of an existing IPv4 record. Public DNS and
 the application health check both need to verify before the hostname is serving.
 [Google's serverless load balancer](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless)
@@ -385,7 +387,10 @@ Worker serves. Once Google serves healthy HTTPS directly for the public hostname
 use the domain-handoff plan to move its existing CNAME. After the previous DNS
 TTL and a healthy public HTTPS response, withdraw the Worker route. Review
 `retireForwarder=true` to remove its unused script. The DNS switch review
-includes instructions to restore the Worker before its route is withdrawn.
+includes instructions to restore the Worker before its route is withdrawn. If
+Google no longer has the HTTPS certificate or listener and still has redirect
+resources, move any remaining traffic to a working route before reviewing
+frontend retirement and recreation.
 
 For a different serving CNAME or IPv6 route, identify its owner and prepare its
 hostname handoff before provisioning the listener. To retire a dedicated

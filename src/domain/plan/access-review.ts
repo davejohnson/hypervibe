@@ -47,7 +47,7 @@ export const accessClasses: Record<string, AccessClass> = {
     aws_iam_role_policy_attachments_exclusive aws_iam_role_policies_exclusive aws_s3_bucket_cors_configuration
     aws_s3_bucket_ownership_controls`),
   ...classed('ask', `aws_cloudfront_distribution azurerm_container_app_custom_domain azapi_resource_action
-    google_compute_backend_service google_compute_global_forwarding_rule google_compute_target_https_proxy google_compute_url_map
+    google_compute_backend_service google_compute_global_forwarding_rule google_compute_target_https_proxy google_compute_target_http_proxy google_compute_url_map
     google_compute_region_network_endpoint_group google_certificate_manager_certificate_map_entry
     google_iam_deny_policy google_iam_workload_identity_pool google_iam_workload_identity_pool_provider google_recaptcha_enterprise_key
     google_project_iam_custom_role aws_s3_bucket_policy aws_lambda_permission azurerm_postgresql_flexible_server_firewall_rule

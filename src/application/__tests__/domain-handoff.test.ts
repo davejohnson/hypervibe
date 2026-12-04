@@ -618,7 +618,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       env.domain = hostname;
       env.dns = { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'off' } };
       const additional = balancer || (dnsFirst && rollback);
-      if (balancer) env.googleHttpsLoadBalancer = { hostname, service: 'web', dns: env.dns };
+      if (balancer) env.googleHttpsLoadBalancer = { hostname, service: 'web', dns: env.dns, redirectHttp: true };
       if (additional) {
         env.domains = [{ domain: hostname, service: 'web', dns: env.dns }];
         env.domain = 'other.example.com';
@@ -628,12 +628,13 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       const mapping = { state: 'present' as const, domain: hostname, uid: 'mapping-1', namespace: 'demo-project', serviceName: 'web-next', ready: false, certificate: 'pending',
         sourceFingerprint: 'mapped-native-identity', dnsRecords: [{ name: hostname, key: 'gcp_domain_a', type: 'A' as const, values: ['216.239.32.21'], ttl: 300, proxied: false }] };
       vi.spyOn(googleMapping, 'observeDomainMapping').mockResolvedValue(mapping);
+      const redirect = vi.spyOn(googleOrigin, 'verifyDirectHttpRedirect').mockResolvedValue(true);
       if (balancer) {
         vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue({} as Awaited<ReturnType<typeof engineShared.openTofuEngine>>);
         vi.spyOn(googleFrontend, 'observeGoogleHttps').mockImplementation(async (_ctx, _selected, _path, _engine, _probe, host) => ({
           phase: mapping.ready ? 'serve' : 'certificate',
           records: mapping.ready ? [{ key: 'traffic', purpose: 'traffic', type: 'A', ttl: 300, proxied: false, name: host!, values: ['216.239.32.21'] }] : [],
-          publicReady: false, fingerprint: 'observed-load-balancer',
+          publicReady: false, httpReady: mapping.ready, fingerprint: 'observed-load-balancer',
         }));
       }
       vi.spyOn(googleOwnership, 'verifyGcpDomainEngineOwnership').mockResolvedValue({ ready: true });
@@ -649,6 +650,11 @@ describe('retaining a live hostname when retiring its old hosting environment', 
         await expect(f.plan(true)).rejects.toThrow(/certificate/i);
         Object.assign(mapping, { waitingForCertificate: true });
       } else mapping.ready = true;
+      if (balancer) {
+        redirect.mockResolvedValueOnce(false);
+        await expect(f.plan()).rejects.toThrow(/HTTP-to-HTTPS redirect/);
+        expect(f.writes).toEqual([]);
+      }
       const plan = await f.plan(dnsFirst);
       expect(plan.confirmActions).toEqual(['dns:' + f.trafficAddress]);
       if (balancer) expect(plan.actions.find(action => action.requiresConfirm)?.reason).toMatch(/restore the Worker/i);
