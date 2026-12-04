@@ -47,7 +47,7 @@ const EXPECTED_TOOLS = [
   // App Store / iOS
   'hv_appstore_status', 'hv_appstore_submit',
   // DevX
-  'hv_runs',
+  'hv_runs', 'hv_review_wait',
   // Hypervibe cloud
   'hv_cloud_pair', 'hv_cloud_requests', 'hv_cloud_secrets', 'hv_cloud_connections',
 ].sort();
@@ -170,6 +170,7 @@ describe('server tool surface', () => {
     expect(tools.find(tool => tool.name === 'hv_backup_file')?.annotations?.readOnlyHint).toBe(false);
     expect(tools.find((tool) => tool.name === 'hv_logs')?.annotations?.readOnlyHint).toBe(true);
     expect(tools.find((tool) => tool.name === 'hv_runs')?.annotations?.readOnlyHint).toBe(false);
+    expect(tools.find((tool) => tool.name === 'hv_review_wait')?.annotations?.readOnlyHint).toBe(true);
     expect(tools.find((tool) => tool.name === 'hv_apply')?.annotations?.readOnlyHint).toBe(false);
     expect(tools.find((tool) => tool.name === 'hv_cloud_secrets')?.annotations?.readOnlyHint).toBe(false);
     await client.close();
