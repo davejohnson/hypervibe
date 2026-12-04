@@ -3,6 +3,12 @@ import os from 'os';
 import path from 'path';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as bootstrap from '../gcp-bootstrap.service.js';
+import * as reviewService from '../../../application/local-review-service.js';
+import { CommandRegistry } from '../../../application/commands.js';
+import { createCommandContext } from '../../../application/context.js';
+import { registerConnectionsTools } from '../../../tools/connections.tools.js';
+import { registerHvDevxTools } from '../../../tools/hv-devx.tools.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { AuditRepository } from '../../../adapters/db/repositories/audit.repository.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
@@ -274,10 +280,29 @@ describe('runGcpBootstrap', () => {
     const artifact = catalog.get(browser.gcpSetupPlanId)!;
     expect(artifact.report?.setupPurpose).toBe('google-project-rename');
     expect(artifact.report?.bootstrapConnection).toBeUndefined();
-    catalog.approve(browser.gcpSetupPlanId, artifact.approval!.digest);
-    expect(await runGcpBootstrap(browser, dependencies)).toMatchObject({
-      success: true, target: { projectId: GCP_PROJECT_ID, displayName: selection.gcpProjectDisplayName },
+    const runBootstrap = bootstrap.runGcpBootstrap;
+    vi.spyOn(bootstrap, 'runGcpBootstrap').mockImplementation(input => runBootstrap(input, dependencies));
+    vi.spyOn(reviewService, 'currentLocalReviewOrigin').mockResolvedValue('http://127.0.0.1:47832/v/test-profile');
+    const ctx = createCommandContext();
+    const commands = new CommandRegistry();
+    registerConnectionsTools(commands, ctx);
+    registerHvDevxTools(commands, ctx);
+    const call = { action: 'bootstrap', provider: 'cloudrun', adminAuth: 'default', ...selection, project: selection.project.name };
+    const reviewed = await commands.execute('hv_connections', call);
+    const { planId, waitForApproval: wait } = reviewed.data as { planId: string; waitForApproval: { planId: string; reviewDigest: string } };
+    expect(reviewed).toMatchObject({ ok: true, data: { waitForApproval: { planId, reviewDigest: catalog.get(planId)!.approval!.digest } }, agentInstruction: {
+      action: 'continue', message: expect.stringContaining('omitting confirm and recoverProjectState') } });
+    expect(await commands.execute('hv_review_wait', { ...wait, waitSeconds: 0 })).toMatchObject({ data: { status: 'pending' } });
+    catalog.approve(wait.planId, wait.reviewDigest);
+    expect(await commands.execute('hv_review_wait', wait)).toMatchObject({ data: { status: 'approved' } });
+    expect(await commands.execute('hv_connections', { ...call, gcpSetupPlanId: wait.planId, gcpProjectDisplayName: 'Different intent' }))
+      .toMatchObject({ ok: false });
+    expect(apply).not.toHaveBeenCalled();
+    expect(await commands.execute('hv_connections', { ...call, gcpSetupPlanId: wait.planId })).toMatchObject({
+      ok: true, data: { target: { projectId: GCP_PROJECT_ID, displayName: selection.gcpProjectDisplayName } },
     });
+    expect(catalog.get(wait.planId)?.status).toBe('Applied');
+    expect(await commands.execute('hv_review_wait', wait)).toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
     expect(apply).toHaveBeenCalledOnce();
     expect(new ConnectionRepository().findByProviderAndScope('cloudrun', SCOPE)).toBeNull();
     expect(client.getServiceAccountKey).not.toHaveBeenCalled();

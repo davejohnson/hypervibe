@@ -171,6 +171,14 @@ describe('explaining plan actions to an app builder', () => {
     expect(local).toContain(reason);
     expect(local.slice(local.indexOf('id="action-0"'))).not.toMatch(/^.*?<details open>/s);
   });
+  it('describes the restore check and its source load in the approval view', () => {
+    const reason = 'Read staging and test a restore in temporary PostgreSQL 16. Staging keeps using its original database. The job can increase read load.';
+    const input = report([step('create', 'database', 'restore-rehearsal', { id: 'database-host:rehearse-restore',
+      resource: { kind: 'database', name: 'restore-rehearsal', provider: 'gcp' }, reason, requiresConfirm: true, billable: true })]);
+    const view = decision(input);
+    expect(text(view)).toContain('Test restoring the existing database into a temporary copy');
+    expect(text(view)).toContain('The job can increase read load');
+  });
   it.each([
     ['aws', "Hypervibe will create preview's database hv_db_1122 on Aurora cluster hv_cluster_1122 with the app's login and store that login in Parameter Store, before any service starts.", 'Parameter Store'],
     ['azure', "Hypervibe will create preview's database and login on hv-server-1122, and store DATABASE_URL in Key Vault. The server stays closed to the internet: the step runs as a short job inside the project's private network.", 'Key Vault'],
@@ -370,6 +378,9 @@ describe('the approval page after a click-through of real saved plans', () => {
     const html = page(plan([act('service:web', 'web', { kind: 'service' }), ...adopted]));
     expect(html).toContain('<a href="#action-1">Bring 3 secrets under Hypervibe management</a>');
     expect(html).not.toContain('Update 3 secrets');
+    const updated = adopted.map(item => ({ ...item, reason: item.reason!.slice(0, -1) + ' and update its settings.' }));
+    expect(page(plan([act('service:web', 'web', { kind: 'service' }), ...updated])))
+      .toContain('Bring 3 secrets under Hypervibe management and update their settings');
     expect(page(plan([act('service:web', 'web', { kind: 'service' }), ...['a', 'b', 'c'].map(name => act('secret:' + name, name))])))
       .toContain('<a href="#action-1">Update 3 secrets</a>');
   });

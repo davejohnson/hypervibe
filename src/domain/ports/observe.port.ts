@@ -257,7 +257,14 @@ export interface ObservedStorage {
   sizeBytes?: number;
 }
 
+export interface DatabaseTeardownVolumeObservation {
+  volumeId: string;
+  state: 'present' | 'pending' | 'definition-only' | 'absent' | 'unknown';
+  detail?: string;
+}
+
 export interface ObservedState {
+  databaseTeardownVolume?: DatabaseTeardownVolumeObservation;
   serviceVolumes?: Record<string, import('./service-volume.port.js').ObservedServiceVolume>;
   provider: string;
   observedAt: string;

@@ -1,3 +1,4 @@
+import { inspectDirectHandoff, verifyPublicDirectRoute } from './direct-domain-handoff.js';
 import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
@@ -13,6 +14,7 @@ import { observedDomainService, supportsCustomDomainDetach, supportsScopedCustom
 import { normalizeProviderDnsRecord } from '../domain/services/domain-dns-records.js';
 import { observeEngineDomainIdentity, observeEngineTargetHealth, type EngineDomainIdentity } from '../domain/services/domain-target.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
+import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import { edgeDomainDnsHoldings, observeEdgeDomainDns, prepareDnsEnginePlan, verifyHandoffDnsPayload, type DnsPlanDescriptor } from './dns-engine.js';
@@ -203,6 +205,17 @@ function recordedEdge(target: Environment, confirmed: boolean) {
 export async function publicEdgeStatus(ctx: CommandContext, params: Params): Promise<PublicEdgeStatus | undefined> {
   const desired = params.spec.environments[params.environmentName]?.edgeDomain;
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const direct = forwardedDirectRoute(params.spec.environments[params.environmentName], target);
+  if (direct && 'review' in direct && direct.review) {
+    const review = direct.review;
+    try {
+      const current = await inspectDirectHandoff(ctx, params, review);
+      await verifyPublicDirectRoute(current);
+      return { state: 'serving', publicUrl: 'https://' + review.hostname, nativeOrigin: review.edge.origin, service: review.targetService,
+        note: target?.platformBindings.directDomain ? 'Google serves this hostname directly.' : 'Google serves this hostname. Review domain-handoff to withdraw the old Worker route.' };
+    } catch (error) { return { state: 'unverified', publicUrl: 'https://' + review.hostname, nativeOrigin: review.edge.origin, service: review.targetService,
+      reason: blocked(error).blocked[0]! }; }
+  }
   if (!desired && target?.platformBindings.domainHandoffIncoming) return {
     state: 'unverified', reason: 'A hostname transfer is still pending. Review the target domain-handoff plan.',
   };
@@ -226,11 +239,15 @@ export async function publicEdgeStatus(ctx: CommandContext, params: Params): Pro
 }
 
 function actionFor(review: HandoffReview, step: HandoffStep): PlanAction {
-  const type = step === 'detach' || step === 'release' ? 'destroy' : step === 'verify' ? 'noop' : 'update';
+  const type = step === 'forget-direct' || step === 'withdraw' || step === 'detach' || step === 'release' ? 'destroy' : step === 'verify' || step === 'verify-direct' ? 'noop' : 'update';
   return { id: `domain-handoff:${step}:${review.hostname}`, type, verified: true,
     resource: { kind: 'domain', provider: step === 'detach' ? review.sourceProvider : 'cloudflare', name: review.hostname },
     ...(type !== 'noop' && { requiresConfirm: true }), metadata: { operation: 'domainHandoff', step },
-    reason: step === 'release' ? `Stop forwarding ${review.hostname}, step 2 of 2. Removes the Cloudflare Worker ${review.edge.scriptName} and the route that send its visitors to ${review.targetEnvironment}, then forgets the address here. Its DNS record is already gone, so visitors see no further change.`
+    reason: step === 'verify-direct' ? `Google serves ${review.hostname} directly through its verified domain mapping and DNS-only record.`
+      : step === 'resume-worker' ? `Confirm that the original Worker serves ${review.hostname} again and finish the rollback.`
+      : step === 'forget-direct' ? `Finish retiring the transferred DNS record for ${review.hostname}. Review the remaining Google domain mapping and its origin records with the infrastructure plan.`
+      : step === 'withdraw' ? `Withdraw the Cloudflare Worker route for ${review.hostname} after checking the public DNS, the Google certificate and the application directly. Its DNS record stays in service.`
+      : step === 'release' ? `Stop forwarding ${review.hostname}, step 2 of 2. Removes the Cloudflare Worker ${review.edge.scriptName} and the route that send its visitors to ${review.targetEnvironment}, then forgets the address here. Its DNS record is already gone, so visitors see no further change.`
       : step === 'detach' ? `Release the exact ${review.sourceProvider} attachment ${review.attachmentId} for ${review.hostname}. The verified Worker and proxied DNS continue serving ${review.targetEnvironment}.`
       : step === 'cancel' ? `Cancel the ownership transfer for ${review.hostname}. ${review.sourceEnvironment} keeps the attachment, Worker and DNS. The Worker continues forwarding to ${review.targetEnvironment}.`
       : step === 'claim' ? `Transfer the existing Worker route and DNS ownership for ${review.hostname} to ${review.targetEnvironment}. The source workloads stay paused.`
@@ -288,7 +305,7 @@ async function observeReleaseEdge(edge: HandoffReview['edge']) {
 
 async function inspectRelease(ctx: CommandContext, params: Params) {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  const saved = handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain);
+  const saved = handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain ?? target?.platformBindings.directDomain);
   if (!target || !saved.success || saved.data.projectId !== params.project.id || saved.data.targetId !== target.id
     || saved.data.targetEnvironment !== target.name || saved.data.edge.hostname !== saved.data.hostname) {
     return stop('The saved record of this forwarded address cannot be read or belongs to another environment. Nothing was removed.');
@@ -296,11 +313,12 @@ async function inspectRelease(ctx: CommandContext, params: Params) {
   const review = saved.data;
   const environmentSpec = params.spec.environments[target.name];
   if (!environmentSpec) return stop(`Keep ${target.name} in the project spec until ${review.hostname} is no longer forwarded.`);
+  if (forwardedDirectRoute(environmentSpec, target)) return stop('This hostname is being moved to direct Cloud Run HTTPS. Its serving DNS record must be kept.');
   if (environmentSpec.edgeDomain) return stop('edgeDomain is declared on this environment again, so forwarding stays. Run hv_plan again.');
   let dns: ReturnType<typeof edgeDomainDnsHoldings> = 'missing';
   try { dns = edgeDomainDnsHoldings(target); } catch { /* an unreadable DNS record is treated like a missing one */ }
   if (dns === 'missing') return stop(`The saved record of the DNS entry for ${review.hostname} is missing or unreadable, so Hypervibe cannot tell whether that entry still exists. Nothing was removed.`);
-  return { review, target, environmentSpec, dns, ...await observeReleaseEdge(review.edge) };
+  return { review, target, environmentSpec, dns, ...(target.platformBindings.directDomain ? {} : await observeReleaseEdge(review.edge)) };
 }
 
 const releaseDnsFits = (review: HandoffReview, actions: PlanAction[]) => actions.every(action => {
@@ -323,28 +341,33 @@ function saveStep(ctx: CommandContext, params: Params, target: Environment, revi
 
 async function planRelease(ctx: CommandContext, params: Params): Promise<SavedDnsPlan | { blocked: string[] }> {
   const { review, target, environmentSpec, dns } = await inspectRelease(ctx, params);
-  if (dns === 'empty') return saveStep(ctx, params, target, review, actionFor(review, 'release'), false);
+  if (dns === 'empty') return saveStep(ctx, params, target, review, actionFor(review, target.platformBindings.directDomain ? 'forget-direct' : 'release'), false);
   const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment: target, environmentSpec,
     owner: 'edge-domain', domain: review.hostname, records: [], remove: true });
   if (prepared.blocked?.length) return { blocked: prepared.blocked };
   if (prepared.ready || !releaseDnsFits(review, prepared.actions)) return blocked(`The DNS plan does not remove exactly the one record Hypervibe manages for ${review.hostname}. Nothing was removed.`);
   for (const action of prepared.actions) {
-    if (action.type === 'destroy') action.reason = `Stop forwarding ${review.hostname}, step 1 of 2. Removes the DNS record Hypervibe manages for it. The address stops working for visitors until you point it somewhere else. The Cloudflare Worker and route that forward it to ${review.targetEnvironment} are removed in the next step.`;
+    if (action.type === 'destroy' && target.platformBindings.directDomain) action.reason = `Remove the transferred DNS record for ${review.hostname}. The hostname will stop resolving to Google. The mapping and origin records can be retired separately.`;
+    else if (action.type === 'destroy') action.reason = `Stop forwarding ${review.hostname}, step 1 of 2. Removes the DNS record Hypervibe manages for it. The address stops working for visitors until you point it somewhere else. The Cloudflare Worker and route that forward it to ${review.targetEnvironment} are removed in the next step.`;
   }
   return persistDnsPlanRun(ctx, { project: params.project, environment: target, environmentName: target.name,
     specRevision: params.specRevision, prepared, source: { kind: 'domain-handoff', stage: 'release', review } });
 }
 
-async function runRelease(ctx: CommandContext, params: Params, review: HandoffReview) {
+async function runRelease(ctx: CommandContext, params: Params, review: HandoffReview, direct = false) {
   const observed = await inspectRelease(ctx, params);
   if (!isDeepStrictEqual(review, observed.review)) return stop('The record of this forwarded address changed since review. Run hv_plan again.');
   if (observed.dns !== 'empty') return stop(`The DNS record for ${review.hostname} must be removed first. Run hv_plan again.`);
   const unconfirmed = `Cloudflare did not confirm that the Worker and route for ${review.hostname} are gone. The record is kept. Run hv_plan again to finish.`;
   // Also runs when the route is already gone, so a Worker left behind by an interrupted earlier try is removed.
-  const receipt = await observed.adapter.removeMaintenanceEdge(review.edge);
-  if (!receipt.success) return stop(unconfirmed);
-  const after = await observed.adapter.observeMaintenanceEdge(review.hostname).catch(() => undefined);
-  if (after?.state !== 'inactive') return stop(unconfirmed);
+  if (direct !== Boolean(observed.target.platformBindings.directDomain)) return stop('The serving route changed since review.');
+  if (!direct) {
+    if (!('adapter' in observed)) return stop(unconfirmed);
+    const receipt = await observed.adapter.removeMaintenanceEdge(review.edge);
+    if (!receipt.success) return stop(unconfirmed);
+    const after = await observed.adapter.observeMaintenanceEdge(review.hostname).catch(() => undefined);
+    if (after?.state !== 'inactive') return stop(unconfirmed);
+  }
   const { target } = observed;
   const source = ctx.repos.environments.findById(review.sourceId);
   const marker = source?.platformBindings.edgeDomainReleased as { hostname?: string; targetId?: string } | undefined;
@@ -352,23 +375,65 @@ async function runRelease(ctx: CommandContext, params: Params, review: HandoffRe
   const donor = source && source.projectId === target.projectId && marker?.targetId === target.id && marker.hostname === review.hostname
     && source.platformBindings.dnsEngine === undefined ? source : undefined;
   getDb().transaction(() => {
-    if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, edgeDomain: undefined, 'dnsEngine_edge-domain': undefined })
+    if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, edgeDomain: undefined, directDomain: undefined, 'dnsEngine_edge-domain': undefined })
       || donor && !ctx.repos.environments.replacePlatformBindingsIfUnchanged(donor, { ...donor.platformBindings, edgeDomainReleased: undefined })) {
       stop('An environment changed while saving. The record is kept. Run hv_plan again to finish.');
     }
   })();
   ctx.repos.environments.syncRepoBindingsForId(target.id);
   if (donor) ctx.repos.environments.syncRepoBindingsForId(donor.id);
+  if (direct) return { success: true, message: 'The transferred DNS record is gone. Review the infrastructure plan to retire the Google mapping and origin records.' };
   return { success: true, message: `${review.hostname} is no longer forwarded to ${target.name}. Its Worker, route and DNS record are gone. Point the address somewhere else when you are ready.` };
 }
 
 function releasing(ctx: CommandContext, params: Params) {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  return Boolean(target?.platformBindings.edgeDomain) && !params.spec.environments[params.environmentName]?.edgeDomain;
+  return Boolean(target?.platformBindings.edgeDomain ?? target?.platformBindings.directDomain) && !params.spec.environments[params.environmentName]?.edgeDomain;
 }
 
 export async function planDomainHandoff(ctx: CommandContext, params: Params): Promise<SavedDnsPlan | { blocked: string[] }> {
   try {
+    const owner = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+    if (owner?.platformBindings.directDomainSwitch && params.spec.environments[params.environmentName]?.edgeDomain) {
+      const restored = await inspectWorkerRestore(ctx, params, owner);
+      if (restored.forwarding && !restored.dns.pending) {
+        await confirmWorkerRestore(params, owner, restored.review, restored.dns.traffic.modifiedAt);
+        return saveStep(ctx, params, owner, restored.review, actionFor(restored.review, 'resume-worker'), false);
+      }
+      const handoff = { stage: 'restore-worker' as const, review: restored.review, googleHost: restored.googleHost };
+      const { zone } = restored.review;
+      const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment: owner, owner: 'edge-domain', domain: restored.review.hostname,
+        handoff, environmentSpec: { ...params.spec.environments[params.environmentName]!, domain: restored.review.hostname, domainProxy: true, dns: {
+          provider: 'cloudflare', zone: { id: zone.zoneId, name: zone.zoneName, accountId: zone.scope.accountId }, policy: { proxy: 'on' } } },
+        records: [{ key: restored.dns.traffic.key, name: restored.review.hostname, type: 'CNAME', values: [new URL(restored.review.edge.origin).hostname], ttl: 1, proxied: true }] });
+      if (prepared.blocked) return { blocked: prepared.blocked };
+      if (prepared.ready || !dnsStepFits(restored.review, restored.dns, 'restore-worker', prepared.actions)) return stop('Restoring the Worker must update only its original DNS record.');
+      for (const action of prepared.actions) if (action.type === 'update') action.reason = 'Restore the original proxied CNAME and forward this hostname through the verified Worker again.';
+      return persistDnsPlanRun(ctx, { ...params, environment: owner, prepared, source: { kind: 'domain-handoff', ...handoff } });
+    }
+    const direct = forwardedDirectRoute(params.spec.environments[params.environmentName], owner);
+    if (direct) {
+      if ('blocked' in direct) return blocked(direct.blocked);
+      const review = direct.review;
+      const observed = await inspectDirectHandoff(ctx, params, review);
+      if (observed.switched && !observed.dns.pending) {
+        await verifyPublicDirectRoute(observed);
+        if (owner?.platformBindings.directDomain) return saveStep(ctx, params, observed.target, review, actionFor(review, 'verify-direct'), false);
+        await observeReleaseEdge(review.edge);
+        return saveStep(ctx, params, observed.target, review, actionFor(review, 'withdraw'), false);
+      }
+      if (!observed.switched) await verifyWorker(review.edge);
+      const dnsStep = { stage: 'direct' as const, googleHost: observed.direct.host };
+      const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment: observed.target,
+        environmentSpec: { ...params.spec.environments[params.environmentName]!, dns: { ...direct.route.dns!, ttl: undefined, policy: { ...direct.route.dns!.policy, proxy: 'off' } } },
+        owner: 'edge-domain', domain: review.hostname, handoff: { review, ...dnsStep },
+        records: [{ key: observed.dns.traffic.key, name: review.hostname, type: 'CNAME', values: [dnsStep.googleHost], ttl: 1, proxied: false }] });
+      if (prepared.blocked) return { blocked: prepared.blocked };
+      if (prepared.ready || !dnsStepFits(review, observed.dns, 'direct', prepared.actions)) return stop('The DNS plan did not update the one recorded CNAME in place. The current route is kept.');
+      for (const action of prepared.actions) if (action.type === 'update') action.reason = `Point the same DNS record for ${review.hostname} to ${dnsStep.googleHost} and turn off the Cloudflare proxy. Google’s certificate and direct health check passed. Keep the Worker route until public DNS and HTTPS verify.`;
+      return persistDnsPlanRun(ctx, { ...params, environment: observed.target, prepared, source: { kind: 'domain-handoff', stage: 'direct', review,
+        googleHost: dnsStep.googleHost, mapping: observed.mapping.sourceFingerprint } });
+    }
     if (releasing(ctx, params)) return await planRelease(ctx, params);
     const observed = await inspect(ctx, params);
     const { review, target } = observed;
@@ -418,6 +483,25 @@ export async function verifyHandoffDnsSource(ctx: CommandContext, params: Omit<P
   source: Record<string, unknown>, actions: PlanAction[], descriptor: DnsPlanDescriptor) {
   const reviewed = handoffReviewSchema.parse(source.review);
   if (reviewed.sourceId !== descriptor.state.environmentId) return stop('The saved DNS plan has a different handoff source.');
+  if (source.stage === 'direct') {
+    const observed = await inspectDirectHandoff(ctx, { ...params, environmentName: reviewed.targetEnvironment }, reviewed);
+    if (observed.mapping.sourceFingerprint !== source.mapping || source.googleHost !== observed.direct.host || !dnsStepFits(reviewed, observed.dns, 'direct', actions)
+      || !verifyHandoffDnsPayload(ctx, descriptor, reviewed, { stage: 'direct', googleHost: observed.direct.host })) return stop('The Google endpoint or saved CNAME plan changed after review.');
+    if (!observed.switched) await verifyWorker(reviewed.edge);
+    const receipt = { hostname: reviewed.hostname, googleHost: observed.direct.host };
+    const old = observed.target.platformBindings.directDomainSwitch;
+    if (old && !isDeepStrictEqual(old, receipt)) return stop('The saved rollback endpoint changed. Preserve the original Worker.');
+    if (!old && !ctx.repos.environments.replacePlatformBindingsIfUnchanged(observed.target, { ...observed.target.platformBindings, directDomainSwitch: receipt })) return stop('The forwarding owner changed since review.');
+    return;
+  }
+  if (source.stage === 'restore-worker') {
+    const target = ctx.repos.environments.findById(reviewed.targetId);
+    if (!target) return stop('The retained forwarding owner is missing.');
+    const observed = await inspectWorkerRestore(ctx, { ...params, environmentName: reviewed.targetEnvironment }, target);
+    if (!isDeepStrictEqual(reviewed, observed.review) || source.googleHost !== observed.googleHost || !dnsStepFits(reviewed, observed.dns, 'restore-worker', actions)
+      || !verifyHandoffDnsPayload(ctx, descriptor, reviewed, { stage: 'restore-worker', googleHost: observed.googleHost })) return stop('The saved Worker rollback changed after review.');
+    return;
+  }
   if (source.stage === 'release') {
     const current = await inspectRelease(ctx, { ...params, environmentName: reviewed.targetEnvironment });
     if (!isDeepStrictEqual(current.review, reviewed) || current.dns !== 'records' || !releaseDnsFits(reviewed, actions)) {
@@ -434,8 +518,53 @@ export async function verifyHandoffDnsSource(ctx: CommandContext, params: Omit<P
   rememberTransfer(ctx, observed.source, observed.target, reviewed);
 }
 
+async function inspectWorkerRestore(ctx: CommandContext, params: Params, target: Environment) {
+  const review = handoffReviewSchema.parse(target.platformBindings.edgeDomain);
+  const desired = params.spec.environments[target.name]?.edgeDomain;
+  const saved = target.platformBindings.directDomainSwitch as { hostname?: string; googleHost?: string };
+  if (!desired || target.id !== review.targetId || target.projectId !== params.project.id || saved?.hostname !== review.hostname
+    || !saved.googleHost || desired.hostname !== review.hostname || desired.service !== review.targetService || desired.fromEnvironment !== review.sourceEnvironment) return stop('Restore the exact original Worker, service and hostname.');
+  const identity = await observeEngineDomainIdentity(params.project, target, params.spec.environments[target.name]!, review.hostname, review.targetService);
+  if ('unknown' in identity || !identity.latestRevisionReady || identity.target.origin !== review.edge.origin || identity.target.targetFingerprint !== review.edge.targetFingerprint
+    || (await observeEngineTargetHealth(identity, params.spec.environments[target.name]!.services[review.targetService]!.healthCheckPath ?? '/')).state !== 'ready') return stop('The original Worker destination is unhealthy or has changed.');
+  const { adapter } = await observeReleaseEdge(review.edge);
+  if (!await adapter.verifyTrafficScript?.(review.edge)) return stop('The original forwarding script and route could not be verified. Keep the current DNS.');
+  const dns = await observeEdgeDomainDns(ctx, params.project, target, review.hostname, true, undefined, 'direct');
+  const forwarding = dns.traffic.proxied === true && dns.traffic.value === new URL(review.edge.origin).hostname;
+  if (!isDeepStrictEqual(dns.zone, review.zone) || dns.connectionId !== review.dnsConnectionId || dns.traffic.id !== review.recordId
+    || dns.traffic.address !== review.recordAddress || dns.verification.length || !forwarding && (dns.traffic.proxied !== false || dns.traffic.value !== saved.googleHost)) return stop('The retained traffic record differs from both reviewed destinations.');
+  return { review, dns, forwarding, googleHost: saved.googleHost };
+}
+
+async function confirmWorkerRestore(params: Params, target: Environment, review: HandoffReview, modifiedAt?: string) {
+  await verifyRoute(params, target, review.edge);
+  const changed = Date.parse(modifiedAt ?? '');
+  if (!Number.isFinite(changed) || Date.now() - changed < 300_000) return stop('Keep the Google mapping until the restored Worker has served for one DNS TTL (five minutes).');
+}
+
 async function runStep(ctx: CommandContext, params: Params, step: HandoffStep, review: HandoffReview) {
-  if (step === 'release') return runRelease(ctx, params, review);
+  if (step === 'resume-worker') {
+    const target = ctx.repos.environments.findById(review.targetId);
+    if (!target) return stop('The retained forwarding owner is missing.');
+    const observed = await inspectWorkerRestore(ctx, params, target);
+    if (!observed.forwarding || observed.dns.pending || !isDeepStrictEqual(review, observed.review)) return stop('The original proxied CNAME must be restored first.');
+    await confirmWorkerRestore(params, target, review, observed.dns.traffic.modifiedAt);
+    if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, directDomainSwitch: undefined })) return stop('The forwarding owner changed since review.');
+    return { success: true, message: 'The verified Worker is serving again. Its previous Google mapping can now be retired.' };
+  }
+  if (step === 'withdraw') {
+    const observed = await inspectDirectHandoff(ctx, params, review);
+    await verifyPublicDirectRoute(observed);
+    const { adapter } = await observeReleaseEdge(review.edge);
+    if (!adapter.withdrawTrafficRoute) return stop('The current Cloudflare connection cannot withdraw the exact recorded route.');
+    const receipt = await adapter.withdrawTrafficRoute(review.edge);
+    if (!receipt.success || (await adapter.observeMaintenanceEdge(review.hostname)).state !== 'inactive') return stop('Cloudflare has not confirmed removal of the reviewed Worker route. Keep the receipt and plan again.');
+    const { target } = observed;
+    if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, edgeDomain: undefined, directDomainSwitch: undefined, directDomain: review })) return stop('The hostname owner changed. Preserve the recorded route and plan again.');
+    ctx.repos.environments.syncRepoBindingsForId(target.id);
+    return { success: true, message: `${review.hostname} serves HTTPS directly from Google. Its DNS record remains managed.` };
+  }
+  if (step === 'release' || step === 'forget-direct') return runRelease(ctx, params, review, step === 'forget-direct');
   const observed = await inspect(ctx, params);
   if (!isDeepStrictEqual(review, observed.review)) return stop('The reviewed hostname, route or native ownership changed. Run hv_plan again.');
   if (observed.status === 'cancelling') {

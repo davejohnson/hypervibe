@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { cloudDomainProblem } from './cloud-domain.js';
 import { applyAzureDomain, azureDomainBindings, planAzureDomain, type AzureDomainBinding, type AzureDomainReview } from './azure-domain.js';
@@ -269,14 +270,21 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   return problems;
 }
 
-export function resolveAzureConnection(project: Project): { connection: AzureEngineCredentials } | { blocked: string } {
+async function azureSetupBlock(check: Promise<boolean>, setupMessage: string): Promise<string | undefined> {
+  try { return await check ? undefined : setupMessage; }
+  catch (error) { return RejectedCloudCredential.reason(error, setupMessage); }
+}
+
+export function resolveAzureConnection(project: Project): { connection: AzureEngineCredentials; onCredentialRejected: () => boolean; tokens: AzureTokens } | { blocked: string } {
   const scope = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
-  const stored = new ConnectionRepository().findBestVerifiedMatch('azure', scope);
+  const connections = new ConnectionRepository();
+  const stored = connections.findBestVerifiedMatch('azure', scope);
   if (!stored) return { blocked: 'This project has no Azure access yet. Run hv_connections provider="azure" action="connect" (one sign-in).' };
   const parsed = AzureEngineCredentialsSchema.safeParse(getSecretStore().decryptObject(stored.credentialsEncrypted));
   if (!parsed.success) return { blocked: 'The Azure connection is not Hypervibe\'s deploy access. Run hv_connections provider="azure" action="connect" again.' };
   if (Date.parse(parsed.data.clientSecretExpiresAt) <= Date.now()) return { blocked: 'Hypervibe\'s Azure client secret has expired. Run hv_connections provider="azure" action="connect" again (one sign-in).' };
-  return { connection: parsed.data };
+  const onCredentialRejected = connections.onCredentialRejected(stored);
+  return { connection: parsed.data, onCredentialRejected, tokens: new AzureTokens(parsed.data, fetch, onCredentialRejected) };
 }
 
 export interface AzureEngineContext {
@@ -348,7 +356,7 @@ export async function resolveAzureEngineContext(ctx: CommandContext, project: Pr
     ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
   const layout = azureEngineLayout(project, environmentName, environment.id, access.connection, azureLegacyNames(environment));
   return {
-    project, environmentName, connection: access.connection, auth: withProjectState(azureEngineAuthentication(access.connection), environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'azure', tenant: access.connection.tenantId, subscription: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup }, project.name, recordProjectStateLineage(ctx, environment.id)), tokens: new AzureTokens(access.connection),
+    project, environmentName, connection: access.connection, auth: withProjectState(azureEngineAuthentication(access.connection), environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'azure', tenant: access.connection.tenantId, subscription: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup }, project.name, recordProjectStateLineage(ctx, environment.id)), tokens: access.tokens,
     environment, ...layout,
   };
 }
@@ -758,12 +766,15 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  if (monitorsEnvironment(environmentSpec) && !(await azureMonitoringSetupReady(context.connection).catch(() => false))) {
-    return { blocked: ['Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.'] };
+  if (monitorsEnvironment(environmentSpec)) {
+    const reason = await azureSetupBlock(azureMonitoringSetupReady(context.connection, fetch, context.tokens),
+      'Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.');
+    if (reason) return { blocked: [reason] };
   }
   if (engineCiIntent(spec, environmentName) || needsCollector) {
-    const ready = await azureCiSetupReady(context.connection, fetch, needsCollector).catch(() => false);
-    if (!ready) return { blocked: ['Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.'] };
+    const reason = await azureSetupBlock(azureCiSetupReady(context.connection, fetch, needsCollector, context.tokens),
+      'Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.');
+    if (reason) return { blocked: [reason] };
   }
 
   const aliasReview = databaseAliasImportReview(context.environment, environmentSpec, { subscriptionId: context.connection.subscriptionId });

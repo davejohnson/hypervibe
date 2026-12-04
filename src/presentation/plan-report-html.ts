@@ -205,7 +205,8 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
       const many = group.length + ' ' + manyOf(action.kind);
       // The line says what the actions' own titles say, so the list and the details agree.
       const title = describePlanAction(action, lightTone, report).title;
-      const label = /^Bring .* under Hypervibe management$/.test(title) ? `Bring ${many} under Hypervibe management`
+      const label = /^Bring .* under Hypervibe management(?: and update its settings)?$/.test(title)
+        ? `Bring ${many} under Hypervibe management` + (title.endsWith(' and update its settings') ? ' and update their settings' : '')
         : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
       lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a>${where}<p>${escape(names)}${shared ? '. ' + planText(report, shared) : ''}</p></li>`);
       continue;

@@ -99,6 +99,7 @@ export interface CommandRegistrar {
 // hv_secrets is write-capable because collect/rotate change secrets; inventory
 // and ages remain read-only operations within that mixed command.
 const READ_ONLY_COMMANDS = new Set([
+  'hv_review_wait',
   'hv_status',
   'hv_inspect',
   'hv_logs',
@@ -164,7 +165,8 @@ export class CommandRegistry implements CommandRegistrar {
       // Anything not proven read-only is classified as write so future
       // interfaces cannot accidentally grant mutation through a loose policy.
       access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
-      execute: context
+      // Waiting only reads the local review. The usual command wrapper can renew a GitHub sign-in.
+      execute: context && name !== 'hv_review_wait'
         ? wrapCommandHandler(input => withProductionCheckout(context, name, input, () => execute(input)))
         : execute,
     });

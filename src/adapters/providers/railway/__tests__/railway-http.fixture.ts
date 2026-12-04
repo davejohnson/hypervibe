@@ -24,9 +24,10 @@ type EnvironmentConfig = { buckets?: BucketConfig; services?: Record<string, { d
 const connection = (nodes: unknown[], more = false, cursor: string | null = null) => ({
   edges: nodes.map((node) => ({ node })), pageInfo: { hasNextPage: more, endCursor: cursor },
 });
-const limitedConnection = (nodes: unknown[], { first }: { first?: number }) => {
-  const count = first ?? nodes.length;
-  return connection(nodes.slice(0, count), nodes.length > count, nodes.length > count ? String(count) : null);
+const limitedConnection = (nodes: unknown[], { first, after }: { first?: number; after?: string }, pageSize?: number) => {
+  const start = after ? Number(after) : 0;
+  const end = start + Math.min(first ?? nodes.length, pageSize ?? nodes.length);
+  return connection(nodes.slice(start, end), nodes.length > end, nodes.length > end ? String(end) : null);
 };
 
 // Only the documented same-service examples needed by these contracts. This
@@ -47,6 +48,7 @@ export async function railwayHttpFixture(options: {
   dropBackupCreateResponse?: boolean; backupWorkflowId?: string | null;
   dropScheduleUpdateResponse?: boolean; ignoreScheduleUpdate?: boolean;
   dropVariableResponse?: boolean;
+  detachVolumesOnServiceDelete?: boolean;
   /** Redacted observed duplicate global Service rejection; not an instance-naming contract. */
   rejectDuplicateServiceNames?: boolean;
   instanceCreationWorkflowStatus?: 'Complete' | 'Running' | 'Error';
@@ -240,7 +242,10 @@ export async function railwayHttpFixture(options: {
       expect(projectExists).toBe(true);
       return {
         id: projectId, name: 'contract-project',
-        environments: (args: { first?: number }) => limitedConnection([...environments.values()].map((env) => ({ unmergedChangesCount: 0, ...env })), args),
+        environments: (args: { first?: number; after?: string }) => limitedConnection(
+          [...environments.values()].map(env => ({ unmergedChangesCount: 0, ...env })), args, args.first ? options.pageSize : undefined),
+        volumes: (args: { first?: number; after?: string }) => limitedConnection(
+          [...new Set([...volumes.values()].map(v => (v.volume as { id: string }).id))].map(id => ({ id })), args, options.pageSize),
         services: ({ first, after }: { first?: number; after?: string }) => {
           const nodes = [...services.values()].map(serviceNode);
           const start = after ? Number(after) : 0;
@@ -362,6 +367,11 @@ export async function railwayHttpFixture(options: {
     },
     serviceDelete: ({ id, environmentId }) => {
       services.get(id)!.instances.get(environmentId)!.deletedAt = '2026-09-12T00:00:00Z';
+      if (options.detachVolumesOnServiceDelete) {
+        for (const volume of volumes.values()) {
+          if (volume.serviceId === id && volume.environmentId === environmentId) volume.serviceId = null;
+        }
+      }
       return true;
     },
     serviceDomainCreate: ({ input }) => {

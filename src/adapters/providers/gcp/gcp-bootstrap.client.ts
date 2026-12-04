@@ -1,3 +1,4 @@
+import { observeWorkerAccess, type WorkerAccessTarget, type WorkerAccessPins } from './gcp-worker-access.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
 
 const CLOUD_RESOURCE_MANAGER_BASE = 'https://cloudresourcemanager.googleapis.com/v3';
@@ -52,6 +53,7 @@ export interface GcpProjectBillingInfo {
 }
 
 export interface GcpServiceAccount {
+  oauth2ClientId?: string;
   name: string;
   projectId: string;
   uniqueId: string;
@@ -85,7 +87,8 @@ export class GcpBootstrapApiError extends Error {
     readonly status: number | undefined,
     operation: string,
     /** Plain-language explanation of a recognized provider condition, when one applies. */
-    readonly explanation?: string
+    readonly explanation?: string,
+    readonly retryAfterMs?: number,
   ) {
     super(status === undefined
       ? `GCP ${operation} request failed.`
@@ -286,6 +289,20 @@ export class GcpBootstrapClient {
       : this.parseServiceAccount(payload, projectId, accountId);
   }
 
+  getWorkerAccess(target: WorkerAccessTarget, pins: WorkerAccessPins) {
+    return observeWorkerAccess(this, target, pins, this.sleep);
+  }
+
+  async getProjectIamPolicy(projectId: string): Promise<GcpIamPolicy> {
+    this.assertProjectId(projectId);
+    const payload = await this.requestJson(
+      `https://cloudresourcemanager.googleapis.com/v1/projects/${projectId}:getIamPolicy`,
+      { method: 'POST', body: JSON.stringify({ options: { requestedPolicyVersion: 3 } }) },
+      'project IAM policy lookup'
+    );
+    return this.parseIamPolicy(payload, 'lookup', 'project');
+  }
+
   async getServiceAccountIamPolicy(
     projectId: string,
     serviceAccountUniqueId: string
@@ -438,7 +455,10 @@ export class GcpBootstrapClient {
     if (!response.ok) {
       let body: unknown = null;
       try { body = await response.json(); } catch { /* non-JSON error body */ }
-      throw new GcpBootstrapApiError(response.status, operation, explainGcpBootstrapError(operation, body));
+      const hint = response.status === 429 ? response.headers.get('Retry-After')?.trim() : undefined;
+      const delay = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : undefined;
+      throw new GcpBootstrapApiError(response.status, operation, explainGcpBootstrapError(operation, body),
+        delay !== undefined && !Number.isNaN(delay) ? Math.max(0, delay) : undefined);
     }
     if (response.status === 204) return undefined;
     try {
@@ -529,6 +549,7 @@ export class GcpBootstrapClient {
       projectId: expectedProjectId,
       uniqueId,
       email,
+      ...(typeof record.oauth2ClientId === 'string' && { oauth2ClientId: record.oauth2ClientId }),
       ...(typeof record.displayName === 'string' ? { displayName: record.displayName } : {}),
       ...(typeof record.description === 'string' ? { description: record.description } : {}),
       ...(typeof record.disabled === 'boolean' ? { disabled: record.disabled } : {}),

@@ -1,11 +1,14 @@
+import { withProductionCheckout } from './production-checkout.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
+import { hostRestoreAction, hostRestoreOperation, hostRestoreJob, rehearsalOutcome, type HostRestoreReview } from './gcp-host-restore-rehearsal.js';
 import { acquireMigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
+import { googleDirectTarget } from './google-direct-origin.js';
 import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval, withDomainReadiness } from './cloud-domain.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
@@ -57,7 +60,7 @@ import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
-import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
@@ -186,6 +189,7 @@ export interface MigrationCopyEvidence {
 }
 
 export interface EngineBinding {
+  hostRestoreReview?: HostRestoreReview;
   databaseHost?: HostReceipt;
   kind?: 'opentofu';
   /**
@@ -300,7 +304,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
     throw new HvError('VALIDATION', 'The saved Cloud Run connection does not identify the selected Google project. Verify its deployment identity before continuing.');
   }
   const adapter = new CloudRunAdapter();
-  await adapter.connect(credentials);
+  await adapter.connect(credentials, connections.onCredentialRejected(connection));
   return adapter;
 }
 
@@ -393,7 +397,7 @@ export async function resolveEngineContext(
   };
 }
 
-function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
+export function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
   const binding = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services?.[serviceName];
   const bound = binding?.serviceId ?? binding?.jobName ?? binding?.workerPoolName;
   return bound ?? resourceName(serviceName, { maxLength: 49, scope: [context.gcpProjectId, environmentName] });
@@ -1275,6 +1279,26 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const removingHost = Boolean(options.teardown || !databaseSpec);
   const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost, secretScope);
   if (host && 'blocked' in host) return { blocked: [host.blocked!] };
+  if (host && 'rehearsal' in host && host.rehearsal) {
+    const review = host.rehearsal;
+    if (isDeepStrictEqual(review, engineBinding.hostRestoreReview)) {
+      return { blocked: ['The source passed its disposable restore rehearsal. Moving this bound environment onto the selected host still requires a separately supported copy, permission verification and workload cutover. The source continues serving the application.'] };
+    }
+    const reason = `Read a snapshot of ${project.name}'s ${environmentName} data on PostgreSQL ${review.source.major} and restore it into disposable PostgreSQL ${review.host.major} inside a temporary Cloud Run job in ${context.gcpProjectId}. Check the schema restore, table checksums and source grants before considering a move to ${databaseSpec!.hostEnvironment}. All restore writes stay in the job. Its scratch data disappears when it ends, including after a failed test. The job connects only to the source, and the application keeps its current database. Google may bill for this temporary compute. The job accepts sources up to 256 MiB. It uses 2 CPUs and 4 GiB for up to 30 minutes and can increase read load on the source.`;
+    return recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
+      actions: [{ id: hostRestoreAction, type: 'create', verified: true, requiresConfirm: true, billable: true, resource: { kind: 'database', name: 'restore-rehearsal', provider: 'gcp' },
+        reason, metadata: { operation: hostRestoreOperation, gcpProjectId: context.gcpProjectId } }], warnings: [],
+      engine: { planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region, hostRestoreRehearsal: review },
+    });
+  }
+  const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>) => {
+    const save = () => recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName,
+      specRevision: params.specRevision, actions, warnings, ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
+      engine: { ...engine, ...(host && { databaseHost: host.receipt }) } });
+    // Use the same host that this plan locks, including a recorded host during removal.
+    // Independent stages such as DNS save their own plans without the host lock.
+    return host ? withProductionCheckout(ctx, 'hv_plan', { project: project.id, env: environmentName }, save, [host.receipt.identity.name]) : save();
+  };
   if (host) {
     if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
       return { blocked: ['The consumer already owns a Cloud SQL database, or its state could not be verified. Choose a fresh environment to use the existing host.'] };
@@ -1289,14 +1313,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (step || forget) {
       const action = step ?? forget!;
       action.metadata = { ...action.metadata, gcpProjectId: context.gcpProjectId };
-      return recordEnginePlan({
-        projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
-        lockEnvironmentIds: [host.receipt.identity.id], actions: [action], warnings: ['Run hv_plan again after this step to continue the database attachment or removal.'],
-        engine: {
-          planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-          ...(options.teardown && { teardown: true }), databaseHost: host.receipt,
-          ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
-        }
+      return recordPlan([action], ['Run hv_plan again after this step to continue the database attachment or removal.'], {
+        planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+        ...(options.teardown && { teardown: true }),
+        ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
       });
     }
   }
@@ -1473,7 +1493,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const serviceName = serviceResourceName(context, environmentName, service);
     const owner = ownerFor(domain);
     domainClaims[domain] = { zone: dnsZoneIdentity(dns), connectionScope: dns.connectionScope, owner };
-    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name, dns);
+    const replacing = forwardedDirectRoute(environmentSpec, context.environment);
+    if (replacing && 'blocked' in replacing) return { blocked: [replacing.blocked!] };
+    if (replacing?.review?.hostname === domain && (domain.length > 64 || !['asia-east1','asia-northeast1','asia-southeast1','europe-north1','europe-west1',
+      'europe-west4','us-central1','us-east1','us-east4','us-west1'].includes(context.region))) return { blocked: ['This hostname or region is outside the Cloud Run domain-mapping limits. The forwarding Worker stays in service.'] };
+    const forwardedHostname = replacing?.review?.hostname === domain;
+    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name, forwardedHostname ? undefined : dns);
     if (actions.blocked) return { blocked: [actions.blocked] };
     domainPlans.set(domain, actions);
     const readiness: DomainReadiness = { name: domain, status: 'pending' };
@@ -1491,6 +1516,15 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       }
       proofOwners.set(actions.verificationDomain, domain);
     }
+    if (replacing && 'review' in replacing && replacing.review?.hostname === domain && actions.ownershipPresent && actions.mappingPresent) {
+      // The normal DNS planner may create an unclaimed A/AAAA RRset while an adopted CNAME still serves the apex.
+      // A replacement must instead verify direct TLS and switch the exact transferred DNS record in its own plan.
+      const direct = actions.mapping && googleDirectTarget(actions.mapping, replacing.review.zone.zoneName);
+      if (!direct) return { blocked: ['Google has not supplied a supported direct route for this hostname. Keep its forwarding Worker.'] };
+      actions.dnsRecords = direct.records;
+      actions.after = [];
+      actions.serving = Boolean(context.environment.platformBindings.directDomain) && actions.serving;
+    }
     if (!actions.ownershipPresent || actions.mappingPresent) {
       const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: routeEnvironment(environmentSpec!, domain),
         owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'],
@@ -1500,7 +1534,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
         specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
           gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
-          sourceFingerprint: actions.sourceFingerprint, ...(actions.retainedAlias && { retainedAlias: actions.retainedAlias }), remove: false } }), customDomains, primary);
+          sourceFingerprint: actions.sourceFingerprint,
+          ...(actions.retainedAlias && { retainedAlias: actions.retainedAlias }),
+          ...(replacing && 'review' in replacing && replacing.review?.hostname === domain && { forwarded: replacing.review.recordId }), remove: false } }), customDomains, primary);
       if (actions.serving) readiness.status = 'serving';
     }
   }
@@ -1911,24 +1947,21 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const observedGenerations = await serviceGenerations(token, context, environmentName);
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };
-  return withDomainReadiness(recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
-    ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
-    engine: {
-      ...(host && { databaseHost: host.receipt }),
-      planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-      ...(options.teardown ? { teardown: true } : {}),
-      ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
-      ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
-      ...(scopeWorkloads ? { scopeWorkloads } : {}),
-      ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
-      ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
-      ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
-      observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
-      ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
-      ...(imageRepository ? { imageRepository } : {}),
-      ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
-      domainClaims, cancelledDomainProofs,
-    } }), customDomains, primary);
+  return withDomainReadiness(await recordPlan(actions, warnings, {
+    planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+    ...(options.teardown ? { teardown: true } : {}),
+    ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
+    ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
+    ...(scopeWorkloads ? { scopeWorkloads } : {}),
+    ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
+    ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
+    ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
+    observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
+    ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
+    ...(imageRepository ? { imageRepository } : {}),
+    ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
+    domainClaims, cancelledDomainProofs,
+  }), customDomains, primary);
 }
 
 /** Plan action that changes a workload's identity or secret references. */
@@ -1988,6 +2021,10 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
     ...(route?.service && { serviceName: serviceResourceName(context, source.environmentName, route.service) }) };
   if (!source.remove && (!route?.service || source.serviceName !== domainContext.serviceName)) return fail('The custom-domain service changed after review.');
+  const replacement = forwardedDirectRoute(environmentSpec, context.environment);
+  const forwarded = replacement && 'review' in replacement && replacement.review?.hostname === source.domain ? replacement.review.recordId : undefined;
+  if (replacement && 'blocked' in replacement) return fail(replacement.blocked!);
+  if (!source.remove && source.forwarded !== forwarded) return fail('The serving DNS ownership changed after review. Run hv_plan again.');
   const observed = await observeDomainMapping(domainContext, source.domain);
   if (observed.state === 'unknown') return fail(observed.reason);
   const fingerprint = observed.state === 'present' ? observed.sourceFingerprint : 'absent';
@@ -2098,7 +2135,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
+    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2135,6 +2172,48 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
   const host = await resolveDatabaseHost(ctx, params.project, params.spec, context, removingHost);
   if (host && 'blocked' in host) return { kind: 'blocked', reason: host.blocked! };
+  if (host?.rehearsal || reviewed.hostRestoreRehearsal) {
+    const job = reviewed.hostRestoreRehearsal;
+    const [step] = document.actions;
+    if (!job || !host?.rehearsal || !isDeepStrictEqual(job, host.rehearsal) || document.actions.length !== 1
+      || document.lockEnvironmentIds?.length || step?.id !== hostRestoreAction || step.type !== 'create' || !step.requiresConfirm
+      || step.metadata?.operation !== hostRestoreOperation || step.metadata?.gcpProjectId !== context.gcpProjectId) {
+      return { kind: 'blocked', reason: 'The source, host or restore rehearsal changed. Review a new plan.' };
+    }
+    const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
+      handler: async () => {
+        if (!params.confirmActions.includes(hostRestoreAction)) return { success: false, status: 'blocked', message: 'Confirm the temporary restore rehearsal before running it.' };
+        const current = ctx.repos.environments.findById(context.environment.id);
+        const changed = { success: false, status: 'blocked' as const, message: 'The database binding or rehearsal changed. Review a new plan.' };
+        if (!current || !isDeepStrictEqual(current.platformBindings, context.environment.platformBindings)) return changed;
+        const now = await resolveDatabaseHost(ctx, params.project, params.spec, { ...context, environment: current }, false);
+        if (!isDeepStrictEqual(now?.rehearsal, job)) return changed;
+        const binding = current.platformBindings.engine as EngineBinding;
+        if (isDeepStrictEqual(binding.hostRestoreReview, job)) return { success: true, message: 'The completed restore rehearsal is recorded.' };
+        const lease = acquireMigrationTargetLease(params.project.id, 'host-restore:' + current.id);
+        if (!lease) return { success: false, status: 'pending', message: 'Another restore rehearsal is running for this environment.' };
+        try {
+          const { recoverTerminalTransferResources, runTransferJob } = await import('./migration-transfer-gcp.js');
+          const transfer = { token: () => context.adapter.engineAccessToken(), gcpProjectId: context.gcpProjectId, region: context.region,
+            runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, environmentLabel: labelValue(current.id), recordTransferResources: lease.record };
+          const earlier = lease.pending();
+          const waiting = { success: false, status: 'pending' as const, message: 'The previous restore job or its cleanup is still unverified. Run the reviewed rehearsal again to continue.' };
+          if (earlier) {
+            if (!await recoverTerminalTransferResources(transfer, earlier)) return waiting;
+            lease.record(null);
+          }
+          const response = await runTransferJob(transfer, hostRestoreJob(job));
+          if (lease.pending()) return waiting;
+          const outcome = rehearsalOutcome(response);
+          if (outcome.success) {
+            if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: { ...binding, hostRestoreReview: job } })) return changed;
+            ctx.repos.environments.syncRepoBindingsForId(current.id);
+          }
+          return outcome;
+        } finally { lease.close(); }
+      } });
+    return { kind: 'executed', envName: environmentName, result };
+  }
   if (!isDeepStrictEqual(host?.receipt, reviewed.databaseHost) || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], host ? [host.receipt.identity.id] : [])) {
     return { kind: 'blocked', reason: 'The owner or consumer of the reviewed database changed. Run hv_plan again.' };
   }
@@ -2165,7 +2244,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     const current = ctx.repos.environments.findById(context.environment.id);
     if (!current) return 'The database consumer no longer exists.';
     const seen = await resolveDatabaseHost(ctx, params.project, params.spec, { ...context, environment: current }, removingHost);
-    if (!seen || 'blocked' in seen || !isDeepStrictEqual(seen.receipt, host.receipt)) return 'The owner, consumer or database permissions changed during apply. Run hv_plan again.';
+    if (!seen || 'blocked' in seen || seen.rehearsal || !isDeepStrictEqual(seen.receipt, host.receipt)) return 'The owner, consumer or database permissions changed during apply. Run hv_plan again.';
     if (!removingHost && !await freshHostConsumer(context, sharedDatabaseTarget(context, params.project, token).cloud)) {
       return 'The consumer now owns a database or its native scope could not be verified. Run hv_plan again.';
     }

@@ -1,10 +1,11 @@
+import { AzureTokens, AZURE_SCOPES, type AzureTokenProvider } from './azure-ops.client.js';
 import { isDeepStrictEqual } from 'node:util';
 import { azureProjectStateNames } from './tofu/azure-state-names.js';
 import { OBSERVER_ARM_READER, OBSERVER_LOG_READER } from './tofu/azure-observer.config.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { azureCiRoleDefinitions } from './azure-ci-roles.js';
-import { azureDeployToken, inspectAzureCredential, type AzureEngineCredentials, type AzureProjectStateAccess } from './azure-engine.adapter.js';
+import { inspectAzureCredential, type AzureEngineCredentials, type AzureProjectStateAccess } from './azure-engine.adapter.js';
 import crypto from 'crypto';
 import os from 'os';
 import { azureProjectVaultName } from './tofu/azure-engine.config.js';
@@ -207,8 +208,8 @@ function sameCiRole(observed: unknown, expected: ReturnType<typeof azureCiRoleDe
   try { return !!value && normalized({ roleName: value.roleName, description: value.description, type: value.type, permissions: value.permissions, assignableScopes: value.assignableScopes }) === normalized(expected); } catch { return false; }
 }
 
-export async function azureMonitoringSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch): Promise<boolean> {
-  const token = await azureDeployToken(connection, fetchImpl);
+export async function azureMonitoringSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch, tokens: AzureTokenProvider = new AzureTokens(connection, fetchImpl)): Promise<boolean> {
+  const token = await tokens.get(AZURE_SCOPES.arm);
   for (const namespace of monitoringProviders) {
     const response = await rest(fetchImpl, token, 'GET', `${ARM}/subscriptions/${connection.subscriptionId}/providers/${namespace}?api-version=2021-04-01`);
     // A group-scoped deploy principal may lack subscription-wide read access. Owner setup recorded registration.
@@ -219,8 +220,8 @@ export async function azureMonitoringSetupReady(connection: AzureEngineCredentia
 }
 
 /** Read-only upgrade detection; a missing or unverifiable grant cannot authorize branch releases. */
-export async function azureCiSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch, runtimeObservation = false): Promise<boolean> {
-  const token = await azureDeployToken(connection, fetchImpl);
+export async function azureCiSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch, runtimeObservation = false, tokens: AzureTokenProvider = new AzureTokens(connection, fetchImpl)): Promise<boolean> {
+  const token = await tokens.get(AZURE_SCOPES.arm);
   const roles = Object.values(azureCiRoleDefinitions(connection.subscriptionId, connection.resourceGroup));
   for (const role of roles) {
     const response = await rest(fetchImpl, token, 'GET', `${ARM}${role.id}?api-version=2022-04-01`);
@@ -237,9 +238,9 @@ export async function azureCiSetupReady(connection: AzureEngineCredentials, fetc
   });
 }
 
-export async function azureBucketBackupAccessReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch): Promise<boolean> {
+export async function azureBucketBackupAccessReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch, tokens: AzureTokenProvider = new AzureTokens(connection, fetchImpl)): Promise<boolean> {
   const scope = groupScope(connection.subscriptionId, connection.resourceGroup);
-  const token = await azureDeployToken(connection, fetchImpl);
+  const token = await tokens.get(AZURE_SCOPES.arm);
   const assignment = roleAssignmentName(scope, connection.deployPrincipalId, AZURE_ROLES.roleBasedAccessControlAdministrator);
   const response = await rest(fetchImpl, token, 'GET', ARM + scope + '/providers/Microsoft.Authorization/roleAssignments/' + assignment + '?api-version=2022-04-01');
   const p = response.body.properties as Record<string, unknown> | undefined;

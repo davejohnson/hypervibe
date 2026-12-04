@@ -79,6 +79,7 @@ export interface GcpProjectSetupParams {
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
+  ciReleaseAdoptionDigest?: string;
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
 }
 export interface GcpProjectSetupResult {
@@ -383,6 +384,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const rename = params.projectRename;
     const intentFor = (jobReview?: TransferBucketJobReview, configuration = params.contribution.configuration) => digest({
       gcpProjectId: params.gcpProjectId, contribution: { ...params.contribution, configuration },
+      ...(params.ciReleaseAdoptionDigest && { ciReleaseAdoptionDigest: params.ciReleaseAdoptionDigest }),
       ...(rename && { projectRename: rename }),
       ...(review ? { transferSlotReview: review } : {}),
       ...(jobReview ? { transferBucketJobReview: jobReview } : {}),

@@ -529,17 +529,18 @@ export class OpenTofuEngine {
       const settled = await this.run({ kind: 'show-state' }, prepared.directory, prepared.env, prepared.redact);
       const inState = settled.exitCode === 0 && !settled.truncated ? stateAddresses(settled.stdout) : undefined;
       if (inState) {
-        const planned = new Map(parsed.changes.map((change) => [change.address, change.action]));
+        const planned = new Map(parsed.changes.map(change => [change.address, change]));
         for (const address of params.approvedAddresses) {
           if (outcomes[address] === 'succeeded' || outcomes[address] === 'failed') continue;
-          const action = planned.get(address);
+          const change = planned.get(address);
+          const action = change?.action;
           const after = inState.get(address);
           const existedBefore = inStateBefore?.has(address);
           if (after?.tainted && !inStateBefore?.get(address)?.tainted) {
             outcomes[address] = 'failed';
           } else if ((action === 'create' || action === 'import') && existedBefore === false && after) {
             // Appeared in state during this apply: the engine created or adopted it.
-            outcomes[address] = 'succeeded';
+            outcomes[address] = change?.updateOnImport && !succeeded ? 'unknown' : 'succeeded';
           } else if (action === 'delete' && existedBefore === true && !after) {
             outcomes[address] = 'succeeded';
           } else if (succeeded && action === 'update' && after) {

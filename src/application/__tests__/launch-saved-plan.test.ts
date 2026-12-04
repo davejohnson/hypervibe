@@ -1,3 +1,4 @@
+import { startLocalReviewServer } from '../local-review-server.js';
 import { withCommandReview } from '../command-review.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { registerHvMigrateTools } from '../../tools/hv-migrate.tools.js';
@@ -164,7 +165,7 @@ describe('launch exact saved-plan approval', () => {
         const segment = { id: planId, engine: 'opentofu' as const, planDigest: 'digest', configurationDigest: 'config', engineVersion: '1', providerVersions: {} };
         return { ok: true, segmentId: planId, planFile: 'encrypted.tfplan', segment, blockers: [], unmanagedDeletes: [],
           actions: [...new Set(Object.values(configuration.resources).map(resource => resource.actionId))].map(id => ({
-            id, type: current || id !== 'ci-access:ci_github' ? 'noop' : 'update', verified: true, reason: 'Reconcile workflow trust',
+            id, type: current || id !== 'ci-access:google_iam_workload_identity_pool_provider:ci_github' ? 'noop' : 'update', verified: true, reason: 'Reconcile workflow trust',
             resource: { kind: 'ci', name: 'workflow trust', provider: 'gcp' }, metadata: { engineSegment: { ...segment, addresses: [address] } },
           })) };
       },
@@ -262,6 +263,84 @@ describe('launch exact saved-plan approval', () => {
     f.apply.mockClear();
     await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', planId: saved.id });
     expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }));
+  });
+  it('can apply a reopened plan once using the exact actions approved in chat', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'hypervibe.db')).migrate();
+    vi.spyOn(reviewService, 'currentLocalReviewOrigin').mockResolvedValue('http://127.0.0.1:47832/v/test-profile');
+    const f = fixture();
+    registerHvDevxTools(f.commands, f.ctx);
+    registerCoreTools(f.commands, f.ctx);
+    const plan = f.saved('Stage the app');
+    f.ctx.repos.runs.updateStatus(plan.planRunId, 'succeeded');
+    const review = await f.commands.execute('hv_runs', { project: f.project.name, action: 'report', runId: plan.planRunId });
+    const confirmation = (review.data as { confirmActions?: string[] }).confirmActions;
+    expect(confirmation).toEqual(plan.confirmActions);
+    expect(review.agentInstruction?.message).toContain('confirmActions exactly ' + JSON.stringify(confirmation));
+    expect(f.apply).not.toHaveBeenCalled();
+    f.apply.mockResolvedValue({ kind: 'executed', envName: 'staging', result: { success: true, applyRunId: 'chat-apply', receipts: [] } });
+    const applied = await f.commands.execute('hv_apply', { project: f.project.name, planId: plan.planRunId, confirmActions: confirmation });
+    expect(applied).toMatchObject({ ok: true, data: { applied: true } });
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: plan.planRunId, confirmActions: confirmation }));
+    expect(f.apply).toHaveBeenCalledOnce();
+  });
+  it('shares a read-only wait that observes an exact browser decision while the agent is working', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'hypervibe.db')).migrate();
+    const f = fixture();
+    registerHvDevxTools(f.commands, f.ctx);
+    registerCoreTools(f.commands, f.ctx);
+    const saved = f.saved('Stage the app');
+    const id = saved.planRunId;
+    f.ctx.repos.runs.updateStatus(id, 'succeeded');
+    const capability = 'ab'.repeat(24);
+    const server = await startLocalReviewServer({ port: 0, capability, dataDir: directory });
+    try {
+      const base = server.origin + '/v/' + capability;
+      vi.spyOn(reviewService, 'currentLocalReviewOrigin').mockResolvedValue(base);
+      const review = await f.commands.execute('hv_runs', { action: 'report', project: f.project.name, runId: id });
+      expect(review).toMatchObject({ agentInstruction: { action: 'continue' }, data: {
+        waitForApproval: { planId: id, reviewDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      } });
+      const { reviewUrl, waitForApproval } = review.data as { reviewUrl: string; waitForApproval: { planId: string; reviewDigest: string } };
+      const check = () => f.commands.execute('hv_review_wait', { ...waitForApproval, waitSeconds: 0 });
+      const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+      try {
+        expect(await check()).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+      } finally { later.mockRestore(); }
+      vi.unstubAllGlobals();
+      const html = await (await fetch(reviewUrl)).text();
+      const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1];
+      const submit = (origin: string) => fetch(reviewUrl + '/approve', { method: 'POST', headers: { Origin: origin },
+        body: new URLSearchParams({ csrf, digest: waitForApproval.reviewDigest }) });
+      expect((await submit('http://elsewhere.invalid')).status).toBe(403);
+      expect(await check()).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'continue' } });
+      const waiting = f.commands.execute('hv_review_wait', { ...waitForApproval, waitSeconds: 3 });
+      expect((await submit(server.origin)).status).toBe(204);
+      expect(await waiting).toMatchObject({ data: { status: 'approved' }, agentInstruction: { action: 'continue' } });
+      const afterWait = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+      try { expect(await check()).toMatchObject({ data: { status: 'approved' }, agentInstruction: { action: 'continue' } }); }
+      finally { afterWait.mockRestore(); }
+      expect((await submit(server.origin)).status).toBe(204);
+      expect(await check()).toMatchObject({ data: { status: 'approved' } });
+      // An approval stays recorded after the review expires, but cannot authorize a resume.
+      const tomorrow = Date.now() + 25 * 60 * 60 * 1000;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(tomorrow);
+      try { expect(await check()).toMatchObject({ data: { status: 'unavailable' } }); }
+      finally { clock.mockRestore(); }
+      expect(f.apply).not.toHaveBeenCalled();
+
+      const other = f.saved('Separate reviewed operation');
+      f.ctx.repos.runs.updateStatus(other.planRunId, 'succeeded');
+      expect(await f.commands.execute('hv_review_wait', { ...waitForApproval, planId: other.planRunId, waitSeconds: 0 }))
+        .toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
+      await f.commands.execute('hv_apply', { planId: id, project: f.project.name, useBrowserApproval: true });
+      expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: id, confirmActions: saved.confirmActions }));
+      new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+      expect(await check()).toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
+    } finally { await server.close(); }
   });
   it('routes an approved saved DNS artifact to its own engine without replanning hosting', async () => {
     const f = fixture();
@@ -384,6 +463,7 @@ describe('launch exact saved-plan approval', () => {
         verified: true, requiresConfirm: true, reason: 'Update the service.', metadata: { engineSegment, access: [
           publicMember, unchanged, { ...publicMember, to: 'private-provider-value' }] } }] });
     f.plan.mockResolvedValue(plan);
+    registerHvDevxTools(f.commands, f.ctx);
     const server = new McpServer({ name: 'launch', version: '1' });
     registerCommandRegistry(server, f.commands);
     const client = new Client({ name: 'launch-test', version: '1' });
@@ -403,10 +483,13 @@ describe('launch exact saved-plan approval', () => {
         expect(output).not.toMatch(/permission to invoke this service|private-provider-value|effectiveDatabaseGrants/);
       }
       expect(mcp.structuredContent).toMatchObject({ ok: true, agentInstruction: {
-        action: 'ask_user', message: expect.stringContaining('access') }, data: { status: 'needs_confirmation',
+        action: 'continue', message: expect.stringContaining('access') }, data: { status: 'needs_confirmation',
         reviewStatus: 'Awaiting approval', planId: plan.planRunId, confirmActions: ['service:web'], accessChanges: {
           plannedControls: [{ resource: 'web', ...publicMember }],
           secretReaderChangesSinceAppliedSpec: [{ name: 'API_KEY', previous: ['web'], current: ['reports', 'web'] }] } } });
+      const { waitForApproval } = (mcp.structuredContent as { data: { waitForApproval: { planId: string; reviewDigest: string } } }).data;
+      const waiting = await client.callTool({ name: 'hv_review_wait', arguments: { ...waitForApproval, waitSeconds: 0 } });
+      expect(waiting.structuredContent).toMatchObject({ ok: true, data: { planId: plan.planRunId, status: 'pending' } });
       expect(JSON.stringify(mcp.structuredContent)).not.toContain('private-provider-value');
       expect(f.apply).not.toHaveBeenCalled();
     } finally { await client.close(); await server.close(); }
