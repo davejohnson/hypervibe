@@ -114,8 +114,8 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
       continue;
     }
     if (raw.mode === 'data' || action === 'read') continue;
-    const paths = action === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
-    const { facts: access, approve } = reviewedAccess(raw.type, raw.change ?? {}, action, paths);
+    const paths = classified === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
+    const { facts: access, approve } = reviewedAccess(raw.type, raw.change ?? {}, classified, paths);
     const oldCopy = (action === 'delete' || action === 'replace') && previousRecoveryCopy(raw);
     changes.push({
       ...(oldCopy && { previousRecoveryCopy: oldCopy }),
@@ -124,6 +124,7 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
       address: raw.address,
       type: raw.type,
       action,
+      ...(action === 'import' && classified === 'update' && { updateOnImport: true }),
       changedAttributes: [...new Set(paths.map(path => String(path[0] ?? '*')))].sort(),
       changedAttributePaths: paths,
       hasSensitiveValues: containsSensitive(raw.change?.before_sensitive) || containsSensitive(raw.change?.after_sensitive),
@@ -202,13 +203,13 @@ export function translateEnginePlan(params: {
     const adopting = changes.some((change) => change.action === 'import');
     // A database major-version change is irreversible and needs its own explicit approval.
     // Resizing in place changes the bill without creating anything.
-    const costChange = changes.some((change) => change.action === 'update'
+    const costChange = changes.some((change) => (change.action === 'update' || change.updateOnImport)
       && mappings[change.address]?.costAttributes?.some(attribute =>
         change.changedAttributePaths.some(path => overlapsCostPath(path, attribute))));
-    const majorUpgrade = changes.some((change) => change.action === 'update' && change.changedAttributes.includes('database_version'));
+    const majorUpgrade = changes.some((change) => (change.action === 'update' || change.updateOnImport) && change.changedAttributes.includes('database_version'));
     // Field lists help review changes to existing resources; for creates and deletes they are noise.
     const diff: PlanFieldDiff[] = changes
-      .filter((change) => change.action === 'update' || change.action === 'replace')
+      .filter((change) => change.action === 'update' || change.action === 'replace' || change.updateOnImport)
       // Name the changed leaf (never its value), so "template" does not hide which setting inside it moves.
       .flatMap((change) => [...new Set(change.changedAttributePaths.map((path) => path.join('.') || '*'))].sort()
         .map((field) => ({ field: `${change.type}.${field}` })));
@@ -230,7 +231,7 @@ export function translateEnginePlan(params: {
       reason: type === 'noop'
         ? 'OpenTofu reports no changes.'
         : `OpenTofu will ${changes.filter((c) => c.action !== 'noop').map((c) => c.action === 'import'
-          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
+          ? `adopt the explicitly selected existing ${c.address}${c.updateOnImport ? ' and update its settings' : ''}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
       ...(diff.length ? { diff } : {}),
       ...(changes.some(change => (change.action === 'delete' || change.action === 'replace')
         && mappings[change.address]?.dataBearing) ? { dataBearing: true } : {}),

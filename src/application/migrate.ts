@@ -1124,17 +1124,23 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrationRunParam
   const selectedResources = resources(web);
   if (!selectedResources) return { status: 'blocked', message: 'The selected source or target resources changed. Review the current migration before continuing.' };
   const sameResources = saved && (!saved.continuation || saved.continuation.resources === selectedResources);
+  // The final refresh replaces the destination's database and files. Messages accepted
+  // directly by the target are target writes even while its public web route is on Railway.
+  const mailDuringCopy = (current: typeof readiness) => !sameResources && !routed && needsSourceValue && current.inbound?.state === 'target'
+    ? { status: 'blocked' as const, message: `SendGrid already sends @${current.inbound.hostname} to ${params.to}. The final copy can erase writes from those messages. Preserve messages already received and arrange for incoming mail to wait during the copy before retrying.` } : undefined;
+  const activeMail = mailDuringCopy(readiness);
+  if (activeMail) return activeMail;
   if (sameResources && saved.continuation?.next !== 'release') {
     if (params.confirmCutover || (routed && sourcePlanApproval)) return moveTraffic();
-    return reviewCutover(params.from, params.to, domain, web);
+    return reviewCutover(params.from, params.to, domain, web, readiness.inbound);
   }
   if (routed) return { status: 'blocked', message: `Traffic to ${params.to} needs a verified final copy made during the current source pause. Keep the source paused. Reconcile any writes accepted on the target before reviewing a new final copy under the maintenance page.` };
   const changedCopy = !sameResources && (initialDestination.platformBindings.engine as EngineBinding | undefined)?.migration?.finalCopy;
   const replacement = 'The pause or the resources selected for the final copy changed. Review the new cutover and include refreshData=true when approving the replacement copy.';
   if (changedCopy && params.confirmCutover && !params.refreshData) return { status: 'blocked', message: replacement };
-  if (sameResources && !params.confirmCutover) return reviewCutover(params.from, params.to, domain, web,
+  if (sameResources && !params.confirmCutover) return reviewCutover(params.from, params.to, domain, web, readiness.inbound,
     [`Keep ${params.from} paused and finish the release on ${params.to}. Its final copy has already matched.`]);
-  if (!params.confirmCutover) return reviewCutover(params.from, params.to, domain, web, [
+  if (!params.confirmCutover) return reviewCutover(params.from, params.to, domain, web, readiness.inbound, [
     ...(changedCopy ? [replacement] : []),
     readiness.pauseFingerprint ? `Keep ${params.from} paused behind its maintenance page while making the final copy.`
       : `Pause ${params.from} so ${domain} shows a maintenance page (HTTP 503) and its web and worker services are suspended. Let running jobs and uploads finish first.`,
@@ -1158,6 +1164,8 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrationRunParam
   if (pausedReadiness.problems.length || !pausedReadiness.pauseFingerprint) return {
     status: 'blocked', message: [`The final copy requires a verified pause for ${domain} and every source workload.`, ...pausedReadiness.problems].join(' '),
   };
+  const changedMail = mailDuringCopy(pausedReadiness);
+  if (changedMail) return changedMail;
   // 2. Point the target at the source domain (released with the copy), copy again and prove it matches.
   if (Object.keys(retarget).length) store.merge(params.project, { environments: { [params.to]: { envVars: retarget } } });
   const fingerprint = pausedReadiness.pauseFingerprint;

@@ -1,3 +1,4 @@
+import { googleAuthError } from './google-key-rejection.js';
 import { GoogleAuth } from 'google-auth-library';
 import { z } from 'zod';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
@@ -102,6 +103,7 @@ export class GcsStorageAdapter implements IStorageOperations {
   private projectId: string | null = null;
   private token: string | null = null;
   private tokenExpiresAt = 0;
+  private onCredentialRejected?: () => boolean;
   private readonly request: typeof fetch;
   private readonly mediaRequest: typeof fetch;
   private readonly tokenProvider: TokenProvider;
@@ -121,7 +123,8 @@ export class GcsStorageAdapter implements IStorageOperations {
     ];
   }
 
-  async connect(credentials: unknown): Promise<void> {
+  async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    this.onCredentialRejected = onCredentialRejected;
     this.credentials = GcsStorageCredentialsSchema.parse(credentials);
     this.projectId = null;
     if (this.credentials.authMode === 'default') {
@@ -372,7 +375,8 @@ export class GcsStorageAdapter implements IStorageOperations {
 
   private async accessToken(): Promise<string> {
     if (!this.token || Date.now() >= this.tokenExpiresAt - 60_000) {
-      const result = await this.tokenProvider(this.connectedCredentials(), this.serviceAccount);
+      const rejected = this.serviceAccount ? this.onCredentialRejected : undefined;
+      const result = await this.tokenProvider(this.connectedCredentials(), this.serviceAccount).catch(error => { throw googleAuthError(error, rejected); });
       this.token = result.token;
       this.tokenExpiresAt = result.expiresAt ?? Date.now() + 50 * 60 * 1_000;
     }
@@ -437,9 +441,9 @@ providerRegistry.register({
       },
     },
   },
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new GcsStorageAdapter();
-    await adapter.connect(credentials);
+    await adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
   inspection: {

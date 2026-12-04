@@ -1,3 +1,4 @@
+import { invalidGoogleSignature } from '../errors/rejected-cloud-credential.js';
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
@@ -448,7 +449,7 @@ export async function runGcpBootstrap(
     let propagationRetries = 0;
     for (const provider of BOOTSTRAP_PROVIDERS) {
       let verification = await dependencies.verifyProvider(provider, rawCredentials[provider]);
-      while (createdKeyName && verification.success === false && isNewKeySignatureFailure(verification.error)) {
+      while (createdKeyName && verification.success === false && verification.error === invalidGoogleSignature) {
         const delay = NEW_KEY_VERIFICATION_DELAYS_MS[propagationRetries++];
         if (delay === undefined) break;
         await dependencies.sleep(delay);
@@ -804,19 +805,6 @@ function addCredentialSensitiveValues(
   sensitiveValues.add(credential.private_key);
 }
 
-function isNewKeySignatureFailure(error: string | undefined): boolean {
-  // Both GCP adapters retain the token endpoint's status and OAuth JSON. The
-  // exact pair distinguishes this candidate from clock skew, disabled clients,
-  // authorization failures and unrelated text mentioning a signature.
-  const response = error?.match(/^Token exchange failed: 400 (\{[\s\S]*\})\s*$/)?.[1];
-  if (!response) return false;
-  try {
-    const body = JSON.parse(response) as { error?: unknown; error_description?: unknown };
-    return body.error === 'invalid_grant' && body.error_description === 'Invalid JWT Signature.';
-  } catch {
-    return false;
-  }
-}
 
 async function verifyProviderConnection(
   provider: BootstrapProvider,

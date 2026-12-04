@@ -259,8 +259,7 @@ describe('Railway database adapter', () => {
       setEnvVars: async () => ({ success: true, message: 'ok' }),
       getDeployStatus: async () => ({ status: 'deployed' }),
       deleteService,
-      deleteVolume,
-      resolveServiceVolume,
+      datastoreVolumeCleanup: { deleteVolume, resolveServiceVolume },
     };
     const adapter = createRailwayDatabaseAdapter({
       hostingAdapter: hostingAdapter as unknown as Parameters<typeof createRailwayDatabaseAdapter>[0]['hostingAdapter'],
@@ -329,8 +328,7 @@ describe('Railway database adapter', () => {
         supportsHealthChecks: false,
       },
       deleteService,
-      deleteVolume,
-      resolveServiceVolume,
+      datastoreVolumeCleanup: { deleteVolume, resolveServiceVolume },
     };
     const envRepo = {
       findById: vi.fn(() => environment()),
@@ -370,7 +368,7 @@ describe('Railway database adapter', () => {
     expect(deleteVolume).not.toHaveBeenCalled();
   });
 
-  it('resolves an uncertain volume marker before deleting its database service', async () => {
+  it('preserves a service with a volume marker but no durable volume ID', async () => {
     const resolveServiceVolume = vi.fn(async () => ({
       success: true as const,
       state: 'present' as const,
@@ -380,7 +378,7 @@ describe('Railway database adapter', () => {
     const deleteService = vi.fn(async () => ({ success: true }));
     const deleteVolume = vi.fn(async () => ({ success: true }));
     const adapter = createRailwayDatabaseAdapter({
-      hostingAdapter: { resolveServiceVolume, deleteService, deleteVolume } as never,
+      hostingAdapter: { datastoreVolumeCleanup: { resolveServiceVolume, deleteVolume }, deleteService } as never,
       envRepo: { findById: vi.fn(() => environment()) } as never,
     });
     const component = databaseComponent({ projectId: 'rail-project-1' });
@@ -393,18 +391,11 @@ describe('Railway database adapter', () => {
 
     const result = await adapter.destroy(component);
 
-    expect(result.success).toBe(true);
-    expect(resolveServiceVolume).toHaveBeenCalledWith(component.bindings.volumeTarget, undefined);
-    expect(deleteService).toHaveBeenCalledWith(
-      'svc-db-1',
-      {
-        scope: 'environment',
-        projectId: 'rail-project-1',
-        environmentId: 'rail-environment-1',
-      },
-      { allowMutation: true }
-    );
-    expect(deleteVolume).toHaveBeenCalledWith('recovered-volume', component.bindings.volumeTarget);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('no disk ID');
+    expect(resolveServiceVolume).not.toHaveBeenCalled();
+    expect(deleteService).not.toHaveBeenCalled();
+    expect(deleteVolume).not.toHaveBeenCalled();
   });
 
   it('blocks before service deletion when an uncertain volume marker cannot be observed', async () => {
@@ -415,10 +406,11 @@ describe('Railway database adapter', () => {
     const deleteService = vi.fn(async () => ({ success: true }));
     const deleteVolume = vi.fn(async () => ({ success: true }));
     const adapter = createRailwayDatabaseAdapter({
-      hostingAdapter: { resolveServiceVolume, deleteService, deleteVolume } as never,
+      hostingAdapter: { datastoreVolumeCleanup: { resolveServiceVolume, deleteVolume }, deleteService } as never,
       envRepo: { findById: vi.fn(() => environment()) } as never,
     });
     const component = databaseComponent({ projectId: 'rail-project-1' });
+    component.bindings.volumeId = 'reviewed-volume';
     component.bindings.volumeTarget = {
       projectId: 'rail-project-1',
       environmentId: 'rail-environment-1',
@@ -478,7 +470,7 @@ describe('Railway database adapter', () => {
     expect(deleteVolume).not.toHaveBeenCalled();
   });
 
-  it('discovers and deletes an attached volume for a present retained service database', async () => {
+  it('deletes the bound volume for a present retained service database', async () => {
     const deleteService = vi.fn(async () => ({ success: true }));
     const deleteVolume = vi.fn(async () => ({ success: true }));
     const resolveServiceVolume = vi.fn(async () => ({
@@ -517,8 +509,7 @@ describe('Railway database adapter', () => {
     const adapter = createRailwayDatabaseAdapter({
       hostingAdapter: {
         deleteService,
-        deleteVolume,
-        resolveServiceVolume,
+        datastoreVolumeCleanup: { deleteVolume, resolveServiceVolume },
         getProjectDetails,
         inspectServiceInstance,
       } as never,
@@ -529,6 +520,7 @@ describe('Railway database adapter', () => {
       environmentId: 'retained-environment',
     });
     component.bindings.retainedCleanup = true;
+    component.bindings.volumeId = 'retained-volume';
     component.bindings.resourceKind = 'service';
 
     const result = await adapter.destroy(component);
@@ -541,7 +533,7 @@ describe('Railway database adapter', () => {
       environmentId: 'retained-environment',
       serviceId: 'svc-db-1',
       mountPath: '/var/lib/postgresql/data',
-    }, undefined);
+    }, 'retained-volume');
     expect(deleteService).toHaveBeenCalledWith(
       'svc-db-1',
       {
@@ -651,7 +643,7 @@ describe('Railway database adapter', () => {
     expect(deleteService).not.toHaveBeenCalled();
   });
 
-  it('discovers and deletes an attached volume when the retained service is already absent', async () => {
+  it('deletes the bound volume when the retained service is already absent', async () => {
     const deleteService = vi.fn(async () => ({ success: true, alreadyAbsent: true }));
     const deleteVolume = vi.fn(async () => ({ success: true }));
     const resolveServiceVolume = vi.fn(async () => ({
@@ -662,7 +654,7 @@ describe('Railway database adapter', () => {
     }));
     const inspectServiceInstance = vi.fn(async () => ({ state: 'absent' as const }));
     const adapter = createRailwayDatabaseAdapter({
-      hostingAdapter: { deleteService, deleteVolume, resolveServiceVolume, inspectServiceInstance } as never,
+      hostingAdapter: { deleteService, datastoreVolumeCleanup: { deleteVolume, resolveServiceVolume }, inspectServiceInstance } as never,
       envRepo: { findById: vi.fn(() => environment('current-project')) } as never,
     });
     const component = databaseComponent({
@@ -670,6 +662,7 @@ describe('Railway database adapter', () => {
       environmentId: 'retained-environment',
     });
     component.bindings.retainedCleanup = true;
+    component.bindings.volumeId = 'retained-volume';
     component.bindings.resourceKind = 'service';
 
     const result = await adapter.destroy(component);
@@ -684,7 +677,7 @@ describe('Railway database adapter', () => {
       environmentId: 'retained-environment',
       serviceId: 'svc-db-1',
       mountPath: '/var/lib/postgresql/data',
-    }, undefined);
+    }, 'retained-volume');
     expect(deleteService).toHaveBeenCalledWith(
       'svc-db-1',
       {

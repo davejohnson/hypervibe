@@ -73,6 +73,14 @@ export function readGcpProject(token: string, gcpProjectId: string): Promise<Res
   return fetchWithRetry(`https://cloudresourcemanager.googleapis.com/v3/projects/${gcpProjectId}`, { headers: { Authorization: `Bearer ${token}` } });
 }
 
+export async function readGcpProjectNumber(token: string, gcpProjectId: string): Promise<string | undefined> {
+  const response = await readGcpProject(token, gcpProjectId);
+  if (!response.ok) return undefined;
+  const body = await response.json() as { name?: string; projectId?: string; state?: string };
+  return /^projects\/[1-9][0-9]*$/.test(body.name ?? '') && body.projectId === gcpProjectId && body.state === 'ACTIVE'
+    ? body.name!.slice('projects/'.length) : undefined;
+}
+
 /** Lists Cloud Logging entries matching a filter. */
 export function listLogEntries(token: string, body: Record<string, unknown>, quotaProject?: string): Promise<Response> {
   return fetchWithRetry('https://logging.googleapis.com/v2/entries:list', {

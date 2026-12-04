@@ -94,6 +94,30 @@ describe('Cloudflare retained maintenance route traffic handoff', () => {
     expect(fixture.fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
   });
 
+  it.each(['success', 'refused', 'lost-response'] as const)('withdraws only the reviewed route and recovers a %s reply', async outcome => {
+    const f = setup();
+    const target = { origin: 'https://target.run.app', targetFingerprint: 'target' };
+    const established = await f.adapter.ensureTrafficEdge(f.hostname, target, f.binding);
+    const binding = established.data!.binding as typeof f.binding & typeof target;
+    const mutations: string[] = [];
+    f.fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'DELETE') {
+        mutations.push(url);
+        expect(url.endsWith('/zones/zone-1/workers/routes/route-1')).toBe(true);
+        if (outcome === 'refused') return Response.json({ success: false, errors: [{ code: 10000, message: 'denied' }] }, { status: 403 });
+        f.routes.splice(0);
+        if (outcome === 'lost-response') throw Error('Connection closed.');
+        return Response.json({ success: true, result: null });
+      }
+      return Response.json({ success: true, result: url.endsWith('/zones/zone-1') ? { id: 'zone-1', account: { id: 'account-1' } } : f.routes });
+    });
+    expect((await f.adapter.withdrawTrafficRoute(binding)).success).toBe(outcome === 'success');
+    if (outcome === 'lost-response') expect((await f.adapter.withdrawTrafficRoute(binding)).success).toBe(true);
+    expect(mutations).toHaveLength(1);
+    expect(f.routes).toHaveLength(outcome === 'refused' ? 1 : 0);
+  });
+
   it('observes the public routing marker without writes and restores the page on the same route', async () => {
     const fixture = setup();
     const target = { origin: 'https://target.run.app', targetFingerprint: 'target' };

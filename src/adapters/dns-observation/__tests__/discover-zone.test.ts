@@ -12,7 +12,7 @@ const zone = { id: 'a'.repeat(32), account: { id: 'b'.repeat(32) }, name: 'dev.e
 const connection = (provider: string, scope: string | null = 'org/repo'): Connection => ({
   id: provider, provider, scope, status: 'verified', credentialsEncrypted: 'scope-token', lastVerifiedAt: null, updatedAt: new Date(), createdAt: new Date(),
 });
-const ctx = (...saved: Connection[]) => ({ repos: { connections: { findAllByProvider: (provider: string) => saved.filter(item => item.provider === provider) } },
+const ctx = (...saved: Connection[]) => ({ repos: { connections: { onCredentialRejected: () => () => false, findAllByProvider: (provider: string) => saved.filter(item => item.provider === provider) } },
   secretStore: { decryptObject: vi.fn(() => ({ apiToken: 'private-token' })) } }) as unknown as CommandContext;
 const dns = (nameservers = ns) => vi.spyOn(PublicDnsClient.prototype, 'query').mockImplementation(async (host): Promise<PublicDnsRead> => ({
   status: 'known', authenticated: false, code: 0, answers: host === 'dev.example.com'

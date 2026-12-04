@@ -14,6 +14,22 @@ import { parseTransferResult, runTransferJob } from '../migration-transfer-gcp.j
 import { createdJobBody } from './transfer-job-body.js';
 import { major, PASSWORD, servers, connect, close, ownDatabase, tenants, sharedDatabase, fill, scalar, copy, publicRelations, A, B, jobSide } from './database-move-copy.fixture.js';
 
+it.runIf(major === 18 && process.env.HYPERVIBE_TEST_MOVE_TARGET_BIN)('copies portable data only between explicitly reviewed PostgreSQL 18 and 16 servers', async () => {
+  const source = await ownDatabase();
+  const target = await sharedDatabase();
+  await scalar(source, "CREATE TABLE invoices (id integer PRIMARY KEY, body text)");
+  await scalar(source, "INSERT INTO invoices VALUES (1, 'SET transaction_timeout = 0;')");
+  expect((await copy(source, target)).result).toMatchObject({ ok: false, targetChanged: false });
+  const options = { MOVE_HOST_SOURCE_MAJOR: '18', MOVE_HOST_TARGET_MAJOR: '16', MOVE_RESET_TARGET: '1' };
+  expect((await copy(source, target, options)).result).toMatchObject({ ok: true, match: true, different: [] });
+  expect(await scalar(target, 'SELECT body FROM invoices')).toBe('SET transaction_timeout = 0;');
+  await scalar(source, 'CREATE TABLE incompatible (n integer GENERATED ALWAYS AS (42) VIRTUAL)');
+  const retry = await sharedDatabase();
+  expect((await copy(source, retry, options)).result).toMatchObject({ ok: false, stage: 'restore' });
+  expect(await scalar(retry, "SELECT to_regclass('invoices')")).toBeNull();
+  expect(await scalar(source, 'SELECT count(*) FROM invoices')).toBe('1');
+}, 120000);
+
 describe('the generated job', () => {
   it('holds no connection string', () => {
     expect(databaseMoveCopyScript()).not.toMatch(/postgres(ql)?:\/\//);

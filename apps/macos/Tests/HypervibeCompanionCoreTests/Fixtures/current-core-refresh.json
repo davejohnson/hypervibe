@@ -229,6 +229,7 @@
               "databaseEngines": [
                 "postgres"
               ],
+              "databaseTeardownVolume": true,
               "databaseConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"
@@ -641,6 +642,7 @@
               "databaseEngines": [
                 "postgres"
               ],
+              "databaseTeardownVolume": true,
               "databaseConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"
@@ -1974,6 +1976,7 @@
               "databaseEngines": [
                 "postgres"
               ],
+              "databaseTeardownVolume": true,
               "databaseConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"
@@ -2386,6 +2389,7 @@
               "databaseEngines": [
                 "postgres"
               ],
+              "databaseTeardownVolume": true,
               "databaseConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"

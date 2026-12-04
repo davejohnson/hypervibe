@@ -696,6 +696,38 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     }
   }
 
+  async verifyTrafficScript(binding: TrafficEdgeBinding): Promise<boolean> {
+    try {
+      const expected = this.trafficScript(binding.hostname, binding);
+      await this.verifyRetainedTrafficRoute(binding.hostname, binding);
+      if (binding.scriptName !== expected.name || binding.contentHash !== expected.contentHash) return false;
+      const response = await this.rawRequest('GET', `/accounts/${binding.accountId}/workers/scripts/${encodeURIComponent(binding.scriptName)}`);
+      return (await response.text()) === expected.source;
+    } catch { return false; }
+  }
+
+  async withdrawTrafficRoute(binding: TrafficEdgeBinding): Promise<Receipt> {
+    try {
+      const hostname = normalizedEdgeHostname(binding.hostname);
+      const expected = this.trafficScript(hostname, binding);
+      if (binding.scriptName !== expected.name || binding.contentHash !== expected.contentHash) throw new Error('The retained forwarding identity changed.');
+      // Confirm the exact saved zone belongs to the original account before using its route ID.
+      const zone = await this.request<{ id: string; account: { id: string } }>('GET', `/zones/${binding.zoneId}`);
+      if (zone.result.id !== binding.zoneId || zone.result.account?.id !== binding.accountId) throw new Error('The retained Cloudflare zone changed.');
+      const routes = await this.listPaginated<{ id: string; pattern: string; script?: string }>(`/zones/${binding.zoneId}/workers/routes`);
+      const matching = routes.find(route => route.id === binding.routeId);
+      if (matching) {
+        await this.verifyRetainedTrafficRoute(hostname, binding);
+        await this.request('DELETE', `/zones/${binding.zoneId}/workers/routes/${binding.routeId}`);
+      }
+      const after = await this.listPaginated<{ id: string; pattern: string }>(`/zones/${binding.zoneId}/workers/routes`);
+      if (after.some(route => route.id === binding.routeId || route.pattern.toLowerCase() === hostname + '/*')) throw new Error('The reviewed route is still present or was replaced.');
+      return { success: true, message: 'The retained Cloudflare Worker route is absent.' };
+    } catch {
+      return { success: false, message: 'The exact Cloudflare Worker route could not be verified as withdrawn. Plan again to observe its current identity.' };
+    }
+  }
+
   async prepareTrafficEdge(hostname: string, target: TrafficEdgeTarget, binding: MaintenanceEdgeBinding): Promise<TrafficEdgeBinding> {
     hostname = normalizedEdgeHostname(hostname);
     const expected = this.trafficScript(hostname, target);

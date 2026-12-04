@@ -52,36 +52,39 @@ export class AwsEngineAdapter implements IEngineDatabaseAccess {
   readonly capabilities = { supportedBuilders: ['dockerfile'], supportedComponents: [], supportsAutoWiring: false, supportsHealthChecks: true };
   private credentials: AwsEngineCredentials | null = null;
 
-  async connect(credentials: unknown): Promise<void> {
+  private onCredentialRejected?: () => boolean;
+
+  async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    this.onCredentialRejected = onCredentialRejected;
     this.credentials = AwsEngineCredentialsSchema.parse(credentials);
   }
 
   readProviderLogs(request: ProviderRuntimeLogsRequest) {
     if (!this.credentials) throw new Error('Not connected.');
-    return new AwsWorkloadDiagnostics(this.credentials).readProviderLogs(request);
+    return new AwsWorkloadDiagnostics(this.credentials, this.onCredentialRejected).readProviderLogs(request);
   }
 
   readDeployment(environment: Environment, serviceName: string) {
     if (!this.credentials) throw new Error('Not connected.');
-    return new AwsWorkloadDiagnostics(this.credentials).readDeployment(environment, serviceName);
+    return new AwsWorkloadDiagnostics(this.credentials, this.onCredentialRejected).readDeployment(environment, serviceName);
   }
 
   async acquireManagedDatabaseAccess(project: Project, environment: Environment) {
     if (!this.credentials) throw new Error('Not connected.');
     const { acquireNativeEngineDatabaseAccess } = await import('../database/engine-database-access.js');
-    return acquireNativeEngineDatabaseAccess(project, environment, { provider: 'aws', credentials: this.credentials });
+    return acquireNativeEngineDatabaseAccess(project, environment, { provider: 'aws', credentials: this.credentials, onCredentialRejected: this.onCredentialRejected });
   }
 
   async observeManagedDatabase(project: Project, environment: Environment, options?: EngineDatabaseObservationOptions) {
     if (!this.credentials) throw new Error('Not connected.');
     const { observeNativeEngineDatabase } = await import('../database/engine-database-access.js');
-    return observeNativeEngineDatabase(project, environment, { provider: 'aws', credentials: this.credentials }, options);
+    return observeNativeEngineDatabase(project, environment, { provider: 'aws', credentials: this.credentials, onCredentialRejected: this.onCredentialRejected }, options);
   }
 
   async recoverManagedDatabaseBinding(project: Project, environment: Environment) {
     if (!this.credentials) throw new Error('Not connected.');
     const { recoverNativeEngineDatabaseBinding } = await import('../database/engine-database-state.js');
-    return recoverNativeEngineDatabaseBinding(project, environment, 'aws', this.credentials);
+    return recoverNativeEngineDatabaseBinding(project, environment, 'aws', this.credentials, this.onCredentialRejected);
   }
 
   async verify(): Promise<VerifyResult> {
@@ -105,9 +108,9 @@ providerRegistry.register({
       },
     },
   },
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new AwsEngineAdapter();
-    await adapter.connect(credentials);
+    await adapter.connect(credentials, onCredentialRejected);
     return adapter as never;
   },
 });

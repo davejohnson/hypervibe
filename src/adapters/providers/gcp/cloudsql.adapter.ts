@@ -1,3 +1,4 @@
+import { googleAuthError, googleTokenError } from './google-key-rejection.js';
 import { createPostgresCredentialLifecycle } from '../database/database-credential.js';
 import { environmentResourceName } from '../../../domain/services/resource-names.js';
 import { z } from 'zod';
@@ -229,9 +230,11 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
   private serviceAccountCreds: ServiceAccountCredentials | null = null;
   private accessToken: string | null = null;
   private tokenExpiry: Date | null = null;
+  private onCredentialRejected?: () => boolean;
   private temporaryConnectors = new Map<string, { connector: Connector; directory: string }>();
 
-  async connect(credentials: unknown): Promise<void> {
+  async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    this.onCredentialRejected = onCredentialRejected;
     this.credentials = credentials as CloudSqlCredentials;
     try {
       this.serviceAccountCreds = JSON.parse(this.credentials.credentials);
@@ -396,6 +399,7 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
       throw new Error('Cloud SQL bindings are missing the database username, password, or database name.');
     }
 
+    const onCredentialRejected = this.onCredentialRejected;
     const auth = new GoogleAuth({
       credentials: this.serviceAccountCreds,
       scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
@@ -421,7 +425,7 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
     } catch (error) {
       connector.close();
       await rm(directory, { recursive: true, force: true }).catch(() => {});
-      throw error;
+      throw googleAuthError(error, onCredentialRejected);
     }
   }
 
@@ -771,6 +775,7 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
   }
 
   private async getAccessToken(): Promise<string> {
+    const onCredentialRejected = this.onCredentialRejected;
     if (this.accessToken && this.tokenExpiry && new Date() < this.tokenExpiry) {
       return this.accessToken;
     }
@@ -802,8 +807,7 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
     });
 
     if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Token exchange failed: ${response.status} ${text}`);
+      throw await googleTokenError(response, onCredentialRejected);
     }
 
     const data = (await response.json()) as { access_token: string; expires_in: number };
@@ -1043,9 +1047,9 @@ providerRegistry.register({
   databaseRuntime: {
     project: projectCloudSqlDatabaseRuntime,
   },
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new CloudSqlAdapter();
-    await adapter.connect(credentials);
+    await adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
 });

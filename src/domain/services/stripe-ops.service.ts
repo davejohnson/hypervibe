@@ -34,7 +34,7 @@ export function getStripeAdapter(
   const secretStore = getSecretStore();
   const credentials = secretStore.decryptObject<StripeCredentials>(connection.credentialsEncrypted);
   const adapter = new StripeAdapter();
-  adapter.connect(credentials);
+  adapter.connect(credentials, connectionRepo.onCredentialRejected(connection));
   if (!environment) return { error: 'This Stripe operation did not select an environment. Select the payment connection for this environment.' };
   if (options.boundMode && options.mode && options.boundMode !== options.mode) {
     return { error: 'The selected Stripe mode differs from the mode of the existing catalog or webhooks. Review those bindings before changing payment modes.' };

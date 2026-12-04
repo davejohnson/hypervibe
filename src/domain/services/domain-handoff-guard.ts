@@ -1,17 +1,46 @@
 import type { Environment } from '../entities/environment.entity.js';
-import type { ProjectSpec } from '../spec/spec.schema.js';
+import { environmentDomains } from './infrastructure-engine-selection.js';
+import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import { handoffReviewSchema } from '../plan/domain-handoff.js';
 import { parseEnvironmentMaintenanceBinding } from './environment-maintenance.service.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 
+export function forwardedDirectRoute(desired: EnvironmentSpec | undefined, environment: Environment | null) {
+  const review = handoffReviewSchema.safeParse(environment?.platformBindings.edgeDomain ?? environment?.platformBindings.directDomain);
+  if (!environment || !desired || desired.edgeDomain || !review.success) return;
+  const route = environmentDomains(desired).find(item => item.domain === review.data.hostname);
+  if (!route) return;
+  const { data } = review;
+  if (data.projectId !== environment.projectId || data.targetId !== environment.id || data.targetEnvironment !== environment.name
+    || data.edge.hostname !== data.hostname || desired.hosting.provider !== 'cloudrun' || route.service !== data.targetService
+    || route.dns?.provider !== 'cloudflare' || route.dns.zone.id !== data.zone.zoneId || route.dns.zone.accountId !== data.zone.scope.accountId
+    || route.dns.zone.name !== data.zone.zoneName || desired.domainProxy || route.dns.policy?.proxy === 'on'
+    || route.dns.policy?.tls === 'disabled' || route.dns.policy?.exposure === 'private') {
+    return { blocked: 'Direct HTTPS must use the recorded Cloudflare zone, DNS-only routing and the same public Cloud Run service.' } as const;
+  }
+  return { review: data, route } as const;
+}
+
 export function domainHandoffBlocker(spec: ProjectSpec, name: string, environment: Environment | null, teardown = false): string | undefined {
   const desired = spec.environments[name];
   const bindings = environment?.platformBindings;
+  if (bindings?.directDomain) {
+    const direct = forwardedDirectRoute(desired, environment);
+    if (!direct || 'blocked' in direct) return 'A DNS record still serves the transferred hostname directly from Google. Review hv_plan scope="domain-handoff" before releasing it or changing its target.';
+    if (teardown) return 'Remove the transferred Google hostname from the spec and review hv_plan scope="domain-handoff" before teardown.';
+  }
   if (bindings?.edgeDomain) {
     const owned = handoffReviewSchema.safeParse(bindings.edgeDomain);
     const readable = owned.success && owned.data.targetId === environment?.id && owned.data.projectId === environment.projectId;
     const stop = 'review and apply hv_plan scope="domain-handoff" for this environment, repeating it until forwarding has stopped';
     // Removing edgeDomain from the spec is how the owner asks to stop forwarding. Only that plan may run until it is done.
+    const direct = forwardedDirectRoute(desired, environment);
+    if (bindings.directDomainSwitch && desired?.edgeDomain) return 'Restore the recorded Worker with hv_plan scope="domain-handoff" before retiring its previous Google route.';
+    if (direct) {
+      if ('blocked' in direct) return direct.blocked;
+      if (teardown) return 'This environment owns a public hostname being moved to Cloud Run. Keep its working route during the transfer.';
+      return;
+    }
     if (readable && !desired?.edgeDomain) {
       return `This environment still forwards ${owned.data.hostname} through a Cloudflare Worker, and edgeDomain is no longer in its spec. To stop forwarding, ${stop}. Other changes wait until then. To keep forwarding, put edgeDomain back.`;
     }
@@ -48,7 +77,7 @@ export function domainHandoffDeletionOwners(environments: Environment[], spec: P
   for (const environment of environments) {
     const bindings = environment.platformBindings;
     if (bindings.edgeDomainReleased) continue;
-    for (const [saved, target] of [[bindings.edgeDomain, true], [bindings.domainHandoffIncoming, true],
+    for (const [saved, target] of [[bindings.directDomain, true], [bindings.edgeDomain, true], [bindings.domainHandoffIncoming, true],
       [bindings.domainHandoffRoute, false], [bindings.domainHandoff, false]] as const) {
       if (saved === undefined) continue;
       const review = handoffReviewSchema.safeParse(saved);

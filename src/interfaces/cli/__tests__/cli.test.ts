@@ -296,7 +296,10 @@ describe('Hypervibe CLI', () => {
     expect(command.stdout()).toContain('--input <path|->');
   });
 
-  it('does not create local state just to render help', async () => {
+  it.each([
+    { args: ['--help'], expected: undefined },
+    { args: ['review', 'wait', '--plan-id', '00000000-0000-4000-8000-000000000000', '--review-digest', 'ab'.repeat(32), '--wait-seconds', '0', '--json'], expected: 'unavailable' },
+  ])('keeps an empty local profile read-only for $args', async ({ args, expected }) => {
     const dataDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-cli-help-'));
     const previous = process.env.HYPERVIBE_DATA_DIR;
     SqliteAdapter.resetInstance();
@@ -304,7 +307,8 @@ describe('Hypervibe CLI', () => {
     process.env.HYPERVIBE_DATA_DIR = dataDir;
     try {
       const output = makeIo();
-      expect(await runCli(['--help'], { io: output.io })).toBe(0);
+      expect(await runCli(args, { io: output.io })).toBe(0);
+      if (expected) expect(JSON.parse(output.stdout())).toMatchObject({ data: { status: expected } });
       expect(existsSync(path.join(dataDir, 'hypervibe.db'))).toBe(false);
       expect(existsSync(path.join(dataDir, '.secret-key'))).toBe(false);
     } finally {

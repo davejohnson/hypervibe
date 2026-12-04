@@ -38,7 +38,7 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
   const document: PlanRunDocument = {
     kind: 'hv_plan', scope: 'dns-engine', environmentName: params.environmentName, specRevision: params.specRevision,
     ...(params.source?.kind === 'test-inbound-email' && { lockEnvironmentIds: [testInboundReview.parse(params.source.review).sourceId] }),
-    ...(params.source?.kind === 'domain-handoff' && params.source.stage !== 'release' && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
+    ...(params.source?.kind === 'domain-handoff' && !['release','direct','restore-worker'].includes(String(params.source.stage)) && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
     observedFingerprint: null, actions: params.prepared.actions,
     dns: { descriptor: params.prepared.descriptor, ...(params.source ? { source: params.source } : {}) },
   };
@@ -357,7 +357,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       return { kind: 'blocked', reason: 'The hosting removal intent changed. Run hv_plan again.' };
     }
   } else if (source?.kind === 'domain-handoff') {
-    if (descriptor.owner !== (source.stage === 'release' ? 'edge-domain' : HOSTING_DNS_OWNER) || descriptor.domain !== handoffReviewSchema.parse(source.review).hostname) return { kind: 'blocked', reason: 'The DNS transfer does not name the reviewed source record.' };
+    if (descriptor.owner !== (['release','direct','restore-worker'].includes(String(source.stage)) ? 'edge-domain' : HOSTING_DNS_OWNER) || descriptor.domain !== handoffReviewSchema.parse(source.review).hostname) return { kind: 'blocked', reason: 'The DNS transfer does not name the reviewed source record.' };
   } else if (source?.kind === 'gcp-domain') {
     const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
     const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
@@ -368,6 +368,11 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
   } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
   const checkSource = async () => {
+    if (source.kind === 'gcp-domain' && source.forwarded) {
+      const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
+      const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
+      if (!verification.ready) throw new Error(verification.reason ?? 'The original forwarding owner or Google mapping changed.');
+    }
     if (source.kind === 'cloud-domain') {
       const { cloudEngineFor } = await import('./cloud-engines.js');
       const { verifyCloudDomainDns } = await import('./cloud-domain.js');
