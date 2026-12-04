@@ -37,7 +37,7 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 export class AzureWorkloadDiagnostics {
   private readonly tokens: AzureTokens;
   private readonly secrets: string[];
-  constructor(private readonly connection: AzureEngineCredentials) { this.tokens = new AzureTokens(connection); this.secrets = [connection.clientSecret]; }
+  constructor(private readonly connection: AzureEngineCredentials, onCredentialRejected?: () => boolean) { this.tokens = new AzureTokens(connection, fetch, onCredentialRejected); this.secrets = [connection.clientSecret]; }
   private binding(environment: Environment, name: string): EngineWorkloadBinding {
     const b = workloadBinding(environment, name); const prefix = `/subscriptions/${this.connection.subscriptionId}/resourceGroups/${this.connection.resourceGroup}/providers/Microsoft.App/`;
     const type = b.resourceType === 'container-app' ? 'containerApps' : b.resourceType === 'container-job' ? 'jobs' : undefined;

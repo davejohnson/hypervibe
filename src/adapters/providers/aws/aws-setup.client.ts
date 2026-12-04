@@ -1,3 +1,4 @@
+import { isRejectedAwsKey } from './tofu/aws-engine.backend.js';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -325,8 +326,7 @@ export async function awsDeploymentKeyUserId(key: LocalKey, account: string, reg
     const credentials = { accessKeyId: key.accessKeyId, secretAccessKey: key.secretAccessKey };
     caller = await new STSClient({ region, credentials }).send(new GetCallerIdentityCommand({}));
   } catch (error) {
-    const response = error as { name?: string; $metadata?: { httpStatusCode?: number } };
-    if (response?.name === 'InvalidClientTokenId' && response.$metadata?.httpStatusCode === 403) return;
+    if (isRejectedAwsKey(error)) return;
     throw new AwsSetupReviewError(`AWS could not verify the saved deployment key with STS in account ${account}. Retry the connection when AWS is available.`);
   }
   if (caller.Account !== account || caller.Arn !== `arn:aws:iam::${account}:user${AWS_PATH}${LOCAL_USER}` || !caller.UserId) {

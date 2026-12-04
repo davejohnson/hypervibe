@@ -837,12 +837,12 @@ providerRegistry.register({
     ).inspectDatabaseResources(request),
   },
   databaseRuntime: standardDatabaseRuntimeProjection,
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new RdsAdapter();
     const engine = AwsEngineCredentialsSchema.safeParse(credentials);
     if (engine.success) {
       if (engine.data.roleArn.split(':')[4] !== engine.data.accountId) throw new Error('AWS engine role and account disagree.');
-      const auth = await awsEngineAuthentication(engine.data);
+      const auth = await awsEngineAuthentication(engine.data, undefined, undefined, onCredentialRejected);
       await adapter.connect({ region: engine.data.region, accessKeyId: auth.env.AWS_ACCESS_KEY_ID, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY, sessionToken: auth.env.AWS_SESSION_TOKEN });
     } else {
       if (credentials && typeof credentials === 'object' && 'roleArn' in credentials) throw new Error('The AWS engine connection is invalid. Reconnect AWS access.');

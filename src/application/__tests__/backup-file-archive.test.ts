@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../../domain/errors/rejected-cloud-credential.js';
 import { S3Client } from '@aws-sdk/client-s3';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -106,7 +107,13 @@ it.each(['aws', 'azure'] as const)('opens the enrolled %s archive after source l
     return { kind: 'executed', envName: env.name, result: { success: true, receipts: [] } };
   });
   const apply = cloud === 'aws' ? applyAwsBucketBackups : applyAzureBucketBackups;
-  await apply(setupContext as never, { project, spec: { environments: { production: spec } } } as never);
+  const params = { project, spec: { environments: { production: spec } } } as never;
+  if (cloud === 'azure') {
+    vi.mocked(azureSetup.azureBucketBackupAccessReady).mockRejectedValueOnce(new RejectedCloudCredential('Azure'));
+    await expect(apply(setupContext as never, params)).rejects.toThrow('Reconnect Azure');
+    expect(persist).not.toHaveBeenCalled();
+  }
+  await apply(setupContext as never, params);
   const verified = persist.mock.calls[0]![1];
   const receipt = verified.bucketArchives.files;
   expect(mergeRepoPlatformBindings(verified, { bucketArchives: {} })).toMatchObject(verified);
