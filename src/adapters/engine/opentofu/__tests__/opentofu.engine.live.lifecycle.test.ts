@@ -110,6 +110,10 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
     expect(approved.actions.map(action => action.type)).toEqual(['update']);
     expect(JSON.stringify(approved)).not.toContain(SECRET);
     expect(fs.existsSync(approved.planFile)).toBe(true);
+    const inspection = { ...params, planId: 'exact-account', segment: { ...approved.segment, addresses },
+      project: (shown: unknown) => (shown as { resource_changes: Entry[] }).resource_changes[0]!.change.before.input.account };
+    expect(await engine.inspectReviewedPlan(inspection)).toEqual({ ok: true, value: 'old' });
+    expect(await engine.inspectReviewedPlan({ ...inspection, segment: { ...inspection.segment, planDigest: 'wrong' } })).toMatchObject({ ok: false });
   }, 300_000);
 
   it('reads the saved plan back at apply and applies nothing unless it does what was reviewed', async () => {

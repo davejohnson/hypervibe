@@ -50,7 +50,7 @@ import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretC
 import {
   cloudRunGet, latestWakerExecution, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin } from '../adapters/providers/gcp/gcp-data.client.js';
+import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
@@ -204,6 +204,8 @@ export interface EngineBinding {
   storage?: string[];
   cache?: { instanceName: string };
   queues?: string[];
+  /** Native IDs retained across teardown attempts until Google confirms removal. */
+  teardownResourceIds?: string[];
   /** Cloud Run job that runs the release command. */
   releaseJob?: string;
   releaseJobIdentity?: GcpReleaseIdentity;
@@ -1078,7 +1080,7 @@ function gcpTeardownActions(planned: PlanAction[], context: EngineContext, envir
   const cleanup: PlanAction = {
     id: 'cleanup:leftovers', type: 'destroy', verified: true, requiresConfirm: true,
     resource: { kind: 'secret', name: 'environment leftovers', provider: 'gcp' },
-    reason: `Hypervibe will confirm with Google that ${environmentName}'s recorded services, jobs, workers, database, cache, queues, buckets and secrets are gone from ${context.gcpProjectId}, then remove ${environmentName} from the spec. Its release workflow file, if Hypervibe wrote one, is deleted from this repository. Schedules are removed by the steps above and are not read again.`,
+    reason: `Hypervibe will confirm with Google that ${environmentName}'s recorded resources are gone, including schedules, worker workflows and queue subscriptions. It will then remove the environment and its managed release workflow from this repository.`,
     ...(changing.length ? { dependsOn: changing } : {}),
     metadata: { operation: GCP_TEARDOWN_CLEANUP_OPERATION, gcpProjectId: context.gcpProjectId,
       workloads: [...boundWorkloads(context.environment), ...(binding.releaseJob ? [{ name: 'release-command', kind: 'jobs' as const, resource: binding.releaseJob }] : [])],
@@ -1118,7 +1120,7 @@ export async function emptyGcpBucket(token: string, action: PlanAction): Promise
 
 /** The last teardown step: every piece the plan removed must be confirmed gone before the environment leaves the spec. */
 export async function finishGcpTeardown(ctx: CommandContext, token: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'environment'>,
-  params: { project: Project; spec: ProjectSpec }, environmentName: string, action: PlanAction): Promise<ActionResult> {
+  params: { project: Project; spec: ProjectSpec }, environmentName: string, action: PlanAction, reviewedIds: Iterable<string> = []): Promise<ActionResult> {
   const meta = action.metadata as { workloads: Array<{ kind: WorkloadKind; resource: string }>; instanceName?: string; buckets: string[]; cacheInstanceName?: string; topics?: string[] };
   const left: string[] = [];
   for (const workload of meta.workloads) {
@@ -1137,6 +1139,13 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
     if (response.ok) left.push(name);
     else if (response.status !== 404) return { success: false, status: 'blocked', message: `Reading ${name} returned HTTP ${response.status}; whether it is gone is unknown.` };
   }
+  const recorded = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+  const ids = new Set([...(recorded.platformBindings.engine as EngineBinding | undefined)?.teardownResourceIds ?? [], ...reviewedIds]);
+  for (const id of ids) {
+    const response = await readTeardownResource(token, context.gcpProjectId, context.region, id);
+    if (response.ok) left.push(id);
+    else if (response.status !== 404) return { success: false, status: 'blocked', message: `Reading ${id} returned HTTP ${response.status}; whether it is gone is unknown.` };
+  }
   const secrets = await listEngineSecrets(token, context.gcpProjectId, context.environment.id);
   if (secrets.state === 'unknown') return { success: false, status: 'blocked', message: secrets.reason };
   if (secrets.state === 'present') left.push(...secrets.value);
@@ -1147,7 +1156,7 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
   ctx.repos.environments.updatePlatformBindings(current.id, { ...rest, services: {}, engine: {}, gcp: { tornDownAt: new Date().toISOString() } });
   // The environment is gone; removing it from the spec keeps the next plan from recreating it.
   const workflow = forgetTornDownEnvironment(params.project, params.spec, environmentName);
-  return { success: true, message: `Google confirms ${environmentName}'s services, jobs, workers, database, cache, queues, buckets and secrets are gone from ${context.gcpProjectId}. It was removed from the spec.${workflow}` };
+  return { success: true, message: `Google confirms ${environmentName}'s recorded resources are gone from ${context.gcpProjectId}. It was removed from the spec.${workflow}` };
 }
 
 export const GCP_STORAGE_EMPTY_OPERATION = 'gcpStorageEmpty';
@@ -1645,12 +1654,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   let planId = crypto.randomUUID();
   let grantChanges: RuntimeSecretGrant[] = [];
   let checkCreatingInstance = true;
+  let plannedTeardownIds: string[] = [];
   let reviewedSetupLogin: 'create' | 'present' | undefined;
   let restoreSetupLogin = false;
   const planEnvironment = (adopt?: { databaseInstance?: string; buckets?: string[] }) => planWithCloudRunRevisionMinimums(input.services, async verifyPlannedChanges => {
     let databaseBlocker: string | undefined;
     const result = await engine.plan({ backend: gcpEngineBackend, configuration: configure(adopt), auth: context.auth,
       state: context.state, planId, verifyPlannedChanges: shown => {
+        if (options.teardown) plannedTeardownIds = teardownResourceIds(shown, context.gcpProjectId, context.region);
         grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail);
         if (workerSettings?.changed && !reviewHostWorkerSettings(shown, { ...setupScope, projectId: context.gcpProjectId }, workerSettings.desired)) {
           databaseBlocker = 'The saved engine plan does not preserve the verified host and its other database flags.';
@@ -1948,7 +1959,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };
   return withDomainReadiness(await recordPlan(actions, warnings, {
     planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-    ...(options.teardown ? { teardown: true } : {}),
+    ...(options.teardown ? { teardown: true, teardownResourceIds: plannedTeardownIds } : {}),
     ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
     ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
     ...(scopeWorkloads ? { scopeWorkloads } : {}),
@@ -2134,7 +2145,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
+    teardown?: boolean; teardownResourceIds?: string[]; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2166,6 +2177,23 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   }
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
+  const teardownIds = new Set(reviewed.teardownResourceIds);
+  if (reviewed.teardown) {
+    // A pre-upgrade deletion may have already removed these IDs from both the bindings and OpenTofu state.
+    const earlier = ctx.repos.runs.unfinishedGoogleTeardowns(params.project.id, context.environment.id, context.gcpProjectId, context.region);
+    const legacy = earlier.map(run => run.plan as unknown as typeof document);
+    if (!reviewed.teardownResourceIds) legacy.push(document);
+    for (const previous of legacy) {
+      const planId = previous.engine?.planId;
+      const segment = previous.actions.map(engineSegmentOf).find(item => item?.addresses.some(address =>
+        /^(google_cloud_scheduler_job|google_workflows_workflow|google_pubsub_subscription)\./.test(address)));
+      if (!planId || !segment) continue;
+      const retained = await engine.inspectReviewedPlan({ backend: gcpEngineBackend, state: context.state, auth: context.auth, planId, segment,
+        project: shown => teardownResourceIds(shown, context.gcpProjectId, context.region) });
+      if (!retained.ok) return { kind: 'blocked', reason: `Hypervibe needs the saved Google teardown plan ${planId} to identify its schedules, workflows and subscriptions. Retry from the computer holding that plan. ${retained.error}` };
+      for (const id of retained.value) teardownIds.add(id);
+    }
+  }
   const token = await context.adapter.engineAccessToken();
 
   const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
@@ -2335,7 +2363,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         }
         return applyToTarget(() => emptyGcpBucket(token, action));
       }
-      if (operation === GCP_TEARDOWN_CLEANUP_OPERATION) return finishGcpTeardown(ctx, token, context, params, environmentName, action);
+      if (operation === GCP_TEARDOWN_CLEANUP_OPERATION) return finishGcpTeardown(ctx, token, context, params, environmentName, action, teardownIds);
       if (operation === ENGINE_SECRET_OPERATION) return applyToTarget(() => ensureSecret(token, action));
       if (operation === 'gcpSecretManagerDelete') return { success: false, status: 'blocked', message: 'Secret containers are managed by OpenTofu. Run hv_plan again.' };
       if (typeof operation === 'string' && DOMAIN_OPERATIONS.has(operation)) {
@@ -2546,6 +2574,12 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         for (const member of secretMembers) if (member.type === 'create') delete secretMetadata[member.resource.name];
         ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding, secretMetadata,
           secrets: [...new Set([...(binding.secrets ?? []), ...secretMembers.map((member) => member.resource.name)])].sort() } });
+      }
+      if (reviewed.teardown && teardownIds.size) {
+        const current = ctx.repos.environments.findById(context.environment.id)!;
+        const binding = current.platformBindings.engine as EngineBinding | undefined;
+        ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding,
+          teardownResourceIds: [...new Set([...(binding?.teardownResourceIds ?? []), ...teardownIds])] } });
       }
       // Applying a saved plan can refresh retained state for unchanged resources too.
       await preserveLegacyReleaseIdentities(ctx, context, params.spec.environments[environmentName]!.services, engine);

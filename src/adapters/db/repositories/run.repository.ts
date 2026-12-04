@@ -333,6 +333,26 @@ export class RunRepository {
     return row && new Date(row.completed_at);
   }
 
+  /** Older clients did not retain teardown IDs. Their attempted plans still contain the exact provider IDs. */
+  unfinishedGoogleTeardowns(projectId: string, environmentId: string, googleProject: string, region: string): Run[] {
+    const rows = getDb().prepare(`
+      WITH attempts AS (
+        SELECT a.rowid AS attempt, p.id, a.receipts FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+        WHERE a.type = 'apply' AND a.project_id = ? AND a.environment_id = ?
+          AND p.type = 'plan' AND p.environment_id = a.environment_id AND p.project_id = a.project_id
+          AND json_extract(p.plan, '$.engine.teardown') = 1 AND json_extract(p.plan, '$.engine.gcpProjectId') = ?
+          AND json_extract(p.plan, '$.engine.region') = ?
+          AND NOT (a.status = 'blocked' AND json_array_length(a.receipts) = 1 AND json_extract(a.receipts, '$[0].status') IS 'blocked'
+            AND COALESCE(a.error, '') GLOB 'Requires explicit confirmation: pass confirmActions:*')
+      )
+      SELECT DISTINCT p.* FROM attempts t JOIN runs p ON p.id = t.id
+      WHERE json_type(p.plan, '$.engine.teardownResourceIds') IS NULL AND t.attempt >
+        (SELECT COALESCE(MAX(done.attempt), 0) FROM attempts done, json_each(done.receipts) r
+         WHERE json_extract(r.value, '$.step') = 'cleanup:leftovers' AND json_extract(r.value, '$.status') = 'success')
+    `).all(projectId, environmentId, googleProject, region) as Record<string, unknown>[];
+    return rows.map(row => this.mapRow(row));
+  }
+
   infrastructureAccessHistory(projectId: string, environmentId: string, environmentName: string) {
     const db = getDb();
     const scope = `p.type = 'plan' AND p.project_id = ? AND p.environment_id = ?
