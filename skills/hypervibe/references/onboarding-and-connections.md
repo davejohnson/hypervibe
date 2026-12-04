@@ -83,8 +83,11 @@ with the same project, region and selected billing account. When Hypervibe
 returns `projectRecovery`, explain which existing project the local repair
 will retain. After approval, use its exact `retryCall` to repair the local
 record and obtain a fresh plan. Review the plan and its billing changes
-separately. When the preview returns `requiresPlanId`, use its exact
-`confirmCall`, which includes the new `gcpSetupPlanId`, after approval.
+separately. When the preview includes `waitForApproval`, share its review
+link and call `hv_review_wait` with those fields. Follow its instruction to
+continue or stop waiting. On approval, repeat the original bootstrap call with its
+`gcpSetupPlanId`, omitting `confirm` and `recoverProjectState`. Otherwise
+follow the preview’s own instructions for the exact saved setup plan.
 
 If the current tool schema and result explicitly offer a local authentication
 recipe, follow its bounded continuation. Reuse valid login, verify the shell
@@ -183,7 +186,11 @@ same Google project can also supply access.
    private Hypervibe state for subsequent key updates. Removing the declaration
    retains the Google key. Deletion and rotation are outside this workflow.
 
-The existing Google project must have the reCAPTCHA Enterprise API enabled.
+If the Google project needs the reCAPTCHA Enterprise API, preview it with
+`hv_connections action="prepare" provider="google-recaptcha" project="<app>" environment="<environment>"`.
+An exact `scope="owner/repository#gcp:project-id"` also works. This setup
+uses your Google sign-in. Review the selected project and approve its saved plan
+in the browser, then verify the reCAPTCHA connection again.
 Its connected identity needs project read, key read, and permission for each
 requested operation: key listing/creation for a new key, update for domain and
 owner-label changes, and `recaptchaenterprise.keys.retrievelegacysecretkey` for

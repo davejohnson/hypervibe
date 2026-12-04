@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { awsImageBuildspec } from './aws-buildspec.js';
 import { ecsWorkerRolloutStatus, taskDefinitionIdentity } from './aws-task-identity.js';
 import { healthCheckFailed } from '../../../domain/services/release-health.js';
-import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient, StartBuildCommand, type CodeBuildClientConfig } from '@aws-sdk/client-codebuild';
+import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient, StartBuildCommand, type CodeBuildClientConfig, type Project } from '@aws-sdk/client-codebuild';
+import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { DescribeImagesCommand, ECRClient } from '@aws-sdk/client-ecr';
 import {
   DescribeExpressGatewayServiceCommand, DescribeServiceDeploymentsCommand, DescribeServicesCommand, DescribeTaskDefinitionCommand, ECSClient, RegisterTaskDefinitionCommand,
@@ -15,6 +16,7 @@ import type { EngineReleaseResult } from '../../../domain/ports/infrastructure-e
 import { generatedContainerDockerfile } from '../../../domain/services/generated-container.js';
 import type { ProjectRuntime } from '../../../domain/spec/project-runtime.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
+import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 
 /**
  * AWS calls a release makes: build an image in CodeBuild, then move a web
@@ -75,19 +77,23 @@ export interface AwsBuildTarget extends AwsReleaseTarget {
 }
 
 const registryUrl = (target: AwsReleaseTarget) => target.repositoryUrl ?? `${target.accountId}.dkr.ecr.${target.region}.amazonaws.com/${target.prefix}`;
-const buildProjectArn = (target: AwsReleaseTarget) => target.buildProjectArn ?? `arn:aws:codebuild:${target.region}:${target.accountId}:project/${target.prefix}-images`;
+const buildProjectArn = (target: Pick<AwsReleaseTarget, 'region' | 'accountId' | 'prefix' | 'buildProjectArn'>) =>
+  target.buildProjectArn ?? `arn:aws:codebuild:${target.region}:${target.accountId}:project/${target.prefix}-images`;
 const buildBucket = (target: AwsReleaseTarget) => target.sourceBucket ?? `${target.prefix}-build-${target.accountId}`;
 const buildProjectError = 'AWS could not confirm the managed build project configuration for this release. Review hv_plan scope="infrastructure" and apply the build project update before retrying.';
+
+function ownsBuildProject(project: Project | undefined, target: Pick<AwsBuildTarget, 'accountId' | 'region' | 'prefix' | 'environmentId' | 'buildProjectArn'>) {
+  const tags = Object.fromEntries((project?.tags ?? []).map(tag => [tag.key, tag.value]));
+  return project?.arn === buildProjectArn(target) && tags['managed-by'] === 'hypervibe' && tags['hv-environment'] === target.environmentId.toLowerCase();
+}
 
 export async function inspectAwsBuildProject(target: AwsBuildTarget, codebuild = new CodeBuildClient({ region: target.region, credentials: target.credentials })): Promise<{ webCommands: boolean } | { error: string }> {
   try {
     const arn = buildProjectArn(target);
     const response = await codebuild.send(new BatchGetProjectsCommand({ names: [arn] }));
     const project = response.projects?.[0];
-    const tags = Object.fromEntries((project?.tags ?? []).map(tag => [tag.key, tag.value]));
     const registries = project?.environment?.environmentVariables?.filter(variable => variable.name === 'REGISTRY');
-    if (response.projectsNotFound?.length || response.projects?.length !== 1 || project?.arn !== arn
-      || tags['managed-by'] !== 'hypervibe' || tags['hv-environment'] !== target.environmentId.toLowerCase()
+    if (response.projectsNotFound?.length || response.projects?.length !== 1 || !project || !ownsBuildProject(project, target)
       || project.serviceRole !== `arn:aws:iam::${target.accountId}:role/hypervibe/app/${target.prefix}-build`
       || project.environment?.type !== 'LINUX_CONTAINER' || project.environment.privilegedMode !== true
       || project.source?.type !== 'S3' || project.source.location !== `${buildBucket(target)}/source.zip`
@@ -105,7 +111,57 @@ export function awsWorkloadImages(built: AwsBuiltImages, webOverrides: string[])
   return { image: built.imageUri, ...(webImageUri ? { imagesByService: Object.fromEntries(webOverrides.map(name => [name, webImageUri])) } : {}),
     ...(built.logsUrl ? { logsUrl: built.logsUrl } : {}) };
 }
-export type AwsBuildResult = AwsBuiltImages | { error: string; logsUrl?: string; unknown?: boolean };
+export type AwsBuildResult = AwsBuiltImages | { error: string; logsUrl?: string; buildId?: string; unknown?: boolean };
+
+export async function readAwsImageBuildLogs(
+  target: Pick<AwsBuildTarget, 'accountId' | 'region' | 'prefix' | 'environmentId' | 'credentials'>,
+  buildId: string,
+  limit: number,
+  redact: string[],
+): Promise<{ status: string; failedPhases: Array<{ phase?: string; messages: string[] }>;
+  buildLogs: string; logsTruncated?: boolean; logWarning?: string }> {
+  const projectName = target.prefix + '-images';
+  const idPrefix = projectName + ':';
+  if (!buildId.startsWith(idPrefix) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(buildId.slice(idPrefix.length))) {
+    throw new Error('The CodeBuild ID does not match this environment’s image build project.');
+  }
+  const options = { region: target.region, credentials: target.credentials, maxAttempts: 1 };
+  const clean = (text: string) => redactEngineOutput(text, redact).replace(/\bnpm_[A-Za-z0-9]{36,}\b/g, '[redacted]').slice(0, 4096);
+  const codebuild = new CodeBuildClient(options);
+  const { projects } = await codebuild.send(new BatchGetProjectsCommand({ names: [buildProjectArn(target)] }));
+  if (projects?.length !== 1 || !ownsBuildProject(projects[0], target)) {
+    throw new Error('AWS could not confirm that this environment owns the image build project.');
+  }
+  const { builds } = await codebuild.send(new BatchGetBuildsCommand({ ids: [buildId] }));
+  const build = builds?.[0];
+  if (builds?.length !== 1 || build?.id !== buildId || build.projectName !== projectName ||
+    build.arn !== `arn:aws:codebuild:${target.region}:${target.accountId}:build/${buildId}` || !build.buildStatus) {
+    throw new Error('AWS could not verify the build in this environment.');
+  }
+  const failedPhases = (build.phases ?? [])
+    .filter(phase => phase.phaseStatus && phase.phaseStatus !== 'SUCCEEDED' && phase.phaseStatus !== 'IN_PROGRESS')
+    .map(phase => ({ phase: phase.phaseType, messages: (phase.contexts ?? []).flatMap(context => context.message ? [clean(context.message)] : []) }));
+  const base = { status: build.buildStatus, failedPhases };
+  const group = `/hypervibe/${target.prefix}/builds`;
+  const stream = build.logs?.streamName;
+  const startTime = build.startTime?.getTime();
+  if (build.logs?.groupName !== group || !stream || !startTime) return { ...base, buildLogs: '' };
+  try {
+    const client = new CloudWatchLogsClient(options);
+    const lines: string[] = [];
+    let nextToken: string | undefined;
+    for (let page = 0; page < 5 && lines.length < limit; page++) {
+      const result = await client.send(new FilterLogEventsCommand({ logGroupName: group, logStreamNames: [stream],
+        startTime, startFromHead: false, limit: limit - lines.length, ...(nextToken ? { nextToken } : {}) }));
+      lines.push(...(result.events ?? []).flatMap(event => typeof event.message === 'string' ? [clean(event.message)] : []));
+      nextToken = result.nextToken;
+      if (!nextToken) break;
+    }
+    return { ...base, buildLogs: lines.reverse().join('\n'), logsTruncated: Boolean(nextToken) };
+  } catch (error) {
+    return { ...base, buildLogs: '', logWarning: `CloudWatch build logs could not be read (${clean(error instanceof Error ? error.name : 'AWS error')}).` };
+  }
+}
 
 /** Reuse immutable images and request only missing outputs from one managed build. */
 export async function buildImage(target: AwsBuildTarget, source: AwsBuildSource, transport: Pick<CodeBuildClientConfig, 'requestHandler'> = {},
@@ -157,11 +213,11 @@ export async function buildImage(target: AwsBuildTarget, source: AwsBuildSource,
     await new Promise((resolve) => setTimeout(resolve, 10_000));
     try { status = (await codebuild.send(new BatchGetBuildsCommand({ ids: [id] }))).builds?.[0]?.buildStatus; } catch { /* transient; keep polling */ }
   }
-  if (status === 'IN_PROGRESS') return { error: 'The image build is still running.', logsUrl, unknown: true };
-  if (status !== 'SUCCEEDED') return { error: `The image build ${String(status ?? 'failed').toLowerCase()}; see its log.`, logsUrl };
+  if (status === 'IN_PROGRESS') return { error: 'The image build is still running.', logsUrl, buildId: id, unknown: true };
+  if (status !== 'SUCCEEDED') return { error: `The image build ${String(status ?? 'failed').toLowerCase()}; see its log.`, logsUrl, buildId: id };
   imageUri ??= await imageFor(ecr, target, tag);
   if (buildWeb) webImageUri = await imageFor(ecr, target, webTag);
-  if (!imageUri || (target.webCommands && !webImageUri)) return { error: 'The build did not publish each expected immutable image.', logsUrl };
+  if (!imageUri || (target.webCommands && !webImageUri)) return { error: 'The build did not publish each expected immutable image.', logsUrl, buildId: id };
   return { imageUri, ...(webImageUri ? { webImageUri } : {}), logsUrl };
 }
 

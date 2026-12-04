@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { planDomain, executeDomainAction, DOMAIN_VERIFY_OPERATION, DOMAIN_READY_OPERATION, type DomainContext } from '../infrastructure-engine-domain.js';
+import { planDomain, observeDomainMapping, executeDomainAction, DOMAIN_VERIFY_OPERATION, DOMAIN_READY_OPERATION, type DomainContext } from '../infrastructure-engine-domain.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const context: DomainContext = { gcpProjectId: 'dns-contract-project', region: 'us-central1', serviceName: 'web-production',
@@ -14,6 +14,46 @@ const mapping = { metadata: { name: 'app.example.com', namespace: '123456789', u
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 
 describe('Cloud Run domain source contract', () => {
+  it('recognises an observed certificate delay while rejecting stale, failed or unrelated conditions', async () => {
+    const wait = { type: 'Ready', status: 'Unknown', reason: 'CertificatePending' };
+    const observation = async (conditions: Array<{ type: string; status: string; reason?: string }>, observedGeneration = 1) => {
+      vi.stubGlobal('fetch', vi.fn(async () => json({ ...mapping, status: { ...mapping.status, conditions, observedGeneration } })));
+      return observeDomainMapping(context, mapping.metadata.name);
+    };
+    expect(await observation([wait])).toMatchObject({ state: 'present', ready: false, waitingForCertificate: true });
+    const pendingCertificate = { type: 'CertificateProvisioned', status: 'Unknown', reason: 'CertificatePending' };
+    for (const result of [await observation([{ ...wait, reason: 'RouteMissing' }, pendingCertificate]),
+      await observation([wait, { ...pendingCertificate, reason: 'CertificateFailed' }]),
+      await observation([wait, { ...pendingCertificate, status: 'True' }]), await observation([wait], 0), await observation([{ ...wait, reason: 'RouteMissing' }]),
+      await observation([wait, { type: 'DomainRoutable', status: 'False' }]), await observation([])]) {
+      expect(result).not.toHaveProperty('waitingForCertificate');
+    }
+  });
+  it.each(['ghs.googlehosted.com', 'other.example.net'])('preserves the explicitly adopted Google subdomain alias only when public DNS and HTTPS verify (%s)', async publicTarget => {
+    const host = 'app.example.com';
+    const dns = { provider: 'cloudflare' as const, zone: { id: 'zone', accountId: 'account', name: 'example.com' },
+      adoptRecords: [{ id: 'currently-adopted', name: host, type: 'CNAME' as const, values: ['ghs.googlehosted.com'] }] };
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/webResource')) return json(owned);
+      if (url.pathname.includes('/domainmappings/')) return json({ ...mapping, status: { ...mapping.status,
+        resourceRecords: [{ type: 'A', rrdata: '216.239.32.21' }, { type: 'AAAA', rrdata: '2001:4860:4802:32::15' }] } });
+      if (url.hostname === host) return new Response('healthy');
+      if (url.hostname === 'dns.google') return json({ Status: 0, TC: false, AD: false, CD: false, Question: [{ name: host, type: 5 }],
+        Answer: [{ name: host + '.', type: 5, data: publicTarget + '.' }] });
+      throw new Error('Unexpected endpoint');
+    }));
+    const plan = await planDomain(context, host, '/', 'example.com', dns);
+    if (publicTarget !== 'ghs.googlehosted.com') {
+      expect(plan.blocked).toMatch(/alias/i);
+      expect(plan.dnsRecords).toBeUndefined();
+      return;
+    }
+    expect(plan).toMatchObject({ serving: true, retainedAlias: { id: 'currently-adopted', target: publicTarget },
+      dnsRecords: [{ key: 'gcp_domain_cname', name: host, type: 'CNAME', values: [publicTarget], proxied: false }] });
+    expect(plan.mapping?.dnsRecords?.map(r => r.type)).toEqual(['A', 'AAAA']);
+  });
+
   it('plans base-domain ownership TXT before any mapping traffic requirements', async () => {
     const requests: Array<{ url: string; body?: unknown }> = [];
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

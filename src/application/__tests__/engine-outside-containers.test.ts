@@ -1,5 +1,5 @@
 import { hashEnvValue } from '../../domain/ports/observe.port.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,9 @@ import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.j
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { CLOUD_PREPARE_PROFILES, QUEUE_PREPARE_ADDON } from '../../domain/services/cloud-prepare.js';
+import * as cloudPreparation from '../../domain/services/cloud-prepare.execute.js';
+import { launchEnvironment } from '../launch.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
@@ -69,6 +72,38 @@ function fixture() {
   vi.stubGlobal('fetch', fetch);
   return { ctx, project, environment, spec, configurations, enginePlan, fetch, setState: (value: typeof state) => { state = value; } };
 }
+
+it('guides a queue owner to missing project setup without asking for queue access again', async () => {
+  const { ctx, project, spec, enginePlan } = fixture();
+  spec.environments.staging!.queues = { mail: {} };
+  const profile = CLOUD_PREPARE_PROFILES.cloudrun;
+  const record = { version: profile.version, preparedAt: '2026-01-01', gcpProjectId: 'demo-project',
+    requiredApis: [...QUEUE_PREPARE_ADDON.requiredApis], requiredRoles: [...QUEUE_PREPARE_ADDON.requiredRoles] };
+  const save = (base: boolean) => ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: {
+    ...record, ...(base && { requiredApis: [...profile.requiredApis, ...record.requiredApis],
+      requiredRoles: [...profile.requiredRoles, ...record.requiredRoles], artifactRepositoryRegions: ['us-central1'] }),
+  } } }));
+  const params = { project, spec, specRevision: 1, environmentName: 'staging' };
+  const prepare = vi.spyOn(cloudPreparation, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview' });
+  for (const priorQueueGrant of [false, true]) {
+    if (priorQueueGrant) save(false);
+    const plan = await planInfrastructureEngine(ctx, params);
+    expect(plan).toMatchObject({ blocked: [expect.stringMatching(/project setup.*hv_launch/i)] });
+    expect(JSON.stringify(plan)).not.toContain('queueAccess=');
+    expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'gcp-region' });
+    expect(prepare.mock.lastCall?.[0]).not.toHaveProperty('queueAccess');
+  }
+  save(true);
+  expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'ready' });
+  await planInfrastructureEngine(ctx, params);
+  expect(enginePlan).toHaveBeenCalled();
+  ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: {
+    ...record, requiredApis: profile.requiredApis, requiredRoles: profile.requiredRoles, artifactRepositoryRegions: ['us-central1'],
+  } } }));
+  expect(await planInfrastructureEngine(ctx, params)).toMatchObject({ blocked: [expect.stringContaining('queueAccess="lifecycle"')] });
+  expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'queues' });
+  expect(prepare.mock.lastCall?.[0]).toMatchObject({ queueAccess: 'lifecycle', confirm: false });
+});
 
 it('uses the owned native Google secret version when comparing a private runtime value', async () => {
   const f = fixture();
@@ -167,7 +202,19 @@ describe('Google Cloud teardown plan', () => {
     const f = fixture();
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'web-1' } },
       engine: { kind: 'opentofu', storage: ['files'], secrets: ['hv-staging-legacy-key'], importedSecrets: ['LEGACY_KEY'] } });
-    f.enginePlan.mockImplementation(async ({ configuration }) => {
+    const prefix = 'projects/demo-project/locations/us-central1/';
+    const deleted = [
+      { type: 'google_cloud_scheduler_job', id: prefix + 'jobs/managed-schedule' },
+      { type: 'google_workflows_workflow', id: prefix + 'workflows/managed-waker' },
+      { type: 'google_pubsub_subscription', id: 'projects/demo-project/subscriptions/managed-subscription' },
+    ];
+    f.enginePlan.mockImplementation(async ({ configuration, verifyPlannedChanges }) => {
+      const row = ({ type, id }: typeof deleted[number], operation: string) => ({ type, address: type + '.resource', mode: 'managed',
+        change: { actions: [operation], before: { id } } });
+      expect(() => verifyPlannedChanges!({ resource_changes: [row({ ...deleted[0]!, id: 'projects/other/locations/europe-west1/jobs/mismatch' }, 'delete')] }))
+        .toThrow('reviewed Google project and region');
+      expect(verifyPlannedChanges!({ resource_changes: [...deleted.map(target => row(target, 'delete')),
+        row({ ...deleted[0]!, id: prefix + 'jobs/retained' }, 'no-op')] })).toBe(true);
       f.configurations.push(configuration);
       const segment = { id: 'engine-segment', engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { google: '8.9.0' } };
       const mapped = [...new Map(Object.values(configuration.resources).map((resource) => [resource.actionId, resource])).values()]
@@ -177,6 +224,8 @@ describe('Google Cloud teardown plan', () => {
     });
     const planned = await planGcpTeardown(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' });
     if ('blocked' in planned) throw new Error(planned.blocked.join('; '));
+    const saved = f.ctx.repos.runs.findById(planned.planRunId)!;
+    expect(saved.plan).toMatchObject({ engine: { teardownResourceIds: deleted.map(target => target.id) } });
     const ids = planned.actions.map((action) => action.id);
     expect(ids[0]).toBe('storage-empty:files');
     expect(ids.at(-1)).toBe('cleanup:leftovers');
@@ -241,13 +290,41 @@ describe('outside keys under the engine container boundary', () => {
     expect(JSON.stringify(f.configurations.at(-1)!.files['cloudrun.tf.json'])).not.toContain('secret_key_ref');
   });
 
-  it('preserves the migration container round before its private value transfer', async () => {
+  it('keeps the running app’s secret version and access grant while a replacement value is waiting for import', async () => {
+    const f = fixture();
+    f.spec.environments.staging!.hosting.gcpRuntimeSecretGrants = 'per-secret';
+    f.setState('ready');
+    const params = { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' };
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { pendingImportedSecrets: ['API_KEY'] } });
+    const plan = await planInfrastructureEngine(f.ctx, params);
+    if ('blocked' in plan) throw new Error(plan.blocked.join(', '));
+    // Captured from 823a010e before the import was requested, with the same enabled secret version.
+    const previous = JSON.parse(readFileSync(new URL('./fixtures/gcp-before-secret-import.json', import.meta.url), 'utf8'));
+    expect(f.configurations.at(-1)!.files).toMatchObject(previous);
+
+    f.setState('foreign');
+    expect(await planInfrastructureEngine(f.ctx, params)).toMatchObject({ blocked: [expect.stringContaining('ownership')] });
+    expect(f.configurations).toHaveLength(1);
+  });
+
+  it.each(['absent', 'empty'] as const)('keeps an %s secret out of the app until its migration value arrives', async state => {
     const f = fixture();
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { pendingImportedSecrets: ['API_KEY'] } });
-    f.setState('empty');
+    f.setState(state);
     const planned = await planInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' });
     expect(planned).not.toHaveProperty('blocked');
     expect(JSON.stringify(f.configurations.at(-1)!.files['cloudrun.tf.json'])).not.toContain('secret_key_ref');
+  });
+
+  it('leaves a new import out of the app even if an owned container already has a version', async () => {
+    const f = fixture();
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { pendingImportedSecrets: ['NEW_IMPORT'] } });
+    f.setState('ready');
+    const plan = await planInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' });
+    expect(plan).not.toHaveProperty('blocked');
+    const web = JSON.stringify(f.configurations.at(-1)!.files['cloudrun.tf.json']);
+    expect(web).toContain('"API_KEY"');
+    expect(web).not.toContain('NEW_IMPORT');
   });
 
   it.each(['absent', 'unknown', 'foreign'] as const)('blocks collection before opening a page for %s containers', async (state) => {

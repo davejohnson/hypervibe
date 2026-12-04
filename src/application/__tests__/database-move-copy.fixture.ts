@@ -135,8 +135,8 @@ export interface Run { result: DatabaseMoveCopyResult; output: string; code: num
  * the target once the real restore has finished; `path` puts other stand-ins first. Whatever happens, the job must exit 0
  * and print exactly one line: its result. Anything else in its output could be a database message.
  */
-export async function copy(source: Database, target: Database, env: Record<string, string> = {}, afterRestore?: string, before = ''): Promise<Run> {
-  const script = databaseMoveCopyScript().replaceAll('/tmp/hv-move', work);
+export async function copy(source: Database, target: Database, env: Record<string, string> = {}, afterRestore?: string, before = '', program = databaseMoveCopyScript()): Promise<Run> {
+  const script = program.replaceAll('/tmp/hv-move', work);
   const { output, code } = await new Promise<{ output: string; code: number | null }>((resolve) => {
     const child = spawn(shell, ['-c', script], { env: { PATH: `${before}${afterRestore || env.WRAP_KEYS ? `${shims}:` : ''}${bin}:${process.env.PATH}`, SOURCE_DATABASE_URL: source.url, DATABASE_URL: target.url, PGTZ: 'UTC',
       MOVE_SOURCE_IDENTITY: source.identity, MOVE_TARGET_IDENTITY: target.identity, REAL_BIN: bin, ...(afterRestore ? { AFTER_RESTORE: afterRestore } : {}), ...env } });
@@ -174,13 +174,14 @@ beforeAll(async () => {
   ].join('\n'));
   chmodSync(path.join(shims, 'pg_restore'), 0o755);
   for (const side of ['own', 'shared'] as const) {
+    const serverBin = side === 'shared' ? process.env.HYPERVIBE_TEST_MOVE_TARGET_BIN ?? bin : bin;
     const directory = path.join(root, side);
     const socket = path.join(directory, 's');
     mkdirSync(socket, { recursive: true });
-    execFileSync(`${bin}/initdb`, ['-D', path.join(directory, 'data'), '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { stdio: 'pipe' });
+    execFileSync(`${serverBin}/initdb`, ['-D', path.join(directory, 'data'), '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { stdio: 'pipe' });
     writeFileSync(path.join(directory, 'data/postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\n`);
     writeFileSync(path.join(directory, 'data/pg_hba.conf'), 'local all boot trust\nlocal all all scram-sha-256\n');
-    execFileSync(`${bin}/pg_ctl`, ['-D', path.join(directory, 'data'), '-l', path.join(directory, 'postgres.log'), '-w', 'start'], { stdio: 'pipe' });
+    execFileSync(`${serverBin}/pg_ctl`, ['-D', path.join(directory, 'data'), '-l', path.join(directory, 'postgres.log'), '-w', 'start'], { stdio: 'pipe' });
     servers[side] = { directory, socket, boot: undefined as never };
     servers[side].boot = await connect(side, 'boot', undefined, 'postgres');
   }

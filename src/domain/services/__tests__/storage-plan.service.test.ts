@@ -348,6 +348,28 @@ describe('storage-plan.service', () => {
     });
   });
 
+  it('retires only the exact historical Railway archive explicitly selected by its owner', () => {
+    const scope = { projectId: 'rp', environmentId: 're' };
+    const archive = { provider: 'railway', externalId: 'bucket-1', region: 'sjc', instanceScope: scope, purpose: 'backup', services: [], envKeys: [] };
+    const environment = env({ storageProviders: { railway: scope }, storage: { archive } });
+    const live = observed([{ provider: 'railway', kind: 'object', name: 'archive', externalId: 'bucket-1', instanceScope: scope,
+      region: 'sjc', status: 'ready', objectCount: 14 }]);
+    const target = { name: 'archive', provider: 'railway', externalId: 'bucket-1', ...scope };
+    const plan = (retireArchive?: typeof target, observation: ObservedState | null = live) =>
+      planStorage({ environment, observed: observation, environmentSpec: environmentSpecSchema.parse({
+        hosting: { provider: 'railway' }, services: {}, backups: { mode: 'disabled', reason: 'Production has moved.', retireArchive },
+      }) });
+    expect(plan().actions).toEqual([]);
+    expect(plan(target).actions).toEqual([expect.objectContaining({ type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
+      metadata: expect.objectContaining({ retireArchive: true, objectCount: 14, externalId: 'bucket-1', instanceScope: scope }) })]);
+    for (const alternate of [{ ...target, environmentId: 'other' }, { ...target, externalId: 'other' }]) {
+      expect(plan(alternate).actions.some(action => action.type === 'destroy')).toBe(false);
+    }
+    for (const unknown of [null, observed(), { ...live, completeness: { storage: 'unknown' as const } }]) {
+      expect(plan(target, unknown).actions.some(action => action.type === 'destroy')).toBe(false);
+    }
+  });
+
   it('blocks only the removed storage provider whose inventory is unknown', () => {
     const withoutStorage = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { api: {} } });
     const environment = env({

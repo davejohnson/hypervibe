@@ -68,7 +68,7 @@ function postgres(value: unknown, host: string): URL {
 }
 
 /** Read-only recovery for older engine bindings. Nothing is guessed from mutable project/environment names. */
-export async function recoverNativeEngineDatabaseBinding(project: Project, environment: Environment, provider: 'aws' | 'azure', rawCredentials: unknown): Promise<AwsDatabaseBinding | AzureDatabaseBinding> {
+export async function recoverNativeEngineDatabaseBinding(project: Project, environment: Environment, provider: 'aws' | 'azure', rawCredentials: unknown, onCredentialRejected?: () => boolean): Promise<AwsDatabaseBinding | AzureDatabaseBinding> {
   const binary = await ensureEngineBinary();
   if (!binary.ok) throw new Error('The private engine is unavailable for database ownership recovery.');
   const engine = new OpenTofuEngine({ binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir() });
@@ -84,7 +84,7 @@ export async function recoverNativeEngineDatabaseBinding(project: Project, envir
       const { awsProjectOperatorAuthentication, awsProjectStateBucket } = await import('../../../application/aws-project-operator.js');
       access = await awsProjectOperatorAuthentication(connection.accountId, stateRegion, awsProjectStateBucket(repository, project.name, connection.accountId, stateRegion), project.name, repository);
       if ('blocked' in access) throw new Error(access.blocked);
-    } else access = await awsEngineAuthentication(connection);
+    } else access = await awsEngineAuthentication(connection, undefined, undefined, onCredentialRejected);
     const auth = withProjectState(access, environment, repository, { provider: 'aws', account: connection.accountId, region: stateRegion }, project.name);
     const awsBinding = environment.platformBindings?.aws as { databasePlacement?: 'app' | 'dedicated' } | undefined;
     const serverState = awsBinding?.databasePlacement === 'dedicated' ? { ...state('project-shared'), environmentId: environment.id } : state('project-shared');
@@ -146,7 +146,7 @@ export async function recoverNativeEngineDatabaseBinding(project: Project, envir
   const prefix = `/subscriptions/${connection.subscriptionId}/resourceGroups/${connection.resourceGroup}/providers/Microsoft.DBforPostgreSQL/flexibleServers/`;
   if (!own.ok || !own.present || !server.id.toLowerCase().startsWith(prefix.toLowerCase())
     || !/^https:\/\/[a-z0-9-]{3,24}\.vault\.azure\.net\/secrets\/[a-zA-Z0-9-]+$/.test(own.value)) throw new Error('The exact environment and database engine states could not be correlated.');
-  const secret = await azureRest(new AzureTokens(connection), AZURE_SCOPES.vault, 'GET', `${own.value}?api-version=7.4`);
+  const secret = await azureRest(new AzureTokens(connection, fetch, onCredentialRejected), AZURE_SCOPES.vault, 'GET', `${own.value}?api-version=7.4`);
   if (secret.status !== 200 || !text(secret.body.id).startsWith(`${own.value}/`)) throw new Error('The exact environment database credential could not be read.');
   const url = postgres(secret.body.value, server.host);
   return { serverId: server.id, subscriptionId: connection.subscriptionId, resourceGroup: connection.resourceGroup, host: server.host,

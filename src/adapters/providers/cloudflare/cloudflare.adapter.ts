@@ -205,7 +205,7 @@ interface CloudflareResponse<T> {
 }
 
 class CloudflareApiError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly providerCodes: number[] = []) {
     super(message);
     this.name = 'CloudflareApiError';
   }
@@ -417,7 +417,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
   }
 
   private async rawRequest(
-    method: 'GET' | 'PUT',
+    method: 'GET' | 'PUT' | 'DELETE',
     endpoint: string,
     options: { body?: string; contentType?: string } = {}
   ): Promise<Response> {
@@ -432,7 +432,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       signal: AbortSignal.timeout(60_000),
     });
     if (!response.ok) {
-      throw new CloudflareApiError(`Cloudflare API error: HTTP ${response.status}`, response.status);
+      const failure = await response.json().catch(() => undefined) as { success?: boolean; errors?: { code: number }[] } | undefined;
+      const codes = !response.redirected && failure?.success === false && Array.isArray(failure.errors) ? failure.errors.map(e => e.code) : [];
+      throw new CloudflareApiError(`Cloudflare API error: HTTP ${response.status}`, response.status, codes);
     }
     return response;
   }
@@ -551,6 +553,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
           existing = await (await this.rawRequest('GET', `/accounts/${scope.accountId}/workers/scripts/${encodeURIComponent(expected.name)}`)).text();
         } catch (error) {
           if (!(error instanceof CloudflareApiError) || error.status !== 404) {
+            if (error instanceof CloudflareApiError && error.status === 403) {
+              throw new Error(`The Cloudflare access saved for ${hostname} is not allowed to read Workers in its account. The maintenance page and traffic forwarding need a token with Workers Scripts and Workers Routes edit permission; connect a new token for this domain, then retry. Nothing was written.`);
+            }
             throw new Error(`Whether a Cloudflare Worker named ${expected.name} already exists could not be read. Nothing was written.`);
           }
         }
@@ -693,6 +698,75 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
       return { success: true, message: `Traffic for ${hostname} now uses the reviewed target`, data: { binding: nextBinding, applied: 1, skipped: 0 } };
     } catch (error) {
       return { success: false, message: `Traffic for ${hostname} was not switched`, error: error instanceof Error ? error.message : 'Traffic routing failed' };
+    }
+  }
+
+  async verifyTrafficScript(binding: TrafficEdgeBinding): Promise<boolean> {
+    try {
+      const expected = this.trafficScript(binding.hostname, binding);
+      await this.verifyRetainedTrafficRoute(binding.hostname, binding);
+      if (binding.scriptName !== expected.name || binding.contentHash !== expected.contentHash) return false;
+      const response = await this.rawRequest('GET', `/accounts/${binding.accountId}/workers/scripts/${encodeURIComponent(binding.scriptName)}`);
+      return (await response.text()) === expected.source;
+    } catch { return false; }
+  }
+
+  async inspectRetiredForwarder(binding: TrafficEdgeBinding): Promise<'owned' | 'absent'> {
+    const expected = this.trafficScript(binding.hostname, binding);
+    const zone = (await this.request<{ id: string; account: { id: string } }>('GET', '/zones/' + binding.zoneId)).result;
+    if (zone.id !== binding.zoneId || zone.account?.id !== binding.accountId || expected.name !== binding.scriptName || expected.contentHash !== binding.contentHash) {
+      throw new Error('The forwarding script or Cloudflare zone differs from the saved identity.');
+    }
+    const workers = '/accounts/' + binding.accountId + '/workers';
+    const script = workers + '/scripts/' + encodeURIComponent(expected.name);
+    let source: Response;
+    try { source = await this.rawRequest('GET', script); }
+    catch (error) { if (error instanceof CloudflareApiError && error.status === 404 && error.providerCodes.includes(10007)) return 'absent'; throw error; }
+    if (await source.text() !== expected.source) throw new Error('The Worker source differs from the forwarding script Hypervibe installed.');
+    const worker = (await this.request<{ name: string; id: string; references: Record<string, unknown> }>('GET', workers + '/workers/' + encodeURIComponent(expected.name))).result;
+    const refs = worker?.references;
+    if (!worker?.id || worker.name !== expected.name || !refs || ['workers', 'domains', 'dispatch_namespace_outbounds', 'durable_objects', 'queues'].some(k => !Array.isArray(refs[k]))
+      || Object.values(refs).some(items => !Array.isArray(items) || items.length !== 0)) throw new Error('Cloudflare reports a caller for this Worker or an incomplete dependency inventory.');
+    // Cloudflare lists all routes attached to this service here, including routes on other zones.
+    const routes = await this.request<unknown[]>('GET', workers + '/services/' + encodeURIComponent(expected.name) + '/environments/production/routes');
+    if (!Array.isArray(routes.result) || routes.result.length || (routes.result_info && routes.result_info.total_count !== 0)) {
+      throw new Error('The forwarding script still has a Cloudflare route or its route inventory is incomplete.');
+    }
+    const settings = (await this.request<{ bindings: unknown[] }>('GET', script + '/settings')).result;
+    const schedules = (await this.request<{ schedules: unknown[] }>('GET', script + '/schedules')).result;
+    const subdomain = (await this.request<{ enabled: boolean; previews_enabled?: boolean }>('GET', script + '/subdomain')).result;
+    if (!Array.isArray(settings?.bindings) || settings.bindings.length || !Array.isArray(schedules?.schedules) || schedules.schedules.length ||
+      subdomain?.enabled !== false || subdomain.previews_enabled !== false) throw new Error('The forwarding Worker still has a hostname, schedule or binding, or Cloudflare could not confirm its settings.');
+    return 'owned';
+  }
+
+  async deleteRetiredForwarder(binding: TrafficEdgeBinding): Promise<void> {
+    if (await this.inspectRetiredForwarder(binding) === 'absent') return;
+    // A non-forced delete lets Cloudflare reject dependencies added by other Workers.
+    const script = '/accounts/' + binding.accountId + '/workers/scripts/' + encodeURIComponent(binding.scriptName);
+    try { await this.rawRequest('DELETE', script + '?force=false'); } catch { /* reconcile a lost response */ }
+    if (await this.inspectRetiredForwarder(binding) !== 'absent') throw new Error('Cloudflare did not confirm deletion of the reviewed script. Its direct Google hostname is still in service.');
+  }
+
+  async withdrawTrafficRoute(binding: TrafficEdgeBinding): Promise<Receipt> {
+    try {
+      const hostname = normalizedEdgeHostname(binding.hostname);
+      const expected = this.trafficScript(hostname, binding);
+      if (binding.scriptName !== expected.name || binding.contentHash !== expected.contentHash) throw new Error('The retained forwarding identity changed.');
+      // Confirm the exact saved zone belongs to the original account before using its route ID.
+      const zone = await this.request<{ id: string; account: { id: string } }>('GET', `/zones/${binding.zoneId}`);
+      if (zone.result.id !== binding.zoneId || zone.result.account?.id !== binding.accountId) throw new Error('The retained Cloudflare zone changed.');
+      const routes = await this.listPaginated<{ id: string; pattern: string; script?: string }>(`/zones/${binding.zoneId}/workers/routes`);
+      const matching = routes.find(route => route.id === binding.routeId);
+      if (matching) {
+        await this.verifyRetainedTrafficRoute(hostname, binding);
+        await this.request('DELETE', `/zones/${binding.zoneId}/workers/routes/${binding.routeId}`);
+      }
+      const after = await this.listPaginated<{ id: string; pattern: string }>(`/zones/${binding.zoneId}/workers/routes`);
+      if (after.some(route => route.id === binding.routeId || route.pattern.toLowerCase() === hostname + '/*')) throw new Error('The reviewed route is still present or was replaced.');
+      return { success: true, message: 'The retained Cloudflare Worker route is absent.' };
+    } catch {
+      return { success: false, message: 'The exact Cloudflare Worker route could not be verified as withdrawn. Plan again to observe its current identity.' };
     }
   }
 

@@ -10,7 +10,7 @@ import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
-import { nativeDatabaseProvider, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
+import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
 import { HEALTH_CHECK_PATH_ERROR, HEALTH_CHECK_PATH_PATTERN } from './health-check-path.js';
 export { dnsSpecSchema, dnsSecurityPolicySchema } from './dns.schema.js';
@@ -331,6 +331,11 @@ export const databaseSpecSchema = z.object({
    * database on a project server. New dedicated databases retain per-environment settings.
    */
   placement: z.enum(['app', 'dedicated']).optional(),
+  /**
+   * How many connections this environment's database on a shared Cloud SQL server accepts at once
+   * (default 5). An app with a web service, a worker and scheduled jobs usually needs more.
+   */
+  connections: z.number().int().min(1).max(sharedCloudSqlConnections.max).optional(),
   /** Use this app environment's existing dedicated Cloud SQL instance for a new isolated tenant. */
   hostEnvironment: z.string().min(1).optional(),
   /** Enable IAM-authenticated Data API queries on an existing dedicated Cloud SQL host. */
@@ -1280,8 +1285,7 @@ const AUTO_TIERING_HOSTING: Record<string, { hosting: string; cloud: string }> =
 /** Why autoTiering cannot be honored for this bucket; undefined when it can. A declared setting is never silently dropped. */
 export function autoTieringProblem(storageProvider: string, hostingProvider: string): string | undefined {
   if (storageProvider === 'azureblob') {
-    return 'autoTiering is not available on Azure. Azure tracks when files were last read for a whole storage account, which every container in the environment shares, '
-      + 'and it charges for reading files it has moved to a cooler tier, so Hypervibe cannot offer the same setting for one container. Remove autoTiering.';
+    return 'Azure Smart tier sets the default for the whole storage account, including other containers. Remove autoTiering from this container.';
   }
   const supported = AUTO_TIERING_HOSTING[storageProvider];
   if (!supported) return 'autoTiering is available only for Google Cloud Storage ("gcs") and Amazon S3 ("s3") buckets. Remove autoTiering.';
@@ -1741,7 +1745,13 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
       fileReferenceQueries: z.array(z.object({ storageName: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),
         query: z.string().trim().min(1).max(16000) }).strict()).max(32).optional(),
     }).strict(),
-    z.object({ mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500) }).strict(),
+    z.object({
+      mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500),
+      retireArchive: z.object({
+        name: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/), provider: z.literal('railway'),
+        externalId: z.string().trim().min(1), projectId: z.string().trim().min(1), environmentId: z.string().trim().min(1),
+      }).strict().optional(),
+    }).strict(),
   ]).optional(),
   cache: cacheSpecSchema.optional(),
   domain: z.string().min(1).optional(),
@@ -1819,6 +1829,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: 'custom', path: ['database', 'appAccess'],
       message: 'database.appAccess applies only to a dedicated Cloud SQL database. Remove this field when using a shared server or another provider.' });
   }
+  if (environment.database?.connections !== undefined && (environment.hosting.provider !== 'cloudrun' || environment.database.provider !== 'cloudsql'
+    || environment.database.placement !== 'app' || environment.database.hostEnvironment)) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'connections'],
+      message: 'database.connections applies only to a database on the app\'s shared Cloud SQL server (placement "app"). A dedicated server, a database hosted on another environment\'s server, AWS and Azure do not take this setting.' });
+  }
   if (restore && (environment.hosting.provider === 'railway' ||
     environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
     ('backupRunId' in restore && environment.hosting.provider !== 'cloudrun'))) {
@@ -1887,6 +1902,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (databaseBootstrap && !Object.hasOwn(environment.services, databaseBootstrap.service)) {
     ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization', 'bootstrap', 'service'],
       message: 'Database bootstrap requires an explicitly declared application service.' });
+  }
+  if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
+    ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
   }
   if (environment.backups?.mode === 'daily') {
     const destination = environment.backups.destination;
@@ -2364,6 +2382,7 @@ export const projectSpecFieldsSchema = z.object({
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
   primaryEnvironment: z.string().min(1).optional(),
+  environmentNames: z.record(z.string().min(1), z.string().regex(/^[a-z][a-z0-9-]{0,62}$/)).optional(),
   /** USD per modeled month for optional Google frontends across this app. */
   googleRoutingBudgetUsd: z.number().nonnegative().finite().optional(),
   databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
@@ -2389,6 +2408,14 @@ export const projectSpecFieldsSchema = z.object({
 
 // A spec edit fills defaults before validating relationships between environments.
 export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spec, ctx) => {
+  const usedNames = new Set<string>();
+  for (const [key, name] of Object.entries(spec.environmentNames ?? {})) {
+    if (!Object.hasOwn(spec.environments, key) || Object.hasOwn(spec.environments, name)
+      || name === 'repository' || Object.hasOwn(Object.prototype, name) || usedNames.has(name)) {
+      ctx.addIssue({ code: 'custom', path: ['environmentNames', key], message: 'Each public name must identify one declared environment and leave all existing keys unambiguous.' });
+    }
+    usedNames.add(name);
+  }
   const routingProblem = googleRoutingBudgetProblem(spec);
   if (routingProblem) ctx.addIssue({ code: 'custom', path: ['googleRoutingBudgetUsd'], message: routingProblem });
   if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
@@ -2411,6 +2438,17 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         && other.recaptcha.existingKey?.split('/').at(-1) === env.recaptcha!.existingKey!.split('/').at(-1))) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', 'existingKey'],
           message: 'A reCAPTCHA key may belong to only one app environment.' });
+      }
+    }
+    if (env.database?.connections !== undefined && env.database.placement === 'app' && !env.database.hostEnvironment) {
+      // One server per Google project and region; every environment on it counts, at its own setting or the default.
+      const sharing = Object.entries(spec.environments).filter(([, other]) => other.hosting.provider === 'cloudrun' && other.database?.provider === 'cloudsql'
+        && other.database.placement === 'app' && !other.database.hostEnvironment && (other.hosting.gcpProjectId ?? '') === (env.hosting.gcpProjectId ?? '')
+        && (other.hosting.region ?? 'us-central1') === (env.hosting.region ?? 'us-central1'));
+      const total = sharing.reduce((sum, [, other]) => sum + (other.database!.connections ?? sharedCloudSqlConnections.perEnvironment), 0);
+      if (total > sharedCloudSqlConnections.serverBudget) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'connections'],
+          message: `The environments on this app's shared database server (${sharing.map(([name]) => name).join(', ')}) would be allowed ${total} connections together; the server has room for ${sharedCloudSqlConnections.serverBudget}. Lower database.connections, or give one environment its own server with placement "dedicated" (about the same monthly cost as the shared server).` });
       }
     }
     if (env.database?.allowWorkerQueries && (env.hosting.provider !== 'cloudrun' || env.database.provider !== 'cloudsql'

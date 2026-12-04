@@ -1,8 +1,10 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterAll, describe, expect, it } from 'vitest';
-import { stateAddresses } from '../engine.js';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { OpenTofuEngine, stateAddresses } from '../engine.js';
+import { configurationDigest, engineStatePaths, ensureEngineStateDirectories, fileDigest } from '../workspace.js';
+import { OPENTOFU_VERSION } from '../versions.js';
 import { runTofu } from '../runner.js';
 
 // #559: state that was cut off or cannot be parsed is no evidence. A missing
@@ -15,6 +17,33 @@ function fakeBinary(bytes: number): string {
   fs.writeFileSync(file, `#!/bin/sh\nhead -c ${bytes} /dev/zero | tr '\\0' 'a'\n`, { mode: 0o755 });
   return file;
 }
+
+it.each([['no-op', 'succeeded'], ['update', 'unknown']])('settles an interrupted import with a planned %s from the available evidence', async (operation, expected) => {
+  const address = 'google_storage_bucket.build_source';
+  const state = { provider: 'gcp' as const, projectId: 'demo', environmentId: 'staging', partition: 'project-shared' as const };
+  const paths = engineStatePaths(state, directory);
+  ensureEngineStateDirectories(paths);
+  const planId = 'partial-' + operation, planFile = path.join(paths.plans, planId + '.tfplan');
+  const config = { files: {}, resources: {} };
+  fs.writeFileSync(planFile, 'synthetic plan');
+  fs.writeFileSync(path.join(paths.plans, planId + '.config.json'), JSON.stringify(config));
+  const engine = new OpenTofuEngine({ binary: 'fake', cipher: {} as never, dataDir: directory });
+  const boundary = engine as unknown as { prepare(): Promise<unknown>; run(command: { kind: string }): Promise<unknown> };
+  vi.spyOn(boundary, 'prepare').mockResolvedValue({ ok: true, directory: fs.mkdtempSync(path.join(directory, 'apply-')), env: {}, redact: [] });
+  let applied = false;
+  vi.spyOn(boundary, 'run').mockImplementation(async command => {
+    if (command.kind === 'show-plan') return { exitCode: 0, stdout: JSON.stringify({ resource_changes: [{ address, type: 'google_storage_bucket',
+      change: { actions: [operation], importing: { id: 'test-bucket' }, before: {}, after: {} } }] }) };
+    if (command.kind === 'show-state') return { exitCode: 0, stdout: JSON.stringify({ values: { root_module: { resources: applied ? [{ address, mode: 'managed' }] : [] } } }) };
+    if (command.kind === 'apply') { applied = true; return { exitCode: 1, interrupted: true, stdout: '', stderr: 'interrupted' }; }
+    throw new Error('Unexpected engine operation');
+  });
+  const result = await engine.apply({ state, planId, auth: { env: {}, redact: [] }, approvedAddresses: [address],
+    backend: { providerRequirements: {} } as never, segment: { id: planId, engine: 'opentofu', addresses: [address], providerVersions: {},
+      engineVersion: OPENTOFU_VERSION, planDigest: fileDigest(planFile), configurationDigest: configurationDigest(config) } });
+  expect(applied).toBe(true);
+  expect(result.outcomes[address]).toBe(expected);
+});
 
 describe('engine output capture', () => {
   it('says when output was cut off at the capture limit', async () => {

@@ -10,6 +10,7 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { CommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
+import * as githubSignIn from '../../application/github-sign-in.js';
 import * as engine from '../../application/infrastructure-engine.js';
 import * as secrets from '../../application/secret-rotation.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
@@ -111,6 +112,20 @@ it('captures the other answers the companion refresh decodes', async () => {
     const origin = 'https://github.com/example/companion-refresh.git';
     execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', origin]);
     ctx.repos.projects.update(project.id, { gitRemoteUrl: origin });
+    const connect = vi.spyOn(githubSignIn, 'connectGitHub');
+    const repository = 'example/companion-refresh';
+    const chooseUrl = 'https://github.com/apps/hypervibe-auth/installations/new';
+    const gitHubRequest = { provider: 'github', action: 'connect' };
+    connect.mockResolvedValueOnce({ status: 'waiting', userCode: 'ABCD-EFGH', verificationUrl: 'https://github.com/login/device', expiresAt: '2026-11-17T12:15:00.000Z' });
+    captures.gitHubWaiting = await commands.execute('hv_connections', gitHubRequest);
+    for (const state of ['ready', 'choose', 'unknown'] as const) {
+      connect.mockResolvedValueOnce({ status: 'connected', login: 'octo', accounts: ['example'], chooseUrl,
+        repositoryAccess: state === 'choose' ? { state, repository, chooseUrl } : { state, repository } });
+      captures['gitHub' + state] = await commands.execute('hv_connections', gitHubRequest);
+    }
+    expect(connect).toHaveBeenLastCalledWith({ repository });
+    connect.mockRestore();
+
     vi.stubGlobal('fetch', vi.fn(async (url: unknown, init: RequestInit = {}) => {
       if (init.method === 'POST' && String(url).endsWith('/actions/workflows/101/dispatches')) return new Response(null, { status: 204 });
       if (String(url).startsWith('https://web.example.com')) return new Response('ok', { status: 200 });
@@ -134,6 +149,12 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.ciDeployment = await runWithWorkspaceDirectories([], () => commands.execute('hv_ci_trigger', {
       project: project.name, definition: '101', ref: 'main', inputs: { commit_sha: 'a'.repeat(40), environment: 'production' },
     }));
+    const renamed = await commands.execute('hv_spec', { project: project.name, renameEnvironment: { from: 'production', to: 'live' } });
+    expect(renamed).toMatchObject({ ok: true });
+    const named = await commands.execute('hv_spec', { project: project.name });
+    const topology = named.data as { project: { name: string }; revision: number; spec: { environments: Record<string, unknown> }; environmentKeys: Record<string, string> };
+    captures.renamedTopology = { ok: named.ok, data: { project: { name: topology.project.name }, revision: topology.revision,
+      spec: { environments: topology.spec.environments }, environmentKeys: topology.environmentKeys } };
     captures.removed = await commands.execute('hv_connections', { action: 'remove', provider: 'github', scope: 'example/companion-refresh' });
   } finally {
     process.chdir(cwd);

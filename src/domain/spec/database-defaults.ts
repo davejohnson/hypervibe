@@ -2,6 +2,11 @@ import type { EnvironmentSpec, ProjectSpec } from './spec.schema.js';
 import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js';
 
 /** Applied on a new declaration, independently of the environment's name. */
+/**
+ * A shared Cloud SQL server is the smallest size, which accepts about 25 connections. Each environment's
+ * database gets a share; what is left over is for Google's own sessions and Hypervibe's administration.
+ */
+export const sharedCloudSqlConnections = { perEnvironment: 5, max: 20, serverBudget: 20 } as const;
 export const newCloudSqlSettings = { placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only' } as const;
 export const sharedCloudSqlMajor = 16;
 export const sharedPostgresMajor = 17;

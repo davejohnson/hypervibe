@@ -40,6 +40,8 @@ import { runGcpProjectRemoval } from '../../application/gcp-project-removal.js';
 import { runAwsSetupRemoval } from '../../application/aws-setup-removal.js';
 import { runAzureSetupRemoval } from '../../application/azure-setup-removal.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.execute.js';
+import * as gcpSetup from '../../domain/services/gcp-project-setup.service.js';
+import { GcpBootstrapClient } from '../../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { registerConnectionsTools } from '../connections.tools.js';
 import { createToolContext } from '../../application/context.js';
 import { runCli } from '../../interfaces/cli/run.js';
@@ -101,6 +103,73 @@ async function makeClient() {
 }
 
 describe('hv_connections', () => {
+  it('previews enabling only reCAPTCHA in the exact Google project and verifies after approval', async () => {
+    const project = new ProjectRepository().create({ name: 'sample-app', gitRemoteUrl: 'https://github.com/example/sample-app.git' });
+    const projectId = 'sample-google-app';
+    const planId = 'setup-64911623-ce53-47a6-a049-741b7516e1a7';
+    vi.spyOn(cloudPrepare, 'getDefaultAdminAccessToken').mockResolvedValue('private-test-token');
+    vi.spyOn(GcpBootstrapClient.prototype, 'getProject').mockResolvedValue({ name: 'projects/12345', projectId, state: 'ACTIVE' });
+    const state = vi.spyOn(GcpBootstrapClient.prototype, 'getServiceState').mockResolvedValue('DISABLED');
+    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ confirm, observeRecaptchaApiEnabled }) => {
+      if (confirm) {
+        state.mockResolvedValueOnce('ENABLED');
+        expect(await observeRecaptchaApiEnabled!()).toBe(true);
+      }
+      return { success: true, mode: confirm ? 'confirm' : 'preview', planId, requiresPlanId: true };
+    });
+    const client = await makeClient();
+    const input = { project: project.name, action: 'prepare', provider: 'google-recaptcha', scope: 'example/sample-app#gcp:' + projectId };
+    try {
+      const wrong = await client.call('hv_connections', { ...input, scope: 'example/other-app#gcp:' + projectId });
+      expect(wrong.ok).toBe(false);
+      const unreviewed = await client.call('hv_connections', { ...input, confirm: true });
+      expect(unreviewed.ok).toBe(false);
+      expect(run).not.toHaveBeenCalled();
+      const preview = await client.call('hv_connections', input);
+      expect(preview).toMatchObject({ ok: true, confirmation: { retryInput: { ...input, gcpSetupPlanId: planId } } });
+      const wanted = 'recaptchaenterprise.googleapis.com';
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ confirm: false, gcpProjectId: projectId,
+        contribution: { id: 'recaptcha-api', configuration: expect.objectContaining({
+          resources: { 'google_project_service.recaptchaenterprise_googleapis_com': expect.any(Object) },
+          files: expect.any(Object),
+        }) },
+      }));
+      run.mockResolvedValueOnce({ success: false, mode: 'confirm', error: 'Google refused to enable the API.' });
+      expect(await client.call('hv_connections', preview.confirmation.retryInput)).toMatchObject({
+        ok: false, error: { message: 'Google refused to enable the API.' },
+      });
+      const applied = await client.call('hv_connections', preview.confirmation.retryInput);
+      expect(applied.ok).toBe(true);
+      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, gcpSetupPlanId: planId, requireBrowserApproval: true }));
+      expect(state).toHaveBeenLastCalledWith(projectId, wanted);
+      expect(JSON.stringify(applied)).not.toContain('private-test-token');
+      state.mockResolvedValue('ENABLED');
+      const count = run.mock.calls.length;
+      expect(await client.call('hv_connections', input)).toMatchObject({ ok: true, data: { enabled: true } });
+      expect(run).toHaveBeenCalledTimes(count);
+    } finally { await client.close(); }
+  });
+
+  it('exposes the standalone worker check without a confirmation or a plan continuation', async () => {
+    const project = new ProjectRepository().create({ name: 'worker-check' });
+    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({
+      success: true, mode: 'inspection', workerAccessObservation: { allPresent: false },
+    });
+    const input = { project: project.name, provider: 'cloudrun', action: 'prepare', workerAccess: 'check' };
+    const client = await makeClient();
+    try {
+      const checked = await client.call('hv_connections', input);
+      expect(checked).toMatchObject({ ok: true, data: { mode: 'inspection', workerAccessObservation: { allPresent: false } } });
+      expect(checked.confirmation).toBeUndefined();
+      expect(checked.next ?? []).not.toContain('hv_plan');
+      for (const extra of [{ confirm: true }, { action: 'verify' }, { secretScopeAccess: 'lifecycle' }, { gcsAccess: 'inspect' }]) {
+        const invalid = await client.call('hv_connections', { ...input, ...extra });
+        expect(invalid.ok).toBe(false);
+      }
+      expect(prepare).toHaveBeenCalledTimes(1);
+    } finally { await client.close(); }
+  });
+
   it.each(['catalog', 'describe'])('%s offers the GitHub sign-in from a fresh repository, without creating project or credential scope', async mode => {
     const previousCwd = process.cwd();
     process.chdir(tempDir);
@@ -256,8 +325,39 @@ describe('hv_connections', () => {
     } finally { await t.close(); }
   });
 
+  it.each(['cloudrun', 'aws', 'azure'])('offers only browser sign-in for a %s project, even after an old package-key request', async host => {
+    const project = new ProjectRepository().create({ name: 'existing-app', gitRemoteUrl: 'https://github.com/acme/example' });
+    const deploy = { strategy: 'branch', trigger: 'ci', branch: 'main' };
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      gitRemoteUrl: project.gitRemoteUrl, environments: {
+        site: { hosting: { provider: host }, services: { web: {} }, deploy },
+        previous: { hosting: { provider: 'railway' }, services: { web: {} }, deploy },
+      } }));
+    const client = await makeClient();
+    try {
+      const catalog = await client.call('hv_connections', { project: project.name });
+      const github = catalog.data.availableProviders.deployment.find((p: { name: string }) => p.name === 'github');
+      expect(github.localSetup.connectionAction).toBe('connect');
+      expect(github.credentialFields).toBeUndefined();
+      expect(github.defaultScalarKey).toBeUndefined();
+      const described = await client.call('hv_connections', { provider: 'github', action: 'describe', project: project.name,
+        environment: 'site', role: ['apiToken', 'packageReadToken'] });
+      expect(described.ok).toBe(true);
+      expect(described.data.connectionSetup.credentialExample).toContain('action="connect"');
+      expect(JSON.stringify(described.data)).not.toMatch(/read:packages|settings\/tokens/);
+      const opened = await client.call('hv_connections', { provider: 'github', action: 'connect', project: project.name,
+        environment: 'site', role: 'packageReadToken' });
+      expect(opened.ok).toBe(false);
+      expect(opened.error.message).toContain('hosting');
+    } finally { await client.close(); }
+  });
+
   it('returns an exact token label and read-only package permissions for a single missing GitHub role', async () => {
     const project = new ProjectRepository().create({ name: 'package-app', defaultPlatform: 'railway' });
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      gitRemoteUrl: 'https://github.com/acme/example', environments: {
+        staging: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } },
+      } }));
     const t = await makeClient();
     const input = { provider: 'github', action: 'describe', role: 'packageReadToken', project: project.name, environment: 'staging' };
     const setup = (await t.call('hv_connections', input)).data.connectionSetup;
@@ -283,7 +383,7 @@ describe('hv_connections', () => {
       const both = await t.call('hv_connections', { provider: 'github', action: 'describe', role: ['apiToken', 'packageReadToken'], scope: 'acme/storefront' });
       expect(both.ok, JSON.stringify(both)).toBe(true);
       expect(both.data.connectionSetup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
-      expect(both.data.connectionSetup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(['packageReadToken']);
+      expect(JSON.stringify(both.data)).not.toMatch(/read:packages|settings\/tokens/);
 
       expect((await t.call('hv_connections', { provider: 'github', action: 'describe', role: 'notAField' })).ok).toBe(false);
     } finally { await t.close(); }

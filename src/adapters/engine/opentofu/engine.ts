@@ -433,6 +433,28 @@ export class OpenTofuEngine {
     }
   }
 
+  /** Project only the needed fields from an earlier reviewed plan, including after its state was removed. */
+  async inspectReviewedPlan<T>(params: {
+    backend: InfrastructureEngineBackend; auth: EngineAuthentication; state: EngineStateIdentity;
+    planId: string; segment: EngineActionSegment; project: (shown: unknown) => T;
+  }): Promise<{ ok: true; value: T } | EngineStepFailure> {
+    const unavailable = { ok: false, stage: 'plan inspection', error: 'The original reviewed plan could not be read.' } as const;
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(params.planId) || params.segment.id !== 'opentofu:' + params.planId) return unavailable;
+    const file = path.join(engineStatePaths(params.state, this.options.dataDir).plans, params.planId + '.tfplan');
+    if (!fs.existsSync(file)) return unavailable;
+    const prepared = await this.prepare({ ...params, configuration: { files: {}, resources: {} } });
+    if (!prepared.ok) return prepared;
+    try {
+      const copy = path.join(prepared.directory, 'reviewed.tfplan');
+      fs.copyFileSync(file, copy);
+      if (fileDigest(copy) !== params.segment.planDigest) return unavailable;
+      const shown = await this.run({ kind: 'show-plan', planFile: 'reviewed.tfplan' }, prepared.directory, prepared.env, prepared.redact);
+      if (shown.exitCode !== 0 || shown.truncated || shown.interrupted) return unavailable;
+      return { ok: true, value: params.project(JSON.parse(shown.stdout)) };
+    } catch { return unavailable; }
+    finally { fs.rmSync(prepared.directory, { recursive: true, force: true }); }
+  }
+
   /**
    * Applies exactly the saved plan named by an approved segment. The plan
    * file, configuration, engine and provider versions must all match what was
@@ -529,17 +551,18 @@ export class OpenTofuEngine {
       const settled = await this.run({ kind: 'show-state' }, prepared.directory, prepared.env, prepared.redact);
       const inState = settled.exitCode === 0 && !settled.truncated ? stateAddresses(settled.stdout) : undefined;
       if (inState) {
-        const planned = new Map(parsed.changes.map((change) => [change.address, change.action]));
+        const planned = new Map(parsed.changes.map(change => [change.address, change]));
         for (const address of params.approvedAddresses) {
           if (outcomes[address] === 'succeeded' || outcomes[address] === 'failed') continue;
-          const action = planned.get(address);
+          const change = planned.get(address);
+          const action = change?.action;
           const after = inState.get(address);
           const existedBefore = inStateBefore?.has(address);
           if (after?.tainted && !inStateBefore?.get(address)?.tainted) {
             outcomes[address] = 'failed';
           } else if ((action === 'create' || action === 'import') && existedBefore === false && after) {
             // Appeared in state during this apply: the engine created or adopted it.
-            outcomes[address] = 'succeeded';
+            outcomes[address] = change?.updateOnImport && !succeeded ? 'unknown' : 'succeeded';
           } else if (action === 'delete' && existedBefore === true && !after) {
             outcomes[address] = 'succeeded';
           } else if (succeeded && action === 'update' && after) {

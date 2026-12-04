@@ -96,6 +96,19 @@ function fixture(kind: 'database' | 'files' | 'both') {
   return { ctx, project, target, current, migrate, releaseCalls };
 }
 
+it('stops a replacement copy before anything is paused while the target runs a fixed worker', async () => {
+  const f = fixture('database');
+  const worker = (workerPaused?: boolean) => new SpecStore().merge(f.project, { environments: { target: { services: {
+    worker: { workloadKind: 'worker', public: false, ...(workerPaused === undefined ? {} : { workerPaused }) } } } } });
+  worker();
+  for (const options of [{ copyData: true, refreshData: true }, { cutover: true }]) {
+    expect(await f.migrate(options)).toMatchObject({ status: 'blocked', message: expect.stringMatching(/target's worker \(worker\).*workerPaused to true.*Nothing was paused or copied/) });
+  }
+  expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  worker(true);
+  expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'migrated' });
+});
+
 describe('cutover under a verified pause', () => {
   function cutover(kind: 'database' | 'both' = 'database') {
     const f = fixture(kind);
@@ -959,6 +972,125 @@ describe('private source values of a Railway copy', () => {
       expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'migrated' });
       expect((f.runPrivateTask.mock.calls.find(([task]) => task.command.includes('pg_dump'))![0] as any).image).toBe('postgres:17-alpine');
       expect(vi.mocked(transfer.runTransferJob).mock.calls[0]![1].image).toBe('postgres:18-alpine');
+    });
+
+    describe('into a database on the app\'s shared database server', () => {
+      const hex = (text: string) => Buffer.from(text, 'utf8').toString('hex');
+      const exported = { exitCode: 0, output: 'HV_TRANSFER_RESULT ' + JSON.stringify({ ok: true, source: manifest, sourceIdentity: '42:617070' }) };
+      /** `target` and `other` each have their own database on one server; the Railway source runs the server's PostgreSQL version. */
+      function sharedTarget(sourceVersion = 160004) {
+        const f = inspection();
+        f.versionInspection.inspect.mockResolvedValue({ versionNumber: sourceVersion, tables: 4, estimatedRows: '20' });
+        const cloud = { hosting: { provider: 'cloudrun', engine: 'opentofu' }, services: {}, database: { provider: 'cloudsql', placement: 'app', version: 16 } };
+        f.store.merge(f.project, { environments: { target: cloud, other: cloud } });
+        const record = (environment: { id: string }, key: string) => ({ instanceName: 'hv-shared-db', gcpProjectId: 'fixture-project', region: 'us-central1',
+          databaseName: `app_${key}`, placement: 'app', tenantId: environment.id, activeLogin: `app_${key}_a` });
+        const place = (id: string, database: Record<string, unknown>) => f.ctx.repos.environments.updatePlatformBindings(id, { engine: {
+          ...f.ctx.repos.environments.findById(id)!.platformBindings.engine as engine.EngineBinding, database } as never });
+        const other = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'other', platformBindings: { engine: { kind: 'opentofu' } } });
+        place(other.id, record(other, 'other_0a1b2c3d4e5f'));
+        place(f.target.id, record(f.target, 'target_a1b2c3d4e5f6'));
+        vi.mocked(transfer.runTransferJob).mockImplementation(async () => ({ ok: true, target: manifest, restoreWarnings: 0 }) as any);
+        f.runPrivateTask.mockImplementation(async () => exported);
+        const exports = () => f.runPrivateTask.mock.calls.map(([task]) => task as any).filter((task) => task.command.includes('pg_dump'));
+        return { ...f, other, record, place, exports };
+      }
+
+      it('copies into exactly that environment\'s database, as its owner, and names nothing of the other database on the server', async () => {
+        const f = sharedTarget();
+        expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+        expect(await f.migrate({ refreshData: true })).toMatchObject({ status: 'needs_copy_approval' });
+        exportBucket();
+        vi.mocked(engine.observeSecret).mockClear();
+        const result = await f.migrate({ copyData: true, refreshData: true });
+        expect(result).toMatchObject({ status: 'migrated', database: { tables: 1, rows: '1', match: true } });
+        const [, job] = vi.mocked(transfer.runTransferJob).mock.calls[0]!;
+        const secretId = engine.engineSecretId('target', engine.ENGINE_DATABASE_URL_KEY);
+        expect(job.cloudSqlConnectionName).toBe('fixture-project:us-central1:hv-shared-db');
+        expect(job.secretRefs).toEqual({ DATABASE_URL: { secretId, version: '1' } });
+        // The job itself refuses a connection that opens any other database, or this one as anyone but its owner.
+        expect(job.env).toEqual({ SOURCE_DATABASE_IDENTITY: '42:617070', EXPECTED_TARGET_DATABASE: hex('app_target_a1b2c3d4e5f6'), EXPECTED_TARGET_OWNER: 'app_target_a1b2c3d4e5f6_owner' });
+        expect(job.script).toBe(transfer.databaseRestoreScript({ sharedTarget: true }));
+        expect(job.script).toContain('EXPECTED_TARGET_DATABASE');
+        expect(job.image).toBe('postgres:16-alpine');
+        expect(f.exports().map((task) => task.command)).toEqual([transfer.databaseExportScript({ sharedTarget: true })]);
+        // Nothing of the second environment's database was read or named: not its secret, its database or its roles.
+        expect(vi.mocked(engine.observeSecret).mock.calls.map(([, , id]) => id)).toEqual([secretId]);
+        expect(vi.mocked(transfer.runTransferJob)).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify([job, f.exports()])).not.toMatch(/app_other|other-database-url/);
+        expect((f.ctx.repos.environments.findById(f.other.id)!.platformBindings.engine as engine.EngineBinding).database).toEqual(f.record(f.other, 'other_0a1b2c3d4e5f'));
+        expect(f.current().copyAttempt?.status).toBe('complete');
+      });
+
+      it('asks the source, before it is exported, for what the shared server cannot take, and restores nothing when it refuses', async () => {
+        const f = sharedTarget();
+        expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+        exportBucket();
+        const reason = 'The source database uses extensions (pg_trgm) that the app\'s logins cannot install on the shared database server. Nothing was exported or changed.';
+        f.runPrivateTask.mockImplementation(async () => ({ exitCode: 0, output: 'HV_TRANSFER_RESULT ' + JSON.stringify({ ok: false, error: reason }) }));
+        expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'blocked', message: `The private export inside Railway did not complete: ${reason}` });
+        const [task] = f.exports();
+        expect(task.command.indexOf('pg_extension')).toBeGreaterThan(-1);
+        expect(task.command.indexOf('pg_extension')).toBeLessThan(task.command.indexOf('pg_dump '));
+        expect(transfer.runTransferJob).not.toHaveBeenCalled();
+      });
+
+      it('refuses a newer source version in plain words instead of proposing a version the shared server cannot have', async () => {
+        const f = sharedTarget(170002);
+        expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+        expect(await f.migrate({ refreshData: true })).toEqual({ status: 'blocked', message: expect.stringMatching(/source runs PostgreSQL 17.*shared database server runs PostgreSQL 16.*Nothing was copied/) });
+        expect(f.exports()).toEqual([]);
+      });
+
+      it.each([
+        ['made for a different environment', (f: ReturnType<typeof sharedTarget>) => f.place(f.target.id, f.record(f.other, 'other_0a1b2c3d4e5f')), /different environment/],
+        ['still being made', (f: ReturnType<typeof sharedTarget>) => f.place(f.target.id, { ...f.record(f.target, 'target_a1b2c3d4e5f6'), activeLogin: undefined, allocation: 'started' }), /not ready yet/],
+        ['being moved to a server of its own', (f: ReturnType<typeof sharedTarget>) => f.place(f.target.id, { ...f.record(f.target, 'target_a1b2c3d4e5f6'), move: { instanceName: 'hv-target-db' } }), /being moved/],
+      ])('exports and restores nothing while the saved record is of a database %s', async (_name, damage, message) => {
+        const f = sharedTarget();
+        expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+        exportBucket();
+        damage(f);
+        expect(await f.migrate({ copyData: true, refreshData: true })).toEqual({ status: 'blocked', message: expect.stringMatching(message) });
+        expect(f.exports()).toEqual([]);
+        expect(transfer.runTransferJob).not.toHaveBeenCalled();
+        expect(f.current().copiedAt).toBe(oldCopiedAt);
+      });
+
+      it('resumes a copy record saved before this was possible', async () => {
+        const f = sharedTarget();
+        // The record as the fixture saved it: nothing in it names a database or a server.
+        expect(Object.keys(f.current()).sort()).toEqual(['copiedAt', 'database', 'from', 'release', 'sourceMajor', 'storage']);
+        expect(await f.migrate()).toMatchObject({ status: 'needs_release_approval', message: expect.stringContaining(`Use the verified copy from ${oldCopiedAt}.`) });
+        expect(f.exports()).toEqual([]);
+      });
+
+      it.each([
+        ['a source that is not a Railway database', (f: ReturnType<typeof sharedTarget>) => { f.store.merge(f.project, { environments: { source: { database: { provider: 'cloudsql' } } } }); }],
+        ['a database on another environment\'s server', (f: ReturnType<typeof sharedTarget>) => f.place(f.target.id, { ...f.record(f.target, 'target_a1b2c3d4e5f6'), hostEnvironment: { id: f.other.id, name: 'other' } })],
+      ])('still refuses %s', async (_name, change) => {
+        const f = sharedTarget();
+        change(f);
+        expect(await f.migrate({ copyData: true, refreshData: true })).toEqual({ status: 'blocked', message: 'Migration is not available yet for a database on the app\'s shared database server (target). Nothing was changed.' });
+        expect(f.runPrivateTask).not.toHaveBeenCalled();
+        expect(transfer.runTransferJob).not.toHaveBeenCalled();
+      });
+
+      it('a target with a server of its own still gets exactly the export and restore it got before', async () => {
+        const f = inspection();
+        expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+        exportBucket();
+        vi.mocked(transfer.runTransferJob).mockImplementation(async () => ({ ok: true, target: manifest, restoreWarnings: 0 }) as any);
+        f.runPrivateTask.mockImplementation(async () => exported);
+        expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'migrated' });
+        const [, job] = vi.mocked(transfer.runTransferJob).mock.calls[0]!;
+        expect(job.env).toEqual({ SOURCE_DATABASE_IDENTITY: '42:617070' });
+        expect(job.script).toBe(transfer.databaseRestoreScript());
+        expect(job.cloudSqlConnectionName).toBe('fixture-project:us-central1:target-db');
+        expect((f.runPrivateTask.mock.calls.find(([task]) => task.command.includes('pg_dump'))![0] as any).command).toBe(transfer.databaseExportScript());
+        expect(transfer.databaseExportScript()).not.toContain('pg_extension');
+        expect(transfer.databaseRestoreScript()).not.toContain('EXPECTED_TARGET');
+      });
     });
 
     it.each(['refuses', 'fails', 'cannot be read'] as const)('deletes the database export file when the restore %s', async (end) => {

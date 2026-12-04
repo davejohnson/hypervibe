@@ -48,6 +48,41 @@ export function readPubsubTopic(token: string, gcpProjectId: string, topicId: st
   return fetchWithRetry(`https://pubsub.googleapis.com/v1/projects/${gcpProjectId}/topics/${topicId}`, { headers: { Authorization: `Bearer ${token}` } });
 }
 
+const teardownCollections = {
+  jobs: { type: 'google_cloud_scheduler_job', api: 'cloudscheduler' },
+  workflows: { type: 'google_workflows_workflow', api: 'workflows' },
+  subscriptions: { type: 'google_pubsub_subscription', api: 'pubsub' },
+} as const;
+
+function teardownEndpoint(id: string, project: string, region: string) {
+  const [collection, name] = id.split('/').slice(-2);
+  if (!name || !/^[A-Za-z0-9][A-Za-z0-9._~%+-]*$/.test(name)) return;
+  if (collection !== 'jobs' && collection !== 'workflows' && collection !== 'subscriptions') return;
+  const parent = collection === 'subscriptions' ? `projects/${project}` : `projects/${project}/locations/${region}`;
+  if (id !== `${parent}/${collection}/${name}`) return;
+  const { type, api } = teardownCollections[collection];
+  return { type, url: `https://${api}.googleapis.com/v1/${parent}/${collection}/${encodeURIComponent(name)}` };
+}
+
+/** Keep only provider IDs of these managed resources from the approved destroy, before OpenTofu drops them from state. */
+export function teardownResourceIds(shown: unknown, project: string, region: string): string[] {
+  const rows = (shown as { resource_changes?: Array<{ type: string; mode: string; change: { actions: string[]; before?: { id?: string } } }> }).resource_changes ?? [];
+  const ids: string[] = [];
+  for (const row of rows) {
+    if (row.mode !== 'managed' || !row.change.actions.includes('delete') || !Object.values(teardownCollections).some(entry => entry.type === row.type)) continue;
+    const id = row.change.before?.id;
+    if (!id || teardownEndpoint(id, project, region)?.type !== row.type) throw new Error('Cannot identify the resource in the reviewed Google project and region.');
+    ids.push(id);
+  }
+  return ids;
+}
+
+export function readTeardownResource(token: string, project: string, region: string, id: string): Promise<Response> {
+  const target = teardownEndpoint(id, project, region);
+  if (!target) throw new Error('The recorded teardown resource does not match this Google project and region.');
+  return fetchWithRetry(target.url, { headers: { Authorization: `Bearer ${token}` } });
+}
+
 export function readBucket(token: string, bucket: string): Promise<Response> {
   return fetchWithRetry(`https://storage.googleapis.com/storage/v1/b/${bucket}`, { headers: { Authorization: `Bearer ${token}` } });
 }
@@ -71,6 +106,14 @@ export function deleteBucketObject(token: string, bucket: string, name: string, 
 /** Reads a project by id; its `name` carries the project number. */
 export function readGcpProject(token: string, gcpProjectId: string): Promise<Response> {
   return fetchWithRetry(`https://cloudresourcemanager.googleapis.com/v3/projects/${gcpProjectId}`, { headers: { Authorization: `Bearer ${token}` } });
+}
+
+export async function readGcpProjectNumber(token: string, gcpProjectId: string): Promise<string | undefined> {
+  const response = await readGcpProject(token, gcpProjectId);
+  if (!response.ok) return undefined;
+  const body = await response.json() as { name?: string; projectId?: string; state?: string };
+  return /^projects\/[1-9][0-9]*$/.test(body.name ?? '') && body.projectId === gcpProjectId && body.state === 'ACTIVE'
+    ? body.name!.slice('projects/'.length) : undefined;
 }
 
 /** Lists Cloud Logging entries matching a filter. */

@@ -4,6 +4,7 @@ import { grantCiReleaseAccess } from '../infrastructure-engine-ci.js';
 import { runGcpProjectSetup } from '../../domain/services/gcp-project-setup.service.js';
 
 vi.mock('../../domain/services/gcp-project-setup.service.js', () => ({
+  getGcpProjectSetupContribution: vi.fn(),
   runGcpProjectSetup: vi.fn(async () => ({ success: true, mode: 'preview', planId: 'reviewed-ci-plan', htmlPath: '/reports/reviewed-ci-plan.html', actions: [] })),
 }));
 
@@ -16,6 +17,7 @@ describe('GCP CI infrastructure ownership', () => {
     const requests: Array<{ url: string; method: string }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       requests.push({ url: String(url), method: init?.method ?? 'GET' });
+      if (!String(url).endsWith('/v3/projects/example-project')) return new Response('{}', { status: 404 });
       return new Response(JSON.stringify({ name: 'projects/123456789', projectId: 'example-project', state: 'ACTIVE' }), { status: 200 });
     }));
     const result = await grantCiReleaseAccess({ projectId: 'local-project', adminToken: 'synthetic-token', gcpProjectId: 'example-project',

@@ -50,6 +50,8 @@ import { cloudEngineFor } from './cloud-engines.js';
 import { anyBucketBackupDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import { applyDnsPlan } from './dns-hosting.js';
 import { applyDomainHandoff } from './domain-handoff.js';
+import { publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
+import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { getDnsBindingIdentity, hasOwnedDnsRecords } from './dns-engine.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
@@ -133,7 +135,7 @@ import type {
   HostingServiceDeleteScope,
   IProviderAdapter,
 } from '../domain/ports/provider.port.js';
-import { providerRegistry } from '../domain/registry/provider.registry.js';
+import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
 import { runEnvironmentTask } from '../domain/services/environment-task.service.js';
 import {
   buildDatabaseAliasEnvVars,
@@ -873,15 +875,30 @@ export async function executePlanApply(ctx: CommandContext, params: {
       || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
     return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
   }
+  if (planScope === 'test-inbound-retirement') {
+    if (invalidSpec) return invalidSpec;
+    const { applyTestInboundRetirement } = await import('./test-inbound-retirement.js');
+    const result = await applyTestInboundRetirement(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'test-inbound-email') {
     if (invalidSpec) return invalidSpec;
     const result = await applyTestInbound(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
+  // A moved address is decided from the copy teammates share. Bring this computer's copy up to date before any step reads it.
+  const movedDnsSource = planScope === 'dns-engine' && loaded.document.dns?.source?.kind === 'domain-handoff'
+    ? handoffReviewSchema.safeParse(loaded.document.dns.source.review).data?.targetEnvironment : undefined;
+  const movedTarget = movedDnsSource ?? envName;
+  for (const environmentName of new Set([envName, movedTarget])) {
+    const shared = await syncMovedDomainRecord(ctx, { project, spec, environmentName });
+    if (shared.blocked) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: shared.blocked }] };
+  }
   if (planScope === 'domain-handoff') {
     if (invalidSpec) return invalidSpec;
     const result = await applyDomainHandoff(ctx, { ...params, environmentName: envName });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+    const unpublished = await publishMovedDomainRecord(ctx, { project, spec, environmentName: envName });
+    return { kind: 'executed', envName, result, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
   if (planScope !== 'dns-engine' || loaded.document.dns?.source?.kind !== 'domain-handoff') {
     const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
@@ -906,9 +923,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (invalidSpec) return invalidSpec;
     const outcome = await applyDnsPlan(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions ?? [] });
-    return outcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
-      : { ...outcome, actionScopedWarnings: [] };
+    if (outcome.kind === 'blocked') return { kind: 'blocked', reviewPlanId: outcome.reviewPlanId,
+      applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] };
+    const unpublished = movedDnsSource ? await publishMovedDomainRecord(ctx, { project, spec, environmentName: movedDnsSource }) : undefined;
+    return { ...outcome, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
   if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
@@ -4028,9 +4046,27 @@ async function destroyDatabase(
     return { success: false, message: 'Database adapter unavailable', error: adapterResult.error };
   }
 
-  const destroyed = await adapterResult.adapter.destroy(componentToDestroy);
-  if (!destroyed.success) {
-    return { success: false, message: destroyed.message, error: destroyed.error };
+  const volumeProvider = databaseTeardownVolumeProvider(action.resource.provider);
+  const verifyAbsentVolumeId = actionMetadata?.verifyAbsentVolumeId;
+  if (verifyAbsentVolumeId !== undefined) {
+    const observer = adapterResult.adapter;
+    if (!volumeProvider || typeof verifyAbsentVolumeId !== 'string'
+      || verifyAbsentVolumeId !== targetBindings.volumeId || !observer.observeTeardownVolume) {
+      return { success: false, status: 'blocked', message: 'The reviewed disk absence cannot be verified.' };
+    }
+    const disk = await observer.observeTeardownVolume(environment, componentToDestroy);
+    if (disk.volumeId !== verifyAbsentVolumeId || disk.state !== 'absent') {
+      return { success: false, status: 'blocked', message: 'The database service and disk are no longer verified absent. The local record was preserved.' };
+    }
+  } else {
+    if (volumeProvider && typeof targetBindings.volumeId === 'string'
+      && actionMetadata?.reviewedVolumeId !== targetBindings.volumeId) {
+      return { success: false, status: 'blocked', message: `This plan did not review deletion of the recorded ${volumeProvider} disk. Run hv_plan to review the disk before applying.` };
+    }
+    const destroyed = await adapterResult.adapter.destroy(componentToDestroy);
+    if (!destroyed.success) {
+      return { success: false, message: destroyed.message, error: destroyed.error };
+    }
   }
   if (destroysPrevious) {
     const nextBindings = { ...bindings };
@@ -4070,7 +4106,9 @@ async function destroyDatabase(
     };
   }
   ctx.repos.components.delete(component.id);
-  return { success: true, message: `Destroyed ${action.resource.provider} ${action.resource.name} and removed local component` };
+  return { success: true, message: verifyAbsentVolumeId !== undefined
+    ? `Verified database service and disk ${verifyAbsentVolumeId} are gone and removed the local record`
+    : `Destroyed ${action.resource.provider} ${action.resource.name} and removed local component` };
 }
 
 function sortedRecordJson(record: Record<string, unknown>): string {

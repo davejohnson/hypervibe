@@ -1,3 +1,5 @@
+import { findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
+import { HvError } from './results.js';
 import { hasCreateAttempt } from '../adapters/engine/opentofu/create-attempt.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { currentBinding, samePartition, sharedProjectPartitions, type Partition } from './project-state-partitions.js';
@@ -6,11 +8,12 @@ import { randomUUID } from 'node:crypto';
 import { hardenPrivateFile } from '../adapters/storage/paths.js';
 import { azureDomainBackend } from '../adapters/providers/azure/tofu/azure-domain.config.js';
 import { withBackupEnrollmentProvider } from '../adapters/providers/backup-enrollment-witness.js';
-import { isAzureDomainPartition, isDedicatedAwsDatabasePartition, isEnvironmentBackupPartition, projectStateConfiguration } from '../adapters/providers/project-engine-state.js';
+import { isAzureDomainPartition, isDedicatedAwsDatabasePartition, isEnvironmentBackupPartition, projectStateConfiguration, withProjectState } from '../adapters/providers/project-engine-state.js';
 import { engineStatePaths, fileDigest, configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { engineSegmentOf, engineStateKey, type EngineAuthentication, type EngineConfiguration, type EngineStateIdentity, type EngineRetirementScope, type InfrastructureEngineBackend } from '../domain/ports/infrastructure-engine.port.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { projectStateBindingSchema, projectStateReviewSchema, type ProjectStateReview as Review, type ProjectStateBinding, type ProjectStore } from '../domain/spec/project-engine-state.js';
+import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
@@ -26,6 +29,8 @@ export interface ProjectStateSetup {
   googleOperator?: import('../domain/spec/project-engine-state.js').GoogleProjectOperator;
   prerequisiteId?: string;
   setupConsequences?: string;
+  /** A lasting limitation of this store that every review of it must show. */
+  notice?: string;
   /** Probe exact names and scope before their first creation. */
   available: (auth: EngineAuthentication, creates: string[]) => Promise<'absent' | 'present' | 'unknown'>;
   /** Admin is used only for setup. Subsequent plans always use the project connection. */
@@ -38,11 +43,18 @@ export interface ProjectStateSetup {
 export type PrepareProjectState = (ctx: CommandContext, params: EnginePlanParams, repository: string) => Promise<ProjectStateSetup | { blocked: string }>;
 /** On retry, OpenTofu must retain each existing address unchanged. At apply,
  * compare against the exact creates in the saved and approved segment. */
+/** A provider moves a resource's own last-updated time when a tag or grant is attached to it. Nothing else may differ. */
+function onlyTimestampMoved(row: unknown): boolean {
+  const change = (row as { change?: { actions?: string[]; before?: Record<string, unknown>; after?: Record<string, unknown> } }).change;
+  if (!change?.before || !change.after || change.actions?.length !== 1 || change.actions[0] !== 'update') return false;
+  const keys = new Set([...Object.keys(change.before), ...Object.keys(change.after)]);
+  return [...keys].every(key => key === 'updated' || canonicalJsonSha256([change.before![key] ?? null]) === canonicalJsonSha256([change.after![key] ?? null]));
+}
 function setupChanges(configuration: EngineConfiguration, creates?: ReadonlySet<string>) {
   return (raw: unknown) => {
     const remaining = new Set(Object.keys(configuration.resources));
     const plan = raw as {resource_drift?: unknown[]; resource_changes?: Array<{mode: string; address: string; change: {actions: string[]; importing?: unknown}}>};
-    if (plan.resource_drift?.length || !Array.isArray(plan.resource_changes)) return false;
+    if (plan.resource_drift?.some(row => !onlyTimestampMoved(row)) || !Array.isArray(plan.resource_changes)) return false;
     const reviewed = plan.resource_changes.every(row => {
       if (row.mode === 'data') return true;
       const [action] = row.change.actions;
@@ -62,6 +74,24 @@ function sourcesFor(target: ProjectStateSetup, inherited: Partition[]): Review['
     hardenPrivateFile(localFile(state)) ? [{ environmentId: state.environmentId, partition: state.partition, digest: fileDigest(localFile(state)) }] : []);
 }
 const bindingDigest = (target: ProjectStateSetup) => canonicalJsonSha256(currentBinding(target.environment) ?? null);
+
+/** Match deployment's choice between a saved Cloud Run key and the selected environment's portable operator. */
+export function selectedWorkerOperator(ctx: CommandContext, project: Project, selected: Environment, declaredProjectId: string | undefined, region: string) {
+  if (selected.platformBindings.projectState === undefined) return;
+  const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl);
+  if (declaredProjectId) {
+    if (findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, ['cloudrun'], project.gitRemoteUrl, declaredProjectId, false)) return;
+  } else if (repository && ctx.repos.connections.findByProviderAndScope('cloudrun', repository)?.status === 'verified') {
+    return;
+  }
+  const state = projectStateBindingSchema.safeParse(selected.platformBindings.projectState);
+  if (!state.success) throw new HvError('VALIDATION', 'The project state for the selected environment could not be verified.');
+  if (!state.data.googleOperator || state.data.store.provider !== 'gcp') return;
+  if (state.data.stage !== 'active') throw new HvError('VALIDATION', 'The selected environment’s Google operator is not active.');
+  const environmentProjectId = declaredProjectId ?? state.data.store.project;
+  withProjectState({ env: {}, redact: [] }, selected, repository, { provider: 'gcp', project: environmentProjectId, region }, project.name);
+  return { environmentProjectId, workerOperator: state.data.googleOperator, allowRepositoryDefault: false };
+}
 
 export function recordProjectStateLineage(ctx: CommandContext, envId: string) {
   return (state: EngineStateIdentity, lineage: string) => {
@@ -111,7 +141,10 @@ function originalMissing(target: ProjectStateSetup, sources: Review['sources'], 
   if (binding) return binding.partitions.some(p => p.transfer && ![...sources, ...inherited].some(s => samePartition(s, p)));
   const core = target.partitions[0]!;
   const local = target.environment.platformBindings;
-  return Boolean((local.engine as { kind?: string } | undefined)?.kind || Object.keys((local.services ?? {}) as object).length
+  // A migration records the settings it will copy before anything is created. That alone is not infrastructure.
+  const engine = (local.engine ?? {}) as Record<string, unknown>;
+  const created = Boolean(engine.kind) && Object.keys(engine).some(key => key !== 'kind' && key !== 'pendingImportedSecrets');
+  return Boolean(created || Object.keys((local.services ?? {}) as object).length
     || local.aws || local.azure)
     && !sources.some(s => s.partition === core.partition && s.environmentId === core.environmentId);
 }
@@ -137,7 +170,7 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
   if (originalMissing(target, sources, inherited)) return { blocked: ['The original engine state for this existing environment is missing here. Run this one-time transfer from the installation that still has its infrastructure state, then commit the generated bindings.'] };
   const descriptor = { configuration: configurationDigest(target.configuration), repository, sources, ...(inherited.length > 0 && { sharedDigest: canonicalJsonSha256(inherited) }), bindingDigest: bindingDigest(target), ...(target.googleOperator && { googleOperatorDigest: canonicalJsonSha256(target.googleOperator) }), label: target.label };
   const base = { scope: 'project-engine-state' as const, projectId: params.project.id, environmentId: target.environment.id,
-    environmentName: params.environmentName, specRevision: params.specRevision, warnings: placement.warnings };
+    environmentName: params.environmentName, specRevision: params.specRevision, warnings: [...placement.warnings, ...(target.notice ? [target.notice] : [])] };
   if (binding) {
     if (!target.accepts(binding.store)) return { blocked: ['The project store does not match the connected cloud account.'] };
     const core = target.partitions[0]!;
@@ -182,7 +215,7 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
   const actions = plan.actions.filter(a => a.type !== 'noop').map(a => ({ ...a, requiresConfirm: true, reason:
     target.prerequisite ?? (stateExists ? `Finish the setup for ${target.label}. Preserve existing resources and create only the following missing resources: ${creates.join(', ')}. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}` : `Create ${target.label} for the project's reviewed infrastructure state, with version history, encryption and access for authorized infrastructure operators. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}`) }));
   if (!actions.length) actions.push({ id: 'project-state:bind', type: 'update', verified: true, requiresConfirm: true,
-    resource: { kind: 'storage', provider: target.backend.provider, name: target.label }, reason: 'Verify the saved setup and record the project state location in this repository.' });
+    resource: { kind: 'storage', provider: target.backend.provider, name: target.label }, reason: 'Verify the saved setup and record the project state location in this repository.' + (target.notice ? ' ' + target.notice : '') });
   return recordEnginePlan({ ...base, actions, engine: { projectManagement: { ...descriptor, step: 'setup', setupPlanId } satisfies Review } });
 }
 
@@ -276,7 +309,7 @@ export async function applyProjectManagement(ctx: CommandContext, params: Engine
       if (review.step !== 'setup' || !review.setupPlanId || segment.id !== 'opentofu:' + review.setupPlanId || binding) return stopped(addresses, 'The saved project setup plan differs from the reviewed one.');
       const admin = await target.administrator();
       if ('blocked' in admin) return stopped(addresses, admin.blocked);
-      if (!target.prerequisite && await target.available(admin, addresses) !== 'absent') return stopped(addresses, 'The storage names changed after review.');
+      if (!target.prerequisite && await target.available(admin, addresses) !== 'absent') return stopped(addresses, 'Some of this storage already exists, from an earlier attempt at this setup or because its names were taken after review. Review a new plan. It keeps what exists and creates only what is missing.');
       const applied = await engine.apply({ backend: target.backend, state, auth: admin, planId: review.setupPlanId, segment: { ...segment, addresses }, approvedAddresses: addresses,
         ...(target.backend.provider === 'aws' && addresses.includes('aws_kms_key.state') && { guardCreateAddress: 'aws_kms_key.state' }),
         verifySavedPlan: setupChanges(target.configuration, new Set(addresses)) });

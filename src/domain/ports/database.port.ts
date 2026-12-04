@@ -1,7 +1,7 @@
 import type { Environment } from '../entities/environment.entity.js';
 import type { Component } from '../entities/component.entity.js';
 import type { Receipt, TemporaryDatabaseAccess, VerifyResult } from './provider.port.js';
-import type { ObservedDatabase } from './observe.port.js';
+import type { DatabaseTeardownVolumeObservation, ObservedDatabase } from './observe.port.js';
 
 /**
  * Supported database types that can be provisioned
@@ -216,6 +216,9 @@ export interface IDatabaseAdapter {
   observeRuntimeReferenceBinding?(
     environment: Environment, component: Component
   ): Promise<DatabaseRuntimeReferenceBindingObservation>;
+
+  /** Read-only check of the bound disk after the exact database service is gone. */
+  observeTeardownVolume?(environment: Environment, component: Component): Promise<DatabaseTeardownVolumeObservation>;
 
   /** Provider capabilities */
   readonly capabilities: DatabaseCapabilities;

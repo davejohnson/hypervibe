@@ -5,7 +5,7 @@ import Testing
 // The macOS contract check supplies the fixture entry point after building the current core.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"] != nil))
 struct CurrentCoreConnectionsContractTests {
-    @Test(arguments: ["refresh", "catalog"])
+    @Test(arguments: ["refresh", "catalog", "browser-github"])
     func savedConnectionsFromTheCurrentServer(_ operation: String) async throws {
         let fixture = try #require(ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -16,7 +16,7 @@ struct CurrentCoreConnectionsContractTests {
             displayName: "companion-contract",
             repositoryPath: repository.path,
             hypervibeExecutablePath: "/usr/bin/env",
-            hypervibeArguments: ["node", fixture],
+            hypervibeArguments: ["node", fixture, operation],
             hypervibeDataDirectory: root.appendingPathComponent("data").path,
             enabledEnvironments: []
         )
@@ -32,12 +32,20 @@ struct CurrentCoreConnectionsContractTests {
             #expect(refresh.connections.first?.status == .unverified)
             #expect(refresh.connections.last?.status == .missing)
             #expect(refresh.connections.last?.purposes == ["hosting"])
+        } else if operation == "browser-github" {
+            let result = try await client.connectGitHub(project: project, projectName: "companion-contract")
+            guard case let .connected(login, _, access) = result else { Issue.record("Missing sign-in"); return }
+            #expect(login == "octo")
+            #expect(access?.state == .choose)
+            #expect(access?.repository == "example/companion-contract")
         } else {
             let catalog = try await client.connectionCatalog(project: project)
             #expect(catalog.connections == [saved])
             #expect(catalog.providers.contains { $0.name == "railway" })
             // GitHub is a browser sign-in: the app offers guided setup, not a required token field.
             let github = try #require(catalog.providers.first { $0.name == "github" })
+            #expect(github.credentialFields == nil)
+            #expect(github.defaultScalarKey == nil)
             #expect(github.requiresAgentSetup)
             #expect(github.localSetup?.connectionAction == "connect")
             #expect(github.setupLinks.isEmpty)

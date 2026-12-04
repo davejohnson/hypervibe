@@ -198,6 +198,21 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
   return { root, path: specPath, document, spec: parsed.data };
 }
 
+/** Replace just the repository document when ancillary files and release contracts must stay byte-for-byte intact. */
+export function writeSpecDocument(specPath: string, document: unknown): void {
+  const stagedSpecPath = path.join(path.dirname(specPath), `.${SPEC_FILE}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(stagedSpecPath, `${JSON.stringify(document, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o644,
+    });
+    renameSync(stagedSpecPath, specPath);
+  } finally {
+    rmSync(stagedSpecPath, { force: true });
+  }
+}
+
 export function writePreflightedRepoSpecFile(
   spec: ProjectSpec,
   preflight: RepoSpecWritePreflight
@@ -226,23 +241,13 @@ export function writePreflightedRepoSpecFile(
   const dir = path.join(preflight.root, HYPERVIBE_DIR);
   mkdirSync(dir, { recursive: true });
   const specPath = repoSpecPath(preflight.root);
-  const stagedSpecPath = path.join(dir, `.${SPEC_FILE}.${process.pid}.${randomUUID()}.tmp`);
   // Environments the file names now and the new spec does not: their private files are no longer needed.
   let departed: string[] = [];
   try {
     const before = JSON.parse(readFileSync(specPath, 'utf8')) as { environments?: Record<string, unknown> };
     departed = Object.keys(before.environments ?? {}).filter((name) => !(name in spec.environments)).sort();
   } catch { /* no earlier file, or one that cannot be read: nothing is known to have left */ }
-  try {
-    writeFileSync(stagedSpecPath, `${JSON.stringify(spec, null, 2)}\n`, {
-      encoding: 'utf8',
-      flag: 'wx',
-      mode: 0o644,
-    });
-    renameSync(stagedSpecPath, specPath);
-  } finally {
-    rmSync(stagedSpecPath, { force: true });
-  }
+  writeSpecDocument(specPath, spec);
 
   // The spec is already saved, so a file that cannot be removed is skipped, not thrown.
   const removedEnvironmentEnvFiles = departed.flatMap((name) => {

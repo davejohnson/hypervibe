@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../../domain/errors/rejected-cloud-credential.js';
 import { ListHostedZonesByNameCommand } from '@aws-sdk/client-route-53';
 import type { CommandContext } from '../../application/context.js';
 import type { DnsProvider, DnsZoneIdentity } from '../../domain/ports/dns.port.js';
@@ -146,7 +147,7 @@ export async function discoverDnsZone(ctx: CommandContext, hostname: string, rep
       if ('blocked' in selected) return { provider, message: selected.blocked };
       const connection = selected.connection;
       const credentials = ctx.secretStore.decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
-      const material = await dnsAuthentication(provider, credentials, { discoverGoogleProject: true });
+      const material = await dnsAuthentication(provider, credentials, { discoverGoogleProject: true }, ctx.repos.connections.onCredentialRejected(connection));
       for (const zone of await listZones(provider, name, material, credentials, signal)) {
         const observer = provider === 'aws' ? new AwsDnsObserver(zone, material.route53!, material.awsAccountId!) : new HttpDnsObserver(zone, material.token!);
         const observed = await observer.observeZone();
@@ -158,8 +159,8 @@ export async function discoverDnsZone(ctx: CommandContext, hostname: string, rep
           zone: { id: zone.zoneId, name, ...zone.scope } }));
       }
     }
-  } catch {
-    return { provider: hint, message: `Could not complete the authorized zone lookup for ${name}. Check DNS connection access or select the exact DNS zone.` };
+  } catch (error) {
+    return { provider: hint, message: RejectedCloudCredential.reason(error, `Could not complete the authorized zone lookup for ${name}. Check DNS connection access or select the exact DNS zone.`) };
   }
   if (matches.length === 1) return { dns: matches[0] };
   return { provider: hint, message: matches.length ? `Several connected zones match the public delegation for ${name}. Select the exact zone and connection scope.`

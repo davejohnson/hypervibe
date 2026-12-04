@@ -1,3 +1,5 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
+import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { cloudDomainProblem } from './cloud-domain.js';
 import { applyAzureDomain, azureDomainBindings, planAzureDomain, type AzureDomainBinding, type AzureDomainReview } from './azure-domain.js';
 import type { CloudDomainObservation } from './cloud-domain.js';
@@ -238,6 +240,15 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   const domainProblem = cloudDomainProblem(environment);
   if (domainProblem) problems.push(domainProblem);
   for (const [name, service] of Object.entries(environment.services)) {
+    if (service.databaseEnvAliases) {
+      const reserved = ['PORT', 'AZURE_CLIENT_ID', 'IDENTITY_ENDPOINT', 'IDENTITY_HEADER', WAKER_SECRET_KEY,
+        ...(service.workloadKind === 'cron' ? ['CONTAINER_APP_JOB_NAME', 'CONTAINER_APP_JOB_EXECUTION_NAME'] :
+          ['CONTAINER_APP_NAME', 'CONTAINER_APP_REVISION', 'CONTAINER_APP_HOSTNAME', 'CONTAINER_APP_ENV_DNS_SUFFIX', 'CONTAINER_APP_PORT', 'CONTAINER_APP_REPLICA_NAME'])];
+      if (Object.values(environment.storage ?? {}).some(storage => storage.injectInto.includes(name))) {
+        reserved.push('OBJECT_STORAGE_PROVIDER', 'OBJECT_STORAGE_BUCKET', 'AZURE_STORAGE_ACCOUNT_NAME', 'AZURE_STORAGE_CONTAINER_NAME', 'AZURE_STORAGE_BLOB_ENDPOINT');
+      }
+      problems.push(...databaseAliasProblems(spec, environmentName, name, reserved));
+    }
     const { cpu, memory } = azureWorkloadSize(service);
     if (cpu < 0.25 || cpu > 4 || !Number.isInteger(cpu * 4) || memory !== cpu * 2) {
       problems.push(`Service ${name}: Azure Consumption requires 0.5 GiB per 0.25 vCPU, from 0.25 to 4 vCPU.`);
@@ -259,14 +270,21 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   return problems;
 }
 
-export function resolveAzureConnection(project: Project): { connection: AzureEngineCredentials } | { blocked: string } {
+async function azureSetupBlock(check: Promise<boolean>, setupMessage: string): Promise<string | undefined> {
+  try { return await check ? undefined : setupMessage; }
+  catch (error) { return RejectedCloudCredential.reason(error, setupMessage); }
+}
+
+export function resolveAzureConnection(project: Project): { connection: AzureEngineCredentials; onCredentialRejected: () => boolean; tokens: AzureTokens } | { blocked: string } {
   const scope = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
-  const stored = new ConnectionRepository().findBestVerifiedMatch('azure', scope);
+  const connections = new ConnectionRepository();
+  const stored = connections.findBestVerifiedMatch('azure', scope);
   if (!stored) return { blocked: 'This project has no Azure access yet. Run hv_connections provider="azure" action="connect" (one sign-in).' };
   const parsed = AzureEngineCredentialsSchema.safeParse(getSecretStore().decryptObject(stored.credentialsEncrypted));
   if (!parsed.success) return { blocked: 'The Azure connection is not Hypervibe\'s deploy access. Run hv_connections provider="azure" action="connect" again.' };
   if (Date.parse(parsed.data.clientSecretExpiresAt) <= Date.now()) return { blocked: 'Hypervibe\'s Azure client secret has expired. Run hv_connections provider="azure" action="connect" again (one sign-in).' };
-  return { connection: parsed.data };
+  const onCredentialRejected = connections.onCredentialRejected(stored);
+  return { connection: parsed.data, onCredentialRejected, tokens: new AzureTokens(parsed.data, fetch, onCredentialRejected) };
 }
 
 export interface AzureEngineContext {
@@ -338,7 +356,7 @@ export async function resolveAzureEngineContext(ctx: CommandContext, project: Pr
     ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
   const layout = azureEngineLayout(project, environmentName, environment.id, access.connection, azureLegacyNames(environment));
   return {
-    project, environmentName, connection: access.connection, auth: withProjectState(azureEngineAuthentication(access.connection), environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'azure', tenant: access.connection.tenantId, subscription: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup }, project.name, recordProjectStateLineage(ctx, environment.id)), tokens: new AzureTokens(access.connection),
+    project, environmentName, connection: access.connection, auth: withProjectState(azureEngineAuthentication(access.connection), environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'azure', tenant: access.connection.tenantId, subscription: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup }, project.name, recordProjectStateLineage(ctx, environment.id)), tokens: access.tokens,
     environment, ...layout,
   };
 }
@@ -429,7 +447,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   const environmentSpec = spec.environments[environmentName]!;
   const storageAccount = azureStorageAccountName({ subscriptionId: context.connection.subscriptionId, environmentId: context.environment.id, prefix: context.prefix });
   const services = extra.image ? Object.entries(environmentSpec.services).sort(([a], [b]) => a.localeCompare(b)) : [];
-  const envFor = (service: string): Record<string, string> => {
+  const workloadEnv = (service: string) => {
     const buckets = Object.entries(environmentSpec.storage ?? {}).filter(([, storage]) => storage.injectInto.includes(service)).map(([name]) => name);
     if (buckets.length > 1) throw new Error(`Service ${service} can receive only one storage container's variables.`);
     // The runtime identity is the credential (the configuration adds AZURE_CLIENT_ID); storage accounts have no shared keys.
@@ -438,7 +456,9 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       AZURE_STORAGE_CONTAINER_NAME: azureContainerName(buckets[0]), AZURE_STORAGE_BLOB_ENDPOINT: `https://${storageAccount}.blob.core.windows.net/`,
     } : {};
     for (const key of Object.keys(storage)) if (key in environmentSpec.envVars) throw new Error(`Environment variable ${key} conflicts with storage ${buckets[0]}.`);
-    return { PORT: '8080', ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage };
+    const aliases = environmentSpec.services[service]!.databaseEnvAliases;
+    const env = { PORT: '8080', ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage };
+    return { env, ...(aliases && { databaseEnvAliases: aliases }) };
   };
   const command = (startCommand?: string) => startCommand ? { command: ['sh', '-c', startCommand] } : {};
   const secretServices = azureSecretServices(spec, environmentName);
@@ -474,18 +494,18 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       name, container: azureContainerName(name), ...(storage.versioning ? { versioning: true } : {}), ...(storage.browserUploads ? { browserUploads: true } : {}),
     })),
     services: services.filter(([, service]) => (service.workloadKind ?? 'web') === 'web').map(([logicalName, service]) => {
-      const env = envFor(logicalName);
-      const port = Number(env.PORT);
+      const settings = workloadEnv(logicalName);
+      const port = Number(settings.env.PORT);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Service ${logicalName}: PORT must be a port number.`);
-      return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, public: service.public ?? true, targetPort: port, env,
+      return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, public: service.public ?? true, targetPort: port, ...settings,
         ...(service.alwaysOn ? { alwaysOn: true } : {}), ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
     }),
     workers: services.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
-      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, env: envFor(logicalName), ...command(service.startCommand),
+      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, ...workloadEnv(logicalName), ...command(service.startCommand),
       ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
     })),
     jobs: services.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
-      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, env: envFor(logicalName),
+      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, ...workloadEnv(logicalName),
       schedule: service.cronSchedule!, ...command(service.startCommand),
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
@@ -746,17 +766,23 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  if (monitorsEnvironment(environmentSpec) && !(await azureMonitoringSetupReady(context.connection).catch(() => false))) {
-    return { blocked: ['Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.'] };
+  if (monitorsEnvironment(environmentSpec)) {
+    const reason = await azureSetupBlock(azureMonitoringSetupReady(context.connection, fetch, context.tokens),
+      'Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.');
+    if (reason) return { blocked: [reason] };
   }
   if (engineCiIntent(spec, environmentName) || needsCollector) {
-    const ready = await azureCiSetupReady(context.connection, fetch, needsCollector).catch(() => false);
-    if (!ready) return { blocked: ['Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.'] };
+    const reason = await azureSetupBlock(azureCiSetupReady(context.connection, fetch, needsCollector, context.tokens),
+      'Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.');
+    if (reason) return { blocked: [reason] };
   }
 
+  const aliasReview = databaseAliasImportReview(context.environment, environmentSpec, { subscriptionId: context.connection.subscriptionId });
   // Outside keys must already have a value; Hypervibe never invents them.
   const store = azureEnvironmentSecretStore(context);
-  const keys = azureEnvironmentSecretKeys(spec, environmentName, importedOf(context.environment));
+  const keys = azureEnvironmentSecretKeys(spec, environmentName, aliasReview.imported);
+  const reused = retainedAliasConflict(aliasReview.databaseAliasImports, keys.all, key => azureVaultSecretName(environmentName, key));
+  if (reused) return { blocked: [reused] };
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
     environmentName, generated: keys.generated, outside: keys.outside, optional: optionalOutsideKeys(spec, environmentName),
@@ -886,8 +912,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
       planned.actions.filter((action) => action.type === 'destroy' || action.type === 'replace' || action.type === 'update').flatMap((action) => engineSegmentOf(action)?.addresses ?? []));
     if (reach.length) return { blocked: reach };
   }
-  const prerequisites = [...sharedChanging, ...changing(secretActions), ...changing(buildInfrastructureActions), ...changing(buildActions), ...changing(loginActions)];
-  const actions = [...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
+  const prerequisites = [...changing(aliasReview.actions), ...sharedChanging, ...changing(secretActions), ...changing(buildInfrastructureActions), ...changing(buildActions), ...changing(loginActions)];
+  const actions = [...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
   const warnings = [
     ...placement.warnings,
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
@@ -902,7 +928,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(logsEnvironmentPending ? ['The alarm for errors in the logs is created by the next plan: it reads the shared app environment, which this apply creates. Run hv_plan and hv_apply once more after this apply.'] : []),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
-  const recorded = recordPlan(project, context, params, actions, warnings, { planId, initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
+  const recorded = recordPlan(project, context, params, actions, warnings, { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
   return actions.every(action => action.type === 'noop') && Object.keys(domainObservations).length ? { ...recorded, domainObservations } : recorded;
 }
 
@@ -1033,6 +1059,8 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
     environmentId: c.shared.appsEnvironmentId, host, user: azureDeployAppName(c.project.name),
   }, script));
   switch (metadata.operation) {
+    case 'engineRetainDatabaseAliasImports':
+      return applyDatabaseAliasImports(ctx, context.environment.id, params.spec.environments[context.environmentName]!, metadata.keys);
     case AZURE_SECRET_OPERATION: {
       const key = String(metadata.key);
       const existing = await store.observe(key);
@@ -1127,7 +1155,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  type Reviewed = { azureDomain?: AzureDomainReview; initialImage?: string | null; observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
+  type Reviewed = { databaseAliasImports?: string[]; azureDomain?: AzureDomainReview; initialImage?: string | null; observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
   const document = loaded.document as PlanRunDocument & { engine?: Reviewed };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
@@ -1150,6 +1178,9 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     const engine = await engineFor();
     if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
     return applyAzureDomain(ctx, context, { ...params, environmentName }, reviewed.planId, reviewed.azureDomain, engine, executor);
+  }
+  if (!reviewed.teardown && !reviewedDatabaseAliasesMatch(context.environment, params.spec.environments[environmentName]!, reviewed.databaseAliasImports, document.actions)) {
+    return { kind: 'blocked', reason: 'Run hv_plan again to review the current target database aliases.' };
   }
   if (initializesAzureWorkload(document.actions) && reviewed.initialImage !== (azureBinding(context.environment).image ?? null)) {
     return { kind: 'blocked', reason: 'The saved plan does not confirm the current image for new Azure workloads. Re-run hv_plan.' };

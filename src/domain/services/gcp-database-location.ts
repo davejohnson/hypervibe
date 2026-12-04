@@ -47,6 +47,10 @@ export interface GcpDatabaseBinding {
     /** On such a server: the environment the database was made for, and the login its services use now. */
     tenantId?: string;
     activeLogin?: string;
+    /** On such a server: the connection cap last applied to this database, when it is not the default. */
+    connectionLimit?: number;
+    /** A change to that cap was started and not seen to finish, so the server may hold either value. */
+    connectionLimitPending?: true;
     /** 'started': written before anything was created, so an interrupted creation can always be found. Absent once finished. */
     allocation?: 'started';
     /** On a shared server, while the database is being moved to an instance of the environment's own: that instance. The app still uses the shared one. */
@@ -158,4 +162,17 @@ export function gcpRecordWithoutOwnInstance(binding: GcpDatabaseBinding | undefi
   if (!binding?.database || !gcpDatabaseOnSharedServer(binding)) return undefined;
   const { movedFrom: _left, ...rest } = binding.database;
   return rest;
+}
+
+/** Local recovery of an already submitted hosted-source removal. */
+export const recordRetiredSourceAction = 'database-host:record-source-removal';
+export const recordRetiredSourceOperation = 'gcpRecordHostedSourceRetirement';
+
+/** A copy from an earlier provider remains in the binding as evidence after the move finishes. */
+export function completedDatabaseMigration(migration: unknown): boolean {
+  if (!migration || typeof migration !== 'object') return false;
+  const saved = migration as { copiedAt?: string; copyAttempt?: { status?: string }; release?: { status?: string } };
+  return typeof saved.copiedAt === 'string' && Number.isFinite(Date.parse(saved.copiedAt))
+    && (saved.copyAttempt === undefined || saved.copyAttempt?.status === 'complete')
+    && (saved.release === undefined || saved.release?.status === 'complete');
 }

@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { PublicDnsClient } from '../adapters/dns/public-dns.client.js';
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { readDomainMapping, siteVerificationRequest } from '../adapters/providers/gcp/gcp-domain.client.js';
@@ -18,7 +20,7 @@ export interface DomainContext { adapter: CloudRunAdapter; gcpProjectId: string;
 type Ownership = 'present' | 'absent' | 'api-disabled' | { unknown: string };
 export type DomainMappingObservation = { state: 'absent' } | { state: 'unknown'; reason: string } | {
   state: 'present'; uid: string; namespace: string; domain: string; serviceName: string;
-  ready: boolean; certificate: string; dnsRecords?: DesiredDnsRecord[]; sourceFingerprint: string;
+  ready: boolean; certificate: string; waitingForCertificate?: boolean; dnsRecords?: DesiredDnsRecord[]; sourceFingerprint: string;
 };
 const normalized = (value: string) => value.toLowerCase().replace(/\.$/, '');
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -93,10 +95,15 @@ export async function observeDomainMapping(context: DomainContext, domain: strin
     const certificate = conditions.find(entry => entry.type === 'CertificateProvisioned');
     const currentGeneration = body.metadata.generation !== undefined && body.status?.observedGeneration !== undefined
       && String(body.metadata.generation) === String(body.status.observedGeneration);
-    const ready = currentGeneration && conditions.find(entry => entry.type === 'Ready')?.status === 'True'
+    const readyCondition = conditions.find(entry => entry.type === 'Ready');
+    const ready = currentGeneration && readyCondition?.status === 'True'
       && certificate?.status === 'True';
     const identity = { uid: body.metadata.uid, namespace: body.metadata.namespace, domain, serviceName: body.spec.routeName, dnsRecords };
-    return { state: 'present', ...identity, ready, certificate: certificate?.status === 'True' ? 'issued' : certificate?.reason ?? 'pending',
+    const waitingForCertificate = currentGeneration && readyCondition?.status === 'Unknown'
+      && readyCondition.reason === 'CertificatePending'
+      && (!certificate || certificate.status === 'Unknown' && (!certificate.reason || certificate.reason === 'CertificatePending'))
+      && !conditions.some(condition => condition.status === 'False');
+    return { state: 'present', ...identity, ready, ...(waitingForCertificate && { waitingForCertificate: true }), certificate: certificate?.status === 'True' ? 'issued' : certificate?.reason ?? 'pending',
       sourceFingerprint: hash(identity) };
   } catch { return { state: 'unknown', reason: 'The exact Cloud Run domain mapping could not be observed.' }; }
 }
@@ -104,6 +111,7 @@ export async function observeDomainMapping(context: DomainContext, domain: strin
 export interface DomainPlanActions {
   before: PlanAction[]; after: PlanAction[]; blocked?: string; dnsRecords?: DesiredDnsRecord[];
   ownershipPresent?: boolean; mappingPresent?: boolean; mapping?: Extract<DomainMappingObservation, { state: 'present' }>;
+  retainedAlias?: { id: string; target: string };
   serving?: boolean; verificationDomain?: string; sourceFingerprint?: string;
 }
 
@@ -128,8 +136,27 @@ export async function domainHttpsReady(domain: string, path: string, responseHea
   return !!url && await successfulHttps(url, responseHeader);
 }
 
+/** A known Google alias can keep serving an already-issued subdomain mapping even when its current instructions use IPs. */
+export async function existingGoogleAlias(domain: string, dns: DnsSpec | undefined, mapping: DomainMappingObservation, healthy: boolean) {
+  if (dns?.provider !== 'cloudflare' || domain === dns.zone.name || mapping.state !== 'present'
+    || !mapping.dnsRecords?.length || !mapping.dnsRecords.every(record => record.name === domain && ['A', 'AAAA'].includes(record.type))) return;
+  const aliases = dns.adoptRecords?.filter(record => record.name === domain && record.type === 'CNAME') ?? [];
+  if (!aliases.length) return;
+  const candidate = aliases[0]!;
+  if (aliases.length !== 1 || candidate.values.length !== 1 || normalized(candidate.values[0]!) !== 'ghs.googlehosted.com'
+    || dns.policy?.proxy === 'on' || dns.policy?.tls === 'disabled' || dns.policy?.exposure === 'private' || !mapping.ready || !healthy) {
+    return { blocked: 'The selected subdomain alias requires an issued Cloud Run certificate, a healthy HTTPS endpoint and the original Google DNS-only target. Preserve its current record.' } as const;
+  }
+  const publicRecord = await new PublicDnsClient().query(domain, 5, AbortSignal.timeout(10_000));
+  const row = publicRecord.status === 'known' && publicRecord.code === 0 && publicRecord.answers.length === 1 ? publicRecord.answers[0] : undefined;
+  if (!row || row.type !== 5 || normalized(row.name) !== domain || normalized(row.data) !== 'ghs.googlehosted.com') {
+    return { blocked: 'The public CNAME does not verify the selected Google alias. Preserve the existing record.' } as const;
+  }
+  return { alias: { id: candidate.id, target: 'ghs.googlehosted.com' } } as const;
+}
+
 /** Google verification, native mapping, engine DNS, and HTTPS remain separate reviewed stages. */
-export async function planDomain(context: DomainContext, requestedDomain: string, healthPath: string, zoneName?: string): Promise<DomainPlanActions> {
+export async function planDomain(context: DomainContext, requestedDomain: string, healthPath: string, zoneName?: string, dns?: DnsSpec): Promise<DomainPlanActions> {
   const parsed = dnsHostnameSchema.safeParse(requestedDomain);
   const block = (blocked: string): DomainPlanActions => ({ before: [], after: [], blocked });
   if (!parsed.success) return block('Choose a complete public DNS hostname for the custom domain.');
@@ -164,7 +191,12 @@ export async function planDomain(context: DomainContext, requestedDomain: string
   const metadata = { gcpProjectId: context.gcpProjectId, region: context.region, domain, verificationDomain,
     ...(context.serviceName ? { serviceName: context.serviceName } : {}) };
   const ready = mapping.state === 'present' && mapping.ready && await successfulHttps(url);
+  const retained = ownership === 'present' ? await existingGoogleAlias(domain, dns, mapping, ready) : undefined;
+  if (retained?.blocked) return block(retained.blocked);
+  if (retained?.alias) dnsRecords.splice(0, dnsRecords.length, { key: 'gcp_domain_cname', name: domain, type: 'CNAME',
+    values: [retained.alias.target], ttl: 300, proxied: false, purpose: 'traffic' });
   return {
+    ...(retained?.alias && { retainedAlias: retained.alias }),
     before: [{ id: `domain-verify:${domain}`, type: ownership === 'present' ? 'noop' : 'create',
       resource: { kind: 'domain', name: `${domain} ownership`, provider: 'gcp' }, verified: true,
       reason: ownership === 'present' ? `Google verified the deployment identity for ${verificationDomain}.` : `Ask Google to verify the reviewed DNS proof for ${verificationDomain}.`,

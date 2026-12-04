@@ -42,7 +42,7 @@ export function specWithoutEnvironment(spec: ProjectSpec, environmentName: strin
   // A setting that names the removed environment as the project's main one would fail validation; without it the default applies.
   const main = (['devops', 'github'] as const).filter((key) => spec[key]?.canonicalEnvironment === environmentName)
     .map((key) => [key, { canonicalEnvironment: null }]);
-  return { environments: { [environmentName]: null }, ...(spec.primaryEnvironment === environmentName && { primaryEnvironment: null }),
+  return { environments: { [environmentName]: null }, ...(spec.environmentNames?.[environmentName] && { environmentNames: { [environmentName]: null } }), ...(spec.primaryEnvironment === environmentName && { primaryEnvironment: null }),
     ...(Object.keys(secrets).length ? { secrets } : {}), ...Object.fromEntries(main) };
 }
 

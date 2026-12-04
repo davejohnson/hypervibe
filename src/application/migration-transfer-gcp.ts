@@ -74,13 +74,42 @@ export const RESULT_MARKER = 'HV_TRANSFER_RESULT ';
  * as a column of that name where a table has one. Run with PGTZ=UTC so
  * timestamps render the same on both sides.
  */
-const MANIFEST_SQL = `SELECT json_build_object('tables', coalesce(json_object_agg(m.k, m.c), '{}'::json), 'totalRows', coalesce(sum(split_part(m.c, ':', 1)::numeric), 0)::text, 'version', current_setting('server_version_num'))::text FROM (SELECT format('%I.%I', table_schema, table_name) AS k, (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) || '':'' || coalesce(sum((''x'' || substr(md5(ROW(hv_migrate_row.*)::text), 1, 15))::bit(60)::bigint::numeric), 0) AS c FROM %I.%I hv_migrate_row', table_schema, table_name), false, true, '')))[1]::text AS c FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') AND table_schema NOT LIKE 'pg_toast%') m`;
+export const POSTGRES_TRANSFER_MANIFEST_SQL = `SELECT json_build_object('tables', coalesce(json_object_agg(m.k, m.c), '{}'::json), 'totalRows', coalesce(sum(split_part(m.c, ':', 1)::numeric), 0)::text, 'version', current_setting('server_version_num'))::text FROM (SELECT format('%I.%I', table_schema, table_name) AS k, (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) || '':'' || coalesce(sum((''x'' || substr(md5(ROW(hv_migrate_row.*)::text), 1, 15))::bit(60)::bigint::numeric), 0) AS c FROM %I.%I hv_migrate_row', table_schema, table_name), false, true, '')))[1]::text AS c FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') AND table_schema NOT LIKE 'pg_toast%') m`;
 
 const MANIFEST_FUNCTIONS = [
   'set -o pipefail',
   // A failed read, or anything but the one object asked for, must fail the task, never report an empty manifest.
-  `manifest() { M=$(PGTZ=UTC psql "$1" -At -v ON_ERROR_STOP=1 -c "${MANIFEST_SQL}") && case "$M" in '{"tables"'*'}') printf '%s' "$M" ;; *) return 1 ;; esac; }`,
+  `manifest() { M=$(PGTZ=UTC psql "$1" -At -v ON_ERROR_STOP=1 -c "${POSTGRES_TRANSFER_MANIFEST_SQL}") && case "$M" in '{"tables"'*'}') printf '%s' "$M" ;; *) return 1 ;; esac; }`,
 ];
+
+/**
+ * Reads a running source at one moment: a held session exports its snapshot, fingerprints the
+ * tables inside it, and stays open while pg_dump reads the same snapshot. Otherwise a write
+ * between the fingerprint and the dump makes a faithful copy look different.
+ * Sets $SRC and $SNAPSHOT; `onFailure` runs when the source cannot be read this way.
+ */
+const frozenSource = (onFailure: string) => [
+  'rm -f /tmp/hold /tmp/frozen',
+  'mkfifo /tmp/hold',
+  // Paths stay in the shell: the session prints the snapshot, the fingerprint and a last line that says both are complete.
+  'PGTZ=UTC psql "$SOURCE_DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 < /tmp/hold > /tmp/frozen 2>/dev/null &',
+  'HOLD=$!',
+  'exec 3> /tmp/hold',
+  "cat >&3 <<'HV_FROZEN_SQL'",
+  'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;',
+  'SET LOCAL idle_in_transaction_session_timeout = 0;',
+  'SELECT pg_export_snapshot();',
+  POSTGRES_TRANSFER_MANIFEST_SQL + ';',
+  "SELECT 'hv-frozen';",
+  'HV_FROZEN_SQL',
+  `while ! grep -qx hv-frozen /tmp/frozen 2>/dev/null; do if ! kill -0 "$HOLD" 2>/dev/null; then ${onFailure}; fi; sleep 1; done`,
+  'SNAPSHOT=$(sed -n 1p /tmp/frozen)',
+  'SRC=$(sed -n 2p /tmp/frozen)',
+  `case "$SNAPSHOT" in ""|*[!0-9A-Fa-f-]*) ${onFailure} ;; esac`,
+  `case "$SRC" in '{"tables"'*'}') ;; *) ${onFailure} ;; esac`,
+];
+/** Ends the held session once the dump has been read. */
+const RELEASE_FROZEN_SOURCE = ['exec 3>&-', 'wait "$HOLD" 2>/dev/null || true'];
 
 /**
  * Verify-only database manifest (no copy): reports the manifest of
@@ -169,26 +198,72 @@ export function guardedTargetReset(restorePublicOwner = false, options: { keepCl
 }
 
 /**
+ * A copy whose target is one environment's database on the app's shared database server, where several environments'
+ * databases stand side by side. The job is told which database that is and which role owns it, and must find exactly
+ * those at the other end of its connection: `EXPECTED_TARGET_DATABASE` (the name, hex-encoded as in the identity) and
+ * `EXPECTED_TARGET_OWNER`. Clearing removes only what that role owns in that database.
+ */
+export interface SharedTargetOptions { sharedTarget?: boolean }
+export const sharedTargetExpectation = (target: { databaseName: string; owner: string }): Record<string, string> => ({
+  EXPECTED_TARGET_DATABASE: Buffer.from(target.databaseName, 'utf8').toString('hex'), EXPECTED_TARGET_OWNER: target.owner,
+});
+const SHARED_SERVER = 'the shared database server';
+const NOT_FOR_SHARED = `Give the target environment a database server of its own to migrate this database. Nothing was exported or changed.`;
+/**
+ * Asked of the source before it is dumped. The shared server's logins are plain roles: they cannot install extensions
+ * or create the objects only an administrator may, so a restore would stop half way through a cleared database.
+ * The same things a move onto the shared server refuses.
+ */
+const SOURCE_FITS_SHARED_SERVER = [
+  'ask() { psql "$SOURCE_DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 -c "$1" 2>/dev/null; }',
+  `EXTENSIONS=$(ask "SELECT coalesce(string_agg(extname, ', ' ORDER BY extname), '') FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql'") || blocked "The source database could not be checked against what ${SHARED_SERVER} accepts; nothing was exported or changed."`,
+  'if [ -n "$EXTENSIONS" ]; then',
+  `  blocked "The source database uses extensions ($(printf '%s' "$EXTENSIONS" | LC_ALL=C tr -cd 'A-Za-z0-9_, -' | cut -c1-200)) that the app logins cannot install on ${SHARED_SERVER}. ${NOT_FOR_SHARED}"`,
+  'fi',
+  `UNSUPPORTED=$(ask "SELECT (SELECT count(*) FROM pg_catalog.pg_event_trigger) + (SELECT count(*) FROM pg_catalog.pg_publication) + (SELECT count(*) FROM pg_catalog.pg_subscription s JOIN pg_catalog.pg_database d ON d.oid = s.subdbid WHERE d.datname = pg_catalog.current_database()) + (SELECT count(*) FROM pg_catalog.pg_foreign_data_wrapper) + (SELECT count(*) FROM pg_catalog.pg_foreign_server)") || UNSUPPORTED=`,
+  `case "$UNSUPPORTED" in ""|*[!0-9]*) blocked "The source database could not be checked against what ${SHARED_SERVER} accepts; nothing was exported or changed." ;; esac`,
+  'if [ "$UNSUPPORTED" -gt 0 ]; then',
+  `  blocked "The source database has $UNSUPPORTED publication(s), subscription(s), event trigger(s) or foreign data object(s), which ${SHARED_SERVER} cannot take. ${NOT_FOR_SHARED}"`,
+  'fi',
+];
+/** Before anything is cleared: the connection must open the one database named, acting as the role that owns what is in it. */
+const READ_SHARED_TARGET = [
+  'TARGET_ROLE=$(psql "$DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 -c "SELECT current_user" 2>/dev/null) || TARGET_ROLE=',
+  'if [ -z "$TARGET_ROLE" ] || [ "$TARGET_ROLE" != "${EXPECTED_TARGET_OWNER:-}" ] || [ "${TARGET_IDENTITY#*:}" != "${EXPECTED_TARGET_DATABASE:-}" ]; then',
+  `  blocked "The target connection does not open this environment's own database on ${SHARED_SERVER} as its owner; no data was replaced."`,
+  'fi',
+];
+/** Clears what the environment's owner role owns in its own database, as a move onto the shared server does, and leaves `public` as a new database has it. */
+const RESET_SHARED_TARGET = [
+  ...guardedTargetReset(false, { keepCloudSqlSchemaGrant: true }),
+  'if ! psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -c "GRANT USAGE ON SCHEMA public TO PUBLIC; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null 2>&1; then',
+  '  blocked "The target database could not be prepared after it was cleared."',
+  'fi',
+];
+
+/**
  * Export half of a private-network copy (runs inside the source provider,
  * next to its database): records the source manifest, dumps, and uploads the
  * dump through a single-object signed URL.
  */
-export function databaseExportScript(): string {
+export function databaseExportScript(options: SharedTargetOptions = {}): string {
   return [
     'set -eu',
     'apk add --no-cache curl >/dev/null 2>&1 || true',
     ...MANIFEST_FUNCTIONS,
     ...DATABASE_IDENTITY_FUNCTIONS,
     ...READ_SOURCE_IDENTITY,
-    'SRC=$(manifest "$SOURCE_DATABASE_URL")',
-    'pg_dump --format=custom --no-owner --no-privileges "$SOURCE_DATABASE_URL" > /tmp/source.dump',
+    ...(options.sharedTarget ? SOURCE_FITS_SHARED_SERVER : []),
+    ...frozenSource('exit 1'),
+    'pg_dump --format=custom --no-owner --no-privileges --snapshot="$SNAPSHOT" "$SOURCE_DATABASE_URL" > /tmp/source.dump',
+    ...RELEASE_FROZEN_SOURCE,
     'curl -sf -X PUT -H "Content-Type: application/octet-stream" --upload-file /tmp/source.dump "$UPLOAD_URL"',
     `printf '${RESULT_MARKER}{"ok":true,"sourceIdentity":"%s","source":%s,"bytes":%s}\\n' "$SOURCE_IDENTITY" "$SRC" "$(wc -c < /tmp/source.dump)"`,
   ].join('\n');
 }
 
 /** Restore half (runs in the target cloud): downloads the dump, replaces the target schema, restores, reports the target manifest. */
-export function databaseRestoreScript(): string {
+export function databaseRestoreScript(options: SharedTargetOptions = {}): string {
   return [
     'set -eu',
     'apk add --no-cache curl >/dev/null 2>&1 || true',
@@ -197,8 +272,9 @@ export function databaseRestoreScript(): string {
     'SOURCE_IDENTITY="${SOURCE_DATABASE_IDENTITY:-}"',
     'if ! valid_identity "$SOURCE_IDENTITY"; then blocked "The exported source database identity is missing or invalid; no data was replaced."; fi',
     ...READ_TARGET_IDENTITY,
+    ...(options.sharedTarget ? READ_SHARED_TARGET : []),
     'curl -sf -o /tmp/source.dump "$DUMP_URL"',
-    ...guardedTargetReset(true),
+    ...(options.sharedTarget ? RESET_SHARED_TARGET : guardedTargetReset(true)),
     'set +e',
     'pg_restore --exit-on-error --no-owner --no-privileges -d "$DATABASE_URL" /tmp/source.dump 2> /tmp/restore.log',
     'RESTORE=$?',
@@ -259,11 +335,12 @@ export function databaseTransferScript(): string {
     ...DATABASE_IDENTITY_FUNCTIONS,
     ...READ_SOURCE_IDENTITY,
     ...READ_TARGET_IDENTITY,
-    'SRC=$(manifest "$SOURCE_DATABASE_URL")',
+    ...frozenSource('blocked "The source database could not be read at one point in time; no data was replaced."'),
     // A failed source dump must not destroy even a distinct target.
-    'if pg_dump --format=custom --no-owner --no-privileges "$SOURCE_DATABASE_URL" > /tmp/source.dump 2>/tmp/dump.log; then :; else',
+    'if pg_dump --format=custom --no-owner --no-privileges --snapshot="$SNAPSHOT" "$SOURCE_DATABASE_URL" > /tmp/source.dump 2>/tmp/dump.log; then :; else',
     '  DUMP=$?; blocked "The source database could not be read (pg_dump exit $DUMP); no data was replaced."',
     'fi',
+    ...RELEASE_FROZEN_SOURCE,
     ...guardedTargetReset(),
     'set +e',
     // Matching table contents cannot prove that schema objects were restored.

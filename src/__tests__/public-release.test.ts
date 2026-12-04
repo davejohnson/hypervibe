@@ -1,5 +1,6 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -10,6 +11,46 @@ function releaseJobs() {
 }
 
 describe('public release configuration', () => {
+  it('configures the same optional desktop client before validating and building both distributions', () => {
+    const jobs = releaseJobs();
+    for (const [job, build] of [['validate-package', 'npm run release:check'], ['publish-package', 'npm publish --access public --provenance'], ['build-macos', './scripts/build-macos-installer.sh']]) {
+      const steps = jobs[job].steps as { run?: string; env?: Record<string, string> }[];
+      const index = steps.findIndex(step => step.run === 'node scripts/configure-google-desktop-client.mjs');
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(steps[index].env).toEqual({ HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION: '${{ secrets.HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION }}' });
+      expect(steps.findIndex(step => step.run === build)).toBeGreaterThan(index);
+    }
+  });
+
+  it('accepts an empty desktop registration and rejects other credentials without copying or logging them', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'hypervibe-desktop-registration-'));
+    const folder = join(directory, 'src/adapters/providers/gcp');
+    const asset = join(folder, 'google-desktop-client.json');
+    mkdirSync(folder, { recursive: true });
+    const run = (input: string) => spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/configure-google-desktop-client.mjs', import.meta.url))], {
+      cwd: directory, encoding: 'utf8', env: { HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION: input },
+    });
+    const marker = 'private-credential-must-stay-out';
+    const desktop = { client_id: '12345-test.apps.googleusercontent.com', client_secret: 'GOCSPX-' + 'x'.repeat(28),
+      auth_uri: 'https://accounts.google.com/o/oauth2/auth', token_uri: 'https://oauth2.googleapis.com/token', redirect_uris: ['http://localhost'] };
+    try {
+      expect(run(JSON.stringify({ installed: { ...desktop, project_id: marker } })).status).toBe(0);
+      expect(JSON.parse(readFileSync(asset, 'utf8'))).toEqual({ clientId: desktop.client_id, clientSecret: desktop.client_secret });
+      expect(run('').status).toBe(0);
+      const empty = readFileSync(asset, 'utf8');
+      expect(JSON.parse(empty)).toEqual({ clientId: '' });
+      for (const input of [marker, { type: 'service_account', private_key: marker }, { type: 'authorized_user', refresh_token: marker },
+        { web: desktop }, { installed: desktop, private_key: marker }, { installed: { ...desktop, refresh_token: marker } },
+        { installed: { ...desktop, redirect_uris: ['https://example.com/callback'] } },
+        { installed: { ...desktop, token_uri: 'https://example.com/token' } }, { installed: { ...desktop, client_secret: marker } }]) {
+        const result = run(typeof input === 'string' ? input : JSON.stringify(input));
+        expect(result.status).not.toBe(0);
+        expect(result.stderr + result.stdout).not.toContain(marker);
+        expect(readFileSync(asset, 'utf8')).toBe(empty);
+      }
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
   it.each([0, 29])('requires the high-severity dependency audit before release checks; audit exit=%s', (auditExit) => {
     const directory = mkdtempSync(join(tmpdir(), 'hypervibe-release-audit-'));
     try {

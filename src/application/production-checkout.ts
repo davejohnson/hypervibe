@@ -12,10 +12,24 @@ import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.
 import type { CommandContext } from './context.js';
 import { matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
+import { isDeepStrictEqual } from 'node:util';
 
 type Input = Record<string, unknown>;
 function production(name: unknown, spec?: ProjectSpec): name is string {
   return typeof name === 'string' && (!spec || !!spec.environments[name] && requiresPublishedSource(spec.environments[name].production));
+}
+
+/**
+ * A move records its pause on the environment it is moving, then where that environment's visitors go:
+ * the environment being moved to, and nowhere else. Nothing else in the setup may differ from what is published.
+ */
+function onlyMoveDiffers(local: ProjectSpec | undefined, published: ProjectSpec | undefined, source: unknown, target: unknown): boolean {
+  if (!local || !published || typeof source !== 'string' || !local.environments[source] || !published.environments[source]) return false;
+  const sent = local.environments[source].domainTarget;
+  if (sent && sent.environment !== target && !isDeepStrictEqual(sent, published.environments[source].domainTarget)) return false;
+  const withoutMove = (spec: ProjectSpec) => ({ ...spec, environments: { ...spec.environments,
+    [source]: { ...spec.environments[source], maintenance: undefined, domainTarget: undefined } } });
+  return isDeepStrictEqual(withoutMove(local), withoutMove(published));
 }
 
 function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): unknown[] {
@@ -33,6 +47,10 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   }
   if (command === 'hv_migrate') return [input.from, input.to];
   if (command === 'hv_plan' && input.scope === 'shared-database' && !input.env) return envs.map(([name]) => name);
+  if (command === 'hv_plan' && input.scope === 'test-inbound-retirement') {
+    const replacement = (input.replacementDelivery as { environment?: string } | undefined)?.environment;
+    return [input.env, replacement, replacement && spec?.environments[replacement]?.inboundTestEmail?.fromEnvironment];
+  }
   if (command === 'hv_plan' && input.scope === 'test-inbound-email') {
     const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, input.scope) : undefined;
     return [name, name && spec?.environments[name]?.inboundTestEmail?.fromEnvironment];
@@ -62,7 +80,10 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
 // Looking at status, editing desired state or preparing a feature branch needs no network.
 const sourceCommands = new Set(['hv_plan', 'hv_apply', 'hv_deploy', 'hv_launch', 'hv_migrate', 'hv_ci_trigger', 'hv_secrets', 'hv_rollback']);
 export async function checkedProductionSource(ctx: CommandContext, command: string, input: Input,
-  resolveDefinition?: () => Promise<string | undefined>): Promise<ProductionSource | null | undefined> {
+  { resolveDefinition, relatedEnvironments = [] }: {
+    resolveDefinition?: () => Promise<string | undefined>;
+    relatedEnvironments?: readonly string[];
+  } = {}): Promise<ProductionSource | null | undefined> {
   if (!sourceCommands.has(command) || input.scope === 'spend'
     || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus || input.inspectSource))
     || (command === 'hv_rollback' && input.action === 'preview')
@@ -76,14 +97,14 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   const projectName = project?.name ?? input.project;
   const expectedRepository = repositoryIdentity(project?.gitRemoteUrl) ?? reviewed?.repository;
   const savedEnvironment = saved && ctx.repos.environments.findById(saved.environmentId)?.name;
-  const savedTargets = [reviewed?.environment, savedEnvironment, plan?.environmentName];
+  const savedTargets = [reviewed?.environment, savedEnvironment, plan?.environmentName, ...relatedEnvironments];
   if (Array.isArray(plan?.lockEnvironmentIds)) {
     for (const id of plan.lockEnvironmentIds) {
       if (typeof id === 'string') savedTargets.push(ctx.repos.environments.findById(id)?.name);
     }
   }
   const knownTargets = [...savedTargets, input.env, input.from, input.to];
-  const crossEnvironment = ['credentials', 'domain-handoff', 'test-inbound-email', 'shared-database'].includes(String(input.scope));
+  const crossEnvironment = ['credentials', 'domain-handoff', 'test-inbound-email', 'test-inbound-retirement', 'shared-database'].includes(String(input.scope));
 
   const roots = new Set((currentWorkspaceDirectories() ?? [process.cwd()]).map(dir => findRepoRoot(dir)));
   const stored = project ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(project.id)?.document) : undefined;
@@ -134,7 +155,14 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
         return !!env && matchesLocalReleaseExport(root, name, env, commit,
           publicPlatformBindings(env, spec?.environments[environment]?.backups, () => ctx.repos.components.findByEnvironmentId(env.id)));
       } : undefined;
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease });
+      // A command wrote these files itself in two cases, and neither is a reason to stop it part way:
+      // it was started by a command already admitted at this commit (a cutover planning its own pause),
+      // or it is the move continuing, with its records and its pause not yet published.
+      const admitted = productionSource.getStore();
+      const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
+        ? { bindings: true, spec: true }
+        : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }
@@ -156,7 +184,8 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   return verified;
 }
 
-export async function withProductionCheckout<T>(ctx: CommandContext, command: string, input: Input, execute: () => Promise<T>): Promise<T> {
-  const source = await checkedProductionSource(ctx, command, input);
+export async function withProductionCheckout<T>(ctx: CommandContext, command: string, input: Input, execute: () => T | Promise<T>,
+  relatedEnvironments?: readonly string[]): Promise<T> {
+  const source = await checkedProductionSource(ctx, command, input, { relatedEnvironments });
   return source === undefined ? execute() : productionSource.run(source, execute);
 }

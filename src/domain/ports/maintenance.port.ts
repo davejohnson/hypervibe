@@ -62,6 +62,9 @@ export type TrafficEdgeBinding = MaintenanceEdgeBinding & TrafficEdgeTarget;
 
 /** Changes only an existing owned Worker script; never creates or changes DNS. */
 export interface IEdgeTrafficAdapter {
+  /** Remove only the recorded hostname route. The script may be shared by other Cloudflare triggers. */
+  verifyTrafficScript?(binding: TrafficEdgeBinding): Promise<boolean>;
+  withdrawTrafficRoute?(binding: TrafficEdgeBinding): Promise<Receipt>;
   prepareTrafficEdge(hostname: string, target: TrafficEdgeTarget, binding: MaintenanceEdgeBinding): Promise<TrafficEdgeBinding>;
   ensureTrafficEdge(hostname: string, target: TrafficEdgeTarget, binding: MaintenanceEdgeBinding): Promise<Receipt>;
   observeTrafficEdge(hostname: string, target: TrafficEdgeTarget, binding: MaintenanceEdgeBinding): Promise<MaintenanceEdgeObservation>;

@@ -34,6 +34,8 @@ export function isCloudFrontAlias(type: DnsRecordType, hostname: string, alias: 
 }
 
 export interface DnsObservedRecord {
+  /** Timestamp from Cloudflare for the current record generation, used before withdrawing an old route. */
+  modifiedAt?: string;
   /** Canonical, provider-importable identity including the zone scope. */
   nativeId: string;
   name: string;

@@ -66,7 +66,16 @@ describe('emptying a Google bucket before it is removed', () => {
 });
 
 describe('the last Google teardown step', () => {
-  const environment = { id: 'env-1', name: 'test', platformBindings: { provider: 'cloudrun', projectId: 'demo', services: { web: { serviceId: 'web-1' } }, engine: { kind: 'opentofu', storage: ['files'] } } };
+  const schedules = 'projects/demo/locations/us-central1/jobs/';
+  const workflows = 'projects/demo/locations/us-central1/workflows/';
+  const subscriptions = 'projects/demo/subscriptions/';
+  const companions = [
+    ['a scheduled job', 'https://cloudscheduler.googleapis.com/v1/' + schedules + 'daily', schedules + 'daily'],
+    ['the worker schedule', 'https://cloudscheduler.googleapis.com/v1/' + schedules + 'wake', schedules + 'wake'],
+    ['the worker workflow', 'https://workflows.googleapis.com/v1/' + workflows + 'wake', workflows + 'wake'],
+    ['the subscription', 'https://pubsub.googleapis.com/v1/' + subscriptions + 'events-sub', subscriptions + 'events-sub'],
+  ] as const;
+  const environment = { id: 'env-1', name: 'test', platformBindings: { provider: 'cloudrun', projectId: 'demo', services: { web: { serviceId: 'web-1' } }, engine: { kind: 'opentofu', storage: ['files'], teardownResourceIds: companions.map(([, , id]) => id) } } };
   const updates: Array<Record<string, unknown>> = [];
   const ctx = { repos: { environments: { findById: () => environment, updatePlatformBindings: (_id: string, value: Record<string, unknown>) => { updates.push(value); } } } } as never;
   const spec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { test: { hosting: { provider: 'cloudrun' }, services: { web: {} } }, other: { hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
@@ -104,6 +113,17 @@ describe('the last Google teardown step', () => {
     answers(statusFor, secrets);
     expect(await run()).toMatchObject({ success: false, message: expect.stringContaining(named) });
     expect(merge).not.toHaveBeenCalled(); expect(updates).toEqual([]);
+  });
+
+  it.each(companions)('keeps the spec and bindings until Google confirms %s is gone', async (_what, endpoint, id) => {
+    updates.length = 0;
+    const merge = vi.spyOn(SpecStore.prototype, 'merge').mockReturnValue(undefined as never);
+    answers(url => url === endpoint ? 200 : 404);
+    expect(await run()).toMatchObject({ success: false, message: expect.stringContaining(id) });
+    answers(url => url === endpoint ? 403 : 404);
+    expect(await run()).toMatchObject({ success: false, status: 'blocked' });
+    expect(merge).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
   });
 
   it('treats an unreadable answer as unknown, never as gone', async () => {

@@ -48,6 +48,53 @@ staging promotion still applies. The guided copy covers PostgreSQL and applicati
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
 
+### Publishing the move's records
+
+A move run from the app's checkout writes its progress to
+`.hypervibe/bindings.json`, and a cutover writes the pause of the environment
+being moved to `.hypervibe/spec.json`. `hv_migrate` continues with those two
+unpublished changes and with no others: any other edit to the setup, and any
+change to a workflow, must be merged first, as for every production change.
+The steps a cutover runs itself (pausing the source, sending visitors to the
+target) are not stopped by what the cutover has just written. Other commands
+still ask for the files to be published. Commit and merge them when the move
+is done or at any convenient pause; teammates do not see the move's progress
+until then.
+
+### Into a database on the app's shared database server
+
+The Google Cloud environment's database may be one of several on the app's
+[shared database server](opentofu-engine.md#one-database-server-per-app-opt-in-2026-11-23)
+(`database.placement: "app"`). Implemented and covered by tests, including the
+real export and restore scripts against local PostgreSQL servers; **not run
+against Google Cloud or Railway yet**.
+
+- `hv_migrate` proposes a new target with a database server of its own. To use
+  the shared server, declare the target's database with `hv_spec` before its
+  infrastructure is created: `"database": { "provider": "cloudsql",
+  "placement": "app" }`, without `size`, `version` or `deletionProtection`.
+  Changing a target that already has its own server starts a
+  [move](opentofu-engine.md#moving-a-database-onto-the-shared-server-implemented-run-live-once-2026-11-26)
+  instead, which must finish before data is copied.
+- The copy job is told which database on the server is this environment's and
+  which role owns it. It refuses, before clearing anything, a connection that
+  opens any other database or acts as any other role. Clearing removes only
+  what that role owns in that database, so another environment's database on
+  the same server is not read, cleared or compared.
+- Refused before anything is exported from Railway: a source that uses an
+  extension (other than `plpgsql`), or has publications, subscriptions, event
+  triggers or foreign data objects. The app's logins on the shared server
+  cannot create them. Such an app needs a database server of its own.
+- Refused before anything is copied: a source on a newer PostgreSQL version
+  than the shared server (16), a target database that is still being made or
+  moved, and a saved record made for a different environment.
+- Still refused: a source database on the shared server, a source that is not
+  a Railway database, and a database on another environment's server
+  (`hostEnvironment`).
+- The repeat copy (`refreshData=true`) and the cutover's final copy use the
+  same job. A copy record saved by an earlier Hypervibe version is read as
+  before.
+
 Ongoing backups run independently of the move. When Railway has a daily policy,
 a new Google Cloud target requests backups for its database and application
 buckets. An existing target keeps its settings. Review
@@ -186,6 +233,14 @@ ownership, completion, or cleanup is uncertain, the next copy remains blocked.
 Independent installations do not share this local execution lock.
 
 ### Hold a destination worker before restoring queued work
+
+`hv_migrate` refuses to replace an earlier copy (`refreshData`, or the final
+copy of a cutover) while the target has a fixed-size worker that is not held on
+Google Cloud or AWS. A running worker writes to the target database while the
+new copy is restored and checked, so the check would fail, and in a cutover
+that would happen with the source already paused. The refusal comes before
+anything is paused or copied. Hold the worker as below, publish the change,
+run the move, then resume the worker once visitors reach the target.
 
 Let current jobs finish first. On Google Cloud and AWS, a fixed-size worker
 can be held at zero with `services.<name>.workerPaused: true` in `hv_spec`.
@@ -329,6 +384,13 @@ traffic: do not delete it in Cloudflare.
 
 ### Stop forwarding a moved hostname
 
+To keep this hostname and serve it directly from Google, replace the target
+`edgeDomain` with a native domain on the same service and DNS-only zone.
+See [Move the forwarded hostname to native Google HTTPS](../skills/hypervibe/references/deployment-and-recovery.md#move-the-forwarded-hostname-to-native-google-https)
+for certificate eligibility, the reviewed DNS change and rollback.
+
+A hostname already transferred to direct Google HTTPS has a separate cleanup path. Run `hv_plan env="next" scope="domain-handoff" retireForwarder=true` to review removal of its old forwarding script. Hypervibe checks its source, active routes, callers, schedules, bindings and workers.dev endpoints. The plan preserves the direct DNS record. [Cloudflare Worker references](https://developers.cloudflare.com/api/resources/workers/subresources/beta/subresources/workers/methods/get/) · [Cloudflare Worker deletion](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/delete/)
+
 To give the hostname up, for example before tearing the target down or
 pointing the address somewhere else, remove `edgeDomain` from the target
 environment with `hv_spec`. Then run `hv_plan env="next" scope="domain-handoff"`
@@ -357,6 +419,28 @@ that marker also keeps those records in a separate state. A missing or
 unreadable local record blocks the release; rebuilding one by observation is
 not implemented. Local plan/apply tests with fakes cover these paths. Stopping
 forwarding has not been run against live Cloudflare.
+
+**Working from another computer.** The record of a moved address is never
+written to the committed bindings file, so that a file in the repository cannot
+claim an address. When the destination is on Google Cloud with
+`hosting.managementState: project`, Hypervibe also keeps the record, and the
+DNS state behind it, in the project's own cloud storage next to the
+infrastructure state. A record made before this existed is published the next
+time that environment is planned, launched or applied (`hv_status` only reads
+both copies and says how they compare); the
+result says so. A teammate's computer with no record then uses the shared one,
+and either computer can stop the forwarding. Stopping it clears the shared
+copy. If a computer's copy and the shared copy differ, Hypervibe stops and asks
+which to use; answer with `hv_plan scope="domain-handoff"` and
+`sharedRecord="use-shared"` or `sharedRecord="keep-local"`. If the shared copy
+cannot be read, plans for that environment stop until it can.
+
+A DNS change that was interrupted must be finished on the computer that started
+it. A destination that keeps its records on one computer
+(`managementState: local`) works as before: only that computer can see or
+change the record. The shared copy is covered by tests with a fake store. It
+has not been read from or written to live Google Cloud Storage, and the DNS
+state has not been used from the project store against live Cloudflare.
 
 Before shutting down Railway, run `hv_migrate retirementStatus=true` with the project,
 `from` and `to`. It reads the public route, source workload inventory and

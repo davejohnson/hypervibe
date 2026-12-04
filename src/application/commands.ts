@@ -1,3 +1,4 @@
+import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
@@ -99,6 +100,7 @@ export interface CommandRegistrar {
 // hv_secrets is write-capable because collect/rotate change secrets; inventory
 // and ages remain read-only operations within that mixed command.
 const READ_ONLY_COMMANDS = new Set([
+  'hv_review_wait',
   'hv_status',
   'hv_inspect',
   'hv_logs',
@@ -164,8 +166,9 @@ export class CommandRegistry implements CommandRegistrar {
       // Anything not proven read-only is classified as write so future
       // interfaces cannot accidentally grant mutation through a loose policy.
       access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
-      execute: context
-        ? wrapCommandHandler(input => withProductionCheckout(context, name, input, () => execute(input)))
+      // Waiting only reads the local review. The usual command wrapper can renew a GitHub sign-in.
+      execute: context && name !== 'hv_review_wait'
+        ? wrapCommandHandler(input => withEnvironmentNames(context, name, input, scoped => withProductionCheckout(context, name, scoped, () => execute(scoped))))
         : execute,
     });
   }

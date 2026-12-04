@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,7 @@ import { configurationDigest } from '../../engine/opentofu/workspace.js';
 import { transferSlot } from '../../providers/gcp/tofu/transfer-slot.js';
 import { probeActions, probeDigest } from '../transfer-access-probe.js';
 import { probeWorkloadDigest } from '../../providers/gcp/gcp-transfer-probe-workload.js';
+import { runCli } from '../../../interfaces/cli/run.js';
 import { LocalReviewCatalog } from '../local-review-catalog.js';
 
 describe('local review catalog', () => {
@@ -33,6 +34,25 @@ describe('local review catalog', () => {
     db.prepare("INSERT INTO runs VALUES (?,'p','e','plan','succeeded',?,?,'[]')").run(id, JSON.stringify(document), new Date().toISOString());
   });
   afterEach(() => { db.close(); fs.rmSync(dir, {recursive:true,force:true}); });
+
+  it('draws only recorded dependencies and labels proposed changes in a saved plan', async () => {
+    const first = { id: 'data', type: 'noop', resource: { kind: 'database', name: 'postgres', provider: 'azure' } };
+    const second = { id: 'web', type: 'update', resource: { kind: 'service', name: 'web', provider: 'azure' }, dependsOn: ['data', 'absent'] };
+    db.prepare('UPDATE runs SET plan=? WHERE id=?').run(JSON.stringify({ ...document, actions: [first, second] }), id);
+    db.prepare('UPDATE project_specs SET document=?').run(JSON.stringify({ environments: { prod: { hosting: { provider: 'azure' } } } }));
+    let diagram = '';
+    vi.stubEnv('HYPERVIBE_DATA_DIR', dir);
+    try {
+      expect(await runCli(['diagram', '--plan', id], { io: {
+        writeOut: text => { diagram += text; }, writeErr: () => {}, stdinIsTTY: false,
+        readStdin: async () => '', confirm: async () => { throw new Error('Unexpected approval prompt'); },
+      } })).toBe(0);
+    } finally { vi.unstubAllEnvs(); }
+    expect(diagram).toContain('Example / prod / Azure');
+    expect(diagram).toContain('database postgres [unchanged]');
+    expect(diagram).toContain('service web [update]\n  \\-- needs database postgres');
+    expect(diagram).not.toContain('absent');
+  });
 
   it('identifies a non-DNS plan using the hosting and site configured in its own environment and revision', () => {
     const environment = { hosting: { provider: 'azure' }, domain: 'PREVIEW.Example.com.',
@@ -128,8 +148,8 @@ describe('local review catalog', () => {
     expect(() => catalog.approve(id,digest)).toThrow();
   });
 
-  function savedGoogleSetup() {
-    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir};
+  function savedGoogleSetup(provider?: 'gcp' | 'google-recaptcha') {
+    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir,provider};
     const folder = setupPlansDirectory(scope);
     fs.mkdirSync(folder,{recursive:true});
     const planId = 'setup-'+randomUUID(), intent = 'a'.repeat(64), createdAt = new Date().toISOString();
@@ -152,8 +172,8 @@ describe('local review catalog', () => {
     return {scope,folder,planId,intentFile,saved,catalog,reportFile,snapshot};
   }
 
-  it('shows complete permission changes and rechecks the native setup manifest and encrypted plan', () => {
-    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup();
+  it.each(['gcp', 'google-recaptcha'] as const)('rechecks the saved %s setup manifest and native plan', provider => {
+    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup(provider);
     fs.unlinkSync(reportFile); // Older previews have only the native plan.
     expect(catalog.get(planId)?.status).toBe('Awaiting approval');
     fs.writeFileSync(reportFile,snapshot);

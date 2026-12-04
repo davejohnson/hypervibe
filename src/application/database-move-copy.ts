@@ -1,3 +1,4 @@
+import { checkedNotNullLabels, normalizeNotNullLabels, postgresNotNullLabelsSql } from './postgres-not-null-labels.js';
 import { parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
 import { DATABASE_IDENTITY_FUNCTIONS, READ_SOURCE_IDENTITY, READ_TARGET_IDENTITY, RESULT_MARKER, guardedTargetReset, type TransferJob } from './migration-transfer-gcp.js';
 
@@ -130,7 +131,46 @@ export const DATABASE_MOVE_PRIVILEGES = `SELECT x.kind || ' ' || x.name || ': ' 
     AND NOT (x.grantee = 0 AND ((x.kind = 'schema' AND x.name = 'public' AND x.privilege = 'USAGE') OR (x.kind = 'function' AND x.privilege = 'EXECUTE')))
     AND NOT (x.kind = 'schema' AND x.name = 'public' AND r.rolname = '${PROVIDER_GROUP}')
   GROUP BY x.kind, x.name, r.rolname ORDER BY 1;`;
+// Omit only the reviewed IAM reader's direct database CONNECT. All other database ACL entries still count.
+export function workerMoveFacts(worker?: string) {
+  if (!worker) return DATABASE_MOVE_FACTS;
+  const role = workerRoleLiteral(worker);
+  return DATABASE_MOVE_FACTS.replace('a.grantee NOT IN (0, d.datdba,', `NOT (a.grantee=COALESCE((SELECT oid FROM pg_roles WHERE rolname=${role}),0) AND a.privilege_type='CONNECT' AND NOT a.is_grantable) AND a.grantee NOT IN (0, d.datdba,`);
+}
+
+function workerRoleLiteral(worker: string): string {
+  if (!/^[a-z][a-z0-9-]+@[a-z][a-z0-9-]+[.]iam$/.test(worker) || worker.length > 63) throw new Error('Invalid IAM database reader.');
+  return "'" + worker + "'";
+}
+
+/** Exact table reader installed by grantWorkerWakeRead. Check all existing and future table grants and disallow stronger rights. */
+export function workerMoveGrants(worker: string): string {
+  const role = workerRoleLiteral(worker);
+  return `SELECT r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
+    AND NOT EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles p ON p.oid=m.roleid WHERE m.member=r.oid AND (m.admin_option OR p.rolname NOT IN ('cloudsqliamserviceaccount','cloudsqliamuser')))
+    AND has_database_privilege(r.oid,current_database(),'CONNECT') AND NOT has_database_privilege(r.oid,current_database(),'CREATE')
+    AND EXISTS (SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE n.nspname='public' AND a.grantee=r.oid AND a.privilege_type='USAGE')
+    AND NOT EXISTS (SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE a.grantee=r.oid AND (n.nspname<>'public' OR a.privilege_type<>'USAGE' OR a.is_grantable))
+    AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a
+      WHERE a.grantee=r.oid AND (n.nspname<>'public' OR c.relkind NOT IN ('r','p','v','m','f') OR a.privilege_type<>'SELECT' OR a.is_grantable))
+    AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f')
+      AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) a WHERE a.grantee=r.oid AND a.privilege_type='SELECT'))
+    AND NOT EXISTS (SELECT FROM pg_attribute x CROSS JOIN LATERAL aclexplode(x.attacl) a WHERE a.grantee=r.oid)
+    AND NOT EXISTS (SELECT FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE a.grantee=r.oid)
+    AND EXISTS (SELECT FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a WHERE d.defaclnamespace='public'::regnamespace
+      AND d.defaclrole=current_user::regrole AND d.defaclobjtype='r' AND a.grantee=r.oid AND a.privilege_type='SELECT')
+    AND NOT EXISTS (SELECT FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a WHERE a.grantee=r.oid AND
+      (d.defaclnamespace<>'public'::regnamespace OR d.defaclrole<>current_user::regrole OR d.defaclobjtype<>'r' OR a.privilege_type<>'SELECT' OR a.is_grantable))
+    AS limited FROM pg_roles r WHERE r.rolname=${role};`;
+}
+
+export function workerMovePrivileges(worker?: string): string {
+  if (!worker) return DATABASE_MOVE_PRIVILEGES;
+  return DATABASE_MOVE_PRIVILEGES.replace('WHERE x.grantee <> x.owner', `WHERE (r.rolname IS DISTINCT FROM ${workerRoleLiteral(worker)}) AND x.grantee <> x.owner`);
+}
 const PRIVILEGES = DATABASE_MOVE_PRIVILEGES;
+const PUBLIC_SCHEMA_USAGE = `SELECT EXISTS (SELECT FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
+  WHERE a.grantee=0 AND a.privilege_type='USAGE') FROM pg_catalog.pg_namespace n WHERE n.nspname='public';`;
 
 /**
  * The same judgement the job makes of those counts, for a caller that can read them before anything is paused.
@@ -156,7 +196,18 @@ const heredoc = (command: string, lines: string[]) => [`${command} <<'HV_MOVE_SQ
 const quietly = (line: string) => line.replace('2>/tmp/identity-guard.log', '2>/dev/null');
 const UNREADABLE = 'The dump of the source database could not be read back; nothing was changed.';
 
-export function databaseMoveCopyScript(): string {
+export const POSTGRES_RESTORE_PROLOGUE = String.raw`# Older servers lack PostgreSQL 17's transaction_timeout. Omit only the generated
+# session default before set_config. Preserve application SQL and COPY data verbatim.
+filter_prologue() { awk -v target="$TARGET_MAJOR" '
+  BEGIN { header=1 }
+  header && /^SELECT pg_catalog[.]set_config[(]/ { header=0 }
+  header && target+0<17 && $0=="SET transaction_timeout = 0;" { next }
+  { print }
+  END { if (header) exit 1 }
+'; }`;
+
+export function databaseMoveCopyScript(hostWorker?: string, requestedLabels: string[] = []): string {
+  const labels = checkedNotNullLabels(requestedLabels);
   return [
     'set -eu',
     // A session that dies must end in a result line, never in a silent signal.
@@ -184,6 +235,9 @@ export function databaseMoveCopyScript(): string {
     '  LAST=$(grep -v -E \'^(--.*)?$\' "$1" | tail -n 1) || LAST=',
     '  if [ -n "$KEY" ] && [ "$LAST" = "\\\\unrestrict $KEY" ]; then sift -v -x -F -e "\\\\restrict $KEY" -e "\\\\unrestrict $KEY" "$1" > "$2"; else cp "$1" "$2"; fi',
     '}',
+    // The first dump header names the server version. Everything after the first SET is application or restore SQL.
+    'definitions() { unkeyed "$1" "$2.raw" || return 1; if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    '  LC_ALL=C awk \'/^(SET |SELECT )/ { sql=1 } !sql && /^-- Dumped from database version / { next } { print }\' "$2.raw" > "$2"; else mv "$2.raw" "$2"; fi; }',
     `rm -rf ${WORK}; mkdir -p ${WORK}`,
 
     // 1. Each connection must lead to one server only, and the two must be exactly the two databases the caller expects, the right way round.
@@ -199,7 +253,10 @@ export function databaseMoveCopyScript(): string {
     'ask() { psql "$1" -X -At -q -v ON_ERROR_STOP=1 -c "$2" 2>/dev/null; }',
     'SRC_VERSION=$(ask "$SOURCE_DATABASE_URL" "SHOW server_version_num") && DST_VERSION=$(ask "$DATABASE_URL" "SHOW server_version_num") && count "$SRC_VERSION" && count "$DST_VERSION" || blocked "The PostgreSQL versions could not be read; nothing was changed."',
     // Definitions are compared as dumped text, which is only the same text within one major version.
-    'if [ "${SRC_VERSION%????}" != "${DST_VERSION%????}" ]; then blocked "The two databases run different PostgreSQL major versions; nothing was changed."; fi',
+    'if [ -n "${MOVE_HOST_SOURCE_MAJOR:-}${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    '  [ "${SRC_VERSION%????}" = "${MOVE_HOST_SOURCE_MAJOR:-}" ] && [ "${DST_VERSION%????}" = "${MOVE_HOST_TARGET_MAJOR:-}" ] || blocked "A reviewed server changed PostgreSQL major version; nothing was changed."',
+    '  SIZE=$(ask "$SOURCE_DATABASE_URL" "SELECT pg_database_size(current_database())") && count "$SIZE" && [ "$SIZE" -le 268435456 ] || blocked "The source size is unknown or exceeds the 256 MiB reviewed limit."',
+    'elif [ "${SRC_VERSION%????}" != "${DST_VERSION%????}" ]; then blocked "The two databases run different PostgreSQL major versions; nothing was changed."; fi',
     'SOURCE_OWNER=$(ask "$SOURCE_DATABASE_URL" "SELECT current_user") && TARGET_OWNER=$(ask "$DATABASE_URL" "SELECT current_user") && plain "$SOURCE_OWNER" && plain "$TARGET_OWNER" || blocked "The roles the copy runs as could not be read; nothing was changed."',
     ...heredoc('created_as() { psql "$1" -X -At -q -v ON_ERROR_STOP=1 2>/dev/null', ['SET search_path = pg_catalog;', CREATED_AS]),
     '}',
@@ -251,11 +308,16 @@ export function databaseMoveCopyScript(): string {
     'HOLD=$!',
     `exec 3> ${WORK}/hold`,
     'said() { i=0; while [ ! -s "$1" ]; do i=$((i + 1)); if [ "$i" -gt "$2" ] || ! kill -0 "$HOLD" 2>/dev/null; then return 1; fi; sleep 1; done; }',
-    ...heredoc('if ! cat >&3 2>/dev/null', [...PINNED, `\\o ${WORK}/snapshot`, 'SELECT pg_export_snapshot();', `\\o ${WORK}/privileges`, PRIVILEGES, `\\o ${WORK}/facts`, FACTS, '\\o']),
+    ...heredoc('if ! cat >&3 2>/dev/null', [...PINNED, `\\o ${WORK}/public_usage`, PUBLIC_SCHEMA_USAGE, ...(labels.length ? [`\\o ${WORK}/source.labels`, postgresNotNullLabelsSql + ';'] : []), `\\o ${WORK}/snapshot`, 'SELECT pg_export_snapshot();', `\\o ${WORK}/privileges`, PRIVILEGES, ...(hostWorker ? [`\\o ${WORK}/worker`, workerMoveGrants(hostWorker)] : []), `\\o ${WORK}/facts`, workerMoveFacts(hostWorker), '\\o']),
     `then blocked "The source database could not be read at one point in time; nothing was changed."; fi`,
     `if ! said ${WORK}/snapshot 60 || ! said ${WORK}/facts 60; then blocked "The source database could not be read at one point in time; nothing was changed."; fi`,
+    ...(labels.length ? [
+      ...heredoc(`cat > ${WORK}/reviewed.labels`, labels),
+      `LC_ALL=C sort ${WORK}/source.labels > ${WORK}/current.labels && cmp -s ${WORK}/current.labels ${WORK}/reviewed.labels || blocked "The PostgreSQL constraint names changed since review."`,
+    ] : []),
     `SNAPSHOT=$(cat ${WORK}/snapshot)`,
     'case "$SNAPSHOT" in ""|*[!0-9A-Fa-f-]*) blocked "The source database could not be read at one point in time; nothing was changed." ;; esac',
+    ...(hostWorker ? [`[ "$(cat ${WORK}/worker)" = t ] || blocked "The source worker no longer has the reviewed read-only access."`] : []),
     `judge "The database" "$(cat ${WORK}/facts)"`,
     'STARTED=$(date +%s)',
     // With owners and privileges in it, so both can be judged from the dump itself; the restore applies neither.
@@ -279,6 +341,12 @@ export function databaseMoveCopyScript(): string {
     `sift -E '^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES) ' ${WORK}/source.full > ${WORK}/source.grants || blocked "${UNREADABLE}"`,
     // A statement the new database already has, word for word, is not something the copy loses: what a provider grants on every database is there on both.
     `if [ -s ${WORK}/target.grants ]; then sift -v -x -F -f ${WORK}/target.grants ${WORK}/source.grants > ${WORK}/source.grants.kept && mv ${WORK}/source.grants.kept ${WORK}/source.grants || blocked "${UNREADABLE}"; fi`,
+    'if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    `  SOURCE_USAGE=$(cat ${WORK}/public_usage); TARGET_USAGE=$(ask "$DATABASE_URL" "${PUBLIC_SCHEMA_USAGE}") || blocked "The destination schema permissions could not be read."`,
+    '  case "$SOURCE_USAGE:$TARGET_USAGE" in f:t|f:f|t:t) ;; *) blocked "The public schema permissions cannot be preserved without adding access." ;; esac',
+    // PostgreSQL may emit a baseline REVOKE and separate GRANTs. Only this fixed statement is handled here.
+    `  sift -v -x -F 'REVOKE USAGE ON SCHEMA public FROM PUBLIC;' ${WORK}/source.grants > ${WORK}/source.filtered && mv ${WORK}/source.filtered ${WORK}/source.grants || blocked "${UNREADABLE}"`,
+    'fi',
     `READABLE=$(sift -Ec '${ENTRY} (TABLE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE) public ' ${WORK}/source.all) || blocked "${UNREADABLE}"`,
     'OLDIFS=$IFS; IFS=,',
     'for ROLE in ${MOVE_IGNORED_GRANTEES:-}; do',
@@ -303,7 +371,7 @@ export function databaseMoveCopyScript(): string {
     `sift -Ev "$(standard "$SOURCE_OWNER")" ${WORK}/source.list > ${WORK}/source.entries || blocked "${UNREADABLE}"`,
     // A materialized view's refresh is data: its rows are compared with every table's, and a dump of definitions alone leaves the statement out.
     `sift -Ev '${ENTRY} MATERIALIZED VIEW DATA ' ${WORK}/source.entries > ${WORK}/source.defined || blocked "${UNREADABLE}"`,
-    `pg_restore --schema-only --no-owner --no-privileges -L ${WORK}/source.defined -f ${WORK}/source.rendered ${WORK}/source.dump 2>/dev/null && unkeyed ${WORK}/source.rendered ${WORK}/source.definitions && [ -s ${WORK}/source.definitions ] || blocked "${UNREADABLE}"`,
+    `pg_restore --schema-only --no-owner --no-privileges -L ${WORK}/source.defined -f ${WORK}/source.rendered ${WORK}/source.dump 2>/dev/null && definitions ${WORK}/source.rendered ${WORK}/source.definitions && [ -s ${WORK}/source.definitions ] || blocked "${UNREADABLE}"`,
     ...heredoc('if ! cat >&3 2>/dev/null', [...inventory('source'), `\\o ${WORK}/source.done`, 'SELECT 1;', '\\o', 'COMMIT;']),
     'then blocked "The source database could not be inventoried; nothing was changed."; fi',
     'exec 3>&-',
@@ -319,26 +387,39 @@ export function databaseMoveCopyScript(): string {
     ...guardedTargetReset(false, { keepCloudSqlSchemaGrant: true }).map((line) => quietly(line).replace('blocked "The target database could not be safely prepared; its identity must remain verified and different from the source."',
       'blocked "The new database could not be cleared; its identity must remain verified and different from the source."')),
     // As every new database has it, so that an emptied target reads as an empty one.
-    '  ask "$DATABASE_URL" "GRANT USAGE ON SCHEMA public TO PUBLIC; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null || blocked "The new database could not be cleared."',
+    '  SCHEMA_ACCESS="GRANT USAGE ON SCHEMA public TO PUBLIC"; if [ "${SOURCE_USAGE:-t}" = f ]; then SCHEMA_ACCESS="REVOKE USAGE ON SCHEMA public FROM PUBLIC"; fi',
+    '  ask "$DATABASE_URL" "$SCHEMA_ACCESS; COMMENT ON SCHEMA public IS \'standard public schema\'" >/dev/null || blocked "The new database could not be cleared."',
     'fi',
     'if ! EXISTING=$(target_extra) || [ "$EXISTING" != 0 ]; then blocked "The new database is not empty just before the copy; nothing was written to it by this step."; fi',
 
     // 5. Restore everything except what every database already has. Any error stops it: a partial copy is never accepted.
     'STAGE=restore; CHANGED=true',
-    `if pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -d "$DATABASE_URL" ${WORK}/source.dump 2>/dev/null; then :; else`,
+    POSTGRES_RESTORE_PROLOGUE,
+    'if [ -n "${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
+    '  TARGET_MAJOR=$MOVE_HOST_TARGET_MAJOR',
+    // Separate commands preserve every exit status in POSIX sh. The transaction rolls back all the restored objects on failure.
+    `  pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -f ${WORK}/restore.sql ${WORK}/source.dump 2>/dev/null && filter_prologue < ${WORK}/restore.sql > ${WORK}/target.sql || blocked "The reviewed PostgreSQL dump could not be prepared."`,
+    `  if [ "$SOURCE_USAGE" = f ]; then printf '%s\\n' 'REVOKE USAGE ON SCHEMA public FROM PUBLIC;' >> ${WORK}/target.sql; fi`,
+    `  psql "$DATABASE_URL" -X -q --single-transaction -v ON_ERROR_STOP=1 -f ${WORK}/target.sql >/dev/null 2>&1 || blocked "The reviewed PostgreSQL host rejected the restore."`,
+    `elif pg_restore --exit-on-error --no-owner --no-privileges -L ${WORK}/source.entries -d "$DATABASE_URL" ${WORK}/source.dump 2>/dev/null; then :; else`,
     '  RESTORE=$?; blocked "The copy could not be written to the new database (pg_restore exit $RESTORE)."',
     'fi',
     'RESTORED=$(date +%s)',
 
     'STAGE=verify',
+    `if [ -n "\${MOVE_HOST_TARGET_MAJOR:-}" ] && [ "$(ask "$DATABASE_URL" "${PUBLIC_SCHEMA_USAGE}")" != "$SOURCE_USAGE" ]; then blocked "The restored public schema permissions differ from the source."; fi`,
     ...heredoc('if ! psql "$DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 > /dev/null 2> /dev/null', [...PINNED, ...inventory('target'), 'COMMIT;']),
     'then blocked "The new database could not be inventoried after the copy."; fi',
     `split_counted ${WORK}/target || blocked "The new database could not be inventoried after the copy."`,
     // The same text PostgreSQL writes for the source's definitions, whole: no line of it is left out of the comparison.
     `pg_dump --format=custom --schema-only "$DATABASE_URL" > ${WORK}/target.dump 2>/dev/null && pg_restore -l ${WORK}/target.dump > ${WORK}/target.list 2>/dev/null \\`,
     `  && sift -Ev "$(standard "$TARGET_OWNER")" ${WORK}/target.list > ${WORK}/target.entries \\`,
-    `  && pg_restore --no-owner --no-privileges -L ${WORK}/target.entries -f ${WORK}/target.rendered ${WORK}/target.dump 2>/dev/null && unkeyed ${WORK}/target.rendered ${WORK}/target.definitions && [ -s ${WORK}/target.definitions ] \\`,
+    `  && pg_restore --no-owner --no-privileges -L ${WORK}/target.entries -f ${WORK}/target.rendered ${WORK}/target.dump 2>/dev/null && definitions ${WORK}/target.rendered ${WORK}/target.definitions && [ -s ${WORK}/target.definitions ] \\`,
     '  || blocked "The new database\'s definitions could not be read after the copy."',
+    ...(labels.length ? [
+      ...heredoc(`cat > ${WORK}/labels.awk`, [normalizeNotNullLabels]),
+      `LC_ALL=C awk -f ${WORK}/labels.awk ${WORK}/reviewed.labels ${WORK}/source.definitions > ${WORK}/reviewed.definitions && mv ${WORK}/reviewed.definitions ${WORK}/source.definitions || blocked "The source definitions differ from the reviewed PostgreSQL constraint names."`,
+    ] : []),
     'DIFFERENT=',
     'for PART in tables sequences largeobjects extensions definitions; do',
     // Both files must exist: a missing one is a failure of the job, never a difference and never a match.
@@ -416,6 +497,10 @@ interface MoveSide {
 export function databaseMoveCopyJob(params: {
   /** PostgreSQL major version of both servers; the job uses that version's tools. */
   majorVersion: number;
+  /** Both versions are read again in the copy job; only used after a pinned scratch restore succeeds. */
+  reviewedHostTargetMajor?: number;
+  reviewedNotNullLabels?: string[];
+  hostedWorker?: string;
   source: MoveSide;
   target: MoveSide;
   /** Refuse a source with any extension beyond plpgsql (moving onto the shared server). */
@@ -425,6 +510,7 @@ export function databaseMoveCopyJob(params: {
   timeoutSeconds?: number;
 }): TransferJob {
   if (!Number.isInteger(params.majorVersion) || params.majorVersion < 15 || params.majorVersion > 18) throw new Error('A database move needs PostgreSQL 15 to 18 on both servers.');
+  if (params.reviewedHostTargetMajor !== undefined && (!Number.isInteger(params.reviewedHostTargetMajor) || params.reviewedHostTargetMajor < 15 || params.reviewedHostTargetMajor > 18)) throw new Error('Unsupported PostgreSQL host version.');
   const connection = /^[a-z][a-z0-9-]{4,28}[a-z0-9]:[a-z]+(?:-[a-z0-9]+)+:[a-z][a-z0-9-]{0,96}[a-z0-9]$/;
   for (const side of [params.source, params.target]) {
     if (!connection.test(side.connectionName) || !/^[A-Za-z0-9_-]{1,255}$/.test(side.secret.secretId) || !/^[1-9][0-9]*$/.test(side.secret.version)) {
@@ -434,11 +520,13 @@ export function databaseMoveCopyJob(params: {
   }
   if (params.source.identity === params.target.identity) throw new Error('The two databases of a move must be different databases.');
   if (params.source.secret.secretId === params.target.secret.secretId) throw new Error('The two databases of a move cannot share one connection secret.');
+  if (params.reviewedNotNullLabels?.length && !(params.majorVersion === 18 && params.reviewedHostTargetMajor && params.reviewedHostTargetMajor < 18)) throw new Error('Named NOT NULL compatibility requires a reviewed downgrade from PostgreSQL 18.');
   const ignored = params.ignoredGrantees ?? [];
   if (ignored.some((name) => !/^[A-Za-z0-9._@-]{1,63}$/.test(name))) throw new Error('A role name to ignore is not a plain role name.');
   return {
-    purpose: 'database', image: `postgres:${params.majorVersion}-alpine`, script: databaseMoveCopyScript(),
+    purpose: 'database', image: `postgres:${params.majorVersion}-alpine`, script: databaseMoveCopyScript(params.hostedWorker, params.reviewedNotNullLabels),
     env: { PGTZ: 'UTC', MOVE_SOURCE_IDENTITY: params.source.identity, MOVE_TARGET_IDENTITY: params.target.identity,
+      ...(params.reviewedHostTargetMajor && { MOVE_HOST_SOURCE_MAJOR: String(params.majorVersion), MOVE_HOST_TARGET_MAJOR: String(params.reviewedHostTargetMajor) }),
       // The target is always a database the move itself made and no app ever wrote to, so what an earlier, unfinished copy left in it may be cleared.
       MOVE_RESET_TARGET: '1', ...(params.blockExtensions ? { MOVE_BLOCK_EXTENSIONS: '1' } : {}),
       ...(ignored.length ? { MOVE_IGNORED_GRANTEES: ignored.join(',') } : {}) },

@@ -13,7 +13,7 @@ import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
 import * as targetResolver from '../../domain/services/domain-target.service.js';
 import { observeEnvironmentMaintenance, parseEnvironmentMaintenanceBinding } from '../../domain/services/environment-maintenance.service.js';
 import { MAINTENANCE_OPERATIONS, planMaintenance } from '../../domain/services/maintenance-plan.service.js';
-import { applyMaintenanceAction } from '../apply-maintenance.js';
+import { applyMaintenanceAction, edgeSettle } from '../apply-maintenance.js';
 import { createCommandContext } from '../context.js';
 
 let directory: string;
@@ -133,6 +133,22 @@ describe('application maintenance traffic routing lifecycle', () => {
     expect(await h.observe()).toMatchObject({ state: 'active', page: 'off' });
     expect((await h.plan()).actions.every(action => action.type === 'noop')).toBe(true);
     expect(h.adapter.resumeMaintenanceWorkload).not.toHaveBeenCalled();
+  });
+
+  // Cloudflare needs a few seconds to serve a new script everywhere; the first read after the write can be the old answer.
+  it.each([
+    ['waits for the new route to reach the public edge', 'traffic_edge_marker_unverified', 3, true],
+    ['does not wait when the route itself changed', 'traffic_edge_target_changed', 1, false],
+  ] as const)('%s', async (_label, reason, expectedReads, switched) => {
+    edgeSettle.pauseMs = 0;
+    const h = harness();
+    const route = await h.action(MAINTENANCE_OPERATIONS.edgeRoute);
+    const real = h.edgeAdapter.observeTrafficEdge.getMockImplementation()!;
+    let reads = 0;
+    h.edgeAdapter.observeTrafficEdge.mockImplementation(async (...args) => ++reads <= 2
+      ? { state: 'unknown' as const, hostname: h.pageEdge.hostname, markerVerified: false, reason } : real(...args));
+    expect(await h.apply(route)).toMatchObject(switched ? { success: true } : { success: false, status: 'blocked' });
+    expect(reads).toBe(expectedReads);
   });
 
   it.each(['unknown', 'changed'])('rejects a %s target after planning without changing the script', async condition => {

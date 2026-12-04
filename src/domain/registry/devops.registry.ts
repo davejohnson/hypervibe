@@ -61,16 +61,16 @@ export interface CodeHostRegistration {
   id: string;
   connectionProvider: string;
   suggestedCiProvider?: string;
-  create(credentials: unknown): CodeHostIdentityPort;
+  create(credentials: unknown, onCredentialRejected?: () => boolean): CodeHostIdentityPort;
 }
 
 export interface CiProviderRegistration {
   id: string;
   connectionProvider: string;
   compatibleCodeProviders: readonly string[];
-  create(credentials: unknown): CiOperationsPort;
+  create(credentials: unknown, onCredentialRejected?: () => boolean): CiOperationsPort;
   /** Optional repository configuration facet; does not grant deployment-secret authority. */
-  repositoryConfiguration?: (credentials: unknown) => RepositoryConfigurationPort;
+  repositoryConfiguration?: (credentials: unknown, onCredentialRejected?: () => boolean) => RepositoryConfigurationPort;
   lifecycle: CiLifecyclePort;
   /** Redeploys an exact previously verified release through this provider. */
   rollback(params: {
