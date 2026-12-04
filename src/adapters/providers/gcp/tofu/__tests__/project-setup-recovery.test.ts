@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenTofuEngine, EnginePlanResult } from '../../../../engine/opentofu/engine.js';
 import { setupDataDigest } from '../../../../storage/review-authorization.js';
 import { configurationDigest, engineStatePaths, fileDigest } from '../../../../engine/opentofu/workspace.js';
+import { configuredBootstrapProject } from '../project-state-recovery.js';
 import { buildGcpBootstrapConfiguration, executeGcpProjectSetup, gcpSetupBackend, type GcpProjectSetupParams } from '../gcp-setup.backend.js';
 
 const address = 'google_project.hypervibe';
@@ -16,13 +17,23 @@ let dataDir: string;
 beforeEach(() => { dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-project-recovery-')); });
 afterEach(() => { fs.rmSync(dataDir, { recursive: true, force: true }); });
 
-async function partialApply() {
+function bootstrap(billingAccount: string, displayName = 'Hypervibe') {
+  return buildGcpBootstrapConfiguration({ projectId, displayName, billingAccountName: 'billingAccounts/' + billingAccount,
+    deployServiceAccountEmail: `deploy@${projectId}.iam.gserviceaccount.com`, runtimeServiceAccountEmail: `runtime@${projectId}.iam.gserviceaccount.com` });
+}
+
+async function partialApply(generation: 'current' | 'november' = 'current') {
   const state = { provider: 'gcp', projectId: 'local-fixture', environmentId: projectId, partition: 'project-shared' } as const;
   const paths = engineStatePaths(state, dataDir);
-  const config = buildGcpBootstrapConfiguration({ projectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/ABC123-456789-DEF012',
-    deployServiceAccountEmail: `deploy@${projectId}.iam.gserviceaccount.com`, runtimeServiceAccountEmail: `runtime@${projectId}.iam.gserviceaccount.com` });
-  // Captured from the old generator with its literal display name. Recovery must still match that approved create.
-  expect(setupDataDigest(config)).toBe('0f364d9ff0ae5bebfa8dc88bfe22be8b7fc8c40f866853f6c0381822a0cdaa26');
+  const config = bootstrap('ABC123-456789-DEF012');
+  if (generation === 'november') {
+    const project = configuredBootstrapProject(config);
+    delete project.labels;
+    delete (project.lifecycle as Record<string, unknown>).ignore_changes;
+  }
+  // Output digests from the actual November 19 and December 2 generators.
+  expect(setupDataDigest(config)).toBe(generation === 'november' ? '9aeeb58e10864d2cdf11ee01fd0ca1fc9815690b67862632768df1cba6f600af'
+    : '0f364d9ff0ae5bebfa8dc88bfe22be8b7fc8c40f866853f6c0381822a0cdaa26');
   const params: GcpProjectSetupParams = { projectId: state.projectId, gcpProjectId: projectId, dataDir,
     auth: { env: {}, redact: [] }, contribution: { id: 'bootstrap', configuration: config } };
   let applied = false;
@@ -79,6 +90,102 @@ async function partialApply() {
 }
 
 describe('recovery after a protected Google project was created before billing was linked', () => {
+  it.each(['current', 'november'] as const)('reviews a different payer for the same %s unbilled project and applies only its new billing plan', async generation => {
+    const f = await partialApply(generation);
+    const payer = '222222-333333-444444';
+    const contribution = { id: 'bootstrap', configuration: bootstrap(payer) };
+    const first = (await f.preview()).projectRecovery!;
+    const replacement = (await f.preview({ contribution })).projectRecovery;
+    expect(replacement).toMatchObject({ projectId, projectNumber, previousPlanId: f.previous.planId });
+    expect(replacement!.token).not.toBe(first.token);
+    expect((await f.preview({ contribution, recoverProjectState: first.token })).success).toBe(false);
+    expect((await f.preview({ contribution: { ...contribution, configuration: bootstrap(payer, 'Unrelated change') } })).projectRecovery).toBeUndefined();
+    const abandonedProject = bootstrap(payer);
+    delete abandonedProject.resources[address];
+    expect((await f.preview({ contribution: { ...contribution, configuration: abandonedProject } })).projectRecovery).toBeUndefined();
+    expect(f.engine.recoverTaintedResource).not.toHaveBeenCalled();
+    f.rawChange.after.billing_account = payer;
+    const plan = await f.preview({ contribution, recoverProjectState: replacement!.token });
+    expect(plan).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'update', billable: true }] });
+    const approved = configuredBootstrapProject(f.engine.plan.mock.lastCall![0].configuration);
+    expect(approved).toEqual({ ...configuredBootstrapProject(f.engine.plan.mock.calls[0]![0].configuration), billing_account: payer });
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: f.previous.planId })).success).toBe(false);
+    expect((await f.preview({ confirm: true, gcpSetupPlanId: plan.planId })).success).toBe(false);
+    expect(f.engine.apply).toHaveBeenCalledTimes(1);
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: plan.planId })).success).toBe(true);
+  });
+
+  it.each(['current', 'november'] as const)('can choose a new payer after retrying the rejected one on a %s project', async generation => {
+    const f = await partialApply(generation);
+    const { token } = (await f.preview()).projectRecovery!;
+    const retry = await f.preview({ recoverProjectState: token });
+    expect(retry.success).toBe(true);
+    f.engine.apply.mockResolvedValueOnce({ outcomes: { [address]: 'failed' }, diagnostics: ['Billing account refused'] });
+    expect((await f.preview({ confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    // Early installations kept the recovery identity only in the saved preview.
+    if (generation === 'november') fs.unlinkSync(path.join(f.paths.root, 'bootstrap-billing-recovery.json'));
+
+    const payer = '222222-333333-444444';
+    const contribution = { id: 'bootstrap', configuration: bootstrap(payer) };
+    f.rawChange.after.billing_account = payer;
+    const linked = { ...f.observedUnlinkedProject, billingAccountName: 'billingAccounts/' + payer };
+    for (const override of [
+      { observedUnlinkedProject: undefined }, { observedUnlinkedProject: undefined, observedLinkedProject: linked },
+      { observedUnlinkedProject: { ...f.observedUnlinkedProject, projectNumber: '999' } },
+      { contribution: { ...contribution, configuration: bootstrap(payer, 'Another project name') } },
+      { recoverProjectState: token }, { confirm: true, gcpSetupPlanId: retry.planId },
+    ]) {
+      expect((await f.preview({ contribution, ...override })).success).toBe(false);
+    }
+    const next = await f.preview({ contribution });
+    expect(next).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'update', billable: true }] });
+    expect((await f.preview({ confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    expect(f.engine.apply).toHaveBeenCalledTimes(2);
+    expect(f.engine.recoverTaintedResource).toHaveBeenCalledTimes(1);
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: next.planId })).success).toBe(true);
+
+    // A later ordinary setup must not rediscover the superseded payer.
+    f.rawChange.before.billing_account = payer;
+    f.setNextAction('noop');
+    expect((await f.preview({ contribution, observedUnlinkedProject: undefined, observedLinkedProject: linked })).success).toBe(true);
+  });
+
+  it('offers no payer replacement when a lost first response leaves billing linked or unreadable', async () => {
+    const f = await partialApply();
+    const contribution = { id: 'bootstrap', configuration: bootstrap('222222-333333-444444') };
+    for (const billingAccountName of [undefined, 'billingAccounts/ABC123-456789-DEF012', 'billingAccounts/222222-333333-444444']) {
+      const result = await f.preview({ contribution, observedUnlinkedProject: undefined,
+        observedLinkedProject: billingAccountName ? { ...f.observedUnlinkedProject, billingAccountName } : undefined });
+      expect(result.success).toBe(false);
+      expect(result.projectRecovery).toBeUndefined();
+    }
+    expect(f.engine.recoverTaintedResource).not.toHaveBeenCalled();
+    expect(f.engine.apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes an older project after the new payer was linked but its response was lost', async () => {
+    const f = await partialApply('november');
+    const payer = '222222-333333-444444';
+    const contribution = { id: 'bootstrap', configuration: bootstrap(payer) };
+    const { token } = (await f.preview({ contribution })).projectRecovery!;
+    f.rawChange.after.billing_account = payer;
+    const billing = await f.preview({ contribution, recoverProjectState: token });
+    const observedLinkedProject = { ...f.observedUnlinkedProject, billingAccountName: 'billingAccounts/' + payer };
+    const linked = { contribution, observedUnlinkedProject: undefined, observedLinkedProject };
+    f.engine.apply.mockImplementationOnce(async () => {
+      f.rawChange.before.billing_account = payer;
+      f.setNextAction('noop');
+      throw new Error('The billing update response was lost.');
+    });
+    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: billing.planId })).success).toBe(false);
+    expect((await f.preview({ ...linked, confirm: true, gcpSetupPlanId: billing.planId })).success).toBe(false);
+    expect(f.engine.apply).toHaveBeenCalledTimes(2);
+    const remaining = await f.preview(linked);
+    expect(remaining).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'noop' }] });
+    expect((await f.preview({ ...linked, confirm: true, gcpSetupPlanId: remaining.planId })).success).toBe(true);
+  });
+
   it('previews a local repair, requires exact authorization, and produces a separate in-place billing preview', async () => {
     const f = await partialApply();
     const offer = await f.preview();

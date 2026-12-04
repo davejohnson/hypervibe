@@ -19,6 +19,7 @@ vi.mock('../infrastructure-engine-aws.js', async (original) => ({ ...(await orig
 
 const { launchEnvironment, estimateAwsMonthlyCost, estimateAzureMonthlyCost } = await import('../launch.js');
 
+const setupPreviewId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const project = { id: 'p1', name: 'demo' } as never;
 const ctx = { repos: { projects: { findById: () => undefined }, environments: { findByProjectAndName: () => undefined } } } as never;
 const environment = (provider: 'aws' | 'azure' | 'cloudrun', extra: Record<string, unknown> = {}) => ({
@@ -81,13 +82,13 @@ describe('hv_launch on AWS and Azure', () => {
     resolveAwsEngineContext.mockResolvedValue({ blocked: 'no access' });
     connectAws.mockResolvedValueOnce({ status: 'waiting', url: 'http://127.0.0.1:1/aws', message: 'Sign in' });
     await expect(launch('aws')).resolves.toEqual({ status: 'needs_connection', provider: 'aws', url: 'http://127.0.0.1:1/aws', message: 'Sign in' });
-    connectAws.mockResolvedValueOnce({ status: 'needs_approval', accountId: '123456789012', region: 'us-west-2', signedInAs: 'me', changes: [], message: 'Approve' });
+    connectAws.mockResolvedValueOnce({ status: 'needs_approval', setupPreviewId, accountId: '123456789012', region: 'us-west-2', signedInAs: 'me', changes: [], message: 'Approve' });
     await expect(launch('aws')).resolves.toMatchObject({ status: 'needs_access', accessId: 'aws-setup', grants: { accountId: '123456789012' } });
     expect(connectAws.mock.lastCall?.[0]).not.toHaveProperty('approveAccountId');
     await expect(launch('aws', 'dev', {}, { approveAccess: ['aws-setup'] })).resolves.toMatchObject({ status: 'blocked', message: expect.stringMatching(/awsAccountId/) });
     connectAws.mockResolvedValueOnce({ status: 'failed', message: 'nope' });
-    await launch('aws', 'dev', {}, { approveAccess: ['aws-setup'], awsAccountId: '123456789012' });
-    expect(connectAws).toHaveBeenLastCalledWith(expect.objectContaining({ approveAccountId: '123456789012' }));
+    await launch('aws', 'dev', {}, { approveAccess: ['aws-setup'], awsAccountId: '123456789012', setupPreviewId });
+    expect(connectAws).toHaveBeenLastCalledWith(expect.objectContaining({ approveAccountId: '123456789012', setupPreviewId }));
     expect(gcpBootstrap).not.toHaveBeenCalled();
   });
 
@@ -97,7 +98,7 @@ describe('hv_launch on AWS and Azure', () => {
     const { SpecStore } = await import('../../domain/spec/spec.store.js');
     const access = 'Setup costs nothing. This role can read sensitive data on existing resources.';
     resolveAwsEngineContext.mockResolvedValue({ blocked: 'no access' });
-    connectAws.mockResolvedValueOnce({ status: 'needs_approval', accountId: '123456789012', region: 'us-east-1',
+    connectAws.mockResolvedValueOnce({ status: 'needs_approval', setupPreviewId, accountId: '123456789012', region: 'us-east-1',
       signedInAs: 'operator', changes: [], message: access });
     const spec = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({ spec: { environments: { dev: environment('aws') } },
       revision: 1, source: { kind: 'local' } } as never);
@@ -105,7 +106,8 @@ describe('hv_launch on AWS and Azure', () => {
       const commands = new CommandRegistry();
       registerHvLaunchTools(commands, Object.assign({}, ctx, { resolveProjectOrThrow: () => project }));
       const reply = await commands.execute('hv_launch', { project: 'demo', env: 'dev' });
-      expect(reply.data).toMatchObject({ status: 'needs_access', access });
+      expect(reply.data).toMatchObject({ status: 'needs_access', access, grants: { setupPreviewId } });
+      expect(reply.hint).toContain(setupPreviewId);
       for (const instruction of [reply.hint, reply.agentInstruction?.message]) {
         expect(instruction).toContain('data.access');
         expect(instruction).toMatch(/read, change or delete/i);
@@ -145,7 +147,7 @@ describe('hv_launch on AWS and Azure', () => {
 
   it('admits distinct AWS web commands and proceeds to the ordinary access check', async () => {
     resolveAwsEngineContext.mockResolvedValue({ blocked: 'no access' });
-    connectAws.mockResolvedValueOnce({ status: 'needs_approval', accountId: '123456789012', changes: [] });
+    connectAws.mockResolvedValueOnce({ status: 'needs_approval', setupPreviewId, accountId: '123456789012', changes: [] });
     const dev = environment('aws', { deploy: { strategy: 'branch' }, services: {
       api: { workloadKind: 'web', startCommand: 'node api.js' }, admin: { workloadKind: 'web', startCommand: 'node admin.js' },
     } });
@@ -159,12 +161,15 @@ describe('hv_launch on AWS and Azure', () => {
     connectAzure.mockResolvedValueOnce({ status: 'needs_subscription', message: 'Which one?', subscriptions: [{ subscriptionId: 's1', displayName: 'Pay-As-You-Go', state: 'Enabled' }] });
     await expect(launch('azure')).resolves.toEqual({ status: 'needs_subscription', message: 'Which one?', subscriptions: [{ subscriptionId: 's1', displayName: 'Pay-As-You-Go' }] });
 
-    connectAzure.mockResolvedValueOnce({ status: 'needs_approval', subscriptionId: 's1', subscriptionName: 'Pay-As-You-Go', location: 'eastus2', signedInAs: 'me', changes: [], message: 'Approve' });
-    await expect(launch('azure', 'dev', {}, { azureSubscriptionId: 's1' })).resolves.toMatchObject({ status: 'needs_access', accessId: 'azure-setup', grants: { subscriptionId: 's1' } });
+    connectAzure.mockResolvedValueOnce({ status: 'needs_approval', setupPreviewId, subscriptionId: 's1', subscriptionName: 'Pay-As-You-Go', location: 'eastus2', signedInAs: 'me', changes: [], message: 'Approve' });
+    await expect(launch('azure', 'dev', {}, { azureSubscriptionId: 's1' })).resolves.toMatchObject({ status: 'needs_access', accessId: 'azure-setup', grants: { subscriptionId: 's1', setupPreviewId } });
     expect(connectAzure).toHaveBeenLastCalledWith(expect.objectContaining({ subscriptionId: 's1' }));
     expect(connectAzure.mock.lastCall?.[0]).not.toHaveProperty('approved');
 
     await expect(launch('azure', 'dev', {}, { approveAccess: ['azure-setup'] })).resolves.toMatchObject({ status: 'blocked', message: expect.stringMatching(/azureSubscriptionId/) });
+    connectAzure.mockResolvedValueOnce({ status: 'failed', message: 'Test stopped after confirmation' });
+    await launch('azure', 'dev', {}, { approveAccess: ['azure-setup'], azureSubscriptionId: 's1', setupPreviewId });
+    expect(connectAzure).toHaveBeenLastCalledWith(expect.objectContaining({ approved: true, subscriptionId: 's1', setupPreviewId }));
     expect(gcpBootstrap).not.toHaveBeenCalled();
   });
 

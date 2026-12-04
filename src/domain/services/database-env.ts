@@ -51,6 +51,12 @@ export function buildDatabaseAliasEnvVars<T>(
   return resolved;
 }
 
+/** These PostgreSQL engines store a direct server connection in the application login secret. */
+export function directDatabaseAliasEntries<T>(target: T | undefined, aliases: ServiceSpec['databaseEnvAliases']): Array<[string, T]> {
+  if (target === undefined) return [];
+  return Object.entries(buildDatabaseAliasEnvVars({ DATABASE_URL: target, DIRECT_URL: target }, aliases)).sort(([a], [b]) => a.localeCompare(b));
+}
+
 export function buildManagedDatabaseEnvVars(
   databaseSpec: DatabaseSpec | undefined,
   components: Component[]

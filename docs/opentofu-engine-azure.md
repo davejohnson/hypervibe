@@ -73,7 +73,7 @@ Databases that use the same server must agree on its PostgreSQL version.
   Hypervibe asks which one pays: that is a billing decision, not a routine choice.
 - **One sign-in, one click.** After signing in, the local page lists the exact
   changes and the person approves them there (or in chat, with
-  `azureSubscriptionId` and `azureApproved=true`).
+  `azureApproved=true`, its subscription ID as `azureSubscriptionId`, and its `setupPreviewId`).
 - **What setup creates** (all free):
   - The resource providers the engine uses (`Microsoft.App`, `.ContainerRegistry`,
     `.DBforPostgreSQL`, `.KeyVault`, `.ManagedIdentity`, `.OperationalInsights`,
@@ -204,6 +204,13 @@ replica. [Azure resource combinations](https://learn.microsoft.com/en-us/azure/c
   - generated secrets are written by plan actions
   - outside keys are collected first (`missingOutsideKeysMessage`)
   - `DATABASE_URL` is written by the login action
+
+  Each Container App or scheduled Job can name its own database variable with
+  `databaseEnvAliases: { APP_DB: DIRECT_URL }`. Both `DATABASE_URL` and
+  `DIRECT_URL` refer to the direct Flexible Server application login. The
+  generated environment entries reference the same Key Vault secret as the
+  canonical login. These references have been checked offline.
+  [Container Apps secret references](https://learn.microsoft.com/en-us/azure/container-apps/environment-variables)
 
   Teardown deletes and purges the environment's secrets, so a recreated environment
   can reuse the names. `engineSecretStore()` (#608) returns this store for Azure

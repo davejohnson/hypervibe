@@ -278,11 +278,11 @@ export async function planDatabaseScopeBinding(context: BackupPolicyContext & { 
   if (conflict) return { actions: [], warnings: [conflict] };
   const action: PlanAction = { id: databaseScopeBindingActionId(source.provider, component.id), type: 'update',
     resource: { kind: 'database', name: component.type, provider: source.provider }, verified: true, requiresConfirm: true,
-    reason: needsRuntimeReference
-      ? 'Record the independently verified runtime URL variable of the existing database without changing provider resources.'
-      : needsScope
-      ? 'Record the independently verified recovery scope of the existing database without changing provider resources.'
-      : 'Record the independently verified identity of the existing database in .hypervibe/bindings.json without changing provider resources.',
+    reason: [
+      runtimeReference.state === 'known' && `Record that ${runtimeReference.reference.directUrlVariable} holds this database’s address.`,
+      needsScope && 'Save the provider details Hypervibe needs to find this database during recovery.',
+      primaryState === 'missing' && 'Save the database ID in .hypervibe/bindings.json so Hypervibe can find it when the project is opened again.',
+    ].filter(Boolean).join(' '),
     metadata: { operation: DATABASE_SCOPE_BIND_OPERATION, componentId: component.id, source,
       ...(runtimeReference.state === 'known' ? { runtimeReference: runtimeReference.reference } : {}),
       ...(needsScope && recordedScope ? { priorProviderScope: recordedScope } : {}),

@@ -90,7 +90,8 @@ it('keeps a new migration target out of the saved setup and checkout pending app
   expect(await f.run('hv_migrate', { ...input, confirmSetup })).toMatchObject({ ok: true, data: { status: 'setup_saved' } });
   expect(f.state().revision).toBe(2);
   expect(JSON.parse(readFileSync(f.specPath, 'utf8')).environments.candidate.hosting.provider).toBe('cloudrun');
-  expect(readdirSync(root)).toContain('.env.candidate');
+  // A Google Cloud target collects its keys on a local page, so no fill-in file is written for it.
+  expect(readdirSync(root)).not.toContain('.env.candidate');
   const saved = f.state();
   expect(await f.run('hv_migrate', { ...input, confirmSetup })).toMatchObject({ ok: false });
   expect(launch.launchEnvironment).not.toHaveBeenCalled();

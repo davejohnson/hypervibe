@@ -1,4 +1,5 @@
 import type { DailyBucketArchive } from '../domain/services/daily-bucket-backup.service.js';
+import type { writeEngineCiWorkflow } from './engine-ci-workflow.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
 import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
 import type { SpendReview } from '../domain/plan/billing-read.contract.js';
@@ -129,7 +130,7 @@ export interface CloudEngine {
   apply(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
   release(ctx: CommandContext, params: EngineReleaseParams): Promise<EngineReleaseOutcome>;
   /** Generates a repository workflow only after the exact applied CI binding exists. */
-  ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<{ path: string; changed: boolean; branch: string }>;
+  ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<ReturnType<typeof writeEngineCiWorkflow>>;
   secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }>;
   /** True when a saved plan document was produced by this engine. */
   ownsPlan(document: { engine?: Record<string, unknown> }): boolean;

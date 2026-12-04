@@ -107,6 +107,24 @@ describe('Azure setup plan', () => {
     expect(azure.calls.filter((call) => call.method !== 'GET' && !call.url.startsWith('https://login.'))).toEqual([]);
   });
 
+  it('distinguishes replacement deployment principals in ordinary setup even when the displayed permissions are identical', async () => {
+    const clientId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    let principalId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const azure = fakeAzure([
+      ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'Registered' })],
+      ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(404)],
+      ['GET', /applications\(uniqueName=/, () => json(200, { id: TENANT, appId: clientId })],
+      ['GET', /servicePrincipals\(appId=/, () => json(200, { id: principalId })],
+    ]);
+    const preview = () => planAzureSetup(session(), { subscription: target.subscription, project: target.project, location: target.location, environments: [] }, azure.fetchImpl);
+    const first = await preview();
+    principalId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const second = await preview();
+    expect(second.changes).toEqual(first.changes);
+    expect(second).not.toEqual(first);
+    expect(second.workloadIdentity).toEqual({ clientId, principalId });
+  });
+
   it('reviews dashboard and alert namespaces only for an environment requesting monitoring', async () => {
     for (const mode of ['disabled', 'resources', 'workloads']) {
       const azure = fakeAzure([
