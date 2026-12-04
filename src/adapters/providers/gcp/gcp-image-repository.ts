@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { EngineConfiguration, EngineStateIdentity } from '../../../domain/ports/infrastructure-engine.port.js';
 import { artifactRegistryRepositoryName, buildArtifactRegistryConfiguration } from './tofu/gcp-project.backend.js';
 
@@ -21,11 +22,19 @@ export type ImageRepositoryObservation = { state: 'present' } | { state: 'absent
 
 /** Only a provider-confirmed 404 is absence; any other failure blocks instead of creating. */
 export async function observeImageRepository(token: string, gcpProjectId: string, region: string,
-  request: typeof fetch = fetch): Promise<ImageRepositoryObservation> {
+  request: typeof fetch = fetch, waitForNewAccess = false): Promise<ImageRepositoryObservation> {
   const name = artifactRegistryRepositoryName(gcpProjectId, region);
   let response: Response;
   try {
-    response = await request(`https://artifactregistry.googleapis.com/v1/${name}`, { headers: { Authorization: `Bearer ${token}` } });
+    const read = () => request(`https://artifactregistry.googleapis.com/v1/${name}`, { headers: { Authorization: `Bearer ${token}` } });
+    response = await read();
+    if (waitForNewAccess) {
+      for (const wait of [3_000, 8_000, 15_000]) {
+        if (response.status !== 403) break;
+        await delay(wait);
+        response = await read();
+      }
+    }
   } catch {
     return { state: 'unknown', reason: `Google could not be reached to check the image repository in ${region}. Nothing was planned; try again.` };
   }

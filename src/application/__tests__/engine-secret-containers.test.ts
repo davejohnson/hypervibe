@@ -24,6 +24,11 @@ import { buildCloudRunConfiguration, secretEngineKey } from '../../adapters/prov
 import { GCP_DATABASE_SETUP_ADDRESS, GCP_DATABASE_SETUP_LOGIN } from '../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { WORKER_WAKE_PREPARE_ADDON } from '../../domain/services/cloud-prepare.js';
 
+vi.mock('node:timers/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:timers/promises')>(),
+  setTimeout: vi.fn(async () => undefined),
+}));
+
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(path.join(tmpdir(), 'hv-engine-secrets-')); SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate(); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
@@ -348,17 +353,22 @@ describe('engine-owned Secret Manager containers', () => {
     });
     let ready = false;
     let repository: 'present' | 'absent' | 'unreadable' = 'present';
+    let registryReads = 0;
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method) throw new Error('Planning cannot write to Google.');
-      if (url.includes('artifactregistry.googleapis.com')) return repository === 'present'
-        ? Response.json({ name: 'projects/demo-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' })
-        : new Response('', { status: repository === 'absent' ? 404 : 403 });
+      if (url.includes('artifactregistry.googleapis.com')) {
+        if (++registryReads === 1) return new Response('', { status: 403 });
+        return repository === 'present'
+          ? Response.json({ name: 'projects/demo-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' })
+          : new Response('', { status: repository === 'absent' ? 404 : 403 });
+      }
       if (url.includes('/secrets?')) return Response.json({ secrets: ready ? [{ name: `projects/demo-project/secrets/${secret}` }] : [] });
       if (!ready) return new Response('', { status: 404 });
       return Response.json(url.endsWith('/versions/latest') ? { state: 'ENABLED', name: `projects/demo-project/secrets/${secret}/versions/2` } : { labels });
     }));
     const first = await planInfrastructureEngine(ctx, { project, spec, specRevision: 1, environmentName: environment.name });
     expect(first).not.toHaveProperty('blocked');
+    expect(registryReads).toBe(2);
     if ('blocked' in first) throw new Error(first.blocked.join('; '));
     const value = first.actions.find((action) => action.id === 'secret:JWT_SECRET')!;
     expect(value.dependsOn).toEqual([`secret-container:${secret}`]);
