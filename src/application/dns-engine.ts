@@ -81,6 +81,26 @@ export function exactTestInboundMxCreate(shown: unknown, zone: DnsZoneIdentity, 
     && typeof after.content === 'string' && normalized(after.content) === 'mx.sendgrid.net' && after.proxied !== true);
 }
 
+export function exactTestInboundMxDelete(shown: unknown, zone: DnsZoneIdentity, hostname: string, address: string, nativeId: string): boolean {
+  const changes = (shown as { resource_changes?: unknown } | null)?.resource_changes;
+  if (!Array.isArray(changes) || changes.length !== 1) return false;
+  const row = changes[0], before = row?.change?.before;
+  return Boolean(before && row.mode === 'managed' && row.type === 'cloudflare_dns_record' && row.address === address
+    && !row.deposed && !row.previous_address && !row.change.importing && row.change.after === null && isDeepStrictEqual(row.change.actions, ['delete'])
+    && before.zone_id === zone.zoneId && typeof before.id === 'string' && zone.zoneId + '/' + before.id === nativeId
+    && before.name === hostname && before.type === 'MX' && before.priority === 10 && before.ttl === 300 && before.proxied !== true
+    && typeof before.content === 'string' && normalized(before.content) === 'mx.sendgrid.net');
+}
+export function verifyTestInboundRemovalPayload(ctx: CommandContext, descriptor: DnsPlanDescriptor, review: TestInboundReview, nativeId: string, reconcile: boolean) {
+  const payload = ctx.secretStore.decryptObject<DnsPayload>(descriptor.payloadEncrypted);
+  const expected = { key: TEST_INBOUND_OWNER + ':inbound_mx.0', name: review.hostname, type: 'MX', ttl: 300, values: ['10 mx.sendgrid.net'],
+    authority: { kind: 'managed', nativeId, preserveValues: [] } };
+  return descriptor.owner === TEST_INBOUND_OWNER && descriptor.domain === review.hostname && isDeepStrictEqual(descriptor.zone, review.zone)
+    && descriptor.connectionId === review.dnsId && descriptor.zoneFingerprint === review.zoneFingerprint && descriptor.state.projectId === review.projectId
+    && descriptor.state.environmentId === review.targetId + '-' + TEST_INBOUND_OWNER && isDeepStrictEqual(payload.records, [])
+    && isDeepStrictEqual(payload.retired, [expected]) && Boolean(payload.readOnlyReconciliation) === reconcile;
+}
+
 export function verifyTestInboundDnsPayload(ctx: CommandContext, descriptor: DnsPlanDescriptor, review: TestInboundReview, record: DesiredDnsRecord, recoverId?: string): boolean {
   if (descriptor.owner !== TEST_INBOUND_OWNER || descriptor.domain !== review.hostname || !isDeepStrictEqual(descriptor.zone, review.zone)
     || descriptor.connectionId !== review.dnsId || descriptor.zoneFingerprint !== review.zoneFingerprint || descriptor.state.projectId !== review.projectId
@@ -228,6 +248,13 @@ export function hasOwnedDnsRecords(environment: Environment, owner?: string): bo
   const saved = binding(environment, owner);
   return Boolean(saved && (saved.attempt && (!owner || saved.attempt.owner === owner)
     || (owner ? saved.ownedOwners?.includes(owner) : saved.ownedOwners?.length)));
+}
+export function testInboundDnsAttemptPending(environment: Environment): boolean {
+  return Boolean(binding(environment, TEST_INBOUND_OWNER)?.attempt);
+}
+export function testInboundDnsRetired(ctx: CommandContext, environment: Environment): boolean {
+  const saved = binding(environment, TEST_INBOUND_OWNER);
+  return Boolean(saved && !saved.attempt && saved.ownedOwners?.length === 0 && owned(ctx, saved).length === 0);
 }
 /** What the DNS state a moved hostname brought with it still holds. An unreadable record throws; it is never read as empty. */
 export function edgeDomainDnsHoldings(environment: Environment): 'missing' | 'records' | 'empty' {
@@ -671,6 +698,9 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     const planned = await engine.plan({ backend: dnsEngineBackend(identity), configuration, auth, state, planId,
       ...(input.owner === TEST_INBOUND_OWNER && records.length === 1 && records[0]!.authority.kind === 'absent'
         ? { verifyPlannedChanges: (shown: unknown) => exactTestInboundMxCreate(shown, identity, input.domain, dnsRecordAddress(identity, records[0]!)) }
+        : input.owner === TEST_INBOUND_OWNER && !records.length && retired.length === 1 && retired[0]!.authority.kind === 'managed'
+          && snapshots.get(`${normalized(input.domain)}|MX`)?.records.length
+        ? { verifyPlannedChanges: (shown: unknown) => exactTestInboundMxDelete(shown, identity, input.domain, dnsRecordAddress(identity, retired[0]!), (retired[0]!.authority as { nativeId: string }).nativeId) }
         : input.adoptOnly ? { verifyPlannedChanges: (shown: unknown) => onlyExactDnsImports(shown, configuration) }
         : input.handoff ? { verifyPlannedChanges: (shown: unknown) => exactHandoffDnsChanges(shown, input.handoff!.review, input.handoff!) } : {}) });
     if (!planned.ok) return blocked(redactEngineOutput(planned.error, auth.redact));
@@ -749,7 +779,8 @@ export async function executeDnsOwnershipReconciliation(input: {
       const engine = await deps.engine();
       const inspected = await engine.inspectState({ backend: dnsEngineBackend(d.zone), configuration: payload.configuration,
         auth: connection.auth, state: d.state, project: projectNativeIds });
-      if (!inspected.ok || !inspected.present || !exactManagedIds(d.zone, payload.records.filter(record => ownerOf(record.key) === d.owner), inspected.value)) {
+      if (!inspected.ok || !inspected.present || !(d.owner === TEST_INBOUND_OWNER && !payload.records.length && payload.retired.length === 1
+        ? !Object.keys(inspected.value).length : exactManagedIds(d.zone, payload.records.filter(record => ownerOf(record.key) === d.owner), inspected.value))) {
         return stop('The private DNS state no longer contains the reviewed native record IDs.');
       }
     }
@@ -872,7 +903,9 @@ export async function executeDnsEngineSegment(input: {
     const outcome = await engine.apply({ backend: dnsEngineBackend(d.zone), auth, state: d.state,
       planId: d.planId, segment: { ...input.segment, addresses }, approvedAddresses: addresses,
       ...(d.owner === TEST_INBOUND_OWNER && { verifySavedPlan: (shown: unknown) =>
-        addresses.length === 1 && exactTestInboundMxCreate(shown, d.zone, d.domain, addresses[0]!) }) });
+        addresses.length === 1 && (payload.retired.length === 1 && !payload.records.length && payload.retired[0]!.authority.kind === 'managed'
+          ? exactTestInboundMxDelete(shown, d.zone, d.domain, addresses[0]!, payload.retired[0]!.authority.nativeId)
+          : exactTestInboundMxCreate(shown, d.zone, d.domain, addresses[0]!)) }) });
     if (d.owner === TEST_INBOUND_OWNER && addresses.length === 1 && outcome.outcomes[addresses[0]!] === 'not_started') {
       const fresh = input.ctx.repos.environments.findById(current.id);
       if (!fresh || binding(fresh, d.owner)?.attempt?.planId !== d.planId) return stop('The DNS attempt changed before its definite non-execution could be recorded.');
@@ -927,9 +960,11 @@ export async function executeDnsEngineSegment(input: {
       }
     }
     const complete = !verificationFailed && addresses.every(address => outcome.outcomes[address] === 'succeeded');
+    // Preserve the exact pre-delete native ID until a successful receipt or a reviewed read-only reconciliation.
+    const savedRecords = !complete && d.owner === TEST_INBOUND_OWNER && !payload.records.length && payload.retired.length === 1 ? [...recovery.values()] : managed;
     const latest = input.ctx.repos.environments.findById(current.id) ?? current;
     input.ctx.repos.environments.updatePlatformBindings(latest.id, { [bindingKey(d.owner)]: { ...base,
-      recordsEncrypted: input.ctx.secretStore.encryptObject(managed), ownedOwners: sorted(managed.filter(record => record.intent.values.length).map(record => record.owner)),
+      recordsEncrypted: input.ctx.secretStore.encryptObject(savedRecords), ownedOwners: sorted(savedRecords.filter(record => record.intent.values.length).map(record => record.owner)),
       ...(complete ? { attempt: undefined } : {}) } });
     if (verificationFailed) return { outcomes: Object.fromEntries(addresses.map(address => [address, 'unknown'])), diagnostics: ['DNS resources have not converged to the exact reviewed identities and values. Recovery state is retained; observe again before advancing.'] };
     return { ...outcome, diagnostics: outcome.diagnostics.map(value => redactEngineOutput(value, auth.redact)) };

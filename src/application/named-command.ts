@@ -49,9 +49,14 @@ export async function withEnvironmentNames(ctx: CommandContext, id: string, inpu
   if (id === 'hv_runs' && !input.project && !input.runId) return execute(input);
   const run = input.planId ?? (id === 'hv_runs' ? input.runId : undefined);
   const requested = selectors.flatMap(field => typeof input[field] === 'string' ? [input[field].trim()] : []);
+  const delivery = id === 'hv_plan' && input.scope === 'test-inbound-retirement' ? input.replacementDelivery : undefined;
+  const replacement = delivery && typeof delivery === 'object' && 'environment' in delivery && typeof delivery.environment === 'string'
+    ? delivery.environment.trim() : undefined;
+  if (replacement) requested.push(replacement);
   const names = commandNames(ctx, requested, typeof input.project === 'string' ? input.project : undefined, typeof run === 'string' ? run : undefined);
   if (!names) return execute(input);
   const scoped = { ...input };
+  if (replacement && delivery && typeof delivery === 'object') scoped.replacementDelivery = { ...delivery, environment: environmentKey(names, replacement) };
   for (const field of selectors) {
     if (typeof input[field] === 'string') scoped[field] = environmentKey(names, input[field].trim());
   }

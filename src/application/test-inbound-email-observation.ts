@@ -19,7 +19,7 @@ export function stopInbound(message: string): never { throw new InboundObservati
 const publicName = normalizeDnsName;
 const parentEvidence = z.object({ authorization: z.object({ mode: z.literal('domain'), domain: z.string(), externalId: z.string().regex(/^[1-9][0-9]*$/), verified: z.literal(true) }),
   dns: z.object({ zoneId: z.string().min(1) }) });
-const providerRecord = z.object({ id: z.string().min(1), name: z.string().min(1), type: z.string().min(1), content: z.string(), priority: z.number().nullish() });
+const providerRecord = z.object({ id: z.string().min(1), name: z.string().min(1), type: z.string().min(1), content: z.string(), priority: z.number().nullish(), ttl: z.number().optional(), proxied: z.boolean().optional() });
 
 function selectEmailOwner(ctx: CommandContext, p: TestInboundParams, target: Environment, hostname: string, sourceName: string) {
   const raw = target.platformBindings.testInboundEmail;
@@ -108,17 +108,20 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
   cloudflare.connect(ctx.secretStore.decryptObject<CloudflareCredentials>(cf.credentialsEncrypted));
   // One complete provider inventory also catches delegated child zones and wildcard/implicit mail destinations.
   const records = z.array(providerRecord).parse(await cloudflare.listDnsRecords(zone.zoneId));
-  const ancestors = new Set<string>();
-  for (let name = intent.hostname; name !== zone.zoneName; name = name.slice(name.indexOf('.') + 1)) {
-    if (!name.endsWith('.' + zone.zoneName)) return stopInbound('The proposed mailbox lies outside the selected zone.');
-    ancestors.add(name);
-  }
-  const enclosingNames = [...ancestors].slice(1).concat(zone.zoneName);
-  const closest = enclosingNames.find(name => name === zone.zoneName || records.some(r => publicName(r.name) === name || publicName(r.name).endsWith('.' + name)));
-  if (records.some(r => publicName(r.name) === '*.' + closest || r.type === 'NS' && ancestors.has(publicName(r.name)))) {
-    return stopInbound('A DNS wildcard or delegated namespace overlaps the proposed host. Select a dedicated unused test hostname.');
-  }
-  const exact = records.filter(r => publicName(r.name) === intent.hostname);
+  const recordsAt = (hostname: string) => {
+    const ancestors = new Set<string>();
+    for (let name = hostname; name !== zone.zoneName; name = name.slice(name.indexOf('.') + 1)) {
+      if (!name.endsWith('.' + zone.zoneName)) return stopInbound('The proposed mailbox lies outside the selected zone.');
+      ancestors.add(name);
+    }
+    const enclosingNames = [...ancestors].slice(1).concat(zone.zoneName);
+    const closest = enclosingNames.find(name => name === zone.zoneName || records.some(r => publicName(r.name) === name || publicName(r.name).endsWith('.' + name)));
+    if (records.some(r => publicName(r.name) === '*.' + closest || r.type === 'NS' && ancestors.has(publicName(r.name)))) {
+      return stopInbound('A DNS wildcard or delegated namespace overlaps the proposed host. Select a dedicated unused test hostname.');
+    }
+    return records.filter(r => publicName(r.name) === hostname);
+  };
+  const exact = recordsAt(intent.hostname);
   const ownedMx = exact.length === 1 && exact[0]!.type === 'MX' && publicName(exact[0]!.content) === 'mx.sendgrid.net' && exact[0]!.priority === 10;
   if (exact.length && (!receipt || !ownedMx)) return stopInbound('The hostname already has DNS records. Preserve them and select a different test hostname.');
   const publicMx = await query(intent.hostname, 15);
@@ -133,5 +136,7 @@ export async function observeTestInbound(ctx: CommandContext, p: TestInboundPara
       return stopInbound('The owned MX has disappeared or its native identity changed. No replacement is authorized.');
     }
   }
-  return { intent, dns, targetSpec: targetSpec!, target, review, adapter, receipt, published, publicReady, ownedMx, mxId };
+  return { intent, dns, targetSpec: targetSpec!, target, review, adapter, receipt, published, publicReady, ownedMx, mxId, recordsAt, query,
+    hasDependentDnsRecords: (hostname: string) => records.some(record => publicName(record.name).endsWith('.' + hostname)
+      || record.type === 'CNAME' && publicName(record.content) === hostname) };
 }

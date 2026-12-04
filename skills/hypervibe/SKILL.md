@@ -360,7 +360,7 @@ and the Hypervibe database stay local.
 
 ## Domains and DNS
 
-For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. If creation was unconfirmed and both SendGrid reads now match, share the DNS-only browser review for the externally managed route. After browser approval, use `hv_apply useBrowserApproval=true` with its exact plan ID. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery.
+For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. If creation was unconfirmed and both SendGrid reads now match, share the DNS-only browser review for the externally managed route. After browser approval, use `hv_apply useBrowserApproval=true` with its exact plan ID. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery. To replace an existing receiver, use a fresh permanent hostname, obtain the new application’s synthetic delivery receipt, then remove the old test declaration. On the still-running old service, use `hv_plan scope="test-inbound-retirement"` with `replacementDelivery` to review the exact Cloudflare MX and permanent SendGrid route deletion in separate steps. Explain any unknown route security-policy association before requesting approval.
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,
