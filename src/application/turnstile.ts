@@ -96,6 +96,7 @@ async function widgetIntent(source: Source, target: Target): Promise<TurnstileWi
   if (id) {
     const before = existing.find(row => row.siteKey === id);
     if (!before) return stop('Cloudflare does not list the selected widget in the declared account.');
+    if (before.unsupported) return stop('The selected widget has a hostname or mode Hypervibe cannot manage. Correct it in Cloudflare or select another widget.');
     if (interrupted && before.name !== name) return stop('The selected widget does not carry the name of the interrupted create.');
     if (before.owner && before.owner !== owner.slice(0, 24)) return stop('The selected widget belongs to another app environment and cannot be adopted.');
     return { ...intent, stage: managed ? 'manage' : 'adopt', before };
@@ -220,8 +221,11 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
       !widgetConverged(current, fresh) || fresh.before && fresh.before.preservedFingerprint !== current.preservedFingerprint) {
       return stop('Cloudflare has not confirmed the exact reviewed widget and settings. Review the environment again.');
     }
+    // The provider sends a create again after a server error, so one approved create can leave an extra widget.
+    const extras = fresh.stage === 'create' ? (await source.cloudflare.list()).filter(row => row.name === fresh.name && row.siteKey !== id).length : 0;
     return { success: true, message: fresh.stage === 'adopt' ? 'The selected widget was imported in place. Run scope="turnstile" again to review its settings.'
-      : 'Cloudflare verified the environment’s widget and allowed domains. Use scope="turnstile-install" to prepare private runtime delivery.' };
+      : 'Cloudflare verified the environment’s widget and allowed domains. Use scope="turnstile-install" to prepare private runtime delivery.'
+        + (extras ? ` Cloudflare also lists ${extras} other widget${extras === 1 ? '' : 's'} named "${fresh.name}", left by a repeated create request. This environment uses the newest. Delete the other${extras === 1 ? '' : 's'} in Cloudflare.` : '') };
   } catch (error) { return { success: false, status: 'blocked', message: blocked(error) }; }
 }
 

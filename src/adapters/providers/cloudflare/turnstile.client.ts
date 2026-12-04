@@ -9,8 +9,13 @@ const widget = z.object({
   bot_fight_mode: z.boolean().optional(), clearance_level: z.string().regex(/^[a-z_]{1,40}$/).optional(),
   ephemeral_id: z.boolean().optional(), offlabel: z.boolean().optional(), region: z.enum(['world', 'china']).optional(),
 }).passthrough();
+/** Enough of any widget to see whether it collides with a new one. */
+const otherWidget = z.object({ sitekey: z.string().regex(turnstileSiteKeyPattern), name: z.string().max(254),
+  domains: z.array(z.string().max(253)).max(1000) }).passthrough();
+const pageSize = 100;
 const page = z.object({ success: z.literal(true), result: z.array(z.unknown()),
-  result_info: z.object({ page: z.number().int().positive(), total_pages: z.number().int().nonnegative().optional() }).passthrough() }).passthrough();
+  result_info: z.object({ page: z.number().int().positive(), per_page: z.number().int().positive().optional(),
+    total_count: z.number().int().nonnegative().optional() }).passthrough() }).passthrough();
 
 export interface CloudflareTurnstileWidget {
   siteKey: string; name: string; domains: string[]; mode: typeof turnstileModes[number];
@@ -20,6 +25,8 @@ export interface CloudflareTurnstileWidget {
   kept: { bot_fight_mode?: boolean; clearance_level?: string; ephemeral_id?: boolean; offlabel?: boolean; region?: 'world' | 'china' };
   /** Every setting other than the name, hostnames and mode. */
   preservedFingerprint: string;
+  /** Has a hostname or setting outside what Hypervibe manages. Listed so it still blocks a colliding create; never managed. */
+  unsupported?: true;
 }
 
 /** `Hypervibe <environment> <owner>`: built locally, so a cloud-returned name never enters a review as free text. */
@@ -47,7 +54,13 @@ export class CloudflareTurnstile {
 
   private parse(raw: unknown): CloudflareTurnstileWidget {
     const parsed = widget.safeParse(raw);
-    if (!parsed.success) throw failed();
+    if (!parsed.success) {
+      // Another team's widget, an IP hostname for example, must not stop this environment's work.
+      const other = otherWidget.safeParse(raw);
+      if (!other.success) throw failed();
+      return { siteKey: other.data.sitekey, name: other.data.name, domains: other.data.domains.map(domain => domain.toLowerCase()).sort(),
+        mode: 'managed', owner: ownedName.exec(other.data.name)?.[1], kept: {}, preservedFingerprint: canonicalJsonSha256(null), unsupported: true };
+    }
     const { sitekey, name, domains, mode, bot_fight_mode, clearance_level, ephemeral_id, offlabel, region } = parsed.data;
     // The secret and timestamps never enter a fingerprint or a review.
     const { sitekey: _id, name: _name, domains: _domains, mode: _mode, secret: _secret, created_on: _created, modified_on: _modified,
@@ -62,10 +75,15 @@ export class CloudflareTurnstile {
     const widgets: CloudflareTurnstileWidget[] = [];
     for (let number = 1; ; number++) {
       if (number > 100) throw failed();
-      const answer = page.safeParse(await this.get('?' + new URLSearchParams({ page: String(number), per_page: '100' }).toString()));
+      const answer = page.safeParse(await this.get('?' + new URLSearchParams({ page: String(number), per_page: String(pageSize) }).toString()));
       if (!answer.success || answer.data.result_info.page !== number) throw failed();
       widgets.push(...answer.data.result.map(raw => this.parse(raw)));
-      if (number >= (answer.data.result_info.total_pages ?? 1) || !answer.data.result.length) break;
+      // Stop only on a page shorter than Cloudflare says it serves, and never trust a total that disagrees.
+      const { per_page: served = pageSize, total_count: total } = answer.data.result_info;
+      if (answer.data.result.length < served) {
+        if (total !== undefined && total !== widgets.length) throw failed();
+        break;
+      }
     }
     if (new Set(widgets.map(row => row.siteKey)).size !== widgets.length) throw failed();
     return widgets;

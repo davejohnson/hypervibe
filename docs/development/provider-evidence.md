@@ -167,10 +167,24 @@ returns the secret from a single-widget read and omits it from the list.
 Reviews use the list. Only the separately approved private read fetches one
 widget.
 
+The pinned provider sends a create again after a server error. This was
+observed against the local fixture: one approved create produced two requests.
+Cloudflare does not deduplicate them, so a lost first answer can leave a second
+widget with the same name. Hypervibe keeps the one the provider recorded, and
+its receipt names how many others to delete. When no answer carries a site key
+it never creates again and asks for the widget by site key. Only a 401 or 403
+on the create request itself counts as nothing created.
+
+The list is read page by page until a page is shorter than the size Cloudflare
+reports, and a total that disagrees with the rows read is refused. A widget
+Hypervibe cannot manage, one with an IP hostname for example, still counts for
+collision checks but cannot be selected.
+
 Required CI exercises the pinned provider against a local Cloudflare API
 fixture and the shared command workflow with synthetic credentials. It proves
-create, a refused create, adoption, an update that keeps other settings and
-private delivery to cloud and Railway runtime slots against those contracts.
+create, a refused create, a repeated create, a create with no usable answer,
+adoption, an update that keeps other settings and private delivery to cloud and
+Railway runtime slots against those contracts.
 Not yet observed against Cloudflare itself: token permission errors, whether
 Cloudflare reorders hostnames or resets settings omitted from an update, and
 whether it accepts an explicit `clearance_level` on every plan. A widget

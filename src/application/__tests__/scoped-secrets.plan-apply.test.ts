@@ -206,6 +206,18 @@ describe('explicit secret-only plans', () => {
     verify.mockResolvedValue(false);
     expect(await apply(stale.planId, actions)).toMatchObject({ kind: 'executed', result: { success: false } });
     expect(f.wire.mutations).toEqual([]);
+    // A saved plan whose actions were relabelled for the other issuer no longer matches its encrypted pair.
+    const relabelled = await prepare();
+    const tampered = ctx.repos.runs.findById(relabelled.planId)!.plan as { actions: { metadata: Record<string, unknown> }[] };
+    ctx.repos.runs.updatePlan(relabelled.planId, { ...tampered, actions: tampered.actions.map(action => ({ ...action,
+      metadata: { ...action.metadata, privatePairSource: 'recaptcha' } })) });
+    verify.mockResolvedValue(true); google.mockResolvedValue(true);
+    const verifications = verify.mock.calls.length;
+    expect(await apply(relabelled.planId, actions)).toMatchObject({ kind: 'blocked',
+      applyBlocked: [{ reason: expect.stringContaining('Cloudflare Turnstile slots') }] });
+    expect(f.wire.mutations).toEqual([]);
+    expect(verify).toHaveBeenCalledTimes(verifications);
+    expect(google).not.toHaveBeenCalled();
     const current = await prepare();
     verify.mockResolvedValue(true);
     const installed = await apply(current.planId, actions);

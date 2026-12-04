@@ -156,7 +156,10 @@ it('refuses malformed answers, a missing widget and errors that echo a secret', 
   const client = (body: unknown, status = 200) => new CloudflareTurnstile(account, 'fixture', vi.fn(async () => Response.json(body, { status })));
   await expect(client({ success: true, result: [owned], result_info: { page: 2 } }).list()).rejects.toThrow(/could not verify/);
   await expect(client({ success: true, result: [owned, owned], result_info: { page: 1 } }).list()).rejects.toThrow(/could not verify/);
-  await expect(client({ success: true, result: [{ ...owned, domains: ['https://bad'] }], result_info: { page: 1 } }).list()).rejects.toThrow(/could not verify/);
+  // A widget with a hostname Hypervibe cannot manage is listed as such; one without a usable site key is refused.
+  expect(await client({ success: true, result: [{ ...owned, domains: ['https://bad'] }], result_info: { page: 1 } }).list())
+    .toMatchObject([{ siteKey, unsupported: true, kept: {} }]);
+  await expect(client({ success: true, result: [{ ...owned, sitekey: 'has spaces' }], result_info: { page: 1 } }).list()).rejects.toThrow(/could not verify/);
   await expect(client({ success: true, result: [], result_info: { page: 1 } }).read(siteKey)).rejects.toThrow(/could not verify/);
   await expect(client({ success: true, result: { ...owned, sitekey: 'other', secret } }).pair(siteKey)).rejects.toThrow(/^((?!example_private_widget_secret).)*$/);
   await expect(client({ success: false, errors: [{ message: secret }] }, 403).pair(siteKey)).rejects.toThrow(/^((?!example_private_widget_secret).)*$/);
@@ -166,6 +169,78 @@ it('refuses malformed answers, a missing widget and errors that echo a secret', 
   const later = await client({ success: true, result: [{ ...owned, modified_on: '2026-02-02T00:00:00Z', secret }], result_info: { page: 1 } }).read(siteKey);
   expect(later).toEqual(first);
   expect(JSON.stringify(later)).not.toContain(secret);
+});
+
+it('reads every page of widgets, refuses a count that disagrees and tolerates unrelated widgets it cannot manage', async () => {
+  const row = (n: number) => ({ ...owned, sitekey: '0x4AAAAAAA' + n, name: 'Widget ' + n });
+  const paged = (pages: unknown[][], info: (n: number) => Record<string, unknown>) => {
+    const request = vi.fn(async (url: string) => {
+      const number = Number(new URL(url).searchParams.get('page'));
+      return Response.json({ success: true, result: pages[number - 1] ?? [], result_info: { page: number, ...info(number) } });
+    });
+    return { request, client: new CloudflareTurnstile(account, 'fixture', request as never) };
+  };
+  const full = Array.from({ length: 100 }, (_, n) => row(n));
+  // Cloudflare's result_info carries no page count, so a full page always means another request.
+  const two = paged([full, [row(100), row(101)]], () => ({ per_page: 100, total_count: 102 }));
+  expect(await two.client.list()).toHaveLength(102);
+  expect(two.request).toHaveBeenCalledTimes(2);
+  const exact = paged([full], () => ({ per_page: 100, total_count: 100 }));
+  expect(await exact.client.list()).toHaveLength(100);
+  expect(exact.request).toHaveBeenCalledTimes(2);
+  const smaller = paged([full.slice(0, 25), [row(100)]], () => ({ per_page: 25, total_count: 26 }));
+  expect(await smaller.client.list()).toHaveLength(26);
+  await expect(paged([[row(1)]], () => ({ per_page: 100, total_count: 7 })).client.list()).rejects.toThrow(/could not verify/);
+
+  const { commands, connect } = start('hv-widget-unrelated-');
+  const declare = (turnstile: Record<string, unknown>) => commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git',
+    environments: { staging: { ...environment, turnstile } }, secrets: fields } });
+  await declare({ ...selected, existingWidget: '0x4AAAAAAAinternal' });
+  connect('staging.example.org');
+  const internal = { ...owned, sitekey: '0x4AAAAAAAinternal', name: 'Internal tool', domains: ['127.0.0.1'] };
+  vi.stubGlobal('fetch', vi.fn(async () => listed([owned, internal])));
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], unmanagedDeletes: [], actions: [{ type: 'noop' }],
+    segment: { id: 'fixture', engine: 'opentofu', engineVersion: '1.13.9', planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), providerVersions: {} } }));
+  let managed: string | undefined;
+  vi.spyOn(tofu, 'openTofuEngine').mockImplementation(async () => ({ plan,
+    inspectState: async () => managed ? { ok: true, present: true, value: managed } : { ok: true, present: false } }) as never);
+  const preview = () => commands.execute('hv_plan', { project, env: 'staging', scope: 'turnstile' });
+  // Selecting the widget Hypervibe cannot manage is refused with the reason, not a token error.
+  expect((await preview()).error?.message).toContain('hostname or mode Hypervibe cannot manage');
+  // Listed beside it, the environment's own widget still reviews.
+  await declare({ ...selected, existingWidget: null });
+  managed = siteKey;
+  expect((await preview()).ok).toBe(true);
+  // An unrelated widget still blocks a create that would reuse its hostname.
+  managed = undefined;
+  vi.stubGlobal('fetch', vi.fn(async () => listed([{ ...internal, domains: ['127.0.0.1', 'staging.example.org'] }])));
+  expect((await preview()).error?.message).toContain('Select the intended widget by its site key');
+  expect(plan).toHaveBeenCalledTimes(1);
+});
+
+it('approves a create or an adoption only in its exact reviewed form', () => {
+  const base = { account, owner, name: turnstileWidgetName('staging', owner), domains: ['staging.example.org'], mode: 'managed' as const };
+  const change = (change: Record<string, unknown>) => ({ resource_changes: [{ address: 'cloudflare_turnstile_widget.website', mode: 'managed',
+    type: 'cloudflare_turnstile_widget', provider_name: 'registry.opentofu.org/cloudflare/cloudflare', change }] });
+  const wanted = { account_id: account, name: base.name, domains: base.domains, mode: 'managed', region: 'world' };
+  const creating: TurnstileWidgetIntent = { ...base, stage: 'create' };
+  expect(reviewTurnstilePlan(change({ before: null, after: wanted, actions: ['create'] }), creating)).toBe(true);
+  expect(reviewTurnstilePlan(change({ before: { id: siteKey }, after: wanted, actions: ['create'] }), creating)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: null, after: wanted, actions: ['update'] }), creating)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: null, after: { ...wanted, name: 'Other' }, actions: ['create'] }), creating)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: null, after: { ...wanted, mode: 'invisible' }, actions: ['create'] }), creating)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: null, after: wanted, actions: ['create'], importing: { id: account + '/' + siteKey } }), creating)).toBe(false);
+
+  const before = { siteKey, name: 'Existing website', domains: ['old.example.org'], mode: 'invisible' as const, kept: {}, preservedFingerprint: 'f'.repeat(64) };
+  const adopting: TurnstileWidgetIntent = { ...base, stage: 'adopt', before };
+  const live = { account_id: account, id: siteKey, sitekey: siteKey, name: before.name, domains: before.domains, mode: before.mode };
+  const importing = { id: account + '/' + siteKey };
+  expect(reviewTurnstilePlan(change({ before: live, after: live, actions: ['no-op'], importing }), adopting)).toBe(true);
+  expect(reviewTurnstilePlan(change({ before: live, after: live, actions: ['update'], importing }), adopting)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: live, after: live, actions: ['no-op'] }), adopting)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: live, after: live, actions: ['no-op'], importing: { id: account + '/other' } }), adopting)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: live, after: live, actions: ['no-op'], importing: { id: 'e'.repeat(32) + '/' + siteKey } }), adopting)).toBe(false);
+  expect(reviewTurnstilePlan(change({ before: { ...live, id: 'other' }, after: { ...live, id: 'other' }, actions: ['no-op'], importing }), adopting)).toBe(false);
 });
 
 it('approves only the reviewed widget change and keeps settings the environment does not choose', () => {
