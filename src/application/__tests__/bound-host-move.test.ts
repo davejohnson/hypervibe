@@ -47,7 +47,7 @@ it('uses the verified source and host major versions for a populated consumer, e
 
 
 it('can finish releasing a hosted tenant after OpenTofu has removed its last resource', async () => {
-  const engine = new OpenTofuEngine({ binary: '/unused' });
+  const engine = new OpenTofuEngine({ binary: '/unused', cipher: { encrypt: vi.fn(), decrypt: vi.fn() } });
   vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue(engine);
   const context = { environment: { id: 'consumer' }, gcpProjectId: 'consumer-project' } as infrastructure.EngineContext;
   const listServers = vi.fn().mockResolvedValue({ state: 'listed', servers: [] });
