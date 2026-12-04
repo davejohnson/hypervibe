@@ -24,7 +24,7 @@ Credential handoffs must bind the approved origin and exact destinations, reject
 
 Cached credential expiry does not prove continuing authorization. Reconnect must recover from remote revocation and consumed one-time exchanges; clear only the rejected grant on definite terminal responses, preserve it on uncertain transport failures, and validate revocation receipts before claiming success.
 
-When a cloud rejects the saved deployment key during use, mark that exact connection failed and tell the owner to reconnect. Bind the update to the saved row and encrypted credential used for that request, so a late response cannot invalidate a replacement. Permission errors, service outages, and rejected temporary tokens leave the saved connection status alone. This uses the normal request to the provider and adds no scheduled checks.
+When a cloud rejects the saved deployment key during use, mark that exact connection failed and tell the owner to reconnect. Bind the update to the saved row and encrypted credential used for that request, so a late response cannot invalidate a replacement. Permission errors, service outages, and rejected temporary tokens leave the saved connection status alone. This uses the normal request to the provider and adds no scheduled checks. Stripe reports an expired API key with its own error code. Its saved connection uses the same conditional update and the message identifies the affected payment mode.
 
 ## DG-033
 

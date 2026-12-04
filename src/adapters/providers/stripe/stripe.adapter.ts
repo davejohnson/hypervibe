@@ -182,8 +182,11 @@ export class StripeAdapter {
   readonly name = 'stripe';
   private credentials: StripeCredentials | null = null;
 
-  connect(credentials: unknown): void {
+  private onCredentialRejected?: () => boolean;
+
+  connect(credentials: unknown, onCredentialRejected?: () => boolean): void {
     this.credentials = credentials as StripeCredentials;
+    this.onCredentialRejected = onCredentialRejected;
   }
 
   private getApiKey(mode: StripeMode): string {
@@ -228,6 +231,7 @@ export class StripeAdapter {
     requestOptions: { idempotencyKey?: string } = {}
   ): Promise<T> {
     const apiKey = this.getApiKey(mode);
+    const onCredentialRejected = this.onCredentialRejected;
 
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`,
@@ -280,8 +284,15 @@ export class StripeAdapter {
         'malformed_response'
       );
     }
-    const payload = data as T & { error?: { message?: string } };
+    const payload = data as T & { error?: { code?: string; message?: string } };
 
+    if (response.status === 401 && !response.redirected && payload.error?.code === 'api_key_expired') {
+      const keyMode = stripeApiKeyMode(apiKey) ?? mode;
+      const message = onCredentialRejected?.()
+        ? `Replace the expired ${keyMode} Stripe key in Connections and retry.`
+        : `The ${keyMode} Stripe key used for this request expired. Check the current key in Connections.`;
+      throw new StripeApiError(message, response.status);
+    }
     if (!response.ok) {
       throw new StripeApiError(
         payload.error?.message || `Stripe API error: ${response.status}`,
@@ -623,9 +634,9 @@ providerRegistry.register({
     credentialsSchema: StripeCredentialsSchema,
     setupHelpUrl: 'https://dashboard.stripe.com/apikeys',
   },
-  factory: (credentials) => {
+  factory: (credentials, onCredentialRejected) => {
     const adapter = new StripeAdapter();
-    adapter.connect(credentials);
+    adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
 });
