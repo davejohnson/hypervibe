@@ -12,6 +12,8 @@ public enum HypervibeClientError: LocalizedError, Equatable, Sendable {
     case invalidExecutable
     case launchFailed
     case processExited(Int32)
+    /// The app's bundled Hypervibe is older than the data already on this Mac.
+    case appOlderThanData
     case processTerminated(Int32)
     case incompatibleTools([String])
     case missingStructuredContent(String)
@@ -30,6 +32,8 @@ public enum HypervibeClientError: LocalizedError, Equatable, Sendable {
             return "Hypervibe could not be launched."
         case .processExited(let status):
             return "Hypervibe exited before the refresh completed (status \(status))."
+        case .appOlderThanData:
+            return "This copy of Hypervibe is older than the Hypervibe data on this Mac, so it can't read your projects. Update Hypervibe, then try Refresh again."
         case .processTerminated(let signal):
             return "Hypervibe crashed before the refresh completed (signal \(signal)). Update or reinstall Hypervibe, then try Refresh again."
         case .incompatibleTools(let missing):
@@ -192,6 +196,8 @@ public actor HypervibeMCPClient {
                         name: environment.name,
                         specRevision: topology.specRevision,
                         resources: environment.resources,
+                        production: environment.production,
+                        isPrimary: environment.isPrimary,
                         deployment: environment.deployment,
                         observation: observation,
                         publicEndpointHealth: endpointHealth
@@ -212,9 +218,19 @@ public actor HypervibeMCPClient {
             let connectionsData = try await self.call(
                 client: client,
                 tool: "hv_connections",
-                arguments: ["project": .string(topology.projectName)]
+                arguments: Self.connectionNeedsArguments(projectName: topology.projectName)
             )
-            let connections = try HypervibeResponseMapper.decodeConnections(connectionsData)
+            let connections = try HypervibeResponseMapper.decodeConnectionNeeds(connectionsData)
+            // Usage is an extra: a copy of Hypervibe that cannot report it must not fail the whole check.
+            var actionsUsage: ActionsUsage?
+            if topology.github?.repository != nil,
+               let usageData = try? await self.call(
+                   client: client,
+                   tool: "hv_ci_status",
+                   arguments: Self.actionsUsageArguments(projectName: topology.projectName)
+               ) {
+                actionsUsage = try? HypervibeResponseMapper.decodeActionsUsage(usageData)
+            }
             return CompanionRefresh(
                 snapshot: ProjectSnapshot(
                     projectID: project.id,
@@ -224,7 +240,8 @@ public actor HypervibeMCPClient {
                     recentRuns: runs,
                     github: topology.github
                 ),
-                connections: connections
+                connections: connections,
+                actionsUsage: actionsUsage
             )
         }
     }
@@ -237,6 +254,29 @@ public actor HypervibeMCPClient {
                 arguments: ["repositoryContext": .bool(true)]
             )
             return try HypervibeResponseMapper.decodeConnectionCatalog(data)
+        }
+    }
+
+    static func actionsUsageArguments(projectName: String) -> [String: Value] {
+        ["project": .string(projectName), "include": .array([.string("usage")])]
+    }
+
+    static func connectionNeedsArguments(projectName: String) -> [String: Value] {
+        ["project": .string(projectName), "view": "requirements"]
+    }
+
+    /// The accounts this project needs, re-read after one is added or removed.
+    public func connectionNeeds(
+        project: CompanionProject,
+        projectName: String
+    ) async throws -> [ConnectionNeed] {
+        try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
+            let data = try await self.call(
+                client: client,
+                tool: "hv_connections",
+                arguments: Self.connectionNeedsArguments(projectName: projectName)
+            )
+            return try HypervibeResponseMapper.decodeConnectionNeeds(data)
         }
     }
 
@@ -321,9 +361,14 @@ public actor HypervibeMCPClient {
                 "The deployment settings for \(environment.name) have not been read yet. Refresh the project, then try again."
             )
         }
-        guard environment.isProductionTarget else {
+        guard let production = environment.production else {
             throw HypervibeClientError.invalidDeployment(
-                "\(environment.name) is not declared as a production promotion target."
+                "Refresh the project to read its live environment settings. If the environment has no recorded role, review its settings in Hypervibe."
+            )
+        }
+        guard production else {
+            throw HypervibeClientError.invalidDeployment(
+                "\(environment.name) is configured as a preview environment."
             )
         }
         let branch = environment.deployment?.branch ?? "main"
@@ -354,6 +399,7 @@ public actor HypervibeMCPClient {
                 environment: environment.name,
                 specRevision: environment.specRevision,
                 branch: branch,
+                hostingProvider: environment.resources.first { $0.kind == .service }?.desiredProvider,
                 definitions: catalog.definitions,
                 requiresExactRefSHA: catalog.usesCanonicalBindings
             )
@@ -407,7 +453,7 @@ public actor HypervibeMCPClient {
                 options: .regularExpression
             ) != nil else {
                 throw HypervibeClientError.invalidDeployment(
-                    "Enter the full 40-character commit SHA that was verified in staging."
+                    "Enter the full 40-character SHA of the reviewed release commit."
                 )
             }
 
@@ -452,7 +498,7 @@ public actor HypervibeMCPClient {
         var inputs: [String: Value] = [
             "commit_sha": .string(commitSHA),
         ]
-        if !definition.isExplicitlyScoped(to: environment) {
+        if !definition.isExplicitlyScoped(to: environment, hostingProvider: preparation.hostingProvider) {
             inputs["environment"] = .string(environment)
         }
         var arguments: [String: Value] = [
@@ -546,7 +592,19 @@ public actor HypervibeMCPClient {
         let serverOutput = Pipe()
         process.standardInput = serverInput
         process.standardOutput = serverOutput
-        process.standardError = FileHandle.nullDevice
+        // Diagnostics are read only to recognise known startup failures. The
+        // text is never shown, logged or stored.
+        let serverErrors = Pipe()
+        let startupFailure = StartupFailureObservation()
+        serverErrors.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                startupFailure.read(data)
+            }
+        }
+        process.standardError = serverErrors
         process.terminationHandler = { terminatedProcess in
             terminationObservation.record(
                 status: terminatedProcess.terminationStatus,
@@ -608,6 +666,9 @@ public actor HypervibeMCPClient {
                 shouldReportProcessTermination {
                 if earlyTermination.wasSignaled {
                     throw HypervibeClientError.processTerminated(earlyTermination.status)
+                }
+                if startupFailure.dataIsNewerThanRuntime {
+                    throw HypervibeClientError.appOlderThanData
                 }
                 throw HypervibeClientError.processExited(earlyTermination.status)
             }
@@ -695,6 +756,29 @@ public actor HypervibeMCPClient {
 private struct ChildTermination: Sendable {
     let status: Int32
     let wasSignaled: Bool
+}
+
+/// Watches the server's diagnostics for the one startup failure the owner can
+/// act on. Keeps a yes/no answer, not the text.
+private final class StartupFailureObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tail = ""
+    private var found = false
+
+    var dataIsNewerThanRuntime: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return found
+    }
+
+    func read(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !found else { return }
+        // Keep enough of the previous chunk to match a line split across reads.
+        tail = String((tail + String(decoding: data, as: UTF8.self)).suffix(512))
+        found = tail.contains("Local state uses schema")
+    }
 }
 
 private final class ProcessTerminationObservation: @unchecked Sendable {

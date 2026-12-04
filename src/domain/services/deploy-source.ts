@@ -1,45 +1,24 @@
-import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
-import { getSecretStore } from '../../adapters/secrets/secret-store.js';
-import { getProjectScopeHints } from './project-scope.js';
 import { parseGitHubRepoFromRemote, normalizeGitRemoteForBuild } from '../../lib/git-remote.js';
 import type { Project } from '../entities/project.entity.js';
 import type { BuildConfig, WorkloadKind } from '../entities/service.entity.js';
-import { isDeploySourceCredentialAdapter } from '../ports/deploy-source.port.js';
-import type { DesiredState } from './spec.service.js';
-
-const connectionRepo = new ConnectionRepository();
+import { resolveLegacyDeployBranch, type DesiredState } from './spec.service.js';
 
 export interface GitDeploySource {
   repo: string;
   branch: string;
 }
 
-export function classifyDeployEnvironment(environmentName: string): 'staging' | 'production' | null {
-  const normalized = environmentName.trim().toLowerCase();
-  if (normalized === 'production' || normalized === 'prod' || normalized.includes('prod')) {
-    return 'production';
-  }
-  if (normalized === 'staging' || normalized === 'stage' || normalized.includes('stag')) {
-    return 'staging';
-  }
-  return null;
+export function isManualNativeDeploy(deploy: DesiredState['deploy']): boolean {
+  return deploy?.strategy === 'branch' && deploy.trigger === 'native' && deploy.autoDeploy === false;
 }
 
 export function resolveGitDeploySource(
-  project: { gitRemoteUrl?: string },
+  project: { id?: string; gitRemoteUrl?: string },
   environmentName: string,
   deploy?: DesiredState['deploy']
 ): { source: GitDeploySource | null; error?: string } {
   if (deploy?.strategy !== 'branch') {
     return { source: null };
-  }
-
-  const kind = classifyDeployEnvironment(environmentName);
-  if (!deploy.branch && deploy.branches && !kind) {
-    return {
-      source: null,
-      error: `Legacy staging/production branch mapping cannot select a branch for environment "${environmentName}". Set deploy.branch explicitly.`,
-    };
   }
 
   const repo = parseGitHubRepoFromRemote(project.gitRemoteUrl);
@@ -50,52 +29,23 @@ export function resolveGitDeploySource(
     };
   }
 
-  const branch = deploy.branch
-    ?? (kind === 'production' ? deploy.branches?.production : undefined)
-    ?? (kind === 'staging' ? deploy.branches?.staging : undefined)
-    ?? 'main';
-
+  const selection = resolveLegacyDeployBranch(project, environmentName, deploy);
+  if ('error' in selection) return { source: null, error: selection.error };
   return {
     source: {
       repo,
-      branch,
+      branch: selection.branch,
     },
   };
 }
 
-export function buildDeploySourceEnvVars(
-  project: Project,
-  adapter: unknown,
-  sourceRevision = 'main'
-): Record<string, string> {
+/**
+ * Where a deploy's source comes from. Never a GitHub credential: saved GitHub access stays inside Hypervibe
+ * and is not copied into the deployed app.
+ */
+export function buildDeploySourceEnvVars(project: Project, sourceRevision = 'main'): Record<string, string> {
   const sourceRepoUrl = normalizeGitRemoteForBuild(project.gitRemoteUrl);
-  if (!sourceRepoUrl) {
-    return {};
-  }
-
-  const sourceEnvVars: Record<string, string> = {
-    HYPERVIBE_SOURCE_REPO_URL: sourceRepoUrl,
-    HYPERVIBE_SOURCE_REVISION: sourceRevision,
-  };
-
-  if (!isDeploySourceCredentialAdapter(adapter)) {
-    return sourceEnvVars;
-  }
-
-  const projection = adapter.deploySourceCredentialProjection;
-  const connection = connectionRepo.findBestMatchFromHints(
-    projection.connectionProvider,
-    getProjectScopeHints(project)
-  );
-  if (connection) {
-    const credentials = getSecretStore().decryptObject(connection.credentialsEncrypted);
-    Object.assign(sourceEnvVars, projection.projectEnvironmentVariables({
-      credentials,
-      sourceRepoUrl,
-    }));
-  }
-
-  return sourceEnvVars;
+  return sourceRepoUrl ? { HYPERVIBE_SOURCE_REPO_URL: sourceRepoUrl, HYPERVIBE_SOURCE_REVISION: sourceRevision } : {};
 }
 
 export function definedBuildConfigUpdates(updates: {

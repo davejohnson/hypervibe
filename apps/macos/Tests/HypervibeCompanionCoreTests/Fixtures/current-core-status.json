@@ -2,9 +2,28 @@
   "gcp": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -52,9 +71,28 @@
   "gcpNoWorkers": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -71,9 +109,28 @@
   "aws": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -91,9 +148,28 @@
   "azure": {
     "ok": true,
     "data": {
+      "alarms": {
+        "state": "off",
+        "checkedAt": "2026-11-17T12:00:00.000Z",
+        "reason": "Alarms are not turned on for this environment. Set \"alarms\": true on it, then plan and apply, to create them."
+      },
+      "spend": {
+        "state": "unknown",
+        "reason": "No verified cloud billing scope is bound to this environment."
+      },
+      "costCoverage": "Provider-attributed environment charges only. Shared and untagged charges are excluded.",
       "environment": "testing",
       "specRevision": 1,
       "engine": "opentofu",
+      "accessReview": {
+        "declared": {
+          "endpoints": [],
+          "storage": [],
+          "secretReaders": []
+        },
+        "secretReaderChangesSinceAppliedSpec": null,
+        "evidence": "Declared consumers describe intended wiring. Cloud observations come from the dated infrastructure plan. Provider-account grants, application sign-in and effective data permissions require separate evidence."
+      },
       "coverage": {
         "runtimeWorkers": "included",
         "infrastructure": "hv_plan",
@@ -123,7 +199,7 @@
       "verified": true,
       "observedAt": "2026-11-17T12:00:00.000Z",
       "services": [],
-      "inSync": true,
+      "inSync": false,
       "backupCoverage": {
         "policy": {
           "mode": "disabled",
@@ -156,8 +232,22 @@
         "status": "unverified",
         "reason": "hv_status verifies desired infrastructure and managed variable attachment, not application behavior. Use hv_health for HTTP services and hv_logs source=\"service\" errorsOnly=true for workers."
       },
-      "summary": {},
-      "drift": [],
+      "summary": {
+        "create": 1
+      },
+      "drift": [
+        {
+          "id": "service:web",
+          "type": "create",
+          "resource": {
+            "kind": "service",
+            "name": "web",
+            "provider": "railway"
+          },
+          "verified": true,
+          "reason": "Service \"web\" is not deployed on railway"
+        }
+      ],
       "unmanaged": [],
       "blocked": [
         {
@@ -165,7 +255,7 @@
           "requiredCredentialKeys": [
             "apiToken"
           ],
-          "reason": "No verified railway connection. Confirm the Railway credential type and permissions. Token/credential type: Railway Account API token (create with \"No workspace\" selected). Create or review it here: https://railway.com/account/tokens. Required permissions: Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace. Notes: Create the token at https://railway.com/account/tokens and select \"No workspace\" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification. Do NOT use a Project token (from a project's settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs. If multiple workspaces are visible, include workspaceId: credentialsMap={\"apiToken\":\"HYPERVIBE_RAILWAY_TOKEN\",\"workspaceId\":\"RAILWAY_WORKSPACE_ID\"} so projects are created in the right workspace. Connect with: hv_connections provider=\"railway\" credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\".",
+          "reason": "No verified railway connection. Confirm the Railway credential type and permissions. Token/credential type: Railway Account API token (create with \"No workspace\" selected). Create or review it here: https://railway.com/account/tokens. Required permissions: Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace. Notes: action=\"connect\" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app's .env. A token already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\". Create the token at https://railway.com/account/tokens and select \"No workspace\" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification. Do NOT use a Project token (from a project's settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs. If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"HYPERVIBE_RAILWAY_TOKEN\",\"workspaceId\":\"RAILWAY_WORKSPACE_ID\"} so projects are created in the right workspace. Connect with: hv_connections provider=\"railway\" action=\"connect\".",
           "policy": "hard"
         }
       ],
@@ -196,20 +286,12 @@
           "requiredPermissions": [
             "Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace."
           ],
-          "credentialExample": "hv_connections project=\"companion-railway\" provider=\"railway\" credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\"",
+          "credentialExample": "hv_connections project=\"companion-railway\" provider=\"railway\" action=\"connect\"",
           "notes": [
+            "action=\"connect\" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app's .env. A token already kept in a private file still works: credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\".",
             "Create the token at https://railway.com/account/tokens and select \"No workspace\" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.",
             "Do NOT use a Project token (from a project's settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs.",
-            "If multiple workspaces are visible, include workspaceId: credentialsMap={\"apiToken\":\"HYPERVIBE_RAILWAY_TOKEN\",\"workspaceId\":\"RAILWAY_WORKSPACE_ID\"} so projects are created in the right workspace."
-          ],
-          "localEnvInputs": [
-            {
-              "envKey": "HYPERVIBE_RAILWAY_TOKEN",
-              "credentialKeys": [
-                "apiToken"
-              ],
-              "comment": "Manage deployments through the selected Railway workspace connection."
-            }
+            "If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"HYPERVIBE_RAILWAY_TOKEN\",\"workspaceId\":\"RAILWAY_WORKSPACE_ID\"} so projects are created in the right workspace."
           ]
         }
       ],
@@ -223,7 +305,10 @@
       "action": "ask_user",
       "message": "Stop before any dependent operation. Show the user the exact clickable setup links and required permissions from connectionSetup, recommend its recommendedSetupUrl, and offer to open that page in their browser. Preserve the complete query string, including the name and description; Hypervibe has prepared the supported known fields. Never replace a pre-filled form link with a dashboard URL or a click-by-click navigation checklist, and do not invent or rewrite query parameters. Explain only the remaining manual fields, review, or consent from the guidance; never put secrets in URLs. Then explain where to save the credential and show the complete credentialExample with /absolute/path replaced by the real local path. Never summarize this as a vague \"Hypervibe credential flow\" or ask the user to paste a token into chat."
     },
-    "hint": "This task needs provider access that is not connected on this Mac (railway). Recommended credential page(s): railway: https://railway.com/account/tokens. Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use the exact connection command shown in connectionSetup: hv_connections project=\"companion-railway\" provider=\"railway\" credentialsRef=\"dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN\". Replace /absolute/path with the real local path. Do not call this an abstract \"Hypervibe credential flow\"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies. After the connection verifies, rerun hv_status or hv_plan. Do not ask to run hv_plan for DNS/domain drift until the required connection is verified.",
+    "hint": "This task needs provider access that is not connected on this Mac (railway). Recommended credential page(s): railway: https://railway.com/account/tokens. Use the exact connection command shown in connectionSetup: hv_connections project=\"companion-railway\" provider=\"railway\" action=\"connect\". Do not call this an abstract \"Hypervibe credential flow\"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies. After the connection verifies, rerun hv_status or hv_plan. Do not ask to run hv_plan for DNS/domain drift until the required connection is verified.",
+    "warnings": [
+      "deploy.strategy is \"unset\": railway apply will create services without a source, so NO CODE WILL BE DEPLOYED. Set deploy: { strategy: \"branch\", trigger: \"ci\" } so hv_plan/hv_apply can manage the GitHub Actions deploy workflow unless infrastructure-only is intended."
+    ],
     "next": [
       "hv_connections"
     ]
@@ -240,7 +325,7 @@
         "maturityReason": "Synthetic planned provider for interface compatibility."
       },
       "build": {
-        "version": "0.1.52"
+        "version": "0.0.0"
       }
     },
     "agentInstruction": {

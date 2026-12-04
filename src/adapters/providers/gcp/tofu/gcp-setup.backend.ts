@@ -1,16 +1,19 @@
+import { GCP_CREATED_PROJECT_LABELS } from '../gcp-project-removal.client.js';
 import { createHash } from 'node:crypto';
 import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { gcpEngineBackend } from './gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from './gcp-project.backend.js';
-import { CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
+import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
   CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, getCloudPrepareProfile } from '../../../../domain/services/cloud-prepare.js';
 
 export {
-  composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getGcpRuntimeIsolation,
+  composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
   hasGcpProjectSetup, readBootstrappedProject, type GcpProjectSetupContribution, type GcpProjectSetupDependencies,
   type GcpProjectSetupParams, type GcpProjectSetupResult,
 } from './project-setup-executor.js';
 
+export { withGcpProjectDisplayName } from './project-display-name.js';
+export { verifiedGcpRuntimeStorageRoles } from './verified-runtime-storage-roles.js';
 export { isolationGrants, type TransferIsolationScope } from './transfer-isolation.js';
 export { readSecretScopeInput, secretScopePolicyProblems, SECRET_ACCESSOR_ROLE } from './secret-scope-setup.js';
 
@@ -54,6 +57,7 @@ export const gcpSetupBackend: InfrastructureEngineBackend = {
   } },
 };
 export interface GcpPreparationInput {
+  budgetAccess?: true;
   gcpProjectId: string;
   region?: string;
   deployServiceAccountEmail: string;
@@ -104,6 +108,11 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
   const runtimeMember = input.runtimeServiceAccountEmail ? `serviceAccount:${input.runtimeServiceAccountEmail}` : undefined;
   const identityDependencies = bootstrap ? ['google_service_account.deploy', 'google_service_account.runtime'] : [];
   const iamDependencies = [...apiDependencies, ...identityDependencies];
+  if (input.budgetAccess) {
+    add('google_project_iam_custom_role', 'environment_budgets', { project, role_id: 'hypervibeEnvironmentBudgets',
+      title: 'Hypervibe environment budget warnings', permissions: BUDGET_PERMISSIONS, depends_on: apiDependencies }, 'Manage project-scoped budget warnings and their recipients');
+    iamDependencies.push('google_project_iam_custom_role.environment_budgets');
+  }
   for (const [member, roles] of [[deployMember, input.grantRoles], [runtimeMember, input.runtimeGrantRoles]] as const) {
     if (!member) continue;
     for (const role of new Set(roles)) add('google_project_iam_member', iamKey(member, role), {
@@ -147,15 +156,17 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
 }
 
 export function buildGcpBootstrapConfiguration(input: {
-  projectId: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string;
+  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string;
 }): EngineConfiguration {
   const prep = defaultGcpPreparationInput(input.projectId, input.deployServiceAccountEmail, input.runtimeServiceAccountEmail);
   prep.enableApis.push('iam.googleapis.com');
   prep.region = input.region;
   const configuration = buildGcpPreparationConfiguration(prep, true);
   configuration.files['bootstrap.tf.json'] = { resource: {
-    google_project: { hypervibe: { project_id: input.projectId, name: 'Hypervibe', billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
-      auto_create_network: true, deletion_policy: 'PREVENT', lifecycle: { prevent_destroy: true } } },
+    google_project: { hypervibe: { project_id: input.projectId, name: input.displayName, billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
+      auto_create_network: true, deletion_policy: 'PREVENT',
+      // Any computer can tell from these that Hypervibe created the project. A project created before they existed is left as it is.
+      labels: GCP_CREATED_PROJECT_LABELS, lifecycle: { prevent_destroy: true, ignore_changes: ['labels'] } } },
     google_service_account: Object.fromEntries([['deploy', input.deployServiceAccountEmail, 'Hypervibe deploy'], ['runtime', input.runtimeServiceAccountEmail, 'Hypervibe runtime']].map(([name, email, displayName]) => [name!, {
       project: input.projectId, account_id: email!.split('@')[0], display_name: displayName,
       lifecycle: { prevent_destroy: true }, depends_on: ['google_project_service.iam_googleapis_com'],

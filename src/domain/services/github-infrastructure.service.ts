@@ -1,8 +1,11 @@
+import { repositoryEnvironment, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import type { GitHubPullRequestSummary, PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { publishManagedWorkflow } from './managed-workflow-publication.js';
+import { hasCustomCodeQL, publiclyVisible, scanningAvailable } from './github-scanning-availability.js';
 import { reviewGitHubFile } from './github-file-review.js';
 import { PINNED_ACTIONS } from './pinned-actions.js';
 import { createHash } from 'crypto';
+import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from 'yaml';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -26,7 +29,6 @@ import { effectiveGitHubCheckRuntimeVersion } from '../spec/project-runtime.js';
 import { compileEnvironmentTaskWorkflow } from './environment-task-workflow.service.js';
 import {
   githubActionsCanonicalEnvironment,
-  resolveGitHubActionsSelection,
 } from '../spec/devops-selection.js';
 import { compileDatabaseRestoreDrillFiles } from './database-restore-drill.service.js';
 import { compileManagedBackupFiles } from './managed-backup-workflows.service.js';
@@ -50,6 +52,8 @@ export const GITHUB_INFRASTRUCTURE_MANIFEST = '.github/hypervibe/manifest.json';
 export const GITHUB_PULL_REQUEST_TEMPLATE = '.github/pull_request_template.md';
 export const OPENAI_ACTIONS_SECRET = 'OPENAI_API_KEY';
 export const GITHUB_INFRASTRUCTURE_ACTION_ID = 'repo:github-infrastructure-pr';
+const PATCH_WORKFLOW = '.github/workflows/hypervibe-dependabot-patches.yml';
+const DEPENDABOT_FILE = '.github/dependabot.yml';
 export const GITHUB_SECURITY_SETTINGS_ACTION_ID = 'repo:github-security-settings';
 export const GITHUB_CODE_SCANNING_ACTION_ID = 'repo:github-code-scanning';
 export const GITHUB_ACTIONS_PR_PERMISSION_ACTION_ID = 'repo:github-actions-pr-permission';
@@ -1133,6 +1137,9 @@ function dependabotContent(github: GitHubSpec): string | null {
       '    schedule:',
       `      interval: ${yamlString(update.interval)}`
     );
+    if (github.dependencies.majorVersionUpdates === false) {
+      lines.push('    ignore:', '      - dependency-name: "*"', '        update-types: ["version-update:semver-major"]');
+    }
     if (update.targetBranch) lines.push(`    target-branch: ${yamlString(update.targetBranch)}`);
   }
   return lines.join('\n');
@@ -1176,7 +1183,8 @@ export function unresolvedGitHubCheckRuntimeIssues(
 export function compileManagedGitHubFiles(
   github: GitHubSpec,
   projectRuntime?: ProjectRuntimeSpec,
-  databaseRestoreDrillFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = []
+  databaseRestoreDrillFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
+  repository = github.repository
 ): ManagedGitHubFile[] {
   const runtimeIssues = unresolvedGitHubCheckRuntimeIssues(github, projectRuntime);
   if (runtimeIssues.length > 0) {
@@ -1230,7 +1238,7 @@ export function compileManagedGitHubFiles(
   const dependabot = dependabotContent(github);
   if (dependabot) {
     files.push(managedFile(
-      '.github/dependabot.yml',
+      DEPENDABOT_FILE,
       dependabot,
       {
         title: 'Dependency updates',
@@ -1238,6 +1246,22 @@ export function compileManagedGitHubFiles(
         details: ['Uses the package types, folders, and schedule declared in the Hypervibe project setup.'],
       }
     ));
+  }
+  if (github.dependencies.autoMergePatches) {
+    files.push(managedFile(PATCH_WORKFLOW,
+      readFileSync(new URL('../../../templates/managed-ci/dependabot-patches.yml', import.meta.url), 'utf8'), {
+        title: 'Dependabot patch merges', summary: 'Checks open Dependabot patches daily using GitHub Actions.',
+        details: ['Merges signed patch updates on the default branch after its required checks and review rules pass.'],
+      }));
+  }
+  if (github.backlogReview) {
+    if (!repository || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) throw new Error('The backlog review requires a GitHub repository.');
+    const review = { title: 'Daily backlog maintenance', summary: 'Closes completed and obsolete work and raises priority on aging, relevant issues.',
+      details: ['Runs on the default branch, records evidence on each changed item, and uses GitHub Actions runner time.'] };
+    const workflow = readFileSync(new URL('../../../templates/hyperteam/backlog.yml', import.meta.url), 'utf8').replace('{{REPOSITORY}}', repository);
+    files.push(managedFile('.github/workflows/hyperteam-backlog.yml', workflow, review));
+    files.push(managedFile('.github/hyperteam/backlog-review.mjs',
+      readFileSync(new URL('../../../templates/hyperteam/backlog-review.mjs', import.meta.url), 'utf8'), review));
   }
   for (const file of databaseRestoreDrillFiles) {
     files.push(managedFile(file.path, file.content, file.review));
@@ -1273,23 +1297,17 @@ function repoParts(repository: string): { owner: string; repo: string } | null {
 }
 
 export function resolveGitHubInfrastructureRepository(project: Project, spec: ProjectSpec): string | undefined {
-  const selection = resolveGitHubActionsSelection(spec);
-  const selectedScope = selection?.code.scope;
-  const selectedRepository = selectedScope
-    ? parseGitHubRepoFromRemote(selectedScope)
-      ?? (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(selectedScope) ? selectedScope : undefined)
-    : undefined;
-  return spec.github?.repository
-    ?? selectedRepository
-    ?? parseGitHubRepoFromRemote(spec.gitRemoteUrl ?? project.gitRemoteUrl)
-    ?? undefined;
+  if (spec.devops?.code.provider === 'github') {
+    const scope = spec.devops.code.scope;
+    return parseGitHubRepoFromRemote(scope)
+      ?? (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(scope) ? scope : undefined);
+  }
+  return spec.github?.repository ?? parseGitHubRepoFromRemote(spec.gitRemoteUrl ?? project.gitRemoteUrl) ?? undefined;
 }
 
 export function githubCanonicalEnvironment(spec: ProjectSpec): string | undefined {
   if (!spec.github || spec.github.enabled === false) return undefined;
-  if (spec.github.canonicalEnvironment) return spec.github.canonicalEnvironment;
-  if (spec.environments.production) return 'production';
-  return Object.keys(spec.environments).sort()[0] ?? 'repository';
+  return repositoryEnvironment(spec);
 }
 
 export function shouldPlanGitHubInfrastructure(spec: ProjectSpec, environmentName: string): boolean {
@@ -1370,7 +1388,7 @@ function infrastructureAction(params: {
     verified: params.verified,
     reason: params.type === 'noop'
       ? 'GitHub-managed repository files are in sync'
-      : `GitHub infrastructure needs a reviewable repository change (${params.drift.join(', ') || 'state unavailable'})`,
+      : `Open or update a pull request in ${params.repository} to review the managed repository files${params.drift.length ? ` (${params.drift.join(', ')})` : ''}.`,
     ...(params.drift.length > 0
       ? { diff: params.fileDiff ?? params.drift.map((path) => ({ field: `file:${path}`, from: params.verified ? 'Observed' : 'unknown', to: 'Review the declared repository change' })) }
       : {}),
@@ -1397,7 +1415,7 @@ export function isGitHubInfrastructureAction(action: PlanAction): boolean {
 }
 
 export function isGitHubNativeSettingAction(action: PlanAction): boolean {
-  return ['githubSecuritySettings', 'githubCodeScanning', 'githubActionsPullRequestPermission', 'githubCollaborationSettings']
+  return ['githubBranchCleanup', 'githubSecuritySettings', 'githubCodeScanning', 'githubActionsPullRequestPermission', 'githubCollaborationSettings']
     .includes(String(action.metadata?.operation ?? ''));
 }
 
@@ -1774,6 +1792,8 @@ export async function planGitHubInfrastructure(params: {
   spec: ProjectSpec;
   environmentName: string;
   suppliedSecretValues?: Record<string, string>;
+  /** Isolated repository file and settings reviews leave delegated secret operations to their own plan. */
+  includeDelegatedSecrets?: boolean;
   /** Explicit backup lifecycle only; ordinary repository changes preserve backup programs. */
   backupEnvironment?: string;
 }): Promise<{
@@ -1783,9 +1803,13 @@ export async function planGitHubInfrastructure(params: {
   inputRequired: DelegatedSecretInputRequirement[];
 }> {
   const plansInfrastructure = shouldPlanGitHubInfrastructure(params.spec, params.environmentName);
-  const plansDelegatedSecrets = shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
+  const plansDelegatedSecrets = params.includeDelegatedSecrets !== false && shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
   if (!plansInfrastructure && !plansDelegatedSecrets && !params.backupEnvironment) {
     return { actions: [], warnings: [], blocked: [], inputRequired: [] };
+  }
+  if (!params.backupEnvironment) {
+    const issue = repositoryOwnershipIssue(params.spec, new EnvironmentRepository().findByProjectId(params.project.id), params.environmentName);
+    if (issue) return { actions: [], warnings: [issue], blocked: [], inputRequired: [] };
   }
   const repository = resolveGitHubInfrastructureRepository(params.project, params.spec);
   if (!repository) {
@@ -1801,48 +1825,27 @@ export async function planGitHubInfrastructure(params: {
 
   if (params.backupEnvironment) return planBackupRepositoryPublication({ ...params, repository, ...parts });
 
-  if (!plansInfrastructure) {
-    const environment = new EnvironmentRepository().findByProjectAndName(
-      params.project.id,
-      params.environmentName
-    );
-    if (githubDelegatedSecretActionIds(params.spec, params.environmentName, environment).length === 0) {
-      return { actions: [], warnings: [], blocked: [], inputRequired: [] };
-    }
-    const adapterResult = getGitHubAdapter(repository);
-    const unavailableError = 'error' in adapterResult ? adapterResult.error : undefined;
-    const observationAdapter: GitHubSecretObservationAdapter = 'error' in adapterResult
-      ? {
-          listRepositorySecrets: async () => { throw new Error(adapterResult.error); },
-          listEnvironmentSecrets: async () => { throw new Error(adapterResult.error); },
-        }
-      : adapterResult.adapter;
-    const delegatedSecrets = await planGitHubDelegatedSecrets({
-      adapter: observationAdapter,
-      owner: parts.owner,
-      repo: parts.repo,
-      spec: params.spec,
-      environmentName: params.environmentName,
-      environment,
-      suppliedValues: params.suppliedSecretValues ?? {},
-    });
-    return {
-      actions: unavailableError
-        ? delegatedSecrets.actions.map((action) => action.type === 'noop'
-          ? action
-          : {
-              ...action,
-              metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
-            })
-        : delegatedSecrets.actions,
-      warnings: [
-        ...delegatedSecrets.warnings,
-        ...(unavailableError ? [`Cannot observe GitHub Actions secret destinations for ${repository}: ${unavailableError}`] : []),
-      ],
-      blocked: [],
-      inputRequired: delegatedSecrets.inputRequired,
-    };
+  const environment = new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName);
+  if (!plansInfrastructure && !githubDelegatedSecretActionIds(params.spec, params.environmentName, environment).length) {
+    return { actions: [], warnings: [], blocked: [], inputRequired: [] };
   }
+  const adapterResult = getGitHubAdapter(repository);
+  const observationAdapter: GitHubSecretObservationAdapter = 'error' in adapterResult
+    ? {
+        listRepositorySecrets: async () => { throw new Error(adapterResult.error); },
+        listEnvironmentSecrets: async () => { throw new Error(adapterResult.error); },
+      }
+    : adapterResult.adapter;
+  const delegatedSecrets = params.includeDelegatedSecrets !== false ? await planGitHubDelegatedSecrets({
+    adapter: observationAdapter, ...parts, spec: params.spec, environmentName: params.environmentName, environment,
+    suppliedValues: params.suppliedSecretValues ?? {},
+  }) : { actions: [], warnings: [], inputRequired: [] };
+  if ('error' in adapterResult) {
+    delegatedSecrets.actions = delegatedSecrets.actions.map(action => action.type === 'noop' ? action : {
+      ...action, metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
+    });
+  }
+  if (!plansInfrastructure) return { ...delegatedSecrets, blocked: [] };
 
   const githubSpec = params.spec.github!;
 
@@ -1864,8 +1867,7 @@ export async function planGitHubInfrastructure(params: {
     };
   }
   const restoreDrills = compileDatabaseRestoreDrillFiles({ project: params.project, spec: params.spec });
-  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, restoreDrills.files);
-  const adapterResult = getGitHubAdapter(repository);
+  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, restoreDrills.files, repository);
   if ('error' in adapterResult) {
     return {
       actions: [infrastructureAction({
@@ -1875,14 +1877,15 @@ export async function planGitHubInfrastructure(params: {
         verified: false,
         drift: [],
         blockedReason: 'github_observation_unavailable',
-      })],
+      }), ...delegatedSecrets.actions],
       warnings: [
+        ...delegatedSecrets.warnings,
         ...artifactContractIssues,
         ...restoreDrills.issues.map((issue) => issue.message),
         `Cannot observe GitHub infrastructure for ${repository}: ${adapterResult.error}`,
       ],
       blocked: [],
-      inputRequired: [],
+      inputRequired: delegatedSecrets.inputRequired,
     };
   }
 
@@ -1902,6 +1905,7 @@ export async function planGitHubInfrastructure(params: {
   const preservedManifestPaths: string[] = [];
   const ownedPaths = new Set<string>();
   let manifestRead: string | null | undefined;
+  const reviewedFileHashes: Record<string, string | null> = {};
   let backupPreservationBlockedReason: string | undefined;
   {
     try {
@@ -1915,16 +1919,27 @@ export async function planGitHubInfrastructure(params: {
           preservedManifestPaths.push(filePath);
         }
       }
+      if (githubSpec.dependencies.majorVersionUpdates !== undefined
+        && files.some(file => file.path === DEPENDABOT_FILE) && !ownedPaths.has(DEPENDABOT_FILE)) {
+        const existing = await adapterResult.adapter.getFileContent(parts.owner, parts.repo, DEPENDABOT_FILE);
+        const alternatePath = '.github/dependabot.yaml';
+        const alternate = await adapterResult.adapter.getFileContent(parts.owner, parts.repo, alternatePath);
+        if (existing !== null || alternate !== null) {
+          files = files.filter(file => file.path !== DEPENDABOT_FILE);
+          warnings.push('Keeping the repository’s existing Dependabot configuration and update schedule.');
+        } else {
+          reviewedFileHashes[alternatePath] = null;
+        }
+      }
     } catch {
       verified = false;
       backupPreservationBlockedReason = 'github_backup_preservation_observation_unknown';
       warnings.push('The managed repository manifest could not be observed safely; repository changes are deferred to preserve existing ownership.');
     }
     files = files.map(file => file.path === GITHUB_INFRASTRUCTURE_MANIFEST
-      ? managedManifestFile(file.content, [...parseManifest(file.content), ...preservedManifestPaths]) : file);
+      ? managedManifestFile(file.content, [...files.map(item => item.path), ...preservedManifestPaths]) : file);
   }
   const fileDiff: NonNullable<PlanAction['diff']> = [];
-  const reviewedFileHashes: Record<string, string | null> = {};
   const desiredPaths = new Set(files.map(file => file.path));
   const retired = [...ownedPaths].filter(path => !desiredPaths.has(path) && !deferredBackupPaths.has(path));
   let unownedFile = false;
@@ -1971,29 +1986,22 @@ export async function planGitHubInfrastructure(params: {
     : restoreDrillBlockedReason ?? backupPreservationBlockedReason ?? taskPrerequisites.blockedReason ?? (unownedFile ? 'github_repository_file_ownership_unknown' : undefined);
   const restoreDrillPaths = new Set(restoreDrills.files.map((file) => file.path));
   const taskWorkflowDrift = drift.some((path) => taskPrerequisites.paths.has(path));
+  const backlogWorkflowDrift = Boolean(githubSpec.backlogReview) && drift.some(path =>
+    path === '.github/workflows/hyperteam-backlog.yml' || path === '.github/hyperteam/backlog-review.mjs');
+  const patchWorkflowDrift = drift.includes(PATCH_WORKFLOW) && files.some(file => file.path === PATCH_WORKFLOW);
   const publicationAction = infrastructureAction({
     repository,
     files,
     type: drift.length > 0 || Boolean(infrastructureBlockedReason) ? 'update' : 'noop',
     verified,
     drift, fileDiff, reviewedFileHashes,
-    billable: !infrastructureBlockedReason && (taskWorkflowDrift || drift.some((path) => restoreDrillPaths.has(path))),
-    requiresConfirm: !infrastructureBlockedReason && taskWorkflowDrift,
+    billable: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift || taskWorkflowDrift || drift.some((path) => restoreDrillPaths.has(path))),
+    requiresConfirm: !infrastructureBlockedReason && (backlogWorkflowDrift || taskWorkflowDrift || patchWorkflowDrift),
     preservedManagedPaths: [...deferredBackupPaths].sort(),
     ...(infrastructureBlockedReason ? { blockedReason: infrastructureBlockedReason } : {}),
   });
   const actions: PlanAction[] = [publicationAction];
   const blocked: GitHubInfrastructureConnectionBlock[] = [];
-  const environment = new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName);
-  const delegatedSecrets = await planGitHubDelegatedSecrets({
-    adapter: adapterResult.adapter,
-    owner: parts.owner,
-    repo: parts.repo,
-    spec: params.spec,
-    environmentName: params.environmentName,
-    environment,
-    suppliedValues: params.suppliedSecretValues ?? {},
-  });
   // Secret writes and retirement must follow the reviewed files even when a
   // full plan moves confirmation-gated publication behind ordinary actions.
   // Accepted secrets remain noops; secret-only setups have no publication.
@@ -2028,6 +2036,16 @@ export async function planGitHubInfrastructure(params: {
       warnings.push(`Cannot observe GitHub repository security state: ${error instanceof Error ? error.message : String(error)}`);
     }
 
+    if (githubSpec.collaboration.pullRequests.deleteBranchOnMerge) {
+      const cleanup = repositoryState?.delete_branch_on_merge;
+      actions.push({
+        id: 'repo:github-branch-cleanup', type: cleanup === true ? 'noop' : 'update',
+        resource: { kind: 'repo', name: repository, provider: 'github' }, verified: typeof cleanup === 'boolean',
+        reason: cleanup ? 'GitHub deletes merged pull request branches' : 'Automatically delete merged pull request branches',
+        metadata: { operation: 'githubBranchCleanup', repository,
+          ...(typeof cleanup !== 'boolean' ? { blockedReason: 'github_branch_cleanup_unknown' } : {}) },
+      });
+    }
     const wantsAlerts = githubSpec.dependencies.alerts;
     let alertsEnabled = false;
     if (wantsAlerts) {
@@ -2039,18 +2057,33 @@ export async function planGitHubInfrastructure(params: {
       }
     }
     const security = repositoryState?.security_and_analysis;
+    const secretAvailable = scanningAvailable(repositoryState, 'secret');
+    const wantsSecretScanning = githubSpec.security.secretScanning === true
+      || githubSpec.security.secretScanning === 'whenAvailable' && secretAvailable;
+    const wantsPushProtection = githubSpec.security.pushProtection === true
+      || githubSpec.security.pushProtection === 'whenAvailable' && secretAvailable;
+    if (!secretAvailable && (githubSpec.security.secretScanning === 'whenAvailable' || githubSpec.security.pushProtection === 'whenAvailable')) {
+      warnings.push('Default secret scanning and push protection require a public repository or an already-enabled private security product.');
+    }
+    let updatesEnabled = security?.dependabot_security_updates?.status === 'enabled';
+    if (githubSpec.dependencies.securityUpdates && !security?.dependabot_security_updates) {
+      try { updatesEnabled = await adapterResult.adapter.getSecurityUpdatesEnabled(parts.owner, parts.repo); }
+      catch (error) {
+        verified = false;
+        warnings.push(`Cannot observe Dependabot security updates: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     const settingsDrift = {
       alerts: wantsAlerts && !alertsEnabled,
-      securityUpdates: githubSpec.dependencies.securityUpdates
-        && security?.dependabot_security_updates?.status !== 'enabled',
-      secretScanning: githubSpec.security.secretScanning
+      securityUpdates: githubSpec.dependencies.securityUpdates && !updatesEnabled,
+      secretScanning: wantsSecretScanning
         && security?.secret_scanning?.status !== 'enabled',
-      pushProtection: githubSpec.security.pushProtection
+      pushProtection: wantsPushProtection
         && security?.secret_scanning_push_protection?.status !== 'enabled',
     };
     const requestedSettingNames = Object.entries(settingsDrift).filter(([, value]) => value).map(([name]) => name);
     if (wantsAlerts || githubSpec.dependencies.securityUpdates
-      || githubSpec.security.secretScanning || githubSpec.security.pushProtection) {
+      || wantsSecretScanning || wantsPushProtection) {
       actions.push({
         id: GITHUB_SECURITY_SETTINGS_ACTION_ID,
         type: requestedSettingNames.length > 0 ? 'update' : 'noop',
@@ -2059,35 +2092,50 @@ export async function planGitHubInfrastructure(params: {
         reason: requestedSettingNames.length > 0
           ? `GitHub security settings need enabling (${requestedSettingNames.join(', ')})`
           : 'Requested GitHub security settings are enabled',
+        ...((settingsDrift.secretScanning || settingsDrift.pushProtection) && !secretAvailable ? { billable: true, requiresConfirm: true } : {}),
         metadata: {
           operation: 'githubSecuritySettings', repository,
-          alerts: githubSpec.dependencies.alerts,
-          securityUpdates: githubSpec.dependencies.securityUpdates,
-          secretScanning: githubSpec.security.secretScanning,
-          pushProtection: githubSpec.security.pushProtection,
+          ...settingsDrift,
+          ...((settingsDrift.secretScanning && githubSpec.security.secretScanning === 'whenAvailable')
+            || (settingsDrift.pushProtection && githubSpec.security.pushProtection === 'whenAvailable')
+            ? { requireSecretEntitlement: true } : {}),
         },
       });
     }
 
-    if (githubSpec.security.codeScanning) {
-      let codeScanningConfigured = false;
+    const automaticCodeScanning = githubSpec.security.codeScanning === 'whenAvailable';
+    if (githubSpec.security.codeScanning === true || automaticCodeScanning && scanningAvailable(repositoryState, 'code')) {
+      let configured = false;
+      let skipReason: string | undefined;
       try {
-        codeScanningConfigured = (await adapterResult.adapter.getCodeScanningDefaultSetup(parts.owner, parts.repo))?.state === 'configured';
+        const setup = await adapterResult.adapter.getCodeScanningDefaultSetup(parts.owner, parts.repo);
+        configured = setup?.state === 'configured';
+        if (automaticCodeScanning && !configured) {
+          if (setup?.state !== 'not-configured') skipReason = 'GitHub did not report default code scanning as available.';
+          else if (await hasCustomCodeQL(adapterResult.adapter, parts.owner, parts.repo)) {
+            skipReason = 'Keeping existing code scanning analyses or reusable workflows that can supply them.';
+          }
+        }
       } catch (error) {
-        verified = false;
-        warnings.push(`Cannot observe code scanning default setup: ${error instanceof Error ? error.message : String(error)}`);
+        const message = `Cannot observe code scanning default setup: ${error instanceof Error ? error.message : String(error)}`;
+        if (automaticCodeScanning) skipReason = message;
+        else { verified = false; warnings.push(message); }
       }
-      actions.push({
+      if (skipReason) warnings.push(skipReason);
+      else actions.push({
         id: GITHUB_CODE_SCANNING_ACTION_ID,
-        type: codeScanningConfigured ? 'noop' : 'update',
+        type: configured ? 'noop' : 'update',
         resource: { kind: 'repo', name: repository, provider: 'github' },
         verified,
-        reason: codeScanningConfigured ? 'GitHub code scanning default setup is configured' : 'GitHub code scanning default setup must be enabled',
-        ...(repositoryState?.private !== false && !codeScanningConfigured
-          ? { billable: true, requiresConfirm: true }
-          : {}),
-        metadata: { operation: 'githubCodeScanning', repository, privateRepository: repositoryState?.private ?? null },
+        reason: configured ? 'GitHub code scanning default setup is configured' : 'Enable GitHub code scanning default setup',
+        ...(!publiclyVisible(repositoryState) && !configured ? { billable: true, requiresConfirm: true } : {}),
+        metadata: { operation: 'githubCodeScanning', repository, privateRepository: repositoryState ? !publiclyVisible(repositoryState) : null,
+          ...(automaticCodeScanning ? { whenAvailable: true } : {
+            enableAdvancedSecurity: !publiclyVisible(repositoryState) && !scanningAvailable(repositoryState, 'code'),
+          }) },
       });
+    } else if (automaticCodeScanning) {
+      warnings.push('Default code scanning requires a public repository or an already-enabled private code security product.');
     }
 
     const hasAutofix = Object.values(githubSpec.actions)
@@ -3060,6 +3108,10 @@ export async function applyGitHubDelegatedSecret(params: {
 export async function applyGitHubNativeSetting(params: {
   action: PlanAction;
 }): Promise<{ success: boolean; status?: 'blocked'; message: string; error?: string; data?: Record<string, unknown> }> {
+  if (params.action.type === 'noop') return { success: true, message: 'GitHub settings are already in sync' };
+  if (params.action.verified !== true || params.action.metadata?.blockedReason) {
+    return { success: false, status: 'blocked', message: 'GitHub settings were not fully observed. Plan again before changing them.' };
+  }
   const repository = typeof params.action.metadata?.repository === 'string' ? params.action.metadata.repository : undefined;
   if (!repository) return { success: false, message: 'GitHub settings plan action is invalid', error: 'Repository is missing.' };
   const parts = repoParts(repository);
@@ -3069,25 +3121,63 @@ export async function applyGitHubNativeSetting(params: {
   const adapter = adapterResult.adapter;
   const operation = String(params.action.metadata?.operation ?? '');
   try {
+    if (operation === 'githubBranchCleanup') {
+      const current = await adapter.getRepository(parts.owner, parts.repo);
+      if (current.delete_branch_on_merge === false) await adapter.enableMergedBranchCleanup(parts.owner, parts.repo);
+      if (current.delete_branch_on_merge !== true && (current.delete_branch_on_merge !== false ||
+        (await adapter.getRepository(parts.owner, parts.repo)).delete_branch_on_merge !== true)) {
+        return { success: false, status: 'blocked', message: 'GitHub did not verify merged branch cleanup. Check repository access and plan again.' };
+      }
+      return { success: true, message: 'GitHub deletes merged pull request branches', data: { repository } };
+    }
     if (operation === 'githubSecuritySettings') {
-      if (params.action.metadata?.alerts === true) await adapter.enableVulnerabilityAlerts(parts.owner, parts.repo);
-      if (params.action.metadata?.securityUpdates === true
-        || params.action.metadata?.secretScanning === true
-        || params.action.metadata?.pushProtection === true) {
-        await adapter.updateRepositorySecurity(parts.owner, parts.repo, {
-          dependabotSecurityUpdates: params.action.metadata?.securityUpdates === true,
-          secretScanning: params.action.metadata?.secretScanning === true,
-          pushProtection: params.action.metadata?.pushProtection === true,
-        });
+      const metadata = params.action.metadata!;
+      const updates = metadata.securityUpdates === true;
+      const alerts = metadata.alerts === true;
+      const secret = metadata.secretScanning === true;
+      const push = metadata.pushProtection === true;
+      if (secret || push) {
+        const current = await adapter.getRepository(parts.owner, parts.repo);
+        if (!scanningAvailable(current, 'secret') && (metadata.requireSecretEntitlement ||
+          params.action.billable !== true || params.action.requiresConfirm !== true)) {
+          return { success: false, status: 'blocked', message: 'GitHub secret scanning eligibility changed. Plan again before enabling it.' };
+        }
+      }
+      if (alerts) await adapter.enableVulnerabilityAlerts(parts.owner, parts.repo);
+      if (updates) await adapter.enableSecurityUpdates(parts.owner, parts.repo);
+      if (secret || push) await adapter.updateRepositorySecurity(parts.owner, parts.repo, { secretScanning: secret, pushProtection: push });
+      const security = secret || push ? (await adapter.getRepository(parts.owner, parts.repo)).security_and_analysis : null;
+      if ((alerts && !await adapter.getVulnerabilityAlertsEnabled(parts.owner, parts.repo))
+        || (updates && !await adapter.getSecurityUpdatesEnabled(parts.owner, parts.repo))
+        || (secret && security?.secret_scanning?.status !== 'enabled')
+        || (push && security?.secret_scanning_push_protection?.status !== 'enabled')) {
+        return { success: false, status: 'blocked', message: 'GitHub has not verified all requested security settings. Plan again to check their status.' };
       }
       return { success: true, message: 'Enabled requested GitHub security settings', data: { repository } };
     }
     if (operation === 'githubCodeScanning') {
-      if (params.action.metadata?.privateRepository !== false) {
-        await adapter.updateRepositorySecurity(parts.owner, parts.repo, { advancedSecurity: true });
+      if (params.action.metadata?.whenAvailable === true) {
+        const current = await adapter.getRepository(parts.owner, parts.repo);
+        const setup = await adapter.getCodeScanningDefaultSetup(parts.owner, parts.repo);
+        if (setup?.state === 'configured') return { success: true, message: 'GitHub code scanning is already configured', data: { repository } };
+        if (!scanningAvailable(current, 'code') || !publiclyVisible(current) !== params.action.metadata.privateRepository
+          || setup?.state !== 'not-configured' || await hasCustomCodeQL(adapter, parts.owner, parts.repo)) {
+          return { success: false, status: 'blocked', message: 'GitHub code scanning eligibility or existing setup changed. Plan again.' };
+        }
+      } else {
+        const current = await adapter.getRepository(parts.owner, parts.repo);
+        if (!publiclyVisible(current) && !scanningAvailable(current, 'code')) {
+          if (params.action.metadata?.enableAdvancedSecurity === false || params.action.billable !== true || params.action.requiresConfirm !== true) {
+            return { success: false, status: 'blocked', message: 'Enabling private code scanning now needs a paid product. Plan again to review it.' };
+          }
+          await adapter.updateRepositorySecurity(parts.owner, parts.repo, { advancedSecurity: true });
+        }
       }
       await adapter.enableCodeScanningDefaultSetup(parts.owner, parts.repo);
-      return { success: true, message: 'Enabled GitHub code scanning default setup', data: { repository } };
+      if ((await adapter.getCodeScanningDefaultSetup(parts.owner, parts.repo))?.state !== 'configured') {
+        return { success: false, status: 'blocked', message: 'GitHub accepted the code scanning setup request. Plan again after setup finishes to verify activation.' };
+      }
+      return { success: true, message: 'GitHub code scanning default setup is configured', data: { repository } };
     }
     if (operation === 'githubActionsPullRequestPermission') {
       await adapter.allowActionsPullRequests(parts.owner, parts.repo);

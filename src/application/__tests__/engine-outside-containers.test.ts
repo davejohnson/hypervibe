@@ -1,3 +1,4 @@
+import { hashEnvValue } from '../../domain/ports/observe.port.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,9 @@ import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.j
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { CLOUD_PREPARE_PROFILES, QUEUE_PREPARE_ADDON } from '../../domain/services/cloud-prepare.js';
+import * as cloudPreparation from '../../domain/services/cloud-prepare.execute.js';
+import { launchEnvironment } from '../launch.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
@@ -68,6 +72,83 @@ function fixture() {
   vi.stubGlobal('fetch', fetch);
   return { ctx, project, environment, spec, configurations, enginePlan, fetch, setState: (value: typeof state) => { state = value; } };
 }
+
+it('guides a queue owner to missing project setup without asking for queue access again', async () => {
+  const { ctx, project, spec, enginePlan } = fixture();
+  spec.environments.staging!.queues = { mail: {} };
+  const profile = CLOUD_PREPARE_PROFILES.cloudrun;
+  const record = { version: profile.version, preparedAt: '2026-01-01', gcpProjectId: 'demo-project',
+    requiredApis: [...QUEUE_PREPARE_ADDON.requiredApis], requiredRoles: [...QUEUE_PREPARE_ADDON.requiredRoles] };
+  const save = (base: boolean) => ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: {
+    ...record, ...(base && { requiredApis: [...profile.requiredApis, ...record.requiredApis],
+      requiredRoles: [...profile.requiredRoles, ...record.requiredRoles], artifactRepositoryRegions: ['us-central1'] }),
+  } } }));
+  const params = { project, spec, specRevision: 1, environmentName: 'staging' };
+  const prepare = vi.spyOn(cloudPreparation, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview' });
+  for (const priorQueueGrant of [false, true]) {
+    if (priorQueueGrant) save(false);
+    const plan = await planInfrastructureEngine(ctx, params);
+    expect(plan).toMatchObject({ blocked: [expect.stringMatching(/project setup.*hv_launch/i)] });
+    expect(JSON.stringify(plan)).not.toContain('queueAccess=');
+    expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'gcp-region' });
+    expect(prepare.mock.lastCall?.[0]).not.toHaveProperty('queueAccess');
+  }
+  save(true);
+  expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'ready' });
+  await planInfrastructureEngine(ctx, params);
+  expect(enginePlan).toHaveBeenCalled();
+  ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: {
+    ...record, requiredApis: profile.requiredApis, requiredRoles: profile.requiredRoles, artifactRepositoryRegions: ['us-central1'],
+  } } }));
+  expect(await planInfrastructureEngine(ctx, params)).toMatchObject({ blocked: [expect.stringContaining('queueAccess="lifecycle"')] });
+  expect(await launchEnvironment(ctx, { ...params, stopAfter: 'prepare' })).toMatchObject({ status: 'needs_access', accessId: 'queues' });
+  expect(prepare.mock.lastCall?.[0]).toMatchObject({ queueAccess: 'lifecycle', confirm: false });
+});
+
+it('uses the owned native Google secret version when comparing a private runtime value', async () => {
+  const f = fixture();
+  const secret = 'projects/demo-project/secrets/hv-staging-api-key';
+  const payload = { data: Buffer.from('synthetic-input').toString('base64') };
+  const labels = { 'managed-by': 'hypervibe', 'hv-environment': f.environment.id };
+  let enabled = true;
+  let version = secret + '/versions/7';
+  f.fetch.mockImplementation(async url => {
+    if (url.endsWith(secret)) return Response.json({ name: secret, labels });
+    if (url.endsWith(secret + '/versions/latest')) return Response.json({ name: secret + '/versions/7', state: enabled ? 'ENABLED' : 'DISABLED' });
+    if (url.endsWith(secret + '/versions/7:access')) return Response.json({ name: version, payload });
+    throw new Error('Unexpected request');
+  });
+  const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
+  if ('blocked' in store) throw new Error(store.blocked);
+  expect(store.nativeSecretId!('API_KEY')).toBe(secret);
+  expect(await store.inspectValueHash!('API_KEY')).toBe(hashEnvValue('synthetic-input'));
+  version = 'projects/demo-project/secrets/another-app/versions/7';
+  expect(await store.inspectValueHash!('API_KEY')).toBeUndefined();
+  enabled = false;
+  expect(await store.inspectValueHash!('API_KEY')).toBeUndefined();
+});
+
+it('takes a native backup request through the infrastructure planner and checks the previous owner before any relabel', async () => {
+  const f = fixture();
+  const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql', automatedBackups: true } },
+  } });
+  f.enginePlan.mockImplementation(async ({ configuration, verifyPlannedChanges }) => {
+    const address = 'google_sql_database_instance.db';
+    expect(configuration.resources[address]?.costAttributes).toContain('settings.*.backup_configuration.*.enabled');
+    const sql = (configuration.files['cloudsql.tf.json'] as { resource: { google_sql_database_instance: { db: { name: string; project: string; region: string } } } }).resource.google_sql_database_instance.db;
+    const instance = { name: sql.name, id: sql.name, project: sql.project, region: sql.region, database_version: 'POSTGRES_16', instance_type: 'CLOUD_SQL_INSTANCE',
+      connection_name: `${sql.project}:${sql.region}:${sql.name}` };
+    const labels = { 'managed-by': 'hypervibe', 'hv-environment': f.environment.id.toLowerCase() };
+    const before = { ...instance, settings: [{ user_labels: { ...labels, 'hv-environment': 'someone-else' }, backup_configuration: [{ enabled: false, backup_tier: 'STANDARD' }] }] };
+    const after = { ...instance, settings: [{ user_labels: labels, backup_configuration: [{ enabled: true, backup_tier: 'STANDARD' }] }] };
+    expect(verifyPlannedChanges?.({ resource_changes: [{ address, change: { actions: ['update'], before, after } }] })).toBe(false);
+    return { ok: false, stage: 'plan review', error: 'The saved engine plan does not match the reviewed change.' };
+  });
+  const result = await planInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'staging' });
+  expect(result).toEqual({ blocked: [expect.stringMatching(/could not verify ownership/i)] });
+  expect(f.enginePlan).toHaveBeenCalledOnce();
+});
 
 describe('resources left only in engine state by an apply that was cut off', () => {
   // Live 2026-11-20: the network dropped mid-apply; the engine had created the workloads and a bucket, Hypervibe had

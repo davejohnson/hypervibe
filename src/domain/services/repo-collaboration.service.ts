@@ -1,3 +1,4 @@
+import { collaborationCanonicalEnvironment } from '../spec/repository-environment.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import type { GitHubAdapter, GitHubLabel } from '../../adapters/providers/github/github.adapter.js';
@@ -5,7 +6,7 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import type { Project } from '../entities/project.entity.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import type { CollaborationSpec, ProjectSpec } from '../spec/spec.schema.js';
-import { formatConnectionGuidance } from './connection-guidance.js';
+import { formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import {
   canonicalPullRequestTemplateContent,
   GITHUB_PULL_REQUEST_TEMPLATE,
@@ -153,12 +154,7 @@ export function resolveCollaborationRepository(project: Project, spec: ProjectSp
   return spec.collaboration?.repository ?? parseGitHubRepoFromRemote(project.gitRemoteUrl) ?? undefined;
 }
 
-export function collaborationCanonicalEnvironment(spec: ProjectSpec): string | undefined {
-  if (!spec.collaboration || spec.collaboration.enabled === false) return undefined;
-  if (spec.collaboration.canonicalEnvironment) return spec.collaboration.canonicalEnvironment;
-  if (spec.environments.production) return 'production';
-  return Object.keys(spec.environments).sort()[0];
-}
+export { collaborationCanonicalEnvironment };
 
 export function shouldPlanGitHubCollaboration(spec: ProjectSpec, environmentName: string): boolean {
   return Boolean(spec.collaboration && spec.collaboration.enabled !== false && collaborationCanonicalEnvironment(spec) === environmentName);
@@ -272,7 +268,7 @@ export function isGitHubCollaborationAction(action: PlanAction): boolean {
 
 export function githubCollaborationPermissionProblem(
   verification: { scopes?: string[] },
-  options: { repo?: string } = {}
+  options: { connectionScope: string | null }
 ): { missingScopes: string[]; hint: string } | null {
   if (!verification.scopes?.length) return null;
   const scopes = new Set(verification.scopes);
@@ -280,14 +276,7 @@ export function githubCollaborationPermissionProblem(
   if (missingScopes.length === 0) return null;
   return {
     missingScopes,
-    hint: [
-      `The GitHub apiToken is verified but missing classic PAT scope(s): ${missingScopes.join(', ')}.`,
-      'Repository collaboration setup needs repo access to write issue templates, labels, pull request templates, and branch protection.',
-      formatConnectionGuidance('github', {
-        scope: options.repo,
-        intro: 'Reconnect GitHub with repository collaboration permissions.',
-      }),
-    ].join(' '),
+    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'write issue templates, labels, pull request templates and branch protection', options.connectionScope),
   };
 }
 
@@ -417,7 +406,7 @@ export async function applyGitHubCollaboration(params: {
 }): Promise<{ success: boolean; message: string; error?: string; data?: Record<string, unknown> }> {
   const collaboration = params.spec.collaboration;
   if (!collaboration || !shouldPlanGitHubCollaboration(params.spec, params.environmentName)) {
-    return { success: true, message: 'GitHub collaboration setup is not enabled for this environment' };
+    return { success: false, message: 'This environment does not own the reviewed GitHub collaboration settings. Run hv_plan again.' };
   }
   const repo = resolveCollaborationRepository(params.project, params.spec);
   if (!repo) {
@@ -450,7 +439,7 @@ export async function applyGitHubCollaboration(params: {
       error: verification.error ?? 'GitHub connection verification failed',
     };
   }
-  const permissionProblem = githubCollaborationPermissionProblem(verification, { repo });
+  const permissionProblem = githubCollaborationPermissionProblem(verification, { connectionScope: adapterResult.connectionScope });
   if (permissionProblem) {
     return {
       success: false,

@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { localReviewBuild } from './local-review-build.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { reviewDetail, reviewIndex, reviewPagePolicy } from '../presentation/local-review.js';
@@ -63,7 +64,7 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
     response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-    response.setHeader('Content-Security-Policy', reviewPagePolicy);
+    response.setHeader('Content-Security-Policy', reviewPagePolicy());
     if (request.headers.host !== host) { response.writeHead(421).end(); return; }
     if (foreignRequest(request, origin)) { response.writeHead(403).end(); return; }
 
@@ -72,7 +73,8 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
     const probe = /^\/health\?challenge=([a-f0-9]{32})$/.exec(url);
     if (probe && request.method === 'GET') {
       const proof = createHmac('sha256', capability).update(probe[1]).digest('hex');
-      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ proof }));
+      // The build and process let a different Hypervibe build replace this server instead of showing its pages.
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ proof, build: localReviewBuild(), pid: process.pid }));
       return;
     }
     const route = /^\/v\/([A-Za-z0-9_-]{32,128})(?:\/(?:r\/([A-Za-z0-9_-][\w.-]{0,255})(?:\/(report|approve))?)?)?$/.exec(url);
@@ -84,13 +86,13 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
     const html = (body: string) => response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(body);
     if (!id) { html(reviewIndex(catalog.list(), home)); return; }
     const all = action ? undefined : catalog.list();
-    const item = all ? resolveLocalReview(all, id) : catalog.get(id);
+    let item = all ? resolveLocalReview(all, id) : catalog.get(id);
+    if (all && item?.kind === 'plan') item = catalog.get(item.id);
     if (!item) { response.writeHead(404).end(); return; }
     const path = home + 'r/' + id;
     if (action === 'report') {
       if (!item.report) { response.writeHead(404).end(); return; }
-      // The server regenerates the redacted report. Both the HTTP policy and the
-      // iframe give its hash-pinned diagram script an opaque, read-only origin.
+      // Existing full-report links still open as standalone read-only documents.
       response.setHeader('Content-Security-Policy', `sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'; ${planReportPolicy}`);
       response.setHeader('X-Frame-Options', 'SAMEORIGIN');
       html(renderPlanReportHtml(item.report, { localReview: true }));
@@ -109,6 +111,7 @@ export async function startLocalReviewServer(options: ReviewServerOptions): Prom
       return;
     }
     const related = all?.filter(other => linksTo(item, other)) ?? [];
+    if (item.report) response.setHeader('Content-Security-Policy', reviewPagePolicy(true));
     html(reviewDetail(item, home, path, related, approval && !approval.approvedAt ? csrf(item.id, approval.digest) : undefined));
   }
   const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (request, response) => {

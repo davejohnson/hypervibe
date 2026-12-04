@@ -1,5 +1,7 @@
 import { execFileSync, execSync } from 'child_process';
 import path from 'path';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Detect the git remote URL of the current working directory.
@@ -78,6 +80,31 @@ export function normalizeGitRemoteIdentity(remoteUrl?: string): string | null {
   const host = sshMatch[1].toLowerCase();
   const repoPath = sshMatch[2].replace(/^\/+/, '').replace(/\/+$/, '');
   return host && repoPath ? `${host}/${repoPath}` : null;
+}
+
+/** Exact repository identity for recorded owners and published commits. */
+export function repositoryIdentity(remote?: string | null): string | null {
+  if (!remote) return null;
+  if (/^file:/i.test(remote)) {
+    try {
+      const file = new URL(remote);
+      const local = file.host ? file.href : fileURLToPath(file);
+      return createHash('sha256').update(local).digest('hex');
+    } catch { return null; }
+  }
+  const network = normalizeGitRemoteIdentity(remote);
+  if (network) return network.startsWith('github.com/') ? network.toLowerCase() : network;
+  return path.isAbsolute(remote) ? createHash('sha256').update(remote).digest('hex') : null;
+}
+
+/** Compare a provider's GitHub source slug or remote URL with a desired source. */
+export function normalizeGitSourceRepo(repo?: string): string | undefined {
+  return repo?.trim()
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase() || undefined;
 }
 
 /**

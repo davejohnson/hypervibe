@@ -1,7 +1,14 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
+import type { EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { promisify } from 'util';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
+import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
@@ -54,6 +61,29 @@ export function selectReleaseWorkloads(environmentSpec: EnvironmentSpec, service
   return { selected, ...(web ? { web } : {}), ...(startCommand ? { startCommand } : {}) };
 }
 
+/** A checkout with no retained engine state can only release to existing, committed native targets. */
+export function checkoutRequiresReleaseBindings(source: { sourceDirectory?: string; reviewedCommit?: string }, state: EngineStateIdentity, buildState: EngineStateIdentity): boolean {
+  if (!source.sourceDirectory) return false;
+  const metadata = join(source.sourceDirectory, '.hypervibe');
+  // Production admission already verified the published spec, even if the user switched branches since then.
+  return (Boolean(source.reviewedCommit) || existsSync(join(metadata, 'spec.json')) || existsSync(join(metadata, 'bindings.json')))
+    && ![state, buildState].some(identity => existsSync(engineStatePaths(identity).statePath));
+}
+
+/** An older CI installation also recorded the original owner. Reuse it only for the same manual release target. */
+export function appliedReleaseOwner(project: Project, environment: Environment, prefix: string): { owner?: string } | { blocked: string } {
+  const platform = environment.platformBindings;
+  if (platform.engineCi == null) return {};
+  try {
+    const ci = parseEngineCiBinding(platform.engineCi);
+    if (ci.repository.toLowerCase() === parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase() && ci.environmentName === environment.name
+      && ci.prefix === prefix && ci.provider === platform.provider
+      && (ci.provider === 'aws' ? ci.aws?.accountId === platform.projectId && ci.region === platform.environmentId
+        : ci.azure?.subscriptionId === platform.projectId && ci.azure?.resourceGroup === platform.environmentId)) return { owner: ci.environmentId.toLowerCase() };
+  } catch { /* A partial CI export cannot establish deployment ownership. */ }
+  return { blocked: 'The installed CI binding conflicts with this repository or cloud target. Check the committed bindings before deploying.' };
+}
+
 /** What one cloud supplies to release an already-packaged commit. */
 export interface LocalCommitReleaseTarget {
   /** Name shown to the user, for example "AWS". */
@@ -69,6 +99,8 @@ export interface LocalCommitReleaseTarget {
   createdNoun: string;
   /** Native identity of a service, recorded on its release action. */
   resourceOf(name: string): string;
+  /** The canonical cloud resource ID when the deploy API uses a short native name. */
+  rollbackResourceOf?(name: string): string | undefined;
   build(source: LocalCommitSource): Promise<{ image: string; imagesByService?: Record<string, string>; logsUrl?: string } | { error: string; logsUrl?: string; unknown?: boolean }>;
   /** Records the built image before any workload switches, so new workloads are created from it. */
   recordImage(image: string, source: LocalCommitSource): void;
@@ -82,7 +114,7 @@ export interface LocalCommitReleaseTarget {
  */
 export async function runLocalCommitRelease(params: {
   project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
-}, source: LocalCommitSource, selected: string[], target: LocalCommitReleaseTarget): Promise<
+}, source: LocalCommitSource & { hasDockerfile?: boolean }, selected: string[], target: LocalCommitReleaseTarget): Promise<
   { results: EngineReleaseResult[]; applyRunId: string; source: { kind: 'local-commit'; revision: string; commitSha: string; uncommittedChangesExcluded?: boolean } } | { blocked: string }
 > {
   const environmentSpec = params.spec.environments[params.environmentName]!;
@@ -93,13 +125,13 @@ export async function runLocalCommitRelease(params: {
     ...(target.firstImage ? [] : selected.map((name): PlanAction => ({
       id: `release:${name}`, type: 'update', verified: true, dependsOn: ['build:image'], resource: { kind: 'service', name, provider: target.provider },
       reason: `Release commit ${commit} to ${name}; only the running image changes.`,
-      metadata: { operation: RELEASE_OPERATION, resource: target.resourceOf(name), workloadKind: environmentSpec.services[name]!.workloadKind ?? 'web' },
+      metadata: { operation: RELEASE_OPERATION, resource: target.resourceOf(name), rollbackResource: target.rollbackResourceOf?.(name), workloadKind: environmentSpec.services[name]!.workloadKind ?? 'web' },
     }))),
   ];
   const runRepo = new RunRepository();
   const planRun = runRepo.create({ projectId: params.project.id, environmentId: target.environmentId, type: 'plan', plan: {
     kind: 'hv_plan', scope: RELEASE_PLAN_SCOPE, environmentName: params.environmentName, specRevision: params.specRevision,
-    observedFingerprint: null, actions, unmanaged: [], warnings: [], engine: { planId: `release-${crypto.randomUUID()}`, release: true },
+    observedFingerprint: null, actions, unmanaged: [], warnings: [], engine: { planId: `release-${crypto.randomUUID()}`, release: true, sourceCommit: source.commitSha },
   } as unknown as Record<string, unknown> });
   runRepo.updateStatus(planRun.id, 'succeeded');
 
@@ -124,13 +156,19 @@ export async function runLocalCommitRelease(params: {
             results.push({ service: 'image', status: 'released', imageUri: image, ...(built.logsUrl ? { buildLogsUrl: built.logsUrl } : {}),
               message: `Built the first image. Run hv_plan scope="infrastructure" and hv_apply to create the ${target.createdNoun} from it.` });
           }
-          return { success: true, message: `Built ${image}.`, data: { imageUri: image } };
+          return { success: true, message: `Built ${image}.`, data: { imageUri: image, ...(typeof source.hasDockerfile === 'boolean' ? { hasDockerfile: source.hasDockerfile } : {}) } };
         }
         const result = await target.releaseWorkload({
           name: action.resource.name, kind: String(action.metadata?.workloadKind), resource: String(action.metadata?.resource), image: imagesByService?.[action.resource.name] ?? image!,
         });
         results.push(result);
-        const data = { ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
+        const rollback = result.status === 'released' && result.releaseIdentity && result.health && result.health.status >= 200 && result.health.status < 300
+          && environmentSpec.deploy?.statelessRollback && typeof source.hasDockerfile === 'boolean' && result.url && image && result.imageUri ? {
+            version: 1, service: action.resource.name, provider: target.provider, ...result.releaseIdentity, url: result.url,
+            image: result.imageUri, baseImage: image, hasDockerfile: source.hasDockerfile,
+            commit: source.commitSha, specRevision: params.specRevision,
+          } : undefined;
+        const data = { ...(result.resourceCreatedAt ? { resourceCreatedAt: result.resourceCreatedAt } : {}), ...(rollback ? { rollback } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.taskDefinitionArn ? { taskDefinitionArn: result.taskDefinitionArn } : {}), ...(result.url ? { url: result.url } : {}) };
         if (result.status === 'released') return { success: true, message: result.message, data };
         return { success: false, ...(result.status === 'unknown' ? { status: 'pending' as const } : {}), message: result.message, error: result.message, data };
       } catch (error) {

@@ -40,6 +40,31 @@ replace them with remembered permission tables or dashboard procedures.
 
 ## Work through the engine
 
+For “put this site online,” inspect the repository and its existing routes.
+Record the chosen environment in `primaryEnvironment`, mark it `production: true`,
+and put any requested canonical hostname on that environment. Use the public
+service URL when the user has no custom domain. For a preview, record
+`production: false` and choose its resources independently. Labels are free
+text. Never use words in a label to infer purpose. Preserve existing resources,
+hosts and release settings. Referring to an environment as live does not grant
+permission to transfer an existing domain or create billable resources.
+
+Choose the settings on the user's behalf. For example, an interactive site
+may need always-on web capacity. A short-lived preview can scale down.
+For a new preview app on Google Cloud, AWS or Azure, `hv_spec` selects
+deploy-on-push from the verified GitHub default branch when GitHub Actions
+supports its workloads. Honor an explicit release choice. If the default branch
+is unavailable, follow the warning from `hv_spec` and set the verified branch
+explicitly once GitHub is connected. Review and approve the planned access
+before applying it, then publish the release workflow to activate it.
+Do not require staging for a site that only needs a live environment. If several
+existing sites could be the target, use the request and route evidence to
+resolve which one before paying for resources or changing traffic.
+
+Use any branch to inspect the app or edit its setup. Before changing production,
+use the commit currently published on its configured branch. If another change
+lands after preview, update the checkout and preview production again.
+
 1. Establish the requested application and exact repository/environment context.
    Inspect the relevant repository and existing desired state. For a fresh
    repository, `hv_spec` with no arguments may return `initialized: false`; use
@@ -49,7 +74,9 @@ replace them with remembered permission tables or dashboard procedures.
    `hv_plan`. Present the chosen resources, practical changes, costs where known,
    and consequential actions. Share the clickable `reviewUrl` returned with a saved
    plan or test result. The review shows its approval or execution status.
-   After the user approves in the browser, use the returned continuation.
+   Also show the plan in chat in plain words. The user may approve in chat or in
+   the browser; either way, use the returned continuation. Google Cloud setup and
+   access checks are approved in the browser only.
    Reopening the review checks its status without running it.
    `hypervibe reviews` prints a link to the local library. When the server is unavailable,
    `htmlPath` identifies the saved export. To reopen an older plan, use
@@ -94,6 +121,11 @@ such keys in the spec's `secrets` (ownership not `hypervibe`); never ask for
 their values in chat. `hv_secrets action="collect" env=<env>` opens the same page
 for any missing key, on GCP or AWS. Call `hv_launch` again after `pending`.
 
+For a declared website reCAPTCHA key, use the private Google issuer flow.
+Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
+with `hv_plan scope="recaptcha-install"`. The approved private read returns the
+destination plan for separate approval. See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
+
 When the user needs a secret Hypervibe generated (for example to give another
 app access), use `hv_secrets action="reveal" env=<env> key=<KEY>`. It opens a
 local page where they copy it; the value is never returned to you, so do not
@@ -103,8 +135,7 @@ only for now.
 This describes implemented GCP commands, not a verified complete journey on every
 cloud. Full launch, migration and recovery need evidence for the actual installed
 release and requested scope. Never infer support from a command name or a successful
-infrastructure step. `hv_launch` supports GCP, AWS testing environments and Azure
-testing environments; follow the cloud-specific stop points below.
+infrastructure step. `hv_launch` supports Google Cloud, AWS and Azure; follow the cloud-specific stop points below.
 
 Before the first spec for an app, and before moving one to Google Cloud, AWS
 or Azure, read its code for habits that only work on a single always-on
@@ -114,6 +145,11 @@ change needed, before deploying:
 
 - Files saved to a local folder (uploads, media, generated reports) are lost on
   restart. Store them in a bucket declared in the spec.
+  For a bucket whose files are rarely read again, `autoTiering: true` on that
+  storage entry (Google Cloud and AWS only, off unless set) lets the cloud move
+  unread files to cheaper storage and back when read. Files stay instantly
+  readable; the cloud charges a small management fee instead of read fees. The
+  plan explains the change and asks for its own approval.
 - A SQLite or other file database is lost the same way. Use the managed
   database.
 - Work started in the web process (background threads, in-process schedulers,
@@ -125,6 +161,22 @@ change needed, before deploying:
 These are changes to the app's code, so make them only with the user's
 agreement. Do not present the deployment as complete while one remains.
 
+Before launch, show the zero-traffic estimate in `hv_plan` or `hv_launch`, its
+reference region, shared charges and unknown costs. On Google Cloud, AWS and
+Azure, an owner can set `spendWarning: { monthlyAmount, ownerEmail }` on an
+environment. Confirm the amount, recipient and native billing access with the
+owner. The warning emails on actual or forecast monthly spend attributed to the
+environment tag. It cannot stop spending. AWS requires that cost allocation tag
+to be active. Shared and untagged charges can continue separately. After launch
+use `hv_status` for the reported spend, usage cutoff, projection and change
+where available. On Google Cloud, a connected native BigQuery export uses
+`billingExport.table` and `billingExport.maximumBytesBilled`. Preview its
+query with `hv_plan scope="spend"`, show the scan cap, and apply only the
+approved plan. Reapply that same plan if its query is pending. Status reads
+the saved result. For a dated AWS report, use the same spend plan to review
+up to four paid Cost Explorer requests. Show the account, tag and USD 0.04
+maximum before approval. An unknown amount must be shown as unknown.
+
 Keep running costs low by default. A background worker that polls a database
 queue should be on demand: set `onDemand.pendingWorkQuery` to one read-only
 `SELECT count(*)` of queued plus in-progress work, read from the app's own
@@ -133,46 +185,55 @@ The worker then runs only while that count is above zero and starts within
 about a minute of new work. Keep a worker always on only when it must react
 instantly or does not use the app database.
 
-For an existing Railway source and Cloud Run target, prepare the empty copy
-credential container with `hv_connections` action `prepare`, provider
-`cloudrun`, `migrationAccess="empty-transfer-slot"`, the project, Railway
-`migrationSourceEnvironment` and destination `environment`. Show the saved
-plan for its service account, empty container and secret-level read grant.
-After browser approval, resume the same call with its exact `gcpSetupPlanId` and omit `confirm`. Keep the container
-empty. After this setup, use the same source, target and project with
-`migrationAccess="restrict-app-access"` to review the two app permission
-changes. Confirm the exact saved plan after approval. Once applied, preview
-`migrationAccess="verify-copy-access"` for the same source and destination. Show the saved HTML before confirming its
-exact `gcpSetupPlanId`. This one-time check runs two temporary Cloud Run jobs
-and may incur charges. Using disposable data, it verifies the copy account
-can read the test version and download the file through its short-lived link,
-and requires both direct reads by the app account to be denied. Report the outcome and cleanup,
-including any period when the deleted file stays recoverable. The private
-handoff and actual data copy require a separate plan.
+To move a Railway app's data to Google Cloud, use `hv_migrate`; it needs no
+separate preparation. Do not run the `hv_connections` `migrationAccess` modes
+(`empty-transfer-slot`, `restrict-app-access`, `verify-copy-access`,
+`verify-export-file-access`, `prepare-bucket-copy`) for a migration:
+`hv_migrate`'s copy does not use what they create, and what they create is
+protected and has no removal command yet. Run one only if the user asks for
+that mode by name.
 
-When only the app's direct export-file access needs retesting, preview
-`migrationAccess="verify-export-file-access"` with the same project, source
-and destination. Show its saved HTML and confirm its exact `gcpSetupPlanId`
-after approval. The plan checks the contents of one disposable export file,
-runs one temporary job as the app account, and cleans up the job and file.
-Google may charge for the job, requests and storage. Report whether the app
-read the file, Google denied access, or the read remains unverified. Include
-cleanup and any soft-delete period. This result covers only direct file access.
+Use `hv_migrate` with `inspectSource=true` to review one query of the running
+Railway PostgreSQL database. The connection needs its pre-registered SSH
+identity and trusted host keys. Show the saved action before applying it.
+The result includes the server version, user-table count and estimated live
+rows. The destination can be on any cloud or can be undeclared.
 
-For a prepared Railway-to-GCP file move, select one declared data bucket via
-`migrationAccess="prepare-bucket-copy"` and `migrationStorage` on the same
-`hv_connections` prepare workflow. Share its browser review. This approval
-prepares the unscheduled job and its bucket permissions. Passing source
-credentials and running a copy require their own reviewed workflow.
+`hv_migrate` proposes an OpenTofu-managed Google Cloud environment for a new
+destination. At `needs_setup_approval`, show the destination or database version change. After approval, use the returned `confirmSetup` with the displayed inputs to save it. Continue after `setup_saved`. An empty migration that reaches its first release asks for `confirmRelease`. It can import runtime settings into an existing AWS environment.
+Guided migration to Azure is unavailable. Copying a Railway database and Railway
+buckets into Google Cloud was run live once (2026-11-26: a small production
+database and a bucket of about 200 files, copy and check only); the final
+cutover and large data have not been run live, so say so before relying on it. Before asking for approval of a
+copy, tell the user in plain words what the approval text says: while a copy job
+runs, the access it needs to the source is held in a temporary secret in the
+Google Cloud project, which the app there could read, and Hypervibe deletes it
+when the job ends. A fresh comparison (`verifyOnly`) of a private Railway
+database is refused; the copy's own check is its proof. Historical receipts
+record what matched at the time of the copy. Report these limits before
+requesting a maintenance window.
 
-`hv_migrate` prepares a separate OpenTofu-managed GCP target. Railway database
-and bucket transfers require a planned private credential handoff that is still
-unavailable. A fresh comparison of private Railway and Cloud SQL databases also
-requires reviewed verification jobs. Historical receipts record what matched at
-the time of the copy. Report these limits before requesting a maintenance window.
+New AWS, Azure and Google Cloud projects use `projectCare` to request native data protection and 15-minute runtime observation for supported resources. Review the regular infrastructure plan for native database backups and monitoring. Review application-bucket archives separately with `hv_plan scope="backups"`. Use `hv_status` to check the latest recovery-point evidence per resource. Report unknown freshness and unsupported isolated restore drills explicitly. When GitHub branch discovery was deferred, connect the repository and retry `hv_spec` with an empty patch.
+
+For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
+`database.automatedBackups: true` and review the environment's infrastructure
+plan. For uploaded files, set `automatedBackups: true` on each application
+storage entry and review `hv_plan scope="backups"`. The destination settings
+govern ongoing backups. Keep the source archive for earlier recovery points.
+To recover one file, use `hv_backup_file` to list available dates, browse the
+original files for the chosen date, and download the file to a new local path.
+
+At `needs_cutover_approval`, show the steps and maintenance window. After the
+user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
+the pause and the final copy, finishes the target release, then forwards traffic.
+Resume a pending release or traffic move with the same approved cutover. If
+the source pause or destination changes, show the replacement copy for approval
+before using `refreshData=true`. Scheduled backups run independently of cutover.
+Preserve required staging promotion.
+
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
-After a verified copy, a re-run releases without copying again; pass
+After a verified copy, retrying a pending release uses its reviewed commit. A completed release returns its recorded URLs. When an older copy has no recorded release commit, review the proposed commit and retry with the displayed `confirmRelease`. Pass
 `refreshData=true` only after the user approves copying again, and
 `verifyOnly=true` to compare the source and the copy (row counts, per-table
 content checksums and downloaded file contents). Copy and verification read the
@@ -184,11 +245,88 @@ always use the managed OpenTofu engine, and `hv_plan` routes to it by default;
 there is no engine setting, so never add one to a spec or ask the user about it.
 Resources reported as unsupported stay blocked; do not work around them.
 
+When adding PostgreSQL, let `hv_spec` record the defaults. A new standalone
+Cloud SQL instance starts at PostgreSQL 16 with micro capacity and deletion
+protection on.
+
+On AWS and Azure, new production and staging databases share one app-owned
+server, initially running PostgreSQL 17. Each environment gets its own database,
+login and workload credential. Change shared capacity once
+in `databaseServers.aws` (Aurora capacity units and idle delay) or
+`databaseServers.azure` (server SKU and storage in MiB). The next infrastructure
+plan shows the shared change. To give an environment its own server, set
+`database.placement` to `dedicated`. Existing declarations keep their previous
+settings. If production already owns a dedicated server, staging cannot join
+it. Ask the owner before selecting a separate billable server for staging.
+
+New dedicated Cloud SQL databases record `database.appAccess: "database-only"`.
+The app can migrate its schema and its logins have no server administration
+rights. To apply that policy to an existing dedicated instance, set the field
+with `hv_spec`, then review and confirm `database-access:postgres` in the
+environment's plan. The change preserves the active password and removes
+public access to the app database. An on-demand worker keeps its read access.
+Moving a restricted dedicated database onto the shared server is currently
+blocked because the move cannot preserve its explicit connection grants.
+
+An app whose environments use `database.placement: "app"` on Google Cloud shares
+one database server. Tearing down an environment removes only its own database;
+the server keeps running and keeps costing money until it is removed on its own
+with `hv_plan project="<name>" scope="shared-database" intent="remove"` and
+`hv_apply`. That takes two rounds (turn off deletion protection, then run the
+same `hv_plan` again and delete), each confirmed by the user, and is refused
+while any environment still has a database on the server. Offer it when a
+result says the server is still running and billed; never delete it another way.
+
+Removing `"placement": "app"` from such a database moves it to a server of its
+own in three rounds of `hv_plan` and `hv_apply`: create the server (billable),
+switch (the app returns database errors while its data is copied and checked;
+tell the user before they confirm), then delete the old copy. Run `hv_plan`
+again after each round until nothing is left; a started move cannot be
+cancelled. It was run on Google Cloud once (2026-11-25, a small two-table app,
+about two minutes of errors during the switch); larger databases are untried.
+
+Adding `"placement": "app"` to a database that has its own server moves it the
+other way, onto the shared server, in the same manner: make the database there
+(and the shared server, billable, if the app has none), switch with the same
+short outage, then delete the own server, which takes one more round when it
+has deletion protection on. Extensions beyond `plpgsql` and non-default `size`
+or `version` are refused before anything is created. It was run on Google
+Cloud once (2026-11-26, the same small app, about one minute of errors during
+the switch); larger databases are untried.
+
 For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
 requires explicit intent to adopt and the exact reviewed mapping.
 
+To recover PostgreSQL data in a managed cloud environment, set
+`database.restoreCopy.at` to the requested time and review the normal plan.
+For a standard Google Cloud backup, `database.restoreCopy.backupRunId` selects
+the run instead. Explain that the separate server contains every database on
+the source and incurs charges until removed. Keep app traffic on its existing
+database unless the user separately asks to switch it.
+
+## Moving to another computer
+
+Clone the project repository and connect GitHub and the project’s cloud account
+using your own credentials. Hypervibe reads the project settings and resource
+IDs from the committed `.hypervibe/spec.json` and `.hypervibe/bindings.json`.
+For a new GitHub-linked GCP, AWS or Azure project, review the state storage and encryption key
+in the first ordinary `hv_plan`, approve the displayed actions with `hv_apply`,
+then plan the application. Commit the generated bindings after the first apply
+and whenever a new state partition is recorded. A teammate can then plan and
+apply with their own verified project cloud access.
+
+For an existing app using local state, set the environment’s
+`hosting.managementState` to `"project"` with `hv_spec` on the installation holding
+its existing infrastructure state. Review setup and the following state transfer
+as separate plans. Commit the resulting bindings after transfer. The original
+files stay on that computer. The project pays its provider for storage,
+retained versions and applicable encryption key usage. Personal credentials
+and the Hypervibe database stay local.
+
 ## Domains and DNS
+
+For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery.
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,
@@ -198,12 +336,53 @@ Plan DNS through `hv_plan`, apply its saved stage, and plan again to continue th
 consumer workflow. Hypervibe manages OpenTofu privately; no separate installation
 or direct record-writing workaround is needed.
 
-Use `environment.domain` and `environment.dns` for the primary hostname.
-On Cloud Run, put additional hostnames on the same public service with
-`environment.domains: [{ domain, dns }]`. Supply each hostname’s exact DNS
-zone and connection scope. Each mapping and certificate has its own readiness
-check. SendGrid records wait for an observed domain authorization. Existing
-records require explicit exact-ID adoption and preservation of unrelated values.
+On Google Cloud, AWS and Azure, use `environment.domain` for the canonical
+hostname and list additional names under `environment.domains`. Infer the
+destination services from the app and its routes. For a website and a separate
+API in the same environment the agent can record:
+
+```json
+{
+  "domain": "example.com",
+  "domainService": "website",
+  "domains": [
+    { "domain": "www.example.com" },
+    { "domain": "api.example.com", "service": "backend" }
+  ]
+}
+```
+
+Use the actual service names from the project. Additional hostnames inherit
+the primary service unless they specify their own. When the environment has
+one public web service, the hostname needs only its name. Each name has its
+own DNS selection and HTTPS status. For an existing user-owned domain, start
+with the requested hostnames. On `needs_dns`, save the connected zone selection
+for the returned hostname using `hv_spec`, keeping the other routes, and
+continue. Ask the user for access or a choice only when discovery needs it.
+
+AWS uses CloudFront in front of the existing public web service. The estimate
+includes requests and data transfer. A zone apex on AWS requires Route 53 or
+Cloudflare DNS. Azure publishes the route before it can issue its free managed
+certificate. Explain the possible HTTPS interruption if that hostname already
+serves a site. Show the current and proposed destinations for a traffic change.
+For a running app with HTTPS still pending, use `hv_plan` to check progress and
+apply any remaining reviewed changes. Share the custom URL once it is serving.
+
+SendGrid records wait for an observed domain authorization. For an existing, unambiguous traffic record,
+the agent can save the proposed native ID and its current public targets, then
+show the exact traffic change for approval. Conflicting record types or several
+competing routes require separate review. Verification values stay private.
+DNS ownership state currently requires the installation that managed the
+records. Project-owned DNS state for teammates is tracked in
+[the DNS ownership issue](https://github.com/davejohnson/hypervibe/issues/953).
+One exception: the record of an address moved from another host to a Google
+Cloud environment with `hosting.managementState: project` is shared through the
+project's cloud storage, so a teammate's installation can plan that environment
+and stop the forwarding. This is not yet verified against a live account. With
+`managementState: local` it still needs the original installation. If
+Hypervibe says this computer's record differs from the shared copy, ask the
+user which to keep and pass their answer as `sharedRecord` on
+`hv_plan scope="domain-handoff"`; never choose for them.
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.
@@ -240,14 +419,29 @@ describe that gap rather than claiming a proven live path.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.
+- GitHub: `hv_connections provider="github" action="connect"` is a browser
+  sign-in. Show the short code and link it returns; the person approves and
+  chooses repositories, then call it again. Never ask the person to create or
+  paste a GitHub token. The one exception is an app hosted on Railway: when
+  `connectionSetup` asks for the `read:packages` key Railway needs to pull the
+  app's private image, run its exact command
+  (`hv_connections provider="github" action="connect" role="packageReadToken"`);
+  the person pastes the key on the local page it opens.
+- SendGrid, Railway and Cloudflare: `hv_connections provider="sendgrid"`,
+  `provider="railway"` or `provider="cloudflare" scope="<domain>"` with
+  `action="connect"` opens a local page that links to the provider's key page.
+  The person pastes the key there; Hypervibe checks it and stores it encrypted.
+  Share the returned link and call again when they finish. Do not ask them to
+  put these keys in `.env`; a key already kept in a private file still works
+  through `credentialsRef`.
 - AWS: `hv_connections provider="aws" action="connect"` opens one AWS sign-in;
   the person approves the listed changes on that page. Hypervibe picks the region
   and account; do not ask. If AWS shows "400 Bad Request", it is an expired AWS
   session in that browser: tell them to click "Sign out of AWS" on the page and
-  sign in again. `hv_launch` runs a testing environment end to end: it opens
+  sign in again. `hv_launch` runs the selected environment end to end: it opens
   that sign-in when access is missing (or reuses the account's access), stops at
   `needs_confirmation`, and builds, creates and checks the app in one reviewed
-  plan. Staging and production profiles are not built yet. Branch releases use
+  plan. Branch releases use
   the installed Hypervibe CI runner, applied native bindings and the workflow
   generated by `hv_launch`; verify the deployed workflow with `hv_ci_status`.
   The new AWS/Azure path still needs live qualification; do not claim it has
@@ -255,15 +449,19 @@ describe that gap rather than claiming a proven live path.
 - Azure: `hv_connections provider="azure" action="connect"` opens one Microsoft
   sign-in (the page names it "Microsoft Azure CLI"; nothing to install) and the
   person approves the listed changes there. Hypervibe picks the region; ask only
-  which subscription pays when it reports several. `hv_launch` runs a testing
+  which subscription pays when it reports several. `hv_launch` runs the selected
   environment end to end: it opens that sign-in when access is missing, stops at
   `needs_subscription` (ask which subscription pays, then pass `azureSubscriptionId`)
   and `needs_confirmation`, and builds, creates and checks the app in one reviewed
-  plan. Staging and production profiles are not built yet. Branch releases use
+  plan. Branch releases use
   the installed Hypervibe CI runner, applied native bindings and the workflow
   generated by `hv_launch`; verify the deployed workflow with `hv_ci_status`.
   The new AWS/Azure path still needs live qualification; do not claim it has
   deployed until the run and `hv_health` confirm that environment.
+- When AWS or Azure setup asks for approval in chat, show the account or
+  subscription, proposed access and cost. When the person approves, return the
+  `setupPreviewId` and target from that preview as instructed. If the command
+  asks for approval again, show the current preview before continuing.
 - Decide routine choices (region, sizes, names) and state them; ask only for what
   only the person can do.
 - Follow each result's `agentInstruction`. After blocked, failed, pending, or

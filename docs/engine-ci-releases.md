@@ -65,7 +65,18 @@ Neither path adds the token to runtime secrets or committed CI bindings.
 ## Remaining limits
 
 This path does not add release-command migrations, production profiles, custom
-domains, promotion, rollback or deployment-history listing to AWS/Azure.
+domains, promotion or deployment-history listing to AWS/Azure. For an app rollback,
+`hv_rollback toSha=<sha>` verifies this workflow's original release receipt and
+restores its per-workload image digests through the configured cloud connection.
+The local rollback skips builds, release commands and data recovery.
+
+When `hv_launch` adds a workflow fingerprint to `.hypervibe/bindings.json`,
+it names the files to commit and the release branch to push them to. An existing
+project can gain its first fingerprint while the workflow file stays the same.
+Publishing the record lets a teammate recognize the earlier workflow after a
+template update. Workflows that match a supported template still work without a
+record. For Cloud Run, rollback also checks that the recorded workflow used the
+start command declared for each service or worker in the release commit.
 Provider-specific refusals remain in force. A receipt establishes what the
 runner observed; it does not prove a later scheduled job succeeded or qualify
 backup/recovery readiness. Live qualification remains tracked separately from

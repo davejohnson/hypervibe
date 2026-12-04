@@ -17,6 +17,8 @@ export interface MaintenanceWorkloadSnapshot {
 
 export interface MaintenanceWorkloadObservation extends MaintenanceWorkloadSnapshot {
   state: 'running' | 'suspended' | 'unknown';
+  /** Count across the exact service instance's active deployments. Omitted when unavailable. */
+  activeDeploymentCount?: number;
   reason?: string;
 }
 

@@ -1,6 +1,7 @@
+import { directDatabaseAliasEntries } from '../../../../domain/services/database-env.js';
 import type { EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { AwsRuntimeIdentity } from './aws-engine.identity.js';
-import { AWS_WEB_PORT, awsKey, awsWebInfrastructureRoleArn, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
+import { AWS_WEB_PORT, AWS_WORKER_LOGIN_TAG, awsKey, awsWebInfrastructureRoleArn, awsWorkerLoginAddress, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
 
 /** Escapes `${` so OpenTofu leaves Step Functions/JSONPath text alone, keeping `${aws_...}` references. */
 const literal = (text: string) => text.replace(/\$\{(?!aws_)/g, () => '$${');
@@ -34,6 +35,11 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
   const parameterArn = (key: string) => `arn:aws:ssm:${input.region}:${input.accountId}:parameter${input.parameterPath}${key}`;
   const environment = (env: Record<string, string> | undefined) => Object.entries({ ...env, HYPERVIBE_PARAMETER_PATH: input.parameterPath })
     .filter(([key]) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)).map(([name, value]) => ({ name, value }));
+  const secretRefs = (task: AwsTaskInput) => {
+    const keys = identity.secretKeys(task);
+    const target = keys.includes('DATABASE_URL') ? parameterArn('DATABASE_URL') : undefined;
+    return [...keys.map(key => [key, parameterArn(key)] as const), ...directDatabaseAliasEntries(target, task.databaseEnvAliases)];
+  };
   // A workload's own role when a limited secret names it, otherwise the shared runtime role.
   const roleArn = (task: AwsTaskInput) => `\${aws_iam_role.${identity.roleKey(task)}.arn}`;
   // Schedules, wakers and their events: the shared runtime role, or the control role once a secret names services.
@@ -48,7 +54,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
       name: 'app', image: task.initialImageUri, essential: true, ...(task.command ? { command: task.command } : {}),
       environment: environment(task.env),
       // Fargate reads each secret from Parameter Store at start; values never enter engine state.
-      secrets: identity.secretKeys(task).map((key) => ({ name: key, valueFrom: parameterArn(key) })),
+      secrets: secretRefs(task).map(([name, valueFrom]) => ({ name, valueFrom })),
       logConfiguration: { logDriver: 'awslogs', options: { 'awslogs-group': `/hypervibe/${input.prefix}/tasks`, 'awslogs-region': input.region, 'awslogs-stream-prefix': task.resourceName } },
     }]),
   });
@@ -87,7 +93,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
         aws_logs_configuration: [{ log_group: '${aws_cloudwatch_log_group.tasks.name}', log_stream_prefix: service.resourceName }],
         environment: environment(env),
         // Fargate reads each secret from Parameter Store at start; values never enter engine state.
-        secret: identity.secretKeys(service).map((name) => ({ name, value_from: parameterArn(name) })),
+        secret: secretRefs(service).map(([name, value_from]) => ({ name, value_from })),
       }],
       // Two public subnets: the containers get a public address for outbound calls, and the load balancer pays for two
       // public addresses instead of one per zone. The security group admits the web port only from inside the network,
@@ -124,7 +130,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
       definition: literal(JSON.stringify(wakerDefinition({
         cluster: '${aws_ecs_cluster.main.arn}', service: worker.resourceName,
         databaseArn: input.database.clusterArn, databaseName: input.database.name, webServices: web.filter((service) => service.public).map((service) => service.resourceName),
-        secretArn: `\${aws_secretsmanager_secret.${key}_waker.arn}`, pendingWorkQuery: worker.pendingWorkQuery,
+        secretArn: `\${${awsWorkerLoginAddress(worker.logicalName)}.arn}`, pendingWorkQuery: worker.pendingWorkQuery,
         ...(worker.nextWorkAtQuery ? { nextWorkAtQuery: worker.nextWorkAtQuery,
           timer: { name: `${wakerName}-next`, roleArn: controlRoleArn, machineArn: `arn:aws:states:${input.region}:${input.accountId}:stateMachine:${wakerName}` } } : {}),
       }))),
@@ -144,7 +150,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
       resources[`aws_scheduler_schedule.${key}_waker_next`] = mapping;
     }
     // Hypervibe writes the read-only login after creating it; the value never enters engine state.
-    secrets[`${key}_waker`] = { name: `hypervibe/${input.prefix}/${worker.resourceName}-waker`, recovery_window_in_days: 0 };
+    secrets[`${key}_waker`] = { name: `hypervibe/${input.prefix}/${worker.resourceName}-waker`, recovery_window_in_days: 0, tags: { [AWS_WORKER_LOGIN_TAG]: 'true' } };
     for (const address of [`aws_sfn_state_machine.${key}_waker`, `aws_scheduler_schedule.${key}_waker`, `aws_secretsmanager_secret.${key}_waker`]) resources[address] = mapping;
   }
 

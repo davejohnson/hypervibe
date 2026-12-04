@@ -1,4 +1,4 @@
-# Optional daily backup protection
+# Daily backup protection
 
 Hypervibe reports requested daily backup coverage for an environment's databases,
 persistent service volumes and object buckets independently from deployment.
@@ -10,7 +10,31 @@ checks or read recovery archives. Explicit destructive-operation checkpoints
 remain separately reviewed. Missing or unknown coverage is not deployment drift
 or proof that a backup has run.
 
-An environment may declare daily backup intent:
+New cloud projects enroll their native PostgreSQL databases and application buckets when the resources
+are declared. An existing project can opt in with `projectCare.backups`. An explicit environment
+exclusion (`backups.mode: "disabled"`) skips enrollment of new resources.
+
+- Review the database's native protection with the ordinary infrastructure plan.
+- After the source bucket exists, run `hv_plan scope="backups"` for its environment. Review and approve
+  the separate archive, access and daily copy job. The archive keeps seven completed daily copies.
+- Use `hv_status` to check freshness. Each enrolled source is reported independently. A recovery point
+  up to 26 hours old is current, allowing two hours for variation in daily completion times. Unavailable evidence is unknown. Database points cover the provider's
+  server or cluster. Shared Cloud SQL instances currently report unknown. File copy freshness uses
+  the completion time. Status also shows the start time when available and names the archive.
+  For dedicated Cloud SQL, Hypervibe checks the point-in-time recovery window and completed automatic
+  backups on the current instance. Aurora reports the cluster's latest restorable time. For Azure,
+  Hypervibe reads the bound server's completed automatic full backups.
+  [Cloud SQL backup runs](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/backupRuns/list)
+  · [Aurora recovery window](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.html)
+  · [Azure server backups](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/concepts-backup-restore)
+- The OpenTofu engines currently have no scheduled, isolated application restore test. An executable
+  backup plan or fresh data point leaves application recovery untested.
+
+## Separate managed recovery program
+
+The following `backups.mode: "daily"` policy describes the separate managed recovery workflow.
+Google Cloud, AWS and Azure use the native settings above. Their OpenTofu engines cannot deploy
+the managed recovery workflow. Older projects using a supported workflow may declare daily intent:
 
 ```json
 {
@@ -21,7 +45,7 @@ An environment may declare daily backup intent:
 Omitting `backups` means backup management was not requested. Its effective
 `mode: "disabled", source: "default"` describes Hypervibe intent, not observed
 provider protection; existing snapshots remain untouched. It does not authorize
-backup mutations or infer an archive bucket. To configure protection,
+backup mutations or infer an archive bucket. To configure the managed daily program,
 request the separate `hv_plan scope="backups"` workflow and review its exact
 actions. Coverage reads do not insert fields into older specs or change their
 existing deployment-contract hashes.
@@ -91,14 +115,30 @@ provider. Existing stronger protection must not be replaced by a smaller
 Hypervibe default. Policy operations do not restore data, change the source
 image, redeploy workloads, or create a one-time checkpoint.
 
-The managed engine treats native database backup defaults as creation-only.
-Ordinary GCP plans preserve the whole Cloud SQL backup configuration and its
-edition (Enterprise Plus supports longer PITR windows); AWS plans preserve
-Aurora retention; Azure plans preserve retention and geo-redundant backups.
-Missing retention fields do not authorize filling them with environment defaults.
-Changing this protection requires a separately reviewed backup action with exact
-confirmation. Such policy changes remain unavailable on these engine paths;
-declaring retention intent does not enable an ordinary infrastructure reduction.
+### Use the cloud's automated database backups
+
+Set `database.automatedBackups` to `true` in the environment's `hv_spec`, then
+review `hv_plan scope="infrastructure"` and apply any proposed change. This
+requests the provider's own PostgreSQL backups. Removing the setting leaves
+existing protection in place.
+
+| Database | What the setting does |
+| --- | --- |
+| Google Cloud SQL | Enables standard automated backups on the environment's dedicated instance. Enabling them can incur storage charges and requires approval. Existing retention, backup windows and point-in-time recovery settings are preserved. An environment on an app-shared server can use backups already enabled on that server. [Cloud SQL backups](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/backup-options) |
+| AWS Aurora PostgreSQL | Aurora always backs up the cluster. Hypervibe creates its shared cluster with a one-day recovery window and preserves longer retention. [Aurora backups](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.html) |
+| Azure Database for PostgreSQL | Flexible Server automatically backs up the whole server. Hypervibe starts it with seven days of retention and preserves existing retention and redundancy. [Flexible Server backups](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/concepts-backup-restore) |
+
+This setting covers PostgreSQL only and creates no recurring Hypervibe job.
+Independent copies, uploaded files and restore tests need separate protection.
+A confirmed backup setting describes the schedule. A retained recovery point
+and a successful restore each need their own evidence.
+
+Cloud SQL instances using Google's enhanced Backup and DR service have a
+separate backup plan. Hypervibe currently verifies standard backups only.
+
+Without the setting, ordinary engine plans preserve the existing Cloud SQL
+backup configuration and edition, Aurora retention, and Azure retention and
+geo-redundancy. Missing retention fields are preserved.
 Ordinary sizing that conflicts with a retained Cloud SQL Enterprise Plus edition
 is blocked at planning; supported Enterprise size changes remain available.
 The real pinned-engine regression in
@@ -127,6 +167,27 @@ files awaiting user review may still need preservation: the application must
 place those bytes in durable storage or account for them in its recovery plan.
 Hypervibe cannot infer that a directory called `tmp` is disposable.
 
+### Restore a PostgreSQL copy
+
+Choose a time when the data was good. Ask Hypervibe to restore a separate copy
+for the environment. It saves `database.restoreCopy: { at: "2026-05-01T12:30:00Z" }`
+in the app settings. Use a time the cloud still retains. On Google Cloud, a
+standard automated backup can also be selected with `{ backupRunId: "123456" }`.
+`hv_status` shows the ID when that backup is the latest available recovery point.
+
+Review the named source and destination in `hv_plan`, then approve `hv_apply`.
+The provider creates a separate billable server or cluster. A shared server
+includes its other databases. App connections still point to the original.
+Use the restored server from the project's existing network and database access
+to inspect or recover the data you need. On AWS the copy includes a private
+Aurora writer. On Azure it includes a private endpoint. Google Cloud retains
+the source network placement. The generated destination name starts with
+`hv-recovery-` and appears in the plan.
+
+Remove `restoreCopy` from the settings and review and approve the deletion when
+finished. Keeping the copy incurs provider charges. Selecting another recovery
+point while a copy exists replaces it. The plan names both copies. Both can incur charges during the replacement.
+
 ## What a status means
 
 Keep these facts separate in receipts and operator guidance:
@@ -142,12 +203,47 @@ runtime below supplies separate completed-point and restore evidence. Status
 reports policy, available recovery points and restores independently. Unsupported
 adapters, missing prerequisites and unknown reads remain explicit gaps.
 
-Independent daily database and file backups are resource-level protection.
-They do not establish an atomic application recovery point. An application
-whose database refers to files needs a compatible database/file recovery set,
-with coordinated writes or another verified consistency mechanism where needed.
+Independent daily database and bucket backups let an operator recover each
+resource separately. An application that needs a single recovery point across
+both can request a compatible database/file recovery set, with coordinated
+writes or another verified consistency mechanism where needed.
 See the [shared recovery contract](recovery-contract.md) for the separate
 verification checks and the distinction between code rollback and data restore.
+
+## Back up a storage bucket
+
+Set `storage.<name>.automatedBackups: true` on the environment that hosts
+the files, using the bucket name from the project spec. Run `hv_plan` for
+that environment with `scope="backups"`. Review the source, separate archive,
+daily job, access and charges before applying the plan.
+
+On Google Cloud, an app's service account can have permission to change or
+delete files in every bucket in its project. When the app has that grant,
+the first plan excludes the proposed archive from it. The app can still
+manage uploads in its own bucket. After applying that change, plan backups
+again to review the archive and daily job.
+
+The job copies the files once a day and keeps the last seven successful daily
+copies as history builds. Each completed copy has its own manifest listing
+the original file names and where their bytes live in the archive. Once setup
+is complete, `hv_plan scope="backups"` lists the retained dates and manifest
+paths. Use `hv_backup_file` with the same environment and `storageName` to see
+available dates. Select a `date` to browse original file names. Download with
+`action="download"`, that date, the exact `objectKey` and an absolute
+`outputFile` for a new local file. Hypervibe checks the retained revision,
+length and SHA-256 before saving the file.
+
+During a migration, each backup covers the files in its own source bucket.
+Keep backing up the live environment for as long as it receives uploads. A
+backup on the destination covers files that have reached that bucket. Keep
+the old archive available for recovery dates that precede the move.
+
+One daily copy supports up to 100,000 objects, 5 GiB per object, 100 GiB of
+files in total and a 32 MiB manifest. Allow for storage and requests for the
+manifest and one small tracking object per file. An interrupted run
+keeps earlier completed days available. Later runs reclaim partial copies
+they can identify. If unresolved files reach the size or count limit, the
+job stops writing new copies until the archive can be checked.
 
 ## Managed retained recovery sets
 

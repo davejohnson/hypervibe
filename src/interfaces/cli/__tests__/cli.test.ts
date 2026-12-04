@@ -7,6 +7,7 @@ import { CommandRegistry } from '../../../application/commands.js';
 import { commandError, commandSuccess } from '../../../application/results.js';
 import { SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../../adapters/secrets/secret-store.js';
+import { toMcpToolResponse } from '../../mcp/adapter.js';
 import { runCli } from '../run.js';
 import type { CliIo } from '../io.js';
 
@@ -170,6 +171,44 @@ describe('Hypervibe CLI', () => {
     expect(exitCode).toBe(0);
     expect(output.stdout()).toContain('✅  HYPERVIBE · SPEC READY');
     expect(output.stdout()).not.toMatch(/\u001b\[/);
+  });
+
+  it('explains proposed changes and their risks in CLI and MCP text while retaining the exact machine result', async () => {
+    // hv_plan's public review actions omit private metadata, including the publication operation.
+    const plan = commandSuccess({
+      planId: 'plan-for-review', environment: 'staging', verified: true,
+      actions: [
+        { id: 'repo:github-infrastructure-pr', type: 'update', verified: true,
+          resource: { kind: 'repo', name: 'acme/store', provider: 'github' },
+          reason: 'The release workflow differs.',
+          diff: [{ field: 'file:.github/workflows/release.yml', from: 'Existing file', to: 'Changes permissions' }] },
+        { id: 'database:orders', type: 'destroy', verified: false,
+          resource: { kind: 'database', name: 'orders', provider: 'railway' },
+          dataBearing: true, reason: 'The database is missing from the requested settings.' },
+      ],
+      confirmActions: ['database:orders'],
+    });
+    const registry = new CommandRegistry();
+    registry.register('hv_plan', 'Review a saved plan.', {}, () => plan);
+    const human = makeIo();
+    const json = makeIo();
+
+    expect(await runCli(['plan'], { registry, io: human.io, initialize: false })).toBe(0);
+    expect(await runCli(['plan', '--json'], { registry, io: json.io, initialize: false })).toBe(0);
+    const mcp = toMcpToolResponse(await registry.execute('hv_plan', {}), 'hv_plan');
+    expect(human.stdout()).toBe(mcp.content[0]!.text + '\n');
+    expect(JSON.parse(json.stdout())).toEqual(plan);
+    expect(mcp.structuredContent).toEqual(plan);
+
+    const text = human.stdout();
+    expect(text).toMatch(/pull request[^\n]*acme\/store/i);
+    expect(text).toMatch(/merg(?:e|es|ed)/i);
+    expect(text).toContain('Changes permissions');
+    expect(text).toMatch(/delete[^\n]*orders/i);
+    expect(text).toMatch(/holds data|stores data|stored data|data (?:may|can|will|could) be lost/i);
+    expect(text).toMatch(/needs your (?:ok|approval)|confirmation required/i);
+    expect(text).toMatch(/not (?:confirmed|verified) the current state with Railway/i);
+    expect(text).toContain('The database is missing from the requested settings.');
   });
 
   it('prompts only on a TTY and retries with the safe confirmation patch', async () => {

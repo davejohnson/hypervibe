@@ -1,3 +1,12 @@
+import { inboundCreateAction, testInboundReview } from './test-inbound-email.js';
+import { recaptchaAction } from './recaptcha.contract.js';
+import { awsDomainResource } from '../services/aws-domain-resource.js';
+import { projectStateReviewSchema } from '../spec/project-engine-state.js';
+import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
+import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
+import { productionSourceSchema } from '../../lib/production-source.js';
+import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
+import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
 import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
@@ -9,11 +18,16 @@ import { API_POLICY_OPERATION } from '../services/api-policy.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
 import { createHash } from 'crypto';
 import { z } from 'zod';
+import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from '../spec/dns.schema.js';
+import { dnsZoneIdentity } from '../services/dns-policy.service.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import type { Run, RunReceipt } from '../entities/run.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineSegmentResult } from '../ports/infrastructure-engine.port.js';
+import { validBucketBackupActions } from './bucket-backup-plan.contract.js';
+import { handoffReviewSchema, handoffSteps } from './domain-handoff.js';
 import { resolvePlanActionAuthority } from './action-authority.js';
+import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { requiresActionConfirmation, type PlanAction } from './plan.types.js';
 import { isManagedCiCredentialAction } from './plan-stage.js';
 import { isScopedSecretAction } from './scoped-secrets.js';
@@ -53,7 +67,36 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
       && action.metadata?.operation === 'queueDestroy'
       && action.metadata?.backend === 'pubsub'
     );
-  if (billableDataResource && action.type === 'create' && action.billable !== true) {
+  // A database made on the app's existing shared server is a create the person must see, yet it starts no new charge:
+  // the server is the billable thing, and its own create is marked so. Only that exact step is exempt.
+  const sharedStep = action.metadata?.operation === 'gcpSharedDatabase' ? String(action.metadata.step) : undefined;
+  const restrictDatabase = action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'restrict';
+  if (restrictDatabase || action.id === 'database-access:postgres') {
+    if (!restrictDatabase || action.id !== 'database-access:postgres' || action.type !== 'update' || action.requiresConfirm !== true
+      || !action.verified || action.resource.kind !== 'database' || action.resource.name !== 'postgres' || action.resource.provider !== 'gcp'
+      || action.metadata?.appAccess !== 'database-only' || action.metadata.engineSegment !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'Changing existing app database permissions requires its exact confirmed database access action.' });
+    }
+  }
+  const onExistingSharedServer = action.resource.kind === 'database' && sharedStep === 'allocate' && action.metadata?.engineSegment === undefined;
+  if (sharedStep !== undefined) {
+    // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
+    // can never present a deletion as an update or a new server as free.
+    const destroys = sharedStep === 'release' || sharedStep === 'remove-server';
+    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], switch: ['update'], 'confirm-moved': ['update'] };
+    // Confirmation is given by action id, so the id must name the step it runs.
+    const honest = action.id === `shared-database:${sharedStep}` && action.resource.kind === 'database' && action.metadata?.engineSegment === undefined && (types[sharedStep] ?? []).includes(action.type)
+      && (!destroys || (action.dataBearing === true && action.requiresConfirm === true))
+      && (sharedStep !== 'unprotect-server' || action.requiresConfirm === true)
+      && (sharedStep !== 'allocate' || action.metadata?.host === undefined || action.requiresConfirm === true)
+      && (action.metadata?.restoreProtection === undefined || (action.metadata.restoreProtection === true && sharedStep === 'allocate'
+        && action.type === 'create' && action.metadata.host === undefined && action.requiresConfirm === true))
+      // The switch shuts the app out of its database for a while: it is never applied without the person saying so.
+      && (sharedStep !== 'switch' || action.requiresConfirm === true)
+      && (sharedStep !== 'server' || (action.billable === true && action.requiresConfirm === true));
+    if (!honest) ctx.addIssue({ code: 'custom', path: ['metadata', 'step'], message: 'A shared database step must be shown as what it does.' });
+  }
+  if (billableDataResource && action.type === 'create' && action.billable !== true && !onExistingSharedServer) {
     ctx.addIssue({
       code: 'custom',
       path: ['billable'],
@@ -219,14 +262,17 @@ const dnsPlanDescriptorSchema = z.object({
 }).strict();
 
 export const planRunDocumentSchema = z.object({
+  productionSource: productionSourceSchema.nullish(),
   kind: z.literal('hv_plan'),
   /** Omitted by plans created before scoped planning; those remain full plans. */
   scope: z.enum([
     'full',
+    'repository',
     'secrets',
     'credentials',
     'api-policy',
     'retained-cleanup',
+    'pause-autodeploy',
     'managed-ci-bindings',
     'hosting-bindings',
     'service-volumes',
@@ -235,14 +281,24 @@ export const planRunDocumentSchema = z.object({
     'database-bindings',
     'database-initialization',
     'database-bootstrap',
+    'migration-source-version',
+    'spend',
+    'recaptcha',
+    'recaptcha-install',
     'backup-policy',
     'backup-provisioning',
     'backup-readiness',
     'backup-program-publication',
+    'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
+    'native-commit-release',
     'infrastructure-engine',
+    'project-engine-state',
+    'domain-handoff',
+    'test-inbound-email',
     'dns-engine',
+    'domain-adoption',
     'domain-registration',
   ]).optional(),
   environmentName: z.string().min(1),
@@ -272,8 +328,108 @@ export const planRunDocumentSchema = z.object({
     databaseBootstrapEncrypted: z.string().min(1).optional(),
     delegatedSecretKeys: z.array(z.string()).optional(),
     delegatedSecretVarsEncrypted: z.string().optional(),
+    recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
+  const recaptchaRuntime = document.overrides?.recaptchaRuntimePairEncrypted;
+  const markedPair = document.actions.filter(action => action.metadata?.privatePairSource === 'recaptcha');
+  if ((recaptchaRuntime || markedPair.length) && (document.scope !== 'secrets' || !recaptchaRuntime || document.overrides?.delegatedSecretVarsEncrypted
+    || markedPair.length !== 2 || document.actions.length !== 2)) {
+    ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires its two reviewed Railway secret actions and an encrypted pair.' });
+  }
+
+  if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'warnings', 'reviewBlockers', 'productionSource'];
+    const actionIds = new Set(document.actions.map(action => action.id));
+    const invalidAction = document.actions.some(action => {
+      if (!isNativeAutoDeployAction(action) || action.id !== `service:${action.resource.name}:auto-deploy`
+        || action.type !== 'update' || action.billable || action.dataBearing || action.background || action.dependsOn?.length || engineSegmentOf(action)) return true;
+      if (!action.verified && action.metadata?.blockedReason === 'provider_native_auto_deploy_unverified') return false;
+      const target = reviewedNativeAutoDeploy(action);
+      return !target || document.scope === 'pause-autodeploy' && target.enabled !== false;
+    });
+    if (document.scope !== 'full' && document.scope !== 'pause-autodeploy' || document.observedFingerprint !== null || invalidAction
+      || actionIds.size !== document.actions.length || Object.keys(document).some(key => !fields.includes(key))) {
+      ctx.addIssue({ code: 'custom', message: 'Automatic deployment changes require an isolated plan for the exact linked services. A pause can only disable deployment on push.' });
+    }
+    return;
+  }
+  if (document.scope === 'repository') {
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewBlockers'];
+    const invalidAction = document.actions.some(action => action.resource.kind !== 'repo' || action.resource.provider !== 'github'
+      || action.resource.name !== action.metadata?.repository
+      || !(isGitHubInfrastructureAction(action) || isGitHubNativeSettingAction(action)
+        || isGitHubCollaborationAction(action) && action.id === 'repo:github-collaboration'
+          && action.metadata?.canonicalEnvironment === document.environmentName && /^[a-f0-9]{64}$/.test(String(action.metadata?.reviewedSettingsHash)))
+      || (action.type !== 'noop' && !['github.infrastructure.sync', 'github.setting.sync', 'github.collaboration.sync'].includes(resolvePlanActionAuthority(action)?.capability ?? '')));
+    if (invalidAction || Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null) {
+      ctx.addIssue({ code: 'custom', message: 'A repository plan may contain only GitHub file publication and native repository settings.' });
+    }
+  }
+  if (document.scope === 'recaptcha' || document.scope === 'recaptcha-install') {
+    const action = recaptchaAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'recaptchaEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.recaptchaEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || action.data.resource.name !== document.environmentName || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)
+      || (document.scope === 'recaptcha-install') !== ['prepare', 'install'].includes(action.data.metadata.decision)) {
+      ctx.addIssue({ code: 'custom', message: 'A reCAPTCHA plan requires one exact environment operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('recaptcha:') || action.metadata?.operation === 'googleRecaptcha') || document.recaptchaEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped reCAPTCHA plan can manage a Google website key.' });
+  }
+  if (document.scope === 'spend') {
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions'];
+    if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
+      || document.actions.length !== 1 || !billingReadAction.safeParse(document.actions[0]).success
+      || !Array.isArray(document.reviewConfirmActions) || document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== document.actions[0]?.id) {
+      ctx.addIssue({ code: 'custom', message: 'A spend plan must contain only the reviewed billing query.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.metadata?.operation === 'gcpBillingExportRead' || action.metadata?.operation === 'awsCostExplorerRead' || action.id.startsWith('billing:report:'))) {
+    ctx.addIssue({ code: 'custom', message: 'A paid billing report requires its own spend plan.' });
+  }
+  const bucketBackup = (document.engine as { bucketBackup?: unknown } | undefined)?.bucketBackup;
+  if (document.actions.some(action => action.id.startsWith('owner-state:')) || (document.engine as Record<string, unknown> | undefined)?.ownerEnrollment
+    || (document.engine as Record<string, unknown> | undefined)?.ownerVault) ctx.addIssue({ code: 'custom', message: 'This saved workspace backup action is no longer supported.' });
+  if (document.scope === 'bucket-backups') {
+    if (!validBucketBackupActions(bucketBackup, document.actions) || document.dns || document.overrides || document.inputRequired?.length
+      || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.observedFingerprint !== null) {
+      ctx.addIssue({ code: 'custom', message: 'A bucket backup plan must contain only the reviewed archive and daily backup setup for its selected storage.' });
+    }
+    return;
+  }
+  if (bucketBackup !== undefined || document.actions.some(action => action.id.startsWith('bucket-backup:'))) {
+    ctx.addIssue({ code: 'custom', message: 'Bucket backups require a separate backup plan.' });
+  }
+  if (document.scope === 'migration-source-version') {
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewBlockers'];
+    if (Object.keys(document).some(key => !fields.includes(key)) || document.observedFingerprint !== null
+      || document.actions.length !== 1 || !migrationVersionActionSchema.safeParse(document.actions[0]).success) {
+      ctx.addIssue({ code: 'custom', message: 'A source version plan must contain only its exact reviewed inspection.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.metadata?.operation === 'migrationSourceVersion')) {
+    ctx.addIssue({ code: 'custom', message: 'Private source version inspection requires its own plan.' });
+  }
+  if (document.scope === 'domain-adoption') {
+    const [action] = document.actions;
+    if (document.actions.length !== 1 || !action || action.resource.kind !== 'domain'
+      || action.id !== `domain:${action.resource.name}` || !action.verified || action.billable || action.requiresConfirm
+      || !(action.type === 'update' && action.metadata?.operation === 'customDomainAdopt'
+        || action.type === 'noop' && action.metadata?.operation === 'domainDnsReady' && action.metadata.dnsEngineReady === true)
+      || document.dns || document.engine || document.overrides || document.inputRequired?.length || document.sourceCommitSha
+      || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.observedFingerprint !== null) {
+      ctx.addIssue({ code: 'custom', message: 'Domain adoption requires one verified existing service domain.' });
+    }
+    return;
+  }
   if (document.scope === 'domain-registration') {
     const [action] = document.actions;
     if (document.actions.length !== 1 || !action || action.resource.kind !== 'domain' || action.resource.provider !== 'cloudflare'
@@ -289,6 +445,31 @@ export const planRunDocumentSchema = z.object({
   }
   if (document.scope === 'dns-engine') {
     const descriptor = document.dns?.descriptor;
+    const handoff = document.dns?.source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(document.dns.source.review) : undefined;
+    // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
+    const releasing = document.dns?.source?.stage === 'release';
+    const handoffLocks = handoff?.success && descriptor?.domain === handoff.data.hostname
+      && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
+      && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
+      && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
+        : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
+          && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
+    const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundReview.safeParse(document.dns.source.review) : undefined;
+    const mx = document.actions[0];
+    const mxSegment = mx && engineSegmentOf(mx);
+    const recovery = document.dns?.source?.recoverId;
+    if ((descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
+      || descriptor.domain !== inbox.data.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.zone)
+      || descriptor.state.environmentId !== inbox.data.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.projectId
+      || document.environmentName !== inbox.data.environment || descriptor.connectionId !== inbox.data.dnsId
+      || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.provider !== 'dns-cloudflare' || mx.resource.kind !== 'domain'
+      || !isDeepStrictEqual(document.lockEnvironmentIds, [inbox.data.sourceId])
+      || (recovery === undefined ? mx.type !== 'create' || mx.metadata?.operation !== 'dnsEngine' || !mxSegment || mxSegment.addresses.length !== 1
+        || mx.id !== 'dns:' + mxSegment.addresses[0] || !/^cloudflare_dns_record\.record_[a-f0-9]+$/.test(mxSegment.addresses[0]!)
+        || mx.resource.name !== inbox.data.hostname + '. MX'
+        : typeof recovery !== 'string' || mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment))) {
+      ctx.addIssue({ code: 'custom', message: 'A dedicated test inbox requires its exact confirmed MX creation or local recovery, and both environment identities.' });
+    }
     const reconciliation = descriptor && document.actions.length === 1
       && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
       && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
@@ -296,7 +477,7 @@ export const planRunDocumentSchema = z.object({
       && document.actions[0]?.resource.name === descriptor.domain
       && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
     if (!descriptor || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || document.lockEnvironmentIds?.length
+      || document.integrationFingerprints || (handoff ? !handoffLocks : !inbox && document.lockEnvironmentIds?.length)
       || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
       || descriptor.state.partition !== 'environment'
       || !reconciliation && document.actions.some(action => {
@@ -309,18 +490,98 @@ export const planRunDocumentSchema = z.object({
       })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
     return;
   }
+  if (document.scope === 'test-inbound-email' || document.actions.some(action => action.metadata?.operation === 'testInboundCreate')) {
+    const review = testInboundReview.safeParse(document.actions[0]?.metadata?.review);
+    if (document.scope !== 'test-inbound-email' || !review.success ||
+      !isDeepStrictEqual(document.actions, [inboundCreateAction(review.data)]) || document.environmentName !== review.data.environment
+      || !isDeepStrictEqual(document.lockEnvironmentIds, [review.data.sourceId]) || document.engine || document.dns
+      || document.overrides || document.inputRequired?.length) {
+      ctx.addIssue({ code: 'custom', message: 'A test inbox must contain one confirmed creation for the reviewed hostname, destination and domain owner.' });
+    }
+    return;
+  }
+  if (document.scope === 'domain-handoff') {
+    const review = handoffReviewSchema.safeParse(document.handoff);
+    const action = document.actions[0];
+    const step = z.enum(handoffSteps).safeParse(action?.metadata?.step);
+    if (!review.success || !step.success || !action || document.actions.length !== 1 || action.metadata?.operation !== 'domainHandoff'
+      || action.id !== `domain-handoff:${step.data}:${review.data.hostname}` || action.resource.kind !== 'domain'
+      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy' } as const)[step.data] || !action.verified
+      || action.resource.name !== review.data.hostname || action.resource.provider !== (step.data === 'detach' ? review.data.sourceProvider : 'cloudflare')
+      || step.data !== 'verify' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
+      || document.inputRequired?.length || document.environmentName !== review.data.targetEnvironment
+      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], step.data !== 'verify' && step.data !== 'release' ? [review.data.sourceId] : [])) {
+      ctx.addIssue({ code: 'custom', message: 'A domain handoff requires one exact reviewed action and both environment identities.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.metadata?.operation === 'domainHandoff') || document.handoff !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'A domain handoff requires its own plan.' });
+  }
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
-  const engineOperations = ['gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseCredentialEnsure',
+  const engineOperations = ['gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
-    'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop',
-    'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'gcpStorageEmpty', 'gcpTeardownCleanup'];
+    'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
+    'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
+  const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
+  if (document.scope === 'project-engine-state') {
+    const review = projectStateReviewSchema.safeParse(management).data;
+    const action = document.actions[0];
+    const segment = action && engineSegmentOf(action);
+    const exact = action && review && document.actions.length === 1 && action.requiresConfirm === true && action.verified === true && action.resource.kind === 'storage'
+      && (review.step !== 'setup' ? action.id === 'project-state:' + review.step && action.type === 'update' && !segment
+        : review.setupPlanId && (action.id === 'project-state:bind' && action.type === 'update' && !segment
+          || action.id === 'project-state:setup' && action.type === 'create' && action.billable === true && segment?.id === 'opentofu:' + review.setupPlanId));
+    if (!exact || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
+      ctx.addIssue({ code: 'custom', message: 'Project state requires its exact reviewed setup or transfer action.' });
+    return;
+  }
+  if (management !== undefined || document.actions.some(a => a.id.startsWith('project-state:'))) {
+    ctx.addIssue({ code: 'custom', message: 'Project state setup and transfer require their own review.' });
+  }
   if (document.scope === 'infrastructure-engine') {
     const engine = (document as { engine?: { planId?: unknown } }).engine;
+    const host = (engine as { databaseHost?: { identity?: { id?: string } } } | undefined)?.databaseHost;
+    const hostLock = host === undefined ? !document.lockEnvironmentIds?.length : typeof host?.identity?.id === 'string'
+      && isDeepStrictEqual(document.lockEnvironmentIds, [host.identity.id]);
+    const hostStage = document.actions.find(action => ['gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
+    if (hostStage && (!host || document.actions.length !== 1 || !hostStage.verified || hostStage.resource.provider !== 'gcp'
+      || hostStage.resource.kind !== 'environment' || engineSegmentOf(hostStage)
+      || !(hostStage.id === 'database-host:logins' && hostStage.metadata?.operation === 'gcpDatabaseHostLogins' && hostStage.requiresConfirm === true
+        && ['update', 'destroy'].includes(hostStage.type) || hostStage.id === 'database-host:forget' && hostStage.metadata?.operation === 'gcpDatabaseHostForget' && hostStage.type === 'update'))) {
+      ctx.addIssue({ code: 'custom', message: 'The tenant login and detach stages require their exact reviewed host and action.' });
+    }
     if (typeof engine?.planId !== 'string' || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || document.lockEnvironmentIds?.length
+      || document.integrationFingerprints || !hostLock
       || document.actions.some((action) => action.type !== 'noop' && !engineSegmentOf(action)
         && !engineOperations.includes(String(action.metadata?.operation)))) {
       ctx.addIssue({ code: 'custom', message: 'Engine plans contain only reviewed engine changes and Hypervibe-owned secret actions.' });
+    }
+    const hostAccess = document.actions.find(action => action.metadata?.operation === 'gcpDatabaseHostAccess');
+    if (hostAccess) {
+      const metadata = hostAccess.metadata!;
+      if (document.actions.length !== 1 || !hostAccess.verified || !hostAccess.requiresConfirm || hostAccess.type !== 'update'
+        || hostAccess.resource.kind !== 'project' || hostAccess.resource.provider !== 'gcp' || engineSegmentOf(hostAccess)
+        || !z.uuid().safeParse(metadata.planId).success || hostAccess.id !== 'database-host-access:' + metadata.planId
+        || metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId || hostAccess.resource.name === metadata.gcpProjectId
+        || !isDeepStrictEqual(document.lockEnvironmentIds, [metadata.hostEnvironmentId])) {
+        ctx.addIssue({ code: 'custom', message: 'Database host IAM requires one exact reviewed grant stage locked to both environments.' });
+      }
+    }
+    const observer = document.actions.find(action => action.metadata?.operation === 'gcpRuntimeObserverSetup');
+    if (observer && (document.actions.filter(a => a.type !== 'noop').length !== 1 || observer.type !== 'update'
+      || observer.resource.kind !== 'environment' || observer.resource.name !== document.environmentName || observer.resource.provider !== 'gcp'
+      || !observer.verified || observer.requiresConfirm !== true || typeof observer.metadata?.setupPlanId !== 'string'
+      || !/^setup-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(observer.metadata.setupPlanId)
+      || observer.id !== 'gcp-monitoring:' + observer.metadata.setupPlanId || engineSegmentOf(observer)
+      || observer.metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId)) {
+      ctx.addIssue({ code: 'custom', message: 'Project monitoring requires its exact isolated, owner-reviewed Google setup plan.' });
+    }
+    // Removing the app's shared database server is a plan of its own: exactly one of its two steps, and never inside an environment's plan.
+    const serverSteps = document.actions.filter((action) => action.metadata?.operation === 'gcpSharedDatabase' && ['unprotect-server', 'remove-server'].includes(String(action.metadata.step)));
+    const serverRemoval = (engine as { serverRemoval?: unknown } | undefined)?.serverRemoval === true;
+    if ((serverSteps.length > 0 || serverRemoval) && !(serverRemoval && serverSteps.length === 1 && document.actions.length === 1)) {
+      ctx.addIssue({ code: 'custom', message: 'A plan to remove the shared database server holds exactly that one step and nothing else.' });
     }
     return;
   }
@@ -387,8 +648,8 @@ export const planRunDocumentSchema = z.object({
     if (!keys.length || new Set(keys).size !== keys.length || document.actions.length !== keys.length
       || new Set(document.actions.map(action => action.resource.name)).size !== keys.length
       || document.actions.some(action => !isScopedSecretAction(action) || !keys.includes(action.resource.name))
-      || !document.observedFingerprint || !document.overrides?.delegatedSecretVarsEncrypted
-      || Object.keys(document.overrides).some(key => !['delegatedSecretKeys', 'delegatedSecretVarsEncrypted'].includes(key))
+      || !document.observedFingerprint || !document.overrides || !(document.overrides.delegatedSecretVarsEncrypted || recaptchaRuntime)
+      || Object.keys(document.overrides).some(key => !['delegatedSecretKeys', 'delegatedSecretVarsEncrypted', 'recaptchaRuntimePairEncrypted'].includes(key))
       || document.sourceCommitSha || document.integrationFingerprints || document.lockEnvironmentIds?.length || document.inputRequired?.length) {
       ctx.addIssue({ code: 'custom', message: 'Secret-only plans require exact selected delegated keys, encrypted input, verified bound targets and no other actions or deployment inputs.' });
     }
@@ -813,11 +1074,35 @@ function dnsZoneLockKey(zone: z.infer<typeof dnsPlanDescriptorSchema>['zone']): 
 
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
+  if (document.scope === 'test-inbound-email') return [dnsZoneLockKey(testInboundReview.parse(document.actions[0]?.metadata?.review).zone)];
+  if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
   if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];
   if (document.scope !== 'infrastructure-engine') return undefined;
+  const locks = new Set<string>();
   const domains = new Set<string>();
   for (const action of document.actions) {
     if (action.type === 'noop') continue;
+    const segment = engineSegmentOf(action);
+    const awsNativeDomain = segment?.addresses.some(address => /^(aws_acm_certificate|aws_cloudfront_distribution)\./.test(address));
+    if (awsNativeDomain || action.resource.provider === 'aws' && (action.resource.kind === 'domain' || action.id.startsWith('domain:'))) {
+      const claim = z.object({ intent: z.object({ domain: dnsHostnameSchema, additional: z.literal(true).optional() }), dns: dnsSpecSchema,
+        retire: z.boolean() });
+      const saved = z.object({ domainReview: claim.optional(), domainReviews: z.array(claim).optional(), planId: z.string() }).parse(document.engine);
+      const claims = saved.domainReviews ?? (saved.domainReview ? [saved.domainReview] : []);
+      if (saved.domainReviews && saved.domainReview || new Set(claims.map(review => review.intent.domain)).size !== claims.length ||
+        claims.filter(review => !review.intent.additional).length > 1) throw new Error('Conflicting AWS hostname claims.');
+      const forget = action.metadata?.operation === 'awsDomainForget';
+      const kind = action.id.startsWith('domain:certificate') ? 'certificate' : 'distribution';
+      const review = claims.find(({ intent }) => action.id === (forget ? 'aws-domain-forget:' + intent.domain : awsDomainResource(intent.domain, intent.additional, kind).actionId));
+      if (!review || action.resource.provider !== 'aws' || action.resource.kind !== 'domain' || !action.requiresConfirm ||
+        !dnsHostnameBelongsToZone(review.intent.domain, review.dns.zone.name)) throw new Error('Invalid AWS custom-domain claim.');
+      const expected = awsDomainResource(review.intent.domain, review.intent.additional, kind);
+      if (forget ? !review.retire || segment || action.type !== 'update' || action.resource.name !== review.intent.domain
+        : action.resource.name !== expected.name || segment?.id !== 'opentofu:' + saved.planId || segment.addresses.length !== 1 || segment.addresses[0] !== expected.address)
+        throw new Error('Invalid AWS custom-domain action.');
+      locks.add(dnsZoneLockKey(dnsZoneIdentity(review.dns)));
+      continue;
+    }
     const forget = action.metadata?.operation === 'gcpDomainForget';
     if (!forget && !action.id.startsWith('domain:')) continue;
     const domain = forget ? action.metadata?.domain : action.id.slice('domain:'.length);
@@ -830,7 +1115,7 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
     }
     domains.add(domain);
   }
-  if (!domains.size) return undefined;
+  if (!domains.size) return locks.size ? [...locks].sort() : undefined;
   const claims = z.object({ domainClaims: z.record(z.string(), z.object({ zone: dnsPlanDescriptorSchema.shape.zone,
     connectionScope: z.string().min(1).optional(), owner: z.string().optional() }).strict()) }).passthrough().parse(document.engine).domainClaims;
   for (const [domain, claim] of Object.entries(claims)) {
@@ -838,11 +1123,19 @@ function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
       throw new Error('The DNS owner does not belong to the saved hostname.');
     }
   }
-  return [...new Set([...domains].map(domain => {
+  for (const domain of domains) {
     const claim = claims[domain];
     if (!claim) throw new Error('The exact domain claim has no saved native DNS zone.');
-    return dnsZoneLockKey(claim.zone);
-  }))].sort();
+    locks.add(dnsZoneLockKey(claim.zone));
+  }
+  return [...locks].sort();
+}
+
+export function approvalToken(action: PlanAction): string {
+  if (action.type === 'replace' || action.type === 'destroy') return `${action.type}:${action.id}`;
+  if (action.metadata?.engineAdopt === true) return `adopt:${action.id}`;
+  if (action.metadata?.engineMajorUpgrade === true) return `upgrade:${action.id}`;
+  return action.id;
 }
 
 export class ConvergeExecutor {
@@ -851,6 +1144,7 @@ export class ConvergeExecutor {
   loadPlan(planRunId: string): { run: Run; document: PlanRunDocument } | { error: string } {
     const run = this.runRepo.findById(planRunId);
     if (!run) return { error: `Plan ${planRunId} not found. Run hv_plan first.` };
+    if (run.type === 'plan' && run.status === 'cancelled') return { error: `Plan ${planRunId} was cancelled. Run hv_plan again.` };
     const parsed = planRunDocumentSchema.safeParse(run.plan);
     if (run.type !== 'plan' || !parsed.success) {
       return { error: `Run ${planRunId} is not a valid persisted hv_plan. Re-run hv_plan.` };
@@ -943,9 +1237,12 @@ export class ConvergeExecutor {
       };
     }
     const applyRun = reservation.run;
+    // Whatever goes wrong below, the run must not be left holding its environment.
+    try {
 
     const receipts: ActionReceipt[] = [];
-    const unconfirmed = ordered.find(action => requiresActionConfirmation(action) && !confirmed.has(action.id));
+    // The id alone, or the kind-qualified form hv_launch shows, which cannot be reused for a different kind of change.
+    const unconfirmed = ordered.find(action => requiresActionConfirmation(action) && !confirmed.has(action.id) && !confirmed.has(approvalToken(action)));
     if (unconfirmed) {
       const message = `Requires explicit confirmation: pass confirmActions: ["${unconfirmed.id}"]`;
       for (const action of ordered) {
@@ -1090,5 +1387,11 @@ export class ConvergeExecutor {
       ...(firstError ? { error: firstError } : {}),
       receipts,
     };
+    } catch (error) {
+      if (this.runRepo.findById(applyRun.id)?.status === 'running') {
+        this.runRepo.updateStatus(applyRun.id, 'failed', `The apply stopped unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      throw error;
+    }
   }
 }

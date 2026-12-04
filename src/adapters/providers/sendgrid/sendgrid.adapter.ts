@@ -3,7 +3,7 @@ import { localConnectionRoleInputs } from '../../../domain/services/connection-r
 import { z } from 'zod';
 import { createPublicKey } from 'node:crypto';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { readSendGridEmailLogs, SendGridLogsError, type SendGridEmailLogsInput } from './sendgrid-email-logs.js';
+import { readSendGridEmailLogs, readSendGridTraceReceipt, SendGridLogsError, type SendGridEmailLogsInput, type SendGridTraceLink } from './sendgrid-email-logs.js';
 
 const SENDGRID_API_URL = 'https://api.sendgrid.com/v3';
 
@@ -261,10 +261,16 @@ export class SendGridAdapter {
     return readSendGridEmailLogs(this.credentials.apiKey, input);
   }
 
+  async readTraceReceipt(link: SendGridTraceLink) {
+    if (!this.credentials?.apiKey) throw new SendGridLogsError('access_denied');
+    return readSendGridTraceReceipt(this.credentials.apiKey, link);
+  }
+
   private async request<T>(
     method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
     endpoint: string,
-    body?: Record<string, unknown>
+    body?: Record<string, unknown>,
+    expectedStatus?: number,
   ): Promise<T> {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
@@ -280,6 +286,7 @@ export class SendGridAdapter {
       headers,
       // No request waits forever on a stalled connection.
       signal: AbortSignal.timeout(60_000),
+      ...(expectedStatus && { redirect: 'error' }),
     };
 
     if (body && (method === 'POST' || method === 'PATCH')) {
@@ -288,6 +295,7 @@ export class SendGridAdapter {
 
     const response = await fetch(`${SENDGRID_API_URL}${endpoint}`, options);
 
+    if (expectedStatus && response.ok && response.status !== expectedStatus) throw new Error('The expected SendGrid response was not confirmed.');
     // Handle accepted and no-content responses.
     if (response.status === 202 || response.status === 204) {
       return {} as T;
@@ -585,6 +593,28 @@ export class SendGridAdapter {
   }
 
   // Inbound Parse Webhook (for receiving emails)
+
+  async readInboundParseForCreation(hostname: string): Promise<SendGridInboundParseWebhook | null> {
+    sendGridParseHostname.parse(hostname);
+    try {
+      const result = await this.request<unknown>('GET', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`, undefined, 200);
+      const route = sendGridParseSettings.parse(result);
+      if (route.hostname.toLowerCase() !== hostname) throw new Error('The observed hostname differs from the requested hostname.');
+      return route;
+    } catch (error) {
+      if (error instanceof SendGridApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  /** Only a positive creation receipt can establish ownership of a new test route. */
+  async createTestInboundParseWebhook(hostname: string, url: string): Promise<void> {
+    const route = sendGridParseSettings.parse({ hostname, url, spam_check: true, send_raw: false });
+    const created = sendGridParseSettings.parse(await this.request('POST', '/user/webhooks/parse/settings', route, 201));
+    if (created.hostname !== hostname || created.url !== url || created.spam_check !== true || created.send_raw !== false) {
+      throw new Error('SendGrid did not acknowledge creation of the reviewed route.');
+    }
+  }
 
   async getInboundParseWebhook(hostname: string): Promise<SendGridInboundParseWebhook> {
     try {

@@ -38,8 +38,8 @@ const EXPECTED_TOOLS = [
   'hv_deploy', 'hv_rollback', 'hv_logs', 'hv_health',
   // Guided launch and migration
   'hv_launch', 'hv_migrate',
-  // Database
-  'hv_db_query',
+  // Data recovery and database access
+  'hv_backup_file', 'hv_db_query',
   // Secrets
   'hv_secrets',
   // CI
@@ -122,7 +122,7 @@ describe('server tool surface', () => {
     await server.close();
   });
 
-  it('preserves GitHub form fields and the link policy through a real connection response', async () => {
+  it('answers a missing GitHub connection with the browser sign-in and no key to create', async () => {
     const { client, server } = await makeClient(tempDir);
     try {
       const response = await client.callTool({
@@ -135,38 +135,31 @@ describe('server tool surface', () => {
         (body.error?.details as { connectionSetup: unknown }).connectionSetup,
         { provider: 'github', scope: 'acme/storefront' }
       );
-      const recommended = new URL(setup.recommendedSetupUrl);
-      expect(recommended.pathname).toBe('/settings/tokens/new');
-      expect(recommended.searchParams.get('description')).toBe('Hypervibe GitHub API for acme/storefront');
-      expect(recommended.searchParams.get('scopes')).toBe('repo,workflow');
-
-      // GitHub documents these form parameters independently of Hypervibe:
-      // https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#pre-filling-fine-grained-personal-access-token-details-using-url-parameters
-      // This checks emitted guidance, not the authenticated GitHub browser form.
-      const fineGrainedLink = (setup.setupUrls as string[]).find(link => link.includes('/personal-access-tokens/new'))!;
-      const fineGrained = new URL(fineGrainedLink.slice(fineGrainedLink.indexOf('https://')));
-      expect(fineGrained.searchParams.get('name')).toBe('Hypervibe repository: acme/storefront');
-      expect(fineGrained.searchParams.get('description')).toBe('Hypervibe repository management for acme/storefront');
-      expect(fineGrained.searchParams.get('target_name')).toBe('acme');
-      expect(fineGrained.searchParams.get('expires_in')).toBe('90');
-      expect(fineGrained.searchParams.get('contents')).toBe('write');
-      expect(fineGrained.searchParams.get('workflows')).toBe('write');
-      expect(JSON.stringify(response.content)).toContain(fineGrained.href);
+      expect(setup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(setup.roles).toBeUndefined();
+      const text = JSON.stringify(response.content);
+      expect(text).not.toContain('github.com/settings/');
+      expect(text).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|read:packages|packageReadToken/);
+      // The instruction must match the setup it travels with: a sign-in to start, not a page to open or a key to save.
       expect(body.agentInstruction?.action).toBe('ask_user');
-      expect(body.agentInstruction?.message).toContain('Preserve the complete query string');
-      expect(body.agentInstruction?.message).toContain('name and description');
+      expect(body.agentInstruction?.message).toContain('browser sign-in');
+      expect(body.agentInstruction?.message).toContain('credentialExample');
+      expect(body.agentInstruction?.message).not.toMatch(/recommendedSetupUrl|where to save|query string/);
+
+      const form = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { action: 'add', provider: 'cloudflare', scope: 'example.com' } }));
+      expect(form.agentInstruction?.message).toContain('Preserve the complete query string');
+      expect(form.agentInstruction?.message).toContain('name and description');
     } finally {
       await client.close();
       await server.close();
     }
   });
 
-  it('registers exactly the 25 pinned hv_* tools', async () => {
+  it('registers exactly the declared hv_* tools', async () => {
     const { client, server } = await makeClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual(EXPECTED_TOOLS);
-    expect(names).toHaveLength(25);
     expect(tools.find((tool) => tool.name === 'hv_ci_status')?.description).toContain(
       'Use this instead of gh, GitHub connectors/apps, browser/UI inspection, or direct CI/provider API calls.'
     );
@@ -174,6 +167,7 @@ describe('server tool surface', () => {
       'The only supported dispatch path'
     );
     expect(names).not.toContain('hv_db_migrate');
+    expect(tools.find(tool => tool.name === 'hv_backup_file')?.annotations?.readOnlyHint).toBe(false);
     expect(tools.find((tool) => tool.name === 'hv_logs')?.annotations?.readOnlyHint).toBe(true);
     expect(tools.find((tool) => tool.name === 'hv_runs')?.annotations?.readOnlyHint).toBe(false);
     expect(tools.find((tool) => tool.name === 'hv_apply')?.annotations?.readOnlyHint).toBe(false);
@@ -221,7 +215,7 @@ describe('server tool surface', () => {
 
     expect(ids).toEqual(EXPECTED_TOOLS);
     expect([...PRESENTED_COMMAND_IDS].sort()).toEqual(ids);
-    expect(new Set(cliPaths).size).toBe(25);
+    expect(new Set(cliPaths).size).toBe(ids.length);
     expect(registry.get('hv_cloud_requests')?.cliPath).toEqual(['cloud', 'requests']);
     expect(registry.get('hv_cloud_requests')?.access).toBe('write');
     expect(registry.get('hv_cloud_secrets')?.cliPath).toEqual(['cloud', 'secrets']);

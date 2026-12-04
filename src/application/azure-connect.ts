@@ -1,5 +1,5 @@
 import type { EngineConnectStep } from './cloud-engines.js';
-import { AzureEngineCredentialsSchema } from '../adapters/providers/azure/azure-engine.adapter.js';
+import { AzureEngineCredentialsSchema, inspectAzureCredential, verifyAzureDeployAccess } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -7,8 +7,11 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { signInToAzure, type AzureSignInSession } from './azure-sign-in.js';
+import { browserAccessPreview, reviewChatSetup, runReviewedAccess } from '../adapters/storage/review-authorization.js';
 import { escapeHtml } from './local-paste-page.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyAzureSetup, listAzureSubscriptions, planAzureSetup, type AzureSetupChange, type AzureSetupPlan, type AzureSubscription } from '../adapters/providers/azure/azure-setup.client.js';
+import { redactExactValues } from '../utils/redact-exact-values.js';
 
 /**
  * Closest Azure region to the app's other environments; West US 2 otherwise. East US 2 was the default until it refused a
@@ -37,8 +40,16 @@ export type AzureConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
   | { status: 'needs_subscription'; subscriptions: AzureSubscription[]; message: string }
-  | { status: 'needs_approval'; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; subscriptionId: string; location: string; resourceGroup: string; message: string };
+
+function accessDisplay(project: Project, session: AzureSignInSession, plan: AzureSetupPlan, visible: AzureSetupChange[]) {
+  const display = redactExactValues({
+    project: project.name, subscriptionName: plan.subscriptionName, subscriptionId: plan.subscriptionId,
+    region: plan.location, signedInAs: plan.signedInAs, changes: visible.map(({ id, change, state }) => ({ id, change, state })),
+  }, [session.accessToken, session.refreshToken].filter(Boolean));
+  return { ...display, target: `Azure subscription ${display.subscriptionName} (${display.subscriptionId})` };
+}
 
 /**
  * One-time Azure setup for a project: sign in once, preview the exact access
@@ -52,12 +63,14 @@ export async function connectAzure(params: {
   subscriptionId?: string;
   /** True only after the person approved the preview in chat. */
   approved?: boolean;
+  setupPreviewId?: string;
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<AzureConnectResult> {
   const location = chooseAzureLocation(params.spec);
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
   const environments = azureEnvironments(params.spec);
+  const monitored = Object.values(params.spec?.environments ?? {}).filter(env => env.hosting.provider === 'azure' && monitorsEnvironment(env));
   const choose = async (session: AzureSignInSession): Promise<AzureSubscription | AzureConnectResult> => {
     const { subscriptions, unreachable } = await listAzureSubscriptions(session);
     if (params.subscriptionId) {
@@ -72,7 +85,12 @@ export async function connectAzure(params: {
     return { status: 'needs_subscription', subscriptions, message: `${session.username} has ${subscriptions.length} Azure subscriptions. Which one should ${params.project.name} run in (and be billed to)?` };
   };
   const planFor = (session: AzureSignInSession, subscription: AzureSubscription) =>
-    planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}) });
+    planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}),
+      ...(repository && Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' && env.hosting.managementState === 'project') ? { projectState: true } : {}),
+      ...(monitored.length ? { monitoringResourceProviders: true } : {}),
+      ...(monitored.some(env => env.runtimeObservation && Object.keys(env.services).length) ? { runtimeObservation: true } : {}),
+      ...(Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' &&
+        Object.values(env.storage ?? {}).some(storage => storage.automatedBackups)) ? { bucketBackupReader: true } : {}) });
 
   let finished: AzureConnectResult | undefined;
   let early: AzureConnectResult | undefined;
@@ -85,15 +103,17 @@ export async function connectAzure(params: {
       if ('status' in subscription) { early = subscription; return undefined; }
       const plan = await planFor(session, subscription);
       const pending = plan.changes.filter((change) => change.state !== 'ok');
+      const display = accessDisplay(params.project, session, plan, pending);
+      const reviewId = browserAccessPreview('azure', display);
       return {
         // The person knows their app, not Azure region codes: the app leads, the region is a small aside.
-        titleHtml: `Set up Hypervibe for ${escapeHtml(params.project.name)}`,
-        leadHtml: `Hypervibe creates its own limited access in your Azure subscription <span title="Subscription ${escapeHtml(subscription.subscriptionId)}">${escapeHtml(subscription.displayName)}</span> and stops using this sign-in. These cost nothing. `
-          + `<span class="muted small nowrap" title="The Azure region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(location)}</span>`,
-        items: pending.map((change) => escapeHtml(change.change)),
+        titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
+        leadHtml: `Hypervibe creates its own limited access in your Azure subscription <span title="Subscription ${escapeHtml(display.subscriptionId)}">${escapeHtml(display.subscriptionName)}</span> and stops using this sign-in. These cost nothing. `
+          + `<span class="muted small nowrap" title="The Azure region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
+        items: display.changes.map((change) => escapeHtml(change.change)),
         approveLabel: `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})`,
         apply: async () => {
-          finished = await finishSetup(params.project, session, plan);
+          finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan));
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -104,30 +124,60 @@ export async function connectAzure(params: {
   const subscription = early ?? await choose(signedIn.session);
   if ('status' in subscription) return subscription;
   const plan = await planFor(signedIn.session, subscription);
-  if (params.approved && params.subscriptionId === subscription.subscriptionId) return finishSetup(params.project, signedIn.session, plan);
+  const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
+  const approval = reviewChatSetup(params.project, 'azure', plan, display, params.approved && params.subscriptionId === subscription.subscriptionId ? params.setupPreviewId : undefined);
+  if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan));
   return {
-    status: 'needs_approval', subscriptionId: subscription.subscriptionId, subscriptionName: subscription.displayName, location, signedInAs: plan.signedInAs,
-    changes: plan.changes.map(({ id, change, state }) => ({ id, change, state })),
-    message: `Signed in to Azure as ${plan.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${subscription.displayName} to set up Hypervibe's access (they cost nothing).`,
+    status: 'needs_approval', setupPreviewId: approval.setupPreviewId, subscriptionId: display.subscriptionId, subscriptionName: display.subscriptionName, location: display.region, signedInAs: display.signedInAs,
+    changes: display.changes,
+    message: (params.approved ? 'Please review the current setup before approving it. ' : '') + `Signed in to Azure as ${display.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${display.subscriptionName} to set up Hypervibe's access (they cost nothing).`,
   };
 }
 
 async function finishSetup(project: Project, session: AzureSignInSession, plan: AzureSetupPlan): Promise<AzureConnectResult> {
-  const scope = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
+  const scope = (plan.stateOperator ? plan.repository : undefined) ?? parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
   // Reuse this computer's secret for the same deploy identity while it is valid for another month.
   const secretStore = getSecretStore();
-  const stored = new ConnectionRepository().findAllByProvider('azure').map((connection) => {
-    try { return AzureEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)); } catch { return undefined; }
-  }).find((credentials) => credentials?.subscriptionId === plan.subscriptionId && credentials.resourceGroup === plan.resourceGroup
-    && Date.parse(credentials.clientSecretExpiresAt) - Date.now() > 30 * 24 * 3600 * 1000);
-  const applied = await applyAzureSetup(session, plan, { createSecret: !stored });
-  const secret = applied.secret ? { clientSecret: applied.secret.value, clientSecretExpiresAt: applied.secret.expiresAt }
-    : stored && stored.clientId === applied.clientId ? { clientSecret: stored.clientSecret, clientSecretExpiresAt: stored.clientSecretExpiresAt } : undefined;
-  if (!secret) return { status: 'failed', message: 'Hypervibe could not create or find its Azure client secret. Run setup again.' };
-  const saved = await saveConnection('azure', {
-    tenantId: plan.tenantId, subscriptionId: plan.subscriptionId, clientId: applied.clientId, deployPrincipalId: applied.servicePrincipalId, ...secret, resourceGroup: plan.resourceGroup, location: plan.location,
-  }, scope, { credentialsSource: 'azure-setup' });
-  if (!saved.success) return { status: 'failed', message: 'Azure access was created, but Hypervibe could not save it on this computer. Run setup again; it reuses what exists.' };
+  const connections = new ConnectionRepository().findAllByProvider('azure').flatMap(connection => {
+    try { return [{ scope: connection.scope, credentials: AzureEngineCredentialsSchema.parse(secretStore.decryptObject(connection.credentialsEncrypted)) }]; }
+    catch { return []; }
+  });
+  const recorded = connections.find(c => c.scope?.toLowerCase() === scope.toLowerCase() && c.credentials.tenantId === plan.tenantId &&
+    c.credentials.subscriptionId === plan.subscriptionId && c.credentials.resourceGroup === plan.resourceGroup)?.credentials;
+  const reusableUntil = Date.now() + 30 * 24 * 3600_000;
+  let stored;
+  if (plan.stateOperator) {
+    const expected = plan.operatorEnrollment ?? plan.workloadIdentity;
+    if (expected && recorded?.clientId === expected.clientId && recorded.deployPrincipalId === expected.principalId && Date.parse(recorded.clientSecretExpiresAt) > reusableUntil) {
+      const status = await inspectAzureCredential(recorded);
+      if (status === 'unknown') return { status: 'failed', message: 'Azure could not verify this computer’s existing deployment credential. Check the connection and retry.' };
+      if (status === 'verified') stored = recorded;
+    }
+  } else {
+    stored = connections.map(c => c.credentials).find(credentials => credentials.subscriptionId === plan.subscriptionId && credentials.resourceGroup === plan.resourceGroup &&
+      Date.parse(credentials.clientSecretExpiresAt) > reusableUntil);
+  }
+  const applied = await applyAzureSetup(session, plan, { createSecret: !stored, ...(plan.stateOperator && recorded?.projectStateAccess && { storedOperator: recorded.projectStateAccess }) });
+  let persisted = false;
+  try {
+    const secret = applied.secret ? { clientSecret: applied.secret.value, clientSecretExpiresAt: applied.secret.expiresAt }
+      : stored && stored.clientId === applied.clientId && (!plan.stateOperator || stored.deployPrincipalId === applied.servicePrincipalId) ? { clientSecret: stored.clientSecret, clientSecretExpiresAt: stored.clientSecretExpiresAt } : undefined;
+    if (!secret) return { status: 'failed', message: 'Hypervibe could not create or find its Azure client secret. Run setup again.' };
+    const operator = applied.projectStateAccess ?? (recorded?.clientId === applied.clientId && recorded.deployPrincipalId === applied.servicePrincipalId ? recorded.projectStateAccess : undefined);
+    const credentials = {
+      ...(plan.monitoringResourceProviders || stored?.monitoringResourceProviders ? { monitoringResourceProviders: true } : {}),
+      ...(operator && { projectStateAccess: operator }), tenantId: plan.tenantId, subscriptionId: plan.subscriptionId, clientId: applied.clientId,
+      deployPrincipalId: applied.servicePrincipalId, ...secret, resourceGroup: plan.resourceGroup, location: plan.location,
+    };
+    if (plan.stateOperator && (!applied.projectStateAccess || !(await verifyAzureDeployAccess(credentials)).ok)) {
+      return { status: 'failed', message: 'Azure could not verify both identities. Review the project connection and retry.' };
+    }
+    const saved = await saveConnection('azure', credentials, scope, { credentialsSource: 'azure-setup' });
+    if (!saved.success) return { status: 'failed', message: 'Azure access was created, but Hypervibe could not save it on this computer. Run setup again; it reuses what exists.' };
+    persisted = true;
+  } finally {
+    if (!persisted) await applied.cleanup?.();
+  }
   const verified = await verifyConnection('azure', scope);
   if (verified.kind !== 'verified') return { status: 'failed', message: 'Azure access was created and saved, but the deploy identity could not be used yet. Run setup again in a few minutes.' };
   return { status: 'connected', subscriptionId: plan.subscriptionId, location: plan.location, resourceGroup: plan.resourceGroup,
@@ -139,7 +189,8 @@ export async function connectAzureStep(params: { project: Project; spec?: Projec
   const subscriptionId = typeof params.input.azureSubscriptionId === 'string' ? params.input.azureSubscriptionId : undefined;
   const approved = params.input.azureApproved === true;
   if (approved && !subscriptionId) return { status: 'invalid', result: {}, message: 'azureApproved needs the azureSubscriptionId from the preview.' };
-  const result = await connectAzure({ project: params.project, ...(params.spec ? { spec: params.spec } : {}),
+  const setupPreviewId = typeof params.input.setupPreviewId === 'string' ? params.input.setupPreviewId : undefined;
+  const result = await connectAzure({ project: params.project, ...(setupPreviewId && { setupPreviewId }), ...(params.spec ? { spec: params.spec } : {}),
     ...(subscriptionId ? { subscriptionId } : {}), ...(approved ? { approved: true } : {}) });
   if (result.status === 'needs_subscription') {
     return { status: 'needs_choice', result,
@@ -148,7 +199,7 @@ export async function connectAzureStep(params: { project: Project; spec?: Projec
   }
   if (result.status === 'needs_approval') {
     return { status: 'needs_approval', result,
-      hint: 'Show the user the subscription, region and each change in one short list, then ask them to approve. On approval call again with azureSubscriptionId set to this subscriptionId and azureApproved=true.',
+      hint: 'Show the user the subscription, region and each change in one short list, then ask them to approve. On approval call again with azureApproved=true and the azureSubscriptionId and setupPreviewId from this preview.',
       ask: `Ask the user to approve setting up Hypervibe in Azure subscription ${result.subscriptionName}.` };
   }
   if (result.status === 'waiting') {

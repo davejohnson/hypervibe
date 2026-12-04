@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { projectSpecSchema } from '../spec.schema.js';
 
 type TestEnvironment = {
+  production?: boolean;
   hosting: { provider: string };
   services: Record<string, Record<string, never>>;
   deploy: {
@@ -100,6 +101,7 @@ describe('managed CI promotion desired state', () => {
 
     const defaultAutoDeploy = promotionSpec();
     defaultAutoDeploy.environments.preview = {
+      production: false,
       hosting: { provider: 'railway' },
       services: { web: {} },
       deploy: {

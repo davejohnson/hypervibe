@@ -55,6 +55,15 @@ describe('database restore-drill schema', () => {
     expect(projectSpecSchema.safeParse(nonCanonical).success).toBe(false);
   });
 
+  it('uses the same explicit DevOps owner for the scheduled workflow and its validation', () => {
+    const { production } = project().environments;
+    const app = { hosting: { provider: 'cloudrun' } };
+    const input = { ...project(), primaryEnvironment: 'web', environments: { web: app, drill: production },
+      devops: { code: { provider: 'github', scope: 'owner/restore-drill' }, ci: { provider: 'github-actions' }, canonicalEnvironment: 'drill' } };
+    expect(projectSpecSchema.safeParse(input).success).toBe(true);
+    expect(projectSpecSchema.safeParse({ ...input, devops: { ...input.devops, canonicalEnvironment: 'web' } }).success).toBe(false);
+  });
+
   it('rejects workflow interpolation, multiple SQL statements, and unsafe secret names', () => {
     const base = project();
     const drill = base.environments.production.database.resilience.restoreDrill as Record<string, unknown>;

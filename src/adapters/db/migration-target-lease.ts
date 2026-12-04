@@ -6,6 +6,12 @@ import { ensurePrivateDirectory, hardenPrivateFile } from '../storage/paths.js';
 import { getDb } from './sqlite.adapter.js';
 import type { TransferResources } from '../providers/gcp/gcp-data.client.js';
 
+/** A move stores only non-secret evidence in the same journal as its temporary job. */
+interface JournalEntry extends TransferResources {
+  databaseMoveFingerprint?: string;
+  confirmedCopy?: { tables: number; rows: string };
+}
+
 /**
  * One controller in this Hypervibe installation may operate a migration target at a
  * time. A dedicated SQLite file lets unrelated environments and ordinary state writes
@@ -25,23 +31,23 @@ export function acquireMigrationTargetLease(projectId: string, target: string) {
     db.exec('BEGIN EXCLUSIVE');
     db.exec('CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY CHECK (id = 1), resources TEXT NOT NULL)');
     db.exec('COMMIT');
-    const pending = (): TransferResources | undefined => {
+    const pending = (): JournalEntry | undefined => {
       const row = db.prepare('SELECT resources FROM pending WHERE id = 1').get() as { resources: string } | undefined;
-      return row ? JSON.parse(row.resources) as TransferResources : undefined;
+      return row ? JSON.parse(row.resources) as JournalEntry : undefined;
     };
     return {
       pending,
-      record(resources: TransferResources | null) {
+      record(resources: JournalEntry | null) {
         if (resources === null) {
           db.prepare('DELETE FROM pending WHERE id = 1').run();
           return;
         }
-        // Under the exclusive lock, the only allowed refinement is learning the
-        // immutable UID of the job this attempt created.
+        // A receipt can gain the native UID and then the verified result of that same job.
         const previous = pending();
-        if (previous && !isDeepStrictEqual(
-          { ...previous, jobUid: previous.jobUid ?? resources.jobUid }, { ...resources, jobUid: resources.jobUid },
-        )) {
+        const fixed = ({ jobUid: _uid, recordedAt: _at, confirmedCopy: _confirmed, ...rest }: JournalEntry) => rest;
+        if (previous && (!isDeepStrictEqual(fixed(previous), fixed(resources))
+          || (previous.jobUid !== undefined && previous.jobUid !== resources.jobUid)
+          || (previous.confirmedCopy && !isDeepStrictEqual(previous.confirmedCopy, resources.confirmedCopy)))) {
           throw new Error('An earlier transfer still has outstanding cleanup.');
         }
         db.prepare('INSERT OR REPLACE INTO pending (id, resources) VALUES (1, ?)').run(JSON.stringify(resources));

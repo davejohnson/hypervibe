@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { GitHubWorkflowPublicationPort, GitHubPullRequestSummary, PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
+import { GITHUB_PULL_REQUEST_PAGE_SIZE, type GitHubWorkflowPublicationPort, type GitHubPullRequestSummary, type PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import type { ManagedGitHubFile } from './github-infrastructure.service.js';
 
@@ -17,10 +17,12 @@ export async function publishManagedWorkflow(params: {
     files: params.desiredFiles.map(file => ({path: file.path, hash: digest(file.content)})), retiredPaths: params.retiredPaths});
   let branch = legacyBranch;
   let priorPull: number | undefined;
+  const remainingLegacyPulls: number[] = [];
   const pending = (pull: {number: number; html_url: string}, head: string) => ({success: false, status: 'pending' as const,
     message: 'Review the managed workflow pull request before deploying.',
     data: {repository, branch, head, baseBranch, pullRequestNumber: pull.number, pullRequestUrl: pull.html_url,
       ...(priorPull ? {previousPullRequestNumber: priorPull, recovery: 'A fresh branch leaves the earlier closed publication intact.'} : {})}});
+  let earlierProposal: ReturnType<typeof pending> | undefined;
   const exactPull = (pull: GitHubPullRequestSummary) => Number.isSafeInteger(pull.number) && pull.number > 0
     && pull.base.ref === baseBranch && pull.head.ref === branch && /^[a-f0-9]{40}$/.test(pull.head.sha)
     && [pull.head.repo, pull.base.repo].every(source => source?.full_name.toLowerCase() === repository.toLowerCase());
@@ -31,28 +33,50 @@ export async function publishManagedWorkflow(params: {
       let receipt = audit.findByResource('github-workflow-publication', scope, 1).at(0)?.details;
       const filter = {head: owner + ':' + branch, state: 'all' as const};
       const [ref, pulls] = await Promise.all([adapter.getRef(owner, repo, 'heads/' + branch), adapter.listPullRequests(owner, repo, filter)]);
-      if (ref && ref.ref !== 'refs/heads/' + branch || pulls.length > 1 || pulls.some(pull => !exactPull(pull))) {
+      // Older publishers reused the legacy branch. Its first page must cover the whole history.
+      const ambiguousHistory = pulls.length > 1 && (branch !== legacyBranch || pulls.length >= GITHUB_PULL_REQUEST_PAGE_SIZE
+        || pulls.some(pull => pull.state !== 'closed') || new Set(pulls.map(pull => pull.number)).size !== pulls.length);
+      if (ref && ref.ref !== 'refs/heads/' + branch || pulls.some(pull => !exactPull(pull)) || ambiguousHistory) {
         return blocked('Publication history is ambiguous. Review the repository, head and base of the existing pull request, then run hv_plan again.');
       }
-      const pull = pulls[0];
+      const newestFirst = [...pulls].sort((a, b) => b.number - a.number);
+      const pull = newestFirst.at(0);
       if (pull) {
         if (ref && ref.object.sha !== pull.head.sha || receipt && (pull.head.sha !== receipt.head || receipt.pullNumber && receipt.pullNumber !== pull.number)) {
           return blocked('The publication head changed. Review the new commits on the existing branch before publishing.');
         }
         if (pull.state === 'closed') {
+          if (branch === legacyBranch) {
+            // A legacy publisher can add a closed PR while one of our earlier successors is open.
+            // Inspect the original v2 branch and each successor chain before creating a new one.
+            remainingLegacyPulls.push(...newestFirst.map(previous => previous.number));
+            branch = legacyBranch + '-v2';
+            continue;
+          }
           priorPull = pull.number;
           branch = legacyBranch + '-after-' + priorPull;
           continue;
         }
-        if (!ref || !receipt || receipt.intent !== intent || pull.merged_at !== null) {
+        if (pull.state !== 'open' || !ref || !receipt || receipt.intent !== intent || pull.merged_at !== null) {
           return blocked('An active pull request already uses this publication branch. Review or finish ' + pull.html_url + ' before applying another publication.');
         }
-        return pending(pull, pull.head.sha);
-      }
-      if (ref && (!receipt || receipt.head !== ref.object.sha)) {
+        if (earlierProposal) return blocked('Several publication branches have open pull requests. Review them before publishing another workflow.');
+        if (!remainingLegacyPulls.length) return pending(pull, pull.head.sha);
+        earlierProposal = pending(pull, pull.head.sha);
+      } else if (ref && (!receipt || receipt.head !== ref.object.sha)) {
         return blocked('This branch has work without an exact publication receipt. Review its commits and open or finish a pull request before applying again.');
       }
       if (branch === legacyBranch) { branch = legacyBranch + '-v2'; continue; }
+      if (!pull && (ref || receipt) && (remainingLegacyPulls.length || earlierProposal)) {
+        return blocked('An unfinished publication on ' + branch + ' needs review before publishing another workflow.');
+      }
+      const nextLegacyPull = remainingLegacyPulls.pop();
+      if (nextLegacyPull !== undefined) {
+        priorPull = nextLegacyPull;
+        branch = legacyBranch + '-after-' + priorPull;
+        continue;
+      }
+      if (earlierProposal) return earlierProposal;
       if (receipt && (receipt.intent !== intent || (!ref && receipt.baseSha !== baseSha))) {
         if (ref) return blocked('An unfinished publication has different reviewed workflow inputs. Review its branch before retrying.');
         receipt = undefined;

@@ -47,6 +47,13 @@ struct CurrentCoreStatusContractTests {
         )
         #expect(observation.verified)
         #expect(observation.engine == nil)
+        // The dashboard lists each waiting change with Hypervibe's reason for it.
+        #expect(observation.driftedResources == [
+            DriftedResource(
+                kind: "service", name: "web", actionType: "create", provider: "railway",
+                reason: "Service \"web\" is not deployed on railway"
+            ),
+        ])
         #expect(throws: HypervibeClientError.self) {
             try HypervibeResponseMapper.decodeObservation(
                 fixture("plannedProvider"), attemptedAt: Date(timeIntervalSince1970: 500), previous: nil
@@ -134,6 +141,61 @@ struct CurrentCoreStatusContractTests {
 
         let catalog = try HypervibeResponseMapper.decodeConnectionCatalog(refreshFixture("catalog"))
         #expect(!catalog.providers.isEmpty)
+
+        // The dashboard shows what this project needs. Another project's saved
+        // credential is in the catalog but is not one of this project's needs.
+        let needs = try HypervibeResponseMapper.decodeConnectionNeeds(refreshFixture("connectionNeeds"))
+        #expect(needs == [
+            ConnectionNeed(provider: "cloudrun", status: .missing, purposes: ["hosting"], environments: ["production"]),
+            ConnectionNeed(provider: "cloudsql", status: .missing, purposes: ["database"], environments: ["production"]),
+        ])
+        #expect(catalog.connections.contains { $0.provider == "sendgrid" })
+        #expect(!catalog.connections.contains { saved in needs.contains { $0.mayUse(saved) } })
+        #expect(HypervibeMCPClient.connectionNeedsArguments(projectName: "shop")
+            == ["project": "shop", "view": "requirements"])
+    }
+
+    @Test
+    func actionsUsageDecodesTheCurrentAnswer() throws {
+        let usage = try #require(try HypervibeResponseMapper.decodeActionsUsage(refreshFixture("ciUsage")))
+        #expect(usage == .reported(ActionsUsage.Report(
+            account: "example",
+            currency: "USD",
+            through: "2026-11-16",
+            accountTotals: .init(minutes: 550, usage: 15.2, billable: 8),
+            projectTotals: .init(minutes: 400, usage: 3.2, billable: 0),
+            projectedUsage: 28.5,
+            projectedBillable: 15
+        )))
+        #expect(usage.headline == "GitHub Actions $8.00 billed so far")
+        #expect(usage.caption == "example's account, through Nov 16")
+        #expect(usage.lines.map { "\($0.label): \($0.value)" } == [
+            "Billed so far this month: $8.00",
+            "On track to be billed: $15.00",
+            "This project's part of the bill: $0.00",
+            "Minutes run, charged or free: 550 minutes · 400 minutes here",
+        ])
+        #expect(HypervibeMCPClient.actionsUsageArguments(projectName: "shop")
+            == ["project": "shop", "include": ["usage"]])
+        // An answer with no usage section (an older Hypervibe) shows nothing.
+        #expect(try HypervibeResponseMapper.decodeActionsUsage(refreshFixture("ciDefinitions")) == nil)
+    }
+
+    @Test
+    func unreadableActionsUsageIsShownAsItsReasonNeverAsZero() throws {
+        let blocked = Data(#"{"ok":true,"data":{"usage":{"state":"unknown","reason":"Its token needs the \"user\" scope."}}}"#.utf8)
+        let usage = try #require(try HypervibeResponseMapper.decodeActionsUsage(blocked))
+        #expect(usage == .unknown(reason: "Its token needs the \"user\" scope."))
+        #expect(usage.lines.isEmpty)
+        #expect(usage.headline == "GitHub Actions not available")
+        // A report missing its totals is not a report.
+        let partial = Data(#"{"ok":true,"data":{"usage":{"state":"reported","account":"a","currency":"USD","through":"2026-11-02"}}}"#.utf8)
+        #expect(try HypervibeResponseMapper.decodeActionsUsage(partial) == .unknown(reason: "GitHub Actions usage is not available."))
+        // Early in the month the estimate is the word "unknown".
+        let early = Data(#"{"ok":true,"data":{"usage":{"state":"reported","account":"a","currency":"USD","through":"2026-11-02","accountTotals":{"minutes":1,"usage":1,"billable":0},"repositoryTotals":{"minutes":1,"usage":1,"billable":0},"projectedUsage":"unknown","projectedBillable":"unknown"}}}"#.utf8)
+        let lines = try #require(try HypervibeResponseMapper.decodeActionsUsage(early)).lines
+        #expect(lines.contains(.init(label: "On track to be billed", value: "Too early in the month to say")))
+        #expect(lines.contains(.init(label: "Minutes run, charged or free", value: "1 minute · 1 minute here")))
     }
 
     @Test

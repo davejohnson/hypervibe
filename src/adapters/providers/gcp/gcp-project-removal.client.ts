@@ -77,6 +77,38 @@ export async function readGcpProjectLifecycle(fetchImpl: typeof fetch, token: st
   } catch { return { state: 'unknown', reason: `Google did not answer when reading project ${gcpProjectId}.` }; }
 }
 
+/** The labels Hypervibe's setup puts on a Google project it creates, so any computer can tell the project is its own. */
+export const GCP_CREATED_PROJECT_LABELS = { 'managed-by': 'hypervibe', 'hv-created-by': 'bootstrap' } as const;
+
+export type GcpCreationProof = { created: true; by: 'label' | 'setup' } | { created: false } | { unknown: string };
+
+/**
+ * Whether Google itself shows that Hypervibe's setup created this project. It is asked only when this computer has
+ * no record of the creation, which is the case on every computer but the one that ran the setup. A project carries
+ * the creation labels, or, when it was created before those existed, the name and the two identities that only
+ * the creating setup gives a project. A project Hypervibe was merely connected to has neither.
+ */
+export async function readGcpCreationProof(fetchImpl: typeof fetch, token: string, gcpProjectId: string): Promise<GcpCreationProof> {
+  const read = async (url: string) => {
+    const response = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
+    return { status: response.status, body: await response.json().catch(() => undefined) as Record<string, unknown> | undefined };
+  };
+  try {
+    const project = await read(`https://cloudresourcemanager.googleapis.com/v3/projects/${gcpProjectId}`);
+    if (project.status !== 200 || project.body?.projectId !== gcpProjectId) return { unknown: `Reading Google project ${gcpProjectId} returned HTTP ${project.status}.` };
+    const labels = (project.body.labels && typeof project.body.labels === 'object' ? project.body.labels : {}) as Record<string, unknown>;
+    if (Object.entries(GCP_CREATED_PROJECT_LABELS).every(([key, value]) => labels[key] === value)) return { created: true, by: 'label' };
+    if (project.body.displayName !== 'Hypervibe') return { created: false };
+    for (const [account, name] of [['hypervibe-deploy', 'Hypervibe deploy'], ['hypervibe-runtime', 'Hypervibe runtime']] as const) {
+      const email = `${account}@${gcpProjectId}.iam.gserviceaccount.com`;
+      const identity = await read(`https://iam.googleapis.com/v1/projects/${gcpProjectId}/serviceAccounts/${email}`);
+      if (identity.status === 404) return { created: false };
+      if (identity.status !== 200) return { unknown: `Reading the identities of Google project ${gcpProjectId} returned HTTP ${identity.status}.` };
+      if (identity.body?.email !== email || identity.body.displayName !== name) return { created: false };
+    }
+    return { created: true, by: 'setup' };
+  } catch { return { unknown: `Google did not answer when reading project ${gcpProjectId}.` }; }
+}
 
 /** Asks Google to delete the project. Returns the HTTP status, or undefined when no answer arrived; neither proves the outcome. */
 export async function requestGcpProjectDeletion(fetchImpl: typeof fetch, token: string, gcpProjectId: string): Promise<number | undefined> {

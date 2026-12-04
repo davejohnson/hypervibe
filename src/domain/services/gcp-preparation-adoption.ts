@@ -50,7 +50,23 @@ export async function reviewGcpPreparationAdoption(params: {
   project: Project; environmentProjectId?: string; target: Target; token: string; contributionId: string; configuration: EngineConfiguration;
 }): Promise<{ configuration: EngineConfiguration; allowImportAddresses: string[]; existingResourceAddresses: string[] }> {
   const { project, target, token, contributionId } = params;
-  const previous = getCloudPreparation(project, 'cloudrun', params.environmentProjectId);
+  let previous = getCloudPreparation(project, 'cloudrun', params.environmentProjectId);
+  if (!previous?.runtimeServiceAccountUniqueId && params.environmentProjectId) {
+    const byProject = record(project.policies.gcpProjectPreparations);
+    if (!previous && Object.hasOwn(project.policies, 'gcpProjectPreparations') && (!byProject || Object.hasOwn(byProject, params.environmentProjectId))) {
+      throw new Error('The saved preparation for this Google project could not be verified.');
+    }
+    const legacy = getCloudPreparation(project, 'cloudrun');
+    if (legacy?.gcpProjectId === params.environmentProjectId) {
+      const scoped = record(byProject?.[params.environmentProjectId]);
+      if (!previous) previous = legacy;
+      // A permission-only setup can record both accounts without observing the runtime's permanent ID.
+      else if (scoped && !Object.hasOwn(scoped, 'runtimeServiceAccountUniqueId') && Number.isFinite(Date.parse(legacy.preparedAt))
+        && previous.deployServiceAccountEmail === legacy.deployServiceAccountEmail && previous.runtimeServiceAccountEmail === legacy.runtimeServiceAccountEmail) {
+        previous = { ...previous, runtimeServiceAccountUniqueId: legacy.runtimeServiceAccountUniqueId };
+      }
+    }
+  }
   const result = { configuration: params.configuration, allowImportAddresses: [] as string[], existingResourceAddresses: [] as string[] };
   // New-project bootstrap owns its own presence/absence admission. This repairs prior preparation.
   if (!previous || !target.buildSourceBucket) return result;

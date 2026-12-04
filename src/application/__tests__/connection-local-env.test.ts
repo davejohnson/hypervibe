@@ -1,15 +1,32 @@
 import '../providers.js';
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { isProviderOnlyDeployEnvKey } from '../../domain/services/deploy-env-file.js';
 import {
   connectionLocalEnvInputs,
+  connectPageEnvKeys,
   connectionRecoveryDetails,
   connectionRecoveryHint,
   splitActionScopedConnectionBlocks,
 } from '../apply-plan.js';
 
 describe('connection local env inputs', () => {
+  // Package-key guidance reads saved GitHub connections; never the developer's own.
+  let directory: string;
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(tmpdir(), 'hv-connection-local-env-'));
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true });
+  });
+
   it('keeps every provider-declared local credential out of deploy env files', () => {
     const declared = providerRegistry.all().flatMap((provider) =>
       (provider.metadata.credentials?.localEnvInputs ?? []).map((input) => ({
@@ -22,34 +39,19 @@ describe('connection local env inputs', () => {
     expect(declared.filter((input) => !isProviderOnlyDeployEnvKey(input.envKey))).toEqual([]);
   });
 
-  it('selects only slots matching the exact missing provider credential roles', () => {
-    expect(connectionLocalEnvInputs([{
-      provider: 'github',
-      requiredCredentialKeys: ['apiToken'],
-    }]).map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_GITHUB_TOKEN',
-    ]);
+  it('writes no slot for a key Hypervibe takes on its local page, and keeps slots only a file can fill', () => {
+    const slots = (provider: string, requiredCredentialKeys: string[]) =>
+      connectionLocalEnvInputs([{ provider, requiredCredentialKeys }]).map((input) => input.envKey);
 
-    expect(connectionLocalEnvInputs([{
-      provider: 'github',
-      requiredCredentialKeys: ['packageReadToken'],
-    }]).map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-    ]);
-
-    expect(connectionLocalEnvInputs([{
-      provider: 'railway',
-      requiredCredentialKeys: ['apiToken'],
-    }]).map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_RAILWAY_TOKEN',
-    ]);
-
-    expect(connectionLocalEnvInputs([{
-      provider: 'cloudflare',
-      requiredCredentialKeys: ['registrarApiToken'],
-    }]).map((input) => input.envKey)).toEqual([
-      'CLOUDFLARE_REGISTRAR_API_TOKEN',
-    ]);
+    expect(slots('github', ['apiToken'])).toEqual([]);
+    expect(slots('github', ['apiToken', 'packageReadToken'])).toEqual([]);
+    expect(slots('railway', ['apiToken'])).toEqual([]);
+    expect(slots('sendgrid', ['apiKey'])).toEqual([]);
+    expect(slots('cloudflare', ['apiToken'])).toEqual([]);
+    expect(slots('cloudflare', ['registrarApiToken'])).toEqual(['CLOUDFLARE_REGISTRAR_API_TOKEN']);
+    // The page takes only the token: a connection that also needs a file-only value keeps every slot its one file reference reads.
+    expect(slots('cloudflare', ['apiToken', 'accountId'])).toEqual(['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN']);
+    expect(connectPageEnvKeys()).toEqual(['CLOUDFLARE_API_TOKEN', 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_RAILWAY_TOKEN', 'HYPERVIBE_SENDGRID_API_KEY']);
   });
 
   it('exposes safe role-specific slots and connect commands in recovery details', () => {
@@ -59,17 +61,10 @@ describe('connection local env inputs', () => {
       requiredCredentialKeys: ['apiToken', 'packageReadToken'],
     }], { project: 'example' }).connectionSetup;
 
-    expect(setup.localEnvInputs?.map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-      'HYPERVIBE_GITHUB_TOKEN',
-    ]);
-    expect(setup.credentialExample).toContain(
-      'credentialsMap={"apiToken":"HYPERVIBE_GITHUB_TOKEN","packageReadToken":"HYPERVIBE_GITHUB_PACKAGES_TOKEN"}'
-    );
-    for (const envKey of ['HYPERVIBE_GITHUB_TOKEN', 'HYPERVIBE_GITHUB_PACKAGES_TOKEN']) {
-      expect(setup.credentialExample).toContain(envKey);
-      expect(setup.localEnvInputs?.some((input) => input.envKey === envKey)).toBe(true);
-    }
+    // GitHub access is the browser sign-in and the Railway image key is pasted on the local page: nothing to fill in a file.
+    expect(setup.localEnvInputs).toBeUndefined();
+    expect(setup.credentialExample).toBe('hv_connections project="example" provider="github" scope="owner/repository" action="connect"');
+    expect(JSON.stringify(setup)).not.toContain('HYPERVIBE_GITHUB_TOKEN');
   });
 
   it('names each provider and role needed to set up missing deploy inputs', () => {
@@ -91,11 +86,7 @@ describe('connection local env inputs', () => {
       requiredCredentialKeys: ['apiToken', 'packageReadToken'],
     }));
     expect(actionScopedBlocked).toContainEqual(expect.objectContaining({ provider: 'railway', reason: expect.stringContaining('RAILWAY_API_TOKEN') }));
-    expect(connectionLocalEnvInputs(actionScopedBlocked).map((input) => input.envKey)).toEqual([
-      'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-      'HYPERVIBE_GITHUB_TOKEN',
-      'HYPERVIBE_RAILWAY_TOKEN',
-    ]);
+    expect(connectionLocalEnvInputs(actionScopedBlocked)).toEqual([]);
   });
 
   it('ignores an action-scoped connection block when its exact action is already a no-op', () => {
@@ -144,7 +135,12 @@ describe('connection local env inputs', () => {
       reason: 'Repository connection needs another credential',
     }]);
 
-    expect(misleadingReason).not.toContain('For GitHub Actions image deploys');
-    expect(packageRole).toContain('For GitHub Actions image deploys');
+    // A sign-in has nothing to save, so the hint does not talk about files or keys.
+    expect(misleadingReason).toContain('hv_connections provider="github" action="connect"');
+    expect(misleadingReason).not.toMatch(/read:packages|dotenv|\/absolute\/path/);
+    expect(packageRole).toContain('Railway needs one pasted GitHub key (read:packages)');
+    // The key is pasted on the local page, so there is no file path to fill in.
+    expect(packageRole).toContain('action="connect" role="packageReadToken"');
+    expect(packageRole).not.toMatch(/dotenv|\/absolute\/path/);
   });
 });

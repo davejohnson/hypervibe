@@ -416,7 +416,51 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 15,
+    name: 'record_portable_project_owners',
+    up: `CREATE TABLE project_owner_journals (
+      project_name TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE, locator TEXT NOT NULL,
+      revision TEXT, checkpoint_digest TEXT, pending_proof TEXT, status TEXT NOT NULL
+    );
+    CREATE TABLE owner_restore_reviews (id TEXT PRIMARY KEY, locator TEXT NOT NULL, revision TEXT NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE TABLE project_owner_derivations (project_id TEXT PRIMARY KEY, project_name TEXT NOT NULL UNIQUE, encrypted TEXT NOT NULL);
+    CREATE TABLE restored_owner_plans (project_id TEXT NOT NULL, plan_id TEXT NOT NULL, PRIMARY KEY(project_id,plan_id))`,
+  },
+  {
+    version: 16,
+    name: 'record_binding_source_commits',
+    up: `CREATE TABLE environment_binding_sources (
+      environment_id TEXT PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
+      source_commit TEXT NOT NULL
+    );
+    CREATE TRIGGER invalidate_binding_source AFTER UPDATE OF platform_bindings ON environments
+      WHEN OLD.platform_bindings IS NOT NEW.platform_bindings
+      BEGIN DELETE FROM environment_binding_sources WHERE environment_id = NEW.id; END;`,
+  },
 ];
+
+// Previously imported plan reviews were valid only on their originating installation.
+// Retain their records and retire the local reservations for discontinued operations.
+migrations.push({
+  version: 17,
+  name: 'retire_portable_workspace_runs',
+  up: `UPDATE runs SET status = 'cancelled'
+    WHERE type = 'plan' AND (
+      (project_id, id) IN (SELECT project_id, plan_id FROM restored_owner_plans)
+      -- A restore committed the imported runs before verifying them and recording their plan IDs.
+      OR project_id IN (SELECT project_id FROM project_owner_journals WHERE status = 'restoring')
+    );
+
+    UPDATE runs AS a SET status = 'cancelled', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE a.type = 'apply' AND a.status = 'running' AND EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(a.plan) THEN a.plan END) AS link
+      JOIN runs AS p ON p.id = link.value
+      WHERE link.key = 'planRunId' AND link.type = 'text' AND p.type = 'plan'
+        AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+        AND json_extract(CASE WHEN json_valid(p.plan) THEN p.plan END, '$.scope') IN ('owner-enroll', 'owner-vault')
+    );`,
+});
 
 export class SqliteAdapter {
   private db: Database.Database;

@@ -33,12 +33,12 @@ struct ConnectionGuidanceTests {
         let fixture = try ConnectionGuidanceFixture(initialized: true)
         defer { fixture.remove() }
         let client = HypervibeMCPClient(clientVersion: "test")
-        let guidance = try await client.describeConnection(project: fixture.project, provider: "github", scope: "acme/storefront")
+        let guidance = try await client.describeConnection(project: fixture.project, provider: "cloudflare", scope: "example.com")
         let calls = try fixture.calls()
         let arguments = try #require(calls.last?["arguments"] as? [String: Any])
         #expect(arguments["action"] as? String == "describe")
-        #expect(arguments["provider"] as? String == "github")
-        #expect(arguments["scope"] as? String == "acme/storefront")
+        #expect(arguments["provider"] as? String == "cloudflare")
+        #expect(arguments["scope"] as? String == "example.com")
         #expect(arguments["repositoryContext"] as? Bool == true)
         #expect(arguments["project"] == nil)
         #expect(guidance.recommendedSetupURL?.absoluteString == ConnectionGuidanceFixture.formURL)
@@ -66,10 +66,10 @@ struct ConnectionGuidanceTests {
 }
 
 // The fixture speaks MCP over the actual subprocess/Swift SDK boundary.
-// Its static form fields follow GitHub's documented prefill contract; no
+// Its static form fields follow Cloudflare's documented token-template contract; no
 // request-derived provider response or live credential operation is involved.
 private struct ConnectionGuidanceFixture {
-    static let formURL = "https://github.com/settings/personal-access-tokens/new?name=Hypervibe+storefront&description=Hypervibe+repository+management+for+acme%2Fstorefront&target_name=acme&expires_in=90&contents=write"
+    static let formURL = "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=%2A&zoneId=all&name=Hypervibe+DNS+and+domains%3A+example.com"
     let root: URL
     let project: CompanionProject
 
@@ -87,7 +87,7 @@ private struct ConnectionGuidanceFixture {
         const fs=require('node:fs');
         const readline=require('node:readline');
         const catalog={connections:[],availableProviders:{deployment:[{
-          name:'github',displayName:'GitHub',setupHelpUrls:[{label:'Fine-grained token',url:process.argv[3]}]
+          name:'cloudflare',displayName:'Cloudflare',setupHelpUrls:[{label:'DNS token',url:process.argv[3]}]
         }]}};
         readline.createInterface({input:process.stdin}).on('line',line=>{
           const request=JSON.parse(line);if(request.id===undefined)return;
@@ -96,7 +96,7 @@ private struct ConnectionGuidanceFixture {
           else if(request.method==='tools/list')result={tools:['hv_spec','hv_connections'].map(name=>({name,inputSchema:{type:'object',properties:{}}}))};
           else if(request.method==='tools/call'){
             fs.appendFileSync(process.argv[2],JSON.stringify(request.params)+'\n');
-            const description={provider:catalog.availableProviders.deployment[0],connectionSetup:{project:'storefront',scope:'acme/storefront',recommendedSetupUrl:process.argv[3],credentialExample:'hv_connections provider=github credentialsRef=env:HYPERVIBE_GITHUB_TOKEN'}};
+            const description={provider:catalog.availableProviders.deployment[0],connectionSetup:{project:'storefront',scope:'example.com',recommendedSetupUrl:process.argv[3],credentialExample:'hv_connections provider=cloudflare scope=example.com credentialsRef=env:CLOUDFLARE_API_TOKEN'}};
             const envelope={ok:true,data:request.params.name==='hv_spec'?{project:{name:'storefront'},revision:1,spec:{environments:{}}}:request.params.arguments?.action==='describe'?description:catalog};
             result={content:[{type:'text',text:JSON.stringify(envelope)}],structuredContent:envelope};
           }else result={};

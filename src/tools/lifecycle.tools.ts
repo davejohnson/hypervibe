@@ -1,4 +1,7 @@
+import { savedEngineProjectPaths } from '../adapters/engine/opentofu/workspace.js';
 import { credentialRecoveryDeletionOwners } from '../domain/services/credential-lifecycle.service.js';
+import { domainHandoffDeletionOwners } from '../domain/services/domain-handoff-guard.js';
+import { SpecStore } from '../domain/spec/spec.store.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import {
@@ -22,7 +25,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
     {
       provider: z.string().trim().min(1).optional().describe('Registered provider name. Required whenever any selector is supplied. Use hv_inspect({})—no parameters—for provider discovery.'),
       project: z.string().optional().describe('Hypervibe project name or id. Requires provider. Required with env; without env it may help choose the project-scoped provider connection.'),
-      env: z.string().optional().describe('Exact environment name. Live environment inspection requires provider, project, and env; this command does not default to staging.'),
+      env: z.string().optional().describe('Exact environment name. To inspect live resources, supply the provider, project and environment.'),
       scope: z.string().trim().min(1).optional().describe('Provider connection/account/repository/domain scope, such as owner/repo or example.com.'),
       resource: z.string().trim().min(1).optional().describe('Provider-owned resource class returned by the provider listing, such as project, ref, zone, or dns.'),
       id: z.string().trim().min(1).optional().describe('Exact durable provider resource id.'),
@@ -84,6 +87,10 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
         });
       }
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
+      const domainOwners = domainHandoffDeletionOwners(ctx.repos.environments.findByProjectId(project.id), new SpecStore().getForInspection(project)?.spec,
+        { ...(scope === 'environment' && env && { environment: env.trim() }), ...(scope === 'service' && name && { service: name.trim() }) });
+      if (domainOwners.length) return commandError('VALIDATION', 'Local deletion would lose ownership of a live or transferring public hostname.', {
+        details: { environments: domainOwners }, hint: 'Retain the serving owner. Finish any pending hostname transfer before deleting the source records.' });
       const credentialOwners = credentialRecoveryDeletionOwners(project.id, { ...(scope === 'environment' && env ? { environment: env } : {}), ...(scope === 'service' && name ? { service: name } : {}) });
       if (credentialOwners.length) return commandError('VALIDATION', 'Credential or database recovery, or activation evidence would be lost. Local deletion is blocked.', {
         details: { environments: credentialOwners },
@@ -102,6 +109,13 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
       if (scope === 'project') {
         const environments = ctx.repos.environments.findByProjectId(project.id);
         const services = ctx.repos.services.findByProjectId(project.id);
+        const warnings: string[] = [];
+        try {
+          const retained = savedEngineProjectPaths(project.id);
+          if (retained.length) warnings.push('Saved cloud resource records and plans may be needed to finish cloud teardown. Hypervibe keeps them in ' + retained.join(', ') + '.');
+        } catch {
+          warnings.push('Hypervibe could not check which cloud resource records are on this computer. Local project removal keeps those files.');
+        }
         const summary = {
           project: { id: project.id, name: project.name },
           environments: environments.map((e) => e.name),
@@ -111,6 +125,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
         if (!confirm) {
           return commandError('CONFIRM_REQUIRED', `This would delete the local project "${project.name}" with ${environments.length} environment(s) and ${services.length} service(s). No provider resources are affected.`, {
             details: summary,
+            warnings,
             hint: 'Re-run hv_destroy with confirm=true to delete these local records.',
           });
         }
@@ -123,7 +138,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
           details: { name: project.name },
         });
 
-        return commandSuccess({ deleted: { scope: 'project', ...summary } }, { hint: providerNote });
+        return commandSuccess({ deleted: { scope: 'project', ...summary } }, { hint: providerNote, warnings });
       }
 
       if (scope === 'environment') {

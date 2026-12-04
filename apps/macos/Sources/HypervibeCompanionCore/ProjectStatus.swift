@@ -131,7 +131,7 @@ public struct EnvironmentStatus: Equatable, Sendable {
             let count = max(environment.observation?.driftCount ?? 0, 1)
             issues.append(
                 StatusIssue(
-                    id: "\(name)|changes",
+                    id: EnvironmentSummary.changesIssueID(name),
                     level: .attention,
                     title: "\(count) \(count == 1 ? "change is" : "changes are") waiting in \(name)",
                     chatPrompt: "Use Hypervibe to plan the \(name) environment of \(projectName). Explain in plain language what would change and why, then ask me before applying anything."
@@ -171,7 +171,7 @@ public struct ProjectStatus: Equatable, Sendable {
     public let headline: String
     public let detail: String?
     public let issues: [StatusIssue]
-    /// Where the owner's app can be opened: production first.
+    /// Where the owner's app can be opened, preferring its recorded primary environment.
     public let liveURL: URL?
 
     public static func evaluate(
@@ -229,19 +229,22 @@ public struct ProjectStatus: Equatable, Sendable {
         let liveURL = liveURL(in: snapshot)
         guard let worst = issues.first else {
             let headline: String
-            let level: StatusLevel
-            if environments.contains(where: { $0.label == "Live" }) {
-                (level, headline) = (.good, "Everything is running")
-            } else if environments.contains(where: { $0.level == .good }) {
-                (level, headline) = (.good, "Everything is up to date")
+            let allVerified = !environments.isEmpty && snapshot.environments.allSatisfy { $0.observation?.verified == true }
+            let allGood = allVerified && environments.allSatisfy { $0.level == .good }
+            if allGood {
+                headline = environments.allSatisfy { $0.label == "Live" } ? "Everything is running" : "Everything is up to date"
             } else if !environments.isEmpty,
                 environments.allSatisfy({ $0.label == "Not deployed yet" }) {
-                (level, headline) = (.unknown, "Not deployed yet")
+                headline = "Not deployed yet"
+            } else if allVerified && environments.contains(where: { $0.label == "Not deployed yet" }) {
+                headline = "Not all environments are deployed yet"
+            } else if environments.contains(where: { $0.level == .good }) {
+                headline = "Environment checks are incomplete"
             } else {
-                (level, headline) = (.unknown, "Not checked yet")
+                headline = "Not checked yet"
             }
             return ProjectStatus(
-                level: level,
+                level: allGood ? .good : .unknown,
                 headline: headline,
                 detail: nil,
                 issues: [],
@@ -268,18 +271,146 @@ public struct ProjectStatus: Equatable, Sendable {
     }
 
     private static func liveURL(in snapshot: ProjectSnapshot) -> URL? {
-        let ordered = snapshot.environments.filter(\.isProductionTarget)
-            + snapshot.environments.filter { !$0.isProductionTarget }
-        for environment in ordered {
-            for resource in environment.resources where resource.kind == .service {
-                if let url = environment.observation?
-                    .service(named: resource.name)?
-                    .preferredURL {
-                    return url
-                }
+        let primary = snapshot.environments.filter(\.isPrimary)
+        let candidates = snapshot.environments.count == 1
+            ? snapshot.environments
+            : (primary.isEmpty ? snapshot.environments.filter(\.isProductionTarget) : primary)
+        guard candidates.count == 1 else { return nil }
+        return candidates.first?.appURL
+    }
+}
+
+public extension EnvironmentSnapshot {
+    /// Where this environment's app can be opened, once a public address is known.
+    var appURL: URL? {
+        for resource in resources where resource.kind == .service && resource.isPublic != false {
+            if let url = observation?.service(named: resource.name)?.preferredURL {
+                return url
             }
         }
         return nil
+    }
+}
+
+public extension EnvironmentSnapshot {
+    /// What people look for first comes first: the app they open, then the
+    /// work behind it, then its data, then the plumbing.
+    var resourcesByImportance: [ResourceSummary] {
+        func rank(_ resource: ResourceSummary) -> Int {
+            switch resource.kind {
+            case .service:
+                switch resource.workloadKind {
+                case "worker": return 2
+                case "cron": return 3
+                // A private service still serves requests; it follows the public ones.
+                default: return resource.isPublic == false ? 1 : 0
+                }
+            case .ios: return 4
+            case .database: return 5
+            case .storage: return 6
+            case .queue: return 7
+            case .domain: return 8
+            case .ci: return 9
+            }
+        }
+        return resources.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .map(\.element)
+    }
+}
+
+/// Everything Hypervibe wants to do to one resource, said once.
+public struct WaitingChange: Equatable, Sendable {
+    public let title: String
+    public let actionType: String
+    public let kind: String
+    public let provider: String
+    public var reasons: [String]
+    public var settings: [String]
+}
+
+/// What one environment's screen says: whether the app is up first, then
+/// each thing that needs the owner, each said once.
+public struct EnvironmentSummary: Equatable, Sendable {
+    public let level: StatusLevel
+    public let headline: String
+    public let issues: [StatusIssue]
+    /// The headline already is the single issue, so its row needs no title.
+    public let headlineStatesTheIssue: Bool
+    public let appURL: URL?
+    /// The changes behind the "changes waiting" issue, when Hypervibe named
+    /// them: one entry per resource, with every reason it gave.
+    public let changes: [WaitingChange]
+    /// Waiting changes Hypervibe counted but did not name.
+    public let unnamedChangeCount: Int
+
+    public static func changesIssueID(_ environment: String) -> String {
+        "\(environment)|changes"
+    }
+
+    public static func evaluate(
+        _ environment: EnvironmentSnapshot,
+        projectName: String
+    ) -> EnvironmentSummary {
+        let status = EnvironmentStatus.evaluate(environment, projectName: projectName)
+        // Worst first, otherwise the order they were found in.
+        let issues = status.issues.enumerated()
+            .sorted { ($0.element.level, $1.offset) > ($1.element.level, $0.offset) }
+            .map(\.element)
+        let down = issues.filter { $0.level == .down }
+
+        let level: StatusLevel
+        let headline: String
+        var headlineStatesTheIssue = false
+        if !down.isEmpty {
+            level = .down
+            headlineStatesTheIssue = issues.count == 1
+            // A lone problem is the headline; with more, each row says its own.
+            headline = issues.count == 1
+                ? down[0].title
+                : (down.count == 1 ? "1 service is down" : "\(down.count) services are down")
+        } else if environment.isResponding, status.level != .unknown {
+            // The app answering is the main news; anything waiting is listed under it.
+            (level, headline) = (.good, "Your app is running")
+        } else if issues.count == 1 {
+            (level, headline, headlineStatesTheIssue) = (status.level, issues[0].title, true)
+        } else if issues.count > 1 {
+            (level, headline) = (status.level, "\(issues.count) things need your attention")
+        } else {
+            (level, headline) = (status.level, status.label)
+        }
+
+        let hasChangesIssue = issues.contains { $0.id == changesIssueID(environment.name) }
+        let named = hasChangesIssue ? environment.observation?.driftedResources ?? [] : []
+        var changes: [WaitingChange] = []
+        for resource in named {
+            let reasons = [resource.reason].compactMap { $0 }.filter { !$0.isEmpty }
+            // Variables arrive as "env:NAME"; the name alone is what people know.
+            let settings = (resource.fields ?? []).map {
+                $0.hasPrefix("env:") ? String($0.dropFirst(4)) : $0
+            }
+            if let index = changes.firstIndex(where: {
+                $0.title == resource.title && $0.kind == resource.kind && $0.provider == resource.provider
+            }) {
+                changes[index].reasons += reasons.filter { !changes[index].reasons.contains($0) }
+                changes[index].settings += settings.filter { !changes[index].settings.contains($0) }
+            } else {
+                changes.append(WaitingChange(
+                    title: resource.title, actionType: resource.actionType, kind: resource.kind,
+                    provider: resource.provider, reasons: reasons, settings: settings
+                ))
+            }
+        }
+        let counted = hasChangesIssue ? max(environment.observation?.driftCount ?? 0, 1) : 0
+        return EnvironmentSummary(
+            level: level,
+            headline: headline,
+            issues: issues,
+            headlineStatesTheIssue: headlineStatesTheIssue,
+            appURL: environment.appURL,
+            changes: changes,
+            unnamedChangeCount: max(counted - named.count, 0)
+        )
     }
 }
 

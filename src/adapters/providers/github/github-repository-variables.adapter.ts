@@ -1,3 +1,4 @@
+import { RejectedGitHubToken } from './github-api-fetch.js';
 import { createHash } from 'node:crypto';
 import type { CodeRepositoryIdentity, RepositoryConfigurationPort, RepositoryVariableInventory } from '../../../domain/ports/devops.port.js';
 import { RepositoryConfigurationWriteError } from '../../../domain/ports/devops.port.js';
@@ -19,8 +20,8 @@ export class GitHubRepositoryVariablesAdapter implements RepositoryConfiguration
   private readonly adapter = new GitHubAdapter();
   private readonly secretValues: string[];
 
-  constructor(credentials: GitHubCredentials) {
-    this.adapter.connect(credentials);
+  constructor(credentials: GitHubCredentials, onCredentialRejected?: () => boolean) {
+    this.adapter.connect(credentials, onCredentialRejected);
     this.secretValues = [credentials.apiToken, credentials.packageReadToken]
       .filter((value): value is string => typeof value === 'string' && value.length > 0);
   }
@@ -102,8 +103,8 @@ export class GitHubRepositoryVariablesAdapter implements RepositoryConfiguration
         }
       }
       throw new Error(UNVERIFIED);
-    } catch {
-      return { state: 'unknown', reason: UNVERIFIED };
+    } catch (error) {
+      return { state: 'unknown', reason: error instanceof RejectedGitHubToken ? error.message : UNVERIFIED };
     }
   }
 

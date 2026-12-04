@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { repositoryIdentity } from '../../../lib/git-remote.js';
 import { getDb } from '../sqlite.adapter.js';
 import { parseJsonColumn } from '../json.codec.js';
 import { policiesColumnSchema } from '../column.schemas.js';
@@ -9,9 +10,9 @@ import {
 } from '../../../domain/entities/project.entity.js';
 
 export class ProjectRepository {
-  create(input: CreateProjectInput): Project {
+  create(input: CreateProjectInput, repositoryId?: string): Project {
     const db = getDb();
-    const id = randomUUID();
+    const id = repositoryId ?? randomUUID();
     const now = new Date().toISOString();
 
     db.prepare(`
@@ -50,8 +51,8 @@ export class ProjectRepository {
 
   /** Every project recorded for this repository. Several can share one remote. */
   findAllByGitRemoteUrl(url: string): Project[] {
-    const normalized = normalizeGitUrl(url);
-    return this.findAll().filter((p) => p.gitRemoteUrl && normalizeGitUrl(p.gitRemoteUrl) === normalized);
+    const identity = repositoryIdentity(url);
+    return identity ? this.findAll().filter(project => repositoryIdentity(project.gitRemoteUrl) === identity) : [];
   }
 
   /** The only project for this repository, or null when none or several match. */
@@ -112,23 +113,4 @@ export class ProjectRepository {
       updatedAt: new Date(row.updated_at as string),
     };
   }
-}
-
-/**
- * Normalize a git URL to a canonical form for comparison.
- * Handles git@, https://, trailing .git, trailing slashes, case.
- */
-function normalizeGitUrl(url: string): string {
-  let normalized = url.trim().toLowerCase();
-  // Convert git@host:org/repo to host/org/repo
-  const sshMatch = normalized.match(/^git@([^:]+):(.+)$/);
-  if (sshMatch) {
-    normalized = `${sshMatch[1]}/${sshMatch[2]}`;
-  } else {
-    // Strip protocol
-    normalized = normalized.replace(/^https?:\/\//, '');
-  }
-  // Strip .git suffix and trailing slashes
-  normalized = normalized.replace(/\.git$/, '').replace(/\/+$/, '');
-  return normalized;
 }

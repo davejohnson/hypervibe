@@ -18,6 +18,10 @@ export interface ProjectSpecRow {
 }
 
 export class ProjectSpecRepository {
+  withWriteTransaction<T>(write: () => T): T {
+    return getDb().transaction(write).immediate();
+  }
+
   insert(projectId: string, revision: number, document: unknown, writer: ProjectSpecWriter = currentSpecWriter()): ProjectSpecRow {
     const db = getDb();
     const id = randomUUID();
@@ -37,6 +41,15 @@ export class ProjectSpecRepository {
       'SELECT * FROM project_specs WHERE project_id = ? ORDER BY revision DESC LIMIT 1'
     ).get(projectId) as Record<string, unknown> | undefined;
     return row ? this.mapRow(row) : null;
+  }
+
+  /** Recognize a removed warning only for an environment that previously requested one on this cloud. */
+  hadSpendWarning(projectId: string, environment: string, provider: string): boolean {
+    return Boolean(getDb().prepare(`
+      SELECT 1 FROM project_specs, json_each(project_specs.document, '$.environments') AS env
+      WHERE project_id = ? AND env.key = ? AND json_extract(env.value, '$.hosting.provider') = ?
+      AND json_type(env.value, '$.spendWarning') = 'object' LIMIT 1
+    `).get(projectId, environment, provider));
   }
 
   findByRevision(projectId: string, revision: number): ProjectSpecRow | null {

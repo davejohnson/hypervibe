@@ -1,3 +1,4 @@
+import { repositoryEnvironment } from './repository-environment.js';
 import type { ProjectSpec } from './spec.schema.js';
 import { normalizeGitRemoteIdentity, parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 
@@ -28,7 +29,7 @@ function legacyGitHubNeedsActions(spec: ProjectSpec): boolean {
       && Boolean(secret.githubActions?.repository || secret.githubActions?.environments.length)
     ))
     || Boolean(github && (
-      Object.keys(github.actions).length > 0
+      github.backlogReview || Object.keys(github.actions).length > 0
       || Object.keys(github.externalWorkflows).length > 0
     ))
     || Object.values(spec.environments).some((environment) => Boolean(
@@ -90,9 +91,7 @@ export function githubActionsCanonicalEnvironment(spec: ProjectSpec): string | u
     : null;
   if (spec.devops && !selection) return undefined;
   if (!spec.devops && (!spec.github || spec.github.enabled === false)) return undefined;
-  return (selection?.canonicalEnvironment ?? spec.github?.canonicalEnvironment)
-    ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0])
-    ?? 'repository';
+  return repositoryEnvironment(spec);
 }
 
 export function devOpsScopeMatchesRemote(spec: ProjectSpec): boolean {

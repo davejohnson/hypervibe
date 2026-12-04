@@ -33,6 +33,8 @@ export const DNS_CONNECTION_PROVIDERS: Record<DnsProvider, readonly string[]> = 
 export interface DnsAuthenticationDependencies {
   fetch?: typeof fetch;
   googleToken?: (credentials: Record<string, unknown>) => Promise<string>;
+  /** Only zone discovery needs the credential's default project when the connection has no explicit project. */
+  discoverGoogleProject?: boolean;
   awsCredentials?: () => Promise<{ accessKeyId: string; secretAccessKey: string; sessionToken?: string }>;
   awsAccount?: (credentials: { accessKeyId: string; secretAccessKey: string; sessionToken?: string }) => Promise<string>;
   route53Client?: (credentials: { accessKeyId: string; secretAccessKey: string; sessionToken?: string }) => Route53Client;
@@ -49,11 +51,17 @@ export async function dnsAuthentication(provider: DnsProvider, values: Record<st
   }
   if (provider === 'gcp') {
     const credentials = gcpDnsCredentialsSchema.parse(values);
-    const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'],
-      ...(credentials.credentials ? { credentials: JSON.parse(credentials.credentials) as Record<string, unknown> } : {}) });
+    const serviceAccount = credentials.credentials ? JSON.parse(credentials.credentials) as Record<string, unknown> : undefined;
+    const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'], ...(serviceAccount ? { credentials: serviceAccount } : {}) });
     const token = dependencies.googleToken ? await dependencies.googleToken(credentials) : await auth.getAccessToken();
     if (!token) throw new Error('Google authentication did not return an access token.');
-    return { token, projectId: credentials.projectId, auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token }, redact: [token, ...(credentials.credentials ? [credentials.credentials] : [])] } };
+    let projectId = credentials.projectId;
+    if (!projectId && dependencies.discoverGoogleProject) {
+      // GoogleAuth prefers shell project overrides even when passed a specific service account.
+      if (serviceAccount && typeof serviceAccount.project_id === 'string') projectId = serviceAccount.project_id;
+      else if (!serviceAccount && credentials.authMode === 'default') projectId = await auth.getProjectId();
+    }
+    return { token, projectId, auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token }, redact: [token, ...(credentials.credentials ? [credentials.credentials] : [])] } };
   }
   if (provider === 'aws') {
     const saved = route53CredentialsSchema.parse(values);
@@ -86,20 +94,29 @@ function connectionRank(connection: Connection, scopeHints: string[], explicit?:
   return scopeHints.some(hint => connection.scope!.endsWith('/*') && hint.startsWith(connection.scope!.slice(0, -1))) ? 1 : null;
 }
 
+/** Use the same repository/domain scope and provider alias priority for discovery and apply. */
+export function selectDnsConnection(context: Pick<CommandContext, 'repos'>, provider: DnsProvider, scopeHints: string[], connectionScope?: string):
+  { connection: Connection } | { blocked: string } | undefined {
+  const providers = DNS_CONNECTION_PROVIDERS[provider];
+  const candidates = providers.flatMap(provider => context.repos.connections.findAllByProvider(provider))
+    .map(connection => ({ connection, rank: connectionRank(connection, scopeHints, connectionScope) }))
+    .filter((item): item is { connection: Connection; rank: number } => item.rank !== null)
+    .sort((a, b) => a.rank - b.rank || Number(b.connection.provider === providers[0]) - Number(a.connection.provider === providers[0]));
+  const selected = candidates[0];
+  if (!selected) return undefined;
+  const equivalent = candidates.filter(item => item.rank === selected.rank && (item.connection.provider === providers[0]) === (selected.connection.provider === providers[0]));
+  if (equivalent.length > 1) return { blocked: 'Multiple verified DNS connections match. Select one exact connection scope.' };
+  return { connection: selected.connection };
+}
+
 /** Resolve a DNS connection without deriving authority from the application's hosting provider. */
 export async function resolveDnsConnection(input: {
   context: Pick<CommandContext, 'repos' | 'secretStore'>; zone: DnsZoneIdentity; scopeHints?: string[]; connectionScope?: string;
   dependencies?: DnsAuthenticationDependencies;
 }): Promise<{ observer: DnsObserver; auth: EngineAuthentication; connectionId: string; connectionProvider: string } | { blocked: string }> {
-  const providers = DNS_CONNECTION_PROVIDERS[input.zone.provider];
-  const candidates = providers.flatMap(provider => input.context.repos.connections.findAllByProvider(provider))
-    .map(connection => ({ connection, rank: connectionRank(connection, input.scopeHints ?? [], input.connectionScope) }))
-    .filter((item): item is { connection: Connection; rank: number } => item.rank !== null)
-    .sort((a, b) => a.rank - b.rank || Number(b.connection.provider === providers[0]) - Number(a.connection.provider === providers[0]));
-  const selected = candidates[0];
-  if (!selected) return { blocked: `No verified ${providers[0]} connection matches this repository or selected DNS connection scope.` };
-  const equivalent = candidates.filter(item => item.rank === selected.rank && (item.connection.provider === providers[0]) === (selected.connection.provider === providers[0]));
-  if (equivalent.length > 1) return { blocked: 'Multiple verified DNS connections match. Select one exact connection scope.' };
+  const selected = selectDnsConnection(input.context, input.zone.provider, input.scopeHints ?? [], input.connectionScope);
+  if (!selected) return { blocked: `No verified ${DNS_CONNECTION_PROVIDERS[input.zone.provider][0]} connection matches this repository or selected DNS connection scope.` };
+  if ('blocked' in selected) return selected;
   try {
     const values = input.context.secretStore.decryptObject<Record<string, unknown>>(selected.connection.credentialsEncrypted);
     const zone = input.zone;

@@ -24,13 +24,28 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
-- a plain-language status headline per project, with a copyable chat prompt
-  for each thing that needs attention;
+- a project menu and one tab per environment, each opening on whether the app
+  is running, then each thing that needs attention with a copyable chat prompt;
+- how fast the app last answered and when it was last deployed, a live state
+  beside each service, and sections whose whole title row opens them;
+- a plain "update Hypervibe" message when the app's bundled server is older
+  than the Hypervibe data on the Mac, instead of an exit code;
+- every waiting change listed by name with Hypervibe's reason for it, grouped
+  per resource, so "3 changes waiting" is never the whole story;
 - status checks at launch and about every 15 minutes, with a notification when
   an app stops or resumes responding (both can be turned off in Settings);
 - recent plan/apply activity from `hv_runs`;
-- memory-only connected-app summaries and provider form metadata from
-  `hv_connections`;
+- the accounts this project needs and whether this Mac has each, from
+  `hv_connections view="requirements"`; credentials saved for other projects
+  appear only in the connections window, folded under their own heading;
+- a memory-only Costs section with this month's GitHub Actions usage for the
+  account that owns the repository, from `hv_ci_status include=["usage"]`:
+  what is billed so far, what the month is on track to be billed, this
+  project's part of the bill and the minutes run (public repositories and the
+  free allowance run minutes that are never charged). Hypervibe makes the GitHub call; the app
+  never does. GitHub offers no budget or remaining allowance to read, so the
+  app shows neither, and an unreadable report shows its reason, never zero;
+- memory-only provider form metadata from `hv_connections`;
 - project-scoped provider add, verify, and remove through the existing
   `hv_connections` MCP tool;
 - contextual credential links refreshed through read-only connection guidance,
@@ -44,6 +59,12 @@ The current v0 slice contains:
 The person installing the app does not need Node.js, npm, or a separate
 Hypervibe installation. The app does not read Hypervibe's SQLite database,
 run a local HTTP server, or replace the Hypervibe MCP with a second server.
+
+The dashboard’s Open app link follows the recorded primary environment, or a
+sole environment or unique live environment in older specs. It appears once
+that environment has a known public address. Its production
+deployment control uses the live role from the project spec. An old cached
+snapshot keeps its last observations and needs a refresh to read that role.
 
 Production deployment is the narrow lifecycle exception to the otherwise
 observational dashboard. The app never calls a provider directly: it requires

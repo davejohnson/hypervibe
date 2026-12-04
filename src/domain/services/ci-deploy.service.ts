@@ -1,11 +1,12 @@
 import type { PublicationAuditPort } from '../ports/github-workflow-publication.port.js';
 import { SpecStore } from '../spec/spec.store.js';
+import { removedPushDeployNotice } from './workflow-deploy-notice.js';
 import { pendingCredentialOperations } from './runtime-rollout.service.js';
 import { prepareGitHubCredentialRollout, observeGitHubCredentialRollout } from '../../adapters/providers/github/github-credential-activation.js';
 import { acceptedCredentialCiInputs } from './accepted-credential-inputs.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
-import { githubPackagePullSetupKeys, githubPackagePullSource } from '../../adapters/providers/github/package-pull.js';
+import { githubPackagePullSetup, githubPackagePullSource } from '../../adapters/providers/github/package-pull.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
@@ -16,6 +17,7 @@ import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import {
+  branchDeployWorkflowPath,
   buildBranchDeployWorkflow,
   getGitHubAdapter,
   githubActionsWorkflowInputHash,
@@ -32,7 +34,7 @@ import {
 } from './ios-release-workflow.service.js';
 import { getVerifiedAppStoreConnectCredentials } from './appstore-ops.service.js';
 import { proposeGitHubInfrastructureFiles } from './github-infrastructure.service.js';
-import { connectionSetupDetails, connectionSetupUrl, formatConnectionGuidance, GITHUB_TOKEN_URLS } from './connection-guidance.js';
+import { connectionSetupDetails, formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import { resolveExternalDatabaseUrl } from './database-ops.service.js';
 import {
   APPLIED_SPEC_HASH_OPERATION,
@@ -77,22 +79,22 @@ export function missingProviderSecretsMessage(provider: string, missingProviderS
   }
   if (missingImageRegistrySecrets) {
     const displayName = providerRegistry.getMetadata(provider)?.displayName ?? provider;
-    const keys = githubPackagePullSetupKeys(options.scope);
-    const setup = connectionSetupDetails('github', { ...options, requiredCredentialKeys: keys });
-    const form = keys.includes('apiToken')
-      ? `Use separate credentials (create the package token at ${connectionSetupUrl(GITHUB_TOKEN_URLS.packageRead, options)}) or assign one combined classic token to both roles (create the combined token at ${setup.recommendedSetupUrl}).`
-      : `Add the package-read role to your existing connection (${setup.recommendedSetupUrl}).`;
-    parts.push(`For ${displayName} GHCR image pulls, packageReadToken needs read:packages. ${form} Connect with ${setup.credentialExample}`);
+    const pull = githubPackagePullSetup(options.scope);
+    const signedIn = !pull.requiredCredentialKeys.includes('apiToken');
+    const setup = connectionSetupDetails('github', { project: options.project, scope: signedIn ? pull.scope : options.scope,
+      requiredCredentialKeys: pull.requiredCredentialKeys });
+    parts.push(signedIn
+      ? `${displayName} needs one pasted GitHub key (read:packages) to pull the app's private image. Open the local page that takes it with ${setup.credentialExample} (it links to ${setup.recommendedSetupUrl})`
+      : `Sign in to GitHub with ${setup.credentialExample}. ${displayName} then needs one pasted GitHub key (read:packages) to pull the app's private image; run hv_plan again after signing in and Hypervibe shows how to add it.`);
   }
   return parts.join(' ');
 }
 
 export function githubCiDeployPermissionProblem(
   verification: { scopes?: string[] },
-  options: { repo?: string } = {}
+  options: { connectionScope: string | null }
 ): { missingScopes: string[]; hint: string } | null {
-  // GitHub exposes x-oauth-scopes for classic PATs. Fine-grained PATs may not
-  // report classic scopes here, so only enforce when the scope header exists.
+  // Only an older pasted classic key reports scopes; the browser sign-in reports none and is not checked here.
   if (!verification.scopes?.length) {
     return null;
   }
@@ -103,14 +105,7 @@ export function githubCiDeployPermissionProblem(
   }
   return {
     missingScopes,
-    hint: [
-      `The GitHub apiToken is verified but missing classic PAT scope(s): ${missingScopes.join(', ')}.`,
-      'A read:packages-only token is only enough for GHCR image pulls; it cannot create/update deploy workflows or repository secrets.',
-      formatConnectionGuidance('github', {
-        scope: options.repo,
-        intro: 'Reconnect GitHub with CI deploy permissions.',
-      }),
-    ].join(' '),
+    hint: savedGitHubKeyTooNarrowHint(missingScopes, 'set up deploys', options.connectionScope),
   };
 }
 
@@ -330,6 +325,7 @@ type ManagedWorkflowContract = {
   renderedContentHash: string;
   environment: Environment | null;
   binding: ManagedWorkflowBinding | undefined;
+  useRecordedContent?: true;
 };
 
 export async function observeManagedWorkflowFiles(params: {
@@ -343,8 +339,8 @@ export async function observeManagedWorkflowFiles(params: {
   liveContentHash: string | null;
   retiredPaths: string[];
   retiredFilePresent: boolean;
-  acceptance: 'rendered' | 'pinned' | 'drift';
-}> {
+  publicationChanges: string[];
+} & ({ acceptance: 'rendered' | 'pinned' } | { acceptance: 'drift'; driftReason: string })> {
   const repository = await params.adapter.getRepository(params.owner, params.repo);
   if (repository.default_branch !== params.contract.workflow.branch) {
     throw new Error(
@@ -386,30 +382,67 @@ export async function observeManagedWorkflowFiles(params: {
   const retiredFilePresent = observed.some((file) => file.retired && file.content !== null);
   const acceptance = !liveContentHash || retiredFilePresent
     ? 'drift'
-    : liveContentHash === params.contract.renderedContentHash
+    : !params.contract.useRecordedContent && liveContentHash === params.contract.renderedContentHash
       ? 'rendered'
       : params.contract.binding?.contentHash === liveContentHash
           && params.contract.binding.inputHash === params.contract.inputHash
         ? 'pinned'
         : 'drift';
+  const drift: string[] = [];
+  if (acceptance === 'drift') {
+    const { workflow, binding, inputHash, renderedContentHash } = params.contract;
+    const reviewedCurrentFiles = binding?.contentHash === renderedContentHash;
+    const reviewedPaths = binding?.managedPaths;
+    const samePaths = reviewedPaths?.length === desiredObserved.length && desiredObserved.every(file => reviewedPaths.includes(file.path));
+    for (const [index, file] of desiredObserved.entries()) {
+      const label = file.path === workflow.path ? 'Workflow' : 'Companion file';
+      if (file.content === null) drift.push(`${label} ${file.path} is missing from ${workflow.branch}.`);
+      else if ((reviewedCurrentFiles && file.content !== desiredFiles[index]!.content)
+        || (samePaths && desiredObserved.length === 1 && binding?.contentHash && liveContentHash !== binding.contentHash)) {
+        drift.push(`${label} ${file.path} differs from its previously approved version.`);
+      }
+    }
+    if (!drift.length && samePaths && liveContentHash && binding?.contentHash && liveContentHash !== binding.contentHash) {
+      // Older reviews saved one hash for the whole set.
+      drift.push('The workflow files in GitHub differ from the set previously approved for this environment.');
+    }
+    for (const file of observed) {
+      if (file.retired && file.content !== null) drift.push(`Retired managed file ${file.path} is still present on ${workflow.branch}.`);
+    }
+    if (binding?.inputHash && binding.inputHash !== inputHash) {
+      if (liveContentHash && liveContentHash === binding.contentHash) drift.push(`The installed files for ${workflow.path} still match their saved review.`);
+      drift.push(`Workflow inputs have changed since ${workflow.path} was reviewed. These inputs cover deployment settings and required workflow checks.`);
+    } else if (liveContentHash && liveContentHash === binding?.contentHash && !binding.inputHash) {
+      drift.push(`There is no saved review of the workflow inputs for ${workflow.path}.`);
+    }
+    if (!drift.length) drift.push('Hypervibe could not match the workflow files in GitHub to a saved review.');
+  }
+  const primary = desiredObserved.find(file => file.path === params.contract.workflow.path)?.content;
+  const previousSource = !params.contract.workflow.promoteFromEnvironment && primary?.includes('      - name: Verify promotion release evidence\n')
+    && /^          HYPERVIBE_PROMOTE_FROM_ENVIRONMENT: "([^"\r\n]+)"$/m.exec(primary)?.[1];
   return {
     desiredFiles,
     observedHashes: Object.fromEntries(observed.map(file => [file.path, file.content === null ? null : sha256(file.content)])),
     liveContentHash,
     retiredPaths,
     retiredFilePresent,
-    acceptance,
+    ...(acceptance === 'drift' ? { acceptance, driftReason: drift.join(' ') } : { acceptance }),
+    publicationChanges: [
+      acceptance === 'drift' && removedPushDeployNotice(primary, params.contract.workflow.content, params.contract.workflow.environment),
+      previousSource && `Merging this change removes the successful ${previousSource} release requirement for ${params.contract.workflow.environment}.`,
+    ].filter((change): change is string => Boolean(change)),
   };
 }
 
-export function resolveManagedWorkflowContract(params: {
+type WorkflowSelection = {
   project: Project;
   environmentName: string;
   environmentSpec: EnvironmentSpec;
   environment?: Environment | null;
-}):
-  | { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string }
-  | ({ ok: true } & ManagedWorkflowContract) {
+};
+type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string } | ({ ok: true } & ManagedWorkflowContract);
+
+export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' | 'rollback' = 'use-installed'): WorkflowResolution {
   const { targets, migration } = resolveBranchDeployTargets(params.project);
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
@@ -427,30 +460,57 @@ export function resolveManagedWorkflowContract(params: {
       error: `Managed CI workflow for ${params.environmentName} cannot be compiled because its current provider bindings are incomplete, malformed, duplicated, or outside the exact desired service set (${missingBindings.join(', ')}). Reconcile hosting identities, then re-run hv_plan.`,
     };
   }
-  const workflow = buildBranchDeployWorkflow(
-    params.environmentSpec.hosting.provider,
-    target,
-    migration,
-    params.environmentSpec.ios
-  );
-  const inputHash = githubActionsWorkflowInputHash({
-    provider: params.environmentSpec.hosting.provider,
-    target,
-    migration,
-    ios: params.environmentSpec.ios,
-  });
+  const provider = params.environmentSpec.hosting.provider;
+  const ios = params.environmentSpec.ios;
   const environment = params.environment === undefined
     ? new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName)
     : params.environment;
-  return {
-    ok: true,
-    target,
-    workflow,
-    inputHash,
-    renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)),
-    environment,
-    binding: ciBindings(environment)[workflow.path],
+  const binding = ciBindings(environment)[branchDeployWorkflowPath(provider, target.environmentName)];
+  const compile = (candidate: NonNullable<typeof target>, inputHash: string, pinned = false): WorkflowResolution => {
+    const workflow = buildBranchDeployWorkflow(provider, candidate, migration, ios);
+    return { ok: true, target: candidate, workflow, inputHash, binding, environment,
+      renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)), ...(pinned && { useRecordedContent: true }) };
   };
+  const hash = (candidate: NonNullable<typeof target>, revision: 0 | 1 = 1) =>
+    githubActionsWorkflowInputHash({ provider, target: candidate, migration, ios }, revision);
+  const desiredHash = hash(target);
+  if (binding?.inputHash && binding.contentHash && binding.inputHash !== desiredHash) {
+    // Historical kind and trigger values are authenticated by the accepted input hash. The caller
+    // checks the corresponding installed files before using the result for release or rollback.
+    const roles = params.environmentSpec.production;
+    const kinds = roles === true ? ['production'] as const : roles === false
+      ? ['custom', 'development', 'test', 'staging'] as const
+      : ['production', 'custom', 'development', 'test', 'staging'] as const;
+    function accepted(candidate: NonNullable<typeof target>): WorkflowResolution | undefined {
+      for (const kind of kinds) {
+        const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
+        const previous = { ...candidate, kind, autoDeployOnPush };
+        const previousHash = hash(previous);
+        if (previousHash === binding?.inputHash) return compile(previous, previousHash, intent !== 'publish');
+        if (intent === 'rollback' && kind === 'production' && hash(previous, 0) === binding?.inputHash) {
+          return compile(previous, binding.inputHash, true);
+        }
+      }
+    }
+    const previous = accepted(target);
+    if (previous) return previous;
+    // Some installations required a successful release in a second environment before the
+    // promotion source was recorded in the spec. Only the exact reviewed input hash identifies it.
+    if (intent !== 'publish' && !target.promoteFromEnvironment && !target.autoDeployOnPush) {
+      const promotionSources = new Map(targets.map(source => [source.environmentName, source.promoteFromEnvironment]));
+      for (const source of targets) {
+        // The current spec is acyclic. The candidate edge can only create a cycle by reaching this target.
+        let upstream: string | undefined = source.environmentName;
+        while (upstream && upstream !== target.environmentName) upstream = promotionSources.get(upstream);
+        if (upstream === target.environmentName) continue;
+        const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName });
+        const promoted = historical.targets.find(t => t.environmentName === target.environmentName)!;
+        const confirmed = accepted(promoted);
+        if (confirmed) return confirmed;
+      }
+    }
+  }
+  return compile(target, desiredHash);
 }
 
 function appStoreSecretsForGitHubActions(environmentSpec: EnvironmentSpec): {
@@ -707,7 +767,7 @@ async function verifiedGitHubCiWriter(project: Project): Promise<
       },
     };
   }
-  const permissionProblem = githubCiDeployPermissionProblem(verification, { repo: repository });
+  const permissionProblem = githubCiDeployPermissionProblem(verification, { connectionScope: adapterResult.connectionScope });
   if (permissionProblem) {
     return {
       result: {
@@ -753,7 +813,7 @@ export async function planGitHubActionsDeploy(params: {
     return { warnings };
   }
 
-  const contract = resolveManagedWorkflowContract(params);
+  const contract = resolveManagedWorkflowContract(params, 'publish');
   if (!contract.ok) {
     if (contract.reason === 'target-missing') {
       warnings.push(contract.error);
@@ -834,7 +894,7 @@ export async function planGitHubActionsDeploy(params: {
         workflow,
         inputHash,
         iosBuildCredentialsSource,
-        reason,
+        reason: observation.publicationChanges.length ? observation.publicationChanges.join(' ') : reason,
         verified: true,
         workflowPublicationRequired: true,
         retiredPaths: observation.retiredPaths, observedHashes: observation.observedHashes,
@@ -973,7 +1033,7 @@ export async function applyGitHubActionsDeploy(params: {
     project,
     environmentName,
     environmentSpec,
-  });
+  }, 'publish');
   if (!contract.ok) {
     return { success: false, status: 'blocked', message: 'No valid GitHub Actions deploy target', error: contract.error };
   }
@@ -1055,7 +1115,10 @@ export async function applyGitHubActionsDeploy(params: {
         content: file.content,
         hash: sha256(file.content),
         review: isPrimaryDeployWorkflow
-          ? workflow.review
+          ? {
+              ...workflow.review,
+              details: [...observation.publicationChanges, ...workflow.review.details],
+            }
           : {
               title: `${environmentName} iOS release`,
               summary: `Updates the GitHub workflow that releases the iOS app after the ${environmentName} server deployment succeeds.`,

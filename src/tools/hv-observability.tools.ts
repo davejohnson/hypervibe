@@ -1,3 +1,4 @@
+import { traceRequest } from '../application/request-trace.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
@@ -15,9 +16,8 @@ import {
 } from '../domain/services/provider-logs.service.js';
 import { fetchStripeWebhookStatuses } from '../domain/services/stripe-ops.service.js';
 import { fetchSendGridEmailLogs } from '../domain/services/sendgrid-ops.service.js';
-import { stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
+import { parseStripeBindings, retainedStripeSettings, stripeEnvironmentName } from '../domain/services/stripe-env.service.js';
 import {
-  resolveHealthEnvironment,
   resolveHealthService,
   normalizeBaseUrl,
   joinUrl,
@@ -34,12 +34,12 @@ import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
-import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { verifyCredentialOperations } from '../application/credential-operation-verification.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
-  const project = ctx.resolveProjectOrThrow({ project: projectRef });
+  const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
   const environment = ctx.resolveEnvironmentOrThrow(project, envName);
   const bindings = environment.platformBindings as { provider?: string; services?: Record<string, { serviceId: string }> };
   const provider = detectProviderName(project.defaultPlatform, bindings.provider);
@@ -104,18 +104,30 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       project: projectField,
       env: envField,
       service: z.string().optional().describe('Service name. Defaults to the first bound service for source=service/build.'),
-      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid']).describe('What to fetch'),
+      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request']).describe('What to fetch'),
       limit: z.number().int().min(1).max(500).optional().describe('Max entries, or tail lines for build logs (default 100 service logs, 10 deployments, 50 SendGrid messages/events; build logs are unbounded when omitted)'),
       errorsOnly: z.boolean().optional().describe('source=service or release-command: error-like lines; source=sendgrid search: deferred, dropped, bounced or blocked messages'),
       execution: z.string().min(1).max(512).optional().describe('source=release-command only: full Cloud Run execution name from hv_deploy. Omit to view the bound job across executions.'),
       deploymentId: z.string().optional().describe('source=build only: specific deployment (defaults to latest)'),
       mode: z.enum(['sandbox', 'live']).optional().describe('source=stripe-webhooks only: optional assertion against the selected environment-scoped connection mode'),
+      reference: z.uuid().toLowerCase().optional().describe('source=request: opaque support reference supplied by the app.'),
+      verifyReceipt: z.boolean().optional().describe('source=request: verify one linked SendGrid receipt using its exact message ID.'),
       messageId: z.string().max(512).optional().describe('source=sendgrid only: exact SendGrid sg_message_id from a prior log search, with event details. Cannot combine with search filters.'),
       recipient: z.string().max(254).optional().describe('source=sendgrid search only: exact recipient email; never returned or persisted. Quotes, backslashes and whitespace are unsupported.'),
       since: z.string().max(40).optional().describe('source=sendgrid search only: ISO timestamp within the last 30 days; default 24 hours before until. Filters message creation time.'),
       until: z.string().max(40).optional().describe('source=sendgrid search only: ISO timestamp, no later than now; defaults to now'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until }) => {
+    wrapCommandHandler(async (input) => {
+      if (input.source === 'request') {
+        const { project: ref, env, reference, verifyReceipt, source: _source, ...other } = input;
+        if (!ref || !env || !reference || Object.values(other).some(value => value !== undefined)) {
+          throw new HvError('VALIDATION', 'Request tracing requires a project, environment and support reference. The optional verifyReceipt flag checks one linked message.');
+        }
+        const project = ctx.resolveProjectOrThrow({ project: ref, readOnly: true });
+        return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference, verifyReceipt));
+      }
+      if (input.reference !== undefined || input.verifyReceipt !== undefined) throw new HvError('VALIDATION', 'A support reference or receipt check requires source="request".');
+      const { project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until } = input;
       if (execution !== undefined && source !== 'release-command') {
         throw new HvError('VALIDATION', 'An execution selector requires source="release-command".');
       }
@@ -148,11 +160,15 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           messageId, recipient, since, until,
         });
         const { project, environment } = resolveEnvOrThrow(ctx, projectRef, env);
-        const environmentSpec = new SpecStore().get(project)?.spec.environments[environment.name];
+        const environmentSpec = new SpecStore().inspect(project)?.environments[environment.name];
+        const bindings = parseStripeBindings(environment);
         const stripeEnvironment = environmentSpec?.payments?.stripe
           ? stripeEnvironmentName(environment.name, environmentSpec.payments.stripe)
-          : environment.name;
-        const result = await fetchStripeWebhookStatuses(stripeEnvironment, mode);
+          : bindings.environment ?? environment.name;
+        const result = await fetchStripeWebhookStatuses(stripeEnvironment, mode, {
+          mode: environmentSpec?.payments?.stripe?.mode,
+          ...retainedStripeSettings(bindings),
+        });
         if (!result.success) {
           throw new HvError(result.code, result.error, {
             ...(result.code === 'MISSING_CONNECTION'
@@ -278,7 +294,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
     wrapCommandHandler(async ({ project: projectRef, env, service, url, path, credential, timeoutMs = 20000 }) => {
       if (credential) {
         if (url || path || service) throw new HvError('VALIDATION', 'Credential operation verification uses only its reviewed app/task targets; omit url, path and service.');
-        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
         const stored = new SpecStore().getForInspection(project);
         if (!stored) throw new HvError('NOT_FOUND', 'Declare credential operation checks through hv_spec first.');
         return commandSuccess(await verifyCredentialOperations(ctx, project, stored.spec, credential, timeoutMs));
@@ -292,26 +308,23 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       let resolvedProject: ReturnType<CommandContext['resolveProjectOrThrow']> | undefined;
       let resolvedEnvironment: Environment | undefined;
       let resolvedEnvironmentSpec: EnvironmentSpec | undefined;
+      let projectSpec: ProjectSpec | null = null;
 
       if (url) {
         baseUrl = normalizeBaseUrl(url);
       } else {
-        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
         resolvedProject = project;
-        const environment = env
-          ? ctx.resolveEnvironmentOrThrow(project, env)
-          : resolveHealthEnvironment(project.id);
-        if (!environment) {
-          throw new HvError('NOT_FOUND', 'No environment found to check.', { hint: 'Pass env explicitly.' });
-        }
+        const environment = ctx.resolveEnvironmentOrThrow(project, env);
         resolvedEnvironment = environment;
-        const storedService = resolveHealthService(project.id, service);
-        const environmentSpec = new SpecStore().get(project)?.spec.environments[environment.name];
+        projectSpec = new SpecStore().inspect(project);
+        const environmentSpec = projectSpec?.environments[environment.name];
         resolvedEnvironmentSpec = environmentSpec;
         const desiredServiceName = service
           ?? Object.entries(environmentSpec?.services ?? {}).find(([, value]) => value.workloadKind === 'web')?.[0]
           ?? Object.keys(environmentSpec?.services ?? {})[0];
-        const resolvedName = storedService?.name ?? desiredServiceName;
+        const storedService = resolveHealthService(project.id, desiredServiceName);
+        const resolvedName = desiredServiceName ?? storedService?.name;
         if (!resolvedName) {
           throw new HvError('NOT_FOUND', service ? `Service not found: ${service}` : 'No services found.');
         }
@@ -381,9 +394,6 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         bodyPreviewBytes: 2048,
       }) : undefined;
 
-      const projectSpec = resolvedProject
-        ? new SpecStore().get(resolvedProject)?.spec
-        : undefined;
       const specEnvironmentNames = Object.keys(projectSpec?.environments ?? {});
       const deploymentHealth = resolvedProject
         ? await collectProjectDeploymentHealth({

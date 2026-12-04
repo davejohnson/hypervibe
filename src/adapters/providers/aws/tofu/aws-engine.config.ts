@@ -1,8 +1,17 @@
+import type { ServiceSpec } from '../../../../domain/spec/spec.schema.js';
+import type { DatabaseRecoverySource } from '../../database-restore-copy.js';
+import { addAwsRecoveryCopy } from './aws-recovery-copy.js';
+import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
+import { addAwsMonitoring } from './aws-monitoring.config.js';
+import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
+import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
 import { awsImageBuildspec } from '../aws-buildspec.js';
 import { awsDatabaseQuerySecretName } from '../aws-database-query-secret.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
+import { addAwsCustomDomain, type AwsDomainInput } from './aws-custom-domain.config.js';
 import { addTasks } from './aws-engine.tasks.js';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
+import { addAwsObserverConfiguration } from './aws-observer.config.js';
 import { addAwsCiConfiguration } from './aws-engine-ci.config.js';
 import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-engine.identity.js';
 
@@ -13,7 +22,16 @@ import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-e
  * RDS itself, so no secret ever enters engine state.
  */
 export interface AwsEngineInput {
+  customDomain?: AwsDomainInput;
+  customDomains?: AwsDomainInput[];
+  recoveryCopy?: DatabaseRecoverySource & { environmentTag?: string };
+  spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
+  payerBudget?: boolean;
   ci?: EngineCiIntent;
+  observation?: ObserverFederation;
+  nativeMonitoring?: boolean;
+  previousObserverServices?: string[];
   webCommands?: boolean;
   accountId: string;
   region: string;
@@ -23,9 +41,9 @@ export interface AwsEngineInput {
   environmentId: string;
   /** SSM path holding this environment's runtime secrets, e.g. `/hypervibe/<env-id>/`. */
   parameterPath: string;
-  /** The environment's own database on the project's shared testing cluster. */
+  /** The environment's own database on its selected Aurora cluster. */
   database?: AwsEnvironmentDatabaseInput;
-  storage?: Array<{ name: string; bucket: string; versioning?: boolean; browserUploads?: boolean }>;
+  storage?: Array<{ name: string; bucket: string; versioning?: boolean; browserUploads?: boolean; autoTiering?: boolean }>;
   /** Web services on Fargate; public ones get an HTTPS address through ECS Express Mode. */
   services?: AwsWebServiceInput[];
   /** Background workers on Fargate; on-demand ones sit at zero tasks until there is work. */
@@ -53,6 +71,7 @@ export interface AwsTaskInput {
   memory?: number;
   command?: string[];
   env?: Record<string, string>;
+  databaseEnvAliases?: ServiceSpec['databaseEnvAliases'];
 }
 
 export interface AwsWorkerInput extends AwsTaskInput {
@@ -100,14 +119,16 @@ export interface AwsWebServiceInput extends AwsTaskInput {
 }
 
 export interface AwsEnvironmentDatabaseInput {
-  /** The shared cluster's ARN (deterministic, so it can be named before the cluster exists). */
+  dedicated?: true;
+  /** The selected cluster's ARN (deterministic, so it can be named before the cluster exists). */
   clusterArn: string;
   /** This environment's database on it. */
   name: string;
 }
 
-/** The project's testing cluster: one Aurora Serverless cluster that every testing environment has its own database on. */
+/** One Aurora Serverless cluster, either dedicated to an environment or shared by app tenants. */
 export interface AwsSharedInput {
+  placement?: 'app' | 'dedicated';
   accountId: string;
   region: string;
   /** Prefix of the shared resources, e.g. `hv-billforge-shared`. */
@@ -120,9 +141,10 @@ export interface AwsSharedInput {
 export interface AwsClusterInput {
   /** Exact Aurora PostgreSQL version, the newest minor AWS offers for the spec's major (read at plan time). */
   engineVersion: string;
-  /** 0 pauses when idle (staging); production uses at least 0.5. */
+  /** Aurora capacity units. A minimum of zero enables pausing when idle. */
   minCapacity: number;
   maxCapacity: number;
+  deletionProtection?: false;
   /** The engine already requires TLS by default (rds.force_ssl=1); setting the default again never sticks and drifts. */
   tlsRequiredByDefault?: boolean;
   /** Seconds idle before pausing when minCapacity is 0. */
@@ -130,6 +152,8 @@ export interface AwsClusterInput {
 }
 
 export const awsKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+export const awsWorkerLoginAddress = (worker: string) => `aws_secretsmanager_secret.${awsKey(worker)}_waker`;
+export const AWS_WORKER_LOGIN_TAG = 'hv-worker-login';
 
 export function checkedProvider(input: Pick<AwsEngineInput, 'accountId' | 'region' | 'prefix' | 'environmentId'>): Record<string, unknown> {
   if (!/^\d{12}$/.test(input.accountId)) throw new Error('AWS account id is invalid.');
@@ -174,6 +198,16 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const resources: Record<string, EngineResourceMapping> = {};
   const files: Record<string, unknown> = checkedProvider(input);
 
+  const warning = input.spendWarning;
+  if (warning || input.retireSpendWarning) resources['aws_budgets_budget.environment'] = budgetMapping(warning, 'USD');
+  if (warning) files['budget.tf.json'] = { resource: { aws_budgets_budget: { environment: {
+    account_id: input.accountId, name: environmentBudgetName(input.prefix, input.environmentId), budget_type: 'COST',
+    limit_amount: String(warning.monthlyAmount), limit_unit: 'USD', time_unit: 'MONTHLY',
+    cost_filter: [{ name: 'TagKeyValue', values: [`user:hv-environment$${input.environmentId.toLowerCase()}`] },
+      ...(input.payerBudget ? [{ name: 'LinkedAccount', values: [input.accountId] }] : [])],
+    notification: ['ACTUAL', 'FORECASTED'].map(notification_type => ({ notification_type, threshold: 100,
+      threshold_type: 'PERCENTAGE', comparison_operator: 'GREATER_THAN', subscriber_email_addresses: [warning.ownerEmail] })),
+  } } } };
   const runtimeSecretKeys = (input.secretKeys ?? []).filter((key) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key));
   // The app's runtime role (capped by the setup boundary).
   const runtime = { actionId: 'identity:runtime', kind: 'service' as const, name: 'runtime' };
@@ -198,22 +232,30 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const jobs = input.jobs ?? [];
   const onDemandWorkers = (input.workers ?? []).filter((worker) => worker.pendingWorkQuery);
   const onDemand = onDemandWorkers.length > 0;
-  const wakerStatements = [
-    ...(input.database ? [{ Sid: 'WakerCount', Effect: 'Allow', Action: 'rds-data:ExecuteStatement', Resource: input.database.clusterArn }] : []),
-    { Sid: 'WakerLogin', Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: `arn:aws:secretsmanager:${account}:secret:hypervibe/${input.prefix}/*` },
-    { Sid: 'WakerScale', Effect: 'Allow', Action: ['ecs:UpdateService', 'ecs:DescribeServices'], Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
-    { Sid: 'WakerWebRequests', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
-    { Sid: 'WakerTimer', Effect: 'Allow', Action: 'scheduler:UpdateSchedule', Resource: `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*` },
-  ];
+  if (onDemand && input.database && !new RegExp(`^arn:aws:rds:${account}:cluster:[a-zA-Z0-9-]+$`).test(input.database.clusterArn)) {
+    throw new Error('An on-demand worker needs an exact Aurora cluster ARN in this account and region.');
+  }
+  // Existing logins need their marker before their scheduler starts relying on it.
+  const loginDependencies = onDemand ? { depends_on: onDemandWorkers.map(worker => awsWorkerLoginAddress(worker.logicalName)) } : {};
+  const wakerStatements = (roleArn: string) => input.database ? [
+    { Sid: 'WakerLogin', Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: `arn:aws:secretsmanager:${account}:secret:hypervibe/${input.prefix}/*-waker-??????`,
+      Condition: { StringEquals: { 'aws:ResourceTag/managed-by': 'hypervibe', 'aws:ResourceTag/hv-environment': input.environmentId.toLowerCase(),
+        [`aws:ResourceTag/${AWS_WORKER_LOGIN_TAG}`]: 'true' } } },
+    // These actions each accept only their own AWS resource type: RDS cluster, ECS service, schedule or IAM role.
+    // Grouping them leaves space for the login conditions even on roles near the inline policy quota.
+    { Effect: 'Allow', Action: ['rds-data:ExecuteStatement', 'ecs:UpdateService', 'ecs:DescribeServices', 'scheduler:UpdateSchedule', 'iam:PassRole'],
+      Resource: [input.database.clusterArn, `arn:aws:ecs:${account}:service/${input.prefix}/*`, `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*`, roleArn] },
+    { Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
+  ] : [];
   if (!identity.scoped && (jobs.length || onDemand)) {
     // Schedules start this environment's tasks and wakers, handing them only this role.
     runtimeStatements.push(
       { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: `arn:aws:ecs:${account}:task-definition/${input.prefix}-*` },
       { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: `arn:aws:states:${account}:stateMachine:${input.prefix}-*` },
-      { Sid: 'PassSelf', Effect: 'Allow', Action: 'iam:PassRole', Resource: runtimeRoleArn },
+      ...(!onDemand ? [{ Sid: 'PassSelf', Effect: 'Allow', Action: 'iam:PassRole', Resource: runtimeRoleArn }] : []),
     );
   }
-  if (!identity.scoped && onDemand) runtimeStatements.push(...wakerStatements);
+  if (!identity.scoped && onDemand) runtimeStatements.push(...wakerStatements(runtimeRoleArn));
   const boundary = `arn:aws:iam::${input.accountId}:policy/hypervibe/hypervibe-app-boundary`;
   const trust = (services: string[]) => JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { Service: services } }] });
   const policy = (statements: unknown[]) => JSON.stringify({ Version: '2012-10-17', Statement: statements });
@@ -222,7 +264,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     // Once a secret names services, containers alone use this role; schedules and wakers run as the control role.
     assume_role_policy: trust(identity.scoped ? ['ecs-tasks.amazonaws.com'] : ['ecs-tasks.amazonaws.com', 'scheduler.amazonaws.com', 'states.amazonaws.com', 'events.amazonaws.com']),
   } };
-  const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements) } };
+  const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements), ...(!identity.scoped && loginDependencies) } };
   for (const role of identity.serviceRoles) {
     roles[role.key] = { name: role.name, path: '/hypervibe/app/', permissions_boundary: boundary, assume_role_policy: trust(['ecs-tasks.amazonaws.com']) };
     policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy(workloadStatements(role.secretKeys)) };
@@ -234,16 +276,14 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     const controlRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${awsControlRoleName(input.prefix)}`;
     roles.control = { name: awsControlRoleName(input.prefix), path: '/hypervibe/app/', permissions_boundary: boundary,
       assume_role_policy: trust(['scheduler.amazonaws.com', ...(onDemand ? ['states.amazonaws.com', 'events.amazonaws.com'] : [])]) };
-    policies.control = { name: 'control', role: '${aws_iam_role.control.id}', policy: policy([
+    policies.control = { name: 'control', role: '${aws_iam_role.control.id}', ...loginDependencies, policy: policy([
       ...(jobs.length ? [
         { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: jobs.flatMap((job) => [`arn:aws:ecs:${account}:task-definition/${job.resourceName}`, `arn:aws:ecs:${account}:task-definition/${job.resourceName}:*`]) },
         { Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: awsTaskRoleArns(input, jobs), Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } },
       ] : []),
       ...(onDemand ? [
         { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: onDemandWorkers.map((worker) => `arn:aws:states:${account}:stateMachine:${worker.resourceName}-waker`) },
-        // The waker re-arms its own one-time schedule, which runs as this role.
-        { Sid: 'PassSelf', Effect: 'Allow', Action: 'iam:PassRole', Resource: controlRoleArn },
-        ...wakerStatements,
+        ...wakerStatements(controlRoleArn),
       ] : []),
     ]) };
     resources['aws_iam_role.control'] = runtime;
@@ -286,9 +326,17 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
       }
       if (bucket.versioning) {
         (bucketResources.aws_s3_bucket_versioning ??= {})[key] = { bucket: reference, versioning_configuration: [{ status: 'Enabled' }] };
+      }
+      if (bucket.versioning || bucket.autoTiering) {
+        // A bucket has one lifecycle configuration. The tiering rule comes first, so adding or removing it is always
+        // a change to rule 0's transition. Intelligent-Tiering's delayed archive tiers are opt-in and never enabled:
+        // files stay instantly readable. S3 leaves files under 128 KB where they are.
         (bucketResources.aws_s3_bucket_lifecycle_configuration ??= {})[key] = {
-          bucket: reference, depends_on: [`aws_s3_bucket_versioning.${key}`],
-          rule: [{ id: 'expire-old-versions', status: 'Enabled', filter: [{}], noncurrent_version_expiration: [{ noncurrent_days: 30 }] }],
+          bucket: reference, ...(bucket.versioning ? { depends_on: [`aws_s3_bucket_versioning.${key}`] } : {}),
+          rule: [
+            ...(bucket.autoTiering ? [{ id: 'auto-tiering', status: 'Enabled', filter: [{}], transition: [{ days: 0, storage_class: 'INTELLIGENT_TIERING' }] }] : []),
+            ...(bucket.versioning ? [{ id: 'expire-old-versions', status: 'Enabled', filter: [{}], noncurrent_version_expiration: [{ noncurrent_days: 30 }] }] : []),
+          ],
         };
       }
       if (bucket.browserUploads) {
@@ -310,11 +358,17 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     resources['aws_secretsmanager_secret.database_query'] = { actionId: 'database-query:credential', kind: 'secret', name: 'database query access', billable: true, requiresConfirm: true };
   }
   addAwsCiConfiguration(input, files, resources);
+  if (input.observation || input.previousObserverServices) addAwsObserverConfiguration(input, files, resources);
+  if (input.nativeMonitoring || input.observation || input.previousObserverServices) addAwsMonitoring(input, files, resources);
 
   files['outputs.tf.json'] = { output: {
     runtime_role_arn: { value: '${aws_iam_role.runtime.arn}' },
   } };
-  return { files, resources };
+  const configuration = { files, resources };
+  if (input.customDomain) addAwsCustomDomain(configuration, input.customDomain);
+  for (const route of input.customDomains ?? []) addAwsCustomDomain(configuration, route);
+  addAwsRecoveryCopy(configuration, input.recoveryCopy);
+  return configuration;
 }
 
 /** The cluster ARN a shared prefix names. */
@@ -323,7 +377,7 @@ export function awsSharedClusterArn(input: Pick<AwsSharedInput, 'accountId' | 'r
 }
 
 /**
- * The project's shared testing cluster, in its own state so each testing
+ * An Aurora cluster, in its own state so each
  * environment adds only a database and logins (seconds, not a new cluster).
  * Aurora Serverless v2 with no public address: only workloads in the same network can connect (see docs/opentofu-engine-aws.md).
  */
@@ -333,7 +387,7 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
   const version = input.database.engineVersion;
   if (!/^\d+\.\d+$/.test(version)) throw new Error(`Aurora PostgreSQL version ${version} is invalid.`);
   const major = version.split('.')[0];
-  const mapping: EngineResourceMapping = { actionId: 'shared:database', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
+  const mapping: EngineResourceMapping = { actionId: input.placement === 'dedicated' ? 'database:cluster' : 'shared:database', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
     costAttributes: ['serverlessv2_scaling_configuration.*.min_capacity', 'serverlessv2_scaling_configuration.*.max_capacity',
       'serverlessv2_scaling_configuration.*.seconds_until_auto_pause', 'instance_class'] };
   for (const address of ['aws_rds_cluster.postgres', 'aws_rds_cluster_instance.postgres', 'aws_rds_cluster_parameter_group.postgres', 'aws_db_subnet_group.postgres', 'aws_security_group.postgres']) {
@@ -350,7 +404,7 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
       aws_rds_cluster_parameter_group: { postgres: { name: `${input.prefix}-postgres`, family: `aurora-postgresql${major}`,
         ...(input.database.tlsRequiredByDefault ? {} : { parameter: [{ name: 'rds.force_ssl', value: '1' }] }) } },
       aws_rds_cluster: { postgres: {
-        // No initial database: each testing environment gets its own.
+        // No initial database: each tenant gets its own.
         cluster_identifier: `${input.prefix}-postgres`, engine: 'aurora-postgresql', engine_mode: 'provisioned', engine_version: version,
         master_username: 'hvadmin',
         // RDS keeps the master password in Secrets Manager; it never enters engine state.
@@ -359,9 +413,10 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
         db_subnet_group_name: '${aws_db_subnet_group.postgres.name}', vpc_security_group_ids: ['${aws_security_group.postgres.id}'],
         db_cluster_parameter_group_name: '${aws_rds_cluster_parameter_group.postgres.name}',
         storage_encrypted: true, backup_retention_period: 1, copy_tags_to_snapshot: true,
-        deletion_protection: false, skip_final_snapshot: false, final_snapshot_identifier: `${input.prefix}-postgres-final`,
+        deletion_protection: input.database.deletionProtection ?? sharedDatabaseServerDefaults.aws.deletionProtection,
+        skip_final_snapshot: false, final_snapshot_identifier: `${input.prefix}-postgres-final`,
         serverlessv2_scaling_configuration: [{ min_capacity: input.database.minCapacity, max_capacity: input.database.maxCapacity,
-          ...(input.database.minCapacity === 0 ? { seconds_until_auto_pause: input.database.pauseAfterSeconds ?? 600 } : {}) }],
+          ...(input.database.minCapacity === 0 ? { seconds_until_auto_pause: input.database.pauseAfterSeconds ?? sharedDatabaseServerDefaults.aws.pauseAfterSeconds } : {}) }],
         // Native backup retention is managed only by separately reviewed backup work.
         lifecycle: [{ ignore_changes: ['engine_version', 'backup_retention_period'] }],
       } },

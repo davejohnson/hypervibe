@@ -111,6 +111,41 @@ describe('ConvergeExecutor staleness', () => {
     expect(result.error).toContain('not found');
   });
 
+  it('does not leave the environment held when the apply itself breaks partway', async () => {
+    const planRunId = storePlan([action({ id: 'service:web' })]);
+    // Saving a receipt fails after the action ran: an error outside any single action's own handling.
+    const broken = vi.spyOn(RunRepository.prototype, 'addReceipt').mockImplementation(() => { throw new Error('disk full'); });
+    await expect(new ConvergeExecutor().execute({ planRunId, currentSpecRevision: 1, handler: vi.fn().mockResolvedValue({ success: true }) })).rejects.toThrow('disk full');
+    broken.mockRestore();
+    const applies = runRepo().findByProjectId(projectId).filter(run => run.type === 'apply');
+    expect(applies).toHaveLength(1);
+    expect(applies[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('disk full') });
+    // The next reviewed plan can be applied.
+    const next = await new ConvergeExecutor().execute({ planRunId: storePlan([action({ id: 'service:web' })]), currentSpecRevision: 1, handler: vi.fn().mockResolvedValue({ success: true }) });
+    expect(next.success, next.error).toBe(true);
+  });
+
+  it('accepts the kind-qualified approval hv_launch shows, and only for that kind of change', async () => {
+    const removal = () => storePlan([action({ id: 'service:web', type: 'destroy', requiresConfirm: true })]);
+    const apply = (planRunId: string, confirmActions: string[]) => new ConvergeExecutor().execute({ planRunId, currentSpecRevision: 1, confirmActions,
+      handler: vi.fn().mockResolvedValue({ success: true }) });
+    // Approval to replace something is not approval to delete it.
+    expect((await apply(removal(), ['replace:service:web'])).receipts).toContainEqual(expect.objectContaining({ actionId: 'service:web', status: 'skipped_requires_confirm' }));
+    expect((await apply(removal(), ['destroy:service:web'])).success).toBe(true);
+    expect((await apply(removal(), ['service:web'])).success).toBe(true);
+  });
+
+  it('requires a fresh review for a cancelled plan before reserving an apply', async () => {
+    const planRunId = storePlan([action({ id: 'service:web' })]);
+    runRepo().updateStatus(planRunId, 'cancelled');
+    const handler = vi.fn().mockResolvedValue({ success: true });
+    const result = await new ConvergeExecutor().execute({ planRunId, currentSpecRevision: 1, handler });
+
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('Run hv_plan again') });
+    expect(handler).not.toHaveBeenCalled();
+    expect(runRepo().findByProjectId(projectId).map(run => run.type)).toEqual(['plan']);
+  });
+
   it('rejects malformed persisted actions before reserving an apply', async () => {
     const plan = runRepo().create({
       projectId,

@@ -1,5 +1,8 @@
 # Hypervibe development
 
+Read [.agents/shared/WORKFLOW.md](.agents/shared/WORKFLOW.md) at the start of work. It covers shared engineering practice, including retries and state transitions.
+For substantive product design, use the shared [product-design guide](.agents/shared/product-design/SKILL.md) alongside project-specific guidance.
+
 Hypervibe makes it easy for vibe coders to deploy and operate apps on Google
 Cloud, AWS and Azure. The user describes the app; Hypervibe handles infrastructure,
 authentication, deployment, rollback, recovery, observability, secrets and

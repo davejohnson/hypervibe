@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -8,14 +7,14 @@ import { GcpBootstrapClient } from '../../adapters/providers/gcp/gcp-bootstrap.c
 import { configuredGoogleOAuthClient, signInWithGoogle } from '../../adapters/providers/gcp/google-browser-signin.js';
 import { isMigrationAccessCheck, migrationAccessModes, providerRegistry, type MigrationAccess } from '../registry/provider.registry.js';
 import { GoogleAuth } from 'google-auth-library';
-import { defaultGcpPreparationInput, buildGcpPreparationConfiguration, projectIamAddress, isolationGrants, readSecretScopeInput, secretScopePolicyProblems, SECRET_ACCESSOR_ROLE, type TransferIsolationScope } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
+import { defaultGcpPreparationInput, buildGcpPreparationConfiguration, projectIamAddress, verifiedGcpRuntimeStorageRoles, readSecretScopeInput, secretScopePolicyProblems, SECRET_ACCESSOR_ROLE } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { getGcpProjectSetupContribution, getGcpRuntimeIsolation, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION } from './gcp-secret-scope.js';
 import type { Project } from '../entities/project.entity.js';
-import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
-import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
+import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection } from './gcp-environment-target.js';
 import { getProjectScopeHints } from './project-scope.js';
 import {
+  BUDGET_APIS, BUDGET_PERMISSIONS, environmentBudgetRole,
   GCS_PREPARE_ADDONS,
   CLOUD_RUN_RUNTIME_BASE_ROLES,
   CLOUD_RUN_RUNTIME_QUEUE_ROLES,
@@ -108,6 +107,7 @@ interface CloudPreparePlan {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   workerAccess?: WorkerPrepareAccess;
+  budgetAccess?: true;
 }
 
 /**
@@ -121,6 +121,7 @@ export async function runCloudPrepare(params: {
   provider: string;
   gcpProjectId?: string;
   environmentProjectId?: string;
+  allowRepositoryDefault?: boolean;
   environmentName?: string;
   region?: string;
   deployServiceAccountEmail?: string;
@@ -133,6 +134,7 @@ export async function runCloudPrepare(params: {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   workerAccess?: WorkerPrepareAccess;
+  budgetAccess?: true;
   migrationAccess?: MigrationAccess;
   migrationSourceEnvironment?: string;
   migrationStorage?: string;
@@ -154,7 +156,7 @@ export async function runCloudPrepare(params: {
     gcsAccess,
     memorystoreAccess,
     queueAccess,
-    workerAccess,
+    workerAccess, budgetAccess,
     confirm = false,
   } = params;
 
@@ -165,6 +167,7 @@ export async function runCloudPrepare(params: {
 
   const resolved = resolveGcpBootstrapTarget({
     environmentProjectId: params.environmentProjectId,
+    allowRepositoryDefault: params.allowRepositoryDefault,
     project,
     gcpProjectId,
     deployServiceAccountEmail,
@@ -184,7 +187,7 @@ export async function runCloudPrepare(params: {
     }
     if (!params.environmentName || !params.migrationSourceEnvironment || params.environmentName === params.migrationSourceEnvironment ||
       ((isMigrationAccessCheck(params.migrationAccess) || params.migrationAccess === 'prepare-bucket-copy') && (runtimeServiceAccountEmail || adminCredentialSource)) ||
-      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || workerAccess || deployServiceAccountEmail ||
+      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || deployServiceAccountEmail ||
       adminCredentialsJson || adminAccessToken || adminAuth || (confirm !== !!params.gcpSetupPlanId)) {
       return { success: false, error: 'Select distinct source and target environments for the transfer slot. Confirm only with the saved migration setup plan ID.' };
     }
@@ -206,6 +209,9 @@ export async function runCloudPrepare(params: {
     });
   }
 
+  if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || params.migrationAccess)) {
+    return { success: false, error: 'Review project billing warning access as a separate setup operation.' };
+  }
   const member = `serviceAccount:${resolved.deployServiceAccountEmail}`;
   const runtimeMember = resolved.runtimeServiceAccountEmail
     ? `serviceAccount:${resolved.runtimeServiceAccountEmail}`
@@ -217,7 +223,7 @@ export async function runCloudPrepare(params: {
   const queueAddon = queueAccess === 'lifecycle' ? QUEUE_PREPARE_ADDON : undefined;
   const removalOnly = queueAccess === 'remove';
   const workerAddon = workerAccess === 'lifecycle' ? WORKER_WAKE_PREPARE_ADDON : undefined;
-  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !workerAccess;
+  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !workerAccess && !budgetAccess;
   // Every add-on is explicit and independently reviewable. A GCS or
   // Memorystore preparation must never broaden queue permissions, and vice
   // versa.
@@ -227,6 +233,7 @@ export async function runCloudPrepare(params: {
     ...(gcsAddon?.requiredApis ?? []),
     ...(memorystoreAddon?.requiredApis ?? []),
     ...(workerAddon?.requiredApis ?? []),
+    ...(budgetAccess ? BUDGET_APIS : []),
   ]));
   const runtimeBaseRoles = new Set<string>(CLOUD_RUN_RUNTIME_BASE_ROLES);
   const runtimeServiceAccountAccessRoles = new Set<string>(
@@ -245,6 +252,7 @@ export async function runCloudPrepare(params: {
     ...(gcsAddon?.requiredRoles ?? []),
     ...(memorystoreAddon?.requiredRoles ?? []),
     ...(workerAddon?.requiredRoles ?? []),
+    ...(budgetAccess ? [environmentBudgetRole(resolved.gcpProjectId)] : []),
   ]));
   const revokeRoles: string[] = Array.from(new Set<string>([
     ...(queueAccess === 'remove' ? QUEUE_PREPARE_ADDON.requiredRoles : []),
@@ -271,6 +279,7 @@ export async function runCloudPrepare(params: {
     ? [...CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES]
     : [];
   const requiredAdminPermissions = Array.from(new Set([
+    ...(budgetAccess ? ['iam.roles.create', 'iam.roles.get', 'iam.roles.update'] : []),
     ...(removalOnly
       ? REQUIRED_ADMIN_PERMISSIONS.filter((permission) => permission !== 'serviceusage.services.enable')
       : REQUIRED_ADMIN_PERMISSIONS),
@@ -279,6 +288,7 @@ export async function runCloudPrepare(params: {
       : []),
   ]));
   const requiredAdminRoles = Array.from(new Set([
+    ...(budgetAccess ? ['roles/iam.roleAdmin'] : []),
     ...(removalOnly
       ? REQUIRED_ADMIN_ROLES.filter((role) => role !== 'roles/serviceusage.serviceUsageAdmin')
       : REQUIRED_ADMIN_ROLES),
@@ -314,6 +324,7 @@ export async function runCloudPrepare(params: {
     ...(memorystoreAccess ? { memorystoreAccess } : {}),
     ...(queueAccess ? { queueAccess } : {}),
     ...(workerAccess ? { workerAccess } : {}),
+    ...(budgetAccess ? { budgetAccess, budgetPermissions: BUDGET_PERMISSIONS } : {}),
   };
 
   if (confirm && !adminCredentialsJson && !adminAccessToken && adminAuth !== 'default') {
@@ -339,7 +350,7 @@ export async function runCloudPrepare(params: {
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
     const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
-      : queueAccess ? 'prepare-queues' : workerAccess ? 'prepare-workers' : `prepare-base-${plan.region ?? 'us-central1'}`;
+      : queueAccess ? 'prepare-queues' : workerAccess ? 'prepare-workers' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
     const adoption = basePreparation ? await reviewGcpPreparationAdoption({ project: projectRepo.findById(project.id) ?? project,
       environmentProjectId: params.environmentProjectId, target: plan, token, contributionId, configuration }) : undefined;
     if (adoption) configuration = adoption.configuration;
@@ -512,7 +523,7 @@ export async function runCloudPrepare(params: {
         gcsAccess,
         memorystoreAccess,
         queueAccess,
-        workerAccess,
+        workerAccess, budgetAccess,
         requiredAdminPermissions,
         requiredAdminRoles,
         runtimeServiceAccountEmail: resolved.runtimeServiceAccountEmail,
@@ -547,6 +558,7 @@ function resolveGcpBootstrapTarget(params: {
   project: Project;
   gcpProjectId?: string;
   environmentProjectId?: string;
+  allowRepositoryDefault?: boolean;
   deployServiceAccountEmail?: string;
   runtimeServiceAccountEmail?: string;
 }): { success: true; gcpProjectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail?: string } | { success: false; error: string } {
@@ -557,10 +569,9 @@ function resolveGcpBootstrapTarget(params: {
   if (environmentProjectId !== undefined && params.gcpProjectId !== undefined && params.gcpProjectId !== environmentProjectId) {
     return { success: false, error: 'The requested GCP project differs from the project selected for this environment.' };
   }
-  const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl);
   const cloudRunConnection = environmentProjectId === undefined
     ? connectionRepo.findBestMatchFromHints('cloudrun', getProjectScopeHints(params.project))
-    : repository ? connectionRepo.findByProviderAndScope('cloudrun', gcpConnectionScope(repository, environmentProjectId)) : null;
+    : findPinnedGcpConnection(connectionRepo, getSecretStore(), ['cloudrun'], params.project.gitRemoteUrl, environmentProjectId, params.allowRepositoryDefault);
   if (environmentProjectId !== undefined && cloudRunConnection && cloudRunConnection.status !== 'verified') {
     return { success: false, error: 'Verify the Cloud Run connection for the selected environment project before preparing it.' };
   }
@@ -697,6 +708,7 @@ function cloudPrepareAuditDetails(params: {
     ...(params.plan.gcsAccess ? { gcsAccess: params.plan.gcsAccess } : {}),
     ...(params.plan.memorystoreAccess ? { memorystoreAccess: params.plan.memorystoreAccess } : {}),
     ...(params.plan.queueAccess ? { queueAccess: params.plan.queueAccess } : {}),
+    ...(params.plan.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.plan.workerAccess ? { workerAccess: params.plan.workerAccess } : {}),
     authenticationSource: params.authenticationSource,
     ...(params.failureCategory ? { failureCategory: params.failureCategory } : {}),
@@ -714,6 +726,7 @@ function cloudPrepareAdminCredentialSetup(params: {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   workerAccess?: WorkerPrepareAccess;
+  budgetAccess?: true;
   requiredAdminPermissions: string[];
   requiredAdminRoles: string[];
   runtimeServiceAccountEmail?: string;
@@ -728,6 +741,7 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.gcsAccess ? { gcsAccess: params.gcsAccess } : {}),
     ...(params.memorystoreAccess ? { memorystoreAccess: params.memorystoreAccess } : {}),
     ...(params.queueAccess ? { queueAccess: params.queueAccess } : {}),
+    ...(params.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.workerAccess ? { workerAccess: params.workerAccess } : {}),
     adminAuth: 'default',
     confirm: true,
@@ -743,6 +757,7 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.gcsAccess ? [`gcsAccess="${params.gcsAccess}"`] : []),
     ...(params.memorystoreAccess ? [`memorystoreAccess="${params.memorystoreAccess}"`] : []),
     ...(params.queueAccess ? [`queueAccess="${params.queueAccess}"`] : []),
+    ...(params.budgetAccess ? ['budgetAccess=true'] : []),
     ...(params.workerAccess ? [`workerAccess="${params.workerAccess}"`] : []),
     'adminAuth="default"',
     'confirm=true',
@@ -861,7 +876,7 @@ async function verifyPreparedInfrastructure(token: string, plan: CloudPreparePla
     enabledApis.push({ service, status: 'enabled' });
   }
   const policy = await getProjectIamPolicy(token, plan.gcpProjectId);
-  const restricted = isolation ? verifyRuntimeRestrictions(policy, isolation) : new Set<string>();
+  const restricted = verifiedGcpRuntimeStorageRoles(policy, localProjectId, plan.gcpProjectId, plan.runtimeServiceAccountEmail, isolation);
   // Secrets limited to named services narrow the same grant with their own reviewed condition.
   if (verifySecretScopeRestriction(policy, getGcpProjectSetupContribution(localProjectId, plan.gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION), plan.runtimeMember)) {
     restricted.add(SECRET_ACCESSOR_ROLE);
@@ -936,19 +951,6 @@ export function verifySecretScopeRestriction(policy: IamPolicy, scopeSetup: Para
   const problems = secretScopePolicyProblems(policy, { ...scope, identities: [] });
   if (problems.length) throw new Error(`The app's Secret Manager restriction does not match the saved project setup. ${problems.join(' ')}`);
   return true;
-}
-
-/** A second binding for the same app and role can restore access outside the reviewed condition. */
-function verifyRuntimeRestrictions(policy: IamPolicy, isolation: TransferIsolationScope): Set<string> {
-  const restricted = new Set<string>();
-  for (const grant of isolationGrants(isolation)) {
-    const bindings = (policy.bindings ?? []).filter(binding => binding.role === grant.role && binding.members?.includes(grant.member));
-    if (policy.version !== 3 || bindings.length !== 1 || !isDeepStrictEqual(bindings[0]?.condition, grant.condition)) {
-      throw new Error(`The app's ${grant.role} migration access restriction does not match the saved project setup.`);
-    }
-    restricted.add(grant.role);
-  }
-  return restricted;
 }
 
 async function getProjectIamPolicy(token: string, projectId: string): Promise<IamPolicy> {

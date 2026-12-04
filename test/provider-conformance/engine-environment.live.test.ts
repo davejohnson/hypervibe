@@ -14,6 +14,7 @@ import { assertFixtureLifecycleConsent, readFixtureTarget } from './fixture-auth
 import { ENGINE_FIXTURE_ENTRYPOINT, engineFixtureEntrypointDockerfile, engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAwsContainerTrouble, readAwsDatabaseExposure, readAwsInventory, sampleAwsWebRelease,
   readAzureDatabaseExposure, readAzureInventory, readGcpDatabaseExposure, readGcpInventory, sinceBaseline, type DatabaseExposure, type EngineFixtureCloud } from './engine-fixture.js';
 import { readFixtureJournal, resourceKey, runDisposableFixture, saveFixtureJournal, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
+import { assertFailedWebRelease, failingReadinessInstruction, readReleaseProof, readinessConfigurationChange } from './failed-release-proof.js';
 import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
 
 type Json = Record<string, any>;
@@ -64,6 +65,8 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
     const mode = process.env.HYPERVIBE_LIVE_MODE ?? 'preview';
     if (!['preview', 'run'].includes(mode)) throw new Error('HYPERVIBE_LIVE_MODE must be preview or run.');
     const cleanupOnly = process.env.HYPERVIBE_LIVE_CLEANUP_ONLY === '1';
+    const failedReleaseDrill = process.env.HYPERVIBE_LIVE_FAILED_RELEASE === '1';
+    const baselineRelease = 'baseline-' + projectName;
     if (!path.isAbsolute(workspace) || !path.isAbsolute(dataDir) || workspace === dataDir) throw new Error('Use separate absolute fixture and state directories.');
     if (!existsSync(cliPath)) throw new Error('Build the installed CLI with npm run build before selecting live tests.');
     const databaseFile = path.join(dataDir, 'hypervibe.db');
@@ -130,7 +133,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       if (cleanupOnly && !(existsSync(journalFile) && existsSync(baselineFile))) throw new Error('Cleanup-only requires the existing fixture journal and baseline.');
       mkdirSync(workspace, { recursive: true, mode: 0o700 });
       const existingJournal = existsSync(journalFile) ? readFixtureJournal(journalFile) : undefined;
-      // Short and never "prod" or "stag": the engines pick the cheap testing shape from the name.
+      // The fixture saves its testing purpose and placement. The journal retains its environment name for cleanup.
       const environmentName = existingJournal?.environment ?? `fx-${randomUUID().replaceAll('-', '').slice(0, 8)}`;
       const journal: FixtureJournal = existingJournal ?? { version: 1, profile: profile.id, project: projectName, environment: environmentName, phase: 'prepared', resources: [],
         checks: { created: false, noop: false, updated: false, absent: false } };
@@ -164,7 +167,12 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           writeFileSync(path.join(workspace, 'entry.sh'), ENGINE_FIXTURE_ENTRYPOINT);
           writeFileSync(path.join(workspace, 'Dockerfile'), engineFixtureEntrypointDockerfile(readFileSync(path.join(workspace, 'Dockerfile'), 'utf8')));
         }
-        writeFileSync(path.join(workspace, '.gitignore'), '.hypervibe/\nnode_modules/\nfixture-evidence.json\nfixture-baseline.json\n.env*\n');
+        if (failedReleaseDrill) {
+          if (!/^[a-z0-9-]+$/.test(projectName)) throw new Error('The failed-release fixture requires a simple project name.');
+          const dockerfile = path.join(workspace, 'Dockerfile');
+          writeFileSync(dockerfile, readFileSync(dockerfile, 'utf8') + `\nENV CONFORMANCE_RELEASE_ID=${baselineRelease}\n`);
+        }
+        writeFileSync(path.join(workspace, '.gitignore'), '.hypervibe/\nnode_modules/\nfixture-evidence.json\nfixture-baseline.json\nfixture-failed-release.json\n.env*\n');
         // Hypervibe builds from the repository that holds the project's spec file. Without it a plan has no
         // source, builds no image and creates no workloads (live 2026-11-18: the release was then refused).
         const stored = db.prepare('SELECT document FROM project_specs WHERE project_id = ? ORDER BY revision DESC LIMIT 1').get(project.id) as { document: string } | undefined;
@@ -236,12 +244,16 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         }
         if (inSpec(name)) throw new Error(`Teardown of ${name} did not finish within its bounded attempts.`);
       };
-      const webAnswer = async (name: string, problemOf: (status: number, body: unknown) => string | undefined) => {
+      const webOrigin = (name: string): string => {
         // The address Hypervibe recorded for the web service when it applied. `status` on these engines reports workers only.
         const row = db.prepare('SELECT platform_bindings FROM environments WHERE project_id = ? AND name = ?').get(project.id, name) as { platform_bindings: string } | undefined;
         const bindings = row ? JSON.parse(row.platform_bindings) as Json : {};
         const url = bindings.services?.web?.url ?? bindings[cloud]?.services?.web?.url;
         if (typeof url !== 'string' || new URL(url).protocol !== 'https:') throw new Error(`Hypervibe recorded no HTTPS address for the web service of ${name}.`);
+        return new URL(url).origin;
+      };
+      const webAnswer = async (name: string, problemOf: (status: number, body: unknown) => string | undefined) => {
+        const url = webOrigin(name);
         // A new revision and the worker's first write take a few minutes to show.
         let problem: string | undefined = 'the web service did not answer';
         for (let attempt = 0; attempt < 45 && problem; attempt++) {
@@ -352,6 +364,34 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           if (database.problems.length) throw new Error(`The database is exposed: ${database.problems.join('; ')}.`);
           if (await probeDatabaseFromHere(database.host) !== 'closed') throw new Error('The database accepted a connection attempt from this computer.');
           journal.checks.databaseClosed = true; save(journal);
+          if (revision === 'update' && failedReleaseDrill) {
+            const origin = webOrigin(environmentName);
+            const before = await readReleaseProof(origin, baselineRelease);
+            const git = (args: string[]) => processOutput('git', args, workspace, dataDir);
+            const baselineObservedAt = new Date().toISOString();
+            const baselineCommit = (await git(['rev-parse', 'HEAD'])).trim();
+            const dockerfile = path.join(workspace, 'Dockerfile');
+            writeFileSync(dockerfile, readFileSync(dockerfile, 'utf8') + failingReadinessInstruction);
+            await git(['add', 'Dockerfile']);
+            await git(['commit', '-m', 'Make only the disposable candidate readiness probe fail']);
+            const candidateCommit = (await git(['rev-parse', 'HEAD'])).trim();
+            const [baselineDockerfile, candidateDockerfile, committedAt] = await Promise.all([
+              git(['show', baselineCommit + ':Dockerfile']), git(['show', candidateCommit + ':Dockerfile']), git(['show', '-s', '--format=%cI', candidateCommit]),
+            ]);
+            const configurationChange = readinessConfigurationChange(baselineDockerfile, candidateDockerfile, committedAt.trim());
+            const evidence = { hostname: new URL(origin).hostname, baselineCommit, baselineObservedAt, candidateCommit, configurationChange,
+              attemptedAt: new Date().toISOString(), failureObservedAt: '', baselineVerifiedAt: '' };
+            const saveEvidence = () => writeFileSync(path.join(workspace, 'fixture-failed-release.json'), JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });
+            saveEvidence();
+            const reply = await processOutput(process.execPath, [cliPath, 'deploy', '--input', '-', '--json'], workspace, dataDir,
+              { project: projectName, env: environmentName, services: ['web'], confirm: true });
+            assertFailedWebRelease(JSON.parse(reply), environmentName);
+            evidence.failureObservedAt = new Date().toISOString();
+            saveEvidence();
+            await readReleaseProof(origin, baselineRelease, before);
+            evidence.baselineVerifiedAt = new Date().toISOString();
+            saveEvidence();
+          }
         },
       } });
     } finally {

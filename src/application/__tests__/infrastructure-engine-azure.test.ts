@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildAzureEnvironmentConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
+import { buildAzureBuildConfiguration, buildAzureEnvironmentConfiguration, buildAzureSharedConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
 import * as sharedEngine from '../engine-shared.js';
 import { azureCiRegistry } from '../../adapters/providers/azure/azure-ci-registry.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { AzureTokens } from '../../adapters/providers/azure/azure-ops.client.js';
 import {
   AZURE_DATABASE_LOGIN_OPERATION, AZURE_FAILED_ENVIRONMENT_OPERATION, AZURE_IMAGE_BUILD_OPERATION, azureFailedEnvironmentAction, AZURE_SECRET_OPERATION, AZURE_TEARDOWN_CLEANUP_OPERATION, azureBindingToSave, azureEngineLayout, azureLegacyNames, azureResourceName, azureEngineProblems,
-  azureEnvironmentSecretKeys, azureProfileFor, azureTestingEnvironments, buildAzureEngineInput, buildAzureSharedInput, runAzureAction, type AzureEngineContext, withRepairFirst } from '../infrastructure-engine-azure.js';
+  azureEnvironmentSecretKeys, azureProjectEnvironments, buildAzureEngineInput, buildAzureSharedInput, runAzureAction, type AzureEngineContext, withRepairFirst } from '../infrastructure-engine-azure.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -32,6 +32,94 @@ const spec = (environments: Record<string, unknown>) => projectSpecSchema.parse(
 });
 
 describe('Azure engine planning', () => {
+  it('accepts a primary Azure custom hostname for the sole public HTTP service', () => {
+    const desired = spec({ test: testing({ domain: 'app.example.com', dns: {
+      provider: 'azure', zone: { id: '/zones/example.com', name: 'example.com', subscriptionId: connection.subscriptionId, resourceGroup: 'dns' },
+    } }) });
+    expect(azureEngineProblems(desired, 'test')).toEqual([]);
+  });
+
+  it.each(['preview', 'product-catalog', 'staging', 'prod'])('plans the requested Azure resources for %s independent of its label', (name) => {
+    const desired = spec({ [name]: testing() });
+    expect(azureEngineProblems(desired, name)).toEqual([]);
+    const layout = azureEngineLayout(project, name, 'ENV1', connection);
+    expect(layout.shared).toEqual(azureEngineLayout(project, 'test', 'ENV2', connection).shared);
+    expect(azureProjectEnvironments(desired)).toEqual([name]);
+  });
+
+  it('refuses two labels whose Azure Key Vault names would address the same secrets', () => {
+    const desired = spec({ 'demo-blue': testing(), demo_blue: testing() });
+    expect(azureEngineProblems(desired, 'demo-blue')).toContainEqual(expect.stringContaining('demo_blue'));
+  });
+
+  it('gives each dedicated database its own private server while keeping one project DNS zone', () => {
+    const desired = spec({ live: testing({ database: { version: 16, server: { skuName: 'GP_Standard_D2s_v3', storageMb: 65536 } } }), mirror: testing({ database: { placement: 'dedicated', version: 17 } }) });
+    const servers = new Set<string>();
+    for (const name of ['live', 'mirror']) {
+      const layout = azureEngineLayout(project, name, name, connection);
+      const group = buildAzureSharedConfiguration(buildAzureSharedInput(desired, { ...layout, connection, project }, Object.keys(desired.environments)));
+      expect(group.resources).not.toHaveProperty(['azurerm_postgresql_flexible_server.postgres']);
+      expect(group.resources).toHaveProperty(['azurerm_private_dns_zone.postgres']);
+      const input = buildAzureEngineInput(desired, name, { ...layout, connection, environment: { id: name } }, { secretKeys: [] });
+      const configuration = buildAzureBuildConfiguration(input);
+      const resource = (configuration.files['database.tf.json'] as any).resource;
+      const server = resource.azurerm_postgresql_flexible_server.postgres;
+      expect(server).toMatchObject({ version: String(desired.environments[name]!.database!.version), public_network_access_enabled: false, tags: { 'hv-environment': name } });
+      if (name === 'live') expect(server).toMatchObject({ sku_name: 'GP_Standard_D2s_v3', storage_mb: 65536 });
+      expect(resource.azurerm_private_endpoint.postgres.private_dns_zone_group[0].private_dns_zone_ids).toEqual([
+        `/subscriptions/${connection.subscriptionId}/resourceGroups/${connection.resourceGroup}/providers/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com`,
+      ]);
+      servers.add(server.name);
+      expect(azureEngineProblems(desired, name)).toEqual([]);
+    }
+    expect(servers.size).toBe(2);
+  });
+
+  it('sends explicit Azure compute sizes to web, worker and cron and rejects unavailable pairs', () => {
+    const desired = spec({ team: testing({ services: {
+      web: { cpu: '1', memory: '2Gi' }, worker: { workloadKind: 'worker', startCommand: 'run-worker', memory: '1536Mi' },
+      job: { workloadKind: 'cron', startCommand: 'run-job', cronSchedule: '0 * * * *', cpu: '0.5' },
+    } }) });
+    const context = { ...azureEngineLayout(project, 'team', 'ENV1', connection), connection, environment: { id: 'ENV1' } };
+    const input = buildAzureEngineInput(desired, 'team', context, { secretKeys: [], image: 'registry.azurecr.io/app:one' });
+    const configuration = buildAzureEnvironmentConfiguration(input);
+    const apps = (configuration.files['apps.tf.json'] as any).resource.azurerm_container_app;
+    expect(apps.web.template[0].container[0]).toMatchObject({ cpu: 1, memory: '2Gi' });
+    expect(apps.worker.template[0].container[0]).toMatchObject({ cpu: 0.75, memory: '1.5Gi' });
+    expect((configuration.files['jobs.tf.json'] as any).resource.azurerm_container_app_job.job.template[0].container[0]).toMatchObject({ cpu: 0.5, memory: '1Gi' });
+    desired.environments.team!.services.web!.memory = '512Mi';
+    expect(azureEngineProblems(desired, 'team')).toContainEqual(expect.stringContaining('0.5 GiB per 0.25 vCPU'));
+  });
+
+  it.each([true, false])('applies the web service alwaysOn=%s setting to its replica minimum', (alwaysOn) => {
+    const desired = spec({ customer: testing({ services: { web: { alwaysOn } } }) });
+    const layout = azureEngineLayout(project, 'customer', 'ENV1', connection);
+    const input = buildAzureEngineInput(desired, 'customer', { ...layout, connection, environment: { id: 'ENV1' } }, { secretKeys: [], image: 'registry.azurecr.io/app:one' });
+    expect(buildAzureEnvironmentConfiguration(input).files['apps.tf.json']).toMatchObject({
+      resource: { azurerm_container_app: { web: { template: [{ min_replicas: alwaysOn ? 1 : 0 }] } } },
+    });
+    expect(azureEngineProblems(desired, 'customer')).toEqual([]);
+  });
+
+  it.each([
+    { name: 'an earlier project spec', settings: undefined, sku: 'B_Standard_B1ms', storage: 32768 },
+    { name: 'a project with only a storage override', settings: { storageMb: 65536 }, sku: 'B_Standard_B1ms', storage: 65536 },
+    { name: 'a project with explicit server capacity', settings: { skuName: 'B_Standard_B2ms', storageMb: 65536 }, sku: 'B_Standard_B2ms', storage: 65536 },
+  ])('builds the shared server from $name for either environment', ({ settings, sku, storage }) => {
+    const desired = projectSpecSchema.parse({
+      project: 'billforge', version: 1,
+      environments: { test: testing({ database: {} }), preview: testing({ database: {} }) },
+      ...(settings && { databaseServers: { azure: settings } }),
+    });
+    for (const name of ['test', 'preview']) {
+      const { shared } = azureEngineLayout(project, name, name, connection);
+      const input = buildAzureSharedInput(desired, { connection, shared, project }, azureProjectEnvironments(desired));
+      expect(buildAzureSharedConfiguration(input).files['database.tf.json']).toMatchObject({
+        resource: { azurerm_postgresql_flexible_server: { postgres: { sku_name: sku, storage_mb: storage, version: '17' } } },
+      });
+    }
+  });
+
   // Observed live on 2026-11-19: project hvlive, environments fx-604326d6 and fx-604326d6b. The second apply failed with
   // 'azurerm_user_assigned_identity.runtime: a resource with the ID ".../hv-hvlive-fx-604326d-runtime" already exists'.
   it('keeps environments apart when their names differ only past the length Azure allows', () => {
@@ -43,7 +131,7 @@ describe('Azure engine planning', () => {
     const production = azureEngineLayout(long, 'production', 'E1', connection);
     const staging = azureEngineLayout(long, 'staging', 'E2', connection);
     expect(production.prefix).not.toBe(staging.prefix);
-    expect(production.shared.prefix).not.toBe(staging.shared.prefix);
+    expect(production.shared.prefix).toBe(staging.shared.prefix);
     expect(azureResourceName(a.prefix, 'notifications-api')).not.toBe(azureResourceName(a.prefix, 'notifications-worker'));
     for (const name of [a.prefix, b.prefix, production.prefix, staging.prefix, production.shared.prefix]) expect(name).toMatch(/^[a-z][a-z0-9-]{1,18}[a-z0-9]$/);
     expect(azureResourceName(a.prefix, 'notifications-worker')).toMatch(/^[a-z][a-z0-9-]{1,30}[a-z0-9]$/);
@@ -65,23 +153,21 @@ describe('Azure engine planning', () => {
     expect(azureEngineLayout({ id: 'p', name: 'sequence-resource-planner' }, 'production', 'E1', connection, true).shared.prefix).toBe('hv-sequence-resource');
   });
 
-  it('shares the production shape with staging; testing environments share one server and registry', () => {
-    expect(azureProfileFor('staging')).toBe('production');
-    expect(azureProfileFor('pr-12')).toBe('testing');
+  it('retains the established project resource identities for every Azure environment', () => {
     const desired = spec({ test: testing(), 'pr-1': testing(), staging: testing() });
-    expect(azureTestingEnvironments(desired)).toEqual(['pr-1', 'test']);
+    expect(azureProjectEnvironments(desired)).toEqual(['pr-1', 'staging', 'test']);
     const a = azureEngineLayout(project, 'test', 'ENV1', connection);
     const b = azureEngineLayout(project, 'pr-1', 'ENV2', connection);
     expect(a.shared).toEqual(b.shared);
     expect(a.shared.state).toEqual({ provider: 'azure', projectId: 'proj1', environmentId: 'shared-testing', partition: 'project-shared' });
     expect(a.state).toMatchObject({ environmentId: 'ENV1', partition: 'environment' });
-    expect(azureEngineLayout(project, 'staging', 'ENV3', connection).shared.label).toBe('staging');
+    expect(azureEngineLayout(project, 'staging', 'ENV3', connection).shared.label).toBe('testing');
   });
 
   it('lists what it cannot build instead of ignoring it', () => {
     const desired = spec({ test: testing({ cache: { provider: 'railway' } }), 'pr-1': testing({ database: { provider: 'azure-postgres', version: 16 } }) });
-    expect(azureEngineProblems(desired, 'test')).toEqual(expect.arrayContaining([expect.stringMatching(/Redis caches/), expect.stringMatching(/one PostgreSQL server.*16 and 17/)]));
-    expect(azureEngineProblems(spec({ staging: testing() }), 'staging')[0]).toMatch(/production profile/);
+    expect(azureEngineProblems(desired, 'test')).toEqual(expect.arrayContaining([expect.stringMatching(/Redis caches/), expect.stringMatching(/shared PostgreSQL server.*16 and 17/)]));
+    expect(azureEngineProblems(spec({ staging: testing() }), 'staging')).toEqual([]);
     const zoned = spec({ test: testing({ storage: {}, services: { nightly: { workloadKind: 'cron', cronSchedule: '0 3 * * *', timeZone: 'Europe/Paris', startCommand: 'npm run nightly' } } }) });
     expect(azureEngineProblems(zoned, 'test')).toEqual([expect.stringMatching(/UTC/)]);
     expect(azureEngineProblems(spec({ test: testing() }), 'test')).toEqual([]);
@@ -158,17 +244,34 @@ describe('Azure apply actions', () => {
   it('creates the database login, stores DATABASE_URL and the worker\'s counting login, and records both', async () => {
     const azure = setup(() => json(200));
     const statements: string[] = [];
-    const result = await runAzureAction(azure.ctx, azure.context, action(AZURE_DATABASE_LOGIN_OPERATION, { host: 'srv.postgres.database.azure.com', waker: true }), { project: project as never, spec: spec({ test: testing() }) },
+    const result = await runAzureAction(azure.ctx, azure.context, action(AZURE_DATABASE_LOGIN_OPERATION, { host: azure.context.shared.databaseHost, waker: true }), { project: project as never, spec: spec({ test: testing() }) },
       { setupSql: async (_context, host, script) => { statements.push(host, ...script.split('\n')); } });
     expect(result).toMatchObject({ success: true });
     expect(azure.calls.filter((call) => call.method === 'PUT').map((call) => new URL(call.url).pathname)).toEqual(['/secrets/test--database-url', '/secrets/test--hv-waker-url']);
     expect(azure.bindings().azure).toMatchObject({ databaseLoginAt: expect.any(String), wakerLoginAt: expect.any(String), database: {
       serverId: `/subscriptions/${connection.subscriptionId}/resourceGroups/${connection.resourceGroup}/providers/Microsoft.DBforPostgreSQL/flexibleServers/${azure.context.shared.serverName}`,
-      subscriptionId: connection.subscriptionId, resourceGroup: connection.resourceGroup, host: 'srv.postgres.database.azure.com',
+      subscriptionId: connection.subscriptionId, resourceGroup: connection.resourceGroup, host: azure.context.shared.databaseHost,
       name: 'app_test', owner: 'app_test', secretUrl: `${azure.context.vault.uri}secrets/test--database-url`,
     } });
-    expect(statements[0]).toBe('srv.postgres.database.azure.com');
+    expect(statements[0]).toBe(azure.context.shared.databaseHost);
     expect(statements).toContain('GRANT CONNECT, TEMPORARY ON DATABASE app_test TO app_test;');
+  });
+
+  it('resumes a dedicated login on its reviewed server and refuses a stale shared login', async () => {
+    const azure = setup(() => json(200));
+    const desired = spec({ test: testing({ database: { placement: 'dedicated', version: 17 } }) });
+    const input = buildAzureEngineInput(desired, 'test', azure.context, { secretKeys: [] });
+    const host = input.dedicatedDatabase!.name + '.postgres.database.azure.com';
+    const params = { project: project as never, spec: desired };
+    const setupSql = vi.fn(async () => {});
+    const login = (server: string) => runAzureAction(azure.ctx, azure.context, action(AZURE_DATABASE_LOGIN_OPERATION, { host: server }), params, { setupSql });
+    expect(await login(azure.context.shared.databaseHost)).toMatchObject({ success: false, status: 'blocked' });
+    expect(setupSql).not.toHaveBeenCalled();
+    expect(azure.calls).toEqual([]);
+    expect(await login(host)).toMatchObject({ success: true });
+    expect(azure.bindings().azure).toMatchObject({ databasePlacement: 'dedicated', database: { host, serverId: expect.stringContaining('/flexibleServers/' + input.dedicatedDatabase!.name) } });
+    expect(await login(azure.context.shared.databaseHost)).toMatchObject({ success: false, status: 'blocked' });
+    expect(setupSql).toHaveBeenCalledTimes(1);
   });
 
   it('records the digest-pinned image a build produced', async () => {
@@ -265,6 +368,23 @@ describe('Azure apply actions', () => {
     const result = await runAzureAction(azure.ctx, azure.context, action(AZURE_TEARDOWN_CLEANUP_OPERATION, { sharedRemoved: false }), { project: project as never, spec: spec({ test: testing() }) });
     expect(result).toMatchObject({ success: false, message: expect.stringContaining('hv-billforge-test-web') });
     expect(azure.bindings().azure).toBeUndefined();
+  });
+
+  it('finishes the last app teardown while keeping the separately tagged backup archive, job and its compute environment', async () => {
+    const retained = ['archive-account', 'backup-job', 'backup-compute'].map(name => ({ name, tags: { 'hv-backup-environment': 'env1' } }));
+    const azure = setup((_method, url) => {
+      if (url.includes('vault.azure.net/secrets?')) return json(200, { value: [] });
+      const filter = new URL(url).searchParams.get('$filter');
+      const tag = /tagName eq '([^']+)'/.exec(filter ?? '')?.[1] ?? '';
+      return json(200, { value: retained.filter(row => Object.hasOwn(row.tags, tag)) });
+    });
+    vi.spyOn(sharedEngine, 'forgetTornDownEnvironment').mockReturnValue('');
+    const result = await runAzureAction(azure.ctx, azure.context, action(AZURE_TEARDOWN_CLEANUP_OPERATION, { sharedRemoved: true }),
+      { project: project as never, spec: spec({ test: testing() }) });
+    expect(result.success).toBe(true);
+    expect(azure.bindings().azure).toMatchObject({ tornDownAt: expect.any(String) });
+    expect(azure.calls.filter(call => call.method === 'DELETE')).toEqual([]);
+    expect(azure.calls.some(call => decodeURIComponent(call.url).includes("tagName eq 'hv-shared'"))).toBe(true);
   });
 });
 

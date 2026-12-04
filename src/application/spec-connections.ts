@@ -1,4 +1,5 @@
-import { githubPackagePullSetupKeys, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
+import { repositoryEnvironment } from '../domain/spec/repository-environment.js';
+import { githubPackagePullSetup, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
 import type { CommandContext } from './context.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -6,10 +7,10 @@ import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
-import { gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
+import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 
-type ConnectionUse = { environment: string; reason: string; packagePull: boolean };
+type ConnectionUse = { environment: string | undefined; reason: string; packagePull: boolean };
 type ChecklistItem = {
   provider: string;
   status: string;
@@ -19,12 +20,12 @@ type ChecklistItem = {
   guidance?: string;
   requiredCredentialKeys?: string[];
   missingCredentialKeys?: string[];
-  connectionAction?: { project: string; provider: string; scope?: string; action: 'verify' | 'describe'; role?: string | string[] };
+  connectionAction?: { project: string; provider: string; scope?: string; action: 'verify' | 'describe'; role?: string };
 };
 
 function summarizeUses(uses: ConnectionUse[]) {
   return {
-    environments: [...new Set(uses.map(use => use.environment))].sort(),
+    environments: [...new Set(uses.flatMap(use => use.environment ? [use.environment] : []))].sort(),
     reasons: [...new Set(uses.map(use => use.reason))].sort(),
   };
 }
@@ -35,9 +36,9 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
 } = {}) {
   const repository = parseGitHubRepoFromRemote(options.gitRemoteUrl ?? spec.gitRemoteUrl);
   const required = new Map<string, { provider: string; gcpProjectId?: string; scopeHints: string[]; uses: ConnectionUse[] }>();
-  const add = (provider: string, environment: string, reason: string, scopeHints: string[] = [], packagePull = false) => {
-    if (options.environments && !options.environments.includes(environment)) return;
-    const gcpProjectId = usesGcpEnvironmentConnection(provider) ? spec.environments[environment]?.hosting.gcpProjectId : undefined;
+  const add = (provider: string, environment: string | undefined, reason: string, scopeHints: string[] = [], packagePull = false) => {
+    if (options.environments && (!environment || !options.environments.includes(environment))) return;
+    const gcpProjectId = environment && usesGcpEnvironmentConnection(provider) ? spec.environments[environment]?.hosting.gcpProjectId : undefined;
     const key = `${provider}:${gcpProjectId ?? ''}:${scopeHints.join('|')}`;
     const entry = required.get(key) ?? { provider, gcpProjectId, scopeHints, uses: [] };
     entry.uses.push({ environment, reason, packagePull });
@@ -48,7 +49,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   if (devops?.ci && Object.keys(spec.devops?.ci?.repositoryVariables ?? {}).length > 0) {
     const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
     add(registration?.connectionProvider ?? devops.ci.provider,
-      spec.devops?.canonicalEnvironment ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0] ?? 'repository'),
+      repositoryEnvironment(spec),
       'Repository configuration variables', [devops.code.scope]);
   }
   for (const [envName, envSpec] of Object.entries(spec.environments)) {
@@ -79,8 +80,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
 
   if (spec.github && spec.github.enabled !== false) {
     const repository = spec.github.repository ?? parseGitHubRepoFromRemote(spec.gitRemoteUrl);
-    const environment = spec.github.canonicalEnvironment
-      ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0] ?? 'repository');
+    const environment = repositoryEnvironment(spec);
     add('github', environment, 'GitHub repository infrastructure', repository ? [repository] : []);
   }
 
@@ -88,25 +88,22 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
     .sort((a, b) => a.provider.localeCompare(b.provider))
     .flatMap((entry): ChecklistItem[] => {
       const connectionProviders = providerRegistry.connectionProviders(entry.provider);
-      const candidates = connectionProviders.flatMap((connectionProvider) =>
-        ctx.repos.connections.findAllByProvider(connectionProvider)
-      );
       const { gcpProjectId, scopeHints } = entry;
       if (gcpProjectId) {
         const scope = repository ? gcpConnectionScope(repository, gcpProjectId) : undefined;
-        const scoped = scope ? candidates.filter(connection => connection.scope === scope) : [];
-        const verified = scoped.some(connection => {
-          if (connection.status !== 'verified') return false;
+        const connection = repository ? findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, connectionProviders, options.gitRemoteUrl ?? spec.gitRemoteUrl, gcpProjectId) : null;
+        let status = connection ? 'unverified' : 'missing';
+        if (connection && connection.status === 'verified') {
           try {
             const credentials = ctx.secretStore.decryptObject<Record<string, unknown>>(connection.credentialsEncrypted);
-            return gcpCredentialsMatchProject(credentials, gcpProjectId);
-          } catch {
-            return false;
-          }
-        });
-        const status = verified ? 'verified' : scoped.length ? 'unverified' : 'missing';
-        return [{ provider: entry.provider, status, ...(scope ? { scope } : {}), ...summarizeUses(entry.uses) }];
+            if (gcpCredentialsMatchProject(credentials, gcpProjectId)) status = 'verified';
+          } catch { /* Report an unreadable project connection as unverified. */ }
+        }
+        return [{ provider: entry.provider, status, ...(scope ? { scope: connection?.scope ?? scope } : {}), ...summarizeUses(entry.uses) }];
       }
+      const candidates = connectionProviders.flatMap((connectionProvider) =>
+        ctx.repos.connections.findAllByProvider(connectionProvider)
+      );
       const connections = usesGcpEnvironmentConnection(entry.provider)
         ? candidates.filter(connection => !connection.scope?.includes('#gcp:'))
         : candidates;
@@ -161,19 +158,21 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
           connectionAction: { ...actionContext, action: 'verify', ...(scopedConnection.scope ? { scope: scopedConnection.scope } : {}) },
         }];
       }
-      const requiredCredentialKeys = githubPackagePullSetupKeys(scope);
+      const setup = githubPackagePullSetup(scope);
+      const requiredCredentialKeys = setup.requiredCredentialKeys;
+      const keyOnly = requiredCredentialKeys.length === 1;
       return [...fulfilled, {
         ...pending,
         status: 'missing',
         requiredCredentialKeys,
         missingCredentialKeys: verified ? ['packageReadToken'] : requiredCredentialKeys,
-        guidance: requiredCredentialKeys.length === 1
-          ? 'The image pull needs read:packages. Add packageReadToken to this repository’s verified GitHub connection.'
-          : 'Set up this repository’s GitHub connection with apiToken for workflow management and packageReadToken for image pulls. A combined classic token can be explicitly mapped to both roles.',
-        connectionAction: {
-          ...actionContext, action: 'describe', scope,
-          role: requiredCredentialKeys.length === 1 ? requiredCredentialKeys[0] : requiredCredentialKeys,
-        },
+        guidance: keyOnly
+          ? 'Railway needs one pasted GitHub key (read:packages) to pull the app’s private image. Add it to the saved GitHub connection.'
+          : 'Sign in to GitHub with hv_connections provider="github" action="connect". Railway then needs one pasted GitHub key (read:packages) to pull the app’s private image.',
+        // Sign in first. The key then goes on the connection that holds GitHub access (no scope for the sign-in).
+        connectionAction: keyOnly
+          ? { ...actionContext, action: 'describe', ...(setup.scope ? { scope: setup.scope } : {}), role: 'packageReadToken' }
+          : { ...actionContext, action: 'describe', scope },
       }];
     });
 

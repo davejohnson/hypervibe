@@ -25,19 +25,27 @@ and runs. They do not verify other profiles, workloads or subsequent revisions.
 | Web services as containers (Fargate, ECS Express Mode) with a database that has no public address | Built 2026-11-17; the generated configuration passes `tofu validate` against the pinned provider and offline request tests. **Verified live 2026-11-19 (us-east-1)** by one passing run of the `aws-engine` [live profile](provider-conformance.md) on a new environment: one apply creates the cluster, database, storage, web service, workers and scheduled job; the web service answers over HTTPS and uses the database, which has no public address and does not answer a connection from outside; a release, an update and a teardown. Three faults were found and fixed on the way: a zero build limit on a new account, the database login created after the services that read it, and a release reported unfinished while AWS still listed the old configuration. **Not yet run live**: rollback and the move of an existing Lambda environment are unverified |
 | On-demand worker and cron (Fargate) | Built; verified live (demo app) while web ran on Lambda: generated secret, storage with the runtime role, worker woken by the next-due timer while Aurora was paused, no drift after releases. The waker's web-request check now reads load balancer metrics and is not yet run live |
 | Environment teardown (`hv_plan scope="teardown"`) | Built; verified live (demo and billforge `aws`): a read-only sweep found nothing left |
-| `hv_launch` for testing environments (one reviewed plan: registry and build project in their own state, the first image built inside the apply, then everything else) | Built; verified live (demo app, 2026-11-14): one round, no sign-in (account access reused), web health-checked, database, secret, storage and cron working, worker jobs done 87 s (cold start) and 0.7 s after due, empty plan after |
+| Removing Hypervibe's setup from the account (`hv_connections provider="aws" action="remove-project"`) | Built 2026-11-22; offline tests only against a stand-in account that answers in the shapes of AWS's API reference. **Never run against AWS.** See [removing the setup](#removing-hypervibes-setup-from-the-account) |
+| `hv_launch` (one reviewed plan: registry and build project in their own state, the first image built inside the apply, then everything else) | Built; verified live (demo app, 2026-11-14): one round, no sign-in (account access reused), web health-checked, database, secret, storage and cron working, worker jobs done 87 s (cold start) and 0.7 s after due, empty plan after |
+| Custom HTTPS hostnames on public web services | Per-host ACM, CloudFront and DNS plans implemented. The three-host configuration passed validation with the pinned AWS provider. Offline checks cover service selection, exact approvals and independent retirement. Live issuance and traffic remain unverified. |
 | Runtime settings copy (`hv_migrate`) | Built; not yet run live |
-| Production-profile database (RDS `db.t4g.micro`) | Not built; planning blocks it |
+| Dedicated Aurora Serverless database (`database.placement: "dedicated"`) | Implemented. Planning, binding and teardown checked offline. |
 | CI releases | Implemented; offline verification, live unverified; see [branch releases](engine-ci-releases.md) |
-| Data copy, `hv_launch` for staging and production | Not built |
+| Data copy | Not built |
 | Live worker state in `hv_status` | Not built; use `hv_health` and `hv_plan` |
 
-Current planner limits (code reviewed 2026-11-13):
-[`awsEngineProblems`](../src/application/infrastructure-engine-aws.ts) blocks a
-database in an environment whose name matches `/prod|stag/i`, as well as Redis,
-queues and custom hosting domains. The production database design below is not
-implemented. These guards and the recorded testing runs do not prove production
-readiness for an environment without a database either.
+The AWS planner supports Aurora Serverless for environments with any name.
+Redis and queues remain outside the AWS engine's capabilities.
+
+## Custom HTTPS
+
+Each custom hostname can point to a public ECS Express web service in the environment. For example, set `domain` to `example.com` and `domainService` to `web`. Add `www.example.com` and `api.example.com` under `domains`, with `service` set to `web` and `api` respectively. Select the existing DNS zone for each hostname. Each service keeps its AWS address. Hypervibe requests a separate DNS-validated ACM certificate in `us-east-1` for each hostname. Once ACM issues the certificate, the next review covers the distribution and its request and delivery charges. The distribution forwards application requests, cookies and query strings over HTTPS to the exact AWS-assigned origin. CloudFront uses the origin hostname for routing. [ACM requirements for CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html) · [AWS origin request policies](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html)
+
+The account connection review covers the shared deploy role’s access. With custom HTTPS enabled, it can list distributions across the account and list ACM certificates and their tags in `us-east-1`. The distribution list exposes custom origin header values on other distributions, which may contain secrets. The narrower domain-conflict lookup requires a distribution or tenant that already has a certificate for the hostname. Hypervibe checks before that resource exists. [CloudFront list response](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ListDistributions.html) · [Domain conflict lookup requirements](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ListDomainConflicts.html)
+
+The role can request a public, DNS-validated certificate there for the hostname in its request tag. AWS uses the same tag permission for creation and for tagging an existing resource. The role can set only `managed-by=hypervibe`, `hv-environment`, `hv-domain` and `hv-service`. Existing values for those keys must match. A distribution with missing or matching ownership tags can therefore be tagged, its traffic redirected, or the distribution deleted, even if another team created it. The role can likewise tag and delete an existing certificate with an AWS-managed key pair in `us-east-1` and delete any certificate there that already carries all four ownership tags. Hypervibe itself requires the saved resource ID and matching scope before managing an existing route or certificate. Accounts using the standard connection without custom HTTPS retain full ACM access in every region, including exporting the private keys of exportable certificates. [ACM certificate exports](https://docs.aws.amazon.com/acm/latest/APIReference/API_ExportCertificate.html) · [CloudFront authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_cloudfront.html) · [ACM authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_acm.html) · [ACM key pair origin](https://docs.aws.amazon.com/acm/latest/userguide/acm-conditions.html)
+
+Each hostname gets its own CloudFront distribution. After CloudFront reports it deployed, Hypervibe reviews its traffic record in the selected public zone and checks HTTPS at the selected service’s health path. The validation CNAME remains in place for renewal. At the zone apex the supported targets are a Route 53 A alias and a flattened Cloudflare CNAME. A subdomain can use a CNAME. The alias review names existing traffic destinations. CloudFront can begin sending requests to a more specific alias before DNS changes. Hypervibe checks the original records again before applying the saved plan. [Pinned AWS provider distribution contract](https://github.com/hashicorp/terraform-provider-aws/blob/v6.70.0/website/docs/r/cloudfront_distribution.html.markdown)
 
 ## Access
 
@@ -45,7 +53,18 @@ readiness for an environment without a database either.
   `aws login` (same-device client, PKCE, DPoP). The admin session stays in memory
   and is used once for setup. Nothing to install.
 - **One sign-in, one click.** After signing in, the local page lists the exact
-  setup changes and the person approves them there.
+  setup changes and the person approves them there. To approve in chat, pass the
+  preview’s account ID as `awsAccountId` together with its `setupPreviewId`.
+- **Reconnect a revoked deployment key.** Setup checks the saved key with STS
+  and reads the managed IAM user's access keys in the signed-in account. It
+  reuses a working key saved on this computer, or asks to create a replacement
+  after AWS confirms revocation. Incomplete reads leave the saved access in
+  place. If both IAM key slots are occupied, setup asks the account
+  administrator to review them. If the user itself was deleted, the same approval
+  can create it again. If this computer cannot read its saved key, sign in to
+  AWS. Setup checks the recorded accounts of apps sharing that connection and
+  shows which local connection it will replace. With no deployed account on
+  record, review the AWS account number shown before approving.
 - **Expired-session 400.** AWS returns `400 Bad Request` with no redirect when
   the browser holds cookies from an expired AWS session
   ([aws/aws-cli#10186](https://github.com/aws/aws-cli/issues/10186)). The page
@@ -63,6 +82,10 @@ readiness for an environment without a database either.
     IAM writes, and the deploy role is denied changing it or removing it from a role.
   - `hypervibe-local` (user): can only assume deploy roles. Its key is stored
     encrypted on the computer; the engine gets one-hour role credentials.
+  - `hypervibe-web-infrastructure` (role): only Amazon ECS can use it, to manage
+    the load balancer, certificate and scaling of web services (AWS's own policy).
+  - GitHub sign-in for AWS (an IAM identity provider for
+    `token.actions.githubusercontent.com`), only when the account has none.
 - **Trust uses the account principal plus `aws:PrincipalArn`.** A user created
   seconds earlier is rejected as an "invalid principal"; the account never is.
 - **One sign-in per account.** Access is saved per GitHub owner (`<owner>/*`), so
@@ -99,26 +122,22 @@ not current quotes.
 - **Worker: on demand.** A Fargate service at zero tasks, woken by an
   EventBridge Scheduler check, like the GCP worker pool and Workflows waker.
 - **Cron:** EventBridge Scheduler running a Fargate task.
-- **Database profiles (design recorded 2026-11-10).** Names matching
-  `/prod|stag/i` select the production profile, but its proposed always-on RDS
-  `db.t4g.micro` Postgres (estimated about $12/mo at the time) is not built and
-  planning blocks it. Other names (`test`, `preview`, `pr-*`, `dev`, pilots) use
-  the implemented testing profile: Aurora Serverless v2 at 0 ACU, which pauses
-  when idle so only storage is billed. The recorded wake time was about 15 s.
-  Aurora kept awake (minimum 0.5 ACU, estimated about $44/mo at the time) was
-  rejected as the default. This is an AWS implementation decision, not a
-  cross-cloud support guarantee.
-- **Testing environments share one cluster (decided 2026-11-14).** Creating an
-  Aurora cluster and its instance takes about 10 minutes, most of a first
-  launch. So a project's testing environments share one cluster
-  (`hv-<project>-shared-postgres`, in its own OpenTofu state), as they share one
-  Postgres server on Azure. Each environment gets its own database
-  (`app_<env>`), owner login and worker-waker login. `CONNECT` is revoked from
-  `PUBLIC`, so no environment's logins can reach another's database. A new testing
-  environment adds only a database and logins, which takes seconds. Testing
-  environments must use the same Postgres major. Staging and production will
-  get their own databases. An environment created with its own cluster before
-  this change is blocked from planning until it is torn down and launched again.
+- **Aurora placement and capacity.** Each environment gets its own PostgreSQL
+  database, owner login and worker login. New databases default to
+  `database.placement: "app"` and run on the app's Aurora Serverless cluster. Its tenants share
+  an AWS account, region and PostgreSQL major. Set cluster capacity and the
+  idle pause delay in `databaseServers.aws`. Existing app clusters keep their
+  resource names, state and database logins.
+- With `database.placement: "dedicated"`, the environment gets its own Aurora
+  cluster, writer and final snapshot, managed in a separate OpenTofu state.
+  Its region, PostgreSQL major and `database.server` capacity are independent of
+  other environments. Dedicated clusters default to 0.5–2 capacity units.
+  Setting the minimum to zero enables idle pausing. A new tenant cannot join an
+  existing dedicated cluster. Creating another cluster requires an explicit placement.
+  Older dedicated clusters recorded in the original workload state retain
+  their existing bindings. The current planner cannot reconfigure those clusters.
+- **App-shared database verification.** The app and worker logins can connect
+  only to their own database. Each tenant revokes the public connection grant.
   Verified live 2026-11-15 in us-west-2: the first launch created the cluster;
   a second testing environment launched in 3m12s with no cluster change. Its
   waker login was refused on the other environment's database
@@ -138,6 +157,11 @@ not current quotes.
 - **Secrets reach containers by reference.** ECS reads each declared secret
   from Parameter Store when a container starts; values never enter the service
   configuration or engine state, and only the runtime role can read them.
+  A service can set `databaseEnvAliases: { APP_DB: DIRECT_URL }` to read its
+  database login as `APP_DB`. Both `DATABASE_URL` and `DIRECT_URL` refer to
+  the direct Aurora application login. Each ECS web service, worker or scheduled
+  task receives only its declared aliases. The generated references have been
+  checked offline. [ECS Parameter Store references](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-ssm-paramstore.html)
 - **The database master password is managed by RDS**
   (`manage_master_user_password`, one Secrets Manager secret), so it never enters
   engine state. Hypervibe creates the app login through the RDS Data API, the
@@ -158,7 +182,9 @@ not current quotes.
   both images in one job and reuses each existing immutable tag. The first
   infrastructure apply builds the images before creating workloads. Later
   releases update the web service and register task revisions for workers and
-  jobs. Scheduled jobs reference the family and run its latest revision.
+  jobs. Manual and CI worker releases wait for ECS to complete the rollout of
+  the newly registered task revision. A paused worker remains at zero tasks.
+  Scheduled jobs reference the family and run its latest revision.
   The web override path has offline Docker and AWS request coverage. Live
   qualification remains open. [#717](https://github.com/davejohnson/hypervibe/issues/717)
 
@@ -174,19 +200,80 @@ plan; every action needs its own confirmation:
    Parameter Store settings, task revisions registered by releases (deregistered,
    then deleted) and the CodeBuild log group.
 4. The environment's bindings are cleared and it is removed from the spec, so the
-   next plan does not recreate it.
+   next plan does not recreate it. Hypervibe also deletes its release workflow (`.github/workflows/hypervibe-release-<environment>.yml`) from the local repository, when Hypervibe wrote it; commit and push that deletion, or the next push tries to release an environment that is gone.
 
-While other testing environments use the shared cluster, teardown drops only
-the environment's database and logins (no snapshot; the cluster's one-day
-backups can restore the whole cluster). The last testing environment's teardown
-removes the cluster too, which keeps a final snapshot
-(`hv-<project>-shared-postgres-final`) unless the plan
+While another environment uses the app cluster, teardown drops only the
+selected environment's database and logins. Aurora backs up the whole cluster.
+Teardown removes a dedicated cluster or an app cluster whose last tenant is
+being removed. The cluster keeps a final snapshot
+(`<cluster-identifier>-final`) unless the plan
 uses `deleteFinalSnapshot=true`, which adds its deletion as its own confirmed
 action; for an environment already torn down, it plans just that deletion.
 Cleanup confirms the environment's roles are gone (`iam:ListRoles` on
 `/hypervibe/app/`). Hypervibe's
 account access (deploy role, boundary, local key) stays, for the project's other
-environments.
+environments. Remove it separately once every environment in the account is gone.
+
+## Removing Hypervibe's setup from the account
+
+`hv_connections provider="aws" action="remove-project"` with `project` and the
+exact `awsAccountId` removes what one-time setup created. It signs in the way
+setup does (the administrator session stays in memory; nothing new is stored).
+It is a preview until it is called again with the preview's `previewId` and
+`confirm=true`. A preview lasts ten minutes, is used once, and lists exactly what
+confirming deletes. Every check is made again on confirm; if the list differs
+from the preview, nothing is deleted.
+
+Deleted, in this order, each only when it is what setup made:
+
+1. `hypervibe-local` (user): its access keys, its one policy, then the user. It
+   must be under `/hypervibe/`, carry the `managed-by=hypervibe` tag, and have no
+   other permissions or groups.
+2. `hypervibe-deploy` (role): under `/hypervibe/`, tagged, trusted only by this
+   computer's user and by GitHub owners (`repo:<owner>/*`), with no policy other
+   than `hypervibe-deploy`.
+3. `hypervibe-web-infrastructure` (role): under `/hypervibe/`, tagged, trusted
+   only by Amazon ECS, with no policy other than AWS's own.
+4. `hypervibe-deploy` and `hypervibe-app-boundary` (policies): older versions,
+   then the policy. Setup does not tag policies, so the evidence is the
+   `/hypervibe/` path and Hypervibe's description, and that nothing else uses it.
+5. The GitHub sign-in for AWS, only when it carries Hypervibe's tag (setup
+   created it) and no remaining role signs in through it.
+
+Then Hypervibe removes the AWS access saved on this computer for that account.
+
+It refuses, and deletes nothing, when:
+
+- Hypervibe records an environment in the account, in any Hypervibe project.
+- AWS still shows a role under `/hypervibe/app/` (every environment has some,
+  in any region and from any computer), a per-project deploy role from an
+  earlier version, or a database named `hv-*` or tagged by Hypervibe.
+- Any read failed, was cut short or did not have the expected shape. Only AWS's
+  "no such entity" answer counts as absent.
+- The sign-in is for a different account.
+
+Left in place and reported with a link:
+
+- Anything with an expected name that fails the checks above, and whatever it
+  still uses. For example, a deploy role given another policy stays, and so do
+  the deploy policy attached to it and the GitHub sign-in it trusts.
+- Final database snapshots. They hold data and are never deleted here; delete
+  them in the AWS console, or with `deleteFinalSnapshot=true` on a teardown plan
+  before removing the setup.
+
+If AWS does not confirm a delete, the removal stops there and reports what was
+and was not removed. The saved access stays until a later run finishes;
+preview again to continue.
+
+Limits: databases and snapshots are looked for only in regions Hypervibe has a
+local record of (saved access, and torn-down environments' snapshots); the
+result names them. Other regional leftovers (Parameter Store settings, log
+groups, images) are not looked for; teardown removes those. A `hypervibe-local`
+user with a console password, MFA device, SSH key, signing certificate or
+service credential, and a role in an instance profile, are left alone, because
+AWS would refuse to delete them after their keys and policies were gone. GitHub
+repositories that still deploy through the deploy role are not detected; the
+preview warns that they lose access. The AWS console links are unverified.
 
 ## Waking on-demand workers
 
@@ -197,6 +284,23 @@ the web service had requests in the last five minutes (the load balancer's
 `RequestCountPerTarget` metric for the service's target group), a scheduled job just finished (an ECS event), or the next-due timer
 fired. With nothing pending, it moves a one-time EventBridge Scheduler wake to
 `onDemand.nextWorkAtQuery`'s time. Failures keep one worker running.
+
+Hypervibe marks each on-demand worker's database login with `hv-worker-login=true`.
+The scheduler's Secrets Manager rule requires that marker, `managed-by=hypervibe`,
+and the selected environment's `hv-environment` tag. It also checks the account,
+region, environment path and worker-login name ending. A shared runtime role or
+a separate scheduler role uses the same rule. Anyone who can set the matching
+tags on a secret with a matching name can give the scheduler access to it.
+
+An approved upgrade marks existing logins in place before updating the role.
+Removing a worker deletes its login on the approved apply. A surviving or
+recreated secret with a matching name and tags still qualifies while any
+on-demand worker remains. Removing the last worker removes the rule.
+
+To revert the policy change in a release, preserve the markers while restoring
+the previous read rule. The existing deploy role can apply that change. Running
+the original generator also requests tag removal, which requires
+`secretsmanager:UntagResource`. The standard deploy role lacks that permission.
 
 A web container is always running. If the app keeps idle database connections
 open in its pool, Aurora never pauses and bills its minimum capacity around the

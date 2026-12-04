@@ -1,5 +1,10 @@
+import { SpecStore } from '../domain/spec/spec.store.js';
+import { commandEnvironment } from './command-environment.js';
+import { productionSource } from '../lib/production-source.js';
 import { ProjectRepository } from '../adapters/db/repositories/project.repository.js';
 import { isDeepStrictEqual } from 'node:util';
+import path from 'node:path';
+import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../adapters/db/repositories/service.repository.js';
 import { ComponentRepository } from '../adapters/db/repositories/component.repository.js';
@@ -7,16 +12,24 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
+import { privateEngineProjectPath } from '../adapters/engine/opentofu/workspace.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { resolveProject } from '../domain/services/resolve-project.js';
-import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { detectGitRemoteUrl, parseGitHubRepoFromRemote, repositoryIdentity } from '../lib/git-remote.js';
 import { findRepoRoot, readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
-import { mergeRepoPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
+import { bindingSourceAdvances, bindingSourceCommit, keepTaskRevisions, mergeRepoPlatformBindings, sameReleaseTargets, publicPlatformBindings, readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { HvError } from './results.js';
 import { currentWorkspaceDirectories, selectWorkspaceDirectory } from '../lib/workspace-context.js';
+
+interface ProjectResolutionOptions {
+  project?: string;
+  /** True requires recorded state. 'existing' also allows a new checkout to initialize its local project and bindings. */
+  readOnly?: boolean | 'existing';
+}
 
 export interface Repos {
   projects: ProjectRepository;
@@ -39,13 +52,20 @@ export interface CommandContext {
   adapterFactory: typeof adapterFactory;
 
   /** Resolve by name/id, repository identity of the active interface workspace, or CLI single-project fallback. */
-  resolveProject(opts?: { project?: string; readOnly?: boolean }): Project | null;
+  resolveProject(opts?: ProjectResolutionOptions): Project | null;
 
   /** Like resolveProject but throws HvError(NOT_FOUND | AMBIGUOUS_PROJECT). */
-  resolveProjectOrThrow(opts?: { project?: string; readOnly?: boolean }): Project;
+  resolveProjectOrThrow(opts?: ProjectResolutionOptions): Project;
 
-  /** Resolve environment by name (default "staging"); throws HvError(NOT_FOUND). */
+  /** Resolve environment by explicit name or the project’s primary selection; throws HvError(NOT_FOUND). */
   resolveEnvironmentOrThrow(project: Project, envName?: string): Environment;
+}
+
+function requireCheckoutOwner(origin: string | null, recorded?: string, declared?: string): void {
+  const actual = repositoryIdentity(origin);
+  if ([recorded, declared].some(expected => expected && (!actual || repositoryIdentity(expected) !== actual))) {
+    throw new HvError('VALIDATION', 'Open the checkout with the Git origin recorded for this project.');
+  }
 }
 
 export function createCommandContext(): CommandContext {
@@ -72,6 +92,23 @@ export function createCommandContext(): CommandContext {
     let bindings;
     try {
       bindings = readRepoBindingsFile(projectName, startDir);
+      if (bindings && Object.values(bindings.document.environments).some(entry => entry.platformBindings.projectState !== undefined)) {
+        const repository = parseGitHubRepoFromRemote(detectGitRemoteUrl(startDir) ?? undefined)?.toLowerCase();
+        const project = repos.projects.findByName(projectName);
+        const seen = new Set<string>();
+        for (const [name, entry] of Object.entries(bindings.document.environments)) {
+          if (entry.platformBindings.projectState === undefined) continue;
+          const identity = projectStateBindingSchema.parse(entry.platformBindings.projectState);
+          if (identity.repository !== repository) throw new Error('Project state bindings must identify this checkout’s Git remote.');
+          const existing = project && repos.environments.findByProjectAndName(project.id, name);
+          if (seen.has(identity.environment) || project && (identity.project !== project.id ||
+            identity.repository !== parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase()) ||
+            (existing ? existing.id !== identity.environment : repos.environments.findById(identity.environment))) {
+            throw new Error('The shared cloud state belongs to a different recorded repository or environment.');
+          }
+          seen.add(identity.environment);
+        }
+      }
     } catch (error) {
       throw new HvError(
         'VALIDATION',
@@ -89,31 +126,82 @@ export function createCommandContext(): CommandContext {
   ): void => {
     if (!bindings) return;
 
-    for (const [envName, entry] of Object.entries(bindings.document.environments)) {
+    let local: string | null | undefined;
+    let published: string | null | undefined;
+    const localCommit = () => local === undefined ? (local = bindingSourceCommit(bindings)) : local;
+    const publishedCommit = (environment: string) => {
+      const root = path.dirname(path.dirname(bindings.path));
+      const repository = repositoryIdentity(detectGitRemoteUrl(root));
+      if (!repository || repository !== repositoryIdentity(project.gitRemoteUrl)) return null;
+      const admitted = productionSource.getStore();
+      if (admitted?.environment === environment && admitted.repository === repository) {
+        return localCommit() === admitted.commit ? admitted.commit : null;
+      }
+      if (published === undefined) published = localCommit() ? bindingSourceCommit(bindings, true) : null;
+      return published;
+    };
+    const verify: Array<() => boolean> = [];
+    const take: Array<() => void> = [];
+    const readOnlyConflict = () => new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
+      hint: 'Reconcile the reviewed bindings before read-only inspection. Preview uses recorded provider identities.',
+    });
+    for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
       const existing = repos.environments.findByProjectAndName(project.id, envName);
-      const platformBindings = entry.platformBindings;
+      if (!existing) {
+        if (readOnly) throw readOnlyConflict();
+        const commit = localCommit();
+        verify.push(() => !repos.environments.findByProjectAndName(project.id, envName));
+        take.push(() => {
+          const env = repos.environments.create({ projectId: project.id, name: envName, platformBindings });
+          if (commit) repos.environments.rememberBindingSource(env.id, commit);
+        });
+        continue;
+      }
+      const merged = mergeRepoPlatformBindings(existing.platformBindings, platformBindings);
+      const unchanged = isDeepStrictEqual(existing.platformBindings, merged);
+      const previous = repos.environments.bindingSource(existing.id);
+      const imported = previous?.startsWith('export:') ? null : previous;
+      if (unchanged && (imported || readOnly)) continue;
+      // The public export may include data derived from component records.
+      const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
+        ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
+      // The file keeps the task revision it was written with; a release on this computer does not make the two differ.
+      const recorded = keepTaskRevisions(platformBindings, publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id)));
+      const differs = !isDeepStrictEqual(recorded, platformBindings);
+      const sameTargets = differs && sameReleaseTargets(recorded, platformBindings);
       if (readOnly) {
-        if (!existing || !isDeepStrictEqual(existing.platformBindings,
-          mergeRepoPlatformBindings(existing.platformBindings, platformBindings))) {
-          throw new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
-            hint: 'Reconcile the reviewed bindings before read-only inspection; preview does not adopt provider identities or create environments.',
+        if (differs && !sameTargets) throw readOnlyConflict();
+        continue;
+      }
+      let source: string | null;
+      if (Object.keys(recorded).length && differs) {
+        if (unchanged) continue; // This device already retains the newer recovery receipt.
+        source = publishedCommit(envName);
+        if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
+          throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
+            hint: 'Pull the published bindings for this environment. If this device holds newer verified resource IDs, publish those bindings first.',
           });
         }
-        continue;
+      } else {
+        // A provider write clears the previous commit. Before re-establishing its
+        // baseline, verify that the published export agrees with the recorded IDs.
+        source = Object.keys(recorded).length ? imported ?? publishedCommit(envName) : localCommit();
       }
-      if (!existing) {
-        repos.environments.create({ projectId: project.id, name: envName, platformBindings });
-        continue;
-      }
-      if (JSON.stringify(existing.platformBindings) !== JSON.stringify(platformBindings)) {
-        repos.environments.update(existing.id, {
-          platformBindings: mergeRepoPlatformBindings(existing.platformBindings, platformBindings),
-        });
-      }
+      if (unchanged && !source) continue;
+      verify.push(() => repos.environments.bindingSource(existing.id) === previous
+        && isDeepStrictEqual(repos.environments.findById(existing.id)?.platformBindings, existing.platformBindings));
+      take.push(() => {
+        if (!unchanged) repos.environments.update(existing.id, { platformBindings: merged });
+        if (source) repos.environments.rememberBindingSource(existing.id, source);
+      });
     }
+    if (take.length) getDb().transaction(() => {
+      if (!verify.every(matches => matches())) throw new HvError('VALIDATION', 'The recorded provider bindings changed during import. Retry from the latest checkout.');
+      for (const save of take) save();
+    }).immediate();
   };
 
-  const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly = false): Project | null => {
+  const resolveRepoBackedProject = (ref?: string, startDir?: string, readOnly: ProjectResolutionOptions['readOnly'] = false): Project | null => {
     let repoSpec;
     try {
       repoSpec = readRepoSpecFile(startDir);
@@ -126,44 +214,59 @@ export function createCommandContext(): CommandContext {
     }
     if (!repoSpec) return null;
     if (ref && ref !== repoSpec.spec.project) return null;
-    // Validate repository identity state before creating or updating local
-    // project records. Corrupt bindings must not leave a partial resolution
-    // side effect behind when the command ultimately fails closed.
-    const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
-
     const existing = repos.projects.findByName(repoSpec.spec.project);
-    const gitRemoteUrl = repoSpec.spec.gitRemoteUrl ?? detectGitRemoteUrl(startDir) ?? undefined;
-    if (existing) {
-      if (readOnly && gitRemoteUrl && existing.gitRemoteUrl !== gitRemoteUrl) {
-        throw new HvError('VALIDATION', 'Repository identity differs from the recorded project.', {
-          hint: 'Reconcile the reviewed project identity before read-only inspection.',
-        });
-      }
-      const project = gitRemoteUrl && existing.gitRemoteUrl !== gitRemoteUrl
-        ? repos.projects.update(existing.id, { gitRemoteUrl }) ?? existing
-        : existing;
-      hydrateRepoBindings(project, repoBindings, readOnly);
-      return project;
-    }
-    if (readOnly) {
+    const origin = detectGitRemoteUrl(startDir);
+    requireCheckoutOwner(origin, existing?.gitRemoteUrl, repoSpec.spec.gitRemoteUrl);
+    const gitRemoteUrl = origin ?? undefined;
+    if (existing) return existing;
+    const repoBindings = readRepoBindingsOrThrow(repoSpec.spec.project, startDir);
+    if (readOnly === true) {
       throw new HvError('NOT_FOUND', 'The repository project is not recorded in Hypervibe.', {
-        hint: 'Initialize the intended project through the reviewed spec workflow before read-only inspection. Preview will not create it or select another project.',
+        details: { setupFile: repoSpec.path, ...(repoBindings && { bindingsFile: repoBindings.path }),
+          environments: Object.keys(repoSpec.spec.environments) },
+        hint: `Review the checkout setup and provider identities. To record them on this device and prepare its dotenv files, run hv_spec project=${JSON.stringify(repoSpec.spec.project)} spec={}. Then repeat the preview.`,
+        next: ['hv_spec'],
       });
     }
 
+    const identities = Object.values(repoBindings?.document.environments ?? {})
+      .flatMap(entry => entry.platformBindings.projectState === undefined ? [] : [projectStateBindingSchema.parse(entry.platformBindings.projectState)]);
+    const ids = new Set(identities.map(identity => identity.project));
+    const [sharedId] = ids;
+    if (ids.size > 1 || identities.some(identity => identity.repository !== parseGitHubRepoFromRemote(gitRemoteUrl)?.toLowerCase())
+      || sharedId && repos.projects.findById(sharedId)) {
+      throw new HvError('VALIDATION', 'The shared cloud state belongs to a different recorded project.');
+    }
+    if (sharedId && identities.some(identity => privateEngineProjectPath(identity.store.provider, sharedId))) {
+      throw new HvError('VALIDATION', 'Private engine files already use this project ID on this installation. Recover its existing project record before connecting the repository.');
+    }
     const project = repos.projects.create({
       name: repoSpec.spec.project,
       defaultPlatform: firstHostingProvider(repoSpec.spec),
       ...(gitRemoteUrl ? { gitRemoteUrl } : {}),
-    });
+    }, sharedId);
     hydrateRepoBindings(project, repoBindings);
     return project;
   };
 
   const hydrateAndReturn = (project: Project | null, startDir?: string, readOnly = false): Project | null => {
-    if (project) {
-      if (startDir) selectWorkspaceDirectory(startDir);
-      hydrateRepoBindings(project, readRepoBindingsOrThrow(project.name, startDir), readOnly);
+    if (project && startDir) {
+      const spec = readRepoSpecFile(startDir)?.spec;
+      const origin = detectGitRemoteUrl(startDir);
+      if (spec) requireCheckoutOwner(origin, project.gitRemoteUrl, spec.gitRemoteUrl);
+      const bindings = readRepoBindingsOrThrow(project.name, startDir);
+      selectWorkspaceDirectory(startDir);
+      if (spec?.project === project.name && !project.gitRemoteUrl && !readOnly && origin && repositoryIdentity(origin)) {
+        const id = project.id;
+        return getDb().transaction(() => {
+          const latest = repos.projects.findById(id)!;
+          requireCheckoutOwner(origin, latest.gitRemoteUrl, spec.gitRemoteUrl);
+          const owner = latest.gitRemoteUrl ? latest : repos.projects.update(id, { gitRemoteUrl: origin })!;
+          hydrateRepoBindings(owner, bindings);
+          return owner;
+        }).immediate();
+      }
+      hydrateRepoBindings(project, bindings, readOnly);
     }
     return project;
   };
@@ -180,12 +283,6 @@ export function createCommandContext(): CommandContext {
     }
   };
 
-  const workspaceMatchesProject = (project: Project, startDir: string): boolean => {
-    if (repoSpecProjectName(startDir) === project.name) return true;
-    const remoteUrl = detectGitRemoteUrl(startDir);
-    return Boolean(remoteUrl && repos.projects.findAllByGitRemoteUrl(remoteUrl).some(({ id }) => id === project.id));
-  };
-
   /**
    * Projects recorded for the repository at startDir. When several share its
    * remote, only the one named by the repository's own spec is selected; a
@@ -199,9 +296,9 @@ export function createCommandContext(): CommandContext {
     return { selected, ambiguous: selected ? [] : candidates };
   };
 
-  const resolve = (opts?: { project?: string; readOnly?: boolean }): Project | null => {
+  const resolve = (opts?: ProjectResolutionOptions): Project | null => {
     const ref = opts?.project?.trim();
-    const readOnly = opts?.readOnly === true;
+    const readOnly = opts?.readOnly ?? false;
     if (!ref) {
       const resolved = new Map<string, { project: Project; startDir: string }>();
       let repositoryIdentityFound = false;
@@ -224,21 +321,31 @@ export function createCommandContext(): CommandContext {
       }
       if (resolved.size === 1) {
         const selection = [...resolved.values()][0]!;
-        return hydrateAndReturn(selection.project, selection.startDir, readOnly);
+        return hydrateAndReturn(selection.project, selection.startDir, Boolean(readOnly));
       }
       if (resolved.size > 1 || repositoryIdentityFound || currentWorkspaceDirectories() !== undefined) {
         // Client workspace roots and repository identities are stronger than
         // the legacy single-project fallback. Never select unrelated state.
         return null;
       }
-      return hydrateAndReturn(resolveProject({}), undefined, readOnly);
+      return hydrateAndReturn(resolveProject({}), undefined, Boolean(readOnly));
     }
     // Accept either a project id or name in one field.
     const stored = repos.projects.findById(ref) ?? repos.projects.findByName(ref);
     if (stored) {
-      const matchingDirectory = workspaceDirectories()
-        .find((startDir) => workspaceMatchesProject(stored, startDir));
-      return hydrateAndReturn(stored, matchingDirectory, readOnly);
+      const owner = repositoryIdentity(stored.gitRemoteUrl);
+      let conflictingName = false;
+      for (const startDir of workspaceDirectories()) {
+        const named = repoSpecProjectName(startDir);
+        const origin = repositoryIdentity(detectGitRemoteUrl(startDir));
+        if (named && named !== stored.name) continue;
+        if (named && !stored.gitRemoteUrl || owner && origin === owner) {
+          return hydrateAndReturn(stored, startDir, Boolean(readOnly));
+        }
+        if (named) conflictingName = true;
+      }
+      if (conflictingName) throw new HvError('VALIDATION', 'Open the checkout with the Git origin recorded for this project.');
+      return stored;
     }
     for (const startDir of workspaceDirectories()) {
       const repoBacked = resolveRepoBackedProject(ref, startDir, readOnly);
@@ -321,11 +428,13 @@ export function createCommandContext(): CommandContext {
       });
     },
     resolveEnvironmentOrThrow(project, envName) {
-      const name = envName?.trim() || 'staging';
+      const spec = !envName?.trim() && new SpecStore().preview(project);
+      const existing = repos.environments.findByProjectId(project.id).map(e => e.name);
+      const name = envName?.trim() || (spec && commandEnvironment(spec)) || (existing.length === 1 && existing[0]);
+      if (!name) throw new HvError('VALIDATION', 'Select the environment for this project.', { details: { available: existing } });
       const environment = repos.environments.findByProjectAndName(project.id, name);
       if (environment) return environment;
 
-      const existing = repos.environments.findByProjectId(project.id).map((e) => e.name);
       throw new HvError('NOT_FOUND', `Environment "${name}" not found in project "${project.name}".`, {
         hint: existing.length
           ? `Available environments: ${existing.join(', ')}.`

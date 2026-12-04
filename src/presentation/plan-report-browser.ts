@@ -1,6 +1,8 @@
 // Only static program text is embedded in the report. User data stays in escaped
 // HTML, and selectors and fragment identifiers use generated numeric indexes.
-export const planReportBrowser = `
+import { localTimeScript } from './local-time.js';
+
+export const planReportBrowser = localTimeScript + `
 (() => {
   const rows = [...document.querySelectorAll('.action-row')];
   const search = document.getElementById('search');
@@ -15,26 +17,27 @@ export const planReportBrowser = `
   let previousGroup = null;
 
   function filter() {
-    if (!search) return;
-    const query = search.value.trim().toLowerCase();
+    const query = search?.value.trim().toLowerCase() ?? '';
     let visible = 0;
     for (const row of rows) {
       row.hidden = (activeGroup !== null && row.dataset.group !== activeGroup) ||
-        (type.value && row.dataset.type !== type.value) || !row.textContent.toLowerCase().includes(query);
+        (type?.value && row.dataset.type !== type.value) || !row.textContent.toLowerCase().includes(query);
       if (!row.hidden) visible++;
     }
+    if (!count) return;
     count.textContent = visible + ' of ' + rows.length + ' actions';
     document.getElementById('empty-filter').hidden = visible !== 0;
   }
   function clearFilters() {
-    search.value = '';
-    type.value = '';
+    if (search) search.value = '';
+    if (type) type.value = '';
   }
   function synchronize(moveFocus) {
-    if (!search) return;
     const hash = location.hash.slice(1);
     const node = nodes.find(item => 'group-' + item.dataset.group === hash);
     const row = rows.find(item => item.id === hash);
+    const disclosure = review.closest('details.plan-details');
+    if (disclosure && (row || node || hash === 'review' || hash === 'resource-map')) disclosure.open = true;
     activeGroup = node ? node.dataset.group : null;
     for (const item of nodes) {
       if (item === node) item.setAttribute('aria-current', 'true');
@@ -95,6 +98,8 @@ export const planReportBrowser = `
     search.addEventListener('input', filter);
     type.addEventListener('change', filter);
     document.getElementById('reset').addEventListener('click', () => { clearFilters(); filter(); search.focus(); });
+  }
+  if (rows.length) {
     window.addEventListener('hashchange', () => synchronize(true));
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && activeGroup !== null) { event.preventDefault(); back.click(); }
@@ -109,7 +114,7 @@ export const planReportBrowser = `
   document.getElementById('print')?.addEventListener('click', () => window.print());
   let closed = [];
   window.addEventListener('beforeprint', () => {
-    closed = rows.map(row => row.querySelector('details')).filter(detail => !detail.open);
+    closed = [...document.querySelectorAll('details.plan-details, .action-row > details')].filter(detail => !detail.open);
     closed.forEach(detail => { detail.open = true; });
   });
   window.addEventListener('afterprint', () => { closed.forEach(detail => { detail.open = false; }); });

@@ -1,6 +1,9 @@
+import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
+import { sharedCloudSqlMajor } from '../spec/database-defaults.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import { secretServiceScopeProblems } from './secret-service-scope.js';
 import { gcpSecretScopeProblems } from './gcp-secret-scope.js';
+import { gcpDatabaseAliasProblems } from './gcp-runtime-env.js';
 
 /** Hosting providers the managed OpenTofu engine builds. Everything else is Railway, which the engine never touches. */
 export const ENGINE_HOSTING_PROVIDERS: readonly string[] = ['cloudrun', 'aws', 'azure'];
@@ -10,11 +13,8 @@ export function isEngineManaged(environment: EnvironmentSpec | undefined): boole
   return environment !== undefined && ENGINE_HOSTING_PROVIDERS.includes(environment.hosting.provider);
 }
 
-export type EnvironmentProfile = 'production' | 'testing';
-
-/** production and staging share one shape; everything else is a cheap testing environment. */
-export function environmentProfile(environmentName: string): EnvironmentProfile {
-  return /prod|stag/i.test(environmentName) ? 'production' : 'testing';
+export function azureProjectEnvironments(spec: ProjectSpec): string[] {
+  return Object.keys(spec.environments).filter(name => spec.environments[name]!.hosting.provider === 'azure').sort();
 }
 
 const present = (value: unknown): boolean => value !== undefined && value !== null
@@ -65,11 +65,37 @@ function googleOnlyProblems(environment: EnvironmentSpec): string[] {
   const cloud = environment.hosting.provider === 'aws' ? 'AWS' : 'Azure';
   const problems: string[] = [];
   if (environment.migrations?.mode === 'releaseCommand') problems.push(`migrations.mode="releaseCommand" is not yet supported on ${cloud}.`);
-  for (const [name, service] of Object.entries(environment.services)) {
-    if (service.alwaysOn) problems.push(`Service ${name}: alwaysOn is not yet supported on ${cloud}.`);
-  }
   if (environment.database?.size) problems.push(`database.size is not yet supported on ${cloud}.`);
   if (environment.database?.deletionProtection !== undefined) problems.push(`database.deletionProtection is not yet supported on ${cloud}.`);
+  return problems;
+}
+
+export function declaresSharedCloudSql(environment: EnvironmentSpec | undefined): boolean {
+  return environment?.hosting.provider === 'cloudrun' && environment.database?.provider === 'cloudsql'
+    && (environment.database.placement === 'app' || Boolean(environment.database.hostEnvironment));
+}
+
+/**
+ * What `database.placement: "app"` (the environment's own database on one server the app's environments use together)
+ * cannot be combined with yet. Each is refused whole, before anything is requested or created, never half done.
+ */
+export function sharedDatabaseSpecProblems(spec: ProjectSpec, environmentName: string): string[] {
+  const environment = spec.environments[environmentName];
+  const database = environment?.database;
+  const problems: string[] = [];
+  const onServer = 'on the app\'s shared database server';
+  const from = environment?.dataMigration?.fromEnvironment;
+  if (from && environment?.dataMigration?.include.database && declaresSharedCloudSql(spec.environments[from])) {
+    problems.push(`dataMigration copies the database of ${from}, which is ${onServer}. That is not available yet.`);
+  }
+  if (!database || !declaresSharedCloudSql(environment)) return problems;
+  if (!database.hostEnvironment && Object.values(environment!.services).some((service) => service.workloadKind === 'worker' && service.onDemand)) {
+    problems.push(`${environmentName} has an on-demand worker that counts pending work in the database. That is not available yet ${onServer}; give ${environmentName} its own database (remove "placement") or run the worker all the time.`);
+  }
+  if (database.size !== undefined) problems.push(`database.size cannot be set for ${environmentName}: its database is ${onServer}, whose size is not chosen by one environment. Remove "size", or remove "placement" to give ${environmentName} its own database.`);
+  if (!database.hostEnvironment && database.version !== undefined && database.version !== sharedCloudSqlMajor) problems.push(`database.version cannot be set to ${database.version} for ${environmentName}. The shared Cloud SQL server runs PostgreSQL ${sharedCloudSqlMajor}. Choose that version, or give this environment its own database server.`);
+  if (database.deletionProtection === true) problems.push(`database.deletionProtection cannot be turned on for ${environmentName}: ${onServer} only the server is protected, and removing ${environmentName}'s database always asks for confirmation. Remove "deletionProtection", or remove "placement" to give ${environmentName} a protected database of its own.`);
+  if (environment!.dataMigration) problems.push(`dataMigration is not available yet for ${environmentName}, whose database is ${onServer}.`);
   return problems;
 }
 
@@ -92,8 +118,10 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   // AWS and Azure add their own provider capabilities in their engine planners.
   // A secret limited to named services must never fall back to every service.
   const scopeProblems = secretServiceScopeProblems(spec, environmentName);
-  if ((environment.hosting.provider === 'aws' || environment.hosting.provider === 'azure') && isEngineManaged(environment)) return [...commonEngineProblems(environment), ...scopeProblems];
-  const problems: string[] = [...scopeProblems, ...gcpSecretScopeProblems(spec, environmentName)];
+  if (environment.hosting.provider === 'aws' || environment.hosting.provider === 'azure') {
+    return [...commonEngineProblems(environment), ...scopeProblems];
+  }
+  const problems: string[] = [...scopeProblems, ...gcpSecretScopeProblems(spec, environmentName), ...gcpDatabaseAliasProblems(environment), ...sharedDatabaseSpecProblems(spec, environmentName)];
   if (!isEngineManaged(environment)) problems.push('The OpenTofu engine currently supports only hosting.provider="cloudrun".');
   problems.push(...commonEngineProblems(environment));
   if (environment.domainRegistration?.register) {
@@ -105,7 +133,7 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   if (environment.migrations?.mode === 'releaseCommand' && !environment.migrations.command?.trim()) problems.push('migrations.mode="releaseCommand" needs a command.');
   if (environment.domain || environment.domains?.length) {
     if (environment.domainProxy) problems.push('domainProxy must be off: Google issues the certificate and needs DNS-only records.');
-    if (domainServiceFor(environment) === undefined) problems.push('A custom domain needs exactly one public web service to point at.');
+    if (environmentDomains(environment).some(route => !route.service)) problems.push('Choose the public web service for each hostname when the environment has multiple public services.');
   }
   for (const [name, storage] of Object.entries(environment.storage ?? {})) {
     if (storage.provider !== 'gcs') problems.push(`Storage ${name}: the OpenTofu engine manages buckets only with provider "gcs".`);
@@ -137,17 +165,22 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   return problems;
 }
 
-export function domainServiceFor(environment: EnvironmentSpec): string | undefined {
-  const candidates = Object.entries(environment.services)
-    .filter(([, service]) => service.workloadKind !== 'worker' && service.workloadKind !== 'cron' && service.public !== false)
-    .map(([name]) => name);
-  return candidates.length === 1 ? candidates[0] : undefined;
-}
+export { domainServiceFor };
 
-
-
-/** Preserve the primary hostname used by existing specs and DNS integrations. */
+/** The primary hostname stays first for consumers that publish the canonical URL. */
 export function environmentDomains(environment: EnvironmentSpec) {
   const primary = environment.domain?.trim().toLowerCase().replace(/\.$/, '');
-  return [...(primary ? [{ domain: primary, dns: environment.dns }] : []), ...(environment.domains ?? [])];
+  const defaultService = domainServiceFor(environment);
+  return [
+    ...(primary ? [{ domain: primary, dns: environment.dns, service: defaultService }] : []),
+    ...(environment.domains ?? []).map(({ domain, dns, service }) => ({ domain, dns,
+      service: service === undefined ? defaultService : domainServiceFor(environment, service) })),
+  ];
+}
+
+/** Project one declared hostname for native APIs and DNS planners that operate on a single route. */
+export function routeEnvironment(environment: EnvironmentSpec, hostname: string): EnvironmentSpec {
+  const route = environmentDomains(environment).find(item => item.domain === hostname);
+  if (!route) throw new Error(`No declared route for ${hostname}.`);
+  return { ...environment, domain: route.domain, domainService: route.service, dns: route.dns, domains: undefined };
 }

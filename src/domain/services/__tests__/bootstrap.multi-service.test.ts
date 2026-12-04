@@ -10,6 +10,9 @@ import { adapterFactory } from '../adapter.factory.js';
 import { CLOUD_PREPARE_PROFILES } from '../cloud-prepare.js';
 import type { IHostingAdapter } from '../../ports/hosting.port.js';
 import { executeBootstrap } from '../bootstrap.service.js';
+import { DeployOrchestrator } from '../deploy.orchestrator.js';
+import { specToBootstrapParams } from '../../spec/spec-bootstrap.js';
+import { environmentSpecSchema } from '../../spec/spec.schema.js';
 import { resolveDesiredState, normalizeCrons, type DesiredState } from '../spec.service.js';
 
 type JsonObj = Record<string, unknown>;
@@ -198,6 +201,28 @@ describe('infra_apply multi-service convergence', () => {
     expect(deployCalls).toEqual(['web', 'worker']);
     const createdServices = serviceRepo.findByProjectId(project.id).map((service) => service.name);
     expect(createdServices).toEqual(['web', 'worker']);
+  });
+
+  it('applies configuration without releasing or reconnecting a native source with push deployment disabled', async () => {
+    const project = new ProjectRepository().create({ name: 'manual-native-app', defaultPlatform: 'railway',
+      gitRemoteUrl: 'https://github.com/example/manual-native-app' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'live', platformBindings: {
+      provider: 'railway', projectId: 'rail-project', environmentId: 'rail-live', services: { web: {
+        serviceId: 'rail-web', source: { repo: 'example/manual-native-app', branch: 'main' },
+      } },
+    } });
+    const connectServiceToRepo = vi.fn(async () => ({ success: true, message: 'connected' }));
+    vi.spyOn(adapterFactory, 'getHostingAdapter').mockResolvedValue({ success: true, adapter: {
+      name: 'railway', capabilities: { supportsDeferredDeploy: true }, deploy: vi.fn(), connectServiceToRepo,
+    } as never });
+    const configure = vi.spyOn(DeployOrchestrator.prototype, 'execute').mockResolvedValue({
+      success: true, run: { id: 'settings', receipts: [] },
+    } as never);
+    const env = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} },
+      deploy: { strategy: 'branch', trigger: 'native', branch: 'main', autoDeploy: false } });
+    expect(await executeBootstrap(specToBootstrapParams(project.name, 'live', env))).toMatchObject({ success: true });
+    expect(configure).toHaveBeenCalledWith(expect.objectContaining({ deferProviderDeployment: true }));
+    expect(connectServiceToRepo).not.toHaveBeenCalled();
   });
 
   it('shows per-service runtime configuration in preview and persists it for apply', async () => {

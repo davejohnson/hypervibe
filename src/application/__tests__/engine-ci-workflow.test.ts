@@ -1,10 +1,13 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
-import { renderReleaseWorkflow } from '../infrastructure-engine-ci.js';
+import { renderReleaseWorkflow, writeReleaseWorkflow } from '../infrastructure-engine-ci.js';
 
 describe('keyless release workflow', () => {
   const workflow = renderReleaseWorkflow({
-    environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+    environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
     provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
     releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com',
     services: [
@@ -13,6 +16,23 @@ describe('keyless release workflow', () => {
     ],
   });
   const parsed = YAML.parse(workflow);
+
+  it('explains a removed push trigger when preparing a local workflow for publication', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-push-change-'));
+    try {
+      const manual = 'on: { workflow_dispatch: {} }\njobs: {}\n';
+      for (const previous of ['on: push', 'on: [push, workflow_dispatch]', workflow]) {
+        writeReleaseWorkflow(root, 'preview', previous);
+        expect(writeReleaseWorkflow(root, 'preview', manual)).toMatchObject({
+          changed: true, deployNotice: expect.stringContaining('pushing code will no longer deploy to “preview”'),
+        });
+      }
+      for (const previous of ['on: [workflow_dispatch]', 'on: [', 'on: { workflow_dispatch: {} }\n# push:']) {
+        writeReleaseWorkflow(root, 'preview', previous);
+        expect(writeReleaseWorkflow(root, 'preview', manual)).not.toHaveProperty('deployNotice');
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
 
   it('authenticates through OIDC with no stored secret', () => {
     expect(parsed.jobs.release.environment).toBe('staging');
@@ -30,10 +50,82 @@ describe('keyless release workflow', () => {
     expect(workflow.jobs.release.if).toContain('refs/heads/release');
   });
 
+  it('uses the declared role for the live service and a preview with prod in its name', () => {
+    const config = { branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+      provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g', releaseIdentity: 'release@demo-project.iam.gserviceaccount.com', services: [] };
+    const live = renderReleaseWorkflow({ ...config, environmentName: 'storefront', production: true });
+    expect(YAML.parse(live).on).toEqual({ workflow_dispatch: {} });
+    expect(live).toContain('Verify production branch head');
+    const preview = renderReleaseWorkflow({ ...config, environmentName: 'preprod', production: false });
+    expect(YAML.parse(preview).on.push).toEqual({ branches: ['main'] });
+    expect(preview).not.toContain('Verify production branch head');
+  });
+
+  it('upgrades the published production workflow with a rollback receipt for the same build and release target', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-production-workflow-'));
+    const destination = path.join(dir, '.github/workflows/hypervibe-release-production.yml');
+    try {
+      fs.mkdirSync(path.dirname(destination), {recursive: true});
+      fs.copyFileSync(new URL('./fixtures/production-workflows-v0.1.52/gcp.yml', import.meta.url), destination);
+      const previous = YAML.parse(fs.readFileSync(destination, 'utf8'));
+      const current = renderReleaseWorkflow({environmentName: 'production', branch: 'main', gcpProjectId: 'demo-project',
+        region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/p/providers/g',
+        releaseIdentity: 'release@demo-project.iam.gserviceaccount.com',
+        services: [{name: 'web', resource: 'web', image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/web'}]});
+      expect(writeReleaseWorkflow(dir, 'production', current).changed).toBe(true);
+      const updated = YAML.parse(fs.readFileSync(destination, 'utf8'));
+      const steps = updated.jobs.release.steps.filter((step: {uses?: string}) => !step.uses?.startsWith('actions/github-script@'));
+      const priorSteps = previous.jobs.release.steps;
+      expect(steps.slice(0, -3)).toEqual(priorSteps.slice(0, -1));
+      const [release, receipt, upload] = steps.slice(-3);
+      const priorRelease = priorSteps.at(-1);
+      // The embedded release script now records the workload UID. Its target, digest and runtime arguments stay the same.
+      const invocation = priorRelease.run.trimEnd().split('\n').at(-1);
+      expect(invocation).toMatch(/^node release\.mjs web /);
+      expect(release).toMatchObject({ name: priorRelease.name, env: priorRelease.env, id: 'release_web' });
+      expect(release.run.trimEnd().split('\n').at(-1)).toBe(invocation);
+      expect(receipt.name).toBe('Record released images');
+      expect(JSON.parse(receipt.env.RELEASE_RESULTS)).toEqual([{ service: 'web', serviceId: 'projects/demo-project/locations/us-central1/services/web',
+        status: 'released', resourceUid: '${{ steps.release_web.outputs.uid }}',
+        imageUri: 'us-central1-docker.pkg.dev/demo-project/hypervibe/web@${{ steps.build_web.outputs.digest }}' }]);
+      expect(upload).toMatchObject({ uses: 'actions/upload-artifact@v7', with: { name: 'hypervibe-release-production' } });
+      expect(writeReleaseWorkflow(dir, 'production', current).changed).toBe(false);
+    } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+  });
+
+  it('rechecks the production source before build, migration and each service rollout', async () => {
+    const services = ['web', 'worker'].map(name => ({name, resource: name, image: 'registry/' + name}));
+    const steps = YAML.parse(renderReleaseWorkflow({environmentName: 'prod-eu', branch: 'release/live',
+      gcpProjectId: 'project', region: 'us-central1', provider: 'projects/123/provider', releaseIdentity: 'ci@project',
+      services, releaseCommand: {job: 'migrate', service: 'web'}})).jobs.release.steps;
+    const earlier = 'a'.repeat(40), current = 'b'.repeat(40);
+    let tip = earlier;
+    const getRef = async (input: {ref: string}) => {
+      expect(input.ref).toBe('heads/release/live');
+      return {data: {ref: 'refs/heads/release/live', object: {type: 'commit', sha: tip}}};
+    };
+    let lastCheck = -1;
+    for (const [index, step] of steps.entries()) {
+      if (step.uses?.startsWith('actions/github-script@')) {
+        expect(step.env.HYPERVIBE_SOURCE_SHA).toBe('${{ github.sha }}');
+        const execute = Object.getPrototypeOf(async () => {}).constructor('github', 'context', 'process', step.with.script);
+        const run = () => execute({rest: {git: {getRef}}}, {repo: {owner: 'org', repo: 'app'}, ref: 'refs/heads/release/live', sha: earlier},
+          {env: {...step.env, HYPERVIBE_SOURCE_SHA: earlier}});
+        tip = earlier;
+        await run();
+        tip = current;
+        await expect(run()).rejects.toThrow(/branch/i);
+        lastCheck = index;
+      }
+      if (step.id === 'auth') expect(lastCheck).toBeGreaterThanOrEqual(0);
+      if (step.name === 'Run release command' || step.name?.startsWith('Release ')) expect(lastCheck).toBe(index - 1);
+    }
+  });
+
   // #557: only a service whose health path was declared gets the strict rule in its release step.
   it('marks the release step strict only when the service asks for it', () => {
     const steps = YAML.parse(renderReleaseWorkflow({
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com',
       services: [
         { name: 'web', resource: 'web-abc', healthPath: '/health', strictHealth: true, image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web' },
@@ -47,7 +139,7 @@ describe('keyless release workflow', () => {
 
   it('mounts a declared package token into each build from the repository secret of the same name', () => {
     const withToken = YAML.parse(renderReleaseWorkflow({
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com', packageTokenSecret: 'NODE_AUTH_TOKEN',
       services: [{ name: 'web', resource: 'web-abc', image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web' }],
     }));
@@ -58,7 +150,7 @@ describe('keyless release workflow', () => {
 
   it('runs the migration job on the new image, and waits for it, before any service is released', () => {
     const withMigrations = YAML.parse(renderReleaseWorkflow({
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1', provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com', releaseCommand: { job: 'release-command-abc', service: 'web' },
       services: [
         { name: 'web', resource: 'web-abc', image: 'us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web' },
@@ -66,7 +158,7 @@ describe('keyless release workflow', () => {
       ],
     }));
     const names = withMigrations.jobs.release.steps.map((step: { name?: string }) => step.name).filter(Boolean);
-    expect(names).toEqual(['Build web', 'Build worker', 'Run release command', 'Release web', 'Release worker']);
+    expect(names).toEqual(['Build web', 'Build worker', 'Run release command', 'Release web', 'Release worker', 'Record released images']);
     const migrate = withMigrations.jobs.release.steps.find((step: { name?: string }) => step.name === 'Run release command');
     expect(migrate.env.HYPERVIBE_RUN_JOB).toBe('1');
     expect(migrate.run).toContain('node release.mjs release-command-abc us-central1-docker.pkg.dev/demo-project/hypervibe/staging-web@${{ steps.build_web.outputs.digest }} "" jobs');
@@ -97,7 +189,7 @@ describe('keyless release workflow', () => {
   // #543: spec values become shell source in steps that hold the release token.
   describe('values that reach the release shell', () => {
     const base = {
-      environmentName: 'staging', branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
+      environmentName: 'staging', production: false, branch: 'main', gcpProjectId: 'demo-project', region: 'us-central1',
       provider: 'projects/123/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
       releaseIdentity: 'hypervibe-release@demo-project.iam.gserviceaccount.com',
     };

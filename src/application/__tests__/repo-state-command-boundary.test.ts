@@ -138,7 +138,7 @@ describe('canonical command repository-state boundary', () => {
 
     expect(result).toMatchObject({
       ok: false,
-      error: { code: 'VALIDATION', message: expect.stringContaining('is not valid JSON') },
+      error: { code: 'VALIDATION', message: expect.stringContaining('Git origin') },
     });
     expect(JSON.stringify(result)).not.toContain('must-not-cross-output');
     expect(ctx.repos.projects.findAll()).toHaveLength(1);
@@ -152,6 +152,7 @@ describe('canonical command repository-state boundary', () => {
       project: 'unsafe-app',
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           database: { provider: 'fixture-database' },
@@ -164,6 +165,9 @@ describe('canonical command repository-state boundary', () => {
     const ctx = createCommandContext();
     const registry = createCommandRegistry(ctx);
 
+    // A planning preview uses a recorded revision. Exercise the provider compatibility check on that revision.
+    const project = ctx.resolveProjectOrThrow({ project: 'unsafe-app' });
+    new SpecStore().get(project);
     const plan = await registry.execute('hv_plan', { project: 'unsafe-app', env: 'staging' });
     const status = await registry.execute('hv_status', { project: 'unsafe-app', env: 'staging' });
     const deploy = await registry.execute('hv_deploy', { project: 'unsafe-app', env: 'staging' });
@@ -181,7 +185,6 @@ describe('canonical command repository-state boundary', () => {
         },
       });
     }
-    const project = ctx.resolveProjectOrThrow({ project: 'unsafe-app' });
     const directPlan = await new PlanService().plan(project, 'staging');
     expect(directPlan).toEqual({
       error: expect.stringContaining('fixture-database database cannot serve workloads hosted by "railway"'),
@@ -198,6 +201,7 @@ describe('canonical command repository-state boundary', () => {
       project: 'edited-before-apply',
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           database: { provider: 'railway' },
@@ -267,6 +271,7 @@ describe('canonical command repository-state boundary', () => {
       project: 'stale-provider-metadata',
       environments: {
         staging: {
+          production: false,
           hosting: { provider: 'railway' },
           services: { web: {} },
           database: { provider: 'railway' },

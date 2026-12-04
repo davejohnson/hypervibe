@@ -1,4 +1,7 @@
-import { spawn } from 'child_process';
+import { projectStateLineageSchema } from '../../../domain/spec/project-engine-state.js';
+import { createHash } from 'node:crypto';
+import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
+import { execFile, spawn } from 'child_process';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
 import { OPENTOFU_VERSION } from './versions.js';
 
@@ -12,7 +15,7 @@ export type TofuCommand =
   | { kind: 'version' }
   | { kind: 'init' }
   | { kind: 'validate' }
-  | { kind: 'plan'; out: string; destroy?: boolean }
+  | { kind: 'plan'; out: string; destroy?: boolean; refreshOnly?: boolean }
   | { kind: 'apply'; planFile: string }
   | { kind: 'show-plan'; planFile: string }
   | { kind: 'show-state' }
@@ -58,7 +61,7 @@ export function tofuArguments(command: TofuCommand): string[] {
     case 'plan':
       return [
         'plan', '-input=false', '-no-color', '-detailed-exitcode', '-lock-timeout=60s',
-        `-out=${command.out}`, ...(command.destroy ? ['-destroy'] : []),
+        `-out=${command.out}`, ...(command.destroy ? ['-destroy'] : []), ...(command.refreshOnly ? ['-refresh-only'] : []),
       ];
     case 'apply':
       // A saved plan carries its own approval; -auto-approve only suppresses the TTY prompt.
@@ -124,10 +127,11 @@ export async function runTofu(command: TofuCommand, options: TofuRunOptions): Pr
   let stdout = '';
   let stderr = '';
   let truncated = false;
-  const append = (current: string, chunk: Buffer) =>
-    current.length >= MAX_CAPTURE_BYTES ? current : current + chunk.toString('utf8');
-  child.stdout.on('data', (chunk: Buffer) => { if (stdout.length >= MAX_CAPTURE_BYTES) truncated = true; stdout = append(stdout, chunk); });
-  child.stderr.on('data', (chunk: Buffer) => { stderr = append(stderr, chunk); });
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (stdout.length + chunk.length > MAX_CAPTURE_BYTES) truncated = true;
+    if (stdout.length < MAX_CAPTURE_BYTES) stdout += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < MAX_CAPTURE_BYTES) stderr += chunk.toString('utf8'); });
 
   let interrupted: TofuRunResult['interrupted'];
   // SIGINT lets OpenTofu stop gracefully and persist state for in-flight work.
@@ -156,6 +160,90 @@ export async function runTofu(command: TofuCommand, options: TofuRunOptions): Pr
     stdout: MACHINE_READABLE.has(command.kind) ? redactExactEngineValues(stdout, options.redact) : redactEngineOutput(stdout, options.redact),
     stderr: redactEngineOutput(stderr, options.redact),
   };
+}
+
+type PrivateWorkspace = { directory: string; env: Record<string, string> };
+
+/** OpenTofu emits decrypted state on pull. Raw bytes never leave this adapter
+ * and are never placed in an error, returned through MCP or written to a file. */
+async function privateState<T>(binary: string, source: PrivateWorkspace,
+  read: (bytes: Buffer, lineage: string | null) => Promise<T> | T): Promise<T> {
+  const bytes = await new Promise<Buffer>((resolve, reject) => {
+    execFile(binary, ['state', 'pull', '-no-color'], { cwd: source.directory, env: engineProcessEnv(source.env),
+      encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: DEFAULT_TIMEOUT_MS }, (error, output) => {
+      if (error) reject(new Error('Project state could not be read.')); else resolve(output);
+    });
+  });
+  try {
+    if (!bytes.length) return await read(bytes, null);
+    const { lineage, serial, resources } = JSON.parse(bytes.toString()) as { lineage?: unknown; serial?: unknown; resources?: unknown };
+    if (typeof lineage !== 'string' || !projectStateLineageSchema.safeParse(lineage).success || typeof serial !== 'number' || !Number.isSafeInteger(serial) || serial < 0 || !Array.isArray(resources)) throw new Error();
+    return await read(bytes, lineage);
+  } catch { throw new Error('Project state could not be verified.'); }
+  finally { bytes.fill(0); }
+}
+
+export function privateStateOutputs(binary: string, source: PrivateWorkspace): Promise<Record<string, {value: unknown; type: unknown; sensitive?: boolean}>> {
+  return privateState(binary, source, bytes => JSON.parse(bytes.toString()).outputs ?? {});
+}
+
+// OpenTofu's pinned state pull emits this version-4 header. Change only the
+// transport serial. Re-encoding provider data via JSON.parse/stringify would
+// round infrastructure values beyond JavaScript's integer precision.
+const snapshotHeader = /^(\{\s*"version"\s*:\s*4,\s*"terraform_version"\s*:\s*)("[^"\n]+")(,\s*"serial"\s*:\s*)\d+,/;
+function initialSnapshot(bytes: Buffer, normalizeVersion = false) {
+  const original = bytes.toString();
+  if (!snapshotHeader.test(original)) throw new Error('Unexpected OpenTofu state header.');
+  return original.replace(snapshotHeader, (_match, prefix: string, version: string, serial: string) =>
+    prefix + (normalizeVersion ? '""' : version) + serial + '0,');
+}
+
+function contentsDigest(bytes: Buffer, omitOutput?: string) {
+  if (!omitOutput) return createHash('sha256').update(initialSnapshot(bytes, true)).digest('hex');
+  const raw = JSON.parse(bytes.toString());
+  delete raw.outputs?.[omitOutput];
+  delete raw.serial;
+  delete raw.terraform_version;
+  return canonicalJsonSha256(raw);
+}
+
+export function stateContentsDigest(binary: string, source: PrivateWorkspace, omitOutput?: string): Promise<string> {
+  return privateState(binary, source, bytes => contentsDigest(bytes, omitOutput));
+}
+
+/** Remote backends can initialize an empty version-4 snapshot at serial 1
+ * just by opening the state manager. Preserve any snapshot containing data. */
+export function transferDestination(binary: string, destination: PrivateWorkspace) {
+  return privateState(binary, destination, (bytes, lineage) => {
+    if (!lineage) return { empty: true };
+    const raw = JSON.parse(bytes.toString());
+    const empty = raw.version === 4 && raw.serial <= 1 && !raw.resources.length &&
+      raw.outputs && typeof raw.outputs === 'object' && !Array.isArray(raw.outputs) && !Object.keys(raw.outputs).length &&
+      (raw.check_results == null || Array.isArray(raw.check_results) && !raw.check_results.length);
+    return { empty: Boolean(empty), digest: contentsDigest(bytes) };
+  });
+}
+
+export function projectStateLineage(binary: string, source: PrivateWorkspace): Promise<string | null> {
+  return privateState(binary, source, (_bytes, lineage) => lineage);
+}
+
+export async function transferPrivateState(binary: string, source: PrivateWorkspace,
+  destination: PrivateWorkspace, stillReviewed: () => boolean): Promise<string | null> {
+  return privateState(binary, source, async (state, lineage) => {
+    if (!lineage || !stillReviewed()) return null;
+    // Native state push refreshes and compares under the backend lock. Serial
+    // zero cannot supersede any populated same-lineage state a concurrent
+    // operator wrote after our empty read. OpenTofu assigns the destination serial.
+    const initial = Buffer.from(initialSnapshot(state));
+    const pushed = await new Promise<boolean>(resolve => {
+      const child = execFile(binary, ['state', 'push', '-no-color', '-lock-timeout=0s', '-'], { cwd: destination.directory,
+        env: engineProcessEnv(destination.env), timeout: DEFAULT_TIMEOUT_MS }, error => resolve(!error));
+      child.stdin!.on('error', () => resolve(false));
+      child.stdin!.end(initial);
+    }).finally(() => initial.fill(0));
+    return pushed ? lineage : null;
+  }).catch(() => null);
 }
 
 /** Confirms the binary is exactly the pinned release before any lifecycle use. */

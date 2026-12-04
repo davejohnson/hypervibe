@@ -1,7 +1,10 @@
+import { checkedProductionSource } from '../application/production-checkout.js';
+import { productionSource } from '../lib/production-source.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
+  actionsUsage,
   getGitHubAdapter,
 } from '../domain/services/github-ops.service.js';
 import {
@@ -12,6 +15,8 @@ import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField } from './schemas.js';
 import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
+import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import type { Project } from '../domain/entities/project.entity.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
@@ -41,7 +46,6 @@ const opaqueIdField = z.preprocess(
 );
 
 interface CanonicalCiContext {
-  project: ReturnType<CommandContext['resolveProjectOrThrow']>;
   repository: CodeRepositoryIdentity;
   ci: CiOperationsPort;
   ciProvider: string;
@@ -49,11 +53,10 @@ interface CanonicalCiContext {
 
 async function canonicalCiContextOrNull(
   ctx: CommandContext,
-  projectRef: string | undefined,
+  project: Project,
+  spec: ProjectSpec | null,
   repoOverride?: string
 ): Promise<CanonicalCiContext | null> {
-  const project = ctx.resolveProjectOrThrow({ project: projectRef });
-  const spec = new SpecStore().get(project)?.spec;
   if (!spec?.devops) return null;
   if (!spec.devops.ci) {
     throw new HvError('UNSUPPORTED', 'The project has no primary CI provider in devops.ci.');
@@ -83,7 +86,7 @@ async function canonicalCiContextOrNull(
     });
   }
   const codeCredentials = getSecretStore().decryptObject<unknown>(codeConnection.credentialsEncrypted);
-  const code = codeRegistration.create(codeCredentials);
+  const code = codeRegistration.create(codeCredentials, ctx.repos.connections.onCredentialRejected(codeConnection));
   const observed = await code.observeRepository(spec.devops.code.scope);
   if (observed.state !== 'present') {
     throw new HvError('PROVIDER_ERROR', observed.state === 'absent'
@@ -111,9 +114,8 @@ async function canonicalCiContextOrNull(
   }
   const ciCredentials = getSecretStore().decryptObject<unknown>(ciConnection.credentialsEncrypted);
   return {
-    project,
     repository: observed.value,
-    ci: ciRegistration.create(ciCredentials),
+    ci: ciRegistration.create(ciCredentials, ctx.repos.connections.onCredentialRejected(ciConnection)),
     ciProvider: spec.devops.ci.provider,
   };
 }
@@ -142,8 +144,7 @@ interface WorkflowJobSummary {
   }>;
 }
 
-function resolveRepoOrThrow(ctx: CommandContext, projectRef: string | undefined, repoOverride: string | undefined) {
-  const project = ctx.resolveProjectOrThrow({ project: projectRef });
+function resolveRepoOrThrow(project: Project, repoOverride: string | undefined) {
   const slug = repoOverride?.trim() || parseGitHubRepoFromRemote(project.gitRemoteUrl);
   const parts = slug?.split('/') ?? [];
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
@@ -307,7 +308,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       repo: repoField,
-      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'jobs', 'logs', 'artifacts', 'branch-protection'])).optional().describe('Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
+      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage'])).optional().describe('usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
       definition: z.string().optional().describe('Provider-native definition id or path (required when include contains "runs"). Prefer this portable field; do not pass a different workflow alias.'),
       workflow: z.string().optional().describe('Deprecated alias for definition; retained for GitHub compatibility. Omit when definition is supplied.'),
       runId: opaqueIdField.optional().describe('Opaque provider-native run id, required for jobs/logs and optional as an artifacts filter.'),
@@ -322,7 +323,9 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
           hint: 'Pass definition only. workflow is a deprecated GitHub compatibility alias.',
         });
       }
-      const canonical = await canonicalCiContextOrNull(ctx, projectRef, repoOverride);
+      const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
+      const spec = new SpecStore().inspect(project);
+      const canonical = await canonicalCiContextOrNull(ctx, project, spec, repoOverride);
       if (canonical) {
         const sections = include?.length ? include : ['definitions' as const];
         const warnings = ciStatusOptionWarnings(sections, { definition, workflow, runId, jobId, logLines, branch }) ?? [];
@@ -380,6 +383,9 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
               if (diagnostics.length > 0) data.diagnostics = diagnostics;
             } else if (section === 'artifacts') {
               data.artifacts = await canonical.ci.listArtifacts(canonical.repository, runId, 100);
+            } else if (section === 'usage') {
+              data.usage = canonical.ciProvider === 'github' ? await actionsUsage(canonical.repository.path)
+                : { state: 'unknown', reason: 'Usage is reported for GitHub Actions only.' };
             }
           } catch (error) {
             if (error instanceof HvError) throw error;
@@ -390,15 +396,14 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         }
         if (runId) {
           const lifecycle = devOpsProviderRegistry.ciProvider(canonical.ciProvider)?.lifecycle;
-          const stored = new SpecStore().get(canonical.project);
-          if (stored && lifecycle?.observeCredentialRollout) {
-            try { data.credentialActivation = await lifecycle.observeCredentialRollout({ project: canonical.project, spec: stored.spec, runId }); }
+          if (spec && lifecycle?.observeCredentialRollout) {
+            try { data.credentialActivation = await lifecycle.observeCredentialRollout({ project, spec, runId }); }
             catch { warnings.push('Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.'); }
           }
         }
         return commandSuccess(data, { warnings });
       }
-      const repoRef = resolveRepoOrThrow(ctx, projectRef, repoOverride);
+      const repoRef = resolveRepoOrThrow(project, repoOverride);
       const { owner, repo } = repoRef;
       const adapter = githubAdapterOrThrow(repoRef);
       const sections = include?.length ? include : ['workflows' as const];
@@ -408,6 +413,10 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       for (const section of sections) {
         try {
           switch (section) {
+            case 'usage': {
+              data.usage = await adapter.readActionsUsage(owner, repo);
+              break;
+            }
             case 'definitions':
             case 'workflows': {
               const workflows = await adapter.listWorkflows(owner, repo);
@@ -549,13 +558,9 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         }
       }
 
-      if (runId) {
-        const project = ctx.resolveProjectOrThrow({ project: projectRef });
-        const stored = new SpecStore().get(project);
-        if (stored) {
-          try { data.credentialActivation = await devOpsProviderRegistry.ciProvider('github-actions')?.lifecycle.observeCredentialRollout?.({ project, spec: stored.spec, runId }); }
-          catch { data.credentialActivation = { state: 'unknown', nextAction: 'Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.' }; }
-        }
+      if (runId && spec) {
+        try { data.credentialActivation = await devOpsProviderRegistry.ciProvider('github-actions')?.lifecycle.observeCredentialRollout?.({ project, spec, runId }); }
+        catch { data.credentialActivation = { state: 'unknown', nextAction: 'Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.' }; }
       }
 
       return commandSuccess(data, { warnings });
@@ -570,7 +575,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       repo: repoField,
       definition: z.string().optional().describe('Provider-native definition id or path. Prefer this portable field; do not pass a different workflow alias.'),
       workflow: z.string().optional().describe('Deprecated alias for definition; retained for GitHub compatibility. Omit when definition is supplied.'),
-      ref: z.string().optional().describe('Git ref to run on (default: the observed repository default branch).'),
+      ref: z.string().optional().describe('Git ref to run on. Defaults to the configured branch for a checkout-backed production release, otherwise the repository default branch.'),
       sha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe('Exact reviewed commit SHA. Supported only by canonical devops bindings; legacy GitHub workflow dispatch is ref-only.'),
       inputs: z.record(z.string(), z.string()).optional().describe('Typed, non-secret CI inputs as key-value pairs. Values are not written to audit output.'),
     },
@@ -586,18 +591,26 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       }
       const selectedDefinition = definition ?? workflow;
       if (!selectedDefinition) throw new HvError('VALIDATION', 'definition is required.');
-      const canonical = await canonicalCiContextOrNull(ctx, projectRef, repoOverride);
+      const spec = new SpecStore().get(project)?.spec;
+      const canonical = await canonicalCiContextOrNull(ctx, project, spec ?? null, repoOverride);
+      // GitHub also accepts a workflow's numeric ID. Resolve it to the same managed path used by named dispatch.
+      const checkedSource = async (lookup: () => Promise<string | undefined>) => {
+        const admitted = productionSource.getStore();
+        if (!/^\d+$/.test(selectedDefinition)) return admitted;
+        return checkedProductionSource(ctx, 'hv_ci_trigger', { project: project.id, definition: selectedDefinition, ref, sha, inputs }, lookup);
+      };
       if (canonical) {
-        const selectedRef = ref ?? canonical.repository.defaultBranch;
-        const stored = new SpecStore().get(canonical.project);
+        const source = await checkedSource(async () =>
+          (await canonical.ci.listDefinitions(canonical.repository)).find(entry => entry.id === selectedDefinition)?.path);
+        const selectedRef = source?.branch ?? ref ?? canonical.repository.defaultBranch;
         const lifecycle = devOpsProviderRegistry.ciProvider(canonical.ciProvider)?.lifecycle;
-        const preparedInputs = stored && lifecycle?.prepareCredentialRollout
-          ? await lifecycle.prepareCredentialRollout({ project: canonical.project, spec: stored.spec, definition: selectedDefinition, ref: selectedRef, inputs })
+        const preparedInputs = spec && lifecycle?.prepareCredentialRollout
+          ? await lifecycle.prepareCredentialRollout({ project, spec, definition: selectedDefinition, ref: selectedRef, inputs })
           : inputs;
         const run = await canonical.ci.dispatch(canonical.repository, {
           definition: selectedDefinition,
           ref: selectedRef,
-          ...(sha ? { sha } : {}),
+          ...((source?.commit ?? sha) ? { sha: source?.commit ?? sha } : {}),
           ...(preparedInputs ? { inputs: preparedInputs } : {}),
         });
         ctx.repos.audit.create({
@@ -623,7 +636,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
           { hint: 'CI run dispatched. Check progress with hv_ci_status include=["runs"].', next: ['hv_ci_status'] }
         );
       }
-      const repoRef = resolveRepoOrThrow(ctx, projectRef, repoOverride);
+      const repoRef = resolveRepoOrThrow(project, repoOverride);
       const { owner, repo } = repoRef;
       const adapter = githubAdapterOrThrow(repoRef);
 
@@ -633,14 +646,14 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
 
-      const selectedRef = ref ?? (await adapter.getRepository(owner, repo)).default_branch;
+      const source = await checkedSource(async () => (await adapter.getWorkflow(owner, repo, selectedDefinition)).path);
+      const selectedRef = source?.branch ?? ref ?? (await adapter.getRepository(owner, repo)).default_branch;
       if (!selectedRef?.trim()) {
         throw new HvError('PROVIDER_ERROR', `GitHub did not return a default branch for ${owner}/${repo}.`, {
           hint: 'Pass ref explicitly, or verify the repository default branch before dispatching.',
         });
       }
-      const stored = new SpecStore().get(project);
-      const preparedInputs = stored ? await devOpsProviderRegistry.ciProvider('github-actions')?.lifecycle.prepareCredentialRollout?.({ project, spec: stored.spec, definition: selectedDefinition, ref: selectedRef, inputs }) ?? inputs : inputs;
+      const preparedInputs = spec ? await devOpsProviderRegistry.ciProvider('github-actions')?.lifecycle.prepareCredentialRollout?.({ project, spec, definition: selectedDefinition, ref: selectedRef, inputs }) ?? inputs : inputs;
       await adapter.triggerWorkflow(owner, repo, selectedDefinition, selectedRef, preparedInputs);
       ctx.repos.audit.create({
         action: 'hv.ci_trigger',

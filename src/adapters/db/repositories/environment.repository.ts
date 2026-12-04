@@ -2,13 +2,25 @@ import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../sqlite.adapter.js';
 import { parseJsonColumn } from '../json.codec.js';
+import { projectStateBindingSchema } from '../../../domain/spec/project-engine-state.js';
 import { platformBindingsColumnSchema } from '../column.schemas.js';
 import type { Environment, CreateEnvironmentInput } from '../../../domain/entities/environment.entity.js';
 import { ProjectRepository } from './project.repository.js';
-import { writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindings-file.js';
+import { pendingBindingExport, unchangedBindingExport, writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindings-file.js';
 import { ComponentRepository } from './component.repository.js';
 
 export class EnvironmentRepository {
+  bindingSource(id: string): string | null {
+    const row = getDb().prepare('SELECT source_commit FROM environment_binding_sources WHERE environment_id = ?')
+      .get(id) as { source_commit: string } | undefined;
+    return row?.source_commit ?? null;
+  }
+
+  rememberBindingSource(id: string, commit: string): void {
+    getDb().prepare('INSERT OR REPLACE INTO environment_binding_sources(environment_id, source_commit) VALUES (?, ?)')
+      .run(id, commit);
+  }
+
   /** Database-only CAS. Call syncRepoBindingsForId only after the transaction commits. */
   replacePlatformBindingsIfUnchanged(expected: Environment, bindings: Record<string, unknown>): boolean {
     const row = getDb().prepare('SELECT platform_bindings FROM environments WHERE id = ?').get(expected.id) as {platform_bindings:string} | undefined;
@@ -19,7 +31,9 @@ export class EnvironmentRepository {
   }
   create(input: CreateEnvironmentInput): Environment {
     const db = getDb();
-    const id = randomUUID();
+    const shared = input.platformBindings?.projectState === undefined ? undefined : projectStateBindingSchema.parse(input.platformBindings.projectState);
+    if (shared && shared.project !== input.projectId) throw new Error('The shared environment belongs to a different project.');
+    const id = shared?.environment ?? randomUUID();
     const now = new Date().toISOString();
 
     db.prepare(`
@@ -129,8 +143,15 @@ export class EnvironmentRepository {
       // Persisted provider identity is part of the apply receipt boundary. A
       // malformed or unwritable repository export must fail the operation;
       // the SQLite mutation has already retained the exact identity for retry.
-      writeRepoBindingsForEnvironment(project, environment, undefined,
+      const file = writeRepoBindingsForEnvironment(project, environment, undefined,
         () => new ComponentRepository().findByEnvironmentId(environment.id));
+      if (file && !this.bindingSource(environment.id)) {
+        const receipt = unchangedBindingExport(file) ?? pendingBindingExport(file);
+        if (receipt) getDb().transaction(() => {
+          if (!this.bindingSource(environment.id) && isDeepStrictEqual(this.findById(environment.id)?.platformBindings, environment.platformBindings))
+            this.rememberBindingSource(environment.id, receipt);
+        }).immediate();
+      }
     }
   }
 }

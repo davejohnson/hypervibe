@@ -747,9 +747,10 @@ export async function inspectProvider(
       try { acceptedSpec = project ? new SpecStore().getForInspection(project)?.spec.environments[environment.name] : undefined; }
       catch { /* Independent provider forensics remains available without adopting changed desired state. */ }
       const databaseAliasCoverage = acceptedSpec ? 'declared' : 'unknown';
-      const observationContext: HostingObservationContext = { databaseEnvAliases: Object.fromEntries(
-        Object.entries(acceptedSpec?.services ?? {}).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])
-      ) };
+      const observationContext: HostingObservationContext = {
+        ...(acceptedSpec && { desiredServiceNames: Object.keys(acceptedSpec.services) }),
+        databaseEnvAliases: Object.fromEntries(Object.entries(acceptedSpec?.services ?? {}).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])),
+      };
       if ((!standardResource || standardResource === 'environment') && typeof observe === 'function') {
         const observed = await (observe as (environment: Environment, context?: HostingObservationContext) => Promise<ObservedState>)
           .call(resolved.adapter, environment, observationContext);

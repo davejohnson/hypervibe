@@ -1,7 +1,8 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { request } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReviewArtifact } from '../../adapters/storage/local-review-catalog.js';
+import { localReviewBuild } from '../local-review-build.js';
 import { startLocalReviewServer } from '../local-review-server.js';
 
 const capability = randomBytes(32).toString('base64url');
@@ -13,10 +14,12 @@ const historical: ReviewArtifact = {
 const newPlan = (): ReviewArtifact => ({
   id: 'plan_001', aliases: ['billforge-file-test'], kind: 'plan', title: 'Check export file access', project: 'Billforge',
   status: 'Awaiting approval', approval: { digest: 'ab'.repeat(32) }, details: ['Read one file in the export bucket.'],
-  report: { planId: 'plan_001', project: 'Billforge', scope: 'Export file access', cloudTarget: { provider: 'gcp', projectId: 'example-staging' }, warnings: [], blocked: [], actions: [{
-    id: 'check', kind: 'storage', name: 'Export bucket', provider: 'gcp', type: 'update', fields: [], dependsOn: [],
-    billable: false, dataBearing: false, requiresConfirm: true, verified: false, addresses: [],
-  }] },
+  report: { planId: 'plan_001', project: 'Billforge', scope: 'Export file access', cloudTarget: { provider: 'gcp', projectId: 'example-staging' }, warnings: [], blocked: [], approval: 'whole-plan',
+    // Four actions, so the page carries its map and filters; a plan of three or fewer leaves them out.
+    actions: ['check', 'list', 'read', 'report'].map((id, index) => ({
+      id, kind: 'storage', name: index ? 'Export bucket ' + id : 'Export bucket', provider: 'gcp', type: 'update' as const, fields: [], dependsOn: [],
+      billable: false, dataBearing: false, requiresConfirm: true, verified: false, addresses: [],
+    })) },
 });
 
 describe('loopback review service', () => {
@@ -66,12 +69,30 @@ describe('loopback review service', () => {
     expect((await submit(savedForm, running.origin)).status).toBe(204);
     expect(approve).toHaveBeenCalledOnce();
     const after = await (await fetch(running.origin + path)).text();
-    expect(after).toContain('Approved');
+    expect(after).toContain('Approval recorded');
+    expect(after.indexOf('Approval recorded')).toBeLessThan(after.indexOf('id="resource-map"'));
     expect(after).not.toContain('name="csrf"');
   });
-  it('serves the interactive resource map in a separately sandboxed document', async () => {
-    const review = await (await fetch(running.origin + path)).text();
-    expect(review).toContain('sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"');
+  it('puts the approval before the report and renders the interactive plan in the same document', async () => {
+    plan.report!.actions[0]!.name = 'Storage <em>example</em>';
+    const page = await fetch(running.origin + path);
+    const html = await page.text();
+    expect(html).not.toContain('<iframe');
+    expect(html.match(/<main>/g)).toHaveLength(1);
+    for (const marker of ['id="resource-map"', 'id="action-type"', 'class="action-row"']) {
+      expect(html).toContain(marker);
+      expect(html.indexOf('>Approve plan</button>')).toBeGreaterThan(-1);
+      expect(html.indexOf('>Approve plan</button>')).toBeLessThan(html.indexOf(marker));
+    }
+    expect(html).toContain('Storage &lt;em&gt;example&lt;/em&gt;');
+    const policy = page.headers.get('content-security-policy')!;
+    expect(policy).not.toContain('unsafe-inline');
+    for (const [, tag, content] of html.matchAll(/<(style|script)>([\s\S]*?)<\/\1>/g)) {
+      const directive = policy.split(';').find(item => item.trim().startsWith(tag + '-src'))!;
+      expect(directive).toContain("'sha256-" + createHash('sha256').update(content!).digest('base64') + "'");
+    }
+  });
+  it('keeps existing full-report links interactive and read-only', async () => {
     const report = await fetch(running.origin + path + '/report');
     expect(report.headers.get('content-security-policy')).toContain('sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox;');
     const html = await report.text();
@@ -109,7 +130,9 @@ describe('loopback review service', () => {
   it('proves server ownership without returning review data on the public health route', async () => {
     const challenge = '01'.repeat(16);
     const proof = createHmac('sha256', capability).update(challenge).digest('hex');
-    expect(await (await fetch(running.origin + '/health?challenge=' + challenge)).json()).toEqual({ proof });
+    // Beyond the proof it names only its own build and process, so another build can replace it.
+    expect(await (await fetch(running.origin + '/health?challenge=' + challenge)).json())
+      .toEqual({ proof, build: localReviewBuild(), pid: process.pid });
     expect((await fetch(running.origin + '/health?challenge=short')).status).toBe(404);
   });
 });

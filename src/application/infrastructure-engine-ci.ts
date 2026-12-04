@@ -1,3 +1,6 @@
+import { removedPushDeployNotice } from '../domain/services/workflow-deploy-notice.js';
+import { requiresPublishedSource } from '../domain/spec/production-environment.js';
+import { productionReleaseSourceStep } from '../domain/services/production-release-source.js';
 import { effectiveBranchCiAutoDeploy } from '../domain/spec/spec.schema.js';
 import type { GcpCiReleaseScope } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { PINNED_ACTIONS } from '../domain/services/pinned-actions.js';
@@ -19,7 +22,8 @@ import path from 'path';
  * each other.
  */
 import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
-import { runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
+import { getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 export interface CiReleaseAccessPreview {
@@ -35,21 +39,37 @@ export function previewCiReleaseAccess(gcpProjectId: string, repository: string,
     grants: [
       ...releases.map(scope => `${repository}/.github/workflows/hypervibe-release-${scope.environmentName}.yml on ${scope.branch}, environment ${scope.environmentName} (${scope.autoDeploy ? 'push or manual' : 'manual only'}), may use ${ciReleaseIdentity(gcpProjectId)}`),
       ...CI_RELEASE_PROJECT_ROLES.map((role) => `${ciReleaseIdentity(gcpProjectId)}: ${role}`),
+      `${ciReleaseIdentity(gcpProjectId)} may read a scheduled job's schedule and switch it on after releasing the job`,
       `${ciReleaseIdentity(gcpProjectId)} may deploy revisions that run as ${runtimeServiceAccountEmail}`,
     ],
   };
 }
 
-/** Plans or applies the exact reviewed CI identity configuration through OpenTofu. */
-export async function grantCiReleaseAccess(params: {
+interface CiReleaseAccess {
   projectId: string;
-  projectName?: string;
-  adminToken: string;
   gcpProjectId: string;
   repository: string;
   repositoryId: string;
   releases: GcpCiReleaseScope[];
   runtimeServiceAccountEmail: string;
+}
+
+/** An environment's older receipt can match its desired scopes while a later launch widened the project provider. */
+export function matchesAppliedCiReleaseAccess(access: CiReleaseAccess,
+  receipt: { provider: string; releaseIdentity: string }) {
+  const number = receipt.provider.split('/')[1];
+  if (!number || !/^[1-9][0-9]*$/.test(number) || receipt.provider !== ciWorkloadIdentityProvider(number)
+    || receipt.releaseIdentity !== ciReleaseIdentity(access.gcpProjectId)) return false;
+  const verified = getVerifiedGcpCiRelease(access.projectId, access.gcpProjectId);
+  if (!verified) return false;
+  const desired = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: number });
+  return verified === configurationDigest(desired);
+}
+
+/** Plans or applies the exact reviewed CI identity configuration through OpenTofu. */
+export async function grantCiReleaseAccess(params: CiReleaseAccess & {
+  projectName?: string;
+  adminToken: string;
   confirm?: boolean;
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
@@ -77,6 +97,7 @@ export async function grantCiReleaseAccess(params: {
 }
 
 export interface ReleaseWorkflowInput {
+  production?: boolean;
   environmentName: string;
   branch: string;
   autoDeploy?: boolean;
@@ -101,6 +122,12 @@ function plain(label: string, value: string): string {
   return value;
 }
 
+/** Final shell invocation in each managed Cloud Run workload release step, also read during rollback. */
+export function cloudRunReleaseInvocation(service: ReleaseWorkflowInput['services'][number]): string {
+  const id = service.name.replace(/[^A-Za-z0-9_]/g, '_');
+  return `node release.mjs ${service.resource} ${service.image}@\${{ steps.build_${id}.outputs.digest }} ${service.healthPath ? `'${service.healthPath}'` : '""'} ${service.kind ?? 'services'}${service.kind === 'jobs' ? '' : ` "${Buffer.from(service.startCommand?.trim() ?? '').toString('base64')}"`}`;
+}
+
 export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   plain('environment name', input.environmentName); plain('Google Cloud project', input.gcpProjectId); plain('region', input.region);
   plain('identity provider', input.provider); plain('release identity', input.releaseIdentity);
@@ -111,12 +138,14 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
   }
   if (!/^[A-Za-z0-9_-]+$/.test(input.environmentName)) throw new Error('Environment name is not supported in a workflow.');
   if (!/^[A-Za-z0-9._/-]+$/.test(input.branch)) throw new Error('Branch name is not supported in a workflow trigger.');
+  const verifySource = (step: string) => requiresPublishedSource(input.production)
+    ? [productionReleaseSourceStep(step, input.branch).trimEnd()] : [];
   const lines: string[] = [
     `# Managed by Hypervibe. Releases ${input.environmentName} from ${input.branch}.`,
     '# Authenticates without stored keys (Workload Identity Federation) and changes only the running image.',
     `name: Hypervibe release (${input.environmentName})`,
     'on:',
-    ...(effectiveBranchCiAutoDeploy(input.environmentName, input.autoDeploy) ? ['  push:', `    branches: [${JSON.stringify(input.branch)}]`] : []),
+    ...(effectiveBranchCiAutoDeploy(input.autoDeploy, input.production) ? ['  push:', `    branches: [${JSON.stringify(input.branch)}]`] : []),
     '  workflow_dispatch: {}',
     'permissions:',
     '  contents: read',
@@ -133,6 +162,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     `    environment: ${JSON.stringify(input.environmentName)}`,
     '    runs-on: ubuntu-latest',
     '    steps:',
+    ...verifySource('Verify production branch head'),
     '      - uses: actions/checkout@v7',
     '      - id: auth',
     `        uses: ${PINNED_ACTIONS.googleAuth}`,
@@ -170,6 +200,7 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     if (!source) throw new Error('The release command needs the image of a released service.');
     // Every image is built first, so a failed migration leaves all services on the previous release.
     lines.push(
+      ...verifySource('Recheck production branch before release command'),
       '      - name: Run release command',
       '        env:',
       '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
@@ -180,17 +211,36 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     );
   }
   for (const service of input.services) {
-    const id = stepId(service.name);
     lines.push(
+      ...verifySource(`Recheck production branch before releasing ${service.name}`),
       `      - name: Release ${service.name}`,
+      `        id: release_${stepId(service.name)}`,
       '        env:',
       ...(service.strictHealth ? ["          HYPERVIBE_HEALTH_STRICT: '1'"] : []),
       '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
       '        run: |',
       ...script,
-      `          node release.mjs ${service.resource} ${service.image}@\${{ steps.build_${id}.outputs.digest }} ${service.healthPath ? `'${service.healthPath}'` : '""'} ${service.kind ?? 'services'}${service.kind === 'jobs' ? '' : ` "${Buffer.from(service.startCommand?.trim() ?? '').toString('base64')}"`}`,
+      `          ${cloudRunReleaseInvocation(service)}`,
     );
   }
+  const evidence = input.services.map(service => ({
+    service: service.name, serviceId: `projects/${input.gcpProjectId}/locations/${input.region}/${service.kind ?? 'services'}/${service.resource}`,
+    status: 'released', resourceUid: '${{ steps.release_' + stepId(service.name) + '.outputs.uid }}', imageUri: service.image + '@${{ steps.build_' + stepId(service.name) + '.outputs.digest }}',
+  }));
+  lines.push(
+    '      - name: Record released images', '        continue-on-error: true', '        env:',
+    `          RELEASE_ENVIRONMENT: ${JSON.stringify(input.environmentName)}`,
+    `          RELEASE_RESULTS: ${JSON.stringify(JSON.stringify(evidence))}`,
+    '        run: |', "          node <<'HYPERVIBE_EVIDENCE'",
+    '          const results = JSON.parse(process.env.RELEASE_RESULTS);',
+    '          if (!results.length || results.some(r => !/@sha256:[0-9a-f]{64}$/.test(r.imageUri) || !/^[0-9a-f-]{36}$/i.test(r.resourceUid))) throw new Error("Release digests unavailable");',
+    '          const {GITHUB_REPOSITORY: repository, RELEASE_ENVIRONMENT: environment, GITHUB_SHA: revision, GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: runAttempt} = process.env;',
+    '          require("node:fs").writeFileSync(process.env.RUNNER_TEMP + "/hypervibe-release.json", JSON.stringify({version: 1, status: "released", repository, environment, revision, runId, runAttempt, results}));',
+    '          HYPERVIBE_EVIDENCE',
+    '      - uses: actions/upload-artifact@v7', '        continue-on-error: true', '        with:',
+    `          name: hypervibe-release-${input.environmentName}`, '          path: ${{ runner.temp }}/hypervibe-release.json',
+    '          retention-days: 14', '          if-no-files-found: warn',
+  );
   return lines.join('\n') + '\n';
 }
 
@@ -199,11 +249,34 @@ export function releaseWorkflowPath(repositoryRoot: string, environmentName: str
 }
 
 /** Writes the workflow into the local repository; returns whether the content changed. */
-export function writeReleaseWorkflow(repositoryRoot: string, environmentName: string, content: string): { path: string; changed: boolean } {
+export function writeReleaseWorkflow(repositoryRoot: string, environmentName: string, content: string): { path: string; changed: boolean; deployNotice?: string } {
   const target = releaseWorkflowPath(repositoryRoot, environmentName);
   const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : undefined;
   if (existing === content) return { path: target, changed: false };
+  const deployNotice = removedPushDeployNotice(existing, content, environmentName);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content);
-  return { path: target, changed: true };
+  return { path: target, changed: true, ...(deployNotice && { deployNotice }) };
+}
+
+/** The first line of every release workflow Hypervibe writes. */
+const MANAGED_WORKFLOW_MARKER = '# Managed by Hypervibe.';
+
+/**
+ * Deletes a torn-down environment's release workflow from the local repository, so pushes stop trying to release to
+ * something that no longer exists. Only a file Hypervibe wrote is deleted. Returns a sentence for the user, or ''.
+ */
+export function removeReleaseWorkflow(repositoryRoot: string, environmentName: string): string {
+  // The name becomes part of a path; anything that could step outside the workflows folder is not looked for.
+  if (!/^[A-Za-z0-9_-]+$/.test(environmentName)) return '';
+  const target = releaseWorkflowPath(repositoryRoot, environmentName);
+  const shown = path.relative(repositoryRoot, target);
+  let content: string;
+  try { content = fs.readFileSync(target, 'utf8'); } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? '' : ` Hypervibe could not read ${shown}; delete it if it releases ${environmentName}.`;
+  }
+  if (!content.startsWith(MANAGED_WORKFLOW_MARKER)) return ` ${shown} was not written by Hypervibe, so it was left in place; delete it if it releases ${environmentName}.`;
+  // The environment is already gone by now, so a file that cannot be deleted is reported, not thrown.
+  try { fs.rmSync(target); } catch { return ` Hypervibe could not delete ${shown}; delete it yourself, or the next push will try to release ${environmentName} and fail.`; }
+  return ` Hypervibe deleted ${shown}. Commit and push that, or the next push will try to release ${environmentName} and fail.`;
 }

@@ -1,3 +1,7 @@
+import { retainRepositoryEnvironment } from '../spec/repository-environment.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
+import { legacyDeployBranch } from './legacy-deploy-branch.js';
+import { parseHostingBindings } from '../ports/hosting.port.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ComponentRepository } from '../../adapters/db/repositories/component.repository.js';
 import { buildDatabaseEnvVarsFromComponent } from './database-env.js';
@@ -31,6 +35,7 @@ export interface DesiredState {
   deploy?: {
     strategy?: 'branch' | 'manual';
     trigger?: 'ci' | 'native';
+    autoDeploy?: boolean;
     /** Explicit branch for the current environment. */
     branch?: string;
     /** Legacy staging/production branch mapping. */
@@ -44,6 +49,30 @@ export interface DesiredState {
     runInDeploy?: boolean;
     command?: string;
   };
+}
+
+// Pre-spec projects with no installed environment used this name for their first environment.
+const legacyInitialEnvironmentName = 'staging';
+
+export function retainInstalledRepositoryOwner(projectId: string, spec: ProjectSpec, previous?: ProjectSpec): string | undefined {
+  if (!spec.github && !spec.devops && !spec.collaboration) return;
+  return retainRepositoryEnvironment(spec, envRepo.findByProjectId(projectId), previous);
+}
+
+export function legacyEnvironmentName(projectId: string, recorded?: string, proposedPrimary?: unknown): string | undefined {
+  if (recorded?.trim()) return recorded.trim();
+  const installed = envRepo.findByProjectId(projectId);
+  if (typeof proposedPrimary === 'string' && proposedPrimary.trim()
+    && (!installed.length || installed.some(environment => environment.name === proposedPrimary))) return proposedPrimary;
+  if (!installed.length) return legacyInitialEnvironmentName;
+  return installed.length === 1 ? installed[0].name : undefined;
+}
+
+export function resolveLegacyDeployBranch(project: { id?: string; gitRemoteUrl?: string }, environmentName: string, deploy: DesiredState['deploy']) {
+  return legacyDeployBranch(project, environmentName, deploy, () => {
+    const environment = project.id ? envRepo.findByProjectAndName(project.id, environmentName) : null;
+    return Object.values(parseHostingBindings(environment).services ?? {}).map(service => service.source);
+  });
 }
 
 export type DesiredCronConfig = NonNullable<DesiredState['crons']>[string];
@@ -252,8 +281,9 @@ export function resolveExistingDatabaseState(
 
 export function inferExistingDatabaseProvider(
   projectId: string,
-  environmentName: string
+  environmentName: string | undefined
 ): string | undefined {
+  if (!environmentName) return undefined;
   const environment = envRepo.findByProjectAndName(projectId, environmentName);
   if (!environment) {
     return undefined;
@@ -275,7 +305,7 @@ export function resolveDatabaseProviderForProject(
 ): string {
   return overrides.databaseProvider
     ?? policyState?.databaseProvider
-    ?? inferExistingDatabaseProvider(project.id, overrides.environmentName ?? policyState?.environmentName ?? 'staging')
+    ?? inferExistingDatabaseProvider(project.id, legacyEnvironmentName(project.id, overrides.environmentName ?? policyState?.environmentName))
     ?? 'railway';
 }
 
@@ -307,7 +337,7 @@ export function resolveDesiredState(
   });
 
   return {
-    environmentName: overrides.environmentName ?? policyState?.environmentName ?? 'staging',
+    environmentName: overrides.environmentName ?? policyState?.environmentName ?? legacyInitialEnvironmentName,
     services: workloads.services,
     serviceName: workloads.services[0] ?? Object.keys(workloads.crons ?? {})[0] ?? fallbackPrimaryService,
     crons: workloads.crons,

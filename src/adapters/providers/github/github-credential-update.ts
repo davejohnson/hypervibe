@@ -30,8 +30,8 @@ export function githubPackageReadCredentialUpdate(verify: (apiToken: string) => 
       if (!secondary.scopes?.some(scope => scope === 'read:packages' || scope === 'write:packages')) {
         return { success: false, error: 'The supplied token did not prove read:packages permission. The existing connection was preserved.' };
       }
-      return { success: true, credentials: { ...existing, login: secondary.login, packageReadToken: input.data.packageReadToken },
-        credentialKeys: ['packageReadToken'], message: 'GitHub package-read credential verified and updated; the existing API credential was preserved.' };
+      return { success: true, credentials: { ...existing, login: secondary.login, userId: secondary.id, packageReadToken: input.data.packageReadToken },
+        credentialKeys: ['packageReadToken'], primaryVerified: true, message: 'GitHub package-read credential verified and updated; the existing API credential was preserved.' };
     },
   };
 }

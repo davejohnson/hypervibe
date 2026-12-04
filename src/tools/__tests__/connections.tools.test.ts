@@ -31,10 +31,14 @@ vi.mock('../../domain/services/gcp-bootstrap.service.js', async (original) => {
 });
 
 vi.mock('../../application/gcp-project-removal.js', () => ({ runGcpProjectRemoval: vi.fn() }));
+vi.mock('../../application/aws-setup-removal.js', () => ({ runAwsSetupRemoval: vi.fn() }));
+vi.mock('../../application/azure-setup-removal.js', () => ({ runAzureSetupRemoval: vi.fn() }));
 // The command reaches it only through the per-cloud registry.
 
 import { runGcpBootstrap } from '../../domain/services/gcp-bootstrap.service.js';
 import { runGcpProjectRemoval } from '../../application/gcp-project-removal.js';
+import { runAwsSetupRemoval } from '../../application/aws-setup-removal.js';
+import { runAzureSetupRemoval } from '../../application/azure-setup-removal.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.execute.js';
 import { registerConnectionsTools } from '../connections.tools.js';
 import { createToolContext } from '../../application/context.js';
@@ -63,6 +67,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.mocked(runGcpBootstrap).mockReset();
   vi.mocked(runGcpProjectRemoval).mockReset();
+  vi.mocked(runAwsSetupRemoval).mockReset();
+  vi.mocked(runAzureSetupRemoval).mockReset();
   delete process.env.HV_TEST_RAILWAY_TOKEN;
   for (const name of githubTokenEnvironmentNames) {
     const original = originalGitHubTokenEnvironment[name];
@@ -95,7 +101,7 @@ async function makeClient() {
 }
 
 describe('hv_connections', () => {
-  it.each(['catalog', 'describe'])('%s uses a fresh repository Git remote only for form labels, without creating project or credential scope', async mode => {
+  it.each(['catalog', 'describe'])('%s offers the GitHub sign-in from a fresh repository, without creating project or credential scope', async mode => {
     const previousCwd = process.cwd();
     process.chdir(tempDir);
     execFileSync('git', ['init', '--quiet'], { cwd: tempDir });
@@ -106,11 +112,12 @@ describe('hv_connections', () => {
       const result = await t.call('hv_connections', { repositoryContext: true, ...(mode === 'describe' ? { provider: 'github', action: 'describe' } : {}) });
       expect(result.ok).toBe(true);
       const provider = mode === 'describe' ? result.data.provider : result.data.availableProviders.deployment.find((entry: { name: string }) => entry.name === 'github');
-      const link = provider.setupHelpUrls.find((entry: { url: string }) => entry.url.includes('/personal-access-tokens/new'));
-      const url = new URL(link.url);
-      expect(url.searchParams.get('target_name')).toBe('acme');
-      expect(url.searchParams.get('name')).toBe('Hypervibe repository: acme/storefront');
-      expect(url.searchParams.get('description')).toBe('Hypervibe repository management for acme/storefront');
+      expect(provider.credentialExample).toBe('hv_connections provider="github" action="connect"');
+      // The Mac app shows its guided setup for this, instead of asking for a token.
+      expect(provider.localSetup).toEqual({ cloud: 'github', connectionAction: 'connect' });
+      expect(provider.setupHelpUrl).toBeUndefined();
+      expect(provider.setupHelpUrls).toBeUndefined();
+      expect(JSON.stringify(provider)).not.toMatch(/github\.com\/settings\/|HYPERVIBE_GITHUB_TOKEN|read:packages/);
       if (mode === 'describe') {
         expect(result.data.connectionSetup.scope).toBeUndefined();
         expect(result.data.connectionSetup.project).toBeUndefined();
@@ -197,8 +204,10 @@ describe('hv_connections', () => {
     const previousCwd = process.cwd();
     const previousDisabled = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     process.chdir(tempDir); process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
-    mkdirSync(path.join(tempDir, '.git')); mkdirSync(path.join(tempDir, '.hypervibe'));
-    const project = new ProjectRepository().create({ name: 'selected-app', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/acme/selected-app' });
+    execFileSync('git', ['init', '-q', tempDir]); mkdirSync(path.join(tempDir, '.hypervibe'));
+    const origin = 'https://github.com/acme/selected-app';
+    execFileSync('git', ['-C', tempDir, 'remote', 'add', 'origin', origin]);
+    const project = new ProjectRepository().create({ name: 'selected-app', defaultPlatform: 'railway', gitRemoteUrl: origin });
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       environments: { production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } } } });
     const journal = new ProjectSpecRepository(); journal.insert(project.id, 1, spec);
@@ -262,6 +271,24 @@ describe('hv_connections', () => {
     await t.close();
   });
 
+  it('still answers setup requests that name GitHub\'s old roles, with the sign-in', async () => {
+    const t = await makeClient();
+    try {
+      const single = await t.call('hv_connections', { provider: 'github', action: 'describe', role: 'apiToken', scope: 'acme/storefront' });
+      expect(single.ok, JSON.stringify(single)).toBe(true);
+      expect(single.data.connectionSetup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(JSON.stringify(single)).not.toMatch(/github\.com\/settings\/|read:packages/);
+
+      // An action returned before the sign-in existed asked for both roles.
+      const both = await t.call('hv_connections', { provider: 'github', action: 'describe', role: ['apiToken', 'packageReadToken'], scope: 'acme/storefront' });
+      expect(both.ok, JSON.stringify(both)).toBe(true);
+      expect(both.data.connectionSetup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
+      expect(both.data.connectionSetup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(['packageReadToken']);
+
+      expect((await t.call('hv_connections', { provider: 'github', action: 'describe', role: 'notAField' })).ok).toBe(false);
+    } finally { await t.close(); }
+  });
+
   it('labels SendGrid management and send-only runtime roles in the public setup prompt', async () => {
     const t = await makeClient();
     const result = await t.call('hv_connections', { provider: 'sendgrid', action: 'describe' });
@@ -282,10 +309,8 @@ describe('hv_connections', () => {
       const result = await t.call('hv_connections', { action: 'describe', provider: 'github', project: project.name, scope: 'acme/checkout' });
       expect(result.ok).toBe(true);
       expect(result.data.provider.name).toBe('github');
-      const url = new URL(result.data.connectionSetup.recommendedSetupUrl);
-      expect(url.searchParams.get('description')).toBe('Hypervibe GitHub API for acme/checkout');
-      const fine = result.data.provider.setupHelpUrls.find((link: { url: string }) => link.url.includes('/personal-access-tokens/new'));
-      expect(new URL(fine.url).searchParams.get('target_name')).toBe('acme');
+      expect(result.data.connectionSetup.credentialExample).toBe('hv_connections project="storefront" provider="github" scope="acme/checkout" action="connect"');
+      expect(result.data.connectionSetup.recommendedSetupUrl).toBeUndefined();
       expect(result.data.connectionSetup.agentSetup).toBeUndefined();
       expect(new ConnectionRepository().findAll()).toEqual([]);
       expect(db.prepare('select total_changes() as count').get()).toEqual(before);
@@ -421,6 +446,7 @@ describe('hv_connections', () => {
     ['no Google project id', { gcpProjectId: undefined }],
     ['no project', { project: undefined }],
     ['no administrator sign-in', { adminAuth: undefined }],
+    ['an Azure subscription id', { azureSubscriptionId: '22222222-2222-4222-8222-222222222222' }],
     ['an option from another action', { billingAccountName: 'billingAccounts/AAAAAA-BBBBBB-CCCCCC' }],
     ['a preview id on another action', { action: 'bootstrap', previewId: '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10' }],
   ])('never starts a Google project removal with %s', async (_what, change) => {
@@ -430,6 +456,84 @@ describe('hv_connections', () => {
     expect(result.ok).toBe(false);
     expect(runGcpProjectRemoval).not.toHaveBeenCalled();
     expect(runGcpBootstrap).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it('previews removing a project\'s Azure setup through the same action, then confirms with the preview\'s subscription and id', async () => {
+    const project = new ProjectRepository().create({ name: 'azure-removal-app', defaultPlatform: 'azure', gitRemoteUrl: 'git@github.com:owner/repo.git' });
+    const subscriptionId = '22222222-2222-4222-8222-222222222222'; const previewId = '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10';
+    vi.mocked(runAzureSetupRemoval).mockResolvedValue({ success: true, mode: 'preview', subscriptionId, resourceGroup: 'hv-azure-removal-app', previewId,
+      willDelete: ['Resource group hv-azure-removal-app'], willPurge: ['Purge the deleted Key Vault'], leftBehind: [] });
+    const t = await makeClient();
+    const input = { provider: 'azure', action: 'remove-project', project: project.name };
+    const preview = await t.call('hv_connections', input);
+    expect(preview.ok).toBe(true);
+    expect(preview.data).toMatchObject({ subscriptionId, previewId, willDelete: ['Resource group hv-azure-removal-app'], willPurge: ['Purge the deleted Key Vault'] });
+    expect(preview.data.confirmCall).toBeUndefined();
+    expect(preview.hint).toContain('azureSubscriptionId');
+    expect(preview.agentInstruction).toMatchObject({ action: 'ask_user', message: expect.stringContaining('willPurge') });
+    expect(runAzureSetupRemoval).toHaveBeenCalledWith({ project, subscriptionId: '', previewId: undefined, confirm: false });
+
+    vi.mocked(runAzureSetupRemoval).mockResolvedValue({ success: false, mode: 'confirm', status: 'pending', error: 'could not confirm', removed: ['Key Vault'], notRemoved: ['Resource group'] });
+    const stopped = await t.call('hv_connections', { ...input, azureSubscriptionId: subscriptionId, previewId, confirm: true });
+    expect(runAzureSetupRemoval).toHaveBeenLastCalledWith({ project, subscriptionId, previewId, confirm: true });
+    expect(stopped.error).toMatchObject({ code: 'PROVIDER_ERROR', message: 'could not confirm', details: { removed: ['Key Vault'], notRemoved: ['Resource group'] } });
+    expect(runGcpProjectRemoval).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it('previews an AWS setup removal through the same action, sends the decision to the user, and reports a stopped removal', async () => {
+    const project = new ProjectRepository().create({ name: 'aws-removal-app', defaultPlatform: 'aws', gitRemoteUrl: 'git@github.com:owner/repo.git' });
+    const previewId = '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10';
+    vi.mocked(runAwsSetupRemoval).mockResolvedValue({ success: true, mode: 'preview', awsAccountId: '123456789012', previewId, willDelete: ['Role hypervibe-deploy, which Hypervibe deploys with'] });
+    const t = await makeClient();
+    const input = { provider: 'aws', action: 'remove-project', project: project.name, awsAccountId: '123456789012' };
+    const result = await t.call('hv_connections', input);
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({ project: { id: project.id, name: project.name }, previewId, willDelete: ['Role hypervibe-deploy, which Hypervibe deploys with'] });
+    expect(result.data.confirmCall).toBeUndefined();
+    expect(result.agentInstruction).toMatchObject({ action: 'ask_user', message: expect.stringContaining('AWS account 123456789012') });
+    expect(runAwsSetupRemoval).toHaveBeenCalledWith({ project, awsAccountId: '123456789012', previewId: undefined, confirm: false });
+
+    vi.mocked(runAwsSetupRemoval).mockResolvedValue({ success: false, mode: 'confirm', status: 'pending', error: 'The removal stopped', removed: ['User hypervibe-local'], notRemoved: ['Policy hypervibe-deploy'] });
+    const stopped = await t.call('hv_connections', { ...input, previewId, confirm: true });
+    expect(runAwsSetupRemoval).toHaveBeenLastCalledWith({ project, awsAccountId: '123456789012', previewId, confirm: true });
+    expect(stopped.ok).toBe(false);
+    expect(stopped.error).toMatchObject({ code: 'PROVIDER_ERROR', message: 'The removal stopped', details: { removed: ['User hypervibe-local'], notRemoved: ['Policy hypervibe-deploy'] } });
+    expect(runGcpProjectRemoval).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it.each([
+    ['a Google project id', { gcpProjectId: 'hv-demo-12345678' }],
+    ['the Google administrator sign-in', { adminAuth: 'default' }],
+    ['no project', { project: undefined }],
+    ['an option from another action', { azureApproved: true }],
+    ['a preview id on another action', { action: 'connect', previewId: '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10' }],
+  ])('never starts an Azure setup removal with %s', async (_what, change) => {
+    const project = new ProjectRepository().create({ name: 'azure-removal-guard', defaultPlatform: 'azure', gitRemoteUrl: 'git@github.com:owner/repo.git' });
+    const t = await makeClient();
+    const result = await t.call('hv_connections', { provider: 'azure', action: 'remove-project', project: project.name, ...change });
+    expect(result.ok).toBe(false);
+    expect(runAzureSetupRemoval).not.toHaveBeenCalled();
+    expect(runGcpProjectRemoval).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it.each([
+    ['no account id', { awsAccountId: undefined }],
+    ['a Google project id', { gcpProjectId: 'hv-demo-12345678' }],
+    ['a Google administrator sign-in option', { adminAuth: 'default' }],
+    ['no project', { project: undefined }],
+    ['a region from another action', { region: 'us-east-1' }],
+    ['a preview id on connect', { action: 'connect', previewId: '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10' }],
+  ])('never starts an AWS setup removal with %s', async (_what, change) => {
+    const project = new ProjectRepository().create({ name: 'aws-removal-guard', defaultPlatform: 'aws', gitRemoteUrl: 'git@github.com:owner/repo.git' });
+    const t = await makeClient();
+    const result = await t.call('hv_connections', { provider: 'aws', action: 'remove-project', project: project.name, awsAccountId: '123456789012', ...change });
+    expect(result.ok).toBe(false);
+    expect(runAwsSetupRemoval).not.toHaveBeenCalled();
+    expect(runGcpProjectRemoval).not.toHaveBeenCalled();
     await t.close();
   });
 
@@ -476,6 +580,19 @@ describe('hv_connections', () => {
       confirm: undefined,
     });
     await t.close();
+  });
+
+  it('passes an explicit Google display name only for a Cloud Run bootstrap', async () => {
+    const app = new ProjectRepository().create({ name: 'example-app', defaultPlatform: 'cloudrun', gitRemoteUrl: 'git@github.com:example/app.git' });
+    const input = { project: app.name, provider: 'cloudrun', adminAuth: 'default', gcpProjectDisplayName: 'Example App' };
+    vi.mocked(runGcpBootstrap).mockResolvedValue({ success: true, mode: 'preview' });
+    const t = await makeClient();
+    try {
+      expect((await t.call('hv_connections', { ...input, action: 'prepare' })).ok).toBe(false);
+      expect(runGcpBootstrap).not.toHaveBeenCalled();
+      expect((await t.call('hv_connections', { ...input, action: 'bootstrap' })).ok).toBe(true);
+      expect(runGcpBootstrap).toHaveBeenCalledWith(expect.objectContaining({ gcpProjectDisplayName: 'Example App' }));
+    } finally { await t.close(); }
   });
 
   it('offers only a local project repair when a bootstrap preview needs recovery', async () => {
@@ -1004,7 +1121,6 @@ describe('hv_connections', () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.configuredRoles).toEqual([
-      { issuer: 'GitHub', sourceField: 'HYPERVIBE_GITHUB_TOKEN', destinationRole: 'provider-management', connectionField: 'apiToken', scope: 'global' },
       { issuer: 'GitHub', sourceField: 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', destinationRole: 'package-read', connectionField: 'packageReadToken', scope: 'global' },
     ]);
     expect(JSON.stringify(result)).not.toContain('gh-api-token');
@@ -1165,7 +1281,7 @@ describe('hv_connections', () => {
     await t.close();
   });
 
-  it('warns when a verified GitHub token only has package-read scope', async () => {
+  it('points an older pasted key that only reads packages to the sign-in', async () => {
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
       login: 'davejohnson',
@@ -1181,8 +1297,8 @@ describe('hv_connections', () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.status).toBe('verified');
-    expect(result.warnings).toContainEqual(expect.stringContaining('missing classic PAT scope(s): repo, workflow'));
-    expect(result.warnings).toContainEqual(expect.stringContaining('read:packages-only token is only enough for GHCR image pulls'));
+    expect(result.warnings).toContainEqual(expect.stringContaining('cannot set up deploys (it lacks repo, workflow)'));
+    expect(result.warnings).toContainEqual(expect.stringContaining('Sign in instead with hv_connections provider="github" action="connect".'));
     await t.close();
   });
 
@@ -1459,6 +1575,14 @@ describe('hv_connections', () => {
             sensitive: false,
             inputKind: 'text',
             description: 'Existing independently trusted SSH host file; no host key is accepted automatically.',
+          },
+          {
+            name: 'sshProjectId',
+            label: 'Ssh Project ID',
+            required: false,
+            sensitive: false,
+            inputKind: 'text',
+            description: 'Native Railway project ID allowed to use this SSH identity.',
           },
         ],
         requiredPermissions: expect.arrayContaining([

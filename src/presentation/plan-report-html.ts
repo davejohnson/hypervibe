@@ -1,19 +1,33 @@
+import { CI_ROLLBACK_NOTE } from '../domain/plan/plan-notes.js';
+import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
-import { transferAccessCheckScope, transferFileAccessCheckScope, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { planIdMeta, transferAccessCheckScope, transferFileAccessCheckScope, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
 import { actionTitle, buildReportMap, humanize, isNamedResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
 import { planReportBrowser } from './plan-report-browser.js';
 import { cloudFacts } from './plan-report-links.js';
 import { groupPlanNotices } from './plan-report-notices.js';
+import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
+import { planCloudMark } from './plan-cloud-marks.js';
+import { needsAttention, plainNotice } from './plan-plain-words.js';
+import { timeTag } from './local-time.js';
+import { describePlanAction, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
-type ReviewActionType = PlanActionType | 'grant' | 'revoke';
+type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
+/** The verb on each action. */
 const types: Record<ReviewActionType, string> = {
-  create: 'Create', update: 'Update', replace: 'Replace', destroy: 'Destroy', noop: 'No change',
-  grant: 'Grant access', revoke: 'Revoke access',
+  create: 'Add', update: 'Change', replace: 'Replace', destroy: 'Delete', noop: 'No change',
+  grant: 'Grant access', revoke: 'Remove access', disconnect: 'Disconnect',
+};
+/** The same types as a count: "3 new", "1 deleted". */
+const tallies: Record<ReviewActionType, string> = {
+  create: 'to add', update: 'to update', replace: 'to replace', destroy: 'to remove', noop: 'unchanged',
+  grant: 'permission to grant', revoke: 'permission to remove', disconnect: 'to disconnect',
 };
 
 function reviewType(action: PlanReportAction): ReviewActionType {
+  if (isQueueDisconnect(action)) return 'disconnect';
   if (isSecretReadPermission(action)) {
     if (action.type === 'create') return 'grant';
     if (action.type === 'destroy') return 'revoke';
@@ -42,9 +56,11 @@ function fact(label: string, value?: string) {
   return value ? `<div><dt>${label}</dt><dd>${value}</dd></div>` : '';
 }
 function notice(label: string, messages: string[], className: string, detail?: { index: number; label: string }) {
-  const heading = className === 'info' ? label : `${label} (${messages.length})`;
   const link = detail ? ` <a href="#action-${detail.index}">${escape(detail.label)}</a>` : '';
-  return messages.length ? `<div class="notice ${className}"><h3>${heading}</h3><ul>${messages.map(message => `<li>${escape(message)}</li>`).join('')}</ul>${link}</div>` : '';
+  return messages.length ? `<div class="notice ${className}"><h3>${label}</h3><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul>${link}</div>` : '';
+}
+function folded(label: string, messages: string[]) {
+  return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul></details>` : '';
 }
 function node(group: MapGroup, accessCheck: boolean) {
   const provider = providerName(group.provider);
@@ -52,10 +68,10 @@ function node(group: MapGroup, accessCheck: boolean) {
   const named = isNamedResource(first);
   const title = named || (accessCheck && group.actions.length === 1) ? first.name : group.title;
   const subtitle = [provider, named ? humanize(first.kind) : '', quantity(group.actions.length, 'action')].filter(Boolean).join(' · ');
-  const changes = Object.entries(types).flatMap(([type, label]) => {
+  const changes = Object.keys(types).flatMap((type) => {
     const count = group.actions.filter(action => reviewType(action) === type).length;
     if (!count) return [];
-    const summary = type === 'grant' ? quantity(count, 'new permission') : type === 'revoke' ? quantity(count, 'permission removal') : `${count} ${label.toLowerCase()}`;
+    const summary = type === 'grant' ? quantity(count, 'new permission') : type === 'revoke' ? quantity(count, 'permission removal') : `${count} ${tallies[type as ReviewActionType].toLowerCase()}`;
     return [`<span class="status" data-type="${type}">${summary}</span>`];
   }).join(' · ');
   return `<a class="map-node" href="#group-${group.index}" data-group="${group.index}">
@@ -77,91 +93,390 @@ function mapSection(map: ReturnType<typeof buildReportMap>, accessCheck: boolean
     <svg class="map-wires" aria-hidden="true"><defs><marker id="arrow" markerWidth="5" markerHeight="5" refX="5" refY="2.5" orient="auto"><path d="M0 0L5 2.5L0 5" fill="#728b97"/></marker></defs>
     ${map.edges.map(edge => `<path class="map-wire" marker-end="url(#arrow)" data-from="${edge.from}" data-to="${edge.to}"/>`).join('')}</svg>
     <div class="map-grid">${zones}</div></div>
-    <p class="map-note">${map.edges.length ? 'Arrows point from a prerequisite to a group that depends on it.' : 'The plan records no dependencies between these groups.'}</p></div></section>`;
+    ${map.edges.length ? '<p class="map-note">Arrows point from a prerequisite to a group that depends on it.</p>' : ''}</div></section>`;
 }
 
-const codeList = (values: string[]) => values.length ? `<ul>${values.map(value => `<li><code>${escape(value)}</code></li>`).join('')}</ul>` : '';
+const listed = (parts: string[]) => parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, accessCheck: boolean) {
+/** Already as it should be, and nothing for the reader to decide. */
+const leftAlone = (action: PlanReportAction) => action.type === 'noop' && !action.requiresConfirm;
+
+export function onlyPullRequestFiles(actions: PlanReportAction[]) {
+  const pending = actions.filter(action => !leftAlone(action));
+  return pending.length === 1 ? pending[0]!.repositoryFiles : undefined;
+}
+
+export const proposedActions = (report: PlanReport) => report.actions.filter(action => !leftAlone(action));
+
+function headline(report: PlanReport, pending: PlanReportAction[], lightTone: boolean): string {
+  const files = onlyPullRequestFiles(report.actions);
+  if (files?.length) {
+    const noun = files.every(file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file.path)) ? 'workflow file' : 'repository file';
+    return `One pull request covers ${quantity(files.length, noun)}.`;
+  }
+  if (!report.actions.length) return 'This plan lists no actions.';
+  if (!pending.length) {
+    if (report.actions.some(action => !action.verified)) return 'No changes proposed. Some current settings are unconfirmed.';
+    return lightTone ? 'No changes proposed. The to-do list can take a nap.' : 'No changes proposed.';
+  }
+  const removals = (['destroy', 'replace', 'revoke'] as const).flatMap(type => {
+    const count = pending.filter(action => reviewType(action) === type).length;
+    return count ? [quantity(count, {destroy: 'removal', replace: 'replacement', revoke: 'permission removal'}[type])] : [];
+  });
+  return quantity(pending.length, 'proposed action') + (removals.length ? ', including ' + listed(removals) : '') + '.';
+}
+
+function attentionBadges(actions: PlanReportAction[], oneListedAction: boolean): string {
+  const steps = (count: number) => count === 1 ? '1 step' : `${count} steps`;
+  return ([
+    [actions.filter(action => action.requiresConfirm).length, 'confirm', () => 'flagged for confirmation', (n: number) => `${steps(n)} ${n === 1 ? 'requires' : 'require'} explicit confirmation.`],
+    [actions.filter(action => action.billable).length, 'cost', () => 'may incur charges', (n: number) => `${steps(n)} may incur provider charges.`],
+    [actions.filter(action => action.dataBearing).length, 'data', (n: number) => n === 1 ? 'holds data' : 'hold data', (n: number) => `${steps(n)} ${n === 1 ? 'touches' : 'touch'} something that stores your data.`],
+  ] as Array<[number, string, (n: number) => string, (n: number) => string]>).filter(([count, kind]) => count && (!oneListedAction || kind === 'data'))
+    .map(([count, kind, label, tip]) => `<span class="badge" data-badge="${kind}" title="${escape(tip(count))}" aria-label="${escape(tip(count))}">${count} ${label(count)}</span>`).join('');
+}
+
+export function lightToneFor(report: PlanReport): boolean {
+  return !report.blocked.length && !report.warnings.length && !report.setupPurpose && !report.approval
+    && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
+    && routinePlanActions(report.actions);
+}
+
+function reviewPriority(action: PlanReportAction): number {
+  if (action.type === 'destroy' || action.type === 'replace') return 0;
+  if (isSecretReadPermission(action) || action.fieldChanges?.some(change => /^Change (?:service )?access from /.test(change))) return 1;
+  if (action.dataBearing || action.billable || action.requiresConfirm || !action.verified) return 1;
+  return 2;
+}
+
+const kinds: Record<string, string> = {
+  service: 'app services', secret: 'secrets', database: 'databases', storage: 'file storage buckets', domain: 'domains',
+  payment: 'payment settings', email: 'email settings', ci: 'deploy steps', project: 'project settings', repo: 'repository settings',
+  ios: 'App Store settings', maintenance: 'maintenance steps', messaging: 'messaging settings',
+};
+const manyOf = (kind: string) => Object.hasOwn(kinds, kind) ? kinds[kind]! : humanize(kind).toLowerCase() + ' changes';
+function targetProvider(report: PlanReport): string | undefined {
+  const provider = report.hostingProvider ?? report.cloudTarget?.provider;
+  return provider === 'cloudrun' ? 'gcp' : provider;
+}
+/** Beside the approve button an action is told in brief. Its cost has its own place, and a sentence saying there is no more to say stays in its details. */
+export const inBrief = (effect: string | undefined, cost = false) => (effect ?? '')
+  .replace(cost ? /$^/ : /\s?This can incur charges\./, '')
+  .replace(/\s?(?:The plan gives no further detail about this update|Other settings also change|This plan does not describe (?:them|the changed settings) individually|The detailed action lists the individual cloud resources)\./g, '').trim();
+
+/** The decision and the export share the same preview. The complete list stays in plan order. */
+export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeof describePlanAction>): string {
+  const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
+  const pending = proposedActions(report);
+  const oneListedAction = !accessCheck && pending.length === 1 && !pending[0]!.repositoryFiles?.length;
+  const badges = attentionBadges(accessCheck ? report.actions : pending, oneListedAction);
+  const flags = badges ? `<span class="badges">${badges}</span>` : '';
+  if (accessCheck) {
+    return flags ? `<p class="headline">${flags}</p>` : '';
+  }
+  if (single) {
+    const effect = inBrief(single.effect, true);
+    return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planText(report, effect)}</p>` : '') + flags;
+  }
+  const lightTone = lightToneFor(report);
+  const others = pending.filter(action => !action.repositoryFiles?.length);
+  // What changes is the list itself: every change, the riskiest first. Only a plan too long to list whole is summed up.
+  const sorted = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b));
+  // Several routine changes of one kind read as one line that names them. A removal or replacement always stands alone.
+  const alike = new Map<string, PlanReportAction[]>();
+  for (const action of sorted) {
+    if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified) continue;
+    // Only changes that would be told in the same words are told together.
+    const told = describePlanAction(action, lightTone, report);
+    const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
+    alike.set(key, [...(alike.get(key) ?? []), action]);
+  }
+  const lines: string[] = [];
+  const told = new Set<PlanReportAction>();
+  for (const action of sorted) {
+    if (told.has(action)) continue;
+    const labels = [action.provider !== targetProvider(report) && providerName(action.provider), action.billable && 'may incur charges'].filter(Boolean);
+    const where = labels.length ? ` <span class="muted">· ${escape(labels.join(' · '))}</span>` : '';
+    const group = [...alike.values()].find(members => members.length >= 3 && members.includes(action));
+    if (group) {
+      group.forEach(member => told.add(member));
+      const shared = inBrief(describePlanAction(action, lightTone, report).effect);
+      const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
+      const many = group.length + ' ' + manyOf(action.kind);
+      // The line says what the actions' own titles say, so the list and the details agree.
+      const title = describePlanAction(action, lightTone, report).title;
+      const label = /^Bring .* under Hypervibe management$/.test(title) ? `Bring ${many} under Hypervibe management`
+        : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
+      lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a>${where}<p>${escape(names)}${shared ? '. ' + planText(report, shared) : ''}</p></li>`);
+      continue;
+    }
+    told.add(action);
+    const { title, effect } = describePlanAction(action, lightTone, report);
+    const rest = inBrief(effect);
+    lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a>${where}${rest ? `<p>${planText(report, rest)}</p>` : ''}</li>`);
+  }
+  // Keep each removal or replacement visible beside approval even on a long plan.
+  const limit = Math.max(3, sorted.filter(action => action.type === 'destroy' || action.type === 'replace').length);
+  const whole = lines.length > 0 && lines.length <= limit;
+  const items = lines.slice(0, limit).join('');
+  const more = whole ? '' : lines.length ? `<a href="#review">See all ${pending.length} changes ↓</a>` : '';
+  const counted = headline(report, pending, lightTone);
+  const sentence = whole && /^\d+ proposed actions?[.,]/.test(counted) ? '' : `<span>${escape(counted)}</span>`;
+  // The data badge stays on any plan. The others repeat what each listed line already says.
+  const kept = whole ? attentionBadges(pending, true) : '';
+  const summed = whole ? (kept ? `<span class="badges">${kept}</span>` : '') : flags;
+  const label = items && pending.length > 1 ? '<h2 class="eyebrow">Planned changes</h2>' : '';
+  return `<div class="plan-overview">${label}${sentence || summed ? `<p class="headline">${sentence}${summed}</p>` : ''}${items ? `<ul>${items}</ul>` : ''}${more}</div>`;
+}
+
+function repositoryFileLabel(path: string): string {
+  const managed = /^\.github\/workflows\/hypervibe-([a-z0-9-]+)\.ya?ml$/.exec(path);
+  if (!managed) return path;
+  const name = managed[1]!.replace(/^fix-/, '').split('-').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+  return managed[1]!.startsWith('fix-') ? name + ' repair' : name;
+}
+
+type RepositoryFile = NonNullable<PlanReportAction['repositoryFiles']>[number];
+
+// Only paths belonging to a single reviewed GitHub repository get a destination.
+function fileMention(report: PlanReport, path: string, label = path): string {
+  const owners = report.actions.filter(action => action.repositoryFiles?.some(file => file.path === path));
+  const owner = owners.length === 1 ? owners[0] : undefined;
+  const file = owner?.repositoryFiles?.find(entry => entry.path === path);
+  return owner && file ? repositoryFileLink(owner, file, label) : escape(label);
+}
+
+function planText(report: PlanReport, value: string): string {
+  if (!report.actions.some(action => action.repositoryFiles?.length)) return escape(value);
+  return value.split(/([\w./-]*[\w/-])/g).map((part, index) => index % 2 && !part.startsWith('/')
+    && (/[./]/.test(part) || part === 'Dockerfile' || part === 'Makefile') ? fileMention(report, part) : escape(part)).join('');
+}
+
+function repositoryFileLink(action: PlanReportAction, file: RepositoryFile, label = file.path): string {
+  const repo = action.name;
+  const text = escape(label);
+  if (action.kind !== 'repo' || action.provider !== 'github' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo)
+    || ['.', '..'].includes(repo.split('/')[1]!) || !isReportRepositoryPath(file.path)) return text;
+  if (file.comments.includes('Create the declared file') || file.comments.includes('Read the file before changing it')
+    || file.comments.includes('No change')) return text;
+  return `<a href="https://github.com/${escape(repo)}/blob/HEAD/${escape(file.path)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+}
+
+export function repositoryPullRequestReview(report: PlanReport, repositoryInTitle = false): string {
+  return report.actions.flatMap(action => {
+    const files = action.repositoryFiles;
+    if (!files?.length) return [];
+    const edits = files.map(file => {
+      const comment = file.comments.map(note => note === 'Create the declared file' ? 'New file in the proposed pull request.' : note).join(' ');
+      return `<li><strong>${repositoryFileLink(action, file)}</strong><span>${escape(comment || 'Review the changes in the pull request.')}</span></li>`;
+    }).join('');
+    const keys = new Set(report.actions.filter(other => other.kind === 'secret' && other.provider === 'github'
+      && other.type !== 'noop' && other.dependsOn.includes(action.id)).map(other => other.name));
+    const consequence = keys.size
+      ? `The pull request must merge before Hypervibe can change ${listed([...keys].map(key => `<code>${escape(key)}</code>`))} in GitHub Actions.`
+      : report.scope === 'repository'
+        ? 'If GitHub Actions secrets also need updating, those updates wait for this pull request to merge.'
+        : '';
+    const comments = files.flatMap(file => file.comments);
+    const sections = comments.flatMap(comment => /^(?:Also changes|Changes) (.+)$/.exec(comment)?.[1]?.split(', ') ?? []);
+    const sectionEffects: Record<string, string> = {
+      permissions: 'change what the workflows can access',
+      'job permissions': 'change what the workflows can access',
+      'secret references': 'change which secrets are shared with other workflows',
+      'event triggers': 'change when workflows run',
+      'job steps': 'change the steps that run in GitHub Actions',
+    };
+    const outcomes = [
+      ...new Set(Object.entries(sectionEffects).filter(([section]) => sections.includes(section)).map(([, effect]) => effect)),
+      comments.some(comment => comment.startsWith('Pin ') && comment.includes(' to revision ')) && 'pin workflow dependencies to specific versions',
+      comments.some(comment => comment.startsWith('Update the Hypervibe helper for ')) && 'update the Hypervibe tools used by workflows',
+      sections.some(section => !Object.hasOwn(sectionEffects, section) && section !== 'YAML comments or formatting') && 'change other workflow settings',
+    ].filter((outcome): outcome is string => Boolean(outcome));
+    const removed = files.filter(file => file.comments.includes('Remove the retired file')).length;
+    const added = files.filter(file => file.comments.includes('Create the declared file')).length;
+    if (removed) outcomes.unshift(`remove ${quantity(removed, 'file')}`);
+    if (added) outcomes.push(`add ${quantity(added, 'file')}`);
+    const effect = outcomes.length ? listed(outcomes.slice(0, 3)) : 'update ' + quantity(files.length, 'repository file');
+    const formattingOnly = files.every(file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file.path)
+      && file.comments.length === 1 && file.comments[0] === 'Only YAML comments or formatting change');
+    const summary = formattingOnly
+      ? 'Only comments or formatting will change. ' + (files.length === 1 ? 'The workflow will run exactly as it does' : 'The workflows will run exactly as they do') + ' today.'
+      : `The pull request will ${effect}. ${outcomes.length > 3 ? 'The file details list additional changes. ' : ''}The files change when you merge it.`;
+    return [`<section class="repository-review" aria-label="Proposed repository changes">${repositoryInTitle ? '' : `<h2>Proposed pull request in ${escape(action.name)}</h2>`}
+<p>${escape(summary)}</p>
+${keys.size ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the proposed automation can incur charges.</p>' : ''}
+<details><summary>Review ${quantity(files.length, 'file')}</summary><ul>${edits}</ul>${!keys.size && consequence ? `<p>${consequence}</p>` : ''}</details></section>`];
+  }).join('');
+}
+
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, report: PlanReport) {
   const type = reviewType(action);
-  const title = actionTitle(action);
-  const name = title !== action.name ? fact('Resource name', escape(action.name)) : '';
+  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, report);
+  const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
   const flags = [
-    action.billable && 'May incur charges', action.dataBearing && 'Contains data', action.requiresConfirm && 'Confirmation required',
+    action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
   ].filter(Boolean);
-  const dependencies = action.dependsOn.map(id => {
+  // A prerequisite is named the way its own row is. One the plan does not list has no name to show.
+  const dependencies = action.dependsOn.flatMap(id => {
     const target = indexes.get(id);
-    const code = `<code>${escape(id)}</code>`;
-    return `<li>${typeof target === 'number' ? `<a href="#action-${target}">${code}</a>` : code}</li>`;
+    return typeof target === 'number' ? [`<li><a href="#action-${target}">${escape(titles[target]!)}</a></li>`] : [];
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
-  return `<li id="action-${index}" class="action-row" data-type="${escape(type)}" data-group="${group.index}">${anchor}
-    <details><summary><span class="status">${types[type]}</span>
-    <span class="action-main"><span class="action-name">${escape(title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span></span></summary>
+  return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
+    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
+    ${copy.effect ? `<span class="action-effect">${planText(report, copy.effect)}</span>` : ''}</span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
-    ${action.reason ? `<p>${escape(action.reason)}</p>` : ''}<dl>
-    ${fact('Action ID', `<code>${escape(action.id)}</code>`)}${name}
-    ${accessCheck ? '' : fact('Plan evidence', action.verified ? 'Verified at planning time' : 'Unverified at planning time')}
-    ${fact('Changed fields', codeList(action.fields))}${fact('Resource addresses', codeList(action.addresses))}
-    ${fact('Depends on', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : 'No recorded prerequisites')}</dl></div></details></li>`;
+    ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${planText(report, action.reason)}</p>` : ''}<dl>
+    ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
+    ${name}
+    ${accessCheck ? '' : fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
+    ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}</dl></div></details></li>`;
 }
 
-export function renderPlanReportHtml(report: PlanReport, options: { localReview?: boolean } = {}): string {
-  const fileOnly = report.scope === transferFileAccessCheckScope;
-  const accessCheck = fileOnly || report.scope === transferAccessCheckScope;
-  const title = fileOnly ? 'Export file access check' : accessCheck ? 'Transfer access check' : 'Infrastructure plan';
-  const map = buildReportMap(report.actions);
+export function renderPlanActions(report: PlanReport): string {
+  const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
+  // The action list omits resources that already match.
+  // One that still needs the reader's OK stays. An access check is a list of checks, not changes, so it shows every one.
+  const actions = accessCheck ? report.actions : report.actions.filter(action => !leftAlone(action));
+  const map = buildReportMap(actions);
   const indexes = new Map<string, number | null>();
-  report.actions.forEach((action, i) => indexes.set(action.id, indexes.has(action.id) ? null : i));
-  const visibleTypes = Object.entries(types).filter(([type]) =>
-    (type !== 'grant' && type !== 'revoke') || report.actions.some(action => reviewType(action) === type));
-  const stats = visibleTypes.map(([type, label]) => {
-    const count = report.actions.filter(action => reviewType(action) === type).length;
-    return `<div class="stat${count ? ' has-actions' : ''}" data-type="${type}"><strong>${count}</strong><span>${label}</span></div>`;
-  }).join('');
-  const rows = report.actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, accessCheck)).join('');
-  const { warnings, costs, next, detail } = groupPlanNotices(report);
-  const notices = notice('Blockers', report.blocked, 'blocked') + notice('Warnings', warnings, 'warning')
+  actions.forEach((action, i) => indexes.set(action.id, indexes.has(action.id) ? null : i));
+  const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
+  const titles = actions.map(actionTitle);
+  const lightTone = !accessCheck && lightToneFor(report);
+  // Short plans can be scanned without search controls.
+  const brief = !accessCheck && actions.length <= 3;
+  const rows = actions.map((action, index) =>
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report)).join('');
+  return `${mapSection(map, accessCheck)}
+<section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2>${brief ? '' : `<span class="muted">${quantity(actions.length, 'action')}</span>`}</div>
+${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
+${brief ? '' : `<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
+<label>Action type<select id="action-type"><option value="">All types</option>${visibleTypes.map(([type, label]) => `<option value="${type}">${label}</option>`).join('')}</select></label>
+<button class="button" id="reset" type="button">Clear filters</button></div>
+<p class="result-count" role="status" aria-live="polite" id="result-count"></p>
+<p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p>`}<ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
+</section>`;
+}
+
+/** Recommendations match a complete planner message. Keep unfamiliar qualifications visible. */
+function decisionWarnings(report: PlanReport, warnings: string[]): string {
+  if (!warnings.length) return '';
+  const lines = warnings.map(warning => {
+    const fileWarning = /^Publication requires ownership of (\S+)\. Review the existing file before adopting it into the managed repository manifest\.$/.exec(warning)
+      ?? /^Cannot verify the current contents of (\S+)\. Restore read access and run hv_plan again\.$/.exec(warning);
+    if (fileWarning) {
+      const path = fileWarning[1]!;
+      const link = fileMention(report, path, repositoryFileLabel(path));
+      return warning.startsWith('Publication')
+        ? `Hypervibe doesn’t manage ${link} yet, so it can’t open this pull request. The existing file stays in place.`
+        : `Hypervibe couldn’t read ${link} to compare it with the proposed version. The changes to this file are unverified.`;
+    }
+    if (warning === 'Observation was partial; some diffs may be incomplete.') {
+      return 'Some changes may be missing because Hypervibe could only check part of this environment. Wait for a complete preview before approving.';
+    }
+    if (warning === 'This environment declares no services; any previously created services will be deleted.') {
+      return 'This plan removes any services still running in this environment. Websites served here will go offline and background jobs running here will stop.';
+    }
+    if (warning === 'The database runtime URL reference could not be independently verified. No binding repair is authorized.') {
+      return 'Hypervibe couldn’t verify which database the running app uses. This plan leaves that connection in place.';
+    }
+    if (warning === CI_ROLLBACK_NOTE) {
+      const restarting = report.actions.some(action => action.id.endsWith(':rollback') && action.reason?.startsWith('Redeploy the verified '));
+      const release = restarting ? 'This restarts the current release.' : 'The earlier app version must work with the current database layout.';
+      return release + ' Hypervibe does not undo database migrations or manual cloud changes. The app may run migrations when it deploys or starts.';
+    }
+    const shared = /^Using ([A-Za-z0-9_, ]+) from the shared \.env(?:, because [^\r\n]+ has no value for (?:it|them))?\. Check (?:this is|these are|it is) right for "([^"\r\n]+)"\.$/.exec(warning);
+    if (shared) return escape(`“${shared[2]}” will use the shared setting for ${shared[1]}. To use a separate value in this environment, change that setting before approving.`);
+    return planText(report, plainNotice(warning));
+  });
+  return `<div class="notice warning"><h3>Check before you approve</h3><ul>${[...new Set(lines)].map(line => `<li>${line}</li>`).join('')}</ul></div>`;
+}
+
+export function renderPlanNotices(report: PlanReport) {
+  const grouped = groupPlanNotices(report);
+  const { costs, detail, background } = grouped;
+  const next = [...grouped.next];
+  const notes: string[] = [];
+  const warnings = grouped.warnings.filter(warning => {
+    if (warning === 'Run hv_plan again after this step to continue the database attachment or removal.') {
+      notes.push('Any further database changes need a separate plan.');
+      return false;
+    }
+    if (warning === 'This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.') {
+      next.push('The running app picks up the new secrets on its next deployment. Redeploying the current version also activates them.');
+      return false;
+    }
+    return true;
+  });
+  // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
+  notes.push(...warnings.filter(warning => !needsAttention(warning)));
+  const notices = notice('Blockers', report.blocked, 'blocked') + decisionWarnings(report, warnings.filter(needsAttention))
+    + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
-    + notice('Database cost and protection', costs, 'info') + notice('What happens next', next, 'info', detail);
+    + notice('Database cost and protection', costs, 'info');
+  const reference = folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', notes);
+  const section = (content: string) => content ? `<section class="notices" aria-label="Plan notices">${content}</section>` : '';
+  // The button follows what the reader must weigh. What comes after approval, and the folded notes, follow the button,
+  // unless a line about what comes next names a cost: that is part of the decision.
+  const costly = next.some(line => /\b(?:charg|cost|bill)/i.test(line));
+  const changes = report.actions.filter(action => action.type !== 'noop');
+  const checkSending = !report.blocked.length && changes.length <= 2 && changes.some(changesSendGridSendingKey);
+  const followUp = costly ? [] : [...next];
+  if (checkSending) followUp.push('Once the app is using the new key, send a test email from the app to your own inbox and check that it arrives.');
+  return {
+    decision: section(notices + (costly ? notice('What happens next', next, 'info', detail) : '')),
+    followUp: section(notice('What happens next', followUp, 'info', costly ? undefined : detail) + reference),
+  };
+}
+
+export function renderPlanTarget(report: PlanReport): string {
+  const hostname = reportSiteHostname(report.siteHostname);
+  const host = targetProvider(report);
+  const renameId = report.setupPurpose === 'google-project-rename' && report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
+  const label = host === 'aws' ? '<span class="sr-only">AWS</span>' : host && escape(providerName(host));
+  return `<dl class="context plan-target" aria-label="Plan target">${[
+    fact('Project', escape(report.project)),
+    fact('Environment', report.environment ? escape(report.environment) : undefined),
+    fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
+    fact('Cloud', host ? `<span class="target-cloud">${planCloudMark(host)}${label}</span>` : undefined),
+    fact('Google project ID', renameId ? escape(renameId) : undefined),
+  ].join('')}</dl>`;
+}
+
+export function renderPlanFacts(report: PlanReport, localReview = false): string {
+  // One small line says where the plan acts, each place a link to its own console. On the local review page the heading
+  // above already names the plan and when it was saved, so neither is repeated here; a saved report file has no such
+  // heading and keeps both, in this same line.
+  const where = [
+    localReview ? '' : escape(humanize(report.scope)),
+    ...cloudFacts(report).map(({ label, value, href }) => typeof value === 'string' ? `${escape(label)} ${href
+      ? `<a href="${escape(href)}" ${localReview ? 'target="_blank" rel="noopener noreferrer"' : 'rel="noreferrer"'} aria-label="${escape(label + ' ' + value)}">${escape(value)}</a>`
+      : escape(value)}` : ''),
+    localReview ? '' : `Created ${timeTag(report.createdAt)}`,
+  ].filter(Boolean).map(item => `<span>${item}</span>`).join('');
+  // What a file copy moves between, and how a whole plan is approved, are part of what is being agreed to and stay as they were.
   const metadata = [
-    fact('Scope', escape(humanize(report.scope))),
-    ...cloudFacts(report).map(({ label, value, href }) => typeof value === 'string' ? fact(label, href
-      ? `<a href="${escape(href)}" ${options.localReview ? 'target="_blank" rel="noopener noreferrer"' : 'rel="noreferrer"'} aria-label="${escape(label + ' ' + value)}">${escape(value)}</a>`
-      : escape(value)) : ''),
     ...(report.bucketCopy ? [
       fact('Railway source bucket', escape(report.bucketCopy.sourceBucket)),
       fact('Google Cloud destination bucket', `<a href="https://console.cloud.google.com/storage/browser/${encodeURIComponent(report.bucketCopy.targetBucket)}" target="_blank" rel="noopener noreferrer">${escape(report.bucketCopy.targetBucket)}</a>`),
       fact('Copy job account', escape(report.bucketCopy.copyAccount)),
     ] : []),
-    fact('Plan ID', escape(report.planId)), fact('Created', report.createdAt && escape(report.createdAt)),
-    fact('Approval', !options.localReview && report.approval === 'whole-plan' ? 'Approve the whole plan in the chat or terminal where you requested it.' : undefined),
+    fact('Approval', !localReview && report.approval === 'whole-plan' ? 'Approve the whole plan in the chat or terminal where you requested it.' : undefined),
   ].join('');
-  const flaggedCounts = [
-    [report.actions.filter(action => action.requiresConfirm).length, 'Confirmation required'],
-    [report.actions.filter(action => action.billable).length, 'May incur charges'],
-    [report.actions.filter(action => action.dataBearing).length, 'Handle persistent data'],
-  ].filter(([count]) => count).map(([count, label]) => `<span>${label} <b>${count}</b></span>`).join('');
+  return `${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}`;
+}
+
+export function renderPlanReportHtml(report: PlanReport, options: { localReview?: boolean } = {}): string {
+  const title = report.scope === transferFileAccessCheckScope ? 'Export file access check'
+    : report.scope === transferAccessCheckScope ? 'Transfer access check' : 'Infrastructure plan';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${planReportPolicy}">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(report.project)} · ${title} · Hypervibe</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">${planIdMeta(report.planId)}<title>${escape(report.project)} · ${title} · Hypervibe</title>
 <style>${planReportStyle}</style></head><body>
 <a class="skip" href="#review">Skip to plan actions</a>
 ${options.localReview ? '' : `<header class="mast"><div class="mast-inner"><div class="brand">
-<svg class="brand-mark" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m3 18 5-12m1 12 5-12m1 12 5-12"/></svg>
-Hypervibe <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
-<main><div class="title-row"><h1>${escape(report.project)}</h1>${report.environment ? `<span class="environment">Environment · ${escape(report.environment)}</span>` : ''}</div>
-<dl class="meta">${metadata}</dl><div class="counts" aria-label="Action counts">${stats}</div>
-${flaggedCounts ? `<div class="review-flags" aria-label="Actions to review">${flaggedCounts}</div>` : ''}
-${notices ? `<section class="notices" aria-label="Plan notices">${notices}</section>` : ''}
-${mapSection(map, accessCheck)}
-<section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2><span class="muted">${quantity(report.actions.length, 'action')}</span></div>
-${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
-<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Name, field or action ID"></label>
-<label>Action type<select id="action-type"><option value="">All types</option>${visibleTypes.map(([type, label]) => `<option value="${type}">${label}</option>`).join('')}</select></label>
-<button class="button" id="reset" type="button">Clear filters</button></div>
-<p class="result-count" role="status" aria-live="polite" id="result-count"></p>
-<p id="empty-filter" class="empty-filter" hidden>No actions match these filters.</p><ol class="action-list">${rows}</ol>` : '<p>No actions are recorded in this plan.</p>'}
-</section></main><script>${planReportBrowser}</script></body></html>\n`;
+${wordmark} <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
+<main><h1>${title}</h1>${renderPlanTarget(report)}
+${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${Object.values(renderPlanNotices(report)).join('')}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
 }

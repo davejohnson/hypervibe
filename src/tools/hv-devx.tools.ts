@@ -42,10 +42,11 @@ function redactRunPlan(plan: unknown): unknown {
 export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_runs',
-    'Inspect run history. action="list" (default) shows recent deployment/apply runs. action="get" returns the plan and receipts for one run. action="report" writes a local HTML review of an exact saved plan and returns its reviewUrl when the local server is available, plus its export path. action="audit" lists recent audit events.',
+    'Inspect run history. action="list" (default) shows recent runs, "get" returns a run and receipts, "report" writes a local plan review with its URL and export path, and "audit" lists audit events. Use "mark-interrupted" only for an older local apply with no process ID after the operator confirms it stopped. It preserves receipts and leaves the cloud outcome unknown.',
     {
-      action: z.enum(['list', 'get', 'audit', 'report']).optional().describe('Operation (default: list)'),
-      runId: z.string().optional().describe('Exact run id for action="get" or saved plan id for action="report".'),
+      action: z.enum(['list', 'get', 'audit', 'report', 'mark-interrupted']).optional().describe('Operation (default: list)'),
+      confirmStopped: z.boolean().optional().describe('For mark-interrupted only. Confirm the original apply ran on this Mac with this local database, and the deployment process and its provider operations stopped.'),
+      runId: z.string().optional().describe('Exact run ID for get or mark-interrupted, or saved plan ID for report.'),
       project: projectField.describe('Filter or constrain runs by project. Required with gcpProjectId for a Google Cloud setup or transfer access report.'),
       env: envField.describe('Filter or constrain ordinary runs by environment name.'),
       gcpProjectId: z.string().min(1).optional().describe('Google Cloud project ID for a saved setup or transfer access plan. Only used with action="report" and project.'),
@@ -54,7 +55,11 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       resourceId: z.string().optional().describe('Audit filter: resource id (used with resourceType)'),
       auditAction: z.string().optional().describe('Audit filter: action name (e.g. deploy.started)'),
     },
-    wrapCommandHandler(async ({ action = 'list', runId, project: projectRef, env, gcpProjectId, limit, resourceType, resourceId, auditAction }) => {
+    wrapCommandHandler(async ({ action = 'list', runId, project: projectRef, env, gcpProjectId, limit, resourceType, resourceId, auditAction, confirmStopped }) => {
+      if (action === 'mark-interrupted' && (!confirmStopped || !runId || !projectRef || !env)) {
+        return commandError('VALIDATION', 'Choose the exact project, environment and run, and confirm the original apply has stopped.');
+      }
+      if (action !== 'mark-interrupted' && confirmStopped !== undefined) return commandError('VALIDATION', 'confirmStopped applies only to mark-interrupted.');
       if (gcpProjectId !== undefined && action !== 'report') {
         throw new HvError('VALIDATION', 'gcpProjectId is only used for a Google Cloud setup or transfer access report.');
       }
@@ -107,7 +112,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
         error: run.error,
       });
 
-      if (action === 'get' || action === 'report') {
+      if (action === 'get' || action === 'report' || action === 'mark-interrupted') {
         const invalid = [
           resourceType !== undefined ? 'resourceType' : undefined,
           resourceId !== undefined ? 'resourceId' : undefined,
@@ -163,11 +168,17 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
           if (!report) return commandError('VALIDATION', `Run ${run.id} is not a saved plan.`);
           return commandSuccess({ planId: run.id, ...report }, { warnings });
         }
+        if (action === 'mark-interrupted') {
+          const closed = ctx.repos.runs.markLegacyApplyInterrupted(run);
+          if (!closed) return commandError('VALIDATION', 'Hypervibe could not confirm that this is an interrupted local apply from before process IDs were recorded. Its history was preserved.');
+          return commandSuccess({ run: describeRun(closed) }, { hint: 'Inspect current infrastructure and make a fresh plan before applying changes.' });
+        }
         return commandSuccess(
           {
             run: { ...describeRun(run), plan: redactRunPlan(run.plan), receipts: run.receipts, createdAt: run.createdAt },
           },
-          { warnings }
+          { warnings, ...(run.type === 'apply' && run.status === 'running' && !('owner' in run.plan)
+            && { hint: 'This older apply has no recorded process ID. If it ran on this Mac, check the original deployment and the cloud operations. Once they have stopped, use mark-interrupted with the exact project, environment and run ID.' }) }
         );
       }
 

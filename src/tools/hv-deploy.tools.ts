@@ -1,7 +1,10 @@
+import { commandEnvironment } from '../application/command-environment.js';
 import { isEngineManaged, releaseEngineServices } from '../application/infrastructure-engine.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
+import { releaseNativeServices } from '../application/native-commit-release.js';
+import { isManualNativeDeploy } from '../domain/services/deploy-source.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { deploymentPrerequisitePhase } from '../domain/plan/plan-stage.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
@@ -20,6 +23,8 @@ import {
   planBlockRecovery,
 } from '../application/apply-plan.js';
 import { projectField, envField, confirmField } from './schemas.js';
+import { rollbackEngineRelease } from '../application/engine-rollback.js';
+import { rollbackStatelessRelease } from '../application/stateless-rollback.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
 import { resolveReviewedBranchDeployTargets } from '../domain/services/managed-ci-targets.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -72,6 +77,7 @@ function ciBranchDeployGuidance(project: Project, envName: string): {
 /** One presentation for restoring a verified release, whether an earlier one or the one already running. */
 function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, project: Project, mode: 'rollback' | 'redeploy') {
   const label = mode === 'redeploy' ? 'Redeploy' : 'Rollback';
+  const note = mode === 'redeploy' ? "The restart uses the verified images from the running release to pick up the environment's saved settings." : CI_ROLLBACK_NOTE;
   if (!result.ok) {
     const code = result.reason === 'unsupported' ? 'UNSUPPORTED'
       : result.reason === 'no_adapter' ? 'MISSING_CONNECTION'
@@ -91,17 +97,18 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
   
   const { ok: _ok, ...payload } = result;
   if (!result.pending) {
-    return commandError('PROVIDER_ERROR', `${label} workflow was not dispatched.`, {
-      details: { ...payload, note: CI_ROLLBACK_NOTE },
+    const reason = mode === 'redeploy' && result.status === 'blocked' ? result.errors?.join(' ') : undefined;
+    return commandError('PROVIDER_ERROR', `${label} workflow was not dispatched.${reason ? ` ${reason}` : ''}`, {
+      details: { ...payload, note },
       hint: `Inspect the plan/apply receipts and start a fresh ${mode === 'redeploy' ? 'hv_deploy redeployCurrent=true' : 'hv_rollback'} only after resolving the blocker.`,
       next: ['hv_runs'],
     });
   }
   return commandSuccess(
-    { ...payload, note: CI_ROLLBACK_NOTE },
+    { ...payload, note },
     {
       hint: `${label} was dispatched but is not yet proven. Inspect the managed workflow with hv_ci_status; after success, verify the public endpoint with hv_health.`,
-      warnings: [CI_ROLLBACK_NOTE],
+      ...(mode === 'rollback' && { warnings: [note] }),
       next: ['hv_ci_status'],
       agentInstruction: {
         action: 'stop_and_report',
@@ -114,13 +121,13 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
 export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_deploy',
-    'Deploy services to an environment (staging, production, etc.). Plan-gated direct/manual deploys build and immediately apply a plan; managed-CI environments must dispatch only through hv_ci_trigger after selecting the reviewed definition with hv_ci_status, never through gh or a direct CI/provider API. To apply saved settings on a managed-CI environment without releasing new commits, pass redeployCurrent=true: it redeploys the exact verified image already running. The planId and applyRunId are returned for the audit trail. Hypervibe-owned application secrets are generated and installed automatically. Externally owned secret slots accept values only through secretRefs={KEY:"env:NAME"|"dotenv:/absolute/path/.env#KEY"|"file:/absolute/path"|"<manager>://..."}; values are resolved locally and encrypted into the plan. Ordinary envVars and env files cannot override managed keys. By default, .env.<env> then repo .env are considered as deploy input in envFile.mode="runtime". Requires a spec (hv_spec). Protected environments require confirm=true.',
+    'Deploy services to an environment (staging, production, etc.). With push deployments disabled on a supported native GitHub connection, hv_deploy releases the configured branch’s current full commit SHA to the existing services using their saved settings. It verifies the resulting deployment IDs. Change runtime settings separately with hv_plan and hv_apply. Plan-gated direct/manual deploys build and immediately apply a plan; managed-CI environments must dispatch only through hv_ci_trigger after selecting the reviewed definition with hv_ci_status, never through gh or a direct CI/provider API. To apply saved settings on a managed-CI environment without releasing new commits, pass redeployCurrent=true: it redeploys the exact verified image already running. The planId and applyRunId are returned for the audit trail. Hypervibe-owned application secrets are generated and installed automatically. Externally owned secret slots accept values only through secretRefs={KEY:"env:NAME"|"dotenv:/absolute/path/.env#KEY"|"file:/absolute/path"|"<manager>://..."}; values are resolved locally and encrypted into the plan. Ordinary envVars and env files cannot override managed keys. By default, .env.<env> then repo .env are considered as deploy input in envFile.mode="runtime". Requires a spec (hv_spec). Protected environments require confirm=true.',
     {
       project: projectField,
       env: envField,
       services: z.array(z.string()).optional().describe('Specific services to deploy (default: all)'),
       envVars: z.record(z.string(), z.string()).optional().describe('Additional one-off environment variables; values are encrypted in the stored plan and win over .env and spec envVars.'),
-      envFile: z.string().optional().describe('Local .env file to consider as deploy input. Defaults to .env.<env>, creating it from repo .env when missing and syncing newly added base keys when present. Selection follows spec envFile policy; values are encrypted in the stored plan and never returned.'),
+      envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Selection follows spec envFile policy; values are encrypted in the stored plan and never returned.'),
       includeEnvFile: z.boolean().optional().describe('Set false to skip the default repo .env deploy input.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Never pass raw secret values.'),
       redeployCurrent: z.boolean().optional().describe('Managed-CI environments only. Redeploy the exact verified image already running, with no new commits, so saved settings take effect. Uses the same verified restore as hv_rollback; returns pending until hv_ci_status confirms.'),
@@ -137,7 +144,8 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           next: ['hv_spec', 'hv_inspect', 'hv_import'],
         });
       }
-      const providerValidation = firstProviderSpecValidationFailure(specResult.spec, env?.trim() || 'staging');
+      const envName = commandEnvironment(specResult.spec, env);
+      const providerValidation = firstProviderSpecValidationFailure(specResult.spec, envName);
       if (providerValidation) {
         return commandError('VALIDATION', providerValidation.message, {
           hint: providerValidation.hint,
@@ -145,7 +153,6 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           next: ['hv_spec', 'hv_plan'],
         });
       }
-      const envName = env?.trim() || 'staging';
       const envSpec = specResult.spec.environments[envName];
       if (!envSpec) {
         return commandError('VALIDATION', `Spec has no environment "${envName}".`, {
@@ -214,6 +221,14 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
             ? { warnings: ['Only committed code was deployed; uncommitted changes in this repository were not included.'] } : {}),
           next: ['hv_health'],
         });
+      }
+
+      if (isManualNativeDeploy(envSpec.deploy)) {
+        if ([envVars, envFile, includeEnvFile, secretRefs].some(value => value !== undefined)) {
+          return commandError('VALIDATION', 'This release uses the existing service settings. Save configuration changes with hv_plan and hv_apply, then run hv_deploy.', { next: ['hv_plan'] });
+        }
+        return releaseNativeServices(ctx, { project, environment, spec: specResult.spec, specRevision: specResult.revision,
+          services, checkout: localRepositoryFor(project, specResult.source) });
       }
 
       const ciDeploy = ciBranchDeployGuidance(project, envName);
@@ -352,27 +367,38 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
 
   commands.register(
     'hv_rollback',
-    'Preview one exact recovery candidate read-only with action=preview, toSha, sourceWorkflowRunId and sourceArtifactId; preview never dispatches or requires confirmation. Original legacy v2 evidence is inspected without upgrading it or enabling unsupported legacy execution. Otherwise rollback a managed-CI environment through one plan-authorized command. Providers with a verified release-evidence implementation restore the previous exact-SHA release (or toSha) and return pending until verified with hv_ci_status; unsupported CI providers and direct-provider deployments fail closed without deploying current source. Database migrations and provider-side manual configuration are never reversed implicitly. Not a restart: the release already running is refused. To apply saved settings without new commits use hv_deploy redeployCurrent=true. Protected environments require confirm=true.',
+    'Restore the complete application release by full Git SHA with toSha on Google Cloud, AWS or Azure. Includes data-backed apps and skips release commands. Use action="preview" to inspect its images and source run. Enrolled manual stateless AWS web services also accept toRunId and check the original workload configuration and readiness. Legacy managed CI dispatches its rollback workflow and returns pending; its preview requires exact sourceWorkflowRunId and sourceArtifactId. Protected environments require confirm=true.',
     {
       project: projectField,
       env: envField,
       action: z.enum(['preview', 'execute']).optional().describe('Default execute. Preview reads exact original evidence and reports blockers without dispatching, including for the currently running SHA.'),
       sourceWorkflowRunId: z.string().regex(/^[1-9][0-9]*$/).optional().describe('Exact successful source workflow run; required only for preview.'),
       sourceArtifactId: z.string().regex(/^[1-9][0-9]*$/).optional().describe('Exact unexpired release artifact from that run; required only for preview.'),
-      toRunId: z.string().uuid().optional().describe('Legacy compatibility selector. Direct-provider runs lack verified immutable release evidence, so this input fails closed; managed CI uses toSha. Mutually exclusive with toSha.'),
-      toSha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe('Specific previously verified exact Git SHA for a managed CI rollback. Mutually exclusive with toRunId.'),
-      services: z.array(z.string()).optional().describe('Legacy direct-provider selector. Managed CI restores the complete verified release and rejects per-service rollback; direct-provider rollback is unsupported.'),
+      toRunId: z.string().uuid().optional().describe('Exact successful manual apply run for an enrolled stateless web deployment. Historical runs without a verified image/target receipt cannot be restored. Managed CI uses toSha.'),
+      toSha: z.string().regex(/^[0-9a-f]{40}$/i).optional().describe('Exact Git SHA of a successful app deployment or managed CI release. Mutually exclusive with toRunId.'),
+      services: z.array(z.string()).optional().describe('Legacy service selector. Both managed CI and verified stateless restoration require the complete release.'),
       confirm: confirmField,
     },
     wrapCommandHandler(async ({ project: projectRef, env, toRunId, toSha, services, confirm, action, sourceWorkflowRunId, sourceArtifactId }) => {
       if (toRunId && toSha) {
         throw new HvError('VALIDATION', 'Pass either toRunId or toSha, not both.', {
-          hint: 'Use toSha for a managed-CI release. toRunId is retained only for compatibility and cannot authorize a direct-provider rollback.',
+          hint: 'Use toSha for an app release or toRunId for an enrolled manual stateless web service.',
         });
       }
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: action === 'preview' });
       const environment = ctx.resolveEnvironmentOrThrow(project, env);
 
+      if (toRunId && !services?.length && !sourceWorkflowRunId && !sourceArtifactId) {
+        if (action !== 'preview') assertConfirmed(project, environment, confirm, 'hv_rollback');
+        const manual = await rollbackStatelessRelease(ctx, project, environment, toRunId, action === 'preview');
+        if (manual) return manual;
+      }
+
+      if (toSha && !services?.length && !sourceWorkflowRunId && !sourceArtifactId) {
+        if (action !== 'preview') assertConfirmed(project, environment, confirm, 'hv_rollback');
+        const restored = await rollbackEngineRelease(ctx, project, environment, toSha, action === 'preview');
+        if (restored) return restored;
+      }
       if (action === 'preview') {
         if (!toSha || toRunId || services?.length || !sourceWorkflowRunId || !sourceArtifactId
             || !Number.isSafeInteger(Number(sourceWorkflowRunId)) || !Number.isSafeInteger(Number(sourceArtifactId))) {

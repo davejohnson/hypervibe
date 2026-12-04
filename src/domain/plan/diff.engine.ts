@@ -2,6 +2,7 @@ import { serviceRuntimeEnv } from '../services/runtime-env-policy.js';
 import type { EnvironmentSpec, ProjectRuntimeSpec, ServiceSpec } from '../spec/spec.schema.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { createHash } from 'crypto';
+import { normalizeGitSourceRepo } from '../../lib/git-remote.js';
 import { migrationReleaseCommandWarning, withMigrationReleaseCommand } from '../spec/spec-bootstrap.js';
 import type { ObservedState, ObservedService } from '../ports/observe.port.js';
 import { hashEnvValue } from '../ports/observe.port.js';
@@ -12,6 +13,7 @@ import {
   DOMAIN_ADOPT_OPERATION,
   DOMAIN_DETACH_OPERATION,
   DOMAIN_RETARGET_OPERATION,
+  completeHostingDomainInventory,
   desiredDomainServiceName,
   domainRetargetBindingSchema,
   observedDomainService,
@@ -1496,8 +1498,8 @@ export function diffEnvironment(input: {
       const serviceSpec = spec.services[serviceAction.resource.name];
       if (!serviceSpec || Object.keys(serviceSpec.databaseEnvAliases ?? {}).length > 0) continue;
       warnings.push(
-        `New service "${serviceAction.resource.name}" will receive the managed database contract through ${canonicalKey}. `
-        + `Hypervibe can verify variable attachment but cannot prove application code consumes it; declare service.databaseEnvAliases for legacy runtime names.`
+        `The new service "${serviceAction.resource.name}" gets its database address as ${canonicalKey}. `
+        + `If the app reads a different name, add it to databaseEnvAliases for this service.`
       );
     }
   }
@@ -1534,7 +1536,8 @@ export function diffEnvironment(input: {
       && oldService && (attachedServices.length === 0 || (attachedServices.length === 1
         && attachedService === oldService && domainStatus?.providerDomainId === oldBinding.data.providerDomainId)));
     const boundServiceDomainAdoption = Boolean(
-      exactTargetAttachment && !domainBindingPresent
+      exactTargetAttachment && !domainBindingPresent && local.bindings?.provider === provider
+      && completeHostingDomainInventory(observed, { provider, projectId: target.projectId, environmentId: target.environmentId })
       && (!boundDomainDns?.name || boundDomainDns.name === spec.domain)
       && domainStatus?.providerDomainId && domainStatus.providerVerified === true
     );
@@ -1743,23 +1746,13 @@ function seedCommandHash(command: string): string {
 }
 
 /** Strip URL prefixes/.git and lowercase so "owner/repo" forms compare equal. */
-function normalizeRepo(repo?: string): string | undefined {
-  if (!repo) return undefined;
-  return repo
-    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '')
-    .toLowerCase() || undefined;
-}
-
 /** Returns a human-readable drift reason when the live deploy source diverges from the spec. */
 function diffDeploySource(
   expected: { repo: string; branch: string },
   live: ObservedService
 ): string | undefined {
-  const liveRepo = normalizeRepo(live.source?.repo);
-  const wantedRepo = normalizeRepo(expected.repo);
+  const liveRepo = normalizeGitSourceRepo(live.source?.repo);
+  const wantedRepo = normalizeGitSourceRepo(expected.repo);
   if (!liveRepo) {
     return `Deploy source is not connected (expected ${expected.repo}@${expected.branch}); pushes will not deploy`;
   }

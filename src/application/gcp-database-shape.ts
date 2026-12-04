@@ -1,10 +1,9 @@
-import { environmentProfile } from '../domain/services/infrastructure-engine-selection.js';
+import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 
 /**
- * What a Google Cloud database looks like for an environment. Production and
- * staging share one shape (dedicated cores, deletion protection, two weeks of
- * backups on creation); every other environment gets the cheapest instance.
+ * New declarations record their capacity and protection in the spec. Older
+ * declarations retain the original interpretation of their omitted fields.
  * Existing native backup policy and PITR are preserved by the engine lifecycle.
  *
  * Prices are Cloud SQL Enterprise list prices for the instance alone in a US
@@ -12,7 +11,10 @@ import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
  */
 export interface GcpDatabaseShape {
   tier: string;
+  monthlyUsd: number;
   deletionProtection: boolean;
+  preserveTier: boolean;
+  preserveProtection: boolean;
   retainedBackups: number;
   transactionLogDays: number;
   /** One sentence for the plan: size, monthly cost and protection. */
@@ -20,22 +22,29 @@ export interface GcpDatabaseShape {
 }
 
 const SIZES = {
+  micro: { tier: 'db-f1-micro', label: 'shared CPU, 0.6 GB', monthlyUsd: 10 },
   small: { tier: 'db-custom-1-3840', label: '1 vCPU, 3.75 GB', monthlyUsd: 50 },
   medium: { tier: 'db-custom-2-7680', label: '2 vCPU, 7.5 GB', monthlyUsd: 100 },
   large: { tier: 'db-custom-4-15360', label: '4 vCPU, 15 GB', monthlyUsd: 200 },
 } as const;
-const SHARED = { tier: 'db-f1-micro', label: 'shared CPU, 0.6 GB', monthlyUsd: 10 } as const;
 
-export function gcpDatabaseShape(environmentName: string, database: NonNullable<EnvironmentSpec['database']>): GcpDatabaseShape {
-  const production = environmentProfile(environmentName) === 'production';
-  const size = database.size ? SIZES[database.size] : production ? SIZES.small : SHARED;
-  const deletionProtection = database.deletionProtection ?? production;
-  const retainedBackups = production ? 14 : 7;
+/** The cheapest instance Google offers, with the same list price the plan quotes for it elsewhere. */
+export function gcpSmallestDatabaseSize(): { tier: string; label: string; monthlyUsd: number } {
+  return SIZES.micro;
+}
+
+export function gcpDatabaseShape(database: NonNullable<EnvironmentSpec['database']>): GcpDatabaseShape {
+  const size = SIZES[database.size ?? newCloudSqlSettings.size];
+  const deletionProtection = database.deletionProtection ?? newCloudSqlSettings.deletionProtection;
+  const retainedBackups = 14;
   const transactionLogDays = 7;
   return {
-    tier: size.tier, deletionProtection, retainedBackups, transactionLogDays,
+    tier: size.tier, monthlyUsd: size.monthlyUsd, deletionProtection, retainedBackups, transactionLogDays,
+    preserveTier: database.size === undefined, preserveProtection: database.deletionProtection === undefined,
     summary: `Database: ${size.label}, about US$${size.monthlyUsd} a month plus storage. `
-      + `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery; existing backup and recovery settings are preserved. `
+      + (database.automatedBackups
+        ? `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery. Automated backups stay enabled. Existing backup retention, location and point-in-time recovery settings are preserved. `
+        : `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery; existing backup and recovery settings are preserved. `)
       + `Deletion protection is ${deletionProtection ? 'on' : 'off'}.`,
   };
 }

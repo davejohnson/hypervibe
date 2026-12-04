@@ -1,3 +1,4 @@
+import { awsDomainResource } from '../../services/aws-domain-resource.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -53,6 +54,24 @@ function infrastructurePlan(label: string, zone: DnsZoneIdentity, mode: 'mapping
   return { planRunId, address, actionId: action.id };
 }
 
+function awsDomainPlan(label: string, kind: 'certificate' | 'distribution', dns = { provider: 'aws', zone: { id:'Z12345', name:'example.com', accountId:'123456789012' } },
+  additional?: { domain: string; addressFor?: string }) {
+  const projectId = new ProjectRepository().create({ name: label }).id;
+  const environmentId = new EnvironmentRepository().create({projectId,name:'fixture'}).id;
+  const domain = additional?.domain ?? 'app.example.com';
+  const {actionId, name} = awsDomainResource(domain, Boolean(additional), kind);
+  const address = awsDomainResource(additional?.addressFor ?? domain, Boolean(additional), kind).address;
+  const engineSegment = {engine:'opentofu',id:'opentofu:' + label,addresses:[address],engineVersion:'1.13.9',providerVersions:{aws:'6.70.0'},
+    planDigest:'saved-digest',configurationDigest:'config-digest'};
+  const resource = { provider:'aws',kind:'domain',name };
+  const review = {intent:{domain,serviceName:'web', ...(additional && { additional: true })},identity:'e'.repeat(64),retire:false,dns};
+  const planRunId = new RunRepository().create({ projectId,environmentId,type:'plan',plan:{kind:'hv_plan',scope:'infrastructure-engine',
+    environmentName:'fixture',specRevision:1,observedFingerprint:null,engine:{planId:label,
+      ...(additional ? { domainReviews: [review] } : { domainReview: review })},
+    actions:[{id:actionId,type:'create',resource,verified:true,requiresConfirm:true,reason:'Reviewed AWS domain resource',metadata:{engineSegment}}] } }).id;
+  return {planRunId, actionId, address};
+}
+
 async function crossScope(first: ReturnType<typeof plan>, second: ReturnType<typeof plan>, expectConflict = true) {
   let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
   let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
@@ -90,6 +109,31 @@ async function competing(firstZone: DnsZoneIdentity, secondZone: DnsZoneIdentity
 }
 
 describe('DNS zone authority is serialized across application projects', () => {
+  it.each(['certificate','distribution'] as const)('executes a saved AWS %s action with its exact DNS zone', async kind => {
+    const selected = awsDomainPlan('aws-site',kind);
+    const segmentHandler = vi.fn(async () => ({outcomes:{ [selected.address]: 'succeeded' as const }, diagnostics:[]}));
+    const result = await new ConvergeExecutor().execute({planRunId:selected.planRunId,currentSpecRevision:1,
+      confirmActions:[selected.actionId],handler:vi.fn(),segmentHandler});
+    expect(result).toMatchObject({success:true}); expect(segmentHandler).toHaveBeenCalledOnce();
+  });
+  it('serializes a CloudFront alias change against an in-flight DNS writer in the same native zone', async () => {
+    await crossScope(plan('dns-writer',awsZone),awsDomainPlan('edge-app','distribution'));
+    await crossScope(awsDomainPlan('second-edge','distribution'),plan('second-writer',awsZone));
+  });
+  it('locks a secondary CloudFront hostname against a DNS writer and rejects a sibling resource substituted at its address', async () => {
+    const selected = awsDomainPlan('additional-api', 'distribution', undefined, { domain: 'api.example.com' });
+    await crossScope(plan('publisher-app', awsZone), selected);
+    const mixed = awsDomainPlan('mixed-alias', 'distribution', undefined, { domain: 'api.example.com', addressFor: 'www.example.com' });
+    const segmentHandler = vi.fn();
+    const result = await new ConvergeExecutor().execute({ planRunId: mixed.planRunId, currentSpecRevision: 1, confirmActions: [mixed.actionId], handler: vi.fn(), segmentHandler });
+    expect(result.success).toBe(false); expect(result.applyRunId).toBeUndefined(); expect(segmentHandler).not.toHaveBeenCalled();
+  });
+  it('rejects an AWS claim whose reviewed DNS zone does not own its hostname', async () => {
+    const selected = awsDomainPlan('wrong-zone','distribution',{provider:'aws',zone:{id:'ZOTHER',name:'elsewhere.com',accountId:'123456789012'}});
+    const segmentHandler = vi.fn();
+    const result = await new ConvergeExecutor().execute({planRunId:selected.planRunId,currentSpecRevision:1,confirmActions:[selected.actionId],handler:vi.fn(),segmentHandler});
+    expect(result.success).toBe(false); expect(result.applyRunId).toBeUndefined(); expect(segmentHandler).not.toHaveBeenCalled();
+  });
   it.each([gcpZone, cfZone, awsZone, azureZone])('prevents concurrent applies in the same $provider native zone', async zone => {
     await competing(zone, { ...zone, zoneName: 'EXAMPLE.COM.' }, true);
   });

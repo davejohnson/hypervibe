@@ -8,16 +8,24 @@ import {
   connectionSetupDetails,
   credentialFieldsFromSchema,
   formatConnectionGuidance,
-  GITHUB_TOKEN_URLS,
   getConnectionGuidance,
 } from '../connection-guidance.js';
 
 describe('connection guidance', () => {
-  const noSetupUrlExpected = new Set(['database', 'local', 'xcode']);
+  const noSetupUrlExpected = new Set(['database', 'github', 'local', 'xcode']);
 
   it('separates SendGrid setup access from the delegated application sending key', () => {
     const guidance = getConnectionGuidance('sendgrid')!;
-    expect(guidance.credentialExample).toContain('.env#HYPERVIBE_SENDGRID_API_KEY');
+    // The management key is pasted on Hypervibe's local page, not kept in the app's .env.
+    expect(guidance.credentialExample).toBe('hv_connections provider="sendgrid" action="connect"');
+    expect(getConnectionGuidance('railway')!.credentialExample).toBe('hv_connections provider="railway" action="connect"');
+    expect(connectionSetupDetails('cloudflare', { scope: 'example.com', requiredCredentialKeys: ['apiToken'] }).credentialExample)
+      .toBe('hv_connections provider="cloudflare" scope="example.com" action="connect"');
+    for (const provider of ['sendgrid', 'railway']) {
+      expect(getConnectionGuidance(provider)!.credentialExample).not.toContain('dotenv:');
+      // A key already kept in a private file still has a documented reference.
+      expect(getConnectionGuidance(provider)!.notes!.join(' ')).toContain('credentialsRef=');
+    }
     expect(guidance.permissions.join(' ')).not.toContain('mail.send');
     expect(guidance.notes?.join(' ')).toContain('SENDGRID_API_KEY');
     expect(guidance.notes?.join(' ')).toContain('mail.send');
@@ -34,7 +42,8 @@ describe('connection guidance', () => {
       const record = getConnectionGuidance(provider)!;
       const formatted = formatConnectionGuidance(provider);
       const setup = connectionSetupDetails(provider);
-      const scopedSetup = connectionSetupDetails(provider, { project: 'example', scope: 'owner/example' });
+      const scope = provider === 'google-recaptcha' ? 'owner/example#gcp:example-project' : 'owner/example';
+      const scopedSetup = connectionSetupDetails(provider, { project: 'example', scope });
       expect(record.displayName.trim().length, provider).toBeGreaterThan(0);
       expect(record.tokenType.trim().length, provider).toBeGreaterThan(0);
       expect(record.permissions.length, provider).toBeGreaterThan(0);
@@ -53,7 +62,7 @@ describe('connection guidance', () => {
       expect(setup.requiredPermissions).toEqual(record.permissions);
       expect(setup.credentialExample).toBe(record.credentialExample);
       expect(scopedSetup.credentialExample, provider).toContain('project="example"');
-      expect(scopedSetup.credentialExample, provider).toContain('scope="owner/example"');
+      expect(scopedSetup.credentialExample, provider).toContain(`scope="${scope}"`);
 
       if (!noSetupUrlExpected.has(provider)) {
         expect(record.setupUrl, provider).toMatch(/^https?:\/\//);
@@ -71,6 +80,13 @@ describe('connection guidance', () => {
         expect(permission, provider).not.toMatch(/^(read|write|admin|full access|valid token)\.?$/i);
       }
     }
+  });
+
+  it('connects reCAPTCHA by the declared environment when only the repository scope is known', () => {
+    const context = { project: 'example', environment: 'preview', scope: 'owner/example' };
+    const example = connectionSetupDetails('google-recaptcha', context).credentialExample;
+    expect(example).toBe('hv_connections provider="google-recaptcha" action="add" project="example" environment="preview"');
+    expect(formatConnectionGuidance('google-recaptcha', context)).toContain(example);
   });
 
   it('documents the AWS Secrets Manager default credential chain honestly', () => {
@@ -145,87 +161,58 @@ describe('connection guidance', () => {
     expect(account.searchParams.has('zoneId')).toBe(false);
   });
 
-  it('includes GitHub package permissions for CI image deploys', () => {
-    const guidance = formatConnectionGuidance('github', {
-      intro: 'Confirm the GitHub token type and package permissions.',
-    });
+  it('sends a missing GitHub connection to the browser sign-in, with no key to create', () => {
+    const setup = connectionSetupDetails('github', { project: 'livetrainer', scope: 'davejohnson/livetrainer' });
+    const hint = formatConnectionGuidance('github', { project: 'livetrainer', scope: 'davejohnson/livetrainer' });
 
-    expect(guidance).toContain('classic GitHub personal access token');
-    expect(guidance).toContain('fine-grained repository token');
-    expect(guidance).toContain(GITHUB_TOKEN_URLS.fineGrained);
-    expect(guidance).toContain('Contents read/write');
-    expect(guidance).toContain('Workflows read/write');
-    expect(guidance).toContain('read:packages');
-    expect(guidance).toContain('read:packages-only token cannot manage repository infrastructure');
-    // Every token role carries its own pre-filled creation URL.
-    expect(guidance).toContain('https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages&description=Hypervibe%20CI%20deploys');
-    expect(guidance).toContain('https://github.com/settings/tokens/new?scopes=repo,workflow&description=Hypervibe%20GitHub%20API');
-    expect(guidance).toContain('https://github.com/settings/tokens/new?scopes=read:packages&description=Hypervibe%20GHCR%20pull');
-    expect(guidance).toContain('apiToken');
-    expect(guidance).toContain('packageReadToken');
-    expect(guidance).toContain('NODE_AUTH_TOKEN');
-    expect(guidance).toContain('HYPERVIBE_GITHUB_TOKEN');
-    expect(guidance).toContain('HYPERVIBE_GITHUB_PACKAGES_TOKEN');
+    expect(setup.credentialExample).toBe('hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" action="connect"');
+    expect(setup.recommendedSetupUrl).toBeUndefined();
+    expect(setup.setupUrls).toEqual([]);
+    expect(setup.roles).toBeUndefined();
+    expect(hint).toContain('Connect with: hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" action="connect".');
+    // The package key belongs to hosts that pull a private image; nobody else is told about it.
+    for (const text of [JSON.stringify(setup), hint]) {
+      expect(text).not.toContain('github.com/settings/');
+      expect(text).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|HYPERVIBE_GITHUB_PACKAGES_TOKEN|read:packages|packageReadToken|classic|personal access/i);
+    }
   });
 
-  it('returns an exact recommended GitHub link and project-scoped safe connect command', () => {
-    const setup = connectionSetupDetails('github', {
-      project: 'livetrainer',
-      scope: 'davejohnson/livetrainer',
-    });
-
-    expect(new URL(setup.recommendedSetupUrl!).searchParams.get('description')).toBe('Hypervibe GitHub API for davejohnson/livetrainer');
-    expect(new URL(setup.recommendedSetupUrl!).searchParams.get('scopes')).toBe('repo,workflow');
-    expect(setup.setupUrls).toEqual(expect.arrayContaining([
-      expect.stringContaining('Create recommended combined classic token: https://github.com/settings/tokens/new?'),
-      expect.stringContaining('Create pre-filled classic API token: https://github.com/settings/tokens/new?'),
-      expect.stringContaining('Create pre-filled fine-grained repository token: https://github.com/settings/personal-access-tokens/new?'),
-      expect.stringContaining('Create optional classic GHCR package token: https://github.com/settings/tokens/new?'),
-    ]));
-    expect(setup.credentialExample).toBe(
-      'hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_TOKEN"'
-    );
-    expect(setup.notes).toContainEqual(expect.stringContaining('HYPERVIBE_GITHUB_TOKEN'));
-  });
-
-  it('keeps GitHub API and package-read credentials separate when both roles are required', () => {
-    const setup = connectionSetupDetails('github', {
+  it('adds the Railway image key to the sign-in only when the host needs it', () => {
+    const both = connectionSetupDetails('github', {
       project: 'livetrainer',
       scope: 'davejohnson/livetrainer',
       requiredCredentialKeys: ['apiToken', 'packageReadToken'],
     });
+    const keyUrl = both.roles![0]!.creationUrl;
 
-    expect(new URL(setup.recommendedSetupUrl!).searchParams.get('description')).toBe('Hypervibe CI deploys for davejohnson/livetrainer');
-    expect(new URL(setup.recommendedSetupUrl!).searchParams.get('scopes')).toBe('repo,workflow,read:packages');
-    expect(setup.credentialExample).toBe(
-      'hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_GITHUB_TOKEN","packageReadToken":"HYPERVIBE_GITHUB_PACKAGES_TOKEN"}'
-    );
+    expect(both.credentialExample).toBe('hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" action="connect"');
+    expect(both.roles!.map(role => role.credentialKey)).toEqual(['packageReadToken']);
+    expect(new URL(keyUrl).searchParams.get('scopes')).toBe('read:packages');
+    expect(new URL(keyUrl).searchParams.get('description')).toBe('livetrainer: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
+    expect(both.setupUrls).toEqual([`Create the Railway image key: ${keyUrl}`]);
+    expect(both.notes!.at(-1)).toContain('Railway also needs one pasted key to pull the app\'s private image');
+    expect(both.notes!.at(-1)).toContain('hv_connections provider="github" action="connect" role="packageReadToken"');
+    expect(JSON.stringify(both)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo/);
   });
 
-  it('keeps every GitHub PAT creation link pre-filled for its role', () => {
-    for (const [role, value] of Object.entries(GITHUB_TOKEN_URLS)) {
-      const url = new URL(value);
-      expect(url.pathname, role).toMatch(/\/new$/);
-      expect(url.searchParams.size, role).toBeGreaterThan(1);
-      expect(url.searchParams.get('description'), role).toContain('Hypervibe');
-    }
+  it('asks only for the Railway image key once GitHub is connected, naming the connection that receives it', () => {
+    const signIn = connectionSetupDetails('github', { project: 'livetrainer', requiredCredentialKeys: ['packageReadToken'] });
+    const savedForRepository = connectionSetupDetails('github', {
+      project: 'livetrainer', scope: 'davejohnson/livetrainer', requiredCredentialKeys: ['packageReadToken'],
+    });
 
-    const fineGrained = new URL(GITHUB_TOKEN_URLS.fineGrained);
-    expect(fineGrained.searchParams.get('name')).toBe('Hypervibe repository');
-    expect(fineGrained.searchParams.get('expires_in')).toBe('90');
-    expect(fineGrained.searchParams.get('actions')).toBe('write');
-    expect(fineGrained.searchParams.get('administration')).toBe('write');
-    expect(fineGrained.searchParams.get('contents')).toBe('write');
-    expect(fineGrained.searchParams.get('environments')).toBe('write');
-    expect(fineGrained.searchParams.get('pull_requests')).toBe('write');
-    expect(fineGrained.searchParams.get('secrets')).toBe('write');
-    expect(fineGrained.searchParams.get('actions_variables')).toBe('write');
-    expect(fineGrained.searchParams.get('workflows')).toBe('write');
-
-    expect(new URL(GITHUB_TOKEN_URLS.api).searchParams.get('scopes')).toBe('repo,workflow');
-    expect(new URL(GITHUB_TOKEN_URLS.packageRead).searchParams.get('scopes')).toBe('read:packages');
-    expect(new URL(GITHUB_TOKEN_URLS.combined).searchParams.get('scopes')).toBe('repo,workflow,read:packages');
-    expect(new URL(GITHUB_TOKEN_URLS.railwayAppScope).searchParams.get('scopes')).toBe('repo');
+    expect(signIn.credentialExample).toBe(
+      'hv_connections project="livetrainer" provider="github" action="connect" role="packageReadToken"'
+    );
+    expect(savedForRepository.credentialExample).toBe(
+      'hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" action="connect" role="packageReadToken"'
+    );
+    expect(signIn.recommendedSetupUrl).toBe(signIn.roles![0]!.creationUrl);
+    expect(new URL(signIn.recommendedSetupUrl!).searchParams.get('scopes')).toBe('read:packages');
+    expect(signIn.setupUrls).toEqual([signIn.recommendedSetupUrl]);
+    expect(signIn.requiredPermissions).toEqual(['read:packages']);
+    expect(signIn.tokenType).toContain('Railway');
+    expect(signIn.notes).toEqual([expect.stringContaining('Needed only for apps hosted on Railway')]);
   });
 
   it('explains the fast scoped Stripe sandbox workflow and restricted-key permissions', () => {

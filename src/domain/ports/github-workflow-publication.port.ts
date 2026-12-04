@@ -5,6 +5,8 @@ export interface PublicationAuditPort {
   create(input: CreateAuditEventInput): AuditEvent;
 }
 
+export const GITHUB_PULL_REQUEST_PAGE_SIZE = 100;
+
 export interface GitHubPullRequestSummary {
   number: number;
   html_url: string;

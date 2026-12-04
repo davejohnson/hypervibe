@@ -63,6 +63,47 @@ function plan(state: ObservedState) {
 }
 
 describe('provider-native deploy-source planning', () => {
+  const source = { repo: 'example/planner', branch: 'main' };
+  const live = observedService({ source, sourceState: 'connected', autoDeployEnabled: true });
+  const bindings = { provider: 'railway', projectId: 'rail-project', environmentId: 'rail-production', services: { web: { serviceId: 'svc-web' } } };
+  function nativePlan(state: ObservedState | null, overrides: Partial<Parameters<typeof planProviderNativeDeploySources>[0]> = {}) {
+    return planProviderNativeDeploySources({ environmentSpec: environmentSpecSchema.parse({
+      ...environmentSpec, deploy: { strategy: 'branch', trigger: 'native', branch: 'main', autoDeploy: false } }),
+      observed: state, providerDisplayName: 'Railway', expectedSource: source,
+      supportsEnvironmentAutoDeploy: true, bindings, ...overrides });
+  }
+
+  it('does no work when the linked source already has the desired trigger setting', () => {
+    expect(nativePlan(observed({ services: [{ ...live, source: { repo: 'https://github.com/Example/Planner.git', branch: 'main' },
+      autoDeployEnabled: false }] })).actions).toEqual([]);
+  });
+
+  it.each([
+    ['missing observation', null],
+    ['ambiguous name', observed({ services: [live, { ...live, externalId: 'svc-duplicate' }] })],
+    ['ambiguous id', observed({ services: [live, { ...live, name: 'worker' }] })],
+    ['unknown service identities', observed({ services: [live], completeness: { services: 'unknown' } })],
+    ['different project', observed({ projectId: 'other-project', services: [live] })],
+    ['sibling environment', observed({ environmentId: 'rail-staging', services: [live] })],
+    ['unbound replacement', observed({ services: [{ ...live, externalId: 'replacement' }] })],
+    ['missing service', observed({ services: [] })],
+    ['disconnected source', observed({ services: [{ ...live, source: undefined, sourceState: 'disconnected' }] })],
+    ['unproven source', observed({ services: [{ ...live, sourceState: 'unknown' }] })],
+    ['different repo', observed({ services: [{ ...live, source: { ...source, repo: 'other/repo' } }] })],
+    ['different branch', observed({ services: [{ ...live, source: { ...source, branch: 'staging' } }] })],
+    ['omitted setting', observed({ services: [{ ...live, autoDeployEnabled: undefined }] })],
+  ] as const)('blocks the trigger change on %s', (_reason, state) => {
+    expect(nativePlan(state).actions).toEqual([expect.objectContaining({ id: 'service:web:auto-deploy', verified: false,
+      metadata: { operation: 'providerNativeAutoDeploySet', blockedReason: 'provider_native_auto_deploy_unverified' } })]);
+  });
+
+  it.each([
+    { supportsEnvironmentAutoDeploy: false }, { bindings: undefined }, { expectedSource: undefined },
+    { bindings: { ...bindings, services: { ...bindings.services, worker: { serviceId: 'svc-web' } } } },
+  ])('blocks unverified provider capability, repository or bindings %#', (options) => {
+    expect(nativePlan(observed({ services: [live] }), options).actions[0]?.verified).toBe(false);
+  });
+
   it('plans an explicit disconnect when CI mode coexists with a live native source', () => {
     const result = plan(observed({
       services: [observedService({

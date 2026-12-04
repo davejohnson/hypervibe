@@ -2,6 +2,9 @@ import { localConnectionRoleInputs } from '../../../domain/services/connection-r
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
 import { createRailwayRegistryCredentialLifecycle } from './railway-registry-credential.js';
 import { railwayDeploySource } from './railway-deploy-source.js';
+import {
+  observeRailwayNativeRelease, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy, verifyRailwayNativeCommitTarget,
+} from './railway-native-release.js';
 import { runRailwayDatabaseTask } from './railway-database-task.js';
 import { createRailwayDatabaseInitializationInspection } from './railway-database-initialization-inspection.js';
 import { GraphQLClient, gql } from 'graphql-request';
@@ -28,7 +31,10 @@ import type { Environment } from '../../../domain/entities/environment.entity.js
 import type { Service } from '../../../domain/entities/service.entity.js';
 import type { IServiceVolumes, ServiceVolumeTarget, ServiceVolumeObservation } from '../../../domain/ports/service-volume.port.js';
 import { railwayDeployedConfiguration } from './railway-runtime-configuration.js';
-import { createRailwayRuntimeEvidence } from './railway-runtime-evidence.js';
+import { railwayInspectionProgramHash } from './railway-version-program.js';
+import { createRailwayVersionInspection } from './railway-version-inspection.js';
+import { createRailwayRuntimeEvidence, railwaySshCredentialsForProject, railwaySshProjectAllowed, readRailwayServerVersion, trustedRailwaySshCredentials } from './railway-runtime-evidence.js';
+import type { MigrationInspectionAccess } from '../../../domain/plan/migration-version.contract.js';
 import { createRailwayDatabaseRotationConfiguration } from './railway-database-rotation.js';
 import { createRailwayDatabaseInitialization } from './railway-database-initialization.js';
 import { railwayReplicaConfiguration } from './railway-replica-configuration.js';
@@ -37,6 +43,8 @@ import {
   parseHostingBindings,
   parseHostingServiceCreateRecovery,
   type EnvironmentTaskOptions,
+  type NativeCommitReleaseRequest,
+  type ServiceAutoDeployUpdate,
   type HostingServiceCreateRecovery,
 } from '../../../domain/ports/hosting.port.js';
 import {
@@ -105,9 +113,41 @@ export const RailwayCredentialsSchema = z.object({
   teamId: z.string().optional(),
   sshIdentityFile: z.string().startsWith('/').optional().describe('Existing registered SSH identity; Hypervibe never creates or registers a key.'),
   sshKnownHostsFile: z.string().startsWith('/').optional().describe('Existing independently trusted SSH host file; no host key is accepted automatically.'),
+  sshProjectId: z.string().uuid().toLowerCase().optional().describe('Native Railway project ID allowed to use this SSH identity.'),
 });
 
 export type RailwayCredentials = z.infer<typeof RailwayCredentialsSchema>;
+
+const railwaySshPaths = RailwayCredentialsSchema.pick({ sshIdentityFile: true, sshKnownHostsFile: true, sshProjectId: true })
+  .required({ sshIdentityFile: true, sshKnownHostsFile: true }).strict();
+const storedProjectSsh = RailwayCredentialsSchema.pick({ sshIdentityFile: true, sshKnownHostsFile: true, sshProjectId: true })
+  .required({ sshProjectId: true }).strict();
+
+function credentialRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Railway connection data.');
+  return value as Record<string, unknown>;
+}
+
+// Older Railway clients use flat paths and ignore project IDs. Keep restricted paths out of their reach.
+const railwayCredentialStorage = {
+  encode(value: unknown) {
+    const credentials = credentialRecord(value);
+    const { sshProjectId, sshIdentityFile, sshKnownHostsFile, ...rest } = credentials;
+    if (sshProjectId === undefined) return credentials;
+    return { ...rest, projectSsh: { sshProjectId, ...(sshIdentityFile === undefined ? {} : { sshIdentityFile }),
+      ...(sshKnownHostsFile === undefined ? {} : { sshKnownHostsFile }) } };
+  },
+  decode(value: unknown) {
+    const credentials = credentialRecord(value);
+    if (!Object.hasOwn(credentials, 'projectSsh')) return credentials;
+    const { projectSsh, ...rest } = credentials;
+    const scoped = storedProjectSsh.safeParse(projectSsh);
+    if (!scoped.success || Object.keys(storedProjectSsh.shape).some(key => Object.hasOwn(rest, key))) {
+      throw new Error('The stored Railway SSH settings are invalid or ambiguous.');
+    }
+    return { ...rest, ...scoped.data };
+  },
+};
 
 const RAILWAY_API_URL = 'https://backboard.railway.app/graphql/v2';
 
@@ -256,6 +296,14 @@ export class RailwayAdapter implements
     inspectPersistence: (target, options) => this.observeDatabasePersistence(target, options),
     aliases: this.railwayCredentialAliases,
   });
+  readonly privateMigrationSourceInspection = {
+    programHash: railwayInspectionProgramHash,
+    ...createRailwayVersionInspection(() => this.client, target => this.resolveBackupVolume(target),
+      source => readRailwayServerVersion(source, this.credentials)),
+    hasTrustedAccess: async (projectId: string, purpose: MigrationInspectionAccess) => purpose === 'reuse-receipt'
+      ? railwaySshProjectAllowed(this.credentials, projectId)
+      : Boolean(await railwaySshCredentialsForProject(this.credentials, projectId)),
+  };
   readonly railwayRuntimeEvidence = createRailwayRuntimeEvidence(() => this.client, () => this.credentials);
   readonly railwayDatabaseRotationConfiguration = createRailwayDatabaseRotationConfiguration(() => this.client, this.railwayRuntimeEvidence);
   readonly databaseInitialization = createRailwayDatabaseInitializationInspection(() => this.client, async source => {
@@ -396,7 +444,7 @@ export class RailwayAdapter implements
   }
 
   async connect(credentials: unknown): Promise<void> {
-    this.credentials = credentials as RailwayCredentials;
+    this.credentials = railwayCredentialStorage.decode(credentials) as RailwayCredentials;
     this.resolvedWorkspaceId = undefined;
     this.client = new GraphQLClient(RAILWAY_API_URL, {
       headers: {
@@ -2577,15 +2625,12 @@ export class RailwayAdapter implements
       .find(([, binding]) => binding.serviceId === serviceId)?.[0];
   }
 
-  private hypervibeServiceNameFromRailwayName(providerName: string, environmentName: string): string {
-    const env = railwayNamePart(environmentName);
-    if (env === 'production' || env === 'prod') {
-      return providerName;
+  private hypervibeServiceNameFromRailwayName(providerName: string, environmentName: string, desiredNames: readonly string[]): string {
+    const matches = desiredNames.filter(name => this.railwayServiceNameCandidates(name, environmentName).includes(providerName));
+    if (matches.length > 1) {
+      throw new Error(`Railway service "${providerName}" matches multiple declared services in "${environmentName}". Verify its exact service binding before continuing.`);
     }
-    const suffix = `-${env}`;
-    return providerName.endsWith(suffix)
-      ? providerName.slice(0, -suffix.length) || providerName
-      : providerName;
+    return matches[0] ?? providerName;
   }
 
   private async resolveServiceIdForEnvironment(
@@ -5739,6 +5784,22 @@ export class RailwayAdapter implements
     }
   }
 
+  setServiceAutoDeploy(request: ServiceAutoDeployUpdate) {
+    return setRailwayAutoDeploy(this.client, request);
+  }
+
+  verifyNativeCommitTarget(request: NativeCommitReleaseRequest) {
+    return verifyRailwayNativeCommitTarget(this.client, request);
+  }
+
+  releaseNativeCommit(request: NativeCommitReleaseRequest, onAccepted?: (deploymentId: string) => void | Promise<void>) {
+    return releaseRailwayNativeCommit(this.client, request, onAccepted);
+  }
+
+  observeNativeCommitRelease(receipt: NativeCommitReleaseRequest & { deploymentId: string }) {
+    return observeRailwayNativeRelease(this.client, receipt);
+  }
+
   async disconnectDeploySource(params: { serviceId: string; projectId?: string; environmentId?: string }): Promise<Receipt> {
     if (!this.client) {
       throw new Error('Not connected. Call connect() first.');
@@ -7619,7 +7680,7 @@ export class RailwayAdapter implements
       }
 
       const observedServiceName = boundServiceName
-        ?? this.hypervibeServiceNameFromRailwayName(node.name, environment.name);
+        ?? this.hypervibeServiceNameFromRailwayName(node.name, environment.name, options?.desiredServiceNames ?? []);
 
       const serviceDomain = instance?.domains?.serviceDomains?.[0]?.domain;
       const customDomains = (instance?.domains?.customDomains ?? []).map((d) => d.domain);
@@ -7714,12 +7775,16 @@ export class RailwayAdapter implements
       // A project-global Service can have different sources and deployment
       // triggers in each environment. The first parent trigger is not evidence
       // about this instance. Incomplete or contradictory scope stays unknown.
+      const configuredSource = environmentConfig?.services?.[node.id]?.source;
       const sourceObservation = railwayDeploySource({
         projectId, serviceId: node.id, environmentId,
-        triggers: node.repoTriggers, instanceRepo: instanceSourceRepo, instanceSourceObserved,
+        triggers: node.repoTriggers, instanceRepo: instanceSourceRepo, instanceSourceObserved, configuredSource,
         cachedSource: bindings.services?.[observedServiceName]?.source,
       });
-      const sourceState = sourceObservation.state;
+      const autoDeploy = sourceObservation.state === 'connected' || instanceSourceRepo || instance.source?.repo || configuredSource?.repo
+        ? await readRailwayAutoDeploy(this.client, { projectId, environmentId, serviceId: node.id }) : undefined;
+      const source = autoDeploy?.source ?? sourceObservation.source;
+      const sourceState = autoDeploy ? 'connected' : sourceObservation.state;
       if (sourceState === 'unknown') {
         partial = true;
         warnings.push(`Could not verify environment-scoped deploy-source evidence for "${observedServiceName}"; source state remains unknown.`);
@@ -7743,10 +7808,9 @@ export class RailwayAdapter implements
           cronSchedule,
           public: isPublic,
         },
-        ...(sourceObservation.source
-          ? { source: sourceObservation.source }
-          : {}),
+        ...(source ? { source } : {}),
         sourceState,
+        ...(autoDeploy ? { autoDeployEnabled: autoDeploy.enabled } : {}),
         envVarKeys,
         envVarHashes,
         envVarState,
@@ -7910,10 +7974,8 @@ export class RailwayAdapter implements
       environmentId?: string;
       services?: Record<string, { serviceId?: string }>;
     };
-    if (
-      !bindings.environmentId
-      || !Object.values(bindings.services ?? {}).some((binding) => binding.serviceId === serviceId)
-    ) {
+    const serviceName = Object.entries(bindings.services ?? {}).find(([, binding]) => binding.serviceId === serviceId)?.[0];
+    if (!bindings.environmentId || !serviceName) {
       return { serviceId, workloadKind, wasRunning: false, state: 'unknown', reason: 'maintenance_workload_unbound' };
     }
     try {
@@ -7922,15 +7984,27 @@ export class RailwayAdapter implements
         return { serviceId, workloadKind, wasRunning: false, state: 'unknown', reason: 'maintenance_workload_missing' };
       }
       const deploymentStatus = details.latestDeployment?.status;
-      const suspended = !details.latestDeployment
-        || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? '');
-      const running = ['SUCCESS', 'SLEEPING'].includes(deploymentStatus ?? '');
+      const active = details.activeDeployments;
+      let suspended = active?.length === 0 && !details.cronSchedule
+        && (details.latestDeployment === null || ['REMOVED', 'CANCELLED'].includes(deploymentStatus ?? ''));
+      if (active?.length === 0 && details.cronSchedule === null && deploymentStatus === 'FAILED') {
+        // Removal can expose an older failed attempt as latest. Confirm what happened to the reviewed deployment.
+        const { parseEnvironmentMaintenanceBinding } = await import('../../../domain/services/environment-maintenance.service.js');
+        const saved = parseEnvironmentMaintenanceBinding(environment)?.workloads?.[serviceName];
+        if (saved?.wasRunning === true && saved.serviceId === serviceId && saved.workloadKind === workloadKind) {
+          suspended = (await this.getScopedMaintenanceDeployment(environment, saved))?.status === 'REMOVED';
+        }
+      }
+      // Only one exact, ready deployment can be snapshotted for a later pause or resume.
+      const running = active?.length === 1 && active[0]?.id === details.latestDeployment?.id
+        && ['SUCCESS', 'SLEEPING'].includes(deploymentStatus ?? '');
       return {
         serviceId,
         environmentId: bindings.environmentId,
         workloadKind,
         wasRunning: running,
         state: suspended ? 'suspended' : running ? 'running' : 'unknown',
+        activeDeploymentCount: active?.length,
         deploymentId: details.latestDeployment?.id,
         deploymentStatus,
         numReplicas: details.numReplicas,
@@ -7948,10 +8022,13 @@ export class RailwayAdapter implements
   ): Promise<Receipt> {
     if (!this.client) throw new Error('Not connected. Call connect() first.');
     const current = await this.observeMaintenanceWorkload(environment, expected.serviceId, expected.workloadKind);
+    if (expected.environmentId && expected.environmentId !== current.environmentId) {
+      return { success: false, message: 'Railway workload was not suspended', error: 'The reviewed environment changed.' };
+    }
     if (current.state === 'suspended') {
       return { success: true, message: `Railway workload ${expected.serviceId} is already suspended`, data: { applied: 0, skipped: 1 } };
     }
-    if (current.state !== 'running' || !current.environmentId || !current.deploymentId) {
+    if (current.state !== 'running' || !current.environmentId || !current.deploymentId || current.deploymentId !== expected.deploymentId) {
       return { success: false, message: 'Railway workload was not suspended', error: 'The exact bound workload deployment could not be verified.' };
     }
     try {
@@ -7973,6 +8050,23 @@ export class RailwayAdapter implements
     }
   }
 
+  private async getScopedMaintenanceDeployment(environment: Environment, snapshot: MaintenanceWorkloadSnapshot) {
+    const bindings = parseHostingBindings(environment);
+    if (!this.client || bindings.provider !== 'railway' || !bindings.projectId || !bindings.environmentId
+      || snapshot.environmentId !== bindings.environmentId || !snapshot.deploymentId
+      || !Object.values(bindings.services ?? {}).some(service => service.serviceId === snapshot.serviceId)) return null;
+    const { deployment } = await this.client.request<{ deployment?: {
+      id: string; projectId: string; environmentId: string; serviceId: string; status: string; canRedeploy: boolean;
+    } | null }>(gql`
+      query MaintenanceDeployment($id: String!) {
+        deployment(id: $id) { id projectId environmentId serviceId status canRedeploy }
+      }
+    `, { id: snapshot.deploymentId });
+    return deployment?.id === snapshot.deploymentId && deployment.projectId === bindings.projectId
+      && deployment.environmentId === bindings.environmentId && deployment.serviceId === snapshot.serviceId
+      ? deployment : null;
+  }
+
   async resumeMaintenanceWorkload(
     environment: Environment,
     snapshot: MaintenanceWorkloadSnapshot
@@ -7991,20 +8085,20 @@ export class RailwayAdapter implements
       return { success: false, message: 'Railway workload was not restored', error: 'The exact bound workload state could not be verified.' };
     }
     try {
+      const reviewed = await this.getScopedMaintenanceDeployment(environment, snapshot);
+      if (!reviewed?.canRedeploy) {
+        return { success: false, message: 'Railway workload was not restored', error: 'The saved deployment could not be verified as redeployable in the bound service and environment.' };
+      }
       await this.updateMaintenanceInstance(current.environmentId, snapshot.serviceId, {
         ...(snapshot.numReplicas === undefined ? {} : { numReplicas: snapshot.numReplicas }),
         ...(snapshot.sleepApplication === undefined ? {} : { sleepApplication: snapshot.sleepApplication }),
       });
-      const redeploy = gql`
-        mutation ServiceInstanceRedeploy($serviceId: String!, $environmentId: String!) {
-          serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId)
+      const { deploymentRedeploy } = await this.client.request<{ deploymentRedeploy?: { id: string } }>(gql`
+        mutation MaintenanceDeploymentRedeploy($id: String!) {
+          deploymentRedeploy(id: $id) { id }
         }
-      `;
-      await this.client.request(redeploy, {
-        serviceId: snapshot.serviceId,
-        environmentId: current.environmentId,
-      });
-      if (!await this.waitForRailwayMaintenanceState(environment, snapshot, 'running')) {
+      `, { id: reviewed.id });
+      if (!deploymentRedeploy?.id || !await this.waitForRailwayMaintenanceState(environment, snapshot, 'running', deploymentRedeploy.id)) {
         return { success: false, message: 'Railway restoration was not verified', error: 'Railway did not report a successful deployment before the verification deadline.' };
       }
       if (snapshot.cronSchedule) {
@@ -8039,11 +8133,12 @@ export class RailwayAdapter implements
   private async waitForRailwayMaintenanceState(
     environment: Environment,
     snapshot: MaintenanceWorkloadSnapshot,
-    expected: 'running' | 'suspended'
+    expected: 'running' | 'suspended',
+    restoredDeploymentId?: string
   ): Promise<boolean> {
     for (let attempt = 1; attempt <= 120; attempt += 1) {
       const observed = await this.observeMaintenanceWorkload(environment, snapshot.serviceId, snapshot.workloadKind);
-      if (observed.state === expected) return true;
+      if (observed.state === expected && (!restoredDeploymentId || observed.deploymentId === restoredDeploymentId)) return true;
       if (observed.state === 'unknown' && ['FAILED', 'CRASHED'].includes(observed.deploymentStatus ?? '')) return false;
       if (attempt < 120) {
         const delay = Number(process.env.HYPERVIBE_RAILWAY_WAIT_DELAY_MS ?? 1000);
@@ -8192,7 +8287,10 @@ export interface RailwayProjectDetails {
       node: {
         id: string;
         name: string;
-        config?: { buckets?: Record<string, { region?: string; isCreated?: boolean; isDeleted?: boolean }> };
+        config?: {
+          buckets?: Record<string, { region?: string; isCreated?: boolean; isDeleted?: boolean }>;
+          services?: Record<string, { source?: { repo?: string; branch?: string; image?: string } }>;
+        };
       };
     }>;
   };
@@ -8239,6 +8337,26 @@ export interface RailwayProjectDetails {
 // Self-register with provider registry
 providerRegistry.register({
   hostedObservation: { observe: observeRailwayHosted },
+  credentialStorage: railwayCredentialStorage,
+  credentialUpdate: {
+    secretKeys: ['apiToken', 'sshIdentityFile', 'sshKnownHostsFile'],
+    matches: supplied => !Object.hasOwn(supplied, 'apiToken') &&
+      Object.keys(railwaySshPaths.shape).some(key => Object.hasOwn(supplied, key)),
+    async prepare({ existing, supplied, scope }) {
+      const input = railwaySshPaths.safeParse(supplied);
+      if (!input.success) return { success: false, error: 'Supply sshIdentityFile and sshKnownHostsFile as absolute paths. The only other accepted field is sshProjectId, the native Railway project UUID.' };
+      if (!scope || scope.endsWith('/*')) {
+        if (!input.data.sshProjectId) return { success: false, error: 'Supply sshProjectId to limit SSH access on this shared connection to one Railway project.' };
+        if (existing.sshIdentityFile && existing.sshKnownHostsFile && existing.sshProjectId !== input.data.sshProjectId) {
+          return { success: false, error: 'This shared connection already has SSH files for a different set of projects. Use a verified connection scoped to the intended project.' };
+        }
+      }
+      const paths = await trustedRailwaySshCredentials(input.data).catch(() => undefined);
+      if (!paths) return { success: false, error: 'Check that both SSH paths point to existing regular files owned by you or root. The identity must be private and the host file must allow writes only by its owner.' };
+      return { success: true, credentials: { ...existing, ...input.data }, credentialKeys: Object.keys(input.data), primaryVerified: false,
+        message: 'Saved the Railway SSH file paths after checking ownership and permissions. The reviewed database inspection tests access to its selected replica.' };
+    },
+  },
   metadata: {
     name: 'railway',
     displayName: 'Railway',
@@ -8266,6 +8384,7 @@ providerRegistry.register({
       hosting: { workloadKinds: ['web', 'worker', 'cron'], customDomains: 'managed', customDomainRetarget: 'managed', maintenance: 'managed', teardownBoundary: 'environment',
         environmentTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live' },
         recoveryTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
+        privateMigrationSourceInspection: 'railway-postgres-ssh',
         databaseInitializationTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
         serviceVolumes: { workloadKinds: ['web'], retention: 'retain-only' } },
       databaseEngines: ['postgres'],
@@ -8305,6 +8424,7 @@ providerRegistry.register({
       },
       nativeBranchDeploy: {
         needsGitHubAppAccess: true,
+        environmentAutoDeploy: true,
         githubAppInstallUrl: 'https://github.com/apps/railway-app/installations/new',
         nonNativeSourcePolicy: 'disconnect',
       },

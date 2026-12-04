@@ -16,7 +16,7 @@ import {
   type DesiredState,
   workloadKindForServiceName,
 } from './spec.service.js';
-import { buildDeploySourceEnvVars, resolveGitDeploySource } from './deploy-source.js';
+import { buildDeploySourceEnvVars, isManualNativeDeploy, resolveGitDeploySource } from './deploy-source.js';
 import { reservedRuntimeEnvError } from './runtime-env-policy.js';
 
 const envRepo = new EnvironmentRepository();
@@ -106,6 +106,11 @@ export async function executeBootstrap(params: {
         next: 'Initialize the project with hv_spec so its hosting provider is explicit before apply.',
       },
     };
+  }
+  const deploySource = resolveGitDeploySource(project, params.environmentName, params.deploy);
+  const deployTrigger = params.deploy?.trigger ?? 'ci';
+  if (deploySource.error && (deployTrigger === 'native' || params.deploy?.branches)) {
+    return { success: false, summary: { blocked: true, error: deploySource.error } };
   }
   let environment = envRepo.findByProjectAndName(project.id, params.environmentName);
   if (!environment) {
@@ -309,20 +314,20 @@ export async function executeBootstrap(params: {
   }
 
   const orchestrator = new DeployOrchestrator();
-  const deploySource = resolveGitDeploySource(project, params.environmentName, params.deploy);
-  const deployTrigger = params.deploy?.trigger ?? 'ci';
   if (params.provisionOnly && hostingAdapter.capabilities.supportsDeferredDeploy !== true) {
     return { success: false, summary: { error: 'Hosting adapter cannot provision identities without deploying code.' } };
   }
-  const deferProviderDeployment = params.provisionOnly === true || (params.deploy?.strategy === 'branch'
+  const manualNative = isManualNativeDeploy(params.deploy);
+  if (manualNative && hostingAdapter.capabilities.supportsDeferredDeploy !== true) {
+    return { success: false, summary: { blocked: true, error: 'This hosting connection cannot apply the settings without deploying the service.' } };
+  }
+  const deferProviderDeployment = manualNative || params.provisionOnly === true || (params.deploy?.strategy === 'branch'
     && deployTrigger === 'ci'
     && hostingAdapter.capabilities.supportsDeferredDeploy === true);
   const sourceEnvVars = buildDeploySourceEnvVars(
     project,
-    hostingAdapter,
     deploySource.source?.branch
       ?? params.deploy?.branch
-      ?? params.deploy?.branches?.production
       ?? 'main'
   );
   const deployEnvVars = {
@@ -409,6 +414,10 @@ export async function executeBootstrap(params: {
     };
   }
 
+  if (manualNative) {
+    return { success: true, summary: { ...summary, deploymentMode: 'provision', appDeploymentPending: true,
+      appDeployment: { status: 'pending_manual', reason: 'The settings are saved. Run hv_deploy to release the current commit from the configured branch.' } } };
+  }
   if (params.deploy?.strategy === 'branch' && deployTrigger === 'native') {
     if (!deploySource.source) {
       const cleanup = await tx.rollback();
@@ -515,8 +524,6 @@ export async function executeBootstrap(params: {
   } else if (params.deploy?.strategy === 'branch') {
     const branch = deploySource.source?.branch
       ?? params.deploy.branch
-      ?? params.deploy.branches?.production
-      ?? params.deploy.branches?.staging
       ?? 'main';
     summary.deploymentMode = 'provision';
     summary.appDeployment = {

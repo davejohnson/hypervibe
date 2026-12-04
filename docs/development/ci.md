@@ -16,6 +16,8 @@ the distributed user workflow lives in
 
 Generated CI may build an application image and update or execute exact provider resources that a reviewed apply already created and bound. It must never create a same-named registry, service, job, database, or other infrastructure resource on demand.
 
+A teammate can release code from a clean clone with the committed spec, native workload bindings and their own deploy access. Verify all selected workloads and the builder's scope and ownership before uploading source or starting a build. A new checkout's local database ID only identifies its local release record. AWS package-token paths and dedicated Azure registries belong to the applied cloud environment. Preserve runtime secret references when switching images. AWS Express services and Azure apps and jobs require the provider creation time recorded after the reviewed infrastructure apply. Verify each AWS scheduled job’s enabled EventBridge schedule, cluster and revisionless task-family target before the build and again before reporting the active revision. If an older export lacks creation or schedule evidence, run `hv_plan` and `hv_apply` from the checkout holding the engine state, then commit the refreshed bindings before deploying from another checkout. For an older Cloud Run export without its resource UID, the release can recover the ID from the project's private infrastructure state. If that state is stored locally, use the original workspace. Commit the refreshed bindings for teammates.
+
 ## DG-057
 
 For auto-deploy workflows, a first push with no applied desired-state marker must end as a neutral no-deploy bootstrap. Once a marker exists, any desired/applied contract mismatch remains a hard failure until the exact plan is applied.
@@ -44,6 +46,34 @@ Treat a project-level generated CI program as one shared multi-environment contr
 
 For push deploys, `deploy.trigger: "ci"` is the portable default. Provider-native deploys are explicit opt-in and may require provider-specific external app access.
 
+The project's environment setting `production` identifies where the real app runs.
+Hypervibe records the intended role in the repository during setup. A live
+environment gets a branch-head check regardless of its label. If an older
+spec has no role, checkout and release default to the same protection. Accepted
+managed workflows can retain their recorded trigger and promotion policies
+when the installed files and reviewed inputs match. Git-backed
+release and infrastructure commands read this setting from the published default
+branch so a stale checkout cannot skip a live environment's release checks.
+This lookup requires Git access even for preview deploys. Inspection and local
+spec editing still work offline. When making an existing preview live, finish its
+in-flight releases, apply the new role and publish the updated workflow. Jobs
+already running use the workflow and settings from their original commit.
+
+For a new Google Cloud, AWS or Azure preview with app services and supported
+GitHub Actions releases, `hv_spec` records branch CI with deploy-on-push when
+release settings are omitted. The branch comes from the matching clone’s origin
+HEAD or the verified GitHub repository. If neither has branch evidence, the
+preview stays manual. The agent can configure branch CI with an explicit spec
+edit once it verifies the branch. The default follows the environment’s recorded
+role. Live sites default to manual release. Existing environments keep their
+release policy, and the owner can set either policy explicitly. The workflow takes effect after its
+access is approved and its files are published.
+Set `deploy.promoteFrom` to require the exact verified artifact from another environment.
+An existing workflow keeps its staging requirement until the owner merges a reviewed workflow change.
+If that workflow predates the production branch-head check, Hypervibe can still
+use it for verified immutable rollback when its live files and recorded inputs
+match. A new production release requires the reviewed workflow upgrade.
+
 ## DG-103
 
 For a task that explicitly includes CI deployment or deployment verification,
@@ -70,7 +100,12 @@ the repository, environment branch, base, workflow inputs and immutable head.
 Retries reobserve the exact branch and PR even after an unclear response or an
 edited PR description. Closing or merging a PR permits a new proposal from the
 current default branch; the prior branch stays intact. For legacy publications,
-GitHub must confirm the exact repository, head and base of the closed PR.
+GitHub must confirm the exact repository, head branch and base branch of every
+PR. If an older publisher reused the legacy branch, a complete history of
+distinct closed PRs permits a fresh branch named for the highest PR number.
+Any retained legacy ref must still point to that PR's head commit. An open
+proposal on an earlier successor branch is reused only if the receipt matches.
+Unfinished or unrecognized work there blocks a new publication.
 A changed head, an active legacy PR or unowned work requires owner review.
 Review or finish the existing PR and run a fresh publication plan. Publication
 only prepares repository changes for review.
@@ -132,6 +167,20 @@ and `roles/artifactregistry.writer` in the Google Cloud project. It grants
 `roles/iam.workloadIdentityUser` on the release account to the named GitHub
 repository's numeric identity. Review the complete list of environment,
 workflow, branch and triggering-event combinations in the access preview.
+Each Google project trusts the branch workflows assigned to it. Hypervibe checks
+the environment’s declared project against its recorded native and portable
+bindings. An unbound environment with no project selected can join the verified
+repository connection’s project. Launch reuses an environment’s CI receipt
+when it matches the project’s confirmed setup. Before changing trust, Hypervibe
+clears the project confirmation. A failed change requires another preview.
+On a new installation or upgrade without a confirmation, the Google setup
+identity previews the current access. A verified no-change plan records it
+without an approval. Subsequent matching launches use that record locally.
+
+For an upgraded multi-project installation, run `hv_launch` for a branch
+environment in each Google project with existing grants and review the revised
+workflow list. Grant changes take effect on approval. If a project no longer
+has any branch environment, `hv_launch` cannot revoke its last grant.
 Production defaults to manual dispatch. GitHub environment protection rules
 apply to the release job. No credential is retired during this setup.
 
@@ -151,6 +200,22 @@ stage; unknown source state cannot authorize other infrastructure changes.
 Default production promotion is explicit and uses the exact verified artifact.
 A required candidate test gate runs before migrations and provider effects.
 
+An existing Railway service may keep its native repository connection for
+manual releases. Observe the automatic deployment switch on the exact service
+instance. A repository link alone cannot establish whether a push will release
+code. Pause the switch from the published configuration before merging a change
+to the production release policy. A manual native release requires the current
+published branch commit and a deployment receipt for that commit and instance.
+
+For a normal production deployment, the run revision and the selected application
+revision must both equal GitHub’s current commit on the configured production
+branch. Check inside the release job after queueing or environment approval, and
+again before migrations and workload updates after a build. A missing branch or
+an inconclusive read stops the release. Reviewed immutable rollback keeps its
+separate evidence requirements below. Existing Actions runs keep the workflow
+and runner they started with. Install the updated managed workflow on the release
+branch and start a fresh run to use these checks.
+
 Rollback freezes the selected artifact, successful producing run, immutable
 source, target identities and current execution state, then re-observes them
 before dispatch. Pin the latest and source workflow attempts when dispatching.
@@ -160,6 +225,14 @@ retry. An older run can redeploy after a newer one. Read the complete workflow
 history and verify the order of deployment attempts for current and automatic
 previous-release selection. Newer or running work, workflow drift and ambiguous evidence
 block. A dispatch remains pending until completion and application checks.
+Engine release workflows record the exact workload identities and image digests
+after deployment. An explicit SHA can select the original successful receipt
+for an image-only rollback through the same local cloud connection used by
+`hv_deploy`. Verify the producer against its committed workflow, spec, bindings
+and release attempt, including the application SHA's membership on the release
+branch. Keep data, current runtime settings and the release-command job out of
+the rollback plan. Application data compatibility requires separate verification.
+
 Direct-provider receipts and an old spec revision cannot authorize rollback
 without an immutable release capability. [Read-only recovery preparation](../rollback-recovery-preparation.md)
 does not create that authority or certify historical artifacts as executable.
@@ -178,3 +251,34 @@ Apple mutations. A successful overall run or matching build number cannot prove
 that provenance. Preserve app-scoped concurrency and the current
 [API/mobile contract](../api-mobile-releases.md); optional mobile capabilities do
 not become prerequisites for a server deployment.
+
+## Scheduled Cloud Run observations
+
+An environment with Cloud Run workloads and `runtimeObservation.branch` uses
+a dedicated Google service account and Workload Identity Federation pool. The trust condition
+binds the numeric GitHub repository ID, repository name, exact collector
+workflow file, verified default branch, GitHub-hosted runner, event, and
+first run attempt. The collector assumes the account without a stored key.
+Google grants `logging.logEntries.list` at project scope, so this identity
+can read non-private log entries across that Google project. The collector
+queries logs for the applied Cloud Run workloads only. Each bound scheduled
+job grants `run.executions.list` on that job.
+
+Use `hv_plan` and `hv_apply` to review and apply Google monitoring changes.
+When infrastructure changes first, run another plan after it settles. The
+monitoring plan uses the applied identities and shows the Google project
+administrator changes. `hv_launch` with `stopAfter: "infrastructure"` also
+walks through these stages. Review the selected grants, dashboard and alert
+policies, then approve the saved plan. Commit the exported workload observer
+binding and generated workflow to the default branch when prompted.
+
+Cloud Monitoring tracks dedicated Cloud SQL instance CPU, Redis memory
+utilization, Pub/Sub subscription backlog age and Cloud Storage server errors.
+On a shared Cloud SQL server, Hypervibe monitors deadlocks for the bound
+tenant database. Server-wide CPU is shared across tenants.
+A resource-only environment gets native monitoring without a GitHub identity.
+After the last workload is removed, the same review revokes collector access
+and retains applicable resource charts. Removing monitoring revokes the
+grants and removes the dashboard and alerts. Hypervibe disables and retains
+previously created accounts, pools and providers so the environment can resume
+monitoring during Google's soft-deleted-name retention period.

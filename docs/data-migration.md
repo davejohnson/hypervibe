@@ -4,17 +4,89 @@ Choose how the data will move before pausing the app. Application maintenance
 pauses the app while you copy data yourself. Automated data migration copies
 whole databases and buckets through a separate reviewed Hypervibe plan.
 
+## Inspect a Railway PostgreSQL source
+
+Use `hypervibe migrate --from production --to rehearsal --inspect-source` to review an inspection of the source PostgreSQL database. The saved action identifies the Railway project, environment, database deployment, image digest, replica and volume. It requires an existing Railway connection with the absolute paths `sshIdentityFile` and `sshKnownHostsFile` for an already registered key and independently trusted host keys.
+
+To add those paths to a verified Railway connection, put the two fields in a private JSON file. Include `sshProjectId`, the native Railway project UUID, to restrict use of the SSH identity to that project. Attaching just the SSH settings to an existing global or wildcard connection requires this field. It remains optional when replacing a connection’s full credentials, including the API token. Run `hypervibe connections --provider railway --scope <existing-scope> --credentials-ref file:/absolute/path/to/paths.json`. Use `--scope global` for a global connection. Hypervibe preserves the saved API credential, checks the local file ownership and permissions, and saves the paths. The approved inspection checks SSH access to the selected replica.
+
+On another machine, register that machine’s public key with Railway and attach its local file paths to Hypervibe. You can transfer the public gateway key your team trusts over an authenticated channel. Each machine keeps its own private key. If the gateway presents a different key, SSH stops for a new trust decision. [Railway SSH keys](https://docs.railway.com/cli/ssh#manage-ssh-keys)
+
+After approval, Hypervibe runs one fixed catalog query over the local PostgreSQL socket in that running replica. It reports the server version, number of user tables and estimated live rows. The database must use a supported PostgreSQL image, a single running replica and a private database URL matching the local database name and standard port. The check opens no ports and creates no services. A later Google Cloud migration to the same named destination can reuse the version for sizing while the reviewed source identity still matches. An explicit `--inspect-source` review asks for fresh statistics. The estimates describe the selected database at inspection time and supply no copy or cutover authority.
+
+The destination name scopes the approval. It may refer to an AWS, Azure or Google Cloud environment, or one you have not created. Inspection leaves the destination untouched. For AWS Aurora sources, `hv_db_query` supports bounded catalog reads through the Data API when the environment has its application query credential. For private Azure PostgreSQL, `hv_inspect` can check server metadata. SQL inventory needs a private connector that Hypervibe does not yet provide.
+
+Guided migration defaults new destinations to Google Cloud. It can import runtime settings into an existing AWS destination. Guided data transfers to AWS and guided migration to Azure are unavailable.
+
 ## Railway to Google Cloud
 
 Prepare a separate Cloud Run environment and check the app on its temporary
 hostname. A working target does not establish that the production data can move.
-The guided GCP transfer still needs a separately approved execution and a private handoff for the database dump URL and bucket credentials.
-Railway PostgreSQL and Railway bucket copies that need this handoff are blocked.
-A fresh comparison of private Railway and Cloud SQL databases also needs
-reviewed native jobs. A historical receipt only describes the earlier copy.
-The application pause and forwarding flow below is a separate capability.
-Follow [the private transfer implementation](https://github.com/davejohnson/hypervibe/issues/747)
-and [the GCP rehearsal](https://github.com/davejohnson/hypervibe/issues/254).
+`hv_migrate` copies a Railway PostgreSQL database and Railway buckets into the
+Google Cloud environment and checks the copy: every table's rows and content
+checksum, every file's bytes. It was run live once, on 2026-11-26: a Railway
+production environment (PostgreSQL 16, 12 tables, about 2,600 rows, and a
+bucket of 221 files, 7.9 MB) was copied into an existing Google Cloud
+environment and every table and file matched; the copy took about nine
+minutes and the source kept serving. A first attempt that day failed at the
+restore because the copy used PostgreSQL 18 tools against version 16 servers;
+the tools now follow the two servers' versions. After that failure the
+temporary secret, the job and the export file were all found removed. Not run
+live: the final cutover, a repeat copy over a verified one, an interrupted
+copy, a source and target on different PostgreSQL versions, and a database or
+bucket of any real size.
+
+Review the maintenance window with `hv_migrate cutover=true`. After approval,
+pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies the Railway
+workloads are paused, makes the final copy, and saves the result when the
+database and files match. It then finishes the Google Cloud release and
+forwards the hostname. If the release or traffic switch is still pending,
+continue the same cutover. Hypervibe reuses the matched copy while the
+same source pause and destination are in effect. If either changes, the
+next preview describes the replacement copy for approval. Any required
+staging promotion still applies. The guided copy covers PostgreSQL and application
+buckets. A Railway service with a mounted data volume needs its files moved
+separately before cutover.
+
+Ongoing backups run independently of the move. When Railway has a daily policy,
+a new Google Cloud target requests backups for its database and application
+buckets. An existing target keeps its settings. Review
+`database.automatedBackups` in its infrastructure plan and
+`storage.<name>.automatedBackups` for each application bucket with
+`hv_plan scope="backups"`. Check recovery points with `hv_status`.
+Keep the Railway archive for its earlier recovery points.
+
+The database is exported inside Railway by a temporary task and uploaded to the
+Google Cloud project's bucket; a temporary Cloud Run job downloads it and
+restores it. Files are copied by a temporary Cloud Run job that reads the Railway
+bucket. Each job needs something private of the source: the signed link to the
+export, or the Railway bucket's access keys. Hypervibe puts each in a temporary
+secret in the Google Cloud project just before the job, gives the job a
+reference to one exact version of it, and deletes it when the job ends. If
+Hypervibe is interrupted, whatever `hv_migrate` is asked next removes what was
+left before doing anything else. For ten minutes after an interruption it may
+answer "try again in N minutes" instead: a job being created or started at that
+moment has to be given time to appear or not. Secret Manager also deletes the
+secret by itself an hour after the job's time limit.
+
+The export file is a copy of the whole database. Hypervibe deletes it from the
+bucket as soon as the restore job has ended, whether it succeeded, refused or
+failed, and removes one left by an interrupted copy the next time `hv_migrate`
+runs. A copy whose export file could not be deleted does not count. If the
+bucket keeps deleted files for a recovery period (soft delete), the file stays
+recoverable for that period.
+
+While a job runs, the app in that Google Cloud project could read the temporary
+secret, because the app's identity can read every secret of its project. This
+was accepted on 2026-11-26: one owner holds both sides of a migration. The
+approval for the copy says so. The separate copy account and restricted
+container described below are not used by this copy.
+
+Still missing: a fresh comparison (`verifyOnly`) of a private Railway database
+is refused, so the proof of a Railway database copy is the check made by the
+copy itself. A historical receipt only describes the
+earlier copy. The application pause and forwarding flow below is a separate
+capability. See [the GCP rehearsal](https://github.com/davejohnson/hypervibe/issues/254).
 
 To prepare a job for one file bucket, use `hv_connections` with action
 `prepare`, provider `cloudrun`, `migrationAccess="prepare-bucket-copy"`,
@@ -23,8 +95,13 @@ To prepare a job for one file bucket, use `hv_connections` with action
 shows the unscheduled job and the grants allowing its dedicated account to
 read and add objects in that Google Cloud bucket. Approve the review in the
 browser and resume the same request with its `gcpSetupPlanId`. Setup leaves
-the job idle. A separately reviewed private credential handoff and execution
-are still needed to transfer files. PostgreSQL migration has its own prerequisites.
+the job idle. If setup stops during its final check, resume the same approved
+plan ID. Hypervibe can verify the existing job and both permissions against
+the saved plan without repeating the cloud changes. The review keeps the
+original attempt and shows when verification succeeded. `hv_migrate` does not use
+this prepared job: it copies files with a temporary job of its own, as described
+above. Whether to finish or remove this separate route is undecided
+([#747](https://github.com/davejohnson/hypervibe/issues/747)).
 
 For a prepared Railway source and Cloud Run destination, preview the copy
 account and its empty global Secret Manager container with
@@ -75,9 +152,8 @@ Hypervibe checks cleanup of the jobs, the test version and the exact file
 generation. Google keeps metadata for the destroyed secret version. The
 preview shows any bucket soft-delete period, during which the deleted test
 file is recoverable. A failed or unfinished check leaves access unverified.
-A passing check records the two accounts' access at that time. Moving Railway
-credentials and customer data still requires the separate private handoff
-and approved copy plan.
+A passing check records the two accounts' access at that time. `hv_migrate`'s
+copy does not use this restricted route.
 
 To retest only the app account's direct access to an export file, preview
 `migrationAccess="verify-export-file-access"` for the same project, source
@@ -202,6 +278,112 @@ To show the 503 page again, set `maintenance.page: "active"`, leaving
 `enabled: true`, `mode: "application"`, and `domainTarget` in place, then plan
 and apply. This changes the existing route back to the page without restarting
 the source. It does not stop the target or other clients from writing data.
+
+### Transfer the forwarded hostname before retiring Railway
+
+Once the paused Railway environment forwards its hostname to a healthy Cloud Run
+web service, declare the existing Worker route on the target with `hv_spec`.
+Use the real public hostname, the target web service name and the name of the
+paused source environment. For example, the target environment can include
+
+```json
+{
+  "edgeDomain": {
+    "hostname": "example.com",
+    "service": "web",
+    "fromEnvironment": "production"
+  }
+}
+```
+
+Keep the source's reviewed forwarding and maintenance settings during the
+transfer. Run `hv_plan env="next" scope="domain-handoff"` on the target and
+review each saved plan before applying its exact actions. Repeat the target
+plan after each apply. Hypervibe keeps the Worker serving requests and changes
+the existing proxied CNAME in place to the provider-issued Cloud Run hostname.
+It checks the Worker marker and the public application response before
+releasing the exact Railway attachment. Once Railway confirms absence, any
+managed Railway verification TXT records get their own removal review. A final
+step moves the Worker and its private DNS state ownership to the target.
+Cloudflare proxying remains enabled because Workers routes require a proxied DNS
+record. [Cloudflare Workers routes](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+
+The transfer supports an adopted Cloudflare CNAME in a source DNS state that
+contains its traffic record and optional source-verification TXT records.
+Other managed consumers sharing that state block the transfer. Unmanaged TXT
+records stay in the zone. A target handoff plan showing `noop` verifies the
+target's DNS ownership, Worker and public response independently of Railway.
+`hv_status` shows the public URL alongside the native origin and checks whether
+the Worker is serving. Service health checks use the retained public hostname.
+You can then remove the source's domain, DNS, forwarding and maintenance intent
+and review its infrastructure retirement separately. The handoff itself keeps
+the source workloads paused and preserves its data. Local plan/apply tests cover
+the transfer and recovery from a lost release acknowledgement. Live handoff
+remains unverified. Target teardown is blocked while the target forwards the
+hostname. Hypervibe also protects the local project, environment and service
+records that hold the active route.
+
+`hv_status` names the Cloudflare Worker that forwards the hostname. Its name
+starts with `hv-maintenance-` for historical reasons, but it carries live
+traffic: do not delete it in Cloudflare.
+
+### Stop forwarding a moved hostname
+
+To give the hostname up, for example before tearing the target down or
+pointing the address somewhere else, remove `edgeDomain` from the target
+environment with `hv_spec`. Then run `hv_plan env="next" scope="domain-handoff"`
+on the target, review and apply the step, and run the same plan again for the
+second step. Until both are applied, every other plan and the teardown of that
+environment stay blocked and say so. Putting `edgeDomain` back before applying
+the first step keeps forwarding as it was. There is no undo after that; finish
+both steps and point the address where you want it.
+
+1. **Remove the DNS record.** The DNS engine removes the one proxied CNAME
+   Hypervibe manages for the hostname. The address stops working for visitors
+   until you point it somewhere else.
+2. **Remove the Worker and route.** Hypervibe checks that the route in
+   Cloudflare is still the recorded one, removes the route and the Worker,
+   confirms the route is gone, and only then forgets the hostname on both
+   environments.
+
+DNS goes first so that visitors never reach the app through a hostname it does
+not answer to. Both steps are safe to repeat after a lost response or a partial
+failure: an interrupted DNS change is recovered by the next plan, and a route
+or Worker that Cloudflare confirms is already gone lets the second step finish.
+If Cloudflare cannot be read or the route no longer matches the record, the
+step stops, removes nothing and keeps the record. The old environment keeps its
+marker of the move if it has started DNS records of its own since, because
+that marker also keeps those records in a separate state. A missing or
+unreadable local record blocks the release; rebuilding one by observation is
+not implemented. Local plan/apply tests with fakes cover these paths. Stopping
+forwarding has not been run against live Cloudflare.
+
+**Working from another computer.** The record of a moved address is never
+written to the committed bindings file, so that a file in the repository cannot
+claim an address. When the destination is on Google Cloud with
+`hosting.managementState: project`, Hypervibe also keeps the record, and the
+DNS state behind it, in the project's own cloud storage next to the
+infrastructure state. A record made before this existed is published the next
+time that environment is planned, launched or applied (`hv_status` only reads
+both copies and says how they compare); the
+result says so. A teammate's computer with no record then uses the shared one,
+and either computer can stop the forwarding. Stopping it clears the shared
+copy. If a computer's copy and the shared copy differ, Hypervibe stops and asks
+which to use; answer with `hv_plan scope="domain-handoff"` and
+`sharedRecord="use-shared"` or `sharedRecord="keep-local"`. If the shared copy
+cannot be read, plans for that environment stop until it can.
+
+A DNS change that was interrupted must be finished on the computer that started
+it. A destination that keeps its records on one computer
+(`managementState: local`) works as before: only that computer can see or
+change the record. The shared copy is covered by tests with a fake store. It
+has not been read from or written to live Google Cloud Storage, and the DNS
+state has not been used from the project store against live Cloudflare.
+
+Before shutting down Railway, run `hv_migrate retirementStatus=true` with the project,
+`from` and `to`. It reads the public route, source workload inventory and
+recorded copy, then lists callback, write, shared-resource and billing checks
+that still need evidence. A shutdown requires its own reviewed plan.
 
 ### Resume the source
 

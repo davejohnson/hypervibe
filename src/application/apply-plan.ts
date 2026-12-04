@@ -1,3 +1,7 @@
+import { applyTestInbound } from './test-inbound-email.js';
+import { redactExactValues } from '../utils/redact-exact-values.js';
+import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
+import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
@@ -8,13 +12,16 @@ import { applyDatabaseCredentialAliases, verifyDatabaseCredentialAliases } from 
 import { applyDatabaseFreshInitialization } from '../domain/services/database-fresh-initialization.service.js';
 import { hasPendingDatabaseInitialization } from '../domain/plan/database-initialization.contract.js';
 import { databaseSeedGeneration } from '../domain/services/database-seed-generation.js';
+import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
+import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { databaseBootstrapActionSchema, hasPendingDatabaseBootstrap, matchesDatabaseBootstrapObservationOrCleanup } from '../domain/plan/database-bootstrap.contract.js';
 import { applyDatabaseBootstrap } from '../domain/services/database-bootstrap.service.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
 import { applyDatabaseScopeBinding } from './apply-database-scope-binding.js';
-import { PlanService } from '../domain/plan/plan.service.js';
+import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/plan/plan.service.js';
+import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { isScopedSecretAction, scopedSecretObservation } from '../domain/plan/scoped-secrets.js';
 import { deploymentPrerequisitePhase, isManagedCiCredentialAction } from '../domain/plan/plan-stage.js';
 import { compileManagedBackupFiles } from '../domain/services/managed-backup-workflows.service.js';
@@ -36,9 +43,16 @@ import {
   specToBootstrapParams,
 } from '../domain/spec/spec-bootstrap.js';
 import { executeBootstrap } from '../domain/services/bootstrap.service.js';
+import { isManualNativeDeploy } from '../domain/services/deploy-source.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { applyInfrastructureEngine } from './infrastructure-engine.js';
+import { cloudEngineFor } from './cloud-engines.js';
+import { anyBucketBackupDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import { applyDnsPlan } from './dns-hosting.js';
+import { applyDomainHandoff } from './domain-handoff.js';
+import { publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
+import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
+import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { getDnsBindingIdentity, hasOwnedDnsRecords } from './dns-engine.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
@@ -56,6 +70,7 @@ import {
   immutableSecretConflict,
   liveHashesForSecret,
   recordDelegatedSecretBinding,
+  recordAcceptedLiveSecretBinding,
   type DelegatedSecretInputRequirement,
 } from '../domain/services/delegated-secret.service.js';
 import { recordRuntimeRolloutRequirements } from '../domain/services/runtime-rollout.service.js';
@@ -69,6 +84,8 @@ import { resolveDevOpsSelection, resolveGitHubActionsSelection } from '../domain
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import {
   applyGitHubCollaboration,
+  isGitHubCollaborationAction,
+  shouldPlanGitHubCollaboration,
   resolveCollaborationRepository,
 } from '../domain/services/repo-collaboration.service.js';
 import {
@@ -82,6 +99,7 @@ import {
 import { setupCustomDomain, teardownCustomDomain } from '../domain/services/domain.service.js';
 import {
   DOMAIN_ADOPT_OPERATION,
+  completeHostingDomainInventory,
   DOMAIN_DETACH_OPERATION,
   DOMAIN_RETARGET_OPERATION,
   desiredDomainServiceName,
@@ -93,7 +111,7 @@ import {
   connectionSetupDetails,
   type ConnectionGuidanceContext,
 } from '../domain/services/connection-guidance.js';
-import { githubPackagePullSetupKeys } from '../adapters/providers/github/package-pull.js';
+import { githubPackagePullSetup } from '../adapters/providers/github/package-pull.js';
 import { removeServiceBinding, serviceBindingFor } from '../domain/services/spec.service.js';
 import { removeHostingEnvVars, syncHostingEnvVars } from '../domain/services/hosting-env.service.js';
 import {
@@ -139,7 +157,11 @@ import {
   resolveEmailIntegrationState,
 } from '../domain/services/email-plan.service.js';
 import {
+  applyNativeAutoDeploy,
   applyProviderNativeDeploySourceAction,
+  currentNativeAutoDeployTarget,
+  desiredNativeAutoDeploy,
+  isNativeAutoDeployAction,
 } from '../domain/services/provider-native-deploy-source.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
@@ -385,7 +407,12 @@ function requiredCredentialKeys(block: ConnectionBlock): string[] {
     : [];
 }
 
-/** Select only dotenv inputs relevant to the exact missing credential roles. */
+/**
+ * Select only dotenv inputs relevant to the exact missing credential roles.
+ * A key Hypervibe takes on its local page gets no slot, unless the same
+ * connection also needs a value only a file can supply: one file reference
+ * then reads them all.
+ */
 export function connectionLocalEnvInputs(
   blocks: ConnectionBlock[]
 ): ConnectionLocalEnvInput[] {
@@ -394,8 +421,10 @@ export function connectionLocalEnvInputs(
     const required = new Set(requiredCredentialKeys(block));
     if (required.size === 0) continue;
     for (const provider of providerRegistry.connectionProviders(block.provider)) {
-      for (const input of providerRegistry.getMetadata(provider)?.credentials?.localEnvInputs ?? []) {
-        if (!input.credentialKeys.some((key) => required.has(key))) continue;
+      const inputs = (providerRegistry.getMetadata(provider)?.credentials?.localEnvInputs ?? [])
+        .filter((input) => input.credentialKeys.some((key) => required.has(key)));
+      if (inputs.every((input) => input.connectPage)) continue;
+      for (const input of inputs) {
         if (!byKey.has(input.envKey)) {
           byKey.set(input.envKey, {
             envKey: input.envKey,
@@ -409,16 +438,26 @@ export function connectionLocalEnvInputs(
   return [...byKey.values()].sort((left, right) => left.envKey.localeCompare(right.envKey));
 }
 
+/** Every connection key Hypervibe takes on its local page instead of a `.env` slot. */
+export function connectPageEnvKeys(): string[] {
+  return [...new Set(providerRegistry.all().flatMap((provider) =>
+    (provider.metadata.credentials?.localEnvInputs ?? []).filter((input) => input.connectPage).map((input) => input.envKey)))].sort();
+}
+
 function providerConnectionSetup(
   block: ConnectionBlock,
   options: { project?: string; gitRemoteUrl?: string } = {}
 ) {
-  const scope = block.scope
+  const keys = requiredCredentialKeys(block);
+  const repository = block.scope
     ?? (block.provider === 'github' ? parseGitHubRepoFromRemote(options.gitRemoteUrl) ?? undefined : undefined);
+  // With only GitHub's package key missing, the command names the saved connection that receives it.
+  const scope = block.provider === 'github' && keys.length === 1 && keys[0] === 'packageReadToken'
+    ? githubPackagePullSetup(repository).scope : repository;
   const details = connectionSetupDetails(block.provider, {
     scope,
     project: options.project,
-    requiredCredentialKeys: requiredCredentialKeys(block),
+    requiredCredentialKeys: keys,
   });
   const localEnvInputs = connectionLocalEnvInputs([block]);
   return {
@@ -442,10 +481,12 @@ export function connectionRecoveryHint(
   const packageRoles = uniqueBlocks.filter(block => block.provider === 'github')
     .map(requiredCredentialKeys).find(keys => keys.includes('packageReadToken'));
   const packageReadHint = !packageRoles ? '' : packageRoles.includes('apiToken')
-    ? ' For GitHub Actions image deploys, a combined classic PAT with repo, workflow and read:packages can be explicitly mapped to both roles.'
-    : ' For GitHub Actions image deploys, add the read:packages token to the existing repository connection.';
+    ? ' After the GitHub sign-in, Railway also needs one pasted GitHub key (read:packages) to pull the app\'s private image; connectionSetup shows how.'
+    : ' Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image; add it to the saved GitHub connection.';
   const after = options.after ? ` ${options.after}` : '';
-  return `This task needs provider access that is not connected on this Mac (${providers}).${setupPages ? ` Recommended credential page(s): ${setupPages}.` : ''} Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use the exact connection command shown in connectionSetup: ${commands}.${packageReadHint} Replace /absolute/path with the real local path. Do not call this an abstract "Hypervibe credential flow"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies.${after}`;
+  // A browser sign-in has nothing to save or paste.
+  const pasted = commands.includes('credentialsRef=');
+  return `This task needs provider access that is not connected on this Mac (${providers}).${setupPages ? ` Recommended credential page(s): ${setupPages}.` : ''} ${pasted ? 'Save the credential outside chat in an exported environment variable, a gitignored dotenv file, or a local JSON file, then use' : 'Use'} the exact connection command shown in connectionSetup: ${commands}.${packageReadHint}${pasted ? ' Replace /absolute/path with the real local path.' : ''} Do not call this an abstract "Hypervibe credential flow"; show these concrete links and commands. If the credential is not controlled by this user, prepare a value-free handoff naming the provider, scope, and blocked task. Do not bypass Hypervibe with provider CLIs or rerun plan/apply/deploy before the connection verifies.${after}`;
 }
 
 export function connectionRecoveryDetails(
@@ -584,7 +625,7 @@ export function splitActionScopedConnectionBlocks(
     const blocks: ConnectionBlock[] = [];
     if (registry.length) blocks.push({
       provider: 'github', ...(repository ? { scope: repository } : {}),
-      requiredCredentialKeys: githubPackagePullSetupKeys(repository),
+      requiredCredentialKeys: githubPackagePullSetup(repository).requiredCredentialKeys,
       reason: missingProviderSecretsMessage(provider, registry, { project: context.project, scope: repository }),
     });
     if (providerSecrets.length) blocks.push({
@@ -693,13 +734,15 @@ async function executeRepositoryPlanApply(
         error: 'Re-run hv_plan.',
       };
     }
+    const actionRepository = authority.capability === 'github.collaboration.sync'
+      ? resolveCollaborationRepository(projectForApply, params.spec) : expectedRepository;
     if (
-      action.resource.name !== expectedRepository
+      action.resource.name !== actionRepository
       && authority.capability !== 'github.delegated-secret.sync'
     ) {
       return blockedActionIdentity(
         action,
-        `Reviewed repository is ${action.resource.name}; desired state currently targets ${expectedRepository ?? 'no repository'}.`
+        `Reviewed repository is ${action.resource.name}; desired state currently targets ${actionRepository ?? 'no repository'}.`
       );
     }
     switch (authority.capability) {
@@ -803,15 +846,82 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const envName = loaded.document.environmentName;
   const planScope = loaded.document.scope ?? 'full';
+  if (planScope === 'native-commit-release') {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+      reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
+  }
+  const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
+    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
+  if (repositoryChanges) {
+    const canonical = repositoryEnvironment(spec);
+    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), planScope === 'credentials' ? canonical : envName);
+    if (issue || planScope !== 'credentials' && envName !== canonical) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+        reason: issue ?? 'This plan targets a different repository owner. Review the repository settings and plan again.' }] };
+    }
+  }
+  if (planScope === 'recaptcha' || planScope === 'recaptcha-install') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'google-recaptcha',
+      reason: 'Use hv_apply to apply the exact Google reCAPTCHA review.' }] };
+    const { applyRecaptcha } = await import('./recaptcha.js');
+    const result = await applyRecaptcha(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  if (planScope === 'spend') {
+    const action = billingReadAction.safeParse(loaded.document.actions[0]);
+    const cloud = cloudEngineFor(spec, envName);
+    if (!cloud?.applySpend || !action.success || cloud.id !== action.data.resource.provider || loaded.run.projectId !== project.id || loaded.run.environmentId !== action.data.metadata.environmentId
+      || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
+    return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
+  }
+  if (planScope === 'test-inbound-email') {
+    if (invalidSpec) return invalidSpec;
+    const result = await applyTestInbound(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  // A moved address is decided from the copy teammates share. Bring this computer's copy up to date before any step reads it.
+  const movedDnsSource = planScope === 'dns-engine' && loaded.document.dns?.source?.kind === 'domain-handoff'
+    ? handoffReviewSchema.safeParse(loaded.document.dns.source.review).data?.targetEnvironment : undefined;
+  const movedTarget = movedDnsSource ?? envName;
+  for (const environmentName of new Set([envName, movedTarget])) {
+    const shared = await syncMovedDomainRecord(ctx, { project, spec, environmentName });
+    if (shared.blocked) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: shared.blocked }] };
+  }
+  if (planScope === 'domain-handoff') {
+    if (invalidSpec) return invalidSpec;
+    const result = await applyDomainHandoff(ctx, { ...params, environmentName: envName });
+    const unpublished = await publishMovedDomainRecord(ctx, { project, spec, environmentName: envName });
+    return { kind: 'executed', envName, result, actionScopedWarnings: unpublished ? [unpublished] : [] };
+  }
+  if (planScope !== 'dns-engine' || loaded.document.dns?.source?.kind !== 'domain-handoff') {
+    const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
+      (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
+    if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };
+  }
+  if (planScope === 'bucket-backups') {
+    if (invalidSpec) return invalidSpec;
+    const engine = cloudEngineFor(spec, envName);
+    const descriptor = anyBucketBackupDescriptorSchema.safeParse((loaded.document.engine as { bucketBackup?: unknown })?.bucketBackup);
+    if (!engine || !descriptor.success || descriptor.data.provider !== engine.id || loaded.run.projectId !== project.id) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
+        reason: 'The saved bucket backup plan belongs to a different project or cloud. Plan the selected environment’s backups again.' }] };
+    }
+    const result = await engine.applyBucketBackups(ctx, { project, spec, specRevision: params.specRevision, planId,
+      confirmActions: params.confirmActions ?? [] });
+    return result.kind === 'blocked'
+      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engine.id, reason: result.reason }] }
+      : { kind: result.kind, envName: result.envName, result: result.result, actionScopedWarnings: result.warnings ?? [] };
+  }
   if (planScope === 'dns-engine') {
     if (invalidSpec) return invalidSpec;
     const outcome = await applyDnsPlan(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions ?? [] });
-    return outcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] }
-      : { ...outcome, actionScopedWarnings: [] };
+    if (outcome.kind === 'blocked') return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: outcome.reason }] };
+    const unpublished = movedDnsSource ? await publishMovedDomainRecord(ctx, { project, spec, environmentName: movedDnsSource }) : undefined;
+    return { ...outcome, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
-  if (planScope === 'infrastructure-engine' || planScope === 'domain-registration') {
+  if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions });
@@ -828,7 +938,50 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const projectForPreflight = spec.gitRemoteUrl
     ? { ...project, gitRemoteUrl: spec.gitRemoteUrl }
     : project;
-  const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const recordedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const pauseAutoDeploy = planScope === 'pause-autodeploy';
+  if (pauseAutoDeploy || loaded.document.actions.some(isNativeAutoDeployAction)) {
+    const desired = spec.environments[envName];
+    const block = (reason: string): PlanApplyOutcome => ({ kind: 'blocked',
+      applyBlocked: [{ category: 'prerequisite', provider: desired?.hosting.provider ?? 'hypervibe', reason }] });
+    if (!recordedEnvironment || !desired || !Object.keys(desired.services).length || params.alwaysRunBootstrap
+      || loaded.run.projectId !== project.id || loaded.run.environmentId !== recordedEnvironment.id
+      || desiredNativeAutoDeploy(desired, pauseAutoDeploy) === undefined
+      || !providerRegistry.getMetadata(desired.hosting.provider)?.orchestration?.nativeBranchDeploy?.environmentAutoDeploy) {
+      return block('Automatic deployment changes require the reviewed project, environment and provider-native branch source.');
+    }
+    const expectedSource = planService.expectedDeploySource(projectForPreflight, envName, desired);
+    if (!expectedSource || (Array.isArray(loaded.document.reviewBlockers) && loaded.document.reviewBlockers.length)
+      || loaded.document.actions.some(action => resolvePlanActionAuthority(action)?.capability !== 'hosting.auto-deploy.set'
+        || !currentNativeAutoDeployTarget(action, recordedEnvironment, desired, expectedSource, pauseAutoDeploy))) {
+      return block('The saved plan has an unresolved trigger or its target changed. Run hv_plan again before changing automatic deployment.');
+    }
+    const connections = planService.providerPreflight([desired.hosting.provider]);
+    if (connections.length) return { kind: 'blocked', applyBlocked: connections };
+    const { observed } = await planService.observeEnvironment(projectForPreflight, recordedEnvironment, desired, { hostingOnly: true });
+    const fresh = planService.nativeDeploySourcePlan(projectForPreflight, envName, recordedEnvironment, desired, observed, pauseAutoDeploy);
+    const reviewed = new Set(loaded.document.actions.map(action => action.id));
+    for (const action of fresh.actions) {
+      if (!action.verified || action.metadata?.blockedReason) return block(action.reason);
+      if (!reviewed.has(action.id)) return block('Another service now needs a trigger change. Run hv_plan to review the current targets.');
+    }
+    const result = await executor.execute({ planRunId: planId, confirmActions: params.confirmActions, currentSpecRevision: params.specRevision,
+      handler: async action => {
+        const current = ctx.repos.environments.findByProjectAndName(project.id, envName);
+        if (!current || current.id !== loaded.run.environmentId) return { success: false, status: 'blocked', message: 'The reviewed environment binding changed.' };
+        return applyNativeAutoDeploy({ project: projectForPreflight, environment: current, environmentSpec: desired,
+          expectedSource: planService.expectedDeploySource(projectForPreflight, envName, desired), action, pause: pauseAutoDeploy });
+      } });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  const reviewedNamespace = loaded.document.actions.find(action =>
+    action.metadata?.operation === HOSTING_ENVIRONMENT_ENSURE_OPERATION && action.metadata.reviewedProjectBinding !== undefined);
+  const environment = reviewedNamespace
+    ? reviewedHostingEnvironment(project, recordedEnvironment, reviewedNamespace, planService) : recordedEnvironment;
+  if (reviewedNamespace && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: reviewedNamespace.resource.provider,
+      reason: 'The shared project binding changed after the environment was reviewed. Run hv_plan again.' }] };
+  }
   try {
     const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
     if (pendingVariables && (planScope !== 'full' || envName !== pendingVariables
@@ -846,11 +999,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
     && ctx.repos.components.findByEnvironmentId(environment.id).some(component =>
       component.id === bootstrapAction.metadata?.componentId
       && matchesDatabaseBootstrapObservationOrCleanup(component.bindings, bootstrapAction));
-  if (invalidSpec && !observationOrCleanup && planScope !== 'credentials') return invalidSpec;
+  if (invalidSpec && !observationOrCleanup && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
   // These exceptions depend on the validated persisted scope and, for retained
   // tasks, its exact acknowledged execution. User-supplied scope labels cannot
   // authorize infrastructure through the credential/recovery executor.
-  if (isEngineManaged(spec.environments[envName]) && planScope !== 'credentials' && !observationOrCleanup) {
+  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository' && planScope !== 'credentials' && !observationOrCleanup) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudrun',
       reason: 'Cloud Run infrastructure requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
   }
@@ -900,9 +1053,20 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const rawEnvironmentSpec = spec.environments[envName];
   const envSpec = rawEnvironmentSpec && planScope === 'backup-provisioning'
     ? withBackupStorageDefaults(rawEnvironmentSpec) : rawEnvironmentSpec;
-  if (!envSpec) {
+  if (planScope === 'repository' || !envSpec) {
+    if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id
+      || !environment || loaded.run.environmentId !== environment.id
+      || !(shouldPlanGitHubInfrastructure(spec, envName) || shouldPlanGitHubCollaboration(spec, envName)))) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
+        reason: 'Repository changes require a saved plan for this project and its canonical GitHub environment.' }] };
+    }
+    if (planScope === 'repository' && Array.isArray(loaded.document.reviewBlockers) && loaded.document.reviewBlockers.length) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
+        reason: 'Resolve the blockers in the saved repository review and run hv_plan scope="repository" again.' }] };
+    }
     if (secretsOnly) return { kind: 'env_missing', envName };
     return shouldPlanGitHubInfrastructure(spec, envName)
+      || shouldPlanGitHubCollaboration(spec, envName)
       || shouldPlanGitHubDelegatedSecrets(spec, envName)
       ? executeRepositoryPlanApply(ctx, {
           project,
@@ -921,6 +1085,15 @@ export async function executePlanApply(ctx: CommandContext, params: {
       : { kind: 'env_missing', envName };
   }
 
+  if (planScope === 'migration-source-version') {
+    const reviewed = migrationVersionActionSchema.safeParse(loaded.document.actions[0]);
+    if (!reviewed.success || !environment || params.alwaysRunBootstrap || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The saved private version check belongs to a different environment or workflow.' }] };
+    }
+    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
+      handler: action => applyMigrationSourceVersion(ctx, { project, spec, source: environment, targetName: reviewed.data.metadata.targetEnvironment }, planId, action) });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'database-bootstrap') {
     const reviewedAction = databaseBootstrapActionSchema.safeParse(loaded.document.actions[0]);
     if (loaded.document.databaseBootstrapReady !== true || !environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
@@ -998,6 +1171,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const gaps = Array.isArray(savedGaps) ? savedGaps.filter((gap): gap is string => typeof gap === 'string').join(' ') : '';
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: `Backup readiness is blocked. ${gaps} No provider mutation is authorized; run hv_plan after resolving the reported protection gaps.` }] };
+  }
+  if (planScope === 'domain-adoption') {
+    if (!environment || params.alwaysRunBootstrap || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
+      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The domain adoption plan needs its exact existing environment.' }] };
+    }
+    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
+      handler: action => applyDomain(ctx, project, envName, envSpec, action) });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
   if (planScope === 'database-bindings') {
     if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
@@ -1208,6 +1389,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
     ));
     freshFingerprint = observed ? fingerprintObservedState(observed) : null;
   }
+  if (planScope === 'full' && desiredNativeAutoDeploy(envSpec) !== undefined) {
+    const triggers = planService.nativeDeploySourcePlan(projectForApply, envName, environment, envSpec, observed);
+    if (triggers.actions.length) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: envSpec.hosting.provider,
+      reason: 'Automatic deployment or its source changed after planning. Run hv_plan to review the native trigger before applying other changes.' }] };
+  }
   if (secretsOnly) {
     try {
       const evidence = scopedSecretObservation(environment!, envSpec, observed, loaded.document.overrides!.delegatedSecretKeys!);
@@ -1242,7 +1428,17 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const overrideEnvVars = overrides?.envVarsEncrypted
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.envVarsEncrypted)
     : undefined;
-  const delegatedSecretEnvVars = overrides?.delegatedSecretVarsEncrypted
+  const recaptchaRuntime = overrides?.recaptchaRuntimePairEncrypted
+    ? getSecretStore().decryptObject<{ projectId: string; environmentId: string; revision: number; values: Record<string, string> }>(overrides.recaptchaRuntimePairEncrypted)
+    : undefined;
+  if (recaptchaRuntime && (!secretsOnly || !envSpec.recaptcha || recaptchaRuntime.projectId !== project.id
+    || recaptchaRuntime.environmentId !== environment?.id || recaptchaRuntime.revision !== params.specRevision
+    || !recaptchaRuntime.values || Object.keys(recaptchaRuntime.values).length !== 2
+    || ![envSpec.recaptcha.siteKeySlot, envSpec.recaptcha.legacySecretSlot].every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The private pair must match the reviewed app environment and its two current reCAPTCHA slots.' }] };
+  }
+  let googlePairVerified: Promise<boolean> | undefined;
+  const delegatedSecretEnvVars = recaptchaRuntime ? recaptchaRuntime.values : overrides?.delegatedSecretVarsEncrypted
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.delegatedSecretVarsEncrypted)
     : undefined;
   if (secretsOnly && (!delegatedSecretEnvVars
@@ -1383,6 +1579,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (secretsOnly && (!isScopedSecretAction(action) || capability !== 'hosting.delegated-secret.sync')) {
       return blockedActionIdentity(action, 'Secret-only apply permits only the reviewed delegated secret updates.');
     }
+    if (recaptchaRuntime) {
+      const slots = envSpec.recaptcha!;
+      googlePairVerified ??= import('./recaptcha.js').then(({ verifyRecaptchaInstallSource }) =>
+        verifyRecaptchaInstallSource(ctx, { project, spec, environmentName: envName, specRevision: params.specRevision },
+          { siteKey: recaptchaRuntime.values[slots.siteKeySlot]!, legacySecret: recaptchaRuntime.values[slots.legacySecretSlot]! })).catch(() => false);
+      if (!await googlePairVerified) return blockedActionIdentity(action, 'The reviewed Google key, allowed domains, or private pair could not be verified. Prepare a fresh installation.');
+    }
     if (ciCredentialsOnly && !isManagedCiCredentialAction(action)) {
       return { success: false, status: 'blocked', message: 'This stage can synchronize only reviewed CI credentials; no application or release mutation is authorized.' };
     }
@@ -1457,7 +1660,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       };
     }
     if (capability === 'hosting.environment.ensure') {
-      return ensureHostingEnvironment(ctx, applyProject, envName, action);
+      return ensureHostingEnvironment(ctx, applyProject, envName, action, planService);
     }
     if (capability === 'domain.registration.mutate') {
       const expectedDomain = envSpec.domain?.trim().replace(/\.$/, '').toLowerCase();
@@ -1638,6 +1841,34 @@ export async function executePlanApply(ctx: CommandContext, params: {
         && new Set(destinationServices).size === destinationServices.length
         && [...destinationServices].sort().every((serviceName, index) => serviceName === expectedServices[index]);
 
+      if (metadata?.acceptLive === true) {
+        // Nothing is written: the value the owner set on the provider is re-read, and its fingerprint is
+        // recorded as accepted only if it is still the one that was reviewed.
+        const expectedValueHash = stringField(metadata, 'expectedValueHash');
+        if (!latestEnvironment || !declaredSecret || declaredSecret.ownership !== 'delegated' || !declaredSecret.environments.includes(envName)
+          || action.resource.provider !== envSpec.hosting.provider || stringField(metadata, 'principal') !== declaredSecret.principal
+          || !destinationsMatch || !expectedValueHash || value !== undefined) {
+          return blockedActionIdentity(action, `${key}, its owner or its services changed after this plan was reviewed.`);
+        }
+        let liveNow: ReturnType<typeof liveHashesForSecret>;
+        try {
+          liveNow = liveHashesForSecret((await planService.observeEnvironment(applyProject, latestEnvironment, envSpec, { hostingOnly: true })).observed, destinationServices, key);
+        } catch {
+          return blockedActionIdentity(action, `The live value of ${key} could not be read, so it was not accepted.`);
+        }
+        if (liveNow.state !== 'consistent' || liveNow.hash !== expectedValueHash) {
+          return blockedActionIdentity(action, `The live value of ${key} changed after this plan was reviewed, so it was not accepted.`);
+        }
+        try {
+          recordAcceptedLiveSecretBinding({ environment: latestEnvironment, spec, environmentName: envName, key,
+            valueHash: expectedValueHash, applyRunId: executionContext.applyRunId, actionId: action.id });
+        } catch (error) {
+          return { success: false, message: `Failed to record the accepted value of ${key}`, error: error instanceof Error ? error.message : String(error),
+            data: { requestedCount: destinationServices.length, appliedCount: 0, failedCount: 0, skippedCount: destinationServices.length, bindingRecorded: false, failureStage: 'binding' } };
+        }
+        return { success: true, message: `Accepted the live value of ${key} supplied by ${declaredSecret.principal} without changing it`,
+          data: { requestedCount: destinationServices.length, appliedCount: 0, failedCount: 0, skippedCount: destinationServices.length, bindingRecorded: true } };
+      }
       if (value === undefined || !latestEnvironment) {
         return {
           success: false,
@@ -1877,11 +2108,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
           environment: latestEnvironment,
           service,
           vars: { [action.resource.name]: value },
-          deferDeployment: secretsOnly || envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native',
+          deferDeployment: secretsOnly || isManualNativeDeploy(envSpec.deploy) || envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native',
           ...(secretsOnly ? { requireDeferredSecretUpdate: true } : {}),
         });
         if (!receipt.success) {
-          failures.push(`${serviceName}: ${receipt.error ?? receipt.message}`);
+          failures.push(recaptchaRuntime ? `${serviceName}: the private write could not be verified` : `${serviceName}: ${receipt.error ?? receipt.message}`);
           if (secretsOnly) break;
         } else {
           appliedCount += 1;
@@ -2275,7 +2506,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
     currentSpecRevision: params.specRevision,
     freshObservedFingerprint: freshFingerprint,
     freshIntegrationFingerprints,
-    handler,
+    handler: recaptchaRuntime ? async (action, context) => {
+      try {
+        return redactExactValues(await handler(action, context), Object.values(recaptchaRuntime.values));
+      } catch {
+        return { success: false, status: 'blocked', message: 'Railway could not verify private installation. Prepare a fresh review before releasing the app.' };
+      }
+    } : handler,
   });
 
   // An all-noop plan never reaches the bootstrap fallback; hv_deploy still
@@ -2554,18 +2791,38 @@ async function ensureHostingProject(
   };
 }
 
+/** Reconstruct the exact shared project used to preview this environment without writing it before provider verification. */
+function reviewedHostingEnvironment(
+  project: Project, environment: Environment | null, action: PlanAction, planService: PlanService
+): Environment | null {
+  if (action.metadata?.reviewedProjectBinding === undefined) return environment;
+  const review = asRecord(action.metadata.reviewedProjectBinding);
+  const projectId = stringField(review, 'projectId');
+  if (!environment || !projectId || environment.name !== action.resource.name) return null;
+  const previous = environment.platformBindings.projectId ?? null;
+  if (previous !== review?.previousId && previous !== projectId) return null;
+  const current = planService.sharedProjectBindingForEnvironment(project, environment.name, environment, action.resource.provider);
+  if ('error' in current) return null;
+  const bindings = current.bindings ?? environment.platformBindings;
+  return bindings.provider === action.resource.provider && bindings.projectId === projectId
+    ? { ...environment, platformBindings: bindings } : null;
+}
+
 async function ensureHostingEnvironment(
   ctx: CommandContext,
   project: Project,
   envName: string,
-  action: PlanAction
+  action: PlanAction,
+  planService: PlanService
 ): Promise<ActionResult> {
-  const environment = ctx.repos.environments.findByProjectAndName(project.id, envName);
+  const reviewedEnvironment = () => reviewedHostingEnvironment(project,
+    ctx.repos.environments.findByProjectAndName(project.id, envName), action, planService);
+  const environment = reviewedEnvironment();
   if (!environment) {
     return {
       success: false,
       message: 'Environment not found locally',
-      error: `No local environment "${envName}"`,
+      error: `The reviewed hosting target for ${envName} is missing or changed. Run hv_plan again.`,
     };
   }
   if (
@@ -2611,7 +2868,11 @@ async function ensureHostingEnvironment(
     };
   }
 
-  const receipt = await adapterResult.adapter.ensureEnvironment(environment);
+  const target = action.metadata?.reviewedProjectBinding === undefined ? environment : reviewedEnvironment();
+  if (!target || target.id !== environment.id || target.platformBindings.environmentId !== environment.platformBindings.environmentId) {
+    return { success: false, status: 'blocked', message: 'The reviewed environment binding changed. Run hv_plan again.' };
+  }
+  const receipt = await adapterResult.adapter.ensureEnvironment(target);
   if (!receipt.success) {
     return {
       success: false,
@@ -2650,11 +2911,18 @@ async function ensureHostingEnvironment(
     };
   }
 
-  ctx.repos.environments.updatePlatformBindings(environment.id, {
-    provider: action.resource.provider,
-    projectId,
-    environmentId,
+  const saveBinding = () => ctx.repos.environments.updatePlatformBindings(environment.id, {
+    provider: action.resource.provider, projectId, environmentId,
   });
+  if (action.metadata?.reviewedProjectBinding !== undefined) {
+    const saved = getDb().transaction(() => {
+      const latest = reviewedEnvironment();
+      return latest?.id === environment.id && latest.platformBindings.environmentId === environment.platformBindings.environmentId
+        && saveBinding() !== null;
+    }).immediate();
+    if (!saved) return { success: false, status: 'blocked', message: 'The shared project binding changed while verifying the environment. Run hv_plan again.',
+      data: { projectId, environmentId } };
+  } else saveBinding();
   const created = receiptData?.created === true;
   const data = {
     provider: action.resource.provider,
@@ -2933,8 +3201,8 @@ async function applyDomain(
           .find(([domain]) => domain.toLowerCase() === normalizedDomain)?.[1]
       : undefined;
     if (
-      matches.length !== 1
-      || observedDomainStatus?.providerDomainId !== providerDomainId
+      matches.length !== 1 || !completeHostingDomainInventory(observed, { provider: action.resource.provider, projectId, environmentId })
+      || observedDomainStatus?.providerDomainId !== providerDomainId || observedDomainStatus?.providerVerified !== true
     ) {
       return {
         success: false,
@@ -2959,6 +3227,7 @@ async function applyDomain(
         },
       },
       domainDns: {
+        records: [],
         ...existingDomainBinding,
         name: action.resource.name,
         proxied: booleanField(metadata, 'domainProxy') ?? environmentSpec.domainProxy ?? true,

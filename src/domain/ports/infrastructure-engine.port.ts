@@ -29,6 +29,19 @@ export interface EngineStateIdentity {
   partition: 'environment' | 'project-shared';
 }
 
+export type EngineRetirementScope =
+  | { provider: 'aws'; accountId: string; region: string; prefix: string }
+  | { provider: 'azure'; subscriptionId: string; resourceGroup: string; prefix: string };
+
+export interface AppliedEngineDeclaration {
+  address: string;
+  planId: string;
+  configurationDigest: string;
+  actionId: string;
+  kind: PlanResourceKind;
+  name: string;
+}
+
 export function engineStateKey(identity: EngineStateIdentity): string {
   for (const part of [identity.provider, identity.projectId, identity.environmentId]) {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(part)) {
@@ -48,12 +61,17 @@ export interface EngineResourceChange {
   /** Engine resource type, e.g. `google_cloud_run_v2_service`. */
   type: string;
   action: EngineChangeAction;
+  /** Validated generated PostgreSQL copy name for a reviewed removal. */
+  previousRecoveryCopy?: string;
   /** Top-level attribute paths whose planned values differ (never values). */
   changedAttributes: string[];
   /** Changed/unknown leaf paths for precise approval checks. Numeric steps index lists; an unknown ancestor covers all its descendants. Never includes values. */
   changedAttributePaths: Array<Array<string | number>>;
   /** True when the engine marked any planned attribute as sensitive. */
   hasSensitiveValues: boolean;
+  access?: import('../plan/plan.types.js').PlanFieldDiff[];
+  /** True when this change may widen who can reach or read something. It then needs its own approval. */
+  accessNeedsApproval?: boolean;
 }
 
 /** Hypervibe meaning of one engine resource address. */
@@ -82,7 +100,20 @@ export interface EngineConfiguration {
 }
 
 /** Process environment for the engine plus the exact secret values to redact. */
+/** Runtime-only, resolved from the approved project store and this operator's cloud connection. */
+export interface ProjectEngineState {
+  lineage?: string;
+  backend: Record<string, Record<string, string | boolean | string[]>>;
+  /** OpenTofu's encryption configuration. A production backend uses a native cloud key. */
+  encryption: string;
+}
+
 export interface EngineAuthentication {
+  /** Supply separate credentials for the remote state and the workload provider in this process only. */
+  projectSession?: (backend: ProjectEngineState['backend'], configuration: EngineConfiguration) =>
+    { env: Record<string, string>; configuration: EngineConfiguration };
+  afterProjectStateWrite?: (identity: EngineStateIdentity, lineage: string) => void;
+  projectState?: (identity: EngineStateIdentity) => ProjectEngineState | undefined;
   env: Record<string, string>;
   /** Exact secret values that must be scrubbed from every engine output. */
   redact: string[];
@@ -121,10 +152,14 @@ export interface EngineActionSegment {
   planDigest: string;
   /** sha256 of the generated configuration files. */
   configurationDigest: string;
+  /** Binds a saved plan to the exact project backend and key. Absent on local-state plans. */
+  projectStateDigest?: string;
   engineVersion: string;
   providerVersions: Record<string, string>;
   /** Engine addresses this PlanAction authorizes. */
   addresses: string[];
+  /** Per-address changes when a group both deletes and retains resources. */
+  operations?: Record<string, EngineChangeAction>;
 }
 
 export function engineSegmentOf(action: PlanAction): EngineActionSegment | undefined {
@@ -167,6 +202,12 @@ export interface EngineReleaseResult {
   logs?: { command: 'hv_logs'; arguments: { project: string; env: string; source: 'release-command'; execution: string } };
   status: 'released' | 'failed' | 'unknown';
   imageUri?: string;
+  /** Seen on the provider's final workload read. Names alone cannot identify a restored target. */
+  resourceUid?: string;
+  resourceCreatedAt?: string;
+  releaseIdentity?: { serviceId: string; createdAt: string; configuration: string };
+  /** A recovery operation verified that the target image and command already served before any update. */
+  alreadyServing?: boolean;
   /** Exact registered ECS revision, retained for current-release observations. */
   taskDefinitionArn?: string;
   url?: string;

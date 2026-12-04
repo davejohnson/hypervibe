@@ -6,6 +6,9 @@ interface WorkspaceContext {
   selectedDirectory?: string;
 }
 
+/** A plan can journal its review locally, but cannot publish changes into the checkout. */
+export const checkoutPreview = new AsyncLocalStorage<boolean>();
+
 const workspaceStorage = new AsyncLocalStorage<WorkspaceContext>();
 
 export function currentWorkspaceDirectories(): readonly string[] | undefined {

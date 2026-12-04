@@ -8,6 +8,8 @@ import { engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import { resourceName } from '../../domain/services/resource-names.js';
+import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
 import { applyGcpInfrastructureEngine, resolveEngineContext } from '../infrastructure-engine.js';
@@ -39,10 +41,10 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(type: 'noop' | 'create' = 'create') {
+function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Record<string, unknown>; actions: PlanAction[] }) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'target-test', gitRemoteUrl: 'https://github.com/example/app' });
-  const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: prior });
+  const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: options?.bindings ?? prior });
   for (const [scope, projectId] of [['example/app#gcp:' + production, production], ['example/app#gcp:' + staging, staging], ['example/app', staging]] as const) {
     const row = ctx.repos.connections.create({ provider: 'cloudrun', scope,
       credentialsEncrypted: ctx.secretStore.encryptObject({ projectId,
@@ -52,17 +54,18 @@ function fixture(type: 'noop' | 'create' = 'create') {
     ctx.repos.connections.updateStatus(row.id, 'verified');
   }
   const specFor = (gcpProjectId?: string) => projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    production: { hosting: { provider: 'cloudrun', gcpProjectId, region }, services: { web: {} } },
+    production: { hosting: { provider: 'cloudrun', gcpProjectId, region }, services: { web: {}, ...(options ? { worker: { workloadKind: 'worker', startCommand: 'node worker.js' }, cron: { workloadKind: 'cron', startCommand: 'node job.js', cronSchedule: '0 5 * * *' } } : {}) } },
   } });
   const run = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: {
     kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: environment.name, specRevision: 1, observedFingerprint: null,
     engine: { planId: 'tofu-plan', state: { provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' },
-      gcpProjectId: production, region },
-    actions: [{ id: 'service:web', type, requiresConfirm: true, resource: { kind: 'service', name: 'web', provider: 'gcp' },
+      gcpProjectId: production, region, ...(options ? { observedGenerations: { web: '1', worker: '1', cron: '1' } } : {}) },
+    actions: options?.actions ?? [{ id: 'service:web', type, requiresConfirm: true, resource: { kind: 'service', name: 'web', provider: 'gcp' },
       verified: true, reason: 'Reviewed service', metadata: { engineSegment: { id: 'opentofu:tofu-plan', engine: 'opentofu',
         planDigest: 'p', configurationDigest: 'c', engineVersion: '1.13.9', providerVersions: {}, addresses: ['google_cloud_run_v2_service.web'] } } }],
   } });
   return {
+    owner: environment.id.toLowerCase(),
     state: engineStatePaths({ provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' }),
     context: (selected?: string) => resolveEngineContext(ctx, project, specFor(selected), environment.name),
     launch: () => launchEnvironment(ctx, { project, spec: specFor(production), environmentName: environment.name, specRevision: 1 }),
@@ -138,3 +141,58 @@ it('stops if an older run leaves state during apply preflight', async () => {
   expect(provider).not.toHaveBeenCalled();
   expect(f.read()).toEqual(prior);
 });
+
+it.each(['ordinary update', 'enable billing labels', 'companion removal', 'failed state read', 'approved replacement', 'approved creation', 'approved removal', 'legacy update', 'missing legacy evidence', 'unverified replacement'] as const)(
+  'preserves the original identities across a GCP apply (%s)', async mode => {
+    const releaseResource = resourceName('release-command', { maxLength: 49, scope: [production, 'production'] });
+    const workloads = [
+      { name: 'web', kind: 'services', field: 'serviceId', address: 'google_cloud_run_v2_service.web', resource: 'original-web' },
+      { name: 'worker', kind: 'workerPools', field: 'workerPoolName', address: 'google_cloud_run_v2_worker_pool.worker', resource: 'original-worker' },
+      { name: 'cron', kind: 'jobs', field: 'jobName', address: 'google_cloud_run_v2_job.cron', resource: 'original-cron' },
+      { name: 'release', kind: 'jobs', field: 'jobName', address: 'google_cloud_run_v2_job.release_command', resource: releaseResource },
+    ];
+    const original = { resourceUid: 'previous-uid', environmentLabel: 'original-owner' };
+    const legacy = mode === 'legacy update' || mode === 'missing legacy evidence' || mode === 'unverified replacement';
+    const previous = legacy ? {} : mode === 'enable billing labels' ? { resourceUid: original.resourceUid } : original;
+    const services = Object.fromEntries(workloads.slice(0, 3).map(w => [w.name, { [w.field]: w.resource, ...previous }]));
+    const actions: PlanAction[] = workloads.map(w => ({
+      id: w.name === 'release' ? 'release-job:migrations' : 'service:' + w.name, type: mode === 'enable billing labels' ? 'update' : mode === 'approved creation' ? 'create' : mode === 'companion removal' || mode === 'approved removal' ? 'destroy' : 'replace', requiresConfirm: true,
+      resource: { kind: 'service', provider: 'gcp', name: w.name }, reason: 'Reviewed workload and companion', verified: true,
+      metadata: { engineSegment: { id: 'opentofu:tofu-plan', engine: 'opentofu', planDigest: 'p', configurationDigest: 'c', engineVersion: '1.13.9',
+        providerVersions: {}, addresses: [w.address, 'google_project_iam_member.' + w.name] } },
+    }));
+    vi.stubGlobal('fetch', async () => Response.json({ generation: '1' }));
+    const f = fixture('create', { actions, bindings: { provider: 'cloudrun', projectId: production, environmentId: region, region, services,
+      engine: { kind: 'opentofu', releaseJob: releaseResource, ...(legacy ? {} : { releaseJobIdentity: previous }) } } });
+    let applied = false;
+    vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async request => {
+      if ((!applied && mode === 'missing legacy evidence') || applied && ['failed state read', 'unverified replacement'].includes(mode)) return { ok: true, present: false };
+      const uid = applied && mode !== 'enable billing labels' ? 'next-uid' : original.resourceUid;
+      const label = mode === 'enable billing labels' ? (applied ? f.owner : undefined) : applied ? 'next-owner' : original.environmentLabel;
+      return { ok: true, present: true, value: request.project({ values: { root_module: { resources: workloads.map(w => ({
+        mode: 'managed', type: w.address.split('.')[0], address: w.address, values: { id: `projects/${production}/locations/${region}/${w.kind}/${w.resource}`, uid, labels: label ? { 'hv-environment': label } : {} },
+      })) } } }) };
+    });
+    vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async request => {
+      const replacement = mode === 'approved replacement' || mode === 'unverified replacement';
+      const resource_changes = workloads.flatMap(w => [
+        { address: w.address, type: w.address.split('.')[0], mode: 'managed', change: { actions: replacement ? ['delete', 'create'] : mode === 'approved creation' ? ['create'] : mode === 'approved removal' ? ['delete'] : ['update'] } },
+        { address: 'google_project_iam_member.' + w.name, type: 'google_project_iam_member', mode: 'managed', change: { actions: mode === 'companion removal' ? ['delete'] : ['delete', 'create'] } },
+      ]);
+      if (request.verifySavedPlan) expect(request.verifySavedPlan({ resource_changes })).toBe(true);
+      applied = true;
+      return { outcomes: Object.fromEntries(request.approvedAddresses.map(address => [address, 'succeeded' as const])), diagnostics: [] };
+    });
+    const result = await f.apply(actions.map(a => a.id));
+    expect(applied, JSON.stringify(result)).toBe(true);
+    const recorded = f.read() as { services: Record<string, Record<string, unknown>>; engine: { releaseJobIdentity?: unknown } };
+    if (mode === 'approved removal') {
+      expect(recorded.services).toEqual({});
+      expect(recorded.engine.releaseJobIdentity).toBeUndefined();
+      return;
+    }
+    const expected = mode === 'approved replacement' || mode === 'approved creation' ? { resourceUid: 'next-uid', environmentLabel: 'next-owner' }
+      : mode === 'enable billing labels' ? { resourceUid: original.resourceUid, environmentLabel: f.owner }
+      : mode === 'missing legacy evidence' ? { releaseIdentityUnknown: true } : original;
+    for (const w of workloads) expect(w.name === 'release' ? recorded.engine.releaseJobIdentity : recorded.services[w.name]).toMatchObject(expected);
+  });

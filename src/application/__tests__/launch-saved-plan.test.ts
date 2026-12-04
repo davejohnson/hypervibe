@@ -7,7 +7,10 @@ import * as reviewService from '../local-review-service.js';
 import { formatCommandResult } from '../presentation.js';
 import { browserApprovedRunActions } from '../browser-approved-run.js';
 import { registerHvDevxTools } from '../../tools/hv-devx.tools.js';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { configurationDigest, engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
+import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,6 +24,11 @@ import { CommandRegistry } from '../commands.js';
 import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import * as infrastructure from '../infrastructure-engine.js';
+import { buildCiReleaseConfiguration, ciWorkloadIdentityProvider, ciReleaseIdentity } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import * as setup from '../../domain/services/gcp-project-setup.service.js';
+import * as ciAccess from '../infrastructure-engine-ci.js';
+import * as repository from '../local-repository.js';
+import * as github from '../../domain/services/github-ops.service.js';
 import * as dnsHosting from '../dns-hosting.js';
 import * as engineSecrets from '../engine-secrets.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
@@ -29,6 +37,12 @@ import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.j
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
+import { recordEnginePlan } from '../engine-shared.js';
+import { runCli } from '../../interfaces/cli/run.js';
+import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 let directory: string;
 beforeEach(() => {
@@ -61,6 +75,136 @@ function fixture(secrets: Record<string, unknown> = {}) {
 }
 
 describe('launch exact saved-plan approval', () => {
+  const currentProject = 'example-customer-preview';
+  const otherProject = 'example-customer-live';
+  const repo = 'example/shop';
+  function ciFixture(hosts: Record<string, string | null>) {
+    const f = fixture();
+    const app = { services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } };
+    const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, gitRemoteUrl: 'https://github.com/example/shop.git',
+      environments: Object.fromEntries(Object.entries(hosts).map(([name, id]) => [name, { ...app, hosting: { provider: 'cloudrun', ...(id && { gcpProjectId: id }) } }])),
+    });
+    new ProjectSpecRepository().insert(f.project.id, 2, spec);
+    f.plan.mockResolvedValue({ actions: [] } as never);
+    vi.spyOn(repository, 'localRepositoryFor').mockReturnValue(directory);
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released' }] } as never);
+    vi.spyOn(infrastructure, 'resolveEngineContext').mockResolvedValue({ environment: f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging'), gcpProjectId: currentProject,
+      runtimeServiceAccountEmail: 'runtime@' + currentProject + '.iam.gserviceaccount.com', region: 'us-central1' } as never);
+    vi.spyOn(github, 'getGitHubAdapter').mockReturnValue({ adapter: { getRepository: async () => ({ full_name: repo, id: 123 }) } } as never);
+    vi.spyOn(preparation, 'getDefaultAdminAccessToken').mockResolvedValue('fixture-token');
+    const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
+    return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
+  }
+  it.each([true, false])('uses an exact repository connection for undeclared Google project IDs (verified default: %s)', async verified => {
+    const f = ciFixture({ staging: currentProject, partner: currentProject, standard: null, storefront: otherProject });
+    if (verified) {
+      const connection = f.ctx.repos.connections.create({ provider: 'cloudrun', scope: repo, credentialsEncrypted: f.ctx.secretStore.encryptObject({ projectId: currentProject, credentials: JSON.stringify({ project_id: currentProject }) }) });
+      f.ctx.repos.connections.updateStatus(connection.id, 'verified');
+    }
+    const result = await f.launch();
+    expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'needs_access' });
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(verified ? ['partner', 'staging', 'standard'] : ['partner', 'staging']);
+  });
+  it('uses each implicit environment’s portable Google project instead of inheriting the selected project', async () => {
+    const f = ciFixture({ staging: null, partner: null, storefront: null, undecided: null });
+    for (const [name, project] of Object.entries({ partner: currentProject, storefront: otherProject })) {
+      const env = f.ctx.repos.environments.create({ projectId: f.project.id, name });
+      const region = 'us-central1';
+      f.ctx.repos.environments.updatePlatformBindings(env.id, { projectState: {
+        version: 1, stage: 'active', project: f.project.id, environment: env.id, repository: repo,
+        store: { provider: 'gcp', project, region, bucket: 'hv-state-' + canonicalJsonSha256([repo, f.project.name, project, region]).slice(0, 24) },
+        partitions: [{ partition: 'environment', environmentId: env.id }],
+        googleOperator: { deployment: { email: 'deploy@' + project + '.iam.gserviceaccount.com', id: '123456789' },
+          runtime: { email: 'runtime@' + project + '.iam.gserviceaccount.com', id: '987654321' } },
+      } });
+    }
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(['partner', 'staging']);
+  });
+  it('refuses a sibling declaration that contradicts its existing native Google project', async () => {
+    const f = ciFixture({ staging: currentProject, storefront: currentProject });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'storefront',
+      platformBindings: { provider: 'cloudrun', projectId: otherProject, environmentId: 'us-central1' } });
+    expect((await f.launch()).error).toMatchObject({ code: 'VALIDATION', message: expect.stringContaining('storefront') });
+    expect(f.grant).not.toHaveBeenCalled();
+    f.spec.environments.storefront!.hosting.gcpProjectId = otherProject;
+    new ProjectSpecRepository().insert(f.project.id, 3, f.spec);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    expect(f.grant.mock.calls[0]![0].releases.map(r => r.environmentName)).toEqual(['staging']);
+  });
+  it('keeps a sibling with older engine state and no Google project binding out of a new trust grant', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    const f = ciFixture({ staging: currentProject, inherited: currentProject });
+    const sibling = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'inherited' });
+    const paths = engineStatePaths({ provider: 'gcp', partition: 'environment', projectId: f.project.id, environmentId: sibling.id });
+    mkdirSync(path.dirname(paths.statePath), { recursive: true });
+    writeFileSync(paths.statePath, '{}');
+    expect((await f.launch()).error?.message).toContain('inherited has existing OpenTofu state with no recorded Google Cloud project');
+    expect(f.grant).not.toHaveBeenCalled();
+  });
+  it('previews incomplete Google CI trust changes again and reuses only confirmed access', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    const f = ciFixture({ staging: currentProject });
+    const scope = (environmentName: string) => ({ environmentName, branch: 'main', autoDeploy: false });
+    const releases = [scope('staging')];
+    const number = '987654321';
+    const old = { repository: repo, trust: createHash('sha256').update(JSON.stringify(['123', repo, releases])).digest('hex'),
+      provider: ciWorkloadIdentityProvider(number), releaseIdentity: ciReleaseIdentity(currentProject) };
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { engine: { kind: 'opentofu', ci: old } });
+    const access = { projectId: currentProject, projectNumber: number, repository: repo, repositoryId: '123',
+      runtimeServiceAccountEmail: 'runtime@' + currentProject + '.iam.gserviceaccount.com' };
+    const target = (names: string[]) => ({ projectId: f.project.id, gcpProjectId: currentProject, dataDir: directory, auth: { env: {}, redact: [] },
+      contribution: { id: 'ci-release', configuration: buildCiReleaseConfiguration({ ...access, releases: names.map(scope) }) } });
+    const address = 'google_iam_workload_identity_pool_provider.ci_github';
+    let complete = true;
+    let current = false;
+    const engine: setup.GcpProjectSetupDependencies['engine'] = {
+      plan: async ({ planId, configuration }) => {
+        const segment = { id: planId, engine: 'opentofu' as const, planDigest: 'digest', configurationDigest: 'config', engineVersion: '1', providerVersions: {} };
+        return { ok: true, segmentId: planId, planFile: 'encrypted.tfplan', segment, blockers: [], unmanagedDeletes: [],
+          actions: [...new Set(Object.values(configuration.resources).map(resource => resource.actionId))].map(id => ({
+            id, type: current || id !== 'ci-access:ci_github' ? 'noop' : 'update', verified: true, reason: 'Reconcile workflow trust',
+            resource: { kind: 'ci', name: 'workflow trust', provider: 'gcp' }, metadata: { engineSegment: { ...segment, addresses: [address] } },
+          })) };
+      },
+      apply: async () => ({ outcomes: { [address]: complete ? 'succeeded' : 'failed' }, diagnostics: [] }),
+    };
+    const run = (names: string[], confirm = false) => setup.runGcpProjectSetup({ ...target(names), confirm }, { engine });
+    const narrow = ['staging'], wide = ['moved', 'staging'];
+    expect((await run(wide)).success).toBe(true);
+    expect((await run(wide, true)).success).toBe(true);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    f.grant.mockClear();
+    complete = false;
+    expect((await run(narrow)).success).toBe(true);
+    expect((await run(narrow, true)).success).toBe(false);
+    // The executor retains approved intent even when Google still trusts the old workflow.
+    expect(setup.getGcpProjectSetupContribution(f.project.id, currentProject, 'ci-release', directory)).toEqual(target(narrow).contribution.configuration);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    current = true;
+    f.grant.mockClear().mockImplementationOnce(async () => ({ ...await run(narrow), projectNumber: number,
+      provider: old.provider, releaseIdentity: old.releaseIdentity }));
+    expect((await f.launch()).data).toMatchObject({ status: 'live' });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    f.grant.mockClear();
+    vi.mocked(preparation.getDefaultAdminAccessToken).mockClear();
+    expect((await f.launch()).data).toMatchObject({ status: 'live' });
+    expect(f.grant).not.toHaveBeenCalled();
+    expect(preparation.getDefaultAdminAccessToken).not.toHaveBeenCalled();
+    // An ambiguous widening also invalidates the earlier success, even if the next launch wants the old scope.
+    current = false;
+    expect((await run(wide)).success).toBe(true);
+    expect((await run(wide, true)).success).toBe(false);
+    expect((await f.launch()).data).toMatchObject({ status: 'needs_access' });
+    complete = true;
+    expect((await run(narrow)).success).toBe(true);
+    expect((await run(narrow, true)).success).toBe(true);
+    f.grant.mockClear();
+    expect((await f.launch()).data).toMatchObject({ status: 'live' });
+    expect(f.grant).not.toHaveBeenCalled();
+  });
   it('returns a native result link for completed, differing and incomplete migration comparisons', async () => {
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
     SqliteAdapter.resetInstance();
@@ -199,7 +343,73 @@ describe('launch exact saved-plan approval', () => {
     const f = fixture(); const reviewed = f.saved('reviewed changes'); f.plan.mockResolvedValue(reviewed);
     const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true, data: { status: 'needs_confirmation', planId: reviewed.planRunId, confirmActions: reviewed.confirmActions } });
+    expect(result.data).not.toHaveProperty('accessChanges');
     expect(f.apply).not.toHaveBeenCalled();
+  });
+
+  // The common cloud journey requires reviewing permissions before launch. The
+  // provider plan is supplied offline; history, command and both transports are real.
+  it('shows the proposed public audience and changed secret recipients before launch approval', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'hypervibe.db')).migrate();
+    vi.spyOn(reviewService, 'currentLocalReviewOrigin').mockResolvedValue('http://127.0.0.1:47832/v/test-profile');
+    const f = fixture({ API_KEY: { principal: 'owner', environments: ['staging'], services: ['web'] } });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    const applied = f.saved('Original setup');
+    const previous = f.ctx.repos.runs.reserveApply({ projectId: f.project.id, environmentId: env.id,
+      environmentName: env.name, specRevision: 1, planRunId: applied.planRunId });
+    if (!previous.reserved) throw new Error('Expected a new apply');
+    f.ctx.repos.runs.updateStatus(previous.run.id, 'succeeded');
+    new ProjectSpecRepository().insert(f.project.id, 2, projectSpecSchema.parse({ ...f.spec,
+      environments: { staging: { ...f.spec.environments.staging, services: { web: {}, reports: {} } } },
+      secrets: { API_KEY: { ...f.spec.secrets.API_KEY, services: ['reports', 'web'] } } }));
+    const publicMember = { field: 'google_cloud_run_v2_service_iam_member.web_public.member',
+      from: 'any authenticated Google identity', to: 'anyone on the internet' };
+    const unchanged = { field: 'google_cloud_run_v2_service_iam_member.web_public.role',
+      from: 'permission to invoke this service', to: 'permission to invoke this service' };
+    const state = { provider: 'gcp' as const, projectId: f.project.id, environmentId: env.id, partition: 'environment' as const };
+    const folder = engineStatePaths(state, directory).plans;
+    const config = { files: {}, resources: {} };
+    const planBytes = Buffer.from('synthetic plan');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, 'cloud-plan.config.json'), JSON.stringify(config));
+    writeFileSync(path.join(folder, 'cloud-plan.tfplan'), planBytes);
+    const engineSegment = { id: 'opentofu:cloud-plan', engine: 'opentofu', engineVersion: OPENTOFU_VERSION,
+      planDigest: createHash('sha256').update(planBytes).digest('hex'), configurationDigest: configurationDigest(config),
+      addresses: ['google_cloud_run_v2_service_iam_member.web_public'] };
+    const plan = recordEnginePlan({ projectId: f.project.id, environmentId: env.id, environmentName: env.name,
+      specRevision: 2, warnings: [], engine: { planId: 'cloud-plan', state }, actions: [{
+        id: 'service:web', type: 'update', resource: { kind: 'service', provider: 'gcp', name: 'web' },
+        verified: true, requiresConfirm: true, reason: 'Update the service.', metadata: { engineSegment, access: [
+          publicMember, unchanged, { ...publicMember, to: 'private-provider-value' }] } }] });
+    f.plan.mockResolvedValue(plan);
+    const server = new McpServer({ name: 'launch', version: '1' });
+    registerCommandRegistry(server, f.commands);
+    const client = new Client({ name: 'launch-test', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const mcp = await client.callTool({ name: 'hv_launch', arguments: { project: f.project.name, env: env.name } });
+      let cli = '';
+      expect(await runCli(['launch', '--project', f.project.name, '--env', env.name], { registry: f.commands,
+        initialize: false, io: { writeOut: text => { cli += text; }, writeErr: () => {}, readStdin: async () => '',
+          confirm: async () => false, stdinIsTTY: false } })).toBe(0);
+      for (const output of [cli, JSON.stringify(mcp.content)]) {
+        expect(output).toContain('any authenticated Google identity');
+        expect(output).toContain('anyone on the internet');
+        expect(output).toContain('API_KEY');
+        expect(output).toMatch(/declared.*reports|reports.*declared/i);
+        expect(output).not.toMatch(/permission to invoke this service|private-provider-value|effectiveDatabaseGrants/);
+      }
+      expect(mcp.structuredContent).toMatchObject({ ok: true, agentInstruction: {
+        action: 'ask_user', message: expect.stringContaining('access') }, data: { status: 'needs_confirmation',
+        reviewStatus: 'Awaiting approval', planId: plan.planRunId, confirmActions: ['service:web'], accessChanges: {
+          plannedControls: [{ resource: 'web', ...publicMember }],
+          secretReaderChangesSinceAppliedSpec: [{ name: 'API_KEY', previous: ['web'], current: ['reports', 'web'] }] } } });
+      expect(JSON.stringify(mcp.structuredContent)).not.toContain('private-provider-value');
+      expect(f.apply).not.toHaveBeenCalled();
+    } finally { await client.close(); await server.close(); }
   });
 
   it('applies the saved artifact before planning again even when a new plan has the same action id', async () => {
@@ -299,6 +509,11 @@ describe('launch exact saved-plan approval', () => {
     const sourceApply = vi.fn(async () => { routed = true; return { ok: true, data: { applied: true } }; });
     const sourcePlan = vi.fn().mockResolvedValue({ ok: true, data: { planId: 'subsequent-noop', actions: [] } });
     vi.spyOn(commandsModule, 'createCommandRegistry').mockReturnValue({ get: (name: string) => ({ execute: name === 'hv_apply' ? sourceApply : sourcePlan }) } as unknown as ReturnType<typeof commandsModule.createCommandRegistry>);
+    sourceApply.mockImplementationOnce(async () => ({ ok: true, data: { applied: false, receipts: [
+      { actionId: action.id, status: 'blocked', error: 'The public route has not reached the reviewed destination.' },
+    ] } }));
+    const blocked = await migrateEnvironment(f.ctx, { project: f.project, from: 'staging', to: 'gcp', cutover: true, planId: saved.id, confirmActions: [action.id] });
+    expect(blocked).toMatchObject({ status: 'blocked', message: expect.stringContaining('The public route has not reached the reviewed destination.') });
     const result = await migrateEnvironment(f.ctx, { project: f.project, from: 'staging', to: 'gcp', cutover: true, planId: saved.id, confirmActions: [action.id] });
     expect(result).toMatchObject({ status: 'cut_over' });
     expect(sourceApply).toHaveBeenCalledWith({ project: f.project.id, planId: saved.id, confirmActions: [action.id] });

@@ -91,13 +91,17 @@ limited to one hostname. Policy reads must also succeed; the published security
 policy contract does not specify their scope mapping, so these route scopes alone
 do not prove complete access. Read failures remain unknown.
 
-If a connection is needed, create the API key in [SendGrid API Keys](https://app.sendgrid.com/settings/api_keys)
-and keep it in a local environment variable. No documented pre-filled creation
-template is available. Connect without putting the value in chat:
+If a connection is needed, open Hypervibe's local page, which links to
+[SendGrid API Keys](https://app.sendgrid.com/settings/api_keys) and takes the
+key without it going through chat or a file. No documented pre-filled creation
+template is available.
 
 ```text
-hv_connections provider="sendgrid" scope="OWNER/REPOSITORY" credentialsRef="env:HYPERVIBE_SENDGRID_API_KEY"
+hv_connections provider="sendgrid" scope="OWNER/REPOSITORY" action="connect"
 ```
+
+Where no browser is available, a key in a local environment variable still
+works: `credentialsRef="env:HYPERVIBE_SENDGRID_API_KEY"`.
 
 ## Evidence and regression coverage
 

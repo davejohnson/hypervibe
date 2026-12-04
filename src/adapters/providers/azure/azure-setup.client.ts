@@ -1,10 +1,20 @@
+import { isDeepStrictEqual } from 'node:util';
+import { azureProjectStateNames } from './tofu/azure-state-names.js';
+import { OBSERVER_ARM_READER, OBSERVER_LOG_READER } from './tofu/azure-observer.config.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
+import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { azureCiRoleDefinitions } from './azure-ci-roles.js';
-import { azureDeployToken, type AzureEngineCredentials } from './azure-engine.adapter.js';
+import { azureDeployToken, inspectAzureCredential, type AzureEngineCredentials, type AzureProjectStateAccess } from './azure-engine.adapter.js';
 import crypto from 'crypto';
 import os from 'os';
 import { azureProjectVaultName } from './tofu/azure-engine.config.js';
 import { ARM_SCOPE, GRAPH_SCOPE, azureTokenFor, type AzureSignInSession } from './azure-entra.client.js';
+
+/**
+ * How long a client secret Hypervibe issues for this computer stays valid. A leaked secret is useful for at most this
+ * long. hv_connections action="connect" issues a new one, after a browser sign-in, once less than a month is left.
+ */
+export const AZURE_LOCAL_SECRET_DAYS = 90;
 
 /**
  * One-time Azure setup, mirroring AWS: the person signs in once (an Owner of
@@ -31,6 +41,9 @@ const GITHUB_ISSUER = 'https://token.actions.githubusercontent.com';
 export const AZURE_RESOURCE_PROVIDERS = ['Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.DBforPostgreSQL', 'Microsoft.KeyVault',
   'Microsoft.ManagedIdentity', 'Microsoft.Network', 'Microsoft.OperationalInsights', 'Microsoft.Storage'] as const;
 
+const monitoringProviders = ['Microsoft.Portal', 'Microsoft.Insights'];
+const requiredProviders = (monitoring?: boolean) => monitoring ? [...AZURE_RESOURCE_PROVIDERS, ...monitoringProviders] : AZURE_RESOURCE_PROVIDERS;
+
 /** Built-in role ids (identical in every tenant). */
 export const AZURE_ROLES = {
   contributor: 'b24988ac-6180-42a0-ab88-20f7382dd24c',
@@ -38,6 +51,7 @@ export const AZURE_ROLES = {
   roleBasedAccessControlAdministrator: 'f58310d9-a9f6-439a-9e8d-f62e7b41a168',
   acrPull: '7f951dda-4ed3-4680-a7ca-43fe172d538d',
   keyVaultSecretsUser: '4633458b-17de-408a-b874-0445c86b69e6',
+  storageBlobDataReader: '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1',
   storageBlobDataContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe',
 } as const;
 /** The only roles the deploy identity may assign: what an app's managed identity needs. */
@@ -52,8 +66,8 @@ export const azureDeployAppName = (project: string) => `hypervibe-deploy-${slug(
  * add or remove only the app roles, and only for service principals (managed
  * identities are service principals).
  */
-export function appRoleAssignmentCondition(ciRoleIds: string[] = []): string {
-  const roles = [...AZURE_APP_ROLES, ...ciRoleIds].join(', ');
+export function appRoleAssignmentCondition(ciRoleIds: string[] = [], bucketBackupReader = false, runtimeObservation = false): string {
+  const roles = [...AZURE_APP_ROLES, ...(bucketBackupReader ? [AZURE_ROLES.storageBlobDataReader] : []), ...ciRoleIds, ...(runtimeObservation ? [OBSERVER_ARM_READER, OBSERVER_LOG_READER] : [])].join(', ');
   const constrain = (source: 'Request' | 'Resource') =>
     `@${source}[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${roles}} AND @${source}[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}`;
   return `((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (${constrain('Request')})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (${constrain('Resource')}))`;
@@ -62,13 +76,13 @@ export function appRoleAssignmentCondition(ciRoleIds: string[] = []): string {
 export interface AzureRoleGrant { role: string; label: string; condition?: string }
 
 /** Every role the deploy identity holds, all on the project's resource group. */
-export function deployRoleGrants(ciRoleIds: string[] = []): AzureRoleGrant[] {
+export function deployRoleGrants(ciRoleIds: string[] = [], bucketBackupReader = false, runtimeObservation = false): AzureRoleGrant[] {
   return [
     { role: AZURE_ROLES.contributor, label: 'Contributor' },
     { role: AZURE_ROLES.keyVaultSecretsOfficer, label: 'Key Vault Secrets Officer' },
     // Teardown empties storage before deleting it; accounts have no shared keys.
     { role: AZURE_ROLES.storageBlobDataContributor, label: 'Storage Blob Data Contributor' },
-    { role: AZURE_ROLES.roleBasedAccessControlAdministrator, label: `Role Based Access Control Administrator (only app data roles${ciRoleIds.length ? ' and the two fixed CI roles' : ''}, only for service principals)`, condition: appRoleAssignmentCondition(ciRoleIds) },
+    { role: AZURE_ROLES.roleBasedAccessControlAdministrator, label: `Role Based Access Control Administrator (only app data roles${bucketBackupReader ? ', including Storage Blob Data Reader for scheduled file backups' : ''}${ciRoleIds.length ? ' and the two fixed CI roles' : ''}${runtimeObservation ? ', Reader and Log Analytics Data Reader for the observer' : ''}, only for service principals)`, condition: appRoleAssignmentCondition(ciRoleIds, bucketBackupReader, runtimeObservation) },
   ];
 }
 
@@ -126,7 +140,10 @@ export async function listAzureSubscriptions(session: AzureSignInSession, fetchI
     }
     const listed = ensure(await rest(fetchImpl, token, 'GET', `${ARM}/subscriptions?api-version=2022-12-01`), `Listing subscriptions in directory ${tenantId}`, [200]);
     for (const entry of (listed.body.value ?? []) as Array<{ subscriptionId?: string; displayName?: string; state?: string; tenantId?: string }>) {
-      if (entry.subscriptionId && entry.state === 'Enabled') subscriptions.push({ subscriptionId: entry.subscriptionId, displayName: entry.displayName ?? entry.subscriptionId, tenantId: entry.tenantId ?? tenantId });
+      if (entry.subscriptionId && entry.state === 'Enabled') subscriptions.push({
+        subscriptionId: entry.subscriptionId, tenantId: entry.tenantId ?? tenantId,
+        displayName: redactExactValues(entry.displayName ?? entry.subscriptionId, [token]),
+      });
     }
   }
   return { subscriptions, unreachable };
@@ -134,6 +151,13 @@ export async function listAzureSubscriptions(session: AzureSignInSession, fetchI
 
 export interface AzureSetupChange { id: string; change: string; state: 'create' | 'update' | 'ok' }
 export interface AzureSetupPlan {
+  stateOperator?: StateOperatorPlan;
+  workloadIdentity?: { clientId: string; principalId: string };
+  operatorEnrollment?: { objectId: string; clientId: string; principalId: string };
+  /** Register the monitoring namespaces only when this owner setup reviewed them. */
+  monitoringResourceProviders?: true;
+  bucketBackupReader?: true;
+  runtimeObservation?: true;
   tenantId: string;
   subscriptionId: string;
   subscriptionName: string;
@@ -150,6 +174,10 @@ export interface AzureSetupPlan {
 }
 
 export interface AzureSetupTarget {
+  projectState?: true;
+  monitoringResourceProviders?: true;
+  bucketBackupReader?: true;
+  runtimeObservation?: true;
   subscription: AzureSubscription;
   project: string;
   location: string;
@@ -179,8 +207,19 @@ function sameCiRole(observed: unknown, expected: ReturnType<typeof azureCiRoleDe
   try { return !!value && normalized({ roleName: value.roleName, description: value.description, type: value.type, permissions: value.permissions, assignableScopes: value.assignableScopes }) === normalized(expected); } catch { return false; }
 }
 
+export async function azureMonitoringSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch): Promise<boolean> {
+  const token = await azureDeployToken(connection, fetchImpl);
+  for (const namespace of monitoringProviders) {
+    const response = await rest(fetchImpl, token, 'GET', `${ARM}/subscriptions/${connection.subscriptionId}/providers/${namespace}?api-version=2021-04-01`);
+    // A group-scoped deploy principal may lack subscription-wide read access. Owner setup recorded registration.
+    if (response.status === 403 && connection.monitoringResourceProviders) continue;
+    if (response.status !== 200 || response.body.registrationState !== 'Registered') return false;
+  }
+  return true;
+}
+
 /** Read-only upgrade detection; a missing or unverifiable grant cannot authorize branch releases. */
-export async function azureCiSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch): Promise<boolean> {
+export async function azureCiSetupReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch, runtimeObservation = false): Promise<boolean> {
   const token = await azureDeployToken(connection, fetchImpl);
   const roles = Object.values(azureCiRoleDefinitions(connection.subscriptionId, connection.resourceGroup));
   for (const role of roles) {
@@ -194,8 +233,20 @@ export async function azureCiSetupReady(connection: AzureEngineCredentials, fetc
     const p = entry.properties;
     return p?.principalId?.toLowerCase() === connection.deployPrincipalId.toLowerCase() && p.scope?.toLowerCase() === scope.toLowerCase()
       && p.roleDefinitionId?.toLowerCase().endsWith(AZURE_ROLES.roleBasedAccessControlAdministrator)
-      && p.condition === appRoleAssignmentCondition(roles.map((role) => role.guid)) && p.conditionVersion === '2.0';
+      && [false, true].some(reader => [true, runtimeObservation].some(observer => p.condition === appRoleAssignmentCondition(roles.map(role => role.guid), reader, observer))) && p.conditionVersion === '2.0';
   });
+}
+
+export async function azureBucketBackupAccessReady(connection: AzureEngineCredentials, fetchImpl: Fetch = fetch): Promise<boolean> {
+  const scope = groupScope(connection.subscriptionId, connection.resourceGroup);
+  const token = await azureDeployToken(connection, fetchImpl);
+  const assignment = roleAssignmentName(scope, connection.deployPrincipalId, AZURE_ROLES.roleBasedAccessControlAdministrator);
+  const response = await rest(fetchImpl, token, 'GET', ARM + scope + '/providers/Microsoft.Authorization/roleAssignments/' + assignment + '?api-version=2022-04-01');
+  const p = response.body.properties as Record<string, unknown> | undefined;
+  const ci = Object.values(azureCiRoleDefinitions(connection.subscriptionId, connection.resourceGroup)).map(role => role.guid);
+  return response.status === 200 && String(p?.principalId).toLowerCase() === connection.deployPrincipalId.toLowerCase() && String(p?.scope).toLowerCase() === scope.toLowerCase() &&
+    String(p?.roleDefinitionId).toLowerCase() === roleDefinition(connection.subscriptionId, AZURE_ROLES.roleBasedAccessControlAdministrator).toLowerCase() &&
+    p?.conditionVersion === '2.0' && [[], ci].some(ids => [true, false].some(observer => p.condition === appRoleAssignmentCondition(ids, true, observer)));
 }
 
 /** Read-only: what setup would create or update in this subscription. */
@@ -206,8 +257,22 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   const appName = azureDeployAppName(target.project);
   const changes: AzureSetupChange[] = [];
 
+  const base = { tenantId, subscriptionId, subscriptionName: target.subscription.displayName, signedInAs: session.username,
+    location: target.location, resourceGroup: group, appName, vaultName: azureProjectVaultName(subscriptionId, target.project),
+    environments: target.environments, ...(target.repository && { repository: target.repository }),
+    ...(target.bucketBackupReader && { bucketBackupReader: true as const }), ...(target.runtimeObservation && { runtimeObservation: true as const }),
+    ...(target.monitoringResourceProviders && { monitoringResourceProviders: true as const }), changes, ready: false };
+  if (target.projectState && target.repository) {
+    const stateGroup = azureProjectStateNames(target.repository, target.project, subscriptionId, tenantId, group).group;
+    const existing = await existingEnrollment(fetchImpl, tokens, base, stateGroup);
+    if (existing) return { ...base, ...existing, changes: [
+      { id: 'local-secret', state: 'update', change: `Verify or issue this computer's private credential for ${appName} in ${group}.` },
+      { id: 'state-local-secret', state: 'update', change: `Verify or issue this computer's private credential for ${existing.stateOperator.appName} in ${stateGroup}. Newly issued credentials last ${AZURE_LOCAL_SECRET_DAYS} days and are stored encrypted here.` },
+    ] };
+  }
+
   const unregistered: string[] = [];
-  for (const namespace of AZURE_RESOURCE_PROVIDERS) {
+  for (const namespace of requiredProviders(target.monitoringResourceProviders || target.runtimeObservation)) {
     const provider = ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}/subscriptions/${subscriptionId}/providers/${namespace}?api-version=2021-04-01`), `Reading ${namespace}`, [200]);
     if (provider.body.registrationState !== 'Registered') unregistered.push(namespace);
   }
@@ -255,12 +320,27 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   }
   if (ciRoles.length) changes.push({ id: 'ci-roles', state: ciRolesState,
     change: 'Two fixed CI roles: read and update existing apps/jobs; upload and run builds in the assigned registry. The deploy identity may assign these roles but cannot change their permissions.' });
-  const grants = deployRoleGrants(ciRoles.map((role) => role.guid));
+  const ciRoleIds = ciRoles.map(role => role.guid);
+  let withReader = target.bucketBackupReader === true;
+  let withObserver = target.runtimeObservation === true;
+  let grants = deployRoleGrants(ciRoleIds, withReader, withObserver);
   let rolesState: AzureSetupChange['state'] = 'create';
   if (principal?.status === 200 && existingGroup.status === 200) {
     const listed = ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${scope}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=${encodeURIComponent(`principalId eq '${String(principal.body.id)}'`)}`), 'Reading role assignments', [200]);
     const held = ((listed.body.value ?? []) as Array<{ properties?: { roleDefinitionId?: string; scope?: string; condition?: string } }>)
       .filter((entry) => entry.properties?.scope?.toLowerCase() === scope.toLowerCase());
+    // Retain a previously approved ceiling when an unrelated setup request omits backup intent.
+    for (const entry of held) {
+      if (!entry.properties?.roleDefinitionId?.toLowerCase().endsWith(AZURE_ROLES.roleBasedAccessControlAdministrator)) continue;
+      for (const ids of [[], ciRoleIds]) {
+        for (const reader of [false, true]) for (const observer of [false, true]) {
+          if (entry.properties.condition === appRoleAssignmentCondition(ids, reader, observer)) {
+            withReader ||= reader; withObserver ||= observer;
+          }
+        }
+      }
+    }
+    grants = deployRoleGrants(ciRoleIds, withReader, withObserver);
     const matches = grants.every((grant) => held.some((entry) => entry.properties?.roleDefinitionId?.toLowerCase().endsWith(grant.role)
       && (entry.properties.condition ?? undefined) === grant.condition));
     rolesState = matches ? 'ok' : 'update';
@@ -268,15 +348,31 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   changes.push({ id: 'roles', state: rolesState,
     change: `Roles on ${group} only (none on the subscription): ${grants.map((grant) => grant.label).join('; ')}` });
   changes.push({ id: 'local-secret', state: 'create',
-    change: `A client secret for ${appName}, valid one year: lets this computer deploy; stored encrypted here and never shown` });
+    change: `A client secret for ${appName}, valid ${AZURE_LOCAL_SECRET_DAYS} days: lets this computer deploy; stored encrypted here and never shown` });
+  const stateOperator = target.projectState && target.repository ? await readStateOperator(fetchImpl, tokens, {
+    subscriptionId, tenantId, location: target.location,
+    group: azureProjectStateNames(target.repository, target.project, subscriptionId, tenantId, group).group,
+  }) : undefined;
+  const recordMonitoring = stateOperator?.groupExists && base.monitoringResourceProviders && !stateOperator.monitoringVerified;
+  if (stateOperator) changes.push(
+    { id: 'state-resource-group', state: recordMonitoring ? 'update' : stateOperator.groupExists ? 'ok' : 'create', change: `Resource group ${stateOperator.group} in ${target.location} for private infrastructure state.${base.monitoringResourceProviders ? ' Record the verified Azure monitoring provider registrations here.' : ''}` },
+    { id: 'state-operator', state: stateOperator.principalId ? 'ok' : 'create', change: `Operator application ${stateOperator.appName} for this project's infrastructure records. GitHub workflows cannot sign in as this application.` },
+    { id: 'state-roles', state: stateOperator.missingRoles.length ? 'create' : 'ok', change: `Contributor and Storage Blob Data Contributor for the operator on ${stateOperator.group} only.` },
+    { id: 'state-local-secret', state: 'update', change: `Verify this computer's private operator credential or issue a ${AZURE_LOCAL_SECRET_DAYS}-day credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
+  );
   return {
+    ...(stateOperator && { stateOperator }),
+    ...(guid(appId) && guid(principal?.body.id) && { workloadIdentity: { clientId: appId, principalId: principal.body.id } }),
     tenantId, subscriptionId, subscriptionName: target.subscription.displayName, location: target.location, signedInAs: session.username,
-    resourceGroup: group, appName, vaultName, ...(target.repository ? { repository: target.repository } : {}), environments: target.environments,
+    resourceGroup: group, appName, vaultName, ...(target.monitoringResourceProviders || target.runtimeObservation ? { monitoringResourceProviders: true as const } : {}), ...(withReader ? { bucketBackupReader: true as const } : {}), ...(withObserver ? { runtimeObservation: true as const } : {}), ...(target.repository ? { repository: target.repository } : {}), environments: target.environments,
     changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }
 
 export interface AzureSetupApplied {
+  projectStateAccess?: AzureProjectStateAccess;
+  /** Revoke newly issued credentials if verification/persistence of the combined connection failed. */
+  cleanup?: () => Promise<void>;
   clientId: string;
   servicePrincipalId: string;
   resourceGroup: string;
@@ -288,14 +384,39 @@ export interface AzureSetupApplied {
  * Applies an approved plan. Every step is idempotent: names are fixed, existing
  * pieces are reused and role assignments have stable ids.
  */
-export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSetupPlan, options: { createSecret: boolean; fetchImpl?: Fetch; retryDelayMs?: number }): Promise<AzureSetupApplied> {
+export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSetupPlan, options: { createSecret: boolean; storedOperator?: AzureProjectStateAccess; fetchImpl?: Fetch; retryDelayMs?: number }): Promise<AzureSetupApplied> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const delay = options.retryDelayMs ?? 5000;
   const tokens = await tokensFor(session, plan.tenantId, fetchImpl);
   const { subscriptionId } = plan;
-  for (const namespace of AZURE_RESOURCE_PROVIDERS) {
+  if (plan.operatorEnrollment && plan.stateOperator) {
+    const checked = await existingEnrollment(fetchImpl, tokens, plan, plan.stateOperator.group);
+    if (!checked || !isDeepStrictEqual(checked.operatorEnrollment, plan.operatorEnrollment) || !isDeepStrictEqual(checked.stateOperator, plan.stateOperator)) {
+      throw new Error('The existing Azure project access changed after review. Preview the connection again.');
+    }
+    const { objectId, clientId, principalId } = checked.operatorEnrollment;
+    return issueOperatorConnection(fetchImpl, tokens, plan, { appObjectId: objectId, clientId, servicePrincipalId: principalId }, options.createSecret, options.storedOperator, delay);
+  }
+  if (plan.stateOperator) {
+    const fresh = await readStateOperator(fetchImpl, tokens, { ...plan, group: plan.stateOperator.group });
+    if (!isDeepStrictEqual(plan.stateOperator, fresh)) throw new Error('The reviewed Azure operator identity, group or permissions changed. Preview the connection again.');
+    if (options.storedOperator && (fresh.group !== options.storedOperator.resourceGroup || fresh.clientId !== options.storedOperator.clientId || fresh.principalId !== options.storedOperator.principalId))
+      throw new Error('This computer previously connected a different Azure operator. Check the project connection before issuing access.');
+  }
+  for (const namespace of requiredProviders(plan.monitoringResourceProviders)) {
     // Registration finishes in the background within minutes; plans check it before building.
     ensure(await rest(fetchImpl, tokens.arm, 'POST', `${ARM}/subscriptions/${subscriptionId}/providers/${namespace}/register?api-version=2021-04-01`), `Turning on ${namespace}`, [200, 202]);
+  }
+  if (plan.monitoringResourceProviders) {
+    for (const namespace of monitoringProviders) {
+      const url = `${ARM}/subscriptions/${subscriptionId}/providers/${namespace}?api-version=2021-04-01`;
+      for (let attempt = 0; ; attempt++) {
+        const response = ensure(await rest(fetchImpl, tokens.arm, 'GET', url), `Verifying ${namespace} registration`, [200]);
+        if (response.body.registrationState === 'Registered') break;
+        if (attempt >= 23) throw new Error(`Azure is still registering ${namespace}. Retry the same setup after registration completes.`);
+        await new Promise(done => setTimeout(done, delay));
+      }
+    }
   }
   const scope = groupScope(subscriptionId, plan.resourceGroup);
   ensure(await rest(fetchImpl, tokens.arm, 'PUT', `${ARM}${scope}?api-version=2021-04-01`, { location: plan.location, tags: { 'managed-by': 'hypervibe' } }),
@@ -318,6 +439,9 @@ export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSe
   }
   ensure(principal, 'Reading the deploy identity', [200, 201]);
   const servicePrincipalId = String(principal.body.id);
+  if (plan.workloadIdentity && (clientId !== plan.workloadIdentity.clientId || servicePrincipalId !== plan.workloadIdentity.principalId)) {
+    throw new Error('The reviewed Azure deployment identity changed. Preview the connection again.');
+  }
 
   if (plan.repository && plan.environments.length) {
     const existing = ((ensure(await rest(fetchImpl, tokens.graph, 'GET', `${GRAPH}/applications/${appObjectId}/federatedIdentityCredentials`), 'Reading GitHub sign-in', [200]).body.value ?? []) as Array<{ subject?: string }>).map((entry) => entry.subject);
@@ -339,21 +463,37 @@ export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSe
       if (!sameCiRole(verified.body.properties, role.properties)) throw new Error('The new CI role permissions could not be verified; no dependent assignment was granted.');
     }
   }
-  for (const grant of deployRoleGrants(ciRoles.map((role) => role.guid))) {
+  await assignGrants(fetchImpl, tokens.arm, subscriptionId, scope, servicePrincipalId, deployRoleGrants(ciRoles.map(role => role.guid), plan.bucketBackupReader, plan.runtimeObservation), 'Hypervibe deploy access', delay);
+  if (plan.stateOperator) {
+    return issueOperatorConnection(fetchImpl, tokens, plan, { clientId, servicePrincipalId, appObjectId }, options.createSecret, options.storedOperator, delay);
+  }
+  if (!options.createSecret) return { clientId, servicePrincipalId, resourceGroup: plan.resourceGroup };
+  const endDateTime = new Date(Date.now() + AZURE_LOCAL_SECRET_DAYS * 24 * 3600 * 1000).toISOString();
+  const created = ensure(await rest(fetchImpl, tokens.graph, 'POST', `${GRAPH}/applications/${appObjectId}/addPassword`, {
+    passwordCredential: { displayName: `hypervibe-local ${os.hostname()}`.slice(0, 100), endDateTime },
+  }), 'Creating the local client secret', [200]);
+  const value = String(created.body.secretText ?? '');
+  if (!value) throw new Error('Microsoft did not return the new client secret.');
+  return { clientId, servicePrincipalId, resourceGroup: plan.resourceGroup, secret: { value, expiresAt: String(created.body.endDateTime ?? endDateTime) } };
+}
+
+async function assignGrants(fetchImpl: Fetch, token: string, subscriptionId: string, scope: string, servicePrincipalId: string,
+  grants: AzureRoleGrant[], description: string, delay: number) {
+  for (const grant of grants) {
     const url = `${ARM}${scope}/providers/Microsoft.Authorization/roleAssignments/${roleAssignmentName(scope, servicePrincipalId, grant.role)}?api-version=2022-04-01`;
     const body = { properties: {
       roleDefinitionId: roleDefinition(subscriptionId, grant.role), principalId: servicePrincipalId, principalType: 'ServicePrincipal',
-      description: 'Hypervibe deploy access', ...(grant.condition ? { condition: grant.condition, conditionVersion: '2.0' } : {}),
+      description, ...(grant.condition ? { condition: grant.condition, conditionVersion: '2.0' } : {}),
     } };
     // A new service principal can take a minute to reach Resource Manager.
     for (let attempt = 0; ; attempt++) {
-      const result = await rest(fetchImpl, tokens.arm, 'PUT', url, body);
+      const result = await rest(fetchImpl, token, 'PUT', url, body);
       if ([200, 201].includes(result.status) || (result.body.error as { code?: string } | undefined)?.code === 'RoleAssignmentExists') break;
       if (attempt < 11 && (result.body.error as { code?: string } | undefined)?.code === 'PrincipalNotFound') { await new Promise((done) => setTimeout(done, delay)); continue; }
       ensure(result, `Granting ${grant.label.split(' (')[0]}`, [200, 201]);
     }
     // A successful PUT or conflict does not prove the exact requested grant.
-    const verified = ensure(await rest(fetchImpl, tokens.arm, 'GET', url), 'Verifying the exact role assignment', [200]);
+    const verified = ensure(await rest(fetchImpl, token, 'GET', url), 'Verifying the exact role assignment', [200]);
     const fields = responseFields('Azure role assignment verification');
     if (!verified.body || typeof verified.body !== 'object' || Array.isArray(verified.body)) {
       fields.reject('response body', 'must be an object');
@@ -371,13 +511,216 @@ export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSe
       fields.reject('properties.condition', 'must be absent for this assignment');
     }
   }
+}
 
-  if (!options.createSecret) return { clientId, servicePrincipalId, resourceGroup: plan.resourceGroup };
-  const endDateTime = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
-  const created = ensure(await rest(fetchImpl, tokens.graph, 'POST', `${GRAPH}/applications/${appObjectId}/addPassword`, {
-    passwordCredential: { displayName: `hypervibe-local ${os.hostname()}`.slice(0, 100), endDateTime },
-  }), 'Creating the local client secret', [200]);
-  const value = String(created.body.secretText ?? '');
-  if (!value) throw new Error('Microsoft did not return the new client secret.');
-  return { clientId, servicePrincipalId, resourceGroup: plan.resourceGroup, secret: { value, expiresAt: String(created.body.endDateTime ?? endDateTime) } };
+interface StateOperatorPlan {
+  group: string;
+  appName: string;
+  groupExists: boolean;
+  monitoringVerified?: true;
+  objectId?: string;
+  clientId?: string;
+  principalId?: string;
+  missingRoles: string[];
+}
+type StateTarget = Pick<AzureSetupPlan, 'tenantId' | 'subscriptionId' | 'location'> & { group: string; appGroup?: string };
+const stateRoles = (): AzureRoleGrant[] => [
+  { role: AZURE_ROLES.contributor, label: 'Contributor' },
+  { role: AZURE_ROLES.storageBlobDataContributor, label: 'Storage Blob Data Contributor' },
+];
+const stateGroupTags = (group: string) => ({ 'managed-by': 'hypervibe', purpose: 'project-engine-state', 'hypervibe-state-group': group });
+const monitoringTag = 'hypervibe-monitoring-providers';
+const stateAppTags = (group: string) => ['hypervibe', 'project-engine-state', group];
+const guid = (id: unknown): id is string => typeof id === 'string' && /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id);
+
+async function readOptional(fetchImpl: Fetch, token: string, url: string, absent: string[]) {
+  const response = await rest(fetchImpl, token, 'GET', url);
+  if (response.status === 200) return response.body;
+  if (response.status === 404 && absent.includes(String((response.body.error as { code?: string } | undefined)?.code))) return undefined;
+  throw new Error('Azure could not confirm whether the private operator resource exists.');
+}
+
+function checkStateGroup(group: Record<string, unknown>, target: StateTarget) {
+  const tags = group.tags as Record<string, string> | undefined;
+  const id = groupScope(target.subscriptionId, target.group);
+  if (String(group.id).toLowerCase() !== id.toLowerCase() || group.name !== target.group || group.location !== target.location ||
+    !Object.entries(stateGroupTags(target.group)).every(([name, value]) => tags?.[name] === value)) {
+    throw new Error('The existing state resource group does not match this project and its ownership labels.');
+  }
+}
+
+async function readStateOperator(fetchImpl: Fetch, tokens: Tokens, target: StateTarget): Promise<StateOperatorPlan> {
+  const scope = groupScope(target.subscriptionId, target.group);
+  const group = await readOptional(fetchImpl, tokens.arm, ARM + scope + '?api-version=2021-04-01', ['ResourceGroupNotFound']);
+  if (group) checkStateGroup(group, target);
+  const appName = 'hypervibe-state-' + target.group.slice('hv-state-'.length);
+  const missingRoles = new Set(stateRoles().map(role => role.role));
+  const plan = { group: target.group, groupExists: Boolean(group), appName,
+    ...((group?.tags as Record<string, string> | undefined)?.[monitoringTag] === 'registered' && { monitoringVerified: true as const }) };
+  const app = await readOptional(fetchImpl, tokens.graph, appUrl(appName) + '?$select=id,appId,uniqueName,displayName,signInAudience,tags,requiredResourceAccess', ['Request_ResourceNotFound', 'ResourceNotFound']);
+  if (!app) return { ...plan, missingRoles: [...missingRoles] };
+  if (!guid(app.id) || !guid(app.appId) || app.uniqueName !== appName || app.displayName !== appName || app.signInAudience !== 'AzureADMyOrg' ||
+    !Array.isArray(app.tags) || !stateAppTags(target.group).every(tag => (app.tags as unknown[]).includes(tag)) ||
+    !Array.isArray(app.requiredResourceAccess) || app.requiredResourceAccess.length) throw new Error('The existing operator app does not match the project identity and ownership labels.');
+  const fed = await rest(fetchImpl, tokens.graph, 'GET', GRAPH + '/applications/' + app.id + '/federatedIdentityCredentials');
+  if (fed.status !== 200 || !Array.isArray(fed.body.value) || fed.body.value.length || fed.body['@odata.nextLink']) throw new Error('The Azure state operator must have no federated credentials. Azure must confirm the complete list.');
+  const identity = { ...plan, objectId: app.id, clientId: app.appId };
+  const sp = await readOptional(fetchImpl, tokens.graph, GRAPH + "/servicePrincipals(appId='" + app.appId + "')?$select=id,appId,appOwnerOrganizationId,servicePrincipalType", ['Request_ResourceNotFound','ResourceNotFound']);
+  if (!sp) return { ...identity, missingRoles: [...missingRoles] };
+  if (!guid(sp.id) || sp.appId !== app.appId || sp.appOwnerOrganizationId !== target.tenantId || sp.servicePrincipalType !== 'Application') {
+    throw new Error('The Azure state operator service principal does not match the reviewed application and tenant.');
+  }
+  const view = target.appGroup ? scope : '/subscriptions/' + target.subscriptionId;
+  const assignments = await principalAssignments(fetchImpl, tokens.arm, view, sp.id);
+  if (target.appGroup && (await principalAssignments(fetchImpl, tokens.arm, groupScope(target.subscriptionId, target.appGroup), sp.id)).length) {
+    throw new Error('The state operator has access to the application resource group.');
+  }
+  for (const assignment of assignments) {
+    const fields = assignment?.properties;
+    const role = stateRoles().find(allowed => roleDefinition(target.subscriptionId, allowed.role).toLowerCase() === String(fields?.roleDefinitionId).toLowerCase());
+    if (!role || !group || String(fields?.scope).toLowerCase() !== scope.toLowerCase() || fields?.principalId !== sp.id ||
+      fields.principalType !== 'ServicePrincipal' || fields.condition != null ||
+      String(assignment.id).toLowerCase() !== (scope + '/providers/Microsoft.Authorization/roleAssignments/' + roleAssignmentName(scope, sp.id, role.role)).toLowerCase() ||
+      !missingRoles.delete(role.role)) throw new Error('The Azure state operator has a role assignment outside its reviewed project permissions.');
+  }
+  return { ...identity, principalId: sp.id, missingRoles: [...missingRoles] };
+}
+
+async function issueSetupPassword(fetchImpl: Fetch, token: string, objectId: string, label: string, undo: Array<() => Promise<void>>) {
+  // A unique receipt label also lets us identify only this password if the
+  // write succeeded but Microsoft lost the response containing its secret.
+  const displayName = label.slice(0, 60) + ' ' + crypto.randomUUID();
+  const endDateTime = new Date(Date.now() + AZURE_LOCAL_SECRET_DAYS * 24 * 3600 * 1000).toISOString();
+  const resource = GRAPH + '/applications/' + objectId;
+  const expiresAsReviewed = (value: unknown) => typeof value === 'string' && Math.abs(Date.parse(value) - Date.parse(endDateTime)) < 1000;
+  const remember = (keyId: string) => undo.push(async () => { await rest(fetchImpl, token, 'POST', resource + '/removePassword', { keyId }); });
+  const response = await rest(fetchImpl, token, 'POST', resource + '/addPassword', { passwordCredential: { displayName, endDateTime } }).catch(() => undefined);
+  const receipt = response?.body;
+  if (response?.status === 200 && receipt?.displayName === displayName && guid(receipt.keyId) && expiresAsReviewed(receipt.endDateTime)) {
+    remember(receipt.keyId);
+    if (typeof receipt.secretText === 'string' && receipt.secretText.length >= 16) return { value: receipt.secretText, expiresAt: receipt.endDateTime as string };
+  } else {
+    const observed = await rest(fetchImpl, token, 'GET', resource + '?$select=id,passwordCredentials').catch(() => undefined);
+    if (observed?.status === 200 && observed.body.id === objectId && Array.isArray(observed.body.passwordCredentials)) {
+      const issued = observed.body.passwordCredentials.filter(password => password?.displayName === displayName && guid(password.keyId) && expiresAsReviewed(password.endDateTime));
+      if (issued.length === 1) remember(issued[0].keyId);
+    }
+  }
+  throw new Error('Microsoft did not return a complete receipt for the reviewed credential.');
+
+}
+
+async function applyStateOperator(fetchImpl: Fetch, tokens: Tokens, plan: AzureSetupPlan, stored: AzureProjectStateAccess | undefined,
+  delay: number, undo: Array<() => Promise<void>>): Promise<AzureProjectStateAccess> {
+  const reviewed = plan.stateOperator!;
+  const target = { ...plan, group: reviewed.group, ...(plan.operatorEnrollment && { appGroup: plan.resourceGroup }) };
+  const scope = groupScope(plan.subscriptionId, reviewed.group);
+  // Check again at the point of writing. Only create objects Azure confirmed absent.
+  const before = await readStateOperator(fetchImpl, tokens, target);
+  if (stored && (before.group !== stored.resourceGroup || before.clientId !== stored.clientId || before.principalId !== stored.principalId)) {
+    throw new Error('This computer previously connected a different Azure operator. Check the project connection before issuing access.');
+  }
+  if (!isDeepStrictEqual(before, reviewed)) throw new Error('The reviewed state operator changed. Preview the Azure setup again.');
+  if (!before.groupExists) {
+    const created = ensure(await rest(fetchImpl, tokens.arm, 'PUT', ARM + scope + '?api-version=2021-04-01',
+      { location: plan.location, tags: { ...stateGroupTags(reviewed.group), ...(plan.monitoringResourceProviders && { [monitoringTag]: 'registered' }) } }, { 'If-None-Match': '*' }), 'Creating the state resource group', [201]);
+    checkStateGroup(created.body, target);
+  } else if (!plan.operatorEnrollment && plan.monitoringResourceProviders && !before.monitoringVerified) {
+    // The owner just verified the namespace registrations. Merge this receipt
+    // into the state group's tags, preserving all unrelated tag values.
+    const recorded = ensure(await rest(fetchImpl, tokens.arm, 'PATCH', ARM + scope + '/providers/Microsoft.Resources/tags/default?api-version=2021-04-01',
+      { operation: 'Merge', properties: { tags: { [monitoringTag]: 'registered' } } }), 'Recording the verified monitoring registrations', [200]);
+    if ((recorded.body.properties as {tags?: Record<string,string>} | undefined)?.tags?.[monitoringTag] !== 'registered') throw new Error('Azure did not confirm the monitoring receipt on the state group.');
+  }
+  if (!before.objectId) ensure(await rest(fetchImpl, tokens.graph, 'PATCH', appUrl(reviewed.appName), {
+    displayName: reviewed.appName, signInAudience: 'AzureADMyOrg', tags: stateAppTags(reviewed.group),
+  }, { Prefer: 'create-if-missing', 'If-None-Match': '*' }), 'Creating the operator application', [201]);
+  let identity = await readStateOperator(fetchImpl, tokens, target);
+  if (!identity.clientId || !identity.objectId || before.objectId && (identity.objectId !== before.objectId || identity.clientId !== before.clientId)) throw new Error('Azure did not confirm the reviewed operator application.');
+  if (!identity.principalId) {
+    const added = ensure(await rest(fetchImpl, tokens.graph, 'POST', GRAPH + '/servicePrincipals', { appId: identity.clientId, tags: stateAppTags(reviewed.group) }), 'Creating the operator service principal', [201]);
+    const observed = await readStateOperator(fetchImpl, tokens, target);
+    if (!guid(added.body.id) || added.body.id !== observed.principalId || observed.objectId !== identity.objectId || observed.clientId !== identity.clientId) throw new Error('Azure did not confirm the new operator service principal.');
+    identity = observed;
+  }
+  const { clientId, principalId, objectId } = identity;
+  if (!clientId || !principalId || !objectId || before.principalId && before.principalId !== principalId) throw new Error('The state operator principal changed.');
+  await assignGrants(fetchImpl, tokens.arm, plan.subscriptionId, scope, principalId, stateRoles().filter(role => identity.missingRoles.includes(role.role)), 'Hypervibe private project state', delay);
+  const after = await readStateOperator(fetchImpl, tokens, target);
+  if (after.clientId !== clientId || after.principalId !== principalId || after.objectId !== objectId || after.missingRoles.length || plan.monitoringResourceProviders && !after.monitoringVerified) throw new Error('Azure did not verify the exact state operator and its two group roles.');
+  let password = stored && Date.parse(stored.clientSecretExpiresAt) > Date.now() + 30 * 24 * 3600_000
+    ? { value: stored.clientSecret, expiresAt: stored.clientSecretExpiresAt } : undefined;
+  const usable = (clientSecret: string) => inspectAzureCredential({
+    tenantId: plan.tenantId, subscriptionId: plan.subscriptionId, resourceGroup: reviewed.group, clientId, clientSecret,
+  }, fetchImpl, group => checkStateGroup(group, target));
+  if (password) {
+    const check = await usable(password.value);
+    if (check === 'unknown') throw new Error('Azure could not verify the stored state operator credential. Check the cloud connection and retry.');
+    if (check === 'invalid') password = undefined;
+  }
+  if (!password) {
+    password = await issueSetupPassword(fetchImpl, tokens.graph, objectId, 'hypervibe-state ' + os.hostname(), undo);
+    for (let attempt = 0; await usable(password.value) !== 'verified'; attempt++) {
+      if (attempt >= 11) throw new Error('The newly issued Azure operator credential could not verify the state resource group.');
+      await new Promise(done => setTimeout(done, delay));
+    }
+  }
+  return { resourceGroup: reviewed.group, clientId, principalId, clientSecret: password.value, clientSecretExpiresAt: password.expiresAt };
+}
+
+async function issueOperatorConnection(fetchImpl: Fetch, tokens: Tokens, plan: AzureSetupPlan,
+  ordinary: { appObjectId: string; clientId: string; servicePrincipalId: string },
+  createSecret: boolean, storedOperator: AzureProjectStateAccess | undefined, delay: number): Promise<AzureSetupApplied> {
+  const { appObjectId, clientId, servicePrincipalId } = ordinary;
+  const undo: Array<() => Promise<void>> = [];
+  const cleanup = async () => { for (const remove of undo.splice(0).reverse()) await remove().catch(() => undefined); };
+  try {
+    const projectStateAccess = await applyStateOperator(fetchImpl, tokens, plan, storedOperator, delay, undo);
+    const secret = createSecret ? await issueSetupPassword(fetchImpl, tokens.graph, appObjectId, `hypervibe-local ${os.hostname()}`, undo) : undefined;
+    return { clientId, servicePrincipalId, resourceGroup: plan.resourceGroup, secret, projectStateAccess, cleanup };
+  } catch (error) { await cleanup(); throw error; }
+}
+
+interface NativeAssignment { id?: string; properties?: { scope?: string; principalId?: string; principalType?: string; roleDefinitionId?: string; condition?: string; conditionVersion?: string } }
+async function principalAssignments(fetchImpl: Fetch, token: string, scope: string, principalId: string): Promise<NativeAssignment[]> {
+  const url = ARM + scope + '/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=' + encodeURIComponent("principalId eq '" + principalId + "'");
+  const answer = await rest(fetchImpl, token, 'GET', url);
+  if (answer.status !== 200 || !Array.isArray(answer.body.value) || answer.body.nextLink ||
+    answer.body.value.some(row => row?.properties?.principalId !== principalId)) throw new Error('Azure could not verify the complete role assignments for this principal.');
+  return answer.body.value;
+}
+
+/** Once both groups and identities are established, an application owner can
+ * obtain an independent credential without subscription-level setup authority. */
+async function existingEnrollment(fetchImpl: Fetch, tokens: Tokens, plan: AzureSetupPlan, stateGroup: string) {
+  const scope = groupScope(plan.subscriptionId, plan.resourceGroup);
+  const group = await readOptional(fetchImpl, tokens.arm, ARM + scope + '?api-version=2021-04-01', ['ResourceGroupNotFound']);
+  if (!group) return;
+  if (String(group.id).toLowerCase() !== scope.toLowerCase() || group.name !== plan.resourceGroup ||
+    (group.tags as Record<string, string> | undefined)?.['managed-by'] !== 'hypervibe') throw new Error('Azure did not confirm the existing Hypervibe application group.');
+  const stateOperator = await readStateOperator(fetchImpl, tokens, { ...plan, group: stateGroup, appGroup: plan.resourceGroup });
+  if (!stateOperator.groupExists || !stateOperator.principalId || stateOperator.missingRoles.length || plan.monitoringResourceProviders && !stateOperator.monitoringVerified) return;
+  const app = await readOptional(fetchImpl, tokens.graph, appUrl(plan.appName) + '?$select=id,appId,uniqueName,displayName,signInAudience,tags', ['Request_ResourceNotFound','ResourceNotFound']);
+  if (!app) return;
+  if (!guid(app.id) || !guid(app.appId) || app.uniqueName !== plan.appName || app.displayName !== plan.appName ||
+    app.signInAudience !== 'AzureADMyOrg' || !Array.isArray(app.tags) || !app.tags.includes('hypervibe') || stateOperator.clientId === app.appId) throw new Error('The existing deployment application could not be verified.');
+  const principal = await readOptional(fetchImpl, tokens.graph, GRAPH + "/servicePrincipals(appId='" + app.appId + "')?$select=id,appId,appOwnerOrganizationId,servicePrincipalType", ['Request_ResourceNotFound','ResourceNotFound']);
+  if (!principal) return;
+  if (!guid(principal.id) || principal.appId !== app.appId || principal.appOwnerOrganizationId !== plan.tenantId || principal.servicePrincipalType !== 'Application') throw new Error('The deployment principal does not match the existing application.');
+  if ((await principalAssignments(fetchImpl, tokens.arm, groupScope(plan.subscriptionId, stateGroup), principal.id)).length) throw new Error('The release identity has access to the private state group.');
+  const held = await principalAssignments(fetchImpl, tokens.arm, scope, principal.id);
+  const ci = Object.values(azureCiRoleDefinitions(plan.subscriptionId, plan.resourceGroup)).map(r => r.guid);
+  const ready = [false, true].some(reader => [false, true].some(observer => (!plan.bucketBackupReader || reader) && (!plan.runtimeObservation || observer) &&
+    deployRoleGrants(ci, reader, observer).every(grant => held.some(({ properties: p }) =>
+      p?.scope?.toLowerCase() === scope.toLowerCase() && p.principalType === 'ServicePrincipal' &&
+      p.roleDefinitionId?.toLowerCase() === roleDefinition(plan.subscriptionId, grant.role).toLowerCase() &&
+      (p.condition ?? undefined) === grant.condition && (!grant.condition || p.conditionVersion === '2.0')))));
+  if (!ready) return;
+  if (plan.repository && plan.environments.length) {
+    const federation = await rest(fetchImpl, tokens.graph, 'GET', GRAPH + '/applications/' + app.id + '/federatedIdentityCredentials');
+    if (federation.status !== 200 || !Array.isArray(federation.body.value) || federation.body['@odata.nextLink']) throw new Error('Azure could not verify the deployment application federation.');
+    const subjects = new Set(federation.body.value.filter(f => f?.issuer === GITHUB_ISSUER && Array.isArray(f.audiences) && f.audiences.includes('api://AzureADTokenExchange')).map(f => f.subject));
+    if (githubSubjects(plan.repository, plan.environments).some(f => !subjects.has(f.subject))) return;
+  }
+  return { stateOperator, operatorEnrollment: { objectId: app.id, clientId: app.appId, principalId: principal.id } };
 }

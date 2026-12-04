@@ -1,5 +1,5 @@
 import { GetDNSSECCommand, GetHostedZoneCommand, ListResourceRecordSetsCommand, type ListResourceRecordSetsCommandOutput, type Route53Client, type RRType } from '@aws-sdk/client-route-53';
-import type { DnsObservation, DnsObservedRecord, DnsRecordType, DnsZoneIdentity, DnsZoneObservation } from '../../domain/ports/dns.port.js';
+import { isCloudFrontAlias, type DnsObservation, type DnsObservedRecord, type DnsRecordType, type DnsZoneIdentity, type DnsZoneObservation } from '../../domain/ports/dns.port.js';
 import { dnsName, textValue, ttl, txtContent, unknown, validateRecordOwner, type DnsObserver } from './http-observer.js';
 
 /** Uses the official SDK serializer and credential signer; no write operations. */
@@ -42,9 +42,18 @@ export class AwsDnsObserver implements DnsObserver {
         for (const record of response.ResourceRecordSets) {
           const owner = dnsName(textValue(record.Name));
           if (owner !== dnsName(name) || record.Type !== type) continue;
-          // Routing/alias records are different resources; never collapse them into a simple RRset.
-          if (record.AliasTarget || record.SetIdentifier || record.Weight !== undefined || record.Region || record.Failover
+          // Routing policies have distinct ownership and import semantics.
+          if (record.TrafficPolicyInstanceId || record.SetIdentifier || record.Weight !== undefined || record.Region || record.Failover
             || record.GeoLocation || record.GeoProximityLocation || record.CidrRoutingConfig || record.MultiValueAnswer === true || record.HealthCheckId) throw new Error('Unsupported Route53 routing record.');
+          if (record.AliasTarget) {
+            const target = dnsName(textValue(record.AliasTarget.DNSName));
+            const alias = record.AliasTarget;
+            if (typeof alias.HostedZoneId !== 'string' || typeof alias.EvaluateTargetHealth !== 'boolean') throw new Error('Incomplete Route 53 alias.');
+            const route53Alias = { hostedZoneId: alias.HostedZoneId, evaluateTargetHealth: alias.EvaluateTargetHealth };
+            if (!isCloudFrontAlias(type, target, route53Alias) || record.TTL !== undefined || record.ResourceRecords?.length) throw new Error('Unsupported Route 53 alias.');
+            records.push({ nativeId: `${this.zone.zoneId}_${owner}_${type}`, name: fqdn, type, route53Alias, values: [target], ttl: 60 });
+            continue;
+          }
           if (!record.ResourceRecords?.length) throw new Error('Missing Route53 values.');
           const values = record.ResourceRecords.map(value => textValue(value.Value));
           records.push({ nativeId: `${this.zone.zoneId}_${dnsName(name)}_${type}`, name: fqdn, type,

@@ -172,6 +172,26 @@ Classify prerequisite failures separately from missing connections at their sour
 
 Distinguish failed execution from work that was never attempted. When confirmation is missing or an earlier action fails or blocks progress, report subsequent unattempted actions as skipped or aborted and name the prerequisite or confirmation that stopped them. Reserve failed for actions actually attempted that failed; preserve confirmation-required, pending, or blocked for the action awaiting that condition. Apply this distinction consistently to receipts, structured results, summaries, and human output.
 
+## DG-139
+
+Local edits, inspection and staging can use a feature branch or an older checkout. Before a checkout-backed production change, compare its exact commit with the configured production branch on the project's origin. Read the branch selection from the published setup on the default branch. A detached checkout at the right commit works. Unpublished setup, bindings or workflow changes must be published before they can affect production. A rollback can use this device’s exact release export when only the selected workload’s release observations changed and its published resource identities still match. Losing access to the remote stops a production change.
+
+Record the repository, branch and commit in a checkout-backed production plan. Recheck them when applying the saved plan, including after the checkout has pulled newer work. If the branch advanced, review a fresh plan. Existing checkout-backed plans made before this check also need a fresh preview. Local builds use the admitted commit. Managed production CI checks the branch again as described in [CI](ci.md).
+
+A committed Git revert can restore an earlier desired setup. A new clone can import committed provider bindings offline. When an existing device would replace recorded provider identities, check that the published bindings descend from the version that device imported. A local provider change invalidates that baseline. Matching the recorded values with the published bindings establishes it again. When another teammate has since published a replacement, the device can also verify that its last exported values for that environment appeared as a change in the intervening Git history. Status can inspect recorded workloads when their published resource identities agree. File modification times play no part in choosing which resource to manage.
+
+Planning and source inspection use the recorded setup and provider identities. Review and record changed checkout inputs with `hv_spec` before planning from them. Migration reviews a new destination or a required target database version before saving that change and preparing local dotenv files. Planning may journal a plan in Hypervibe’s local store.
+
+## Records shared between computers
+
+Several people work on one app, and every environment is treated the same. Hypervibe's code does not single out an environment by its name. How much an environment matters is a judgement: Hypervibe reports the signals (name, addresses, age, traffic, database size, what the person said it is for) and the assistant weighs them together before a risky change such as a deletion. People coordinate their own changes. Hypervibe adds one basic guard: a write to a shared record replaces exactly the copy that computer last read, so two changes cannot both land.
+
+When something was changed at a provider outside Hypervibe, Hypervibe does not guess. It says what it found, suggests what to do, and follows the person's decision. Before asking which copy to use, it uses what the person has already said they are doing to suggest the answer.
+
+For an environment with `hosting.managementState: project`, the copy in the project's cloud storage is the one everyone works from, and a computer's own records are a working copy. A computer with no copy uses the shared one and says so. A computer holding the only copy publishes it. When both exist and differ, Hypervibe does not work out which is right: it stops and asks one question, use the shared copy or keep this computer's copy, and the answer is given explicitly (`sharedRecord="use-shared"` or `"keep-local"`). A shared copy that cannot be read is unknown, never absent, and stops whatever depends on it. Changes made by hand at a provider are not modelled.
+
+This covers the record of a moved address on Google Cloud ([data migration](../data-migration.md#stop-forwarding-a-moved-hostname)). The other records kept outside the repository, AWS, Azure and environments with `managementState: local` still live on one computer.
+
 ## Runtime configuration ownership
 
 Existing Railway services can retire specific names with `services.<name>.removeEnvVars`. Shared configuration still applies to other services. A filtered plan may retire only the names explicitly selected for its services. Review and confirm retirement after a compatible release is running. OpenTofu-managed clouds currently block service-specific retirement.
@@ -221,6 +241,16 @@ an integration as a side effect, and ordinary env deletion cannot retire its key
 Observe exact account, mode, endpoint and consumer identities before action.
 Unmanaged matches are explicit adoption candidates; ambiguous matches block.
 
+Google reCAPTCHA website SCORE keys use a separate encrypted local OpenTofu
+partition per app environment. The exact Google project, immutable key ID and
+ownership label bind changes independently of hosting. A name match blocks
+creation and never authorizes adoption. Import an explicitly selected key in
+place before reviewing ownership and allowed-domain changes. Disallow destroy
+and replacement. Private legacy-secret retrieval and installation into the two
+declared runtime slots have separate approvals. Verify actual Google settings
+and both runtime values before reporting convergence. See the
+[customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#google-recaptcha-for-a-website).
+
 Stripe price replacement must move declared consumers to the new price before
 confirmed archival of the old one. Customers, subscriptions and test fixtures
 remain application data. Webhook creation must durably account for its one-time
@@ -243,6 +273,7 @@ External sender verification remains pending until observed complete. Follow
 [delivery-event signing](../sendgrid-webhook-signing.md) and
 [Inbound Parse signing](../sendgrid-inbound-signing.md); their unsupported security
 transitions must not be replaced with deletion and recreation.
+[Disposable test inboxes](../disposable-inbound-email.md) use separate create-only SendGrid and DNS approvals for a new Google staging hostname.
 
 Declared generic webhooks are configuration only; they do not authorize vendor
 API calls. Compose callbacks from the exact public-service binding and a

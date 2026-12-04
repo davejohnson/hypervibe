@@ -252,6 +252,29 @@ export class ConnectionRepository {
     return this.findById(id);
   }
 
+  /** Bound to the saved row and credential used for one adapter, including when scopes fall back. */
+  onCredentialRejected(connection: Connection): () => boolean {
+    return () => connection.status === 'verified' && this.recordVerificationIfUnchanged(connection, 'failed', connection.credentialsEncrypted, {
+      action: 'connection.failed', resourceType: 'connection', resourceId: connection.id,
+      details: { provider: connection.provider, scope: connection.scope, reason: 'provider-rejected-credential' },
+    });
+  }
+
+  /** Apply the provider's result and audit only to the credential snapshot it checked. */
+  recordVerificationIfUnchanged(expected: Connection, status: 'verified' | 'failed', credentialsEncrypted: string,
+    audit?: CreateAuditEventInput): boolean {
+    const db = getDb();
+    return db.transaction(() => {
+      const now = new Date().toISOString();
+      const result = db.prepare(`UPDATE connections SET status = ?, credentials_encrypted = ?, last_verified_at = ?, updated_at = ?
+        WHERE id = ? AND status = ? AND credentials_encrypted = ?`)
+        .run(status, credentialsEncrypted, status === 'verified' ? now : null, now, expected.id, expected.status, expected.credentialsEncrypted);
+      if (result.changes !== 1) return false;
+      if (audit) new AuditRepository().create(audit);
+      return true;
+    }).immediate();
+  }
+
   /** Store the grant issued for this exact start, or preserve a newer pairing. */
   savePendingPairing(expected: Connection | null, input: CreateConnectionInput): boolean {
     const db = getDb();
@@ -283,17 +306,19 @@ export class ConnectionRepository {
   }
 
   /** Preserve a concurrently rotated primary and commit role provenance with its verified value. */
-  updateVerifiedCredentialsIfUnchanged(expected: Connection, credentialsEncrypted: string, audit: CreateAuditEventInput): Connection | null {
+  updateVerifiedCredentialsIfUnchanged(expected: Connection, credentialsEncrypted: string, audit: CreateAuditEventInput,
+    primaryVerified: boolean): Connection | null {
     const db = getDb();
     return db.transaction(() => {
       const current = this.findById(expected.id);
       if (!current || current.provider !== expected.provider || current.scope !== expected.scope
         || current.status !== 'verified' || current.credentialsEncrypted !== expected.credentialsEncrypted) return null;
+      if (credentialsEncrypted === current.credentialsEncrypted) return current;
       const now = new Date().toISOString();
       const result = db.prepare(`UPDATE connections
-        SET credentials_encrypted = ?, last_verified_at = ?, updated_at = ?
+        SET credentials_encrypted = ?, last_verified_at = CASE WHEN ? THEN ? ELSE last_verified_at END, updated_at = ?
         WHERE id = ? AND status = 'verified' AND credentials_encrypted = ?`)
-        .run(credentialsEncrypted, now, now, expected.id, expected.credentialsEncrypted);
+        .run(credentialsEncrypted, Number(primaryVerified), now, now, expected.id, expected.credentialsEncrypted);
       if (result.changes !== 1) return null;
       new AuditRepository().create(audit);
       return this.findById(expected.id);
@@ -312,6 +337,15 @@ export class ConnectionRepository {
       return this.updateCredentials(existing.id, input.credentialsEncrypted)!;
     }
     return this.create(input);
+  }
+
+  /** Preserve a connection replaced while a provider operation was in flight. */
+  upsertIfUnchanged(input: CreateConnectionInput, expected: Connection | null): Connection | null {
+    return getDb().transaction(() => {
+      const current = this.findByProviderAndScope(input.provider, normalizeConnectionScope(input.scope));
+      if (current?.id !== expected?.id || current?.credentialsEncrypted !== expected?.credentialsEncrypted) return null;
+      return this.upsert(input);
+    }).immediate();
   }
 
   /**

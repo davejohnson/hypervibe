@@ -23,6 +23,28 @@ function plan(changes: Array<{ address: string; type: string; actions: string[];
 }
 
 describe('Cloud Run engine configuration', () => {
+  it.each([
+    ['aws_s3_bucket_public_access_block', { block_public_policy: true }, { block_public_policy: false }, 'bucket safeguard enabled', 'bucket safeguard disabled'],
+    ['google_sql_database_instance', { settings: [{ ip_configuration: [{ ipv4_enabled: false }] }] },
+      { settings: [{ ip_configuration: [{ ipv4_enabled: true }] }] }, 'public IPv4 address disabled', 'public database address enabled'],
+  ] as const)('reports the exact observed and proposed setting for %s', (type, before, after, from, to) => {
+    const raw = { address: type + '.resource', type, actions: ['update'], before, after };
+    expect(parseEnginePlan(plan([raw])).changes[0]?.access).toEqual([expect.objectContaining({ from, to })]);
+    const masked = JSON.parse(plan([raw]));
+    masked.resource_changes[0].change.after_sensitive = true;
+    expect(parseEnginePlan(JSON.stringify(masked)).changes[0]?.access?.[0]?.to).toBe('unknown');
+  });
+
+  it('explains a change in anonymous container reads without leaking other attributes', () => {
+    const address = 'azurerm_storage_container.uploads';
+    const parsed = parseEnginePlan(plan([{ address, type: 'azurerm_storage_container', actions: ['update'],
+      before: { container_access_type: 'private' }, after: { container_access_type: 'blob', unrelated: 'sensitive-value' } }]));
+    const { actions } = translateEnginePlan({ provider: 'azure', segment, parsed,
+      configuration: { files: {}, resources: { [address]: { actionId: 'storage:uploads', name: 'uploads', kind: 'storage' } } } });
+    expect(actions[0]?.diff).toContainEqual(expect.objectContaining({ from: 'anonymous reads disabled', to: 'anonymous blob reads permitted at container level' }));
+    expect(actions[0]?.requiresConfirm).toBe(true);
+    expect(JSON.stringify(actions)).not.toContain('sensitive-value');
+  });
   it('wires secrets by reference, keeps image ownership narrow and never embeds values', () => {
     const service = (configuration.files['cloudrun.tf.json'] as any).resource.google_cloud_run_v2_service.web;
     const env = service.template[0].containers[0].env;
@@ -60,6 +82,15 @@ describe('engine plan translation', () => {
     expect(relabel.billable).toBeUndefined(); expect(relabel.requiresConfirm).toBeUndefined();
   });
 
+  it('requires confirmation when an existing service gains its first public grant', () => {
+    const address = 'google_cloud_run_v2_service_iam_member.web_public';
+    const parsed = parseEnginePlan(plan([{ address, type: 'google_cloud_run_v2_service_iam_member', actions: ['create'],
+      after: { member: 'allUsers', role: 'roles/run.invoker' } }]));
+    const { actions } = translateEnginePlan({ provider: 'gcp', parsed, configuration, segment });
+    expect(actions).toMatchObject([{ id: 'service:web', requiresConfirm: true,
+      diff: expect.arrayContaining([expect.objectContaining({ to: 'anyone on the internet' })]) }]);
+  });
+
   it('maps service and IAM changes to one reviewed action', () => {
     const parsed = parseEnginePlan(plan([
       { address: 'google_cloud_run_v2_service.web', type: 'google_cloud_run_v2_service', actions: ['create'], after: { name: 'web-staging' } },
@@ -68,7 +99,7 @@ describe('engine plan translation', () => {
     const { actions, blockers } = translateEnginePlan({ provider: 'gcp', parsed, configuration, segment });
     expect(blockers).toEqual([]);
     expect(actions).toHaveLength(1);
-    expect(actions[0]).toMatchObject({ id: 'service:web', type: 'create', billable: true });
+    expect(actions[0]).toMatchObject({ id: 'service:web', type: 'create', billable: true, requiresConfirm: true });
     expect((actions[0]!.metadata!.engineSegment as any).addresses).toHaveLength(2);
   });
 
@@ -199,6 +230,37 @@ describe('network interruptions', () => {
       line('google_storage_bucket.b', 'googleapi: Error 403: does not have storage.buckets.create access'),
     ].join('\n');
     expect([...networkInterruptedAddresses(stdout)]).toEqual(['google_sql_database_instance.db']);
+  });
+
+  // Event shapes captured from OpenTofu 1.13.9 deleting a resource that had left the configuration: the error carries no address.
+  const errored = (addr: string) => JSON.stringify({ type: 'apply_errored', hook: { resource: { addr }, action: 'delete', elapsed_seconds: 0 } });
+  const unaddressed = (summary: string) => JSON.stringify({ type: 'diagnostic', diagnostic: { severity: 'error', summary, detail: '' } });
+
+  it('recognises a dropped connection while deleting, where OpenTofu names no resource in the error', async () => {
+    const { networkInterruptedAddresses } = await import('../engine.js');
+    const stdout = [
+      errored('google_sql_database_instance.db'),
+      unaddressed('Error, failed to delete instance db: Error waiting for Delete Instance: error while retrieving operation: Get "https://sqladmin.googleapis.com/sql/v1beta4/projects/p/operations/1": http2: client connection lost'),
+    ].join('\n');
+    expect([...networkInterruptedAddresses(stdout)]).toEqual(['google_sql_database_instance.db']);
+    expect([...networkInterruptedAddresses([errored('google_sql_user.u'), unaddressed('Delete "https://sqladmin.googleapis.com/x": http2: client connection lost')].join('\n'))]).toEqual(['google_sql_user.u']);
+  });
+
+  it('keeps a failed delete failed when any unnamed error is a provider refusal', async () => {
+    const { networkInterruptedAddresses } = await import('../engine.js');
+    const stdout = [
+      errored('google_sql_user.u'), errored('google_sql_database_instance.db'),
+      unaddressed('Error, failed to deleteuser u: dial tcp 127.0.0.1:9: connect: connection refused'),
+      unaddressed('googleapi: Error 400: role cannot be dropped because some objects depend on it'),
+    ].join('\n');
+    expect([...networkInterruptedAddresses(stdout)]).toEqual([]);
+  });
+
+  it('keeps a refused delete that has its own error, and a delete that timed out, failed', async () => {
+    const { networkInterruptedAddresses } = await import('../engine.js');
+    const named = JSON.stringify({ type: 'diagnostic', diagnostic: { severity: 'error', address: 'aws_security_group.x', summary: 'DependencyViolation: resource has a dependent object' } });
+    expect([...networkInterruptedAddresses([errored('aws_security_group.x'), errored('aws_subnet.y'), named, unaddressed('read tcp 1.2.3.4:5: connection reset by peer')].join('\n'))]).toEqual(['aws_subnet.y']);
+    expect([...networkInterruptedAddresses([errored('aws_security_group.x'), unaddressed('deleting Security Group: waiting for delete: context deadline exceeded')].join('\n'))]).toEqual([]);
   });
 });
 

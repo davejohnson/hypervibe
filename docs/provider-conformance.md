@@ -250,6 +250,36 @@ in the fixture directory. Keep both and run again with
 comparison. A `cleaned` journal with `created`, `noop`, `updated`, `absent` and
 `databaseClosed` all true is one passing run.
 
+## Deliberately unhealthy web release
+
+`aws-engine`, `azure-engine` and `gcp-environment` can also submit a failing
+web-only commit after the healthy update. Select `HYPERVIBE_LIVE_FAILED_RELEASE=1`
+from the first preview and keep it set for the approved run. This costs one
+additional web image build, registry storage and rollout time. Use a new
+disposable target with explicit approval for that failure, the existing profile
+costs and teardown. The live drill has not been run on any of these clouds.
+
+The fixture saves the original hostname, baseline and candidate commits and
+observation times in `fixture-failed-release.json`. It checks both committed
+Dockerfiles and records when the candidate changed `CONFORMANCE_FAIL_READINESS`
+from unset to forced failure. The readiness endpoint then returns 503. The probe requires
+a terminal, health-related failure from Hypervibe and then reads the same hostname
+without redirects. A success requires the baseline image marker, its original
+startup settings and the same previously written PostgreSQL UUID. A new 200 page,
+a newly created record, an unknown rollout or a build rejection fails the drill.
+An empty final verification timestamp means the previous release was not verified.
+Teardown still uses the profile's normal cleanup and native inventory comparison.
+
+This measures the provider's behavior after a failed release. A successful
+`hv_rollback` to a different historical image is a distinct test. The local
+commit profiles cannot perform that operation. The AWS and Azure branch release
+workflow currently has no immutable rollback dispatch. For the managed workflow
+drill retain successful artifact/run IDs, the applied bindings and an explicit
+validation that the earlier app can use the current database schema. Do not
+reverse migrations as part of the drill. GitHub workflow dispatch, application
+data continuity, schema incompatibility and the subsequent noop plan still
+require separate live proof on each cloud. See [the rollback issue](https://github.com/davejohnson/hypervibe/issues/789).
+
 ## Railway and Cloudflare prerequisites
 
 Railway additionally requires `HYPERVIBE_LIVE_REPOSITORY_WORKTREE`,

@@ -53,11 +53,10 @@ export interface ObservedService {
   };
   /** Repo-linked deploy source, when the provider links services to a git repo. */
   source?: { repo?: string; branch?: string };
-  /**
-   * Provider-native repo-link observation is tri-state. `disconnected` is the
-   * only state that proves a CI-owned service cannot also auto-deploy pushes.
-   */
+  /** Whether the service is linked to a repository in the selected environment. */
   sourceState?: 'connected' | 'disconnected' | 'unknown';
+  /** The push-deploy setting verified for the observed repo and branch. Omitted when unknown. */
+  autoDeployEnabled?: boolean;
   /** Env var names present on the live service. Values are never returned. */
   envVarKeys: string[];
   /** sha256 hex of each env var value, for drift comparison without exposure. */
@@ -300,6 +299,8 @@ export interface IObservableHosting {
 
 /** Value-free declared consumer names; these do not prove live configuration. */
 export interface HostingObservationContext {
+  /** Logical service names declared for this environment, including services with no bindings yet. */
+  desiredServiceNames?: readonly string[];
   databaseEnvAliases?: Record<string, Record<string, 'DATABASE_URL' | 'DIRECT_URL'>>;
   /** Names only, extracted from retained encrypted rollout expectations. */
   runtimeConfigurationKeys?: Record<string, string[]>;

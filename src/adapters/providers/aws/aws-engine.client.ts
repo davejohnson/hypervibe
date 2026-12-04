@@ -175,13 +175,17 @@ export async function ensureGeneratedParameter(access: AwsAccess, name: string):
 }
 
 /** The cluster OpenTofu created, read from RDS: its ARN, endpoint and RDS-managed master secret. */
-export async function describeDatabaseCluster(access: AwsAccess, identifier: string): Promise<{ clusterArn?: string; secretArn?: string; endpoint?: string }> {
-  const cluster = (await new RDSClient(access).send(new DescribeDBClustersCommand({ DBClusterIdentifier: identifier }))).DBClusters?.[0];
+export async function describeDatabaseCluster(access: AwsAccess, identifier: string, ownerTag: string): Promise<{ clusterArn?: string; secretArn?: string; endpoint?: string }> {
+  const rows = (await new RDSClient(access).send(new DescribeDBClustersCommand({ DBClusterIdentifier: identifier }))).DBClusters;
+  const cluster = rows?.length === 1 ? rows[0] : undefined;
+  const tags = Object.fromEntries((cluster?.TagList ?? []).map(tag => [tag.Key, tag.Value]));
+  if (cluster?.DBClusterIdentifier !== identifier || cluster.Engine !== 'aurora-postgresql' ||
+      tags['managed-by'] !== 'hypervibe' || tags['hv-environment'] !== ownerTag.toLowerCase()) return {};
   return { ...(cluster?.DBClusterArn ? { clusterArn: cluster.DBClusterArn } : {}), ...(cluster?.MasterUserSecret?.SecretArn ? { secretArn: cluster.MasterUserSecret.SecretArn } : {}),
     ...(cluster?.Endpoint ? { endpoint: cluster.Endpoint } : {}) };
 }
 
-/** An environment's database on the shared testing cluster and its two logins. */
+/** An environment's database and its two logins on the selected Aurora cluster. */
 export interface AwsEnvironmentDatabase { name: string; owner: string; waker: string }
 
 const IDENTIFIER = /^[a-z][a-z0-9_]{0,62}$/;
@@ -208,7 +212,7 @@ async function masterSql(access: AwsAccess, params: { clusterArn: string; master
 /**
  * Creates the environment's database on the shared cluster, its owner login (the
  * app's) and the worker waker's read-only login, and stores the connection URL.
- * No other login can connect to the database, so testing environments stay apart.
+ * No other login can connect to the database, so environments stay apart.
  */
 export async function ensureDatabaseLogin(access: AwsAccess, params: {
   parameter: string; wakerSecrets: string[]; appLogin?: boolean; clusterArn: string; masterSecretArn: string; endpoint: string; databaseUrlKey: string;
@@ -285,7 +289,7 @@ export async function dropAuroraEnvironmentDatabase(access: AwsAccess, params: {
   for (const login of [waker, owner]) {
     if ((await sql(`SELECT 1 FROM pg_roles WHERE rolname = '${login}'`)).records?.length) await sql(`DROP ROLE ${login}`);
   }
-  return { success: true, message: `Dropped database ${name} and its logins; the shared cluster stays for the other testing environments.` };
+  return { success: true, message: `Dropped database ${name} and its logins; the shared cluster stays for the other environments.` };
 }
 
 /** The regional S3 endpoint an app's S3 client is pointed at. */

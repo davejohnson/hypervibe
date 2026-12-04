@@ -378,6 +378,8 @@ export const hostingBindingsSchema = z.object({
     proxied: z.boolean().optional(),
     recreateRevision: z.string().optional(),
     providerDomainId: z.string().optional(),
+    /** This existing verified claim's non-traffic verification records are managed separately. */
+    trafficOnlyDomainId: z.string().min(1).optional(),
     /** Create acknowledged, but this exact provider identity has not yet been observed. */
     creationAcknowledged: z.boolean().optional(),
     serviceName: z.string().optional(),
@@ -407,11 +409,36 @@ export function parseHostingBindings(
   return hostingBindingsSchema.parse(environment?.platformBindings ?? {});
 }
 
+/** Existing repository source in one bound service environment. */
+export interface NativeRepositoryTarget {
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  repo: string;
+  branch: string;
+}
+
+export interface ServiceAutoDeployUpdate extends NativeRepositoryTarget {
+  enabled: boolean;
+}
+
+export interface NativeCommitReleaseRequest extends NativeRepositoryTarget {
+  commitSha: string;
+}
+
+export interface NativeCommitReleaseResult {
+  status: 'released' | 'failed' | 'unknown' | 'blocked';
+  deploymentId?: string;
+  message: string;
+  url?: string;
+}
+
 /**
  * Interface for hosting platform adapters.
  * Hosting adapters handle deploying services to cloud platforms.
  */
 export interface IHostingAdapter {
+  readonly privateMigrationSourceInspection?: import('../plan/migration-version.contract.js').PrivateMigrationSourceInspection;
   readonly serviceInstances?: import('./service-instance.port.js').IServiceInstances;
   /** Read-only admission for an explicitly reviewed private database task. */
   readonly databaseInitialization?: import('./database-initialization-bootstrap.port.js').IDatabaseInitializationBootstrap;
@@ -488,6 +515,18 @@ export interface IHostingAdapter {
    * manual promotion or a Hypervibe-owned CI deployment workflow.
    */
   disconnectDeploySource?(params: { serviceId: string; projectId?: string; environmentId?: string }): Promise<Receipt>;
+
+  /** Change only this linked repository's push-deploy setting in this environment. */
+  setServiceAutoDeploy?(request: ServiceAutoDeployUpdate): Promise<Receipt>;
+
+  /** Return a blocking reason when the bound service cannot release this commit from its linked source. */
+  verifyNativeCommitTarget?(request: NativeCommitReleaseRequest): Promise<string | undefined>;
+  /** Dispatch once, save the acknowledged provider ID, then verify this exact deployment. */
+  releaseNativeCommit?(
+    request: NativeCommitReleaseRequest,
+    onAccepted?: (deploymentId: string) => void | Promise<void>
+  ): Promise<NativeCommitReleaseResult>;
+  observeNativeCommitRelease?(request: NativeCommitReleaseRequest & { deploymentId: string }): Promise<NativeCommitReleaseResult>;
 
   /**
    * Get the current deployment status.

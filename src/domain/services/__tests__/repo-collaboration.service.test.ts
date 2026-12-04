@@ -5,6 +5,11 @@ import path from 'path';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
+import { executePlanApply } from '../../../application/apply-plan.js';
+import { createToolContext } from '../../../application/context.js';
+import { commandEnvironment } from '../../../application/command-environment.js';
+import { PlanService } from '../../plan/plan.service.js';
+import { SpecStore } from '../../spec/spec.store.js';
 import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
 import { GitHubAdapter } from '../../../adapters/providers/github/github.adapter.js';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
@@ -38,6 +43,7 @@ function seedProjectAndSpec(specPatch: Partial<ProjectSpec> = {}) {
     version: 1,
     project: project.name,
     collaboration: {
+      canonicalEnvironment: 'production',
       collaborators: [{ username: 'teammate', permission: 'push' }],
     },
     environments: {
@@ -64,20 +70,50 @@ describe('repo-collaboration.service', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('uses production as the canonical collaboration planning environment by default', () => {
-    const { spec } = seedProjectAndSpec();
+  it('uses the saved collaboration owner independently of the primary site', () => {
+    const { spec } = seedProjectAndSpec({ primaryEnvironment: 'staging' });
     expect(shouldPlanGitHubCollaboration(spec, 'production')).toBe(true);
     expect(shouldPlanGitHubCollaboration(spec, 'staging')).toBe(false);
   });
 
-  it('reports a GitHub connection block with token URL and permissions guidance', () => {
+  it.each([
+    { scope: 'full', owner: 'repository' },
+    { scope: 'repository', owner: 'repository' },
+    { scope: 'repository', owner: 'two' },
+  ] as const)('plans and applies collaboration in its own $owner environment under $scope scope', async ({scope, owner}) => {
+    seedGitHubConnection();
+    const { project } = seedProjectAndSpec();
+    const app = { hosting: { provider: 'railway' } };
+    const independentlyOwned = owner === 'two';
+    const stored = new SpecStore().replace(project, { version: 1, project: project.name,
+      ...(independentlyOwned && { devops: { code: { provider: 'github', scope: REPO }, canonicalEnvironment: 'one' } }),
+      collaboration: { repository: REPO, ...(independentlyOwned && { canonicalEnvironment: 'two' }) },
+      environments: { one: app, two: app } });
+    expect(stored.spec.collaboration?.canonicalEnvironment).toBe(owner);
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'davejohnson', scopes: ['repo'] });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    vi.spyOn(GitHubAdapter.prototype, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(GitHubAdapter.prototype, 'getBranchProtection').mockResolvedValue(null);
+    vi.spyOn(GitHubAdapter.prototype, 'createOrUpdateFile').mockResolvedValue({ created: true, updated: false });
+    vi.spyOn(GitHubAdapter.prototype, 'createOrUpdateLabel').mockResolvedValue({ created: true, updated: false });
+    const protect = vi.spyOn(GitHubAdapter.prototype, 'updateBranchProtection').mockResolvedValue();
+    const environment = scope === 'repository' ? commandEnvironment(stored.spec, undefined, scope) : owner;
+    const plan = await new PlanService().plan(project, environment, { scope });
+    expect(plan).toMatchObject({ environmentName: owner, scope, actions: [{ id: 'repo:github-collaboration' }] });
+    if ('error' in plan) throw new Error(plan.error);
+    const result = await executePlanApply(createToolContext(), { project, spec: stored.spec,
+      specRevision: stored.revision, planId: plan.planRunId, confirmActions: [plan.actions[0]!.id] });
+    expect(result).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(protect).toHaveBeenCalledOnce();
+  });
+
+  it('reports a GitHub connection block that points to the browser sign-in', () => {
     const { project, spec } = seedProjectAndSpec();
     const block = githubCollaborationConnectionBlock({ project, spec, environmentName: 'production' });
     expect(block).toMatchObject({ provider: 'github', scope: REPO });
-    expect(block?.reason).toContain('https://github.com/settings/tokens');
     expect(block?.reason).toContain('issue templates, labels, pull request templates, and branch protection');
-    expect(block?.reason).toContain('Issues read/write');
-    expect(block?.reason).toContain('Administration read/write');
+    expect(block?.reason).toContain(`hv_connections provider="github" scope="${REPO}" action="connect"`);
+    expect(block?.reason).not.toContain('github.com/settings/');
   });
 
   it('plans templates, labels, and branch protection drift', async () => {
@@ -172,10 +208,32 @@ describe('repo-collaboration.service', () => {
     });
   });
 
-  it('rejects classic PATs that cannot manage repository collaboration', () => {
-    const problem = githubCollaborationPermissionProblem({ scopes: ['read:packages'] }, { repo: REPO });
+  it('sends an older pasted key that cannot manage collaboration to the sign-in', () => {
+    const problem = githubCollaborationPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: REPO });
     expect(problem?.missingScopes).toEqual(['repo']);
-    expect(problem?.hint).toContain('missing classic PAT scope(s): repo');
-    expect(problem?.hint).toContain('https://github.com/settings/tokens');
+    expect(problem?.hint).toContain('it lacks repo');
+    expect(problem?.hint).toContain('Sign in instead with hv_connections provider="github" action="connect".');
+    expect(problem?.hint).not.toContain('github.com/settings/');
+  });
+
+  it('tells the person to remove the owner-wide key that matched, not a repository key that does not exist', async () => {
+    // Only an owner-wide key is saved; it is the one Hypervibe uses for this repository.
+    const connections = new ConnectionRepository();
+    connections.updateStatus(connections.create({ provider: 'github', scope: 'davejohnson/*',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'gh-owner-token' }) }).id, 'verified');
+    const { project, spec } = seedProjectAndSpec();
+    const verify = vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'davejohnson', scopes: ['repo'] });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    vi.spyOn(GitHubAdapter.prototype, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(GitHubAdapter.prototype, 'getBranchProtection').mockResolvedValue(null);
+    const action = (await planGitHubCollaboration({ project, spec, environmentName: 'production' })).action!;
+    verify.mockResolvedValue({ success: true, login: 'davejohnson', scopes: ['read:packages'] });
+
+    const result = await applyGitHubCollaboration({ project, spec, environmentName: 'production', action });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('hv_connections provider="github" scope="davejohnson/*" action="remove"');
+    expect(result.error).not.toContain(`scope="${REPO}"`);
+    expect(result.error).toContain('every davejohnson repository that has no key of its own');
   });
 });

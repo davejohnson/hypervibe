@@ -28,6 +28,22 @@ function input(domain?: string) {
   };
 }
 
+it('discovers a declared Worker hostname and the bound provider origin with their separate evidence', () => {
+  const committed = source({ version: 1, project: 'invoiceperfect.com', environments: { next: {
+    hosting: { provider: 'cloudrun' }, services: { web: { public: true, workloadKind: 'web' } },
+    edgeDomain: { hostname: 'example.com', fromEnvironment: 'retired', service: 'web' },
+  } } });
+  const bindings = source({ version: 1, project: 'invoiceperfect.com', environments: { next: {
+    platformBindings: { provider: 'cloudrun', projectId: 'cloud-project', environmentId: 'us-central1',
+      services: { web: { serviceId: 'web-service', url: 'https://web-123.run.app' } } },
+  } } });
+  const result = inspectCommittedProjectMonitoringV1({ schemaVersion: 1, source: committed, bindings });
+  expect(result.environments[0]?.publicEndpoints).toEqual([
+    { url: 'https://example.com/', services: ['web'], kind: 'custom', source: 'spec', via: 'cloudflare-worker' },
+    { url: 'https://web-123.run.app/', services: ['web'], kind: 'provider', source: 'binding' },
+  ]);
+});
+
 describe('committed project monitoring v1', () => {
   it('projects exact per-environment public bindings without changing desired DNS or email management', () => {
     const receipt = inspectCommittedProjectMonitoringV1(input());
@@ -86,4 +102,18 @@ describe('committed project monitoring v1', () => {
     expect(environment.publicEndpoints).toHaveLength(100);
     expect(environment.publicEndpointsTruncated).toBe(true);
   });
+});
+
+it('retains the public readiness route for the scheduler without exporting private paths or query values', () => {
+  const committed = source({ version: 1, project: 'shop', environments: { production: {
+    hosting: { provider: 'aws' }, domain: 'shop.example.com', services: {
+      web: { public: true, healthCheckPath: '/checks/database-ready' },
+      api: { public: true, healthCheckPath: '/checks/ready?key=private-value' },
+      worker: { workloadKind: 'worker', public: false, healthCheckPath: '/worker-internal' },
+    },
+  } } });
+  const [env] = inspectCommittedProjectMonitoringV1({ schemaVersion: 1, source: committed }).environments;
+  expect(env.services).toContainEqual({ name: 'web', workloadKind: 'web', public: true, healthCheckPath: '/checks/database-ready' });
+  expect(env.publicEndpoints[0].url).toBe('https://shop.example.com/');
+  expect(JSON.stringify(env)).not.toMatch(/private-value|worker-internal/);
 });

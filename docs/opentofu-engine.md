@@ -61,7 +61,7 @@ every listed component on the current revision.
 | --- | --- | --- |
 | Cloud-neutral engine contract | `src/domain/ports/infrastructure-engine.port.ts` | Type-checked; nothing Google-specific |
 | Process runner (no inherited env, timeout, SIGINT cancel, exact-value + pattern redaction, version pin check) | `src/adapters/engine/opentofu/runner.ts` | Live tests |
-| Private durable state, per-state key in Hypervibe's secret store, enforced state **and** plan encryption, generated lock file, pre-apply backups, refusal to mint a new key for existing state | `src/adapters/engine/opentofu/workspace.ts` | Live tests |
+| Private durable state, per-state key in Hypervibe's secret store, enforced state **and** plan encryption, generated lock file, refusal to mint a new key for existing state | `src/adapters/engine/opentofu/workspace.ts` | Live tests |
 | Saved plan → Hypervibe actions; unmapped addresses and `forget` block the plan; replace/delete require confirmation; apply events → per-address outcome | `src/adapters/engine/opentofu/plan-mapping.ts` | Unit + live tests |
 | Plan/apply of the exact reviewed artifact (plan digest, config digest, engine + provider versions, full-approval check) | `src/adapters/engine/opentofu/engine.ts` | Live tests |
 | Executor **engine segment**: one saved plan runs once; each action gets its own receipt; members report real outcomes even after an earlier failure; external prerequisites must complete first | `src/domain/plan/converge.executor.ts` | `engine-segment.executor.test.ts` |
@@ -83,6 +83,9 @@ real binary (no cloud account needed except the provider download):
 - With three resources where one fails, receipts are `succeeded`/`failed` per address.
 - A representative secret passed as a sensitive input never appears in the saved
   plan, the state file or diagnostics; the state file contains no plaintext at all.
+- For interrupted Google Cloud bucket-copy job setup, Hypervibe records the reviewed plan ID,
+  timestamp and SHA-256 digest of the prior encrypted state. The next apply or repair invalidates
+  that evidence. Earlier installations can verify an interrupted setup using their existing files.
 - Removing the key for existing state blocks instead of creating a new key.
 
 Read-only auth probe through the saved `cloudrun` connection for
@@ -92,6 +95,91 @@ Read-only auth probe through the saved `cloudrun` connection for
 
 At this initial probe, real GCP resource mutations were not yet proven. The later
 live journey below records create, update and delete results from the same date.
+
+## Infrastructure management from a clone
+
+On the first settings write for new GCP, AWS and Azure projects linked to GitHub, Hypervibe
+sets `hosting.managementState` to `project`. A deliberate `local` choice keeps
+installation-owned state. Reading or updating an existing spec preserves its
+previous selection. A new environment on a cloud already using project-owned state
+for all its environments inherits that choice. The ordinary plan first reviews a regional versioned store,
+a project-owned encryption key and their permissions. GCP may first review
+enabling Cloud KMS. AWS uses S3 and KMS, Azure uses Blob Storage and Key Vault,
+and Google uses Cloud Storage and Cloud KMS. Storage, retained object versions
+and key operations or retention can incur cloud charges. On GCP the setup also
+reviews a project tag and deny policy to protect the tagged resources.
+
+AWS setup creates an IAM role for each project state store and attaches the
+existing account-wide Hypervibe app deployment policy. An operator uses a
+personal IAM user or IAM Identity Center sign-in with `sts:AssumeRole`
+permission for the role ARN shown in the setup plan. Each plan and apply
+requests a fresh role session. The state bucket and key deny the legacy GitHub
+deployment role and application roles both data access and policy changes.
+Administrators can revoke a person's ability to start another role session.
+AWS role credentials already issued can remain valid until expiry or explicit
+session revocation. [AWS role sessions](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_revoke-sessions.html)
+
+On Azure, the normal connection setup reviews a separate resource group for
+infrastructure records. GitHub keeps its existing deployment identity and roles
+on the app's group. The first setup needs authority to create both groups,
+identities and role assignments. On an established project, a teammate needs
+Reader access to both groups and permission to add passwords to both Entra app
+registrations. An Entra member with default user permissions can manage the
+applications they own. The sign-in client needs the Microsoft Graph delegated
+permission `Application.ReadWrite.All`. Hypervibe verifies the existing groups
+and roles before issuing that computer's credentials. To revoke an operator,
+remove their app ownership or equivalent credential-management permission and
+delete their computer's passwords on both registrations. Already issued access
+tokens may remain valid until expiry. The infrastructure plan separately
+reviews storage and key creation.
+[Microsoft Graph application credential permissions](https://learn.microsoft.com/en-us/graph/api/application-addpassword?view=graph-rest-1.0)
+and [Azure Reader permissions](https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/general#reader).
+
+A Google teammate signs in with their own Google identity. It needs Service
+Account Token Creator on the recorded deployment service account. Hypervibe
+requests a one-hour token for that account’s verified native ID. Google GitHub
+releases use the separate `hypervibe-release` account. Removing the operator’s
+impersonation grant stops new sessions. A previously issued token can continue
+until expiry. For an older installation connected with its own service-account
+key, disable that specific key in Google IAM to revoke the credential.
+[Google short-lived credentials](https://docs.cloud.google.com/iam/docs/create-short-lived-credentials-direct)
+and [service account key management](https://docs.cloud.google.com/iam/docs/keys-disable-enable).
+
+For an existing environment, select `project` on the original installation,
+apply the setup plan, then review and apply the transfer of its environment,
+image/build, applicable shared resources and supported bucket backup partitions.
+The exact source files and destination are bound to the approved plan.
+Hypervibe verifies the state contents and lineage after transfer. Application
+database rows and files remain in their existing services.
+
+Commit `.hypervibe/spec.json` and `.hypervibe/bindings.json` after this step
+and after first applying a new partition. A teammate clones the repository,
+connects their own cloud credentials, then uses the normal plan and apply. Each
+operator reviews their own newly generated plan. The cloud backend checks its
+lock and rejects a stale saved plan when another operator has applied first.
+
+When environments share infrastructure, the first transfer moves its shared
+partition. A later environment verifies and reuses that cloud history and
+transfers its own local partitions. Pull the committed bindings before working
+from another checkout. A local-state environment must join the project store
+before changing a shared partition that another environment has claimed.
+A transfer stops if it cannot read the destination or finds different state.
+An exact match allows an interrupted transfer to finish without uploading again.
+
+The shared state covers the environment graph, its build or image resources,
+AWS/Azure shared dependencies and declared archive-worker partitions. Sensitive
+Google project setup and archive-admin records, account setup and auxiliary DNS
+state retain their existing ownership. A fresh clone may need a Google project
+administrator for separately managed access changes. A project must retain its
+state store, cloud key and access to them. A missing or different recorded
+lineage blocks changes. Setup and transfer have offline provider and
+two-installation engine coverage. Live cloud setup, access and transfer remain
+unverified. For older AWS and Azure workloads, the transfer checks the original
+successful apply receipts, exact configuration and native resource identities.
+It uses an OpenTofu refresh-only plan on a private copy to record the verified
+declarations alongside the environment state. The original stays intact.
+Missing historical proof keeps the affected removal blocked until ownership
+is established through the supported workflow.
 
 ## Decisions made while building
 
@@ -134,6 +222,8 @@ are removed from the spec and applied, because teardown does not change DNS. Env
 teardown leaves the project-level setup (the Google project, its identities, the
 shared image repository and the build bucket) in place.
 
+The last step also deletes the environment's release workflow (`.github/workflows/hypervibe-release-<environment>.yml`) from the local repository, when Hypervibe wrote it; commit and push that deletion, or the next push tries to release an environment that is gone.
+
 ### Removing the Google project
 
 `hv_connections provider="cloudrun" action="remove-project"` with `project`, the
@@ -171,6 +261,10 @@ SQL connections and setup record for that project, and renames the saved setup
 state (`project-shared.removed-<time>`) instead of deleting it. If the result
 could not be confirmed, it says so and changes nothing locally; preview again.
 
+AWS reaches the same action with `provider="aws"` and `awsAccountId`; there it
+removes Hypervibe's account access, not the account
+([details](opentofu-engine-aws.md#removing-hypervibes-setup-from-the-account)).
+
 Not built: removing Hypervibe's setup from a project it did not create
 ([#103](https://github.com/davejohnson/hypervibe/issues/103)).
 
@@ -196,8 +290,23 @@ release/apply behavior live.
 
 OpenTofu owns secret containers. Hypervibe keeps credential generation, private
 value storage and version publication inside its operational secret boundary.
+The one container Hypervibe creates itself is the temporary secret of a
+migration copy job, which exists only while that job does and never enters
+OpenTofu configuration or state ([data migration](data-migration.md#railway-to-google-cloud)).
 Raw credential values do not belong in public plans or generated configuration.
 Cloud Run receives Secret Manager references.
+
+If a Google Cloud service declares `databaseEnvAliases`, Hypervibe gives it
+the target database connection under the names the app reads. For example,
+`POSTGRES_DB_URL: DATABASE_URL` makes both names refer to the same version of
+the Cloud SQL connection secret. A Railway migration carries each service’s
+mapping into the proposed environment and skips those names when importing
+settings from Railway. For a target saved by an older version, add any missing
+mapping to the target service in the project spec and review its next
+infrastructure plan. If a previous migration imported a source database
+variable under that name, Hypervibe asks for the missing mapping before
+resuming. If Hypervibe asks to replace an older saved plan, generate a fresh
+infrastructure plan so the review includes the corrected workload bindings.
 
 ### Limiting a secret to named services
 
@@ -278,25 +387,37 @@ secret, not on whether you consider it new:
   value before then.** If the secret already holds a real value, treat it as
   known to the other services and rotate it after step 3.
 
-When in doubt, read the setup result: a secret is enforced only when it is
-absent from `notYetEnforced`.
+A successful setup lists limits still waiting on the rollout in
+`notYetEnforced`. Run `hv_plan` or `hv_status` for a current access check.
 
 After a confirmed setup Hypervibe reads, with the administrator sign-in:
 
 - the project IAM policy: each identity has exactly one Secret Accessor
   binding with exactly the reviewed condition, and no workload identity holds
   Owner, Editor, Secret Manager Admin, Service Account User, Token Creator,
-  Service Account Admin, Workload Identity User, Security Admin, Project IAM
-  Admin, Cloud Run Admin or Cloud Run Developer on the project;
+  Service Account Admin, Service Account Key Admin, Workload Identity User, Security
+  Admin, Project IAM Admin, Cloud Run Admin or Cloud Run Developer on the project;
 - the IAM policy of each limited secret that exists: no excluded identity (and
   not everyone) holds any role directly on it;
 - each service identity: present, enabled, and no other workload identity (and
   not everyone) holds any role on it, so none can act as it or mint its tokens.
 
-Anything that cannot be read counts as not enforced. Not checked: custom
-roles, bindings inherited from a folder or the organisation, and changes made
-in Google Cloud after the check. The check runs when setup is confirmed, not on
-every plan.
+Ordinary plans for a Google project with limited secrets repeat these reads.
+Status and the apply result also check current access before reporting an
+enforced limit. These checks use the deployment connection. The service identity
+setup approval gives it read access to the project's IAM policy and the
+policies on the service accounts in that setup. Its existing Secret Manager
+role covers the secret policies. If an older setup already allows these reads,
+planning continues. Otherwise preview and confirm the service identity setup
+once to add the missing grants.
+
+Planning stops when access has changed or any required policy is unreadable.
+The check covers directly attached policies at the time of the read, including
+grants to all service accounts in the project. A grant to service accounts in
+a folder or organization can include the app, so Hypervibe cannot confirm the
+limit from that policy alone.
+Custom roles and policies inherited from a folder or organisation are outside
+its scope.
 
 A missing local workload record never reopens a secret: an exclusion the saved
 setup already has is kept.
@@ -355,7 +476,7 @@ identity keeps no role on a limited secret or on any scope that contains it.
 All of this is in the environment's own plan. Each plan with a limited secret
 also lists the shared identity's role assignments in Azure and is blocked if a
 built-in role that reads vault secrets, changes access or uses other
-identities (Key Vault Secrets User/Officer/Administrator, Owner, Contributor,
+identities (Key Vault Secrets User/Officer/Administrator, Key Vault Data Access Administrator, Owner, Contributor,
 User Access Administrator, RBAC Administrator, Managed Identity
 Operator/Contributor) sits at the secret, its vault, the resource group or the
 subscription. Custom roles, roles held through a group and management-group
@@ -416,8 +537,14 @@ To put production in its own Google Cloud project, set
 With `hv_migrate`, pass `gcpProjectId` when proposing the new target environment.
 Subsequent calls use that saved selection. Run `hv_launch` for that environment,
 or select the same environment in `hv_connections` for bootstrap and preparation.
-The selected project has its own deployment credentials, setup state and access
-checks. Environments that omit the field keep using the repository connection.
+Hypervibe checks the selected project's own connection first. If none is saved,
+it can use a verified Cloud Run or Cloud SQL connection for the exact repository
+when the service-account key identifies the selected project. Project setup,
+access reviews and environment resource ownership keep their existing scopes.
+Environments that omit the field keep using the repository connection. If its
+project changes, use `hv_spec` to set `hosting.gcpProjectId` to the project's
+ID recorded in the environment binding. When migration proposes missing setup
+for an already bound Google environment, the proposal retains its project and region.
 Moving a deployed environment requires a separate migration target.
 
 Environment resources use environment-owned engine state. Operational helpers
@@ -475,6 +602,11 @@ engine provisions a temporary identity to copy a private database or files.
 1. `hv_spec` with `environments.<env>.hosting = { provider: "cloudrun" }`.
 2. `hv_connections action="bootstrap"`: preview, choose a billing account, confirm.
    Hypervibe creates the project, deployment and runtime identities and connections.
+   If Google creates the project but refuses its billing account, preview the
+   same project with another open account. Hypervibe verifies that the project
+   is still unbilled and offers to repair its local setup record if needed. If a retry
+   with the first account also fails, you can still choose another account.
+   Review and approve the billing plan for the account you want to use.
 3. `hv_plan scope="infrastructure"` → `hv_apply` (with confirmations for billable or
    destructive actions). Hypervibe generates its secrets into Secret Manager;
    OpenTofu creates the services from a placeholder image (`cloudrun/container/hello`, pinned).
@@ -547,6 +679,510 @@ Design notes:
   fails when ownership is unverified, so verification and DNS precede the mapping.
 - Hypervibe never overwrites DNS records it did not create and removes only the exact
   Google targets it wrote.
+
+### Dedicated Cloud SQL application permissions
+
+New dedicated Cloud SQL declarations written by `hv_spec` and newly proposed migration destinations record `database.appAccess: "database-only"`. Hypervibe creates the two rotating application logins with the ability to act as `app_owner` for migrations. They cannot administer PostgreSQL roles or create databases. OpenTofu manages a separate setup login on fresh instances. Its credential stays out of the app, the connection secret and OpenTofu state.
+
+The policy removes privileges granted to every login through PostgreSQL's `PUBLIC` role on the environment's `app` database. The two application logins retain explicit connection rights. An on-demand worker uses its reviewed IAM login to connect and read the app's tables. Hypervibe checks for other logins that depend on public access and stops for review if their privileges would change. PostgreSQL's own maintenance accounts retain their access. Other databases on the server keep their own access lists.
+
+An upgrade preserves existing database declarations and credentials. To change one existing dedicated environment, set `environments.<name>.database.appAccess` to `"database-only"` with `hv_spec`. Review the `database-access:postgres` action from `hv_plan` and confirm it with `hv_apply`. The action keeps the app's current password, `DATABASE_URL` version and object ownership. Password rotations preserve the recorded permissions.
+
+On PostgreSQL 16 and later, a database initialized by an older Hypervibe release can carry an automatic grant that lets `app_a` grant `app_owner` to other logins. Hypervibe checks for this grant after Cloud SQL updates both logins. If it remains, the upgrade stops. Ask Cloud SQL support to remove the creator’s `ADMIN OPTION` while preserving ordinary `app_owner` membership for both logins, then run the permission plan again. [PostgreSQL creator grants](https://www.postgresql.org/docs/16/role-attributes.html)
+
+A database moving from shared to dedicated placement finishes the move before a separate permission review. Moving a restricted dedicated database onto the shared server is currently blocked. The move cannot reproduce the dedicated database's explicit connection grants on the shared database.
+
+### Automatic storage tiering
+
+`environments.<env>.storage.<name>.autoTiering: true` turns on Cloud Storage
+[Autoclass](https://docs.cloud.google.com/storage/docs/autoclass) for that one
+bucket. It is off unless set, and a spec without it produces the same bucket
+configuration as before the setting existed.
+
+- The bucket is updated in place. `autoclass` is not a field the pinned Google
+  provider recreates a bucket for, and it can be turned on for a bucket that
+  already holds files. A plan that proposes replacing a bucket is still shown
+  as a data-bearing replacement that needs its own approval, and buckets are
+  created without `force_destroy`.
+- The coldest class is Nearline (`terminal_storage_class`). Files of 128 KiB or
+  more that are not read for 30 days move to Nearline and return to Standard
+  when read. Every class is read instantly. Nearline is chosen over Archive
+  because, if tiering is later turned off, files keep their class and Nearline
+  has the smallest read fee and shortest minimum storage time.
+- While it is on Google charges a management fee and no retrieval or
+  early-deletion fees, plus a one-time enablement charge for a bucket that
+  already holds files. The plan says so on the storage action, and turning it
+  on or off needs that action's own approval.
+- Versioning and the 30-day cleanup of replaced files stay. Google refuses
+  Autoclass beside a lifecycle rule that sets or matches a storage class;
+  Hypervibe writes only a Delete rule.
+- Removing the setting turns Autoclass off in place. Nothing is deleted or
+  moved: files keep the class they have, ordinary Nearline charges apply to
+  those left there, and Google refuses to turn it back on for one day.
+- Composing objects fails in an Autoclass bucket unless every source object is
+  in Standard. An app that composes objects should leave the setting off.
+
+On AWS the same setting adds a lifecycle rule that moves files of 128 KB or
+more to S3 Intelligent-Tiering; only its automatic, instantly readable tiers
+are used. Removing it stops new moves and leaves moved files where they are.
+The spec refuses the setting for Azure, Railway and any bucket its
+environment's engine does not manage, so it is never silently ignored.
+
+No live run has been made of this setting on any cloud.
+
+## One database server per app (opt-in, 2026-11-23)
+
+Status: implemented for Google Cloud behind `database.placement: "app"`, verified
+offline only (an in-memory stand-in for Google, a real local PostgreSQL for every
+SQL statement, through the planner, the saved-plan check and apply). It has not
+been run against Google Cloud. Without the field nothing changes: an environment
+keeps a database server of its own. The plan is in
+[#830](https://github.com/davejohnson/hypervibe/issues/830).
+
+What the person gets: every environment that opts in has its own PostgreSQL
+database and its own logins on one Cloud SQL server per app (per Hypervibe
+project, Google project and region). The server is paid for once (the smallest
+size, about US$10 a month plus storage, the same approximate list price quoted
+for the smallest dedicated database), however many environments use it. Their
+data is separate; the machine is shared, so heavy load in one can slow the
+others, and a restore or a PostgreSQL upgrade covers the whole server.
+
+| Piece | Owner |
+| --- | --- |
+| The server | OpenTofu, in a saved state of its own (`project-shared` partition), never in an environment's state. Its configuration holds the instance and nothing else |
+| The administrator login | Hypervibe. Its password is stored nowhere: every workload of the app may read the project's secrets, so a stored one would let staging's code administer production's database. Each apply that needs the administrator sets a fresh random password through Google's API, uses it in memory and forgets it |
+| An environment's database, owner role and two logins | Hypervibe, as SQL through the administrator login (`tenant-database.ts`), marked with the environment's id |
+| `DATABASE_URL` | The environment's own secret, same id and labels as for a dedicated database. Services get the server's literal connection name; the environment's configuration contains no Cloud SQL resource |
+
+All of it sits in `src/application/shared-database/`, and the Google planner
+reaches it only through `index.ts`: plan (actions, the connection for workloads,
+the secret version) and apply (run one action; the step itself says what to
+record). Guard tests fail if the planner, the workload generator or the
+dedicated-database module mention its internals, and the architecture test
+refuses imports of its other files.
+
+Rules it enforces:
+
+- Plans read no database and set no password. Everything a plan needs comes
+  from Google's list of servers, the environment's secret and its saved record.
+  A list Google marks as incomplete (a region it could not reach) is "unknown",
+  never "no server".
+- An environment's plan creates the server only when Google lists none. A
+  server that exists is never changed from an environment's plan.
+- The database is written down before it is created, so an interrupted apply
+  can always be finished or torn down. A new database is created only when the
+  server itself says none exists and none was ever finished for that
+  environment; a finished one that has gone missing blocks.
+- A new password is proven to open that environment's database before it is
+  published. Rotation (`passwordGeneration`) sets the idle login, publishes,
+  and switches the old login off only after checking, at that moment, that
+  every service and job (the release job included) runs the reviewed secret
+  version. A secret version Google stored without Hypervibe hearing back is
+  set aside and replaced on the next plan.
+- Two applies at once is normal. Whoever is turned away (a replaced
+  administrator password, Cloud SQL busy with another change) is told to run
+  again; it is never reported as damage.
+- Tearing down an environment, or removing its database from the spec, deletes
+  only its own database after confirmation, and keeps its record until its
+  logins are gone too. "Server not found" is never read as "database gone".
+- Each new tenant database allows five simultaneous connections. Existing
+  databases keep their allocation.
+
+Removing the server has its own plan, apart from any environment:
+`hv_plan project="<name>" scope="shared-database" intent="remove"`, then
+`hv_apply` with the confirmation the plan asks for. It takes two rounds, each
+planned and confirmed on its own: the first turns off deletion protection, the
+second deletes the server and its backups. It is refused at plan while any
+environment's saved record still has a database on the server, and each step
+checks again at apply: it holds the lock every allocation needs, reads the
+server's own list and refuses while any database is on it, marked by Hypervibe
+or not. If an environment needs a database on the existing server while
+protection is off, its normal plan offers to keep the server, turn protection
+on, and add the database with one approval. Hypervibe confirms the setting
+under the same lock before creating the database. A previous allocation plan
+that did not include the protection change needs a fresh review.
+
+When the last environment's database is released, the result says the
+server is still running and billed and names this call;
+`hv_connections action="remove-project"` does the same when a database is what
+is left in the project. Add `env` when the app has environments in more than
+one Google project or region. Verified offline through `hv_plan` and
+`hv_apply`; not yet run against Google Cloud.
+
+Not available on the shared server yet; each is refused with a plain message
+before anything is requested or created: on-demand workers that count pending
+work, migration to or from it (by spec or by saved record), declarative
+`dataMigration`, direct queries (`hv_db_query`), `database.size`,
+`database.version`, `deletionProtection: true` (only the server is protected;
+removing an environment's database always asks for confirmation). Moving an
+existing database onto it or off it is described below. Backups, checkpoints and restore drills
+from the spec are refused for every engine database already. Extensions that
+need Cloud SQL's elevated role cannot be installed by the app's logins there,
+and Hypervibe cannot detect that a migration needs one: such an app must keep
+its own server for now.
+
+Run once against Google Cloud on November 23, 2026 (Hypervibe 0.1.52, a new
+project in `us-central1`, a scratch app with one web service and two
+environments). Each step went through `hv_plan` and `hv_apply` from the CLI and
+succeeded:
+
+- The first environment's plan created the server and that environment's
+  database; the second environment's plan found the server and only added its
+  own database. Both apps then read and wrote their database through the
+  Cloud SQL socket, and a row written through one was not visible to the other.
+- The administrator login created through the Cloud SQL Admin API could create
+  the databases and roles, and setting its password through the Admin API on
+  each apply worked. Cloud SQL accepted the pre-hashed (SCRAM) passwords and
+  `PASSWORD NULL` for the environments' logins.
+- Rotation on one environment: new password on the idle login, services moved
+  to the new secret version, previous login switched off. The app kept
+  answering throughout and the other environment was untouched.
+- Server removal was refused while both environments used the server. After
+  tearing down one environment the other kept working. After both were torn
+  down, deletion protection was turned off and the server was deleted in two
+  confirmed plans.
+
+That is one run. Not exercised by it, and still unconfirmed:
+
+- Two environments applying at the same moment, and the HTTP 409 answer when
+  the server is busy with another change.
+- Taking over a server whose create was interrupted (the import id format).
+- A list response carrying the warnings field for an unreachable region.
+- That the smallest tier allows about 25 connections.
+- Approving a removal plan on the review page (chat approval was used).
+- Deleting the Google project while the server's deletion protection is on.
+- An app spanning more than one Google project or region.
+
+Moving a database off the shared server to a server of its own is described
+below; the opposite direction is not available and is still refused. Both rest
+on the copy-and-verify job (`src/application/database-move-copy.ts`), tested
+offline against two local PostgreSQL servers and run on Google Cloud once (see
+the live run below). In order, it:
+
+1. checks that each connection names one server and that the two reach
+   exactly the two databases its caller named, the right way round, created
+   with the same text encoding and sort order, before it reads or clears
+   anything;
+2. requires the new database to hold nothing, judged by PostgreSQL's own dump
+   of it, and clears it only when its caller allows that and nothing in it
+   belongs to another owner;
+3. dumps the source and inventories it in one snapshot, and refuses what a
+   copy cannot carry over: any privilege granted or taken away (named in the
+   refusal, statement by statement), objects of another owner, settings made on the database or the app's role, access the
+   database itself grants to other roles, subscriptions, extensions that keep
+   data of their own and, onto the shared server, any extension. The one
+   exception is a role named by the caller that holds exactly the access
+   Hypervibe gives it again afterwards (use of the `public` schema, reading
+   every table and view in it, and reading tables made there later) and
+   nothing else;
+4. only then clears the new database if allowed, checks it is empty again, and
+   restores, stopping on any error;
+5. compares every table's rows, every sequence, every large object's bytes,
+   every extension's version and the whole dumped text of every definition
+   with the source as it was at the dump. A comment on the `public` schema
+   comes along with everything else.
+
+Accepted limits of that job:
+
+- The secrets holding both connection strings can be read by the app's own
+  cloud identity, like every secret in the project. One person owns all of
+  them, so the copy has no separate identity; the rule is only that neither is
+  ever mounted into a service.
+- Nothing stops another session writing to the new database while the copy
+  runs. It is a database the move itself made, with no app login until the
+  switch; the job checks it is empty right before the restore and does not
+  lock it.
+- Tables and sequences that belong to an extension are not compared unless the
+  extension registered them as its own data, in which case the move is
+  refused. An extension that keeps data without registering it is not noticed.
+- On the shared server everyone but the environment's own role is shut out of
+  its database; on a server of its own the database is open to that server's
+  roles as PostgreSQL makes it. That difference is Hypervibe's own and is not
+  treated as a privilege lost or gained.
+- A database that hv_migrate once filled has its `public` schema without the
+  usual access for everyone. That counts as a privilege taken away, so such a
+  database is refused until moves handle it.
+- The dump is held in the job's own scratch space, so a database larger than
+  that cannot be moved this way.
+- Security labels are copied but not compared.
+- A sequence's value is outside any snapshot, so the copy is only made with
+  the app paused; there is no rehearsal mode. The job always clears its
+  target first: the target is a database the move made and no app wrote to.
+- Not confirmed on Google Cloud: that the job's image runs the script (its
+  shell is BusyBox `ash`; the tests use `dash` where there is one), that one
+  job can mount two database servers, and that Cloud Run fails a run whose
+  task exits non-zero, which is why every refusal exits 0.
+
+### Moving a database off the shared server (implemented, run live once 2026-11-25)
+
+Removing `"placement": "app"` from the database of an environment that is on
+the shared server plans a move to a server of its own. It is three ordinary
+rounds of `hv_plan` and `hv_apply`, and which round comes next is read from
+what exists, not from a saved stage:
+
+1. **Prepare** (billable, confirmed like any new database server): first the
+   database is read as the app itself, and a database the copy would refuse or
+   that is too big is refused here, before any server is created. Then the
+   environment's own server, database, two logins and connection are created
+   by the same path as for an environment that always had its own server. The
+   services are not touched: the generator keeps them on the shared database
+   (`workloadDatabase`, below), pinned to the secret version they already run.
+   The new login is stored as a new version of the environment's one
+   connection secret; nothing uses that version yet.
+2. **Switch** (confirmed; the plan says the app returns database errors until
+   the copy is checked and its services have restarted, and that how long this
+   takes has not been measured): one step shuts the
+   app out of the shared database, runs the copy-and-verify job, and only when
+   the copy is proven equal records the environment as one with its own
+   server. The services' change to the new socket and secret version waits for
+   that step. If setup fails before the copy, Hypervibe tries to restore app
+   access. During a copy or a retry, the original database stays paused.
+   Once the record has changed, the old database stays shut. If a
+   service change then fails, the next `hv_plan` is an ordinary plan for an
+   environment with its own server and finishes it.
+3. **Clean up** (confirmed, deletes data): offered only when workloads are
+   positively seen on the new connection, and checked again when applied: at
+   least one must be seen, every one found, each service's newest revision
+   must be the one Cloud Run reports ready (`latestReadyRevision` equals
+   `latestCreatedRevision`, the signal the code already used elsewhere; traffic
+   splits are not read), and all must run the new secret version. It
+   deletes the old database and its logins from the shared server with the
+   same step that removes any environment's database there. Until then the old
+   data stays on the shared server, untouched. The app's two logins are
+   switched off; the copy login stays switched on until this step deletes it,
+   and its password exists only in the copy secret, which the first plan after
+   the switch deletes.
+
+For moves in either direction, Hypervibe records the temporary job before
+asking Google to run the copy. If the reply is lost, the app stays paused on
+its original database. Run `hv_plan` and `hv_apply` again to continue. If the
+job is still running, the retry leaves it running. When Google confirms it
+finished, Hypervibe can use its checked result if the same databases and
+logins are still in place and the source stayed paused. A failed copy, a
+missing result, or an older job without that evidence requires a fresh copy.
+Hypervibe checks for other jobs that could still write to the new database
+and confirms cleanup before starting another copy or switching the app.
+Run the move from one installation at a time. The execution lock is local.
+
+The environment's database record also keeps two notes about placement:
+`move` (the own server chosen, while the app is still on the shared one) and
+`movedFrom` (the shared record, from the switch until clean-up). There is no
+rehearsal and no way back built in: moving back is the opposite move, below.
+
+- While a move is under way, these are refused with the reason: putting
+  `"placement": "app"` back, tearing the environment down, removing its
+  database, changing its password (`passwordGeneration`), removing the shared
+  server, and any other step on that database from an older saved plan. A move
+  cannot be cancelled once the own server exists; it has to be finished.
+- Refused before anything is created or paused: a database not fully set up, a
+  password change still in progress, a migration or `dataMigration`, a worker
+  that counts pending work in the database, a `version` other than the shared
+  server's, a database over 2 GB (the copy job keeps the dump in 4 GiB of
+  memory-backed working space; the limit is a cautious guess, not measured),
+  services that do not all run one version of the connection secret, an
+  environment with no service using the database, and, in the first round
+  only, whatever the copy job would refuse that can be read beforehand
+  (extensions with data of their own, settings on the database or role,
+  subscriptions, grants to other roles, objects of another owner).
+- An interrupted switch can leave the app shut out, and the copy secret with a
+  version Hypervibe never heard back about. The next `hv_plan` still plans the
+  switch. Applying it can set that version aside and finish preparing the
+  copy login.
+- If Hypervibe is stopped in the first round between Google storing the own
+  server's login and Hypervibe recording it, the next `hv_plan` plans that
+  round again: the version nobody recorded is set aside by ownership alone
+  (both logins get new passwords, so whatever it held stops working) and a
+  login is stored anew. The services stay on the version they run throughout.
+  The login step's setup is repeatable for this: it acts as the login itself,
+  not as the owner role the login defaults to after a first run. Tested
+  offline, including being stopped twice; not run on Google Cloud. An
+  environment that always had its own server and is stopped at the same point
+  during its first setup is still refused at plan time, as before.
+- The copy login's secret (`<connection secret>-copy`) is created in the first
+  round and removed by the first plan after the switch. It is never mounted
+  into a service; like every secret of the project the app's cloud identity
+  could read it.
+- A privilege statement the new database already has, word for word, before
+  anything is copied does not count: the copy does not lose it. That is how
+  what a provider grants on every database passes. Cloud SQL does this:
+  `GRANT ALL ON SCHEMA public TO cloudsqlsuperuser` was on both databases in
+  the live run below, whoever created them. The first round has no new
+  database to compare with, so its check (the same catalog statement the copy
+  job runs, `DATABASE_MOVE_PRIVILEGES`) leaves out that one grant by name and
+  refuses every other grant to another role, naming it, before a server is
+  created. What only a dump shows (a privilege taken away, kinds of object the
+  statement does not list) is still found only by the copy job, in round 2.
+- After a failed switch the app's login works again at once, but the app can
+  stay down for a few minutes more: its instances lost their sessions and
+  Cloud Run restarts them with a growing delay. The message says so.
+- Run live once, on 2026-11-25, on a scratch project with a two-table app:
+  round 1 passed (real OpenTofu planned the own server, its database, the copy
+  secret and the login step, and no service change). Round 2 was refused by
+  the copy job because of the provider's grant above; the pause was undone and
+  the app came back with its data. The copy job itself ran as a Cloud Run job
+  with both Cloud SQL mounts and read both secrets (about a minute from job
+  creation to its result line). With the fix in place the same run
+  was continued the same day from this build: round 2 copied and checked the
+  database (2 tables, 5 rows) and repointed the service; the app answered
+  errors for about 2 minutes 10 seconds (probed every few seconds) and then
+  served the same 5 rows from its own server and accepted a write. Round 3
+  deleted the old copy and the copy secret, and a further plan showed no
+  changes. Run live a second time on 2026-11-26, after the code was
+  restructured to share functions with the other direction: all three rounds
+  again on a two-table scratch app, about 2 minutes 25 seconds of errors
+  during the switch. Not run live: a failure after the service update has started, a
+  lost answer mid-switch, a person-made grant refused in round 1, more than
+  one service or environment, and a database of any real size. Offline it is
+  tested through the
+  planner, the saved plan, the saved-plan check and apply, with two local
+  PostgreSQL servers that carry the same grant and the copy job's real script
+  (`gcp-shared-database-move.postgres.test.ts`).
+
+### Moving a database onto the shared server (implemented, run live once 2026-11-26)
+
+Adding `"placement": "app"` to the database of an environment that has a
+server of its own plans the opposite move, by the same module and the same
+copy job. Again the next round is read from what exists:
+
+1. **Prepare**: first the database is read as the app itself and refused,
+   before anything is created, if the copy would refuse it, if it is too big,
+   if its server runs another PostgreSQL version than the shared server
+   really does (as Google reports it; one not created yet gets version 16), or if
+   it uses any extension beyond `plpgsql`. What the spec cannot have on the
+   shared server (`size`, `version`, `deletionProtection: true`, a worker that
+   counts pending work) is refused where specs are checked. Move a newly
+   defaulted database with `{"database":{"placement":"app","size":null,"deletionProtection":null}}`
+   in its environment’s `hv_spec` patch. Then the shared server is created if the app has none
+   (billable, confirmed) and the environment's database and logins are made on
+   it. The new login is stored as a new version of the environment's one
+   connection secret; services stay on their own server, pinned to the version
+   they run.
+2. **Switch** (confirmed): the app is shut out of its own server, the database
+   is copied and checked, and only then is the environment recorded as one on
+   the shared server. Its services wait for that switch. The same retry rules
+   apply in both directions. After the switch its own server stays shut, and
+   the next plan finishes any remaining service changes.
+3. **Clean up**: the own server is deleted only when workloads are positively
+   seen on the shared database (the same rule as the other direction). A
+   server with deletion protection on takes two plans:
+   one turns the protection off, the next deletes the server, confirmed. The
+   deletion waits for a step of its own that looks at the workloads once more
+   when the plan is applied. (The engine's own check that no service changed
+   since the plan would catch a redeploy, but not a newest revision that
+   stopped being ready.) Once protection is off it stays off: if a workload
+   is later seen elsewhere, the plan waits and changes nothing. So this
+   direction is three plans, or four for a protected server; each plan says
+   which it is.
+
+- Nothing is created in either direction unless at least one workload uses
+  the database's connection and all of them run its newest version; one
+  function asks this for both directions, before step 1 and before the switch.
+- A write to the environment's connection secret that is cut short in step 1
+  (Google stored the shared database's login, Hypervibe never heard) does not
+  block the next plan: the step that makes the database sets that version
+  aside and stores a login anew when it runs again.
+- Saved about this move: `moveTo` (the database being made on the shared
+  server, while the app is still on its own) and `movedFrom` (the own server,
+  from the switch until it is deleted).
+- Until the own server is gone it stays in the configuration exactly as it
+  was, with the workloads pointed elsewhere (`workloadDatabase`, below). A
+  plan that would also change it (for example because a `size` was dropped
+  from the spec together with adding the placement) is refused: set the
+  server back to defaults first, then move.
+- Refused while this move is under way: taking `"placement": "app"` away
+  again, teardown, removing the database, a password change, removing the
+  shared server, and any other step on the database from an older saved plan.
+- The shared server's database lets only its own roles in, where a server of
+  its own lets everyone connect. That difference is Hypervibe's own doing and
+  is neither refused nor compared.
+- Tested offline in the same test as the other direction (the database
+  is moved off the shared server and back again), with Cloud SQL's own grant
+  on both servers from the start.
+- Run live once, on 2026-11-26, on a scratch project, straight after moving
+  the same two-table database off the shared server: round 1 made the
+  database on the existing shared server and left the service alone (real
+  OpenTofu planned only the copy secret); round 2 paused the real Cloud SQL
+  server of its own, copied and checked (2 tables, 6 rows) and repointed the
+  service, with about 1 minute of errors (probed every few seconds), after
+  which the app served the rows from the shared server and accepted a write;
+  the own server had deletion protection on, so one plan turned it off and a
+  second deleted the server; a further plan showed no changes. Not run live:
+  creating the shared server as part of this move (it already existed), the
+  extension, version and size refusals, any failure path, more than one
+  service or environment, and a database of any real size.
+- Known gap: if the own server disappears without Hypervibe's record of the
+  move being cleared (its saved state lost), the note stays and every plan
+  keeps saying the move is finishing.
+
+The configuration generator can point every workload of an
+environment at a database that is named outright, with its socket and its
+connection secret together, while the instance the environment itself creates
+stays in the configuration exactly as declared (`workloadDatabase`,
+`src/adapters/providers/gcp/tofu/gcp-workload-database.ts`). The caller also
+lists the ids of every secret that holds a database connection, because the
+generator cannot tell those from other secrets; a workload left reading any of
+them other than the named one is refused. Only the first round of a move passes
+that input; without it the generated configuration is unchanged.
+
+Pausing a database exists as two calls, pause and its undo. The one for a
+database on the shared server is what the switch above uses; during a move the
+connection secret's newest version already belongs to the new server, so the
+pause then relies on reading the pinned version itself. The one for a database
+on a server of its own (`src/application/gcp-dedicated-database-pause.ts`) is
+what the move onto the shared server uses, in the same way. Tested offline against real local PostgreSQL servers; not
+yet run on Google Cloud.
+
+- Paused means the app cannot connect with either of its two logins, their
+  sessions are ended, and nobody else is connected to that database. The call
+  succeeds only after it has seen all of that. On the shared server the whole
+  pause runs under the lock every other change to the server takes.
+- Everything that can be refused is checked before the app is touched, and
+  then nothing was changed. From the moment the app is shut out, no outcome
+  says otherwise: whatever goes wrong is reported as unfinished, with the app
+  shut out and the two ways on (run it again, or undo).
+- On the shared server the logins are switched off and keep their passwords.
+  On a server of its own both logins get new passwords through Google's API;
+  the app's own login is used for one last session first, so its other
+  sessions can be ended even when the server has no free connection.
+- The login the app does not hold becomes the copy login with a password made
+  for the occasion. Its URL goes to one secret, named after the app's
+  connection secret with `-copy` added, so a pause can never be pointed at
+  another secret. That secret must exist, belong to the same environment and
+  hold nothing but an earlier copy login; it must never be mounted into a
+  service. Like every secret of the project it can be read by the app's own
+  cloud identity; that is accepted.
+- Undoing makes exactly the connection the services are pinned to work again,
+  and proves it by connecting with that secret version. The copy login goes
+  first, and while one of its sessions is still connected the app is not let
+  back in. The value is read into memory, and on a server of its own handed
+  back to the same Google API that set it in the first place; it appears in no
+  result, message or log. The app's secret is never rewritten.
+- Both calls can be repeated and follow each other in any order, whatever was
+  interrupted, including Google storing the copy login without Hypervibe
+  hearing back. Pausing again replaces the copy login's password.
+- Refused, with the reason and with nothing changed: a database not fully set
+  up, a password change whose previous login is not switched off yet, a
+  connection secret that is not the newest version or not this environment's,
+  a pinned version that is not the recorded connection, a missing login, and
+  a copy secret that is missing, someone else's or holding something else.
+- Not confirmed on Google Cloud: that a login created through the API may end
+  its own other sessions and see other sessions' users, that a busy server
+  answers HTTP 409, and how long setting two passwords through the API takes,
+  which is part of the pause.
+- On a server of its own nothing serialises a pause against another change
+  made at the same moment; the last look before it reports success counts
+  every session on the database.
+
+Known limits of removing the server:
+
+- What Hypervibe has saved is read from this machine. A checkout that loads
+  older saved records, or an allocation that starts on another machine after
+  the check and before the lock is taken, can leave a recorded database with no
+  server. The step itself still refuses when any database is on the server.
+- "No database on it" means no database beyond `postgres` and the templates.
+  Tables someone made by hand inside `postgres`, or a template database of
+  their own, are not noticed, and a database created by someone else's own SQL
+  session between the check and the delete is not stopped by Hypervibe's lock.
 
 ## Evidence boundaries and later implementation
 

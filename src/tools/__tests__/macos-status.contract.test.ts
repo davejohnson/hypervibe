@@ -1,6 +1,8 @@
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import '../../application/providers.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,6 +48,7 @@ it('captures current registered hv_status responses for the companion decoder co
   const ctx = createCommandContext();
   const commands = new CommandRegistry(); registerCoreTools(commands, ctx);
   const captures: Record<string, unknown> = {};
+  const { version: packageVersion } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
   const template = providerRegistry.get('railway')!;
   providerRegistry.register({ ...template, metadata: { ...template.metadata, name: 'fixture-planned-hosting',
     maturity: { ...template.metadata.maturity, lifecycle: { ...template.metadata.maturity?.lifecycle,
@@ -53,9 +56,16 @@ it('captures current registered hv_status responses for the companion decoder co
   for (const [name, provider] of Object.entries({ gcp: 'cloudrun', gcpNoWorkers: 'cloudrun', aws: 'aws', azure: 'azure', railway: 'railway', plannedProvider: 'fixture-planned-hosting' })) {
     if (name === 'gcpNoWorkers') workerStatus.mockResolvedValueOnce({ workers: [], warnings: [] });
     const project = ctx.repos.projects.create({ name: `companion-${name}`, defaultPlatform: provider });
-    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: { hosting: { provider }, services: {} } } });
+    // Railway declares a service the provider does not have, so its answer carries a waiting change.
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { testing: { hosting: { provider }, services: name === 'railway' ? { web: {} } : {} } } });
     new ProjectSpecRepository().insert(project.id, 1, spec);
-    captures[name] = await commands.execute('hv_status', { project: project.name, env: 'testing' });
+    const response = await commands.execute('hv_status', { project: project.name, env: 'testing' });
+    if (response.error?.build) {
+      expect(response.error.build.version).toBe(packageVersion);
+      // Keep the Swift decoder fixture identical across npm releases.
+      response.error.build.version = '0.0.0';
+    }
+    captures[name] = response;
   }
   const serialized = JSON.stringify(captures, null, 2) + '\n';
   if (process.env.HYPERVIBE_UPDATE_COMPANION_FIXTURES === '1') {
@@ -72,7 +82,7 @@ it('captures current registered hv_status responses for the companion decoder co
 const refreshFixture = fixture.replace('current-core-status.json', 'current-core-refresh.json');
 it('captures the other answers the companion refresh decodes', async () => {
   directory = mkdtempSync(join(tmpdir(), 'hv-companion-refresh-'));
-  mkdirSync(join(directory, '.git')); mkdirSync(join(directory, '.hypervibe'));
+  execFileSync('git', ['init', '-q', directory]); mkdirSync(join(directory, '.hypervibe'));
   SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(join(directory, 'data.sqlite')).migrate();
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-17T12:00:00.000Z'));
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('No network in companion contract capture.'); }));
@@ -94,11 +104,20 @@ it('captures the other answers the companion refresh decodes', async () => {
     const github = ctx.repos.connections.create({ provider: 'github', scope: 'example/companion-refresh', credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'synthetic-token' }) });
     captures.runs = await commands.execute('hv_runs', { action: 'list', project: project.name, limit: 10 });
     captures.connections = await commands.execute('hv_connections', { project: project.name });
+    // The dashboard lists what this project needs, not every credential saved on the Mac.
+    ctx.repos.connections.create({ provider: 'sendgrid', scope: 'another-project', credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-key' }) });
+    captures.connectionNeeds = await commands.execute('hv_connections', { project: project.name, view: 'requirements' });
     captures.catalog = await commands.execute('hv_connections', { repositoryContext: true });
-    ctx.repos.projects.update(project.id, { gitRemoteUrl: 'https://github.com/example/companion-refresh.git' });
+    const origin = 'https://github.com/example/companion-refresh.git';
+    execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', origin]);
+    ctx.repos.projects.update(project.id, { gitRemoteUrl: origin });
     vi.stubGlobal('fetch', vi.fn(async (url: unknown, init: RequestInit = {}) => {
       if (init.method === 'POST' && String(url).endsWith('/actions/workflows/101/dispatches')) return new Response(null, { status: 204 });
       if (String(url).startsWith('https://web.example.com')) return new Response('ok', { status: 200 });
+      if (String(url).includes('/users/example/settings/billing/usage')) return Response.json({ usageItems: [
+        { date: '2026-11-03T00:00:00Z', product: 'actions', sku: 'Actions Linux', unitType: 'Minutes', quantity: 400, pricePerUnit: 0.008, grossAmount: 3.2, discountAmount: 3.2, netAmount: 0, repositoryName: 'companion-refresh' },
+        { date: '2026-11-16T00:00:00Z', product: 'actions', sku: 'Actions macOS', unitType: 'Minutes', quantity: 150, pricePerUnit: 0.08, grossAmount: 12, discountAmount: 4, netAmount: 8, repositoryName: 'another-project' },
+      ] });
       if (String(url).includes('/actions/workflows')) return Response.json({ total_count: 1, workflows: [{ id: 101, name: 'Hypervibe / release', path: '.github/workflows/hypervibe-release.yml', state: 'active' }] });
       if (String(url).endsWith('/repos/example/companion-refresh')) return Response.json({ id: 4242, node_id: 'R_synthetic', full_name: 'example/companion-refresh', name: 'companion-refresh', owner: { login: 'example' }, default_branch: 'main', private: true });
       return Response.json({ message: 'Not Found' }, { status: 404 });
@@ -107,10 +126,14 @@ it('captures the other answers the companion refresh decodes', async () => {
     ctx.repos.connections.updateStatus(github.id, 'verified');
     captures.guidance = await commands.execute('hv_connections', { action: 'describe', provider: 'github', repositoryContext: true });
     captures.ciDefinitions = await commands.execute('hv_ci_status', { project: project.name, include: ['definitions'] });
+    captures.ciUsage = await commands.execute('hv_ci_status', { project: project.name, include: ['usage'] });
     vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'cloudrun', variables: { API_KEY: 'provider-secret-value' } });
     captures.variables = await commands.execute('hv_secrets', { project: project.name, env: 'production', service: 'web' });
     captures.health = await commands.execute('hv_health', { project: project.name, env: 'production', service: 'web' });
-    captures.ciDeployment = await commands.execute('hv_ci_trigger', { project: project.name, definition: '101', ref: 'main', inputs: { commit_sha: 'a'.repeat(40), environment: 'production' } });
+    // The companion dispatches the saved project's workflow without a local source checkout.
+    captures.ciDeployment = await runWithWorkspaceDirectories([], () => commands.execute('hv_ci_trigger', {
+      project: project.name, definition: '101', ref: 'main', inputs: { commit_sha: 'a'.repeat(40), environment: 'production' },
+    }));
     captures.removed = await commands.execute('hv_connections', { action: 'remove', provider: 'github', scope: 'example/companion-refresh' });
   } finally {
     process.chdir(cwd);
@@ -126,5 +149,5 @@ it('captures the other answers the companion refresh decodes', async () => {
   expect(serialized, 'Regenerate with HYPERVIBE_UPDATE_COMPANION_FIXTURES=1 npm test -- src/tools/__tests__/macos-status.contract.test.ts, then run the Swift contract tests.').toBe(readFileSync(refreshFixture, 'utf8'));
   expect(serialized).not.toContain('synthetic-token'); expect(serialized).not.toContain('provider-secret-value');
   expect(captures).toMatchObject({ spec: { ok: true }, runs: { ok: true }, connections: { ok: true }, catalog: { ok: true },
-    guidance: { ok: true }, ciDefinitions: { ok: true }, variables: { ok: true }, health: { ok: true }, removed: { ok: true }, ciDeployment: { ok: true } });
+    guidance: { ok: true }, ciDefinitions: { ok: true }, ciUsage: { ok: true, data: { usage: { state: 'reported' } } }, variables: { ok: true }, health: { ok: true }, removed: { ok: true }, ciDeployment: { ok: true } });
 });

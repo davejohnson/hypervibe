@@ -1,7 +1,7 @@
 import type { Environment } from '../entities/environment.entity.js';
 import type { Service } from '../entities/service.entity.js';
 import type { Component, ComponentType } from '../entities/component.entity.js';
-import type { EnvironmentTaskOptions } from './hosting.port.js';
+import type { EnvironmentTaskOptions, IHostingAdapter } from './hosting.port.js';
 
 export interface Receipt {
   success: boolean;
@@ -238,6 +238,10 @@ export interface IProviderAdapter {
    * manual promotion or a Hypervibe-owned CI deployment workflow.
    */
   disconnectDeploySource?(params: { serviceId: string; projectId?: string; environmentId?: string }): Promise<Receipt>;
+  setServiceAutoDeploy?: IHostingAdapter['setServiceAutoDeploy'];
+  verifyNativeCommitTarget?: IHostingAdapter['verifyNativeCommitTarget'];
+  releaseNativeCommit?: IHostingAdapter['releaseNativeCommit'];
+  observeNativeCommitRelease?: IHostingAdapter['observeNativeCommitRelease'];
 
   getDeployStatus?(
     environment: Environment,

@@ -1,3 +1,4 @@
+import { commandEnvironment } from '../application/command-environment.js';
 import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
@@ -10,16 +11,18 @@ import { projectField, envField } from './schemas.js';
 export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_launch',
-    'Take a Google Cloud (Cloud Run) environment, or an AWS or Azure testing environment, from spec to a working app in one guided command: connect the cloud, create or update infrastructure in as many reviewed rounds as needed, release the current code, and verify health and the custom domain. It stops only for decisions a person must make: choosing a billing account (status=needs_billing_choice → ask, then call again with billingAccountName), choosing an Azure subscription (status=needs_subscription → ask, then call again with azureSubscriptionId) and approving actions that cost money or delete data (status=needs_confirmation → show the changes and estimated monthly cost, then call again with the returned planId and exactly confirmActions). Call it again after pending results. Never substitute provider CLIs for a stop point.',
+    'Launch the selected site on Google Cloud, AWS or Azure. Connect the cloud, review infrastructure changes, release the code and return its public address. For a custom hostname, report HTTPS readiness separately. It stops only for decisions a person must make: choosing a billing account (status=needs_billing_choice → ask, then call again with billingAccountName), choosing an Azure subscription (status=needs_subscription → ask, then call again with azureSubscriptionId) and approving actions that cost money or delete data (status=needs_confirmation → show the changes and estimated monthly cost, then call again with the returned planId and exactly confirmActions). Call it again after pending results. Never substitute provider CLIs for a stop point.',
     {
       project: projectField,
       env: envField,
+      stopAfter: z.literal('infrastructure').optional().describe('Stop after applying infrastructure and runtime observer access, before building or releasing application code.'),
       browserAccess: z.enum(GCP_REVIEWED_ACCESS).optional().describe('Use the browser approval for this exact accessId and gcpSetupPlanId from needs_access.'),
       gcpSetupPlanId: z.string().min(1).optional().describe('Exact saved Google Cloud setup plan ID. Use browserAccess to continue a browser-approved setup for its specific accessId.'),
       billingAccountName: z.string().regex(/^billingAccounts\/[A-Z0-9-]+$/).optional()
         .describe('Exact openBillingAccounts[].name the user chose after a needs_billing_choice result.'),
       azureSubscriptionId: z.string().uuid().optional()
         .describe('Exact subscriptionId the user chose after a needs_subscription result, or the one a needs_access "azure-setup" result was shown for.'),
+      setupPreviewId: z.string().uuid().optional().describe('The exact AWS or Azure setup preview the user approved in chat. Pass it with the same account or subscription.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional()
         .describe('The accountId a needs_access "aws-setup" result was shown for, passed with approveAccess after the user approved it.'),
       approveAccess: z.array(z.enum(LAUNCH_ACCESS_IDS)).optional()
@@ -28,7 +31,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
       confirmActions: z.array(z.string().min(1)).optional()
         .describe('Exact confirmActions from a needs_confirmation result, passed only after the user approved them.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, planId, confirmActions, approveAccess }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, setupPreviewId, planId, confirmActions, approveAccess }) => {
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
       if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
         return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
@@ -36,10 +39,12 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = new SpecStore().get(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
-      const environmentName = env?.trim() || Object.keys(specResult.spec.environments)[0] || 'staging';
+      const environmentName = commandEnvironment(specResult.spec, env);
       const result = await launchEnvironment(ctx, {
+        ...(stopAfter && { stopAfter }),
         project, spec: specResult.spec, specRevision: specResult.revision, environmentName,
         ...(localRepositoryFor(project, specResult.source) ? { sourceDirectory: localRepositoryFor(project, specResult.source)! } : {}),
+        ...(setupPreviewId && { setupPreviewId }),
         ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
         ...(browserAccess && { browserAccess }),
         ...(billingAccountName ? { billingAccountName } : {}), ...(azureSubscriptionId ? { azureSubscriptionId } : {}), ...(awsAccountId ? { awsAccountId } : {}),
@@ -60,9 +65,23 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             agentInstruction: { action: 'ask_user', message: 'List the subscriptions by name and ask the user to pick one. Never choose a subscription for them.' },
             next: ['hv_launch'],
           });
-        case 'ready':
-          return commandSuccess(result, { next: ['hv_launch'] });
+        case 'ready': {
+          const waiting = result.customDomains?.filter(item => item.status === 'pending').map(item => item.name) ?? [];
+          return commandSuccess(result, waiting.length
+            ? { hint: `The infrastructure phase is complete. HTTPS is still pending for ${waiting.join(', ')}.`, next: ['hv_launch', 'hv_plan'] }
+            : { hint: 'The requested infrastructure phase is complete.' });
+        }
+        case 'needs_dns':
+          return commandSuccess(result, result.dns ? {
+            hint: result.message, next: ['hv_spec', 'hv_launch'],
+            agentInstruction: { action: 'continue', message: 'Use hv_spec to save the returned DNS selection for this hostname. Use environment.dns for the primary hostname or update its matching domains entry, preserving the other routes. Resume hv_launch and show any traffic change for approval.' },
+          } : { hint: result.message, next: ['hv_connections', 'hv_launch'],
+            agentInstruction: { action: 'ask_user', message: result.message } });
         case 'needs_connection':
+          if (result.dnsZone && !result.url) return commandSuccess(result, {
+            hint: result.message, next: ['hv_connections', 'hv_launch'],
+            agentInstruction: { action: 'continue', message: `Use hv_connections for ${result.provider} to resolve access to ${result.dnsZone}. Ask the user only for the access Hypervibe needs.` },
+          });
           return commandSuccess(result, {
             hint: 'A connect page is open in the user\'s browser. Share the link in case it did not open, then call hv_launch again once they finish.',
             agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
@@ -78,20 +97,22 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             agentInstruction: { action: 'ask_user', message: 'Ask the user to add each listed key on the local page (each has a link to where it is created). Never ask for key values in chat.' },
             next: ['hv_launch'],
           });
-        case 'needs_access':
+        case 'needs_access': {
+          const awsReview = 'Use data.access to explain what the AWS role can read, change or delete, including sensitive data it can access. Show the account, region, each proposed change and the setup cost before asking for approval.';
           return commandSuccess({ ...result, ...(typeof result.grants.htmlPath === 'string' ? { htmlPath: result.grants.htmlPath } : {}) }, {
             hint: result.confirmationHint ?? (result.accessId === 'aws-setup'
-              ? `Show the account, region and each change in one short list. After the user approves, call hv_launch again with approveAccess including "aws-setup" and awsAccountId ${JSON.stringify(result.grants.accountId)}.`
+              ? `${awsReview} After the user approves, call hv_launch again with "aws-setup" in approveAccess, awsAccountId ${JSON.stringify(result.grants.accountId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : result.accessId === 'azure-setup'
-              ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with approveAccess including "azure-setup" and azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)}.`
+              ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with "azure-setup" in approveAccess, azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : `Explain the access in plain language. After the user approves, call hv_launch again with approveAccess including "${result.accessId}" (keep any earlier approvals).`),
-            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? 'Ask the user to approve this access. Do not approve it for them.' },
+            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? (result.accessId === 'aws-setup' ? awsReview : 'Ask the user to approve this access. Do not approve it for them.') },
             next: ['hv_launch'],
           });
+        }
         case 'needs_confirmation':
           return commandSuccess(result, {
             hint: `Show these changes and the estimated monthly cost in plain language. After the user approves, call hv_launch again with planId ${JSON.stringify(result.planId)} and confirmActions ${JSON.stringify(result.confirmActions)}.`,
-            agentInstruction: { action: 'ask_user', message: 'Summarize what will be created or deleted and the estimated cost, and ask for approval. Do not approve on the user\'s behalf.' },
+            agentInstruction: { action: 'ask_user', message: 'Explain the resource changes, any changes to access or declared secret recipients, and the estimated cost. Wait for the owner to approve before continuing.' },
             next: ['hv_launch'],
           });
         case 'pending':
@@ -106,14 +127,18 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             agentInstruction: { action: 'stop_and_report', message: 'Explain the blocker in plain language and the one next step. Do not work around it with provider CLIs or APIs.' },
             next: result.next ?? ['hv_spec', 'hv_launch'],
           });
-        case 'live':
+        case 'live': {
+          const waiting = (result.domains ?? (result.domain ? [result.domain] : [])).filter(item => item.status === 'certificate_pending');
+          const live = result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.';
           return commandSuccess(result, {
-            ...(result.ciWorkflow?.changed ? { warnings: [`Hypervibe wrote ${result.ciWorkflow.path}. Commit and push it to ${result.ciWorkflow.branch} to turn on automatic releases.`] } : {}),
-            hint: result.domain?.status === 'certificate_pending'
-              ? `The app is live. Google is still issuing the certificate for ${result.domain.name}; call hv_launch again later to confirm https://${result.domain.name}.`
-              : 'The app is live.',
-            next: ['hv_health', 'hv_logs'],
+            ...(result.ciWorkflow?.filesToCommit?.length ? { warnings: [
+              ...(result.ciWorkflow.deployNotice ? [result.ciWorkflow.deployNotice] : []),
+              `Commit and push ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch} so teammates can use this release workflow for rollback.`,
+            ] } : {}),
+            hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : live,
+            next: waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });
+        }
       }
     })
   );

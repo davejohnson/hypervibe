@@ -1,30 +1,42 @@
-# Add package-read access without replacing GitHub API access
+# The one pasted GitHub key: package read for Railway
 
-An existing verified GitHub connection can receive a separate classic
-package-read PAT through the normal `hv_connections` interface:
+GitHub access comes from the browser sign-in
+(`hv_connections provider="github" action="connect"`). The sign-in cannot read
+GitHub Packages, so an app hosted on Railway needs one pasted classic key with
+`read:packages`: Railway uses it to pull the app's private image. Google Cloud,
+AWS and Azure never need it, and Hypervibe does not ask for it there.
 
 ```text
-hv_connections provider="github" scope="owner/repository" credentialsRef="dotenv:/absolute/path/.env#NODE_AUTH_TOKEN" credentialsKey="packageReadToken"
+hv_connections provider="github" action="connect" role="packageReadToken"
 ```
 
-Use the actual private file and key supplied by the owner; no renaming or
-exporting the stored API token is required. This is the same command in MCP and
-CLI, not a new connection mode. Input containing `apiToken` still replaces the
-complete credential object under the existing add-and-verify behavior.
+This opens a page on this computer that links to GitHub's key form. The person
+pastes the key there; Hypervibe checks it with GitHub and stores it encrypted.
+The key never goes through chat or into the app's `.env`. A key already kept in
+a private file still works:
 
-For a managed private GitHub Container Registry pull, `hv_spec` and
-`hv_connections view="requirements"` return the GitHub connection action for the
-repository. Pass its arguments to `hv_connections`. An exact verified repository
-connection needs only the package token. A new repository connection needs both
-roles. If only a wildcard or global connection supplies API access, the suggested
-command creates a repository-scoped pair and preserves the broader connection.
-A verified matching connection that already supplies both roles needs no setup.
-For a saved unverified connection, run the returned verification action and read
-the requirements again.
+```text
+hv_connections provider="github" credentialsKey="packageReadToken" credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_GITHUB_PACKAGES_TOKEN"
+```
 
-The secondary-only path requires an existing verified connection at that exact
-scope. A wildcard/global connection is never silently copied into a requested
-repository scope. GitHub verifies both tokens through read-only `GET /user`,
+Either way the key is added to the saved GitHub connection and leaves its access
+unchanged. With no `scope` that is the sign-in; when a key saved earlier covers
+the repository, the returned command names that connection's `scope` instead. Both commands are the same
+in MCP and CLI.
+
+The key on the sign-in is shared by every Railway app on this computer. Replacing
+it changes what all of them use the next time each is applied. A key saved for
+one repository is still used ahead of it for that repository.
+
+For a Railway app, `hv_spec` and `hv_connections view="requirements"` return the
+GitHub connection action for the repository. Pass its arguments to
+`hv_connections`; the answer carries the pre-filled creation link and the exact
+command. With no GitHub connection, sign in first. A connection that already has
+the key needs no setup. For a saved unverified connection, run the returned
+verification action and read the requirements again.
+
+The key is saved only onto an existing verified connection at the exact scope
+named (none for the sign-in). It is never copied to another scope. GitHub verifies both tokens through read-only `GET /user`,
 requires matching positive safe native user IDs, and verifies the new token's
 `read:packages` or `write:packages` scope. Usernames may change; they do not
 establish identity. The latest verified package username is retained for pulls.
@@ -34,7 +46,7 @@ encrypted connection, replace the package role, retain verified status and write
 its field-specific acquisition audit. Concurrent primary rotation blocks the
 write. Rejection, malformed/unknown observations and audit failure preserve the
 old usable connection. Primary-token provenance stays with its original source;
-the new dotenv reference applies only to `packageReadToken`. Credential values
+the new source (the local page, or a dotenv reference) applies only to `packageReadToken`. Credential values
 and credential-derived fingerprints are absent from results and audits.
 
 ## Evidence and limits
@@ -67,7 +79,7 @@ copying an API-management token into runtime, or changing deployment strategy.
 
 | Registered deployment provider | Secondary-only credential update |
 | --- | --- |
-| GitHub | Implemented only for `packageReadToken` on an existing verified exact-scope connection. |
+| GitHub | Implemented only for `packageReadToken` on an existing verified connection at the named scope (the sign-in when none). |
 | Railway | Unsupported by this capability; complete credential input remains required. |
 | Cloud Run | Unsupported by this capability; existing explicit/native authentication behavior is unchanged. |
 | Azure Container Apps | Unsupported by this capability; complete credential input remains required. |

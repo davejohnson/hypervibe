@@ -1,10 +1,13 @@
+import { gitHubApiFetch, GitHubApiError, RejectedGitHubToken } from './github-api-fetch.js';
+export { GitHubApiError } from './github-api-fetch.js';
+import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
 import type { ReleaseArtifact, ReleaseRun, RollbackHistoryReader, WorkflowAttemptJob, WorkflowHistory } from '../../../domain/ports/github-workflow-history.port.js';
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { z } from 'zod';
-import type { GitHubPullRequestSummary, GitHubWorkflowPublicationPort } from '../../../domain/ports/github-workflow-publication.port.js';
+import { GITHUB_PULL_REQUEST_PAGE_SIZE, type GitHubPullRequestSummary, type GitHubWorkflowPublicationPort } from '../../../domain/ports/github-workflow-publication.port.js';
 export type { GitHubPullRequestSummary } from '../../../domain/ports/github-workflow-publication.port.js';
 import { createRequire } from 'module';
-import { readBoundedArtifactBody, readReleaseArtifactFilesZip } from './github-artifact.js';
+import { readBoundedArtifactBody, readReleaseArtifactFilesZip, RELEASE_ARTIFACT_LIMIT } from './github-artifact.js';
 import { readGitHubSourceArchive } from './github-source.js';
 import { githubPackageReadCredentialUpdate } from './github-credential-update.js';
 import {
@@ -43,6 +46,12 @@ export const GitHubCredentialsSchema = z.object({
   login: z.string().min(1).optional(),
   username: z.string().min(1).optional(),
   packageReadToken: z.string().min(1).optional(),
+  // Set by the browser sign-in (src/application/github-sign-in.ts); apiToken is then renewed access, not a pasted key.
+  refreshToken: z.string().min(1).optional(),
+  // GitHub's number for the signed-in account. A pasted package key stays only with this account.
+  userId: z.number().int().positive().safe().optional(),
+  accessExpiresAt: z.iso.datetime().optional(),
+  refreshExpiresAt: z.iso.datetime().optional(),
 }).strict();
 
 export type GitHubCredentials = z.infer<typeof GitHubCredentialsSchema>;
@@ -75,34 +84,36 @@ export interface GitHubActionsVariable {
   updated_at?: string;
 }
 
-export class GitHubApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly documentationUrl?: string
-  ) {
-    super(message);
-    this.name = 'GitHubApiError';
-  }
-}
-
 function isGitHubNotFound(error: unknown): error is GitHubApiError {
   return error instanceof GitHubApiError && error.status === 404;
 }
 
 const GITHUB_REQUEST_TIMEOUT_MS = 60_000;
 
-export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHistoryReader {
+export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHistoryReader, GitHubCodeScanningReader {
   readonly name = 'github';
   private credentials: GitHubCredentials | null = null;
 
-  connect(credentials: unknown): void {
+  private fetchApi = gitHubApiFetch();
+  private onCredentialRejected?: () => boolean;
+
+  connect(credentials: unknown, onCredentialRejected?: () => boolean): void {
     this.credentials = credentials as GitHubCredentials;
+    // The sign-in renewal path owns the durable status of a refreshable credential.
+    this.onCredentialRejected = this.credentials?.refreshToken ? undefined : onCredentialRejected;
+    this.fetchApi = gitHubApiFetch(this.onCredentialRejected);
   }
 
   readSourceArchive(repository: string, revision: string) {
     if (!this.credentials) throw new Error('The GitHub repository connection is unavailable.');
-    return readGitHubSourceArchive(this.credentials.apiToken, repository, revision);
+    return readGitHubSourceArchive(this.credentials.apiToken, repository, revision, this.fetchApi);
+  }
+
+  /** This month's Actions usage for the account that owns the repository. Read-only; never throws. */
+  async readActionsUsage(owner: string, repo: string, now = new Date()): Promise<import('./github-actions-usage.js').ActionsUsageReport> {
+    if (!this.credentials) return { state: 'unknown', reason: 'The GitHub repository connection is unavailable.' };
+    const { readGitHubActionsUsage } = await import('./github-actions-usage.js');
+    return readGitHubActionsUsage({ token: this.credentials.apiToken, owner, repo, now, fetchImpl: this.fetchApi });
   }
 
   async inspectRepositoryVariables(scope: string, name: string | undefined, limit: number): Promise<Record<string, unknown>> {
@@ -110,11 +121,11 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     try {
       if (!this.credentials) throw new Error('Unconnected');
       const { GitHubRepositoryVariablesAdapter } = await import('./github-repository-variables.adapter.js');
-      const variables = new GitHubRepositoryVariablesAdapter(this.credentials);
+      const variables = new GitHubRepositoryVariablesAdapter(this.credentials, this.onCredentialRejected);
       const selected = name === undefined ? undefined : variables.normalizeName(name);
       const observed = await variables.observe(scope);
       if (observed.state !== 'present') return { resource, observation: 'unknown', variables: [], truncated: false, partial: true,
-        reason: 'Complete repository-variable inventory could not be verified.' };
+        reason: observed.state === 'unknown' ? observed.reason : 'Complete repository-variable inventory could not be verified.' };
       const matches = selected ? observed.value.variables.filter(variable => variable.name === selected) : observed.value.variables;
       return { resource, observation: matches.length ? 'present' : 'absent',
         repositoryId: observed.value.repository.nativeId, repository: observed.value.repository.path,
@@ -155,7 +166,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       options.body = JSON.stringify(body);
     }
 
-    const response = await fetch(`${GITHUB_API_URL}${endpoint}`, options);
+    const response = await this.fetchApi(`${GITHUB_API_URL}${endpoint}`, options);
 
     if (!response.ok) {
       let errorMessage = `GitHub API error: ${response.status} ${response.statusText}`;
@@ -191,7 +202,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       throw new Error('Not connected. Call connect() first.');
     }
 
-    const response = await fetch(`${GITHUB_API_URL}${endpoint}`, {
+    const response = await this.fetchApi(`${GITHUB_API_URL}${endpoint}`, {
       method,
       headers: {
         Authorization: `Bearer ${this.credentials.apiToken}`,
@@ -222,7 +233,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       if (!this.credentials) {
         throw new Error('Not connected. Call connect() first.');
       }
-      const response = await fetch(`${GITHUB_API_URL}/user`, {
+      const response = await this.fetchApi(`${GITHUB_API_URL}/user`, {
         method: 'GET',
         redirect: 'error',
         signal: AbortSignal.timeout(10_000),
@@ -267,21 +278,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     return (await this.getFile(owner, repo, path, ref))?.content ?? null;
   }
 
-  async getRepository(owner: string, repo: string): Promise<{
-    id?: number;
-    full_name?: string;
-    default_branch: string;
-    html_url?: string;
-    clone_url?: string;
-    ssh_url?: string;
-    private?: boolean;
-    security_and_analysis?: {
-      advanced_security?: { status: 'enabled' | 'disabled' };
-      secret_scanning?: { status: 'enabled' | 'disabled' };
-      secret_scanning_push_protection?: { status: 'enabled' | 'disabled' };
-      dependabot_security_updates?: { status: 'enabled' | 'disabled' };
-    };
-  }> {
+  async getRepository(owner: string, repo: string): Promise<GitHubRepositoryInfo> {
     return this.request('GET', `/repos/${owner}/${repo}`);
   }
 
@@ -431,7 +428,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     repo: string,
     options: { state?: 'open' | 'closed' | 'all'; head?: string; base?: string } = {}
   ): Promise<GitHubPullRequestSummary[]> {
-    const params = new URLSearchParams({ state: options.state ?? 'open', per_page: '100' });
+    const params = new URLSearchParams({ state: options.state ?? 'open', per_page: String(GITHUB_PULL_REQUEST_PAGE_SIZE) });
     if (options.head) params.set('head', options.head);
     if (options.base) params.set('base', options.base);
     return this.request('GET', `/repos/${owner}/${repo}/pulls?${params.toString()}`);
@@ -551,6 +548,21 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     }
   }
 
+  async enableMergedBranchCleanup(owner: string, repo: string): Promise<void> {
+    await this.request('PATCH', `/repos/${owner}/${repo}`, { delete_branch_on_merge: true });
+  }
+
+  async hasCodeQLAnalysis(owner: string, repo: string): Promise<boolean> {
+    try {
+      const analyses = z.array(z.object({ id: z.number() })).parse(await this.request(
+        'GET', `/repos/${owner}/${repo}/code-scanning/analyses?tool_name=CodeQL&per_page=1`));
+      return analyses.length > 0;
+    } catch (error) {
+      if (isGitHubNotFound(error) && /^GitHub API error: no analysis found$/i.test(error.message)) return false;
+      throw error;
+    }
+  }
+
   async getVulnerabilityAlertsEnabled(owner: string, repo: string): Promise<boolean> {
     try {
       await this.request('GET', `/repos/${owner}/${repo}/vulnerability-alerts`);
@@ -559,6 +571,20 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       if (isGitHubNotFound(error)) return false;
       throw error;
     }
+  }
+
+  async getSecurityUpdatesEnabled(owner: string, repo: string): Promise<boolean> {
+    try {
+      return z.object({ enabled: z.boolean() }).parse(await this.request(
+        'GET', `/repos/${owner}/${repo}/automated-security-fixes`)).enabled;
+    } catch (error) {
+      if (isGitHubNotFound(error)) return false;
+      throw error;
+    }
+  }
+
+  async enableSecurityUpdates(owner: string, repo: string): Promise<void> {
+    await this.request('PUT', `/repos/${owner}/${repo}/automated-security-fixes`);
   }
 
   async enableVulnerabilityAlerts(owner: string, repo: string): Promise<void> {
@@ -908,7 +934,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   /**
    * List workflows in a repository.
    */
-  async listWorkflows(owner: string, repo: string): Promise<{
+  async listWorkflows(owner: string, repo: string, page?: number): Promise<{
     total_count: number;
     workflows: Array<{
       id: number;
@@ -929,7 +955,7 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         created_at: string;
         updated_at: string;
       }>;
-    }>('GET', `/repos/${owner}/${repo}/actions/workflows`);
+    }>('GET', `/repos/${owner}/${repo}/actions/workflows${page === undefined ? '' : `?per_page=100&page=${page}`}`);
   }
 
   /**
@@ -987,17 +1013,18 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   }
 
   /** Authenticated redirect discovery, then credential-free bounded ZIP read. */
-  async readArtifactFiles(owner: string, repo: string, artifactId: number): Promise<Record<string, string>> {
+  async readArtifactFiles(owner: string, repo: string, artifactId: number, kind?: 'runtime-report'): Promise<Record<string, string>> {
     if (!this.credentials) throw new Error('Not connected. Call connect() first.');
     if (!Number.isSafeInteger(artifactId) || artifactId <= 0) throw new Error('Invalid artifact id.');
     const signal = AbortSignal.timeout(15_000);
     let redirect: Response;
     try {
-      redirect = await fetch(`${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifactId}/zip`, {
+      redirect = await this.fetchApi(`${GITHUB_API_URL}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifactId}/zip`, {
         method: 'GET', redirect: 'manual', signal,
         headers: { Authorization: `Bearer ${this.credentials.apiToken}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': GITHUB_API_VERSION },
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof RejectedGitHubToken) throw error;
       throw new Error('Could not read the release artifact download receipt.');
     }
     if (redirect.status !== 302) throw new Error(`Artifact download unavailable (${redirect.status}).`);
@@ -1017,11 +1044,13 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       throw new Error('Could not download the release artifact.');
     }
     if (body.status !== 200) throw new Error(`Artifact body unavailable (${body.status}).`);
-    return readReleaseArtifactFilesZip(await readBoundedArtifactBody(body, signal));
+    const expandedLimit = kind === 'runtime-report' ? 8 * 1024 * 1024 : RELEASE_ARTIFACT_LIMIT;
+    const archive = await readBoundedArtifactBody(body, signal, { maxBytes: expandedLimit + 65_536, name: kind ? 'Observation report' : 'Release artifact' });
+    return readReleaseArtifactFilesZip(archive, expandedLimit);
   }
 
-  async readJsonArtifact(owner: string, repo: string, artifactId: number, filename: string): Promise<unknown> {
-    const files = await this.readArtifactFiles(owner, repo, artifactId);
+  async readJsonArtifact(owner: string, repo: string, artifactId: number, filename: string, kind?: 'runtime-report'): Promise<unknown> {
+    const files = await this.readArtifactFiles(owner, repo, artifactId, kind);
     try {
       if (Object.keys(files).length !== 1 || !Object.hasOwn(files, filename)) throw new Error();
       return JSON.parse(files[filename]);
@@ -1310,7 +1339,7 @@ async function inspectGitHubResources(
       pullRequests: pullRequests.slice(0, request.limit),
       ...(pullRequests.length === 0 && request.name ? { name: request.name } : {}),
       truncated: pullRequests.length > request.limit,
-      partial: pullRequests.length >= 100,
+      partial: pullRequests.length >= GITHUB_PULL_REQUEST_PAGE_SIZE,
     };
   }
   if (resource === 'branch-protection') {
@@ -1335,15 +1364,17 @@ providerRegistry.register({
     displayName: 'GitHub',
     category: 'deployment',
     credentialsSchema: GitHubCredentialsSchema,
-    setupHelpUrl: 'https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages&description=Hypervibe%20CI%20deploys',
     credentials: {
       defaultScalarKey: 'apiToken',
+      guidedSetupAction: 'connect',
       localEnvInputs: localConnectionRoleInputs('github'),
+      // Written only by the browser sign-in; never asked for or accepted in a form.
+      agentManagedKeys: ['refreshToken', 'userId', 'accessExpiresAt', 'refreshExpiresAt'],
     },
   },
-  factory: (credentials) => {
+  factory: (credentials, onCredentialRejected) => {
     const adapter = new GitHubAdapter();
-    adapter.connect(credentials);
+    adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
   credentialUpdate: githubPackageReadCredentialUpdate(async apiToken => {

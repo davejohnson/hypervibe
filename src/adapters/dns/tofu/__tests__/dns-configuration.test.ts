@@ -19,6 +19,18 @@ describe('DNS generated configuration ownership boundary', () => {
     const item = Object.values(resources)[0]!;
     expect(item.rrdatas ?? item.records).toEqual(['192.0.2.1', '192.0.2.2', '192.0.2.9']);
   });
+  it('renders a Route 53 apex CloudFront A alias with the distribution target zone and inherited TTL', () => {
+    const zone = DNS_ZONES.aws;
+    const target = 'd123456example.cloudfront.net';
+    const alias = record({ name: 'example.com', values: [target], ttl: 60,
+      route53Alias: { hostedZoneId: 'Z2FDTNDATAQYW2', evaluateTargetHealth: false } });
+    expect(Object.values(body({ zone, records: [alias] }).aws_route53_record!)[0]).toEqual({
+      name: 'example.com', zone_id: zone.zoneId, type: 'A', allow_overwrite: false,
+      alias: [{ name: target, zone_id: 'Z2FDTNDATAQYW2', evaluate_target_health: false }],
+    });
+    expect(() => body({ zone, records: [alias, record({ key: 'another', name: 'example.com', ttl: 60 })] })).toThrow(/alias/i);
+    expect(() => body({ zone: DNS_ZONES.gcp, records: [alias] })).toThrow();
+  });
   it('uses individual Cloudflare resources and keeps their address stable when values change', () => {
     const zone = DNS_ZONES.cloudflare;
     const one = record();
@@ -56,7 +68,8 @@ describe('DNS generated configuration ownership boundary', () => {
     const retired = record({ authority: { kind: 'managed', nativeId, preserveValues: [] } });
     const removed = buildDnsConfiguration({ zone, records: [], retiredRecords: [retired] });
     expect(Object.keys(removed.resources)).toEqual([dnsRecordAddress(zone, retired)]);
-    expect(body({ zone, records: [], retiredRecords: [retired] })).toEqual({});
+    // No resource block at all: OpenTofu rejects an empty one.
+    expect(buildDnsConfiguration({ zone, records: [], retiredRecords: [retired] }).files['dns.tf.json']).not.toHaveProperty('resource');
     const shared = record({ authority: { kind: 'managed', nativeId, preserveValues: ['192.0.2.9'] } });
     const retained = body({ zone, records: [], retiredRecords: [shared] });
     expect(Object.values(retained.google_dns_record_set!)[0]!.rrdatas).toEqual(['192.0.2.9']);

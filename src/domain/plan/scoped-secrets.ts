@@ -12,9 +12,12 @@ import type { PlanAction } from './plan.types.js';
 export function isScopedSecretAction(action: PlanAction): boolean {
   const metadata = action.metadata;
   const services = metadata?.services;
+  const recaptcha = metadata?.privatePairSource === 'recaptcha';
   return action.resource.kind === 'secret' && action.id === `secret:${action.resource.name}`
     && ['update', 'noop'].includes(action.type) && action.verified
-    && !action.dependsOn?.length && !action.billable && !action.dataBearing && !action.requiresConfirm
+    && !action.dependsOn?.length && !action.billable && !action.dataBearing
+    && (recaptcha ? action.resource.provider === 'railway' && (action.requiresConfirm === true) === (action.type === 'update')
+      : !action.requiresConfirm && metadata?.privatePairSource === undefined)
     && metadata?.operation === 'delegatedSecretSync' && metadata.inputProvided === true
     && metadata.driftPolicy === 'preserve' && metadata.deferDeployment === true
     && typeof metadata.principal === 'string' && metadata.principal.length > 0
@@ -22,7 +25,7 @@ export function isScopedSecretAction(action: PlanAction): boolean {
     && Array.isArray(services) && services.length > 0
     && services.every(service => typeof service === 'string' && service.length > 0)
     && new Set(services).size === services.length
-    && Object.keys(metadata).every(key => ['operation', 'principal', 'inputProvided', 'driftPolicy', 'services', 'deferDeployment', 'targetFingerprint'].includes(key));
+    && Object.keys(metadata).every(key => ['operation', 'principal', 'inputProvided', 'driftPolicy', 'services', 'deferDeployment', 'targetFingerprint', 'privatePairSource'].includes(key));
 }
 
 /** Selected keys and exact hosting identities only; unrelated drift cannot

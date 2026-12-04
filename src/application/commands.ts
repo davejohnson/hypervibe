@@ -1,3 +1,5 @@
+import { checkoutPreview } from '../lib/workspace-context.js';
+import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
 import { z } from 'zod';
 import './providers.js';
@@ -6,6 +8,7 @@ import {
   commandError,
   commandErrorFromUnknown,
   redactCommandEnvelope,
+  wrapCommandHandler,
   type CommandEnvelope,
 } from './results.js';
 import { registerCoreTools } from '../tools/core.tools.js';
@@ -23,6 +26,7 @@ import { registerHvDevxTools } from '../tools/hv-devx.tools.js';
 import { registerHvCloudTools } from '../tools/hv-cloud.tools.js';
 import { registerHvCloudConnectionsTools } from '../tools/hv-cloud-connections.tools.js';
 import { registerHvCloudSecretsTools } from '../tools/hv-cloud-secrets.tools.js';
+import { registerBackupFile } from './backup-file.js';
 import { registerCloudRequestCommands } from './cloud-requests.js';
 
 /** Commands use the classic public schema API for CLI parsing and guidance. */
@@ -126,6 +130,7 @@ export function cliPathForCommand(id: string): string[] {
 
 export class CommandRegistry implements CommandRegistrar {
   private readonly definitions = new Map<string, CommandDefinition>();
+  constructor(private readonly context?: CommandContext) {}
 
   register<Args extends CommandInputShape>(
     name: string,
@@ -144,6 +149,12 @@ export class CommandRegistry implements CommandRegistrar {
     // arguments disappear before a handler could report them. Keep the
     // canonical application boundary strict so every adapter rejects typos.
     const inputSchema = z.object(inputShape).strict();
+    const runHandler = async (input: Record<string, unknown>) => addConfirmationMetadata(
+      name, inputShape, redactCommandEnvelope(await handler(input as z.infer<z.ZodObject<Args>>))
+    );
+    const execute = (input: Record<string, unknown>) => name === 'hv_plan'
+      ? checkoutPreview.run(true, () => runHandler(input)) : runHandler(input);
+    const context = this.context;
     this.definitions.set(name, {
       id: name,
       cliPath: cliPathForCommand(name),
@@ -153,11 +164,9 @@ export class CommandRegistry implements CommandRegistrar {
       // Anything not proven read-only is classified as write so future
       // interfaces cannot accidentally grant mutation through a loose policy.
       access: READ_ONLY_COMMANDS.has(name) ? 'read' : 'write',
-      execute: async (input) => addConfirmationMetadata(
-        name,
-        inputShape,
-        redactCommandEnvelope(await handler(input as z.infer<z.ZodObject<Args>>))
-      ),
+      execute: context
+        ? wrapCommandHandler(input => withProductionCheckout(context, name, input, () => execute(input)))
+        : execute,
     });
   }
 
@@ -191,8 +200,7 @@ export class CommandRegistry implements CommandRegistrar {
     }
 
     try {
-      const result = await definition.execute(parsed.data);
-      return withCommandReview(id, parsed.data, result);
+      return await withCommandReview(id, parsed.data, await definition.execute(parsed.data));
     } catch (error) {
       return commandErrorFromUnknown(error);
     }
@@ -200,7 +208,7 @@ export class CommandRegistry implements CommandRegistrar {
 }
 
 export function createCommandRegistry(ctx: CommandContext): CommandRegistry {
-  const registry = new CommandRegistry();
+  const registry = new CommandRegistry(ctx);
 
   registerCoreTools(registry, ctx);
   registerLifecycleTools(registry, ctx);
@@ -210,6 +218,7 @@ export function createCommandRegistry(ctx: CommandContext): CommandRegistry {
   registerHvMigrateTools(registry, ctx);
   registerHvObservabilityTools(registry, ctx);
   registerHvDbTools(registry, ctx);
+  registerBackupFile(registry, ctx);
   registerHvSecretsTools(registry, ctx);
   registerHvCiTools(registry, ctx);
   registerHvAppstoreTools(registry, ctx);

@@ -1,3 +1,6 @@
+import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
+import { repositoryEnvironment } from './repository-environment.js';
+import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
@@ -6,7 +9,7 @@ import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
-import { withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
+import { nativeDatabaseProvider, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
 import { HEALTH_CHECK_PATH_ERROR, HEALTH_CHECK_PATH_PATTERN } from './health-check-path.js';
 export { dnsSpecSchema, dnsSecurityPolicySchema } from './dns.schema.js';
@@ -268,9 +271,31 @@ const databaseResilienceSchema = z.object({
   }
 });
 
+const databaseRestoreCopySchema = z.union([
+  z.object({ at: z.iso.datetime({ offset: true }).refine(at => Date.parse(at) <= Date.now(), 'Choose a recovery time in the past.') }).strict(),
+  z.object({ backupRunId: z.string().regex(/^[1-9]\d{0,18}$/).refine(id => id.length < 19 || (id.length === 19 && id <= '9223372036854775807'), 'Choose a valid Cloud SQL backup run ID.') }).strict(),
+]);
+export type DatabaseRestoreCopy = z.infer<typeof databaseRestoreCopySchema>;
+
+const awsDatabaseServerSchema = z.object({
+  minCapacity: z.number().min(0).max(256).multipleOf(0.5).optional(),
+  maxCapacity: z.number().min(0.5).max(256).multipleOf(0.5).optional(),
+  pauseAfterSeconds: z.number().int().min(300).max(86400).optional(),
+  deletionProtection: z.literal(false, { error: "Hypervibe currently supports Aurora deletion protection off. Removing the server requires a final snapshot." }).optional(),
+}).strict().refine(s => (s.minCapacity ?? sharedDatabaseServerDefaults.aws.minCapacity) <= (s.maxCapacity ?? sharedDatabaseServerDefaults.aws.maxCapacity),
+  { message: 'Aurora minimum capacity must be at most its maximum capacity.' });
+const azureDatabaseServerSchema = z.object({
+  skuName: z.string().regex(/^(B|GP|MO)_Standard_[A-Za-z0-9_]+$/, 'Use an Azure PostgreSQL server SKU such as B_Standard_B1ms.').optional(),
+  storageMb: z.number().int().min(32768).max(67108864).optional(),
+}).strict();
+
 export const databaseSpecSchema = z.object({
   provider: providerIdSchema,
   engine: z.literal('postgres').default('postgres'),
+  /** Request the cloud's own automated PostgreSQL backups. Omit to preserve the provider's policy. */
+  automatedBackups: z.literal(true).optional(),
+  /** A separately billed PostgreSQL copy. The app keeps its current connection. */
+  restoreCopy: databaseRestoreCopySchema.optional(),
   /**
    * Optional one-shot bootstrap/seed command. hv_plan emits a visible database
    * seed action. hv_apply runs it inside the deployed service environment and
@@ -285,18 +310,30 @@ export const databaseSpecSchema = z.object({
   freshInitialization: databaseFreshInitializationIntentSchema.optional(),
   /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
   passwordGeneration: z.number().int().positive().optional(),
-  /** OpenTofu-managed databases: PostgreSQL major version (default 16). Never lower than a migration source. */
+  /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
+  appAccess: z.literal('database-only').optional(),
+  /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
   version: z.number().int().min(13).max(18).optional(),
   /**
-   * Dedicated capacity: small (1 vCPU), medium (2) or large (4). Omitted, production
-   * and staging get small and other environments the cheapest shared instance.
+   * Cloud SQL capacity: micro uses shared CPU, small has one dedicated vCPU, medium two and large four.
+   * New standalone databases record micro unless the owner selects a size.
    */
-  size: z.enum(['small', 'medium', 'large']).optional(),
+  size: z.enum(['micro', 'small', 'medium', 'large']).optional(),
+  server: z.union([awsDatabaseServerSchema, azureDatabaseServerSchema]).optional(),
   /**
    * Refuse to delete the database until this is turned off in its own reviewed
-   * change. On by default for production and staging.
+   * change. New standalone Cloud SQL declarations record this as enabled.
    */
   deletionProtection: z.boolean().optional(),
+  /**
+   * 'dedicated' gives an environment its own Cloud SQL instance. 'app' puts its
+   * database on a project server. New dedicated databases retain per-environment settings.
+   */
+  placement: z.enum(['app', 'dedicated']).optional(),
+  /** Use this app environment's existing dedicated Cloud SQL instance for a new isolated tenant. */
+  hostEnvironment: z.string().min(1).optional(),
+  /** Enable IAM-authenticated Data API queries on an existing dedicated Cloud SQL host. */
+  allowWorkerQueries: z.literal(true).optional(),
 }).strict();
 
 export const cacheSpecSchema = z.object({
@@ -317,9 +354,12 @@ export const cacheSpecSchema = z.object({
 export const deploySpecSchema = z.object({
   strategy: z.enum(['branch', 'manual']).default('manual'),
   trigger: z.enum(['ci', 'native']).optional(),
-  /** Git branch used as the source ref. Defaults to main for staging and production. */
+  /** The owner declares this release reads and writes no persistent application data, including external stores. */
+  statelessRollback: z.literal(true).optional(),
+  /** Git branch used as the source ref. Defaults to main. */
   branch: z.string().min(1).optional(),
-  /** CI branch deploys default to true for staging and false for production. */
+  /** Managed CI defaults to automatic for previews and manual for live sites.
+   * An explicit value also controls the switch on a supported native branch connection. */
   autoDeploy: z.boolean().optional(),
   /** Environment whose verified exact-SHA release is required before this manual deployment. */
   promoteFrom: z.string().min(1).optional(),
@@ -335,16 +375,10 @@ export const deploySpecSchema = z.object({
 }).strict();
 
 export function effectiveBranchCiAutoDeploy(
-  environmentName: string,
-  configured: boolean | undefined
+  configured: boolean | undefined,
+  production?: boolean
 ): boolean {
-  if (configured !== undefined) return configured;
-  const normalized = environmentName.trim().toLowerCase();
-  return !(
-    normalized === 'production'
-    || normalized === 'prod'
-    || normalized.includes('prod')
-  );
+  return configured ?? production === false;
 }
 
 export const collaborationLabelSpecSchema = z.object({
@@ -635,6 +669,7 @@ const githubCollaborationSpecSchema = z.object({
   }).strict().prefault({}),
   pullRequests: z.object({
     targetBranch: z.string().min(1).default('main'),
+    deleteBranchOnMerge: z.boolean().optional(),
     requirePr: z.boolean().default(true),
     requireReview: z.boolean().default(false),
     requiredReviewers: z.number().int().min(1).max(6).default(1),
@@ -655,6 +690,8 @@ export const githubSpecSchema = z.object({
   enabled: z.boolean().default(true),
   /** GitHub repository owner/name. Defaults to the project gitRemoteUrl. */
   repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'repository must be owner/name').optional(),
+  /** Run autonomous daily issue and pull request maintenance. */
+  backlogReview: z.boolean().optional(),
   /** Environment whose hv_plan owns project-level GitHub infrastructure. */
   canonicalEnvironment: z.string().min(1).optional(),
   collaboration: githubCollaborationSpecSchema,
@@ -669,6 +706,8 @@ export const githubSpecSchema = z.object({
   dependencies: z.object({
     alerts: z.boolean().default(false),
     securityUpdates: z.boolean().default(false),
+    autoMergePatches: z.boolean().optional(),
+    majorVersionUpdates: z.boolean().optional(),
     versionUpdates: z.array(z.object({
       ecosystem: z.string().min(1),
       directory: z.string().startsWith('/').default('/'),
@@ -677,9 +716,9 @@ export const githubSpecSchema = z.object({
     }).strict()).default([]),
   }).strict().prefault({}),
   security: z.object({
-    codeScanning: z.boolean().default(false),
-    secretScanning: z.boolean().default(false),
-    pushProtection: z.boolean().default(false),
+    codeScanning: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
+    secretScanning: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
+    pushProtection: z.union([z.boolean(), z.literal('whenAvailable')]).default(false),
   }).strict().prefault({}),
 }).strict().superRefine((github, ctx) => {
   for (const [id, automation] of Object.entries(github.actions)) {
@@ -750,6 +789,10 @@ export const githubSpecSchema = z.object({
         });
       }
     }
+  }
+  if (github.dependencies.autoMergePatches && github.actions['dependabot-patches']?.enabled) {
+    ctx.addIssue({ code: 'custom', path: ['actions', 'dependabot-patches'],
+      message: 'The Dependabot patch workflow already owns this file name. Choose another action name or disable autoMergePatches.' });
   }
   if (github.security.pushProtection && !github.security.secretScanning) {
     ctx.addIssue({
@@ -1200,12 +1243,20 @@ export const storageSpecSchema = z.object({
   access: z.enum(['native', 's3']).optional(),
   /** Keep replaced and deleted files recoverable for 30 days. */
   versioning: z.boolean().optional(),
+  /** Copy this bucket to a separate archive on its hosting cloud each day. */
+  automatedBackups: z.literal(true).optional(),
   /**
    * Let browsers send files straight to the bucket with a one-time upload address
    * the app hands out, instead of through the app (which caps request size).
    * The bucket stays private: every request still needs that address.
    */
   browserUploads: z.boolean().optional(),
+  /**
+   * Let the cloud move files that have not been read for a while to cheaper storage,
+   * and back when they are read. Files stay instantly readable. Off unless set.
+   * Google Cloud ("gcs"): Autoclass, down to Nearline. AWS ("s3"): S3 Intelligent-Tiering.
+   */
+  autoTiering: z.boolean().optional(),
 }).strict().superRefine((storage, ctx) => {
   if (storage.purpose === 'backup' && storage.injectInto.length) ctx.addIssue({ code: z.ZodIssueCode.custom,
     path: ['injectInto'], message: 'Backup storage cannot be injected into application services.' });
@@ -1218,6 +1269,26 @@ export const storageSpecSchema = z.object({
     });
   }
 });
+
+/** Hosting whose managed engine applies auto-tiering to each storage provider. Anything else would ignore the setting. */
+const AUTO_TIERING_HOSTING: Record<string, { hosting: string; cloud: string }> = {
+  gcs: { hosting: 'cloudrun', cloud: 'Google Cloud' },
+  s3: { hosting: 'aws', cloud: 'AWS' },
+};
+
+/** Why autoTiering cannot be honored for this bucket; undefined when it can. A declared setting is never silently dropped. */
+export function autoTieringProblem(storageProvider: string, hostingProvider: string): string | undefined {
+  if (storageProvider === 'azureblob') {
+    return 'autoTiering is not available on Azure. Azure tracks when files were last read for a whole storage account, which every container in the environment shares, '
+      + 'and it charges for reading files it has moved to a cooler tier, so Hypervibe cannot offer the same setting for one container. Remove autoTiering.';
+  }
+  const supported = AUTO_TIERING_HOSTING[storageProvider];
+  if (!supported) return 'autoTiering is available only for Google Cloud Storage ("gcs") and Amazon S3 ("s3") buckets. Remove autoTiering.';
+  if (hostingProvider !== supported.hosting) {
+    return `autoTiering needs the environment to be hosted on ${supported.cloud} (hosting.provider "${supported.hosting}"), where Hypervibe manages this bucket's settings. Remove autoTiering.`;
+  }
+  return undefined;
+}
 
 /**
  * One reviewed, one-use copy of durable environment data. The target database
@@ -1384,6 +1455,8 @@ export const stripeWebhookSpecSchema = z.object({
 });
 
 export const stripeEnvironmentSyncSpecSchema = z.object({
+  /** Required for shared credentials when no accepted payment mode is recorded. */
+  mode: z.enum(['sandbox', 'live']).optional(),
   /**
    * Stripe connection scope. Defaults to this Hypervibe environment name,
    * allowing development/staging/production to use isolated Stripe sandboxes.
@@ -1616,22 +1689,48 @@ export const environmentWebhookSchema = z.object({
 }).strict();
 
 export const environmentSpecSchema = z.preprocess((environment) => withDefaultDatabaseProvider(withoutEngineFlag(environment)), z.object({
+  /** This environment serves the real app. Hypervibe sets the role during setup. */
+  production: z.boolean().optional(),
+  recaptcha: recaptchaSpecSchema.optional(),
   hosting: z.object({
     /** Hosting provider name; validated against the adapter registry at spec_set time. */
     provider: z.string().min(1),
     /** Optional desired placement. Omit to use the provider's sensible default. */
     region: z.string().trim().min(1).optional(),
+    /** Keep reviewed infrastructure state in the project's cloud so authorized teammates can operate from a clone. */
+    managementState: z.enum(['project', 'local']).optional(),
     /** A dedicated Google Cloud project for this environment. Omit to use the repository connection. */
     gcpProjectId: z.string().regex(GCP_PROJECT_ID_PATTERN, 'Invalid Google Cloud project ID').optional(),
     /** Prepare explicit access on each secret the app consumes before project IAM is narrowed separately. */
     gcpRuntimeSecretGrants: z.literal('per-secret').optional(),
-  }).strict().refine(hosting => !hosting.gcpProjectId || hosting.provider === 'cloudrun', {
+  }).strict().refine(hosting => !hosting.managementState || ['cloudrun', 'aws', 'azure'].includes(hosting.provider), {
+    path: ['managementState'], message: 'Project state requires GCP, AWS or Azure hosting',
+  }).refine(hosting => !hosting.gcpProjectId || hosting.provider === 'cloudrun', {
     path: ['gcpProjectId'], message: 'gcpProjectId requires Cloud Run hosting',
   }).refine(hosting => !hosting.gcpRuntimeSecretGrants || hosting.provider === 'cloudrun', {
     path: ['gcpRuntimeSecretGrants'], message: 'gcpRuntimeSecretGrants requires Cloud Run hosting',
   }),
   services: z.record(z.string().min(1), serviceSpecSchema).default({}),
   database: databaseSpecSchema.optional(),
+  /** Existing native BigQuery billing export for separately approved, bounded spend reads. */
+  billingExport: billingExportSchema.optional(),
+  /** Email a monthly warning for costs the provider attributes to this environment. */
+  spendWarning: z.object({
+    monthlyAmount: z.number().int().positive().max(1_000_000_000),
+    ownerEmail: z.email().max(254).refine(value => !/[{}]/.test(value)),
+  }).strict().optional(),
+  /** A scheduled, read-only observer for this environment on the repository's default branch. */
+  runtimeObservation: z.object({
+    hostedReview: z.boolean().optional(),
+    intervalMinutes: z.union([z.literal(5), z.literal(10), z.literal(15), z.literal(30)]).optional(),
+    branch: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9._/-]*$/).refine(branch => !branch.includes('..') && !branch.endsWith('/')),
+  }).strict().optional(),
+  /**
+   * Cloud alarms and a dashboard for this environment's services, database and storage. They notify nobody: their
+   * state is read on demand by hv_status. No GitHub repository is needed, unlike runtimeObservation, which adds a
+   * scheduled job that reads the environment and includes these alarms.
+   */
+  alarms: z.boolean().optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),
@@ -1645,14 +1744,22 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   ]).optional(),
   cache: cacheSpecSchema.optional(),
   domain: z.string().min(1).optional(),
-  /** Additional Cloud Run hostnames on the same public service, each with its own DNS authority. */
-  domains: z.array(z.object({ domain: dnsHostnameSchema, dns: dnsSpecSchema }).strict()).optional(),
+  /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
+  domainService: z.string().trim().min(1).optional(),
+  domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
   /** Whether Cloudflare proxies the custom-domain traffic record. Disable temporarily when origin certificate validation is stuck. */
   domainProxy: z.boolean().optional(),
   /** Route this hostname through its owned Cloudflare Worker to a verified service in a separate environment. */
   domainTarget: z.object({ environment: z.string().min(1), service: z.string().min(1) }).strict().optional(),
+  /** Continue serving a previously forwarded hostname on its existing Cloudflare Worker. */
+  /** A dedicated new test-mail hostname using an existing environment's DNS and SendGrid authorization. */
+  inboundTestEmail: z.object({
+    hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1),
+    path: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/, 'Enter an absolute callback path without query parameters.'),
+  }).strict().optional(),
+  edgeDomain: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1) }).strict().optional(),
   /** One-time custom-domain replacement revision. A new value plans a confirmation-gated provider delete/recreate. */
   domainRecreateRevision: z.string().min(1).max(100).optional(),
   domainRegistration: domainRegistrationSpecSchema.optional(),
@@ -1697,13 +1804,48 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Kept only to produce an actionable migration error for old specs. */
   autofix: z.unknown().optional(),
 }).strict().superRefine((environment, ctx) => {
+  if (environment.billingExport && environment.hosting.provider !== 'cloudrun') {
+    ctx.addIssue({ code: 'custom', path: ['billingExport'], message: 'BigQuery billing exports require Google Cloud hosting.' });
+  }
+  if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
+    ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
+  }
+  const restore = environment.database?.restoreCopy;
+  if (environment.database?.appAccess && (environment.hosting.provider !== 'cloudrun'
+    || environment.database.provider !== 'cloudsql' || environment.database.placement === 'app')) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'appAccess'],
+      message: 'database.appAccess applies only to a dedicated Cloud SQL database. Remove this field when using a shared server or another provider.' });
+  }
+  if (restore && (environment.hosting.provider === 'railway' ||
+    environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
+    ('backupRunId' in restore && environment.hosting.provider !== 'cloudrun'))) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'restoreCopy'],
+      message: 'A recovery copy requires the hosting cloud’s PostgreSQL database. Only Cloud SQL accepts a backup run ID.' });
+  }
+  if (environment.database?.automatedBackups && (environment.hosting.provider === 'railway'
+    || environment.database.provider !== nativeDatabaseProvider(environment.hosting.provider))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['database', 'automatedBackups'],
+      message: 'Automated database backups require the native PostgreSQL database on Google Cloud, AWS or Azure.' });
+  }
+  const validateRouteService = (service: string | undefined, path: (number | string)[]) => {
+    if (!service) return;
+    const target = Object.hasOwn(environment.services, service) && environment.services[service];
+    if (!target || target.workloadKind !== 'web' || target.public === false) ctx.addIssue({ code: 'custom', path,
+      message: 'Select a declared public web service for this hostname.' });
+  };
+  if (environment.domainService) {
+    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider) || !environment.domain) ctx.addIssue({ code: 'custom', path: ['domainService'],
+      message: 'A primary hostname service requires a domain on Google Cloud, AWS or Azure.' });
+    validateRouteService(environment.domainService, ['domainService']);
+  }
   if (environment.domains?.length) {
-    if (environment.hosting.provider !== 'cloudrun') ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['domains'],
-      message: 'Multiple custom domains are currently supported on Google Cloud Run.' });
+    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) ctx.addIssue({ code: 'custom', path: ['domains'],
+      message: 'Multiple custom hostnames require Google Cloud, AWS or Azure hosting.' });
     const seen = new Set([environment.domain?.trim().toLowerCase().replace(/\.$/, '')]);
     for (const [index, item] of environment.domains.entries()) {
-      if (seen.has(item.domain) || !dnsHostnameBelongsToZone(item.domain, item.dns.zone.name) || item.dns.policy?.proxy === 'on') {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['domains', index], message: 'Each extra hostname must be unique and use its own DNS-only zone selection.' });
+      validateRouteService(item.service, ['domains', index, 'service']);
+      if (seen.has(item.domain) || (item.dns && !dnsHostnameBelongsToZone(item.domain, item.dns.zone.name)) || item.dns?.policy?.proxy === 'on') {
+        ctx.addIssue({ code: 'custom', path: ['domains', index], message: 'Each extra hostname must be unique and use a DNS-only zone that contains it.' });
       }
       seen.add(item.domain);
     }
@@ -2078,6 +2220,15 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   const storageByService = new Map<string, string>();
   for (const [storageName, storage] of Object.entries(environment.storage ?? {})) {
+    if (storage.automatedBackups) {
+      const nativeStorage: Record<string, string> = { cloudrun: 'gcs', aws: 's3', azure: 'azureblob' };
+      if (storage.purpose === 'backup' || nativeStorage[environment.hosting.provider] !== storage.provider) {
+        ctx.addIssue({ code: 'custom', path: ['storage', storageName, 'automatedBackups'],
+          message: 'Daily bucket backups require an application bucket on the environment’s hosting cloud.' });
+      }
+    }
+    const tieringProblem = storage.autoTiering ? autoTieringProblem(storage.provider, environment.hosting.provider) : undefined;
+    if (tieringProblem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Storage ${storageName}: ${tieringProblem}`, path: ['storage', storageName, 'autoTiering'] });
     for (const serviceName of storage.injectInto) {
       if (!environment.services[serviceName]) {
         ctx.addIssue({
@@ -2205,10 +2356,18 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
 }));
 
-export const projectSpecSchema = z.object({
+export const projectSpecFieldsSchema = z.object({
   version: z.literal(1),
   project: z.string().min(1),
   gitRemoteUrl: z.string().min(1).optional(),
+  primaryEnvironment: z.string().min(1).optional(),
+  databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
+  projectCare: z.object({
+    runtimeObservation: z.boolean(),
+    backups: z.boolean(),
+    /** Retry branch discovery on the next spec write for these new environments. */
+    pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
+  }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
   runtime: projectRuntimeSpecSchema.optional(),
   /** Canonical provider-neutral code-host and primary application-CI selection. */
@@ -2221,7 +2380,63 @@ export const projectSpecSchema = z.object({
     projectSecretSpecSchema
   ).default({}),
   environments: z.record(z.string().min(1), environmentSpecSchema),
-}).strict().superRefine((spec, ctx) => {
+}).strict();
+
+// A spec edit fills defaults before validating relationships between environments.
+export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spec, ctx) => {
+  if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
+    ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
+  }
+  for (const [environmentName, env] of Object.entries(spec.environments)) {
+    if (env.recaptcha) {
+      for (const role of ['siteKeySlot', 'legacySecretSlot'] as const) {
+        const slot = spec.secrets[env.recaptcha[role]];
+        const otherNames = [...recaptchaReservedNames(env),
+          ...Object.keys(spec.secrets).filter(key => key !== env.recaptcha![role] && spec.secrets[key]!.environments.includes(environmentName))];
+        if (!recaptchaSlotAvailable(env, env.recaptcha[role], otherNames) || !slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
+          || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', role],
+            message: 'Select a delegated runtime secret for this environment with no tracked credential or GitHub destination.' });
+        }
+      }
+      if (env.recaptcha.existingKey && Object.entries(spec.environments).some(([name, other]) =>
+        name !== environmentName && other.recaptcha?.googleProjectId === env.recaptcha!.googleProjectId
+        && other.recaptcha.existingKey?.split('/').at(-1) === env.recaptcha!.existingKey!.split('/').at(-1))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', 'existingKey'],
+          message: 'A reCAPTCHA key may belong to only one app environment.' });
+      }
+    }
+    if (env.database?.allowWorkerQueries && (env.hosting.provider !== 'cloudrun' || env.database.provider !== 'cloudsql'
+      || env.database.hostEnvironment || env.database.placement === 'app' || env.database.appAccess !== 'database-only')) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'allowWorkerQueries'], message: 'Enable worker queries on the dedicated, database-only owner instance.' });
+    }
+    if (env.database?.hostEnvironment) {
+      const database = env.database;
+      const name = database.hostEnvironment!;
+      const owner = Object.hasOwn(spec.environments, name) ? spec.environments[name] : undefined;
+      if (name === environmentName || env.hosting.provider !== 'cloudrun' || database.provider !== 'cloudsql'
+        || owner?.hosting.provider !== 'cloudrun' || owner.database?.provider !== 'cloudsql' || owner.database.hostEnvironment
+        || owner.database.placement === 'app' || owner.database.appAccess !== 'database-only'
+        || (owner.hosting.region ?? 'us-central1') !== (env.hosting.region ?? 'us-central1')
+        || database.placement === 'dedicated' || database.appAccess || database.size || database.server || database.deletionProtection !== undefined || database.restoreCopy) {
+        ctx.addIssue({
+          code: 'custom', path: ['environments', environmentName, 'database', 'hostEnvironment'],
+          message: 'Choose another environment of this app with a dedicated, database-only Cloud SQL database in the same region. Set instance size, protection and recovery on its owner.'
+        });
+      }
+    }
+    if (env.database?.server && (env.database.placement === 'app'
+      || !(env.hosting.provider === 'aws' && awsDatabaseServerSchema.safeParse(env.database.server).success
+        || env.hosting.provider === 'azure' && azureDatabaseServerSchema.safeParse(env.database.server).success))) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'server'],
+        message: 'Per-environment server settings belong to a dedicated database on the selected provider. Configure shared servers in databaseServers.' });
+    }
+    if (env.runtimeObservation && (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(environmentName)
+      || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'runtimeObservation'],
+        message: 'Runtime monitoring requires Cloud Run, AWS or Azure and a lowercase environment name using letters, digits and hyphens.' });
+    }
+  }
   for (const [key, slot] of Object.entries(spec.secrets)) for (const [index, check] of (slot.credential?.verification ?? []).entries()) {
     if (!spec.environments[check.environment]?.services[check.service]) ctx.addIssue({ code: z.ZodIssueCode.custom,
       path: ['secrets', key, 'credential', 'verification', index], message: 'Credential operation checks must target a declared environment and service.' });
@@ -2258,6 +2473,35 @@ export const projectSpecSchema = z.object({
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
+    }
+    if (environment.inboundTestEmail) {
+      const { hostname, service, fromEnvironment } = environment.inboundTestEmail;
+      const owner = spec.environments[fromEnvironment];
+      const web = environment.services[service];
+      const conflicts = Object.entries(spec.environments).some(([name, candidate]) =>
+        candidate.domain?.toLowerCase() === hostname || candidate.email.inbound?.hostname.toLowerCase() === hostname
+        || candidate.edgeDomain?.hostname === hostname || candidate.domains?.some(extra => extra.domain === hostname)
+        || name !== environmentName && candidate.inboundTestEmail?.hostname === hostname);
+      if (environment.production !== false || environment.hosting.provider !== 'cloudrun' || !web || web.workloadKind !== 'web'
+        || web.public === false || environmentName === fromEnvironment || conflicts
+        || owner?.domain && (owner.dns?.provider !== 'cloudflare' || !owner.email.enabled || !hostname.endsWith(`.${owner.domain.toLowerCase().replace(/\.$/, '')}`))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
+          message: 'Choose an unused subdomain of a separate email-enabled Cloudflare domain owner and a public nonproduction Cloud Run web service.' });
+      }
+    }
+    if (environment.edgeDomain) {
+      const { hostname, service, fromEnvironment } = environment.edgeDomain;
+      const web = environment.services[service];
+      const conflicts = Object.entries(spec.environments).some(([name, other]) =>
+        name !== environmentName && other.edgeDomain?.hostname === hostname
+        || name !== fromEnvironment && other.domain?.toLowerCase().replace(/\.$/, '') === hostname
+        || other.domains?.some(extra => extra.domain === hostname));
+      if (environment.hosting.provider !== 'cloudrun' || fromEnvironment === environmentName
+        || !web || web.workloadKind !== 'web' || web.public === false || environment.maintenance?.enabled
+        || environment.domainTarget || conflicts) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'edgeDomain'],
+          message: 'Choose one Cloud Run public web service for the existing forwarded hostname. Only its named source can still declare the same hostname.' });
+      }
     }
     if (environment.domainTarget) {
       const destination = spec.environments[environment.domainTarget.environment];
@@ -2337,7 +2581,7 @@ export const projectSpecSchema = z.object({
         path: promotionIssuePath(targetName),
       });
     }
-    if (effectiveBranchCiAutoDeploy(targetName, target.deploy?.autoDeploy)) {
+    if (effectiveBranchCiAutoDeploy(target.deploy?.autoDeploy, target.production)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'an environment with deploy.promoteFrom must have effective autoDeploy=false',
@@ -2428,10 +2672,14 @@ export const projectSpecSchema = z.object({
       path: ['collaboration'],
     });
   }
-  if (spec.github && spec.devops) {
+  if (spec.github && spec.devops && (
+    spec.devops.code.provider !== 'github' || spec.github.repository !== undefined || spec.github.canonicalEnvironment !== undefined
+    || (Object.keys(spec.github.actions).length > 0 || spec.github.dependencies.autoMergePatches === true || spec.github.backlogReview === true)
+      && spec.devops.ci?.provider !== 'github-actions'
+  )) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'Legacy github and canonical devops cannot both be declared',
+      message: 'Conflicting GitHub and canonical devops authorities cannot both be declared. Select the repository and environment in devops; GitHub workflows require github-actions CI.',
       path: ['devops'],
     });
   }
@@ -2490,8 +2738,7 @@ export const projectSpecSchema = z.object({
     });
   }
   if (restoreDrillEnvironments.length === 1) {
-    const canonicalEnvironment = spec.github?.canonicalEnvironment
-      ?? (spec.environments.production ? 'production' : Object.keys(spec.environments).sort()[0]);
+    const canonicalEnvironment = repositoryEnvironment(spec);
     if (restoreDrillEnvironments[0] !== canonicalEnvironment) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -2722,6 +2969,15 @@ export const projectSpecSchema = z.object({
     }
   }
 });
+
+// Older repositories and locally saved revisions can still contain the retired option.
+export const projectSpecSchema = z.preprocess((saved) => {
+  if (!saved || typeof saved !== 'object' || !('ownerState' in saved)) return saved;
+  const { ownerState, ...project } = saved;
+  if (ownerState && typeof ownerState === 'object' && 'enabled' in ownerState
+    && ownerState.enabled === true && Object.keys(ownerState).length === 1) return project;
+  return saved;
+}, currentProjectSpecSchema);
 
 export type ServiceSpec = z.infer<typeof serviceSpecSchema>;
 export type ProjectRuntimeSpec = z.infer<typeof projectRuntimeSpecSchema>;

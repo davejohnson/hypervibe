@@ -1,20 +1,29 @@
+import { HYPERVIBE_VERSION } from '../../version.js';
+import { projectStateBindingSchema } from './project-engine-state.js';
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
+import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { serviceInstanceIntentsSchema } from '../ports/service-instance.port.js';
 import { serviceInstanceHistory, serviceInstanceIntentFingerprint } from '../services/service-instance-recovery.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
+import { reconcileRuntimeObservationWorkflow } from '../services/runtime-observation-workflow.js';
+import { bucketArchiveBindings, mergeBucketArchiveBindings } from './bucket-archive-bindings.js';
+import { runtimeObservationIntent, runtimeObserverSchema } from './runtime-observation.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
 import type { Environment } from '../entities/environment.entity.js';
+import type { EnvironmentSpec } from './spec.schema.js';
 import type { Project } from '../entities/project.entity.js';
 import { findRepoRoot, readRepoSpecFile, repositoryMatchesProjectIdentity, repoSpecEnabled } from './repo-spec-file.js';
 import { withStorageInstanceScopes } from '../services/storage-instance-identity.js';
-import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
+import { checkoutPreview, primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import { parseServiceVolumeBindings } from '../services/service-volume.service.js';
 import type { ServiceVolumeComponentBinding } from '../ports/service-volume.port.js';
 import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
 import { backupPolicyAttempts, mergeBackupPolicyAttempts } from '../services/backup-policy-attempts.js';
 import { projectRecoveryDatabases, recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
+import { taskDefinitionIdentity } from './aws-task-definition.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 
 // Bindings are the inverse of the spec's source-of-truth contract: the DB
@@ -28,6 +37,7 @@ export interface RepoBindingsEnvironment {
 
 export interface RepoBindingsFile {
   version: 1;
+  hypervibe?: { writtenBy: string; oldestReader: string };
   project: string;
   environments: Record<string, RepoBindingsEnvironment>;
 }
@@ -36,9 +46,12 @@ const HYPERVIBE_DIR = '.hypervibe';
 const BINDINGS_FILE = 'bindings.json';
 const SENSITIVE_KEY_PATTERN = /(^|_)?(secret|token|password|connectionstring|connectionurl|databaseurl|databaseprivateurl|privateurl|privatekey|apikey)($|_)?/i;
 const LOCAL_ONLY_BINDING_KEYS = new Set([
+  'trafficOnlyDomainId', 'testInboundEmail', 'dnsEngine_test-inbound-email',
+  'domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'edgeDomainReleased', 'dnsEngine_edge-domain', 'edgeDomainShared',
   'delegatedEnvBindings',
   'credentialUpdates',
   'runtimeRollouts',
+  'runtimeObserverCleanup',
   'delegatedActionsBindings',
   'repositoryVariableOwnership',
   'serviceInstanceCreateHistory',
@@ -140,6 +153,16 @@ export function mergeRepoPlatformBindings(
   existing: Record<string, unknown>,
   repoBindings: Record<string, unknown>
 ): Record<string, unknown> {
+  if ([repoBindings.domainDns, repoBindings.dnsEngine].some(slot => asRecord(slot)?.trafficOnlyDomainId !== undefined)) {
+    throw new Error('The DNS adoption receipt must come from the local verified import.');
+  }
+  if (['testInboundEmail', 'dnsEngine_test-inbound-email'].some(key => Object.hasOwn(repoBindings, key))) {
+    throw new Error('Dedicated test inbox creation receipts and DNS state cannot be imported from repository bindings.');
+  }
+  if (['domainHandoff', 'domainHandoffRoute', 'domainHandoffIncoming', 'edgeDomain', 'edgeDomainReleased', 'dnsEngine_edge-domain', 'edgeDomainShared'].some(key => Object.hasOwn(repoBindings, key))) {
+    throw new Error('Private hostname transfer receipts and DNS state cannot be imported from repository bindings.');
+  }
+  if (Object.hasOwn(repoBindings, 'runtimeObserverCleanup')) throw new Error('Pending runtime observer cleanup is local only and cannot be imported.');
   const repoEngine = asRecord(repoBindings.engine);
   if (Object.hasOwn(repoEngine ?? {}, 'runtimeSecretGrantOrigins') || (Object.hasOwn(repoBindings, 'engine') && !repoEngine
     && Object.hasOwn(asRecord(existing.engine) ?? {}, 'runtimeSecretGrantOrigins'))) throw new Error('Runtime secret grant ownership is local only and cannot be imported.');
@@ -153,6 +176,26 @@ export function mergeRepoPlatformBindings(
   const incomingVolumes = parseServiceVolumeBindings({ platformBindings: repoBindings });
   if (!localVolumes || !incomingVolumes) {
     throw new Error('Malformed retained service-volume bindings; refusing to overwrite recovery state.');
+  }
+  if (existing.projectState !== undefined) {
+    const local = projectStateBindingSchema.parse(existing.projectState);
+    if (repoBindings.projectState !== undefined) {
+      const incoming = projectStateBindingSchema.parse(repoBindings.projectState);
+      for (const previous of local.partitions) {
+        const next = incoming.partitions.find(p => p.partition === previous.partition && p.environmentId === previous.environmentId);
+        if (!next) throw new Error('This checkout\'s bindings file is missing a cloud state location this computer has already recorded for the environment. '
+          + 'The checkout is probably older than the last applied change: run git pull, or switch back to the branch that has it. Nothing was changed.');
+        if (previous.lineage && next.lineage !== previous.lineage)
+          throw new Error('The repository would discard or change an established project state lineage.');
+      }
+      if (local.googleOperator && canonicalJsonSha256(local.googleOperator) !== canonicalJsonSha256(incoming.googleOperator ?? null)) {
+        throw new Error('The repository changed the verified Google deployment or runtime identity.');
+      }
+      if (local.repository !== incoming.repository || local.project !== incoming.project || local.environment !== incoming.environment
+        || canonicalJsonSha256(local.store) !== canonicalJsonSha256(incoming.store) || local.stage === 'active' && incoming.stage !== local.stage) {
+        throw new Error('The repository project state conflicts with the recorded cloud store.');
+      }
+    }
   }
   const merged: Record<string, unknown> = { ...existing, ...repoBindings };
   const localInstances = serviceInstanceIntentsSchema.parse(existing.serviceInstanceCreates ?? {});
@@ -218,6 +261,9 @@ export function mergeRepoPlatformBindings(
       merged[key] = mergeSanitizedBindingObject(existingRecord, repoRecord);
     }
   }
+  if (existing.bucketArchives !== undefined || repoBindings.bucketArchives !== undefined) {
+    merged.bucketArchives = mergeBucketArchiveBindings(existing.bucketArchives, repoBindings.bucketArchives);
+  }
   retainDomainRecovery(existing, repoBindings, merged);
   // The repository can still hold the pre-dispatch marker after a failed
   // export. Only an exact, privately archived attempt with active local replacement
@@ -267,10 +313,22 @@ export function mergeRepoPlatformBindings(
       throw new Error('Conflicting completed service instance identity.');
     merged.services = { ...asRecord(merged.services), [name]:localService };
   }
+  const released = asRecord(existing.edgeDomainReleased);
+  if (typeof released?.hostname === 'string') {
+    // Export can lag the atomic move. Keep a stale source checkout from reclaiming the target's live hostname or DNS state.
+    if (!existing.domainDns && asRecord(merged.domainDns)?.name === released.hostname) delete merged.domainDns;
+    if (!existing.maintenance && asRecord(asRecord(merged.maintenance)?.edge)?.hostname === released.hostname) delete merged.maintenance;
+    if (!existing.dnsEngine && asRecord(merged.dnsEngine)?.domain === released.hostname) delete merged.dnsEngine;
+    const services = asRecord(merged.services);
+    const service = typeof released.sourceService === 'string' ? asRecord(services?.[released.sourceService]) : null;
+    if (services && service && Array.isArray(service.customDomains)) merged.services = { ...services,
+      [String(released.sourceService)]: { ...service, customDomains: service.customDomains.filter(name => name !== released.hostname) } };
+  }
   if (!parseServiceVolumeBindings({ platformBindings: merged })) {
     throw new Error('Malformed or duplicate merged service-volume identity; refusing to overwrite recovery state.');
   }
-  return merged;
+  keepLocalReleaseFacts(existing, merged);
+  return keepTaskRevisions(existing, merged);
 }
 
 function sanitize(value: unknown): unknown {
@@ -307,8 +365,86 @@ function presentStorageInstanceScopes(platformBindings: Record<string, unknown>)
   };
 }
 
+/**
+ * What a release changes on AWS and Azure. These stay on the computer that released and are never written to the
+ * repository, so a release does not change the committed file. A computer without them reads them from the cloud.
+ */
+const RELEASE_FACTS: Record<string, string[]> = {
+  aws: ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile'],
+  azure: ['image', 'imageCommit', 'imageEvidence', 'verifiedWebReleases'],
+};
+
+function withoutReleaseFacts(bindings: Record<string, unknown>): Record<string, unknown> {
+  let result = bindings;
+  for (const [provider, facts] of Object.entries(RELEASE_FACTS)) {
+    const native = asRecord(bindings[provider]);
+    if (native?.kind !== 'opentofu' || !facts.some(field => Object.hasOwn(native, field))) continue;
+    result = { ...result, [provider]: Object.fromEntries(Object.entries(native).filter(([field]) => !facts.includes(field))) };
+  }
+  return result;
+}
+
+/**
+ * This computer's own release facts win. A file written by an earlier version may still carry them: they are kept
+ * only when this computer has none, as a starting point that the cloud is asked to confirm before it is used.
+ */
+function keepLocalReleaseFacts(existing: Record<string, unknown>, merged: Record<string, unknown>): void {
+  for (const [provider, facts] of Object.entries(RELEASE_FACTS)) {
+    const local = asRecord(existing[provider]), next = asRecord(merged[provider]);
+    if (!local || !next || next.kind !== 'opentofu' || next.tornDownAt !== undefined) continue;
+    const kept = { ...next };
+    for (const field of facts) {
+      if (local[field] !== undefined) kept[field] = local[field];
+      else if (facts.some(other => local[other] !== undefined)) delete kept[field];
+    }
+    merged[provider] = kept;
+  }
+}
+
+/**
+ * A release moves an AWS worker or scheduled job to a new revision of the same task. That number says nothing
+ * about what the environment is, so it stays where it was: `kept` holds the values that win, and a revision from
+ * it replaces the one in `bindings` whenever both name the same task.
+ */
+export function keepTaskRevisions(kept: Record<string, unknown> | undefined, bindings: Record<string, unknown>): Record<string, unknown> {
+  const from = asRecord(kept?.services), services = asRecord(bindings.services);
+  if (!from || !services || bindings.provider !== 'aws') return bindings;
+  let changed = false;
+  const next = Object.fromEntries(Object.entries(services).map(([name, value]) => {
+    const service = asRecord(value), source = asRecord(from[name]);
+    if (!service || !source || service.resourceType !== source.resourceType || !['ecs-service', 'ecs-task'].includes(String(service.resourceType))) return [name, value];
+    const stable = { ...service };
+    for (const key of service.resourceType === 'ecs-task' ? ['taskDefinitionArn', 'serviceId'] : ['taskDefinitionArn']) {
+      const family = typeof service[key] === 'string' ? taskDefinitionIdentity(service[key])?.familyArn : undefined;
+      if (family && typeof source[key] === 'string' && source[key] !== service[key] && taskDefinitionIdentity(source[key])?.familyArn === family) {
+        stable[key] = source[key]; changed = true;
+      }
+    }
+    return [name, stable];
+  }));
+  return changed ? { ...bindings, services: next } : bindings;
+}
+
 function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, unknown> {
   const sanitized = sanitize(raw) as Record<string, unknown>;
+  if (raw.bucketArchives !== undefined) sanitized.bucketArchives = bucketArchiveBindings.parse(raw.bucketArchives);
+  if (raw.runtimeObserver) {
+    const observer = runtimeObserverSchema.parse(raw.runtimeObserver);
+    sanitized.runtimeObserver = observer;
+    const original = asRecord(raw.services); const services = asRecord(sanitized.services) ?? {};
+    // A secret-shaped logical service name may be omitted by generic export.
+    // Preserve only the existing native identities which match the verified observer.
+    for (const [name, service] of Object.entries(observer.services)) {
+      if (Object.hasOwn(services, name) || !original || !Object.hasOwn(original, name)) continue;
+      const source = asRecord(original[name]);
+      if (observer.provider === 'gcp') {
+        const field = service.workloadKind === 'cron' ? 'jobName' : service.workloadKind === 'worker' ? 'workerPoolName' : 'serviceId';
+        if (source && source[field] === service.serviceId.split('/').at(-1)) services[name] = { [field]: source[field] };
+      } else if (source && Object.entries(service).every(([key, value]) => source[key] === value)) services[name] = service;
+    }
+    sanitized.services = services;
+  }
+  if (raw.projectState !== undefined) sanitized.projectState = projectStateBindingSchema.parse(raw.projectState);
   if (raw.serviceInstanceCreates !== undefined) sanitized.serviceInstanceCreates = Object.fromEntries(
     Object.entries(serviceInstanceIntentsSchema.parse(raw.serviceInstanceCreates)).filter(([, intent]) => intent.completed !== true));
   if (raw.recoveryDatabases !== undefined) sanitized.recoveryDatabases = recoveryDatabaseBindings(raw.recoveryDatabases);
@@ -343,6 +479,11 @@ function parseDocument(raw: unknown, file: string, projectName?: string): RepoBi
       + 'Fix the file (or intentionally delete it when no shared bindings should remain) and retry.'
     );
   }
+  const stamp = parsed.data.hypervibe;
+  if (stamp && newerVersion(stamp.oldestReader, HYPERVIBE_VERSION)) {
+    throw new Error(`${file} was written by Hypervibe ${stamp.writtenBy} and needs Hypervibe ${stamp.oldestReader} or newer. This is ${HYPERVIBE_VERSION}. `
+      + 'Upgrade Hypervibe and retry. Nothing was changed.');
+  }
   if (projectName && parsed.data.project !== projectName) {
     throw new Error(
       `${file} belongs to project "${parsed.data.project}", not resolved project "${projectName}". `
@@ -358,9 +499,18 @@ function parseDocument(raw: unknown, file: string, projectName?: string): RepoBi
   }
   return {
     version: 1,
+    ...(stamp ? { hypervibe: stamp } : {}),
     project: parsed.data.project,
     environments: normalized,
   };
+}
+
+/** Compares release numbers only; a pre-release of the same number counts as that number. */
+function newerVersion(required: string, current: string): boolean {
+  const parts = (version: string) => version.split('-')[0]!.split('.').map(Number);
+  const [a, b] = [parts(required), parts(current)];
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
+  return false;
 }
 
 function readExistingBindingsFile(file: string): string | null {
@@ -400,9 +550,155 @@ export function readRepoBindingsFile(projectName?: string, startDir = primaryWor
   return { path: file, document };
 }
 
+// Read committed objects by ID. A missing object, offline origin or dirty export
+// cannot establish that a file replaces previously recorded provider identities.
+function bindingGit(root: string, args: string[]): string {
+  return execFileSync('git', ['--no-replace-objects', ...args], {
+    cwd: root, encoding: 'utf8', timeout: 5_000, maxBuffer: 4 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1',
+      GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', SSH_ASKPASS: 'true', GCM_INTERACTIVE: 'never' },
+  }).trim();
+}
+
+type BindingExport = { path: string; document: RepoBindingsFile };
+
+function bindingsAt(file: BindingExport, commit: string): RepoBindingsFile {
+  const root = path.dirname(path.dirname(file.path));
+  const raw = bindingGit(root, ['show', commit + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
+  return parseDocument(parseBindingsJson(raw, file.path), file.path, file.document.project);
+}
+
+export function bindingSourceCommit(file: BindingExport, published = false): string | null {
+  const root = path.dirname(path.dirname(file.path));
+  try {
+    const commit = published
+      ? bindingGit(root, ['ls-remote', '--exit-code', '--', 'origin', 'HEAD']).split('\t')[0]!
+      : bindingGit(root, ['rev-parse', '--verify', 'HEAD']);
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return null;
+    return isDeepStrictEqual(bindingsAt(file, commit), file.document) ? commit : null;
+  } catch { return null; }
+}
+
+/** Preserve every binding except observations that a release can change on the same workload. */
+function releaseTargets(bindings: Record<string, unknown>): Record<string, unknown> {
+  // Workflow receipts identify files, not cloud resources. Rollback authenticates
+  // them separately against GitHub's published release branch.
+  const { releaseWorkflows: _workflows, ...resources } = bindings;
+  const provider = resources.provider;
+  if (provider !== 'aws' && provider !== 'azure') return resources;
+  const data = asRecord(resources[provider]);
+  if (!data || data.kind !== 'opentofu') return resources;
+  const target = { ...data };
+  const services = asRecord(bindings.services);
+  if (provider === 'azure') {
+    for (const field of ['image', 'imageCommit', 'imageEvidence']) delete target[field];
+    const releases = asRecord(data.verifiedWebReleases);
+    if (releases) {
+      const retained = { ...releases };
+      for (const [name, revision] of Object.entries(releases)) {
+        const receipt = asRecord(revision);
+        if (receipt && asRecord(services?.[name])?.url === 'https://' + receipt.hostname
+          && Object.keys(receipt).every(key => ['image', 'commit', 'hostname', 'revisionId'].includes(key))) delete retained[name];
+      }
+      if (Object.keys(retained).length) target.verifiedWebReleases = retained;
+      else delete target.verifiedWebReleases;
+    }
+  } else {
+    for (const field of ['imageUri', 'webImageUri', 'pendingReleaseImage', 'imageHasDockerfile']) delete target[field];
+  }
+  const result = { ...resources, [provider]: target };
+  if (provider === 'aws' && services) {
+    result.services = Object.fromEntries(Object.entries(services).map(([name, value]) => {
+      const service = asRecord(value);
+      if (!service || !['ecs-service', 'ecs-task'].includes(String(service.resourceType))) return [name, value];
+      const stable = { ...service };
+      for (const key of service.resourceType === 'ecs-task' ? ['taskDefinitionArn', 'serviceId'] : ['taskDefinitionArn']) {
+        const family = typeof service[key] === 'string' && taskDefinitionIdentity(service[key])?.familyArn;
+        if (family) stable[key] = family;
+      }
+      return [name, stable];
+    }));
+  }
+  return result;
+}
+
+export function sameReleaseTargets(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return isDeepStrictEqual(releaseTargets(a), releaseTargets(b));
+}
+
+/** Rollback can use its own release receipt when the rest of the tracked export still matches HEAD. */
+export function matchesLocalReleaseExport(root: string, project: string, environment: Environment,
+  published: string, recorded: Record<string, unknown>): boolean {
+  const file = bindingsPath(root);
+  const raw = bindingGit(root, ['show', published + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
+  const original = repoBindingsFileSchema.parse(parseBindingsJson(raw, file));
+  const previous = original.environments[environment.name];
+  if (original.project !== project || !previous || isDeepStrictEqual(previous.platformBindings, recorded)
+    || !sameReleaseTargets(previous.platformBindings, recorded)) return false;
+  original.environments[environment.name] = { platformBindings: recorded };
+  return readExistingBindingsFile(file) === JSON.stringify(original, null, 2) + '\n';
+}
+
+/**
+ * The HEAD commit when the working file is exactly what HEAD holds. A local write that leaves the file like that
+ * published nothing new, so this device still agrees with HEAD and has nothing waiting to appear in Git.
+ */
+export function unchangedBindingExport(file: string): string | null {
+  try {
+    const raw = readExistingBindingsFile(file);
+    return raw === null ? null : bindingSourceCommit({ path: file, document: parseDocument(parseBindingsJson(raw, file), file) });
+  } catch { return null; }
+}
+
+/** A local provider write must appear in Git after this checkout before another device can replace it. */
+export function pendingBindingExport(file: string): string | null {
+  const root = path.dirname(path.dirname(file));
+  try {
+    const base = bindingGit(root, ['rev-parse', '--verify', 'HEAD']);
+    return `export:${base}`;
+  } catch { return null; }
+}
+
+export function bindingSourceAdvances(
+  file: BindingExport, previous: string, published: string, environment: string, recorded: Record<string, unknown>,
+): boolean {
+  if (previous === published) return false;
+  try {
+    const root = path.dirname(path.dirname(file.path));
+    const pending = /^export:([0-9a-f]{40,64})$/.exec(previous);
+    const base = pending?.[1] ?? previous;
+    bindingGit(root, ['merge-base', '--is-ancestor', base, published]);
+    if (pending) {
+      const pathspec = HYPERVIBE_DIR + '/' + BINDINGS_FILE;
+      const commits = bindingGit(root, ['rev-list', '--reverse', '--first-parent', '--ancestry-path', base + '..' + published, '--', pathspec]);
+      const matches = (commit: string) => !!bindingGit(root, ['ls-tree', commit, '--', pathspec])
+        && isDeepStrictEqual(bindingsAt(file, commit).environments[environment]?.platformBindings, recorded);
+      // Another environment can be published in the same commit. Prove a change
+      // to these exact IDs after the local write, including after a Git revert.
+      let matched = matches(base);
+      for (const commit of commits.split('\n').filter(Boolean)) {
+        const next = matches(commit);
+        if (next && !matched) return true;
+        matched = next;
+      }
+      return false;
+    }
+    return isDeepStrictEqual(bindingsAt(file, previous).environments[environment]?.platformBindings, recorded);
+  } catch { return false; }
+}
+
+export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {
+  const projected = presentStorageInstanceScopes(withoutReleaseFacts(sanitizePlatformBindings(environment.platformBindings)));
+  if (Object.keys(projected).length && backups?.mode === 'daily' && backups.runnerImage) {
+    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
+    projected.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
+  }
+  return projected;
+}
+
 export function writeRepoBindingsForEnvironment(project: Project, environment: Environment, startDir = primaryWorkspaceDirectory(),
   loadComponents?: () => Component[]): string | null {
-  if (!repoSpecEnabled()) {
+  if (checkoutPreview.getStore() || !repoSpecEnabled()) {
     return null;
   }
   const root = findRepoRoot(startDir);
@@ -424,14 +720,21 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
     ? { version: 1 as const, project: project.name, environments: {} }
     : parseDocument(parseBindingsJson(raw, file), file, project.name);
 
-  const platformBindings = presentStorageInstanceScopes(
-    sanitizePlatformBindings(environment.platformBindings)
-  );
-  const backupPolicy = spec?.environments[environment.name]?.backups;
-  if (Object.keys(platformBindings).length && backupPolicy?.mode === 'daily' && backupPolicy.runnerImage) {
-    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
-    platformBindings.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
+  const previousObserver = current.environments[environment.name]?.platformBindings.runtimeObserver;
+  const observation = spec?.environments[environment.name]?.runtimeObservation;
+  const binding = environment.platformBindings.runtimeObserver;
+  const hasWorkloads = Object.keys(spec?.environments[environment.name]?.services ?? {}).length > 0;
+  if (binding && spec && observation && hasWorkloads) {
+    const intent = runtimeObservationIntent(spec, environment.name)!;
+    const saved = runtimeObserverSchema.parse(binding);
+    if (saved.repository === intent.repository && saved.branch === intent.branch && saved.environmentName === environment.name) {
+      reconcileRuntimeObservationWorkflow(root, environment.name, { ...intent, hostedReview: observation.hostedReview, intervalMinutes: observation.intervalMinutes });
+    }
+  } else if (spec && (previousObserver || binding === null) && (!observation || !hasWorkloads) && !binding) {
+    reconcileRuntimeObservationWorkflow(root, environment.name);
   }
+  const platformBindings = keepTaskRevisions(current.environments[environment.name]?.platformBindings,
+    publicPlatformBindings(environment, spec?.environments[environment.name]?.backups, loadComponents));
   if (Object.keys(platformBindings).length === 0) {
     delete current.environments[environment.name];
   } else {
@@ -447,6 +750,7 @@ export function writeRepoBindingsForEnvironment(project: Project, environment: E
     }
     return null;
   }
+  if (raw !== null && isDeepStrictEqual(JSON.parse(raw), current)) return file;
   const dir = path.dirname(file);
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`, 'utf8');

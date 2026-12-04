@@ -3,16 +3,20 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
+import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import {
   detectGitRemoteUrl,
-  normalizeGitRemoteIdentity,
+  repositoryIdentity,
   parseRepositoryPathFromRemote,
 } from '../../lib/git-remote.js';
 import {
   ensureCommentedEnvFile,
   ensureRepoEnvTemplate,
   ensureRepoEnvFilesIgnored,
+  preflightRepoEnvFiles,
   ensureRepoEnvironmentLocalEnv,
+  removeRepoEnvironmentLocalEnv,
+  type RepoEnvFileRemoval,
   specLocalEnvRequirements,
   type RepoEnvFileWrite,
 } from './repo-env-file.js';
@@ -31,12 +35,14 @@ export interface RepoSpecWrite {
   envTemplate: RepoEnvFileWrite;
   localEnv: RepoEnvFileWrite;
   environmentEnvFiles: RepoEnvFileWrite[];
+  /** Private files of environments this write took out of the spec: deleted, or left because they hold values. */
+  removedEnvironmentEnvFiles: RepoEnvFileRemoval[];
 }
 
 export interface RepoSpecWritePreflight {
   root: string;
   project: string;
-  gitignore: { path: string; updated: boolean };
+  protectedEnvFiles: string[];
 }
 
 const HYPERVIBE_DIR = '.hypervibe';
@@ -101,8 +107,8 @@ export function repositoryMatchesProjectIdentity(
   expectedGitRemoteUrl?: string
 ): boolean {
   const identity = repositoryProjectIdentity(root);
-  const actualRemote = normalizeGitRemoteIdentity(identity.gitRemoteUrl);
-  const expectedRemote = normalizeGitRemoteIdentity(expectedGitRemoteUrl);
+  const actualRemote = repositoryIdentity(identity.gitRemoteUrl);
+  const expectedRemote = repositoryIdentity(expectedGitRemoteUrl);
   if (expectedGitRemoteUrl?.trim()) {
     // A stored remote is stronger identity evidence than a coincidental
     // checkout basename. If the current origin cannot be read or either side
@@ -149,11 +155,9 @@ export function preflightRepoSpecWrite(
     return null;
   }
 
-  return {
-    root,
-    project: spec.project,
-    gitignore: ensureRepoEnvFilesIgnored(root, ['.env', ...Object.keys(spec.environments).map((name) => `.env.${name}`)]),
-  };
+  const protectedEnvFiles = ['.env', ...Object.keys(spec.environments).map(name => `.env.${name}`)];
+  preflightRepoEnvFiles(root, protectedEnvFiles);
+  return { root, project: spec.project, protectedEnvFiles };
 }
 
 export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSpecFile | null {
@@ -206,6 +210,7 @@ export function writePreflightedRepoSpecFile(
   // of truth. A failed local/template write may leave only safe, value-free
   // placeholder additions behind; it must not publish a spec that the revision
   // journal never records.
+  const gitignore = ensureRepoEnvFilesIgnored(preflight.root, preflight.protectedEnvFiles);
   const requirements = specLocalEnvRequirements(spec);
   const localEnv = ensureCommentedEnvFile(path.join(preflight.root, '.env'), requirements, {
     activateEmptyCommentedAssignments: true,
@@ -213,13 +218,21 @@ export function writePreflightedRepoSpecFile(
   });
   const envTemplate = ensureRepoEnvTemplate(preflight.root, requirements);
   const environmentEnvFiles = Object.keys(spec.environments).sort().map((name) =>
-    ensureRepoEnvironmentLocalEnv(preflight.root, name, specLocalEnvRequirements(spec, name))
+    ensureRepoEnvironmentLocalEnv(preflight.root, name, specLocalEnvRequirements(spec, name), {
+      fillInFile: !isEngineManaged(spec.environments[name]),
+    })
   );
 
   const dir = path.join(preflight.root, HYPERVIBE_DIR);
   mkdirSync(dir, { recursive: true });
   const specPath = repoSpecPath(preflight.root);
   const stagedSpecPath = path.join(dir, `.${SPEC_FILE}.${process.pid}.${randomUUID()}.tmp`);
+  // Environments the file names now and the new spec does not: their private files are no longer needed.
+  let departed: string[] = [];
+  try {
+    const before = JSON.parse(readFileSync(specPath, 'utf8')) as { environments?: Record<string, unknown> };
+    departed = Object.keys(before.environments ?? {}).filter((name) => !(name in spec.environments)).sort();
+  } catch { /* no earlier file, or one that cannot be read: nothing is known to have left */ }
   try {
     writeFileSync(stagedSpecPath, `${JSON.stringify(spec, null, 2)}\n`, {
       encoding: 'utf8',
@@ -231,15 +244,21 @@ export function writePreflightedRepoSpecFile(
     rmSync(stagedSpecPath, { force: true });
   }
 
+  // The spec is already saved, so a file that cannot be removed is skipped, not thrown.
+  const removedEnvironmentEnvFiles = departed.flatMap((name) => {
+    try { return removeRepoEnvironmentLocalEnv(preflight.root, name) ?? []; } catch { return []; }
+  });
+
   return {
     root: preflight.root,
     path: specPath,
     envTemplate,
     environmentEnvFiles,
+    removedEnvironmentEnvFiles,
     localEnv: {
       ...localEnv,
-      gitignorePath: preflight.gitignore.path,
-      gitignoreUpdated: preflight.gitignore.updated,
+      gitignorePath: gitignore.path,
+      gitignoreUpdated: gitignore.updated,
     },
   };
 }

@@ -8,7 +8,7 @@ import type { WorkloadKind } from '../entities/service.entity.js';
 import type { Receipt } from '../ports/provider.port.js';
 import type { HostedObservationCapability } from '../ports/hosted-observation.port.js';
 
-export type ProviderCategory = 'deployment' | 'dns' | 'email' | 'payment' | 'database' | 'cache' | 'storage' | 'appstore' | 'ai';
+export type ProviderCategory = 'deployment' | 'dns' | 'email' | 'payment' | 'database' | 'cache' | 'storage' | 'appstore' | 'ai' | 'security';
 export type ProviderLifecycleCapability =
   | 'hosting'
   | 'database'
@@ -182,6 +182,11 @@ export interface ProviderMetadata {
      */
     environmentVariableAliases?: string[][];
     /**
+     * The hv_connections action that sets this provider up for the person, such as a browser sign-in.
+     * Clients then offer guided setup instead of asking for the credential fields.
+     */
+    guidedSetupAction?: 'connect';
+    /**
      * Preferred local dotenv slots Hypervibe can prepare when this exact
      * provider connection is required. These are distinct credential roles,
      * not same-value aliases, and never carry values.
@@ -190,6 +195,11 @@ export interface ProviderMetadata {
       envKey: string;
       credentialKeys: string[];
       comment: string;
+      /**
+       * Hypervibe takes this key on its local page (hv_connections action="connect"),
+       * so no slot is written for it unless the same connection also needs a file-only value.
+       */
+      connectPage?: boolean;
     }>;
   };
   /** Existing provider connections whose authentication shape this adapter can reuse. */
@@ -240,6 +250,8 @@ export interface ProviderMetadata {
         /** Native database references the private helper can actually resolve. */
         databaseProviders: readonly string[];
       };
+      /** Fixed read-only PostgreSQL inventory using the existing exact replica's SSH transport. */
+      privateMigrationSourceInspection?: 'railway-postgres-ssh';
       /** Fresh-generation SQL verification and reviewed schema bootstrap only. */
       databaseInitializationTasks?: {
         variableMode: 'references';
@@ -341,6 +353,8 @@ export interface ProviderOrchestrationMetadata {
   nativeBranchDeploy?: {
     needsGitHubAppAccess?: boolean;
     githubAppInstallUrl?: string;
+    /** Can observe and change push deployment for one linked service in one environment. */
+    environmentAutoDeploy?: boolean;
     /**
      * Reconciliation policy when desired deployment ownership is not native
      * (manual promotion or Hypervibe-managed CI) but a live provider-native
@@ -357,7 +371,7 @@ export interface ProviderCredentialUpdateCapability {
   matches(supplied: Record<string, unknown>): boolean;
   /** Read-only verification and private merge. Called only for a verified exact-scope connection. */
   prepare(input: { existing: Record<string, unknown>; supplied: Record<string, unknown>; scope: string | null }): Promise<
-    | { success: true; credentials: Record<string, unknown>; credentialKeys: string[]; message: string }
+    | { success: true; credentials: Record<string, unknown>; credentialKeys: string[]; primaryVerified: boolean; message: string }
     | { success: false; error: string }
   >;
 }
@@ -389,11 +403,16 @@ export interface MigrationAccessCapability {
 
 export interface RegisteredProvider {
   metadata: ProviderMetadata;
-  factory: (credentials: unknown) => unknown | Promise<unknown>;
+  factory: (credentials: unknown, onCredentialRejected?: () => boolean) => unknown | Promise<unknown>;
   /** Optional hook to install CLI tools or other dependencies when a connection is created. */
   ensureDependencies?: () => Promise<{ installed: string[]; errors: string[] }>;
   /** Optional narrow update which preserves an existing primary credential. */
   credentialUpdate?: ProviderCredentialUpdateCapability;
+  /** Preserve restrictions that older clients cannot enforce when they read saved credentials. */
+  credentialStorage?: {
+    encode(credentials: unknown): Record<string, unknown>;
+    decode(stored: unknown): Record<string, unknown>;
+  };
   /** Optional provider-owned raw forensic reads used by hv_inspect. */
   inspection?: ProviderInspectionCapability;
   /** Bounded, exact-scope observation without local CLI state or provider mutations. */
@@ -923,12 +942,12 @@ export class ProviderRegistry {
   /**
    * Create an adapter instance for a provider
    */
-  async createAdapter<T = unknown>(name: string, creds: unknown): Promise<T> {
+  async createAdapter<T = unknown>(name: string, creds: unknown, onCredentialRejected?: () => boolean): Promise<T> {
     const provider = this.providers.get(name);
     if (!provider) {
       throw new Error(`Unknown provider: ${name}`);
     }
-    return await provider.factory(creds) as T;
+    return await provider.factory(creds, onCredentialRejected) as T;
   }
 
   /**

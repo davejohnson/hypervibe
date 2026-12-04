@@ -1,3 +1,4 @@
+import { mockManagedPublication } from './managed-publication.test-utils.js';
 import { AuditRepository } from '../../../adapters/db/repositories/audit.repository.js';
 import fs from 'fs';
 import os from 'os';
@@ -22,11 +23,13 @@ import type { Project } from '../../entities/project.entity.js';
 import { PlanService } from '../../plan/plan.service.js';
 import type { PlanAction } from '../../plan/plan.types.js';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
+import { initialGitHubSettings } from '../../spec/initial-github-settings.js';
 import { SpecStore } from '../../spec/spec.store.js';
 import {
   applyGitHubInfrastructure,
   applyGitHubDelegatedSecret,
   compileManagedGitHubFiles,
+  applyGitHubNativeSetting,
   GITHUB_INFRASTRUCTURE_ACTION_ID,
   GITHUB_INFRASTRUCTURE_BRANCH,
   GITHUB_INFRASTRUCTURE_MANIFEST,
@@ -130,6 +133,119 @@ describe('GitHub infrastructure plan/apply', () => {
     vi.useRealTimers();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function newGitHubProject() {
+    return projectSpecSchema.parse(initialGitHubSettings({ version: 1, project: 'example',
+      environments: { production: { hosting: { provider: 'railway' }, services: {} } } }, project.gitRemoteUrl, null));
+  }
+
+  it('preserves a repository-owned Dependabot file and proposes the managed workflows, reviewer and tracking file', async () => {
+    const spec = newGitHubProject();
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, path) =>
+      path === '.github/dependabot.yml' ? 'version: 2\n# existing repository schedule' : null);
+    const plan = await planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const publication = plan.actions.find(action => action.id === GITHUB_INFRASTRUCTURE_ACTION_ID)!;
+    expect(publication).toMatchObject({ type: 'update', verified: true, requiresConfirm: true, billable: true });
+    expect(publication.metadata?.blockedReason).toBeUndefined();
+    const files = publication.metadata?.desiredFiles as Array<{path: string; content: string}>;
+    const paths = ['.github/hyperteam/backlog-review.mjs', '.github/workflows/hyperteam-backlog.yml', '.github/workflows/hypervibe-dependabot-patches.yml'];
+    expect(files.map(file => file.path)).toEqual([...paths, '.github/hypervibe/manifest.json'].sort());
+    expect(JSON.parse(files.find(file => file.path === '.github/hypervibe/manifest.json')!.content).files).toEqual(paths);
+    expect(plan.warnings.join(' ')).toMatch(/existing Dependabot/);
+  });
+
+  it.each([false, true])('reconciles eligible settings for private=%s and verifies the reviewed changes', async privateRepo => {
+    const spec = newGitHubProject();
+    const github = GitHubAdapter.prototype;
+    const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], REPOSITORY);
+    vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, file) => files.find(f => f.path === file)?.content ?? null);
+    vi.spyOn(github, 'listLabels').mockResolvedValue([]);
+    const state = { default_branch: 'main', private: privateRepo, visibility: privateRepo ? 'private' as const : 'public' as const, delete_branch_on_merge: false, security_and_analysis: {
+      secret_scanning: { status: 'disabled' as 'disabled' | 'enabled' },
+      secret_scanning_push_protection: { status: 'disabled' as 'disabled' | 'enabled' },
+      dependabot_security_updates: { status: 'disabled' as 'disabled' | 'enabled' },
+    } };
+    vi.spyOn(github, 'getRepository').mockImplementation(async () => structuredClone(state));
+    let alerts = false;
+    vi.spyOn(github, 'getVulnerabilityAlertsEnabled').mockImplementation(async () => alerts);
+    vi.spyOn(github, 'enableVulnerabilityAlerts').mockImplementation(async () => { alerts = true; });
+    vi.spyOn(github, 'enableSecurityUpdates').mockImplementation(async () => { state.security_and_analysis.dependabot_security_updates.status = 'enabled'; });
+    vi.spyOn(github, 'getSecurityUpdatesEnabled').mockImplementation(async () => state.security_and_analysis.dependabot_security_updates.status === 'enabled');
+    vi.spyOn(github, 'enableMergedBranchCleanup').mockImplementation(async () => { state.delete_branch_on_merge = true; });
+    const scan = vi.spyOn(github, 'updateRepositorySecurity').mockImplementation(async () => {
+      state.security_and_analysis.secret_scanning.status = 'enabled';
+      state.security_and_analysis.secret_scanning_push_protection.status = 'enabled';
+    });
+    const setup = vi.spyOn(github, 'getCodeScanningDefaultSetup').mockResolvedValue({ state: 'not-configured' });
+    const existingAnalysis = vi.spyOn(github, 'hasCodeQLAnalysis').mockResolvedValue(false);
+    vi.spyOn(github, 'listWorkflows').mockResolvedValue({ total_count: 0, workflows: [] });
+    const plan = () => planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const first = await plan();
+    for (const op of ['githubSecuritySettings', 'githubBranchCleanup']) {
+      const action = first.actions.find(a => a.metadata?.operation === op)!;
+      expect(action).toMatchObject({ type: 'update', verified: true });
+      expect(await applyGitHubNativeSetting({ action })).toMatchObject({ success: true });
+    }
+    if (privateRepo) {
+      expect(scan).not.toHaveBeenCalled();
+      expect(setup).not.toHaveBeenCalled();
+      expect(first.actions.some(a => a.metadata?.operation === 'githubCodeScanning')).toBe(false);
+    } else {
+      expect(scan).toHaveBeenCalledWith('owner', 'example', { secretScanning: true, pushProtection: true });
+      const action = first.actions.find(a => a.metadata?.operation === 'githubCodeScanning')!;
+      expect(action).toMatchObject({ type: 'update', metadata: { whenAvailable: true } });
+      existingAnalysis.mockResolvedValue(true);
+      const configure = vi.spyOn(github, 'enableCodeScanningDefaultSetup');
+      expect(await applyGitHubNativeSetting({ action })).toMatchObject({ success: false, status: 'blocked' });
+      expect(configure).not.toHaveBeenCalled();
+    }
+    expect((await plan()).actions.every(action => action.type === 'noop')).toBe(true);
+  });
+
+  it('honors explicitly confirmed private secret scanning alongside automatic push protection', async () => {
+    const spec = newGitHubProject();
+    spec.github!.security.secretScanning = true;
+    const github = GitHubAdapter.prototype;
+    const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], REPOSITORY);
+    vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, name) => files.find(f => f.path === name)?.content ?? null);
+    let enabled = false;
+    vi.spyOn(github, 'getRepository').mockImplementation(async () => ({
+      default_branch: 'main', private: true, visibility: 'private', delete_branch_on_merge: true,
+      security_and_analysis: { secret_scanning: { status: enabled ? 'enabled' : 'disabled' },
+        secret_scanning_push_protection: { status: 'disabled' }, dependabot_security_updates: { status: 'enabled' } },
+    }));
+    vi.spyOn(github, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(github, 'getVulnerabilityAlertsEnabled').mockResolvedValue(true);
+    const update = vi.spyOn(github, 'updateRepositorySecurity').mockImplementation(async () => { enabled = true; });
+    const planned = await planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const action = planned.actions.find(a => a.metadata?.operation === 'githubSecuritySettings')!;
+    expect(action).toMatchObject({ type: 'update', billable: true, requiresConfirm: true, metadata: { secretScanning: true, pushProtection: false } });
+    expect(await applyGitHubNativeSetting({action})).toMatchObject({success: true});
+    expect(update).toHaveBeenCalledExactlyOnceWith('owner', 'example', {secretScanning: true, pushProtection: false});
+  });
+
+  it('runs private CodeQL only within an enabled product and confirms the configured state', async () => {
+    const spec = newGitHubProject();
+    const github = GitHubAdapter.prototype;
+    const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], REPOSITORY);
+    vi.spyOn(github, 'getFileContent').mockImplementation(async (_owner, _repo, name) => files.find(f => f.path === name)?.content ?? null);
+    vi.spyOn(github, 'getRepository').mockResolvedValue({ default_branch: 'main', private: true, visibility: 'private', delete_branch_on_merge: true,
+      security_and_analysis: { code_security: { status: 'enabled' }, dependabot_security_updates: { status: 'enabled' } } });
+    vi.spyOn(github, 'listLabels').mockResolvedValue([]);
+    vi.spyOn(github, 'getVulnerabilityAlertsEnabled').mockResolvedValue(true);
+    vi.spyOn(github, 'hasCodeQLAnalysis').mockResolvedValue(false);
+    vi.spyOn(github, 'listWorkflows').mockResolvedValue({ total_count: 0, workflows: [] });
+    let configured = false;
+    vi.spyOn(github, 'getCodeScanningDefaultSetup').mockImplementation(async () => ({state: configured ? 'configured' : 'not-configured'}));
+    vi.spyOn(github, 'enableCodeScanningDefaultSetup').mockImplementation(async () => { configured = true; });
+    const changeProduct = vi.spyOn(github, 'updateRepositorySecurity');
+    const plan = () => planGitHubInfrastructure({ project, spec, environmentName: 'production' });
+    const action = (await plan()).actions.find(action => action.metadata?.operation === 'githubCodeScanning')!;
+    expect(action).toMatchObject({ type: 'update', billable: true, requiresConfirm: true, metadata: { whenAvailable: true } });
+    expect(await applyGitHubNativeSetting({action})).toMatchObject({success: true});
+    expect(changeProduct).not.toHaveBeenCalled();
+    expect((await plan()).actions.every(action => action.type === 'noop')).toBe(true);
   });
 
   it('binds repository publication to the observed managed bytes and refuses a later change', async () => {
@@ -573,14 +689,25 @@ describe('GitHub infrastructure plan/apply', () => {
     expect(JSON.stringify(applied)).not.toContain('unavailable-secret-value');
   });
 
-  it.each([true, false])('starts a fresh managed publication after an exact closed legacy PR (merged=%s) and reuses it after lost acknowledgments', async merged => {
+  it.each([
+    {merged: true, multiple: false, retained: true},
+    {merged: false, multiple: false, retained: true},
+    {merged: true, multiple: true, retained: true},
+    {merged: true, multiple: true, retained: false},
+    {merged: false, multiple: true, retained: false},
+  ])('starts a fresh managed publication after closed legacy PRs and reuses it after lost acknowledgments ($merged, $multiple, $retained)', async ({merged, multiple, retained}) => {
     const branch = 'hypervibe/managed-ci-staging-e919a753';
     const base = 'b'.repeat(40), oldHead = 'c'.repeat(40), nextHead = 'd'.repeat(40);
-    const refs = new Map([['heads/main', base], ['heads/' + branch, oldHead]]);
+    const refs = new Map([['heads/main', base]]);
+    if (retained) refs.set('heads/' + branch, oldHead);
     const repos = {full_name: REPOSITORY};
     const old = infrastructurePull({number: 237, title: 'Renamed by reviewer', body: 'Superseded',
       state: 'closed', merged_at: merged ? '2026-10-30T10:00:00Z' : null, head: {ref: branch, sha: oldHead, repo: repos}, base: {ref: 'main', sha: base, repo: repos}});
-    const pulls: GitHubPullRequestSummary[] = [old];
+    const pulls: GitHubPullRequestSummary[] = multiple ? [
+      {...old, number: 152, merged_at: '2026-09-30T10:00:00Z', head: {...old.head, sha: '1'.repeat(40)}},
+      old,
+      {...old, number: 93, head: {...old.head, sha: '2'.repeat(40)}},
+    ] : [old];
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
     vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({default_branch: 'main'});
     vi.spyOn(GitHubAdapter.prototype, 'getRef').mockImplementation(async (_o, _r, ref) => refs.has(ref) ? {ref: 'refs/' + ref, object: {sha: refs.get(ref)!}} : null);
@@ -594,22 +721,108 @@ describe('GitHub infrastructure plan/apply', () => {
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue('old');
     const createCommit = vi.spyOn(GitHubAdapter.prototype, 'createPublicationCommit').mockResolvedValue(nextHead);
     const createPull = vi.spyOn(GitHubAdapter.prototype, 'createPullRequest').mockImplementation(async (_o, _r, input) => {
-      pulls.push(infrastructurePull({number: 238, title: input.title, html_url: 'https://github.com/owner/example/pull/238', state: 'open', merged_at: null,
+      const number = Math.max(...pulls.map(pull => pull.number)) + 1;
+      pulls.push(infrastructurePull({number, title: input.title, html_url: 'https://github.com/owner/example/pull/' + number, state: 'open', merged_at: null,
         head: {repo: repos, ref: input.head, sha: nextHead}, base: {repo: repos, ref: 'main', sha: base}}));
       throw new Error('Lost response');
     });
     const proposal = {repository: REPOSITORY, targetBranch: 'main', proposalBranch: branch, requireDefaultTarget: true, publicationAudit: new AuditRepository(),
       desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed content', hash: 'a'.repeat(64)}]};
-    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {pullRequestNumber: 238}});
-    pulls[1].title = 'Edited after publication'; pulls[1].body = null;
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {
+      branch: branch + '-after-237', previousPullRequestNumber: 237, pullRequestNumber: 238, head: nextHead,
+    }});
+    const created = pulls.at(-1)!;
+    created.title = 'Edited after publication'; created.body = null;
     expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {pullRequestNumber: 238}});
     expect(createPull).toHaveBeenCalledTimes(1);
     expect(createCommit).toHaveBeenCalledTimes(1);
     expect(update).not.toHaveBeenCalled();
-    expect(refs.get('heads/' + branch)).toBe(oldHead);
-    refs.set('heads/' + pulls[1].head.ref, 'e'.repeat(40));
+    expect(createCommit).toHaveBeenCalledWith('owner', 'example', base, expect.any(String), expect.any(Array));
+    expect(refs.get('heads/' + branch)).toBe(retained ? oldHead : undefined);
+    if (!retained) {
+      // An older publisher reused the deleted legacy branch while our successor PR was open.
+      pulls.push({...old, number: 242, head: {...old.head, sha: '4'.repeat(40)}});
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {
+        branch: created.head.ref, previousPullRequestNumber: 237, pullRequestNumber: 238,
+      }});
+      expect(createPull).toHaveBeenCalledTimes(1);
+    }
+    refs.set('heads/' + created.head.ref, 'e'.repeat(40));
     expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'blocked'});
     expect(createPull).toHaveBeenCalledTimes(1);
+    if (!retained) {
+      refs.set('heads/' + created.head.ref, nextHead);
+      created.state = 'closed';
+      const unfinished = 'heads/' + branch + '-after-238';
+      refs.set(unfinished, '5'.repeat(40));
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'blocked'});
+      expect(createPull).toHaveBeenCalledTimes(1);
+      refs.delete(unfinished);
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({status: 'pending', data: {
+        branch: branch + '-after-242', previousPullRequestNumber: 242, pullRequestNumber: 243,
+      }});
+      expect(createPull).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('keeps the v2 proposal when the first legacy PR closes between retries', async () => {
+    const {pulls, createPull, write} = mockManagedPublication(18);
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    const branch = 'hypervibe/managed-ci-legacy';
+    const proposal = {repository: REPOSITORY, targetBranch: 'main', proposalBranch: branch, requireDefaultTarget: true,
+      publicationAudit: new AuditRepository(), desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed', hash: 'a'.repeat(64)}]};
+    const original = {status: 'pending', data: {branch: branch + '-v2', pullRequestNumber: 18}};
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject(original);
+    const repository = {full_name: REPOSITORY};
+    pulls.push(infrastructurePull({number: 19, base: {ref: 'main', sha: 'a'.repeat(40), repo: repository},
+      head: {ref: branch, sha: 'c'.repeat(40), repo: repository}}));
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject(original);
+    expect(createPull).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  describe('ambiguous legacy publication history', () => {
+    const branch = 'hypervibe/managed-ci-legacy';
+    const repository = {full_name: REPOSITORY};
+    const base = 'a'.repeat(40);
+    const older = infrastructurePull({number: 12, head: {ref: branch, sha: '1'.repeat(40), repo: repository},
+      base: {ref: 'main', sha: base, repo: repository}});
+    const latest = {...older, number: 19, head: {...older.head, sha: '2'.repeat(40)}};
+
+    it.each([
+      {reason: 'an older PR is still open', history: [{...older, state: 'open' as const, merged_at: null}, latest]},
+      {reason: 'an older PR targets another branch', history: [{...older, base: {...older.base, ref: 'release'}}, latest]},
+      {reason: 'an older PR targets another repository', history: [{...older, base: {...older.base, repo: {full_name: 'other/example'}}}, latest]},
+      {reason: 'an older head belongs to another branch', history: [{...older, head: {...older.head, ref: 'unrelated'}}, latest]},
+      {reason: 'an older head belongs to another repository', history: [{...older, head: {...older.head, repo: {full_name: 'fork/example'}}}, latest]},
+      {reason: 'a PR number appears twice', history: [latest, latest]},
+      {reason: 'the list fills the GitHub response page', history: Array.from({length: 100}, (_, i) => ({...older, number: i + 1}))},
+      {reason: 'the legacy ref points to an older PR', history: [older, latest], ref: {ref: 'refs/heads/' + branch, object: {sha: older.head.sha}}},
+      {reason: 'the legacy ref has unpublished work', history: [older, latest], ref: {ref: 'refs/heads/' + branch, object: {sha: '3'.repeat(40)}}},
+      {reason: 'GitHub returned another ref', history: [older, latest], ref: {ref: 'refs/heads/unrelated', object: {sha: latest.head.sha}}},
+    ])('blocks before writing when $reason', async ({history, ref}) => {
+      vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
+      vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({default_branch: 'main'});
+      vi.spyOn(GitHubAdapter.prototype, 'getRef').mockImplementation(async (_owner, _repo, name) =>
+        name === 'heads/main' ? {ref: 'refs/heads/main', object: {sha: base}} : ref ?? null);
+      const list = vi.spyOn(GitHubAdapter.prototype, 'listPullRequests').mockResolvedValue(history);
+      vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+      const createCommit = vi.spyOn(GitHubAdapter.prototype, 'createPublicationCommit').mockResolvedValue('c'.repeat(40));
+      const createRef = vi.spyOn(GitHubAdapter.prototype, 'createRef').mockResolvedValue();
+      const createPull = vi.spyOn(GitHubAdapter.prototype, 'createPullRequest').mockRejectedValue(new Error('Unexpected PR'));
+      const updateRef = vi.spyOn(GitHubAdapter.prototype, 'updateRef').mockResolvedValue();
+
+      const proposal = await proposeGitHubInfrastructureFiles({repository: REPOSITORY, targetBranch: 'main',
+        proposalBranch: branch, requireDefaultTarget: true, publicationAudit: new AuditRepository(),
+        desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed content', hash: 'a'.repeat(64)}]});
+      expect(proposal.status).toBe('blocked');
+      expect(list.mock.calls).toEqual([['owner', 'example', {head: 'owner:' + branch, state: 'all'}]]);
+      expect(createCommit).not.toHaveBeenCalled();
+      expect(createRef).not.toHaveBeenCalled();
+      expect(createPull).not.toHaveBeenCalled();
+      expect(updateRef).not.toHaveBeenCalled();
+    });
   });
 
   it('creates a deterministic infrastructure branch and returns a pending PR receipt', async () => {

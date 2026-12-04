@@ -13,7 +13,7 @@ describe('getProjectScopeHints', () => {
       updatedAt: new Date(),
     });
 
-    expect(hints).toEqual(['github.com/acme/demo-app', 'acme/demo-app']);
+    expect(hints).toEqual(['github.com/acme/demo-app', 'acme/demo-app', 'demo']);
   });
 
   it('extracts host and owner/repo hints from ssh remotes', () => {
@@ -27,10 +27,10 @@ describe('getProjectScopeHints', () => {
       updatedAt: new Date(),
     });
 
-    expect(hints).toEqual(['github.com/acme/platform', 'acme/platform']);
+    expect(hints).toEqual(['github.com/acme/platform', 'acme/platform', 'demo']);
   });
 
-  it('returns empty hints when no remote is set', () => {
+  it('offers the project name alone when no remote is set, since AWS and Azure sign-ins are saved under it', () => {
     const hints = getProjectScopeHints({
       id: 'p1',
       name: 'demo',
@@ -40,6 +40,6 @@ describe('getProjectScopeHints', () => {
       updatedAt: new Date(),
     });
 
-    expect(hints).toEqual([]);
+    expect(hints).toEqual(['demo']);
   });
 });

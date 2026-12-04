@@ -1,3 +1,8 @@
+import { releaseWorkflowRecord } from '../../domain/spec/release-workflow-record.js';
+import { ciReleaseInFlight, ciRollbackCandidate } from '../engine-ci-rollback.js';
+import { renderEngineCiWorkflow } from '../engine-ci-workflow.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { serveReleaseArtifact } from './engine-ci-rollback.fixture.js';
 import { awsImageBuildspec } from '../../adapters/providers/aws/aws-buildspec.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -19,25 +24,27 @@ const webDigest = `sha256:${'b'.repeat(64)}`;
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(`${tmpdir()}/hv-ci-execution-`); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); rmSync(directory, { recursive: true, force: true }); process.exitCode = 0; });
-function fixture(options: { marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
+function fixture(options: { environmentName?: string; production?: boolean; marker?: boolean; path?: string; migrations?: unknown; serviceCommand?: string; startCommand?: string; dockerfile?: boolean; public?: boolean } = {}) {
+  const environmentName = options.environmentName ?? 'preview';
+  const { production } = { production: false, ...options };
   const rawSpec = { version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`, runtime: { kind: 'node', version: '22', installCommand: 'npm ci', buildCommand: 'npm run build' },
-    environments: { preview: { hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    environments: { [environmentName]: { production, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
       services: { web: { workloadKind: 'web', public: options.public ?? true, healthCheckPath: options.path ?? '/health', ...(options.serviceCommand ? { releaseCommand: options.serviceCommand } : {}), ...(options.startCommand ? { startCommand: options.startCommand } : {}) } }, ...(options.migrations ? { migrations: options.migrations } : {}) } } };
-  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName: 'preview', environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, 'preview'), region, prefix,
+  const binding = { version: 1, provider: 'aws', repository, branch: 'main', environmentName, production, environmentId: 'env1', appliedContractHash: environmentDeploymentContractHash(rawSpec, environmentName), region, prefix,
     services: { web: { serviceId: webArn, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`, sourceBucket: `${prefix}-build-${account}`, repositoryUrl: `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}` } };
-  const bindings = { version: 1, project: 'app', environments: { preview: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
+  const bindings = { version: 1, project: 'app', environments: { [environmentName]: { platformBindings: options.marker === false ? {} : { engineCi: binding } } } };
   mkdirSync(`${directory}/.hypervibe`); writeFileSync(`${directory}/.hypervibe/spec.json`, JSON.stringify(rawSpec)); writeFileSync(`${directory}/.hypervibe/bindings.json`, JSON.stringify(bindings));
   if (options.dockerfile !== false) writeFileSync(`${directory}/Dockerfile`, 'FROM node:22\nENTRYPOINT ["node", "a.js"]\nCMD ["serve"]\n'); writeFileSync(`${directory}/app.js`, 'console.log("fixture")');
   const git = (...args: string[]) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init'); git('config', 'user.email', 'test@example.invalid'); git('config', 'user.name', 'Synthetic Test'); git('remote', 'add', 'origin', `https://github.com/${repository}`); git('add', '.'); git('commit', '-m', 'fixture');
   const github: GitHubOidcContext = { repository, ref: 'refs/heads/main', sha: git('rev-parse', 'HEAD'), eventName: 'push', runId: '123', runAttempt: '1', requestUrl: 'https://pipelines.actions.githubusercontent.com/oidctoken?api-version=2.0', requestToken: 'github-private-request-token' };
-  return { rawSpec, bindings, binding, github, environmentName: 'preview', sourceDirectory: directory };
+  return { rawSpec, bindings, binding, github, environmentName, sourceDirectory: directory };
 }
 function assertion(github: GitHubOidcContext, audience: string, patch: Record<string, unknown> = {}) {
   return `header.${Buffer.from(JSON.stringify({ iss: 'https://token.actions.githubusercontent.com', aud: audience, sub: `repo:${repository}:ref:refs/heads/main`, repository, ref: github.ref, sha: github.sha, event_name: github.eventName, run_id: github.runId, run_attempt: github.runAttempt, exp: Math.floor(Date.now() / 1000) + 300, ...patch })).toString('base64url')}.signature`;
 }
-function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean; buildFailed?: boolean; alreadyRunning?: boolean; projectStatus?: 403 | 404; legacyBuildProject?: boolean; extraWebArn?: string; previousCommand?: string[]; rolledBack?: boolean; privateHealth?: boolean; oldLingers?: number; settlingAtStart?: number } = {}) {
+function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean; buildFailed?: boolean; alreadyRunning?: boolean; projectStatus?: 403 | 404; legacyBuildProject?: boolean; extraWebArn?: string; previousCommand?: string[]; rollbackState?: string; afterRolloutRead?: () => void; privateHealth?: boolean; oldLingers?: number; settlingAtStart?: number } = {}) {
   const calls: Array<{ method: string; host: string; path: string; target: string; body: any }> = []; const active = new Map<string, { image: string; command: string[] }>(); let built = false; let readsAfterUpdate = 0; let startReads = 0; const originalImage = options.alreadyRunning ? `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}@${digest}` : 'old';
   vi.stubGlobal('fetch', vi.fn(async (raw: string | URL) => {
     const url = new URL(String(raw));
@@ -62,7 +69,7 @@ function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean
       if (!built) { data = { __type: 'ImageNotFoundException', message: 'No image' }; statusCode = 400; }
       else data = { imageDetails: [{ imageDigest: body.imageIds[0].imageTag.endsWith('-hv-web1') ? webDigest : digest, imageTags: [body.imageIds[0].imageTag] }] };
     } else if (target.endsWith('StartBuild')) { built = true; data = { build: { id: `${prefix}-images:run`, buildStatus: options.buildFailed ? 'FAILED' : 'SUCCEEDED' } }; }
-    else if (target.endsWith('UpdateExpressGatewayService')) { active.set(body.serviceArn, { image: options.rolledBack ? originalImage : body.primaryContainer.image, command: body.primaryContainer.command ?? [] }); data = { service: { serviceArn: body.serviceArn } }; }
+    else if (target.endsWith('UpdateExpressGatewayService')) { active.set(body.serviceArn, { image: options.rollbackState ? originalImage : body.primaryContainer.image, command: body.primaryContainer.command ?? [] }); data = { service: { serviceArn: body.serviceArn } }; }
     else if (target.endsWith('DescribeExpressGatewayService')) {
       const now = active.get(observedWebArn); const updated = active.has(observedWebArn);
       const configuration = (image: string, command: string[]) => ({ primaryContainer: { image, command, containerPort: 8080, environment: [{ name: 'UNCHANGED', value: 'retained' }] }, ingressPaths: [{ accessType: 'PUBLIC', endpoint: 'app.example' }] });
@@ -72,11 +79,40 @@ function transport(github: GitHubOidcContext, options: { wrongIdentity?: boolean
         ...(updated && (options.oldLingers === undefined || readsAfterUpdate === 1) ? { currentDeployment: deploymentArn } : {}),
         activeConfigurations: [configuration(now?.image ?? originalImage, now?.command ?? options.previousCommand ?? []), ...(lingering || (!updated && (options.settlingAtStart ?? 0) > startReads++) ? [configuration('old', [])] : [])] } };
     }
-    else if (target.endsWith('DescribeServiceDeployments')) data = { serviceDeployments: [{ serviceDeploymentArn: deploymentArn, status: options.rolledBack ? 'ROLLBACK_SUCCESSFUL' : 'SUCCESSFUL', ...(options.rolledBack ? { statusReason: 'health checks failed' } : {}) }] };
+    else if (target.endsWith('DescribeServiceDeployments')) { options.afterRolloutRead?.(); data = { serviceDeployments: [{ serviceDeploymentArn: deploymentArn, status: options.rollbackState ?? 'SUCCESSFUL', ...(options.rollbackState ? { statusReason: 'health checks failed' } : {}) }] }; }
     return { response: { statusCode, headers: { 'content-type': typeof data === 'string' ? 'text/xml' : 'application/json' }, body: Readable.from([typeof data === 'string' ? data : JSON.stringify(data)]) } };
   });
   return calls;
 }
+it.each(['queued', 'moved during build', 'current', 'old workflow without token'] as const)('checks the live branch before production build and rollout: %s', async mode => {
+  const f = fixture({ environmentName: 'unmarked', production: undefined });
+  const calls = transport(f.github);
+  const cloudFetch = fetch;
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      expect(decodeURIComponent(String(url))).toBe('https://api.github.com/repos/' + repository + '/git/ref/heads/main');
+      const built = calls.some(call => call.target.endsWith('StartBuild'));
+      const sha = mode === 'queued' || mode === 'moved during build' && built ? 'b'.repeat(40) : f.github.sha;
+      return Response.json({ref: 'refs/heads/main', object: {type: 'commit', sha}});
+    }
+    return cloudFetch(url, init);
+  }));
+  const result = await runEngineCiReleaseFromProcess({GITHUB_ACTIONS: 'true', GITHUB_WORKSPACE: directory,
+    GITHUB_SHA: f.github.sha, GITHUB_REPOSITORY: repository, GITHUB_REF: f.github.ref,
+    GITHUB_EVENT_NAME: 'push', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1',
+    ACTIONS_ID_TOKEN_REQUEST_URL: f.github.requestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: f.github.requestToken,
+    GITHUB_TOKEN: mode === 'old workflow without token' ? undefined : 'test-actions-token', HYPERVIBE_CI_ENVIRONMENT: f.environmentName});
+  expect(calls.some(call => call.target.endsWith('StartBuild'))).toBe(mode === 'current' || mode === 'moved during build');
+  expect(calls.some(call => call.target.endsWith('UpdateExpressGatewayService'))).toBe(mode === 'current');
+  expect(result.status).toBe(mode === 'current' ? 'released' : mode === 'moved during build' ? 'failed' : 'blocked');
+  if (mode !== 'current') expect(result.message).toMatch(/branch/i);
+});
+it('keeps a push to a manually released storefront from starting a build', async () => {
+  const f = fixture({ environmentName: 'storefront', production: true });
+  const calls = transport(f.github);
+  expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'skipped' });
+  expect(calls).toEqual([]);
+});
 it('skips a missing applied marker with zero authentication and provider requests', async () => {
   const f = fixture({ marker: false }); const calls = transport(f.github);
   expect(await executeEngineCiRelease(f)).toMatchObject({ status: 'skipped' }); expect(calls).toEqual([]); expect(fetch).not.toHaveBeenCalled();
@@ -92,6 +128,11 @@ it.each([{ path: '//untrusted.example/' }, { serviceCommand: 'npm run migrate' }
 it('authenticates with the exact OIDC role, verifies native identity before build, then releases only the digest image', async () => {
   const f = fixture(); const calls = transport(f.github); const result = await executeEngineCiRelease(f);
   expect(result).toMatchObject({ status: 'released', revision: f.github.sha, results: [{ service: 'web', serviceId: webArn, status: 'released', imageUri: expect.stringContaining(`@${digest}`) }] });
+  serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings,
+    workflow: renderEngineCiWorkflow(f.binding), receipt: result });
+  expect(await ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha)).toMatchObject({
+    commit: f.github.sha, runStartedAt: '2026-07-10T10:00:00Z', workloads: [{ resource: webArn, image: result.results![0]!.imageUri }],
+  });
   const build = calls.findIndex((r) => r.target.endsWith('StartBuild')); expect(build).toBeGreaterThan(calls.findIndex((r) => r.target.endsWith('DescribeExpressGatewayService')));
   expect(calls[build]!.body.projectName).toBe(f.binding.aws.buildProjectArn);
   const roleRequest = new URLSearchParams(calls.find((r) => r.host.startsWith('sts.'))!.body);
@@ -105,6 +146,51 @@ it('authenticates with the exact OIDC role, verifies native identity before buil
   expect(update.body.primaryContainer).toMatchObject({ containerPort: 8080, environment: [{ name: 'UNCHANGED', value: 'retained' }] });
   expect(JSON.stringify(result)).not.toMatch(/private-cloud|github-private|signature|client_secret|WebIdentityToken/);
   expect(execFileSync('git', ['-C', directory, 'status', '--porcelain'], { encoding: 'utf8' })).toBe('');
+});
+it('resolves the receipt from the archived production runner workflow at its producing commit', async () => {
+  // Captured by running b1b9fbc1's producer with its workflow, spec and bindings committed in a synthetic repository.
+  const archived = new URL('./fixtures/production-workflows-v0.1.52/', import.meta.url);
+  const { receipt, spec, bindings } = JSON.parse(readFileSync(new URL('engine-run.json', archived), 'utf8'));
+  const workflow = readFileSync(new URL('engine.yml', archived), 'utf8');
+  const source = { sha: receipt.revision, repository: receipt.repository, environment: receipt.environment, spec, bindings, workflow, receipt };
+  serveReleaseArtifact(source);
+  const candidate = () => ciRollbackCandidate(projectSpecSchema.parse(spec), source.environment, source.sha);
+  expect(await candidate()).toMatchObject({ commit: source.sha, sourceRunId: '123', runStartedAt: '2026-07-10T10:00:00Z',
+    workloads: [{ resource: bindings.environments.production.platformBindings.engineCi.services.web.serviceId,
+      image: bindings.environments.production.platformBindings.engineCi.aws.repositoryUrl + '@' + digest }] });
+  source.workflow = workflow + '\n# unrecognized producer';
+  expect(await candidate()).toHaveProperty('blocked');
+});
+it('accepts a workflow from an older template recorded in the producing commit, and nothing else', async () => {
+  const f = fixture(); transport(f.github); const result = await executeEngineCiRelease(f);
+  // Stands in for a file written before the template changed: today's renderer no longer produces it.
+  const older = renderEngineCiWorkflow(f.binding).replace('timeout-minutes: 45', 'timeout-minutes: 30');
+  const source = { sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings, workflow: older, receipt: result };
+  serveReleaseArtifact(source);
+  const candidate = () => ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha);
+  const refusal = await candidate();
+  expect(refusal).toHaveProperty('blocked', expect.stringContaining('hypervibe-release-preview.yml'));
+  expect(refusal).toHaveProperty('blocked', expect.stringContaining(f.github.sha.slice(0, 7)));
+  expect(refusal).toHaveProperty('blocked', expect.stringContaining('Select another successful release'));
+  Object.assign(f.bindings.environments[f.environmentName]!.platformBindings, releaseWorkflowRecord({}, older));
+  expect(await candidate()).toMatchObject({ commit: f.github.sha, workloads: [{ resource: webArn, image: result.results![0]!.imageUri }] });
+  source.workflow = older + '\n# edited after Hypervibe wrote it';
+  expect(await candidate()).toHaveProperty('blocked');
+  // A recorded file never excuses the other checks: the spec at that commit must still point at this repository.
+  source.workflow = older;
+  source.spec = { ...f.rawSpec, gitRemoteUrl: 'https://github.com/example/other' };
+  expect(await candidate()).toEqual({ blocked: expect.stringContaining('could not verify the original release workflow') });
+});
+it('sees a push release that is still running, so a rollback from this computer\'s own record waits for it', async () => {
+  const f = fixture(); transport(f.github); const result = await executeEngineCiRelease(f);
+  const served = serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings, workflow: renderEngineCiWorkflow(f.binding), receipt: result });
+  const spec = projectSpecSchema.parse(f.rawSpec);
+  expect(await ciReleaseInFlight(spec, f.environmentName)).toBeUndefined();
+  vi.spyOn(served.adapter, 'listWorkflowRuns').mockResolvedValue({ total_count: 2, workflow_runs: [{ ...served.run, id: 124, status: 'in_progress', conclusion: null }, served.run] } as never);
+  expect(await ciReleaseInFlight(spec, f.environmentName)).toEqual({ blocked: expect.stringContaining('A release is running or queued') });
+  // The emergency path is not held by a failed read.
+  vi.spyOn(served.adapter, 'listWorkflowRuns').mockRejectedValue(new Error('GitHub is unavailable'));
+  expect(await ciReleaseInFlight(spec, f.environmentName)).toBeUndefined();
 });
 it('blocks mismatched native identity before source upload or build', async () => {
   const f = fixture(); const calls = transport(f.github, { wrongIdentity: true });
@@ -164,17 +250,18 @@ function replaceCommitted(f: ReturnType<typeof fixture>, rawSpec: any, binding: 
   const sha = execFileSync('git', ['-C', directory, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   return { ...f, rawSpec, bindings, binding, github: { ...f.github, sha } };
 }
-it.each(['ready', 'web-ready', 'web-private', 'worker-ready', 'registry-403', 'registry-404', 'registry-owner', 'registry-abac', 'registry-unknown-mode', 'task-404'])('requires exact Azure dedicated registry/task/workload IDs before a federated build: %s', async (condition) => {
+it.each(['ready', 'web-ready', 'web-private', 'web-moved', 'web-no-health-path', 'worker-ready', 'registry-403', 'registry-404', 'registry-owner', 'registry-abac', 'registry-unknown-mode', 'task-404'])('requires exact Azure dedicated registry/task/workload IDs before a federated build: %s', async (condition) => {
   const { azureCiRegistry } = await import('../../adapters/providers/azure/azure-ci-registry.js');
   const base = fixture(); const subscriptionId = '11111111-1111-4111-8111-111111111111'; const resourceGroup = 'hv-app';
   const registry = azureCiRegistry({ subscriptionId, resourceGroup, environmentId: 'env1' });
   const group = `/subscriptions/${subscriptionId}/resourceGroups/${resourceGroup}`;
-  const kind = condition === 'web-ready' || condition === 'web-private' ? 'web' : condition === 'worker-ready' ? 'worker' : 'cron';
+  const kind = condition.startsWith('web-') ? 'web' : condition === 'worker-ready' ? 'worker' : 'cron';
   const serviceId = `${group}/providers/Microsoft.App/${kind === 'cron' ? 'jobs' : 'containerApps'}/${prefix}-nightly`; const managedEnvironmentId = `${group}/providers/Microsoft.App/managedEnvironments/${prefix}-apps`;
   const binding = { ...base.binding, provider: 'azure', region: 'northeurope', aws: undefined,
     azure: { subscriptionId, resourceGroup, tenantId: subscriptionId, clientId: '22222222-2222-4222-8222-222222222222', registryId: registry.id, registryLoginServer: registry.loginServer, buildTaskId: `${registry.id}/tasks/${prefix}-images` },
     services: { nightly: { serviceId, workloadKind: kind, resourceType: kind === 'cron' ? 'container-job' : 'container-app', region: 'northeurope', managedEnvironmentId } } };
-  const rawSpec = { ...base.rawSpec, environments: { preview: { hosting: { provider: 'azure', region: 'northeurope' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { nightly: { workloadKind: kind, ...(kind === 'cron' ? { cronSchedule: '0 1 * * *' } : kind === 'web' ? { public: condition !== 'web-private', healthCheckPath: '/health' } : {}), startCommand: 'npm run nightly' } } } } };
+  const webSettings = { public: condition !== 'web-private', ...(condition !== 'web-no-health-path' ? { healthCheckPath: '/health' } : {}) };
+  const rawSpec = { ...base.rawSpec, environments: { preview: { production: false, hosting: { provider: 'azure', region: 'northeurope' }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' }, services: { nightly: { workloadKind: kind, ...(kind === 'cron' ? { cronSchedule: '0 1 * * *' } : kind === 'web' ? webSettings : {}), startCommand: 'npm run nightly' } } } } };
   const f = replaceCommitted(base, rawSpec, binding); const calls: Array<{ method: string; url: string; body: any }> = []; let image = 'old';
   vi.stubGlobal('fetch', vi.fn(async (raw: string | URL, init: RequestInit = {}) => {
     const url = String(raw); const method = init.method ?? 'GET'; const text = String(init.body ?? ''); const body = text.startsWith('{') ? JSON.parse(text) : text; calls.push({ method, url, body });
@@ -187,15 +274,22 @@ it.each(['ready', 'web-ready', 'web-private', 'worker-ready', 'registry-403', 'r
     if (url.includes('/scheduleRun?')) return Response.json({ name: 'run1', properties: { runId: 'run1' } });
     if (url.includes('/runs/run1?')) return Response.json({ id: `${registry.id}/runs/run1`, properties: { status: 'Succeeded', outputImages: [{ repository: 'app', tag: f.github.sha, digest }] } });
     if (url === 'https://app.example/health') return new Response('ok', { status: condition === 'web-private' ? 403 : 200 });
-    if (url.includes('/revisions/')) return Response.json({ id: `${serviceId}/revisions/current-2`, properties: { healthState: 'Healthy', provisioningState: 'Provisioned' } });
+    if (url === 'https://app.example/') return new Response('not found', { status: 404 });
+    if (url.includes('/revisions/')) return Response.json({ id: `${serviceId}/revisions/current-2`, properties: { active: true, healthState: 'Healthy', provisioningState: 'Provisioned', template: { containers: [{ name: 'app', image }] } } });
     if (url.includes(serviceId)) {
       if (method === 'PATCH') { image = body.properties.template.containers[0].image; return Response.json({ id: serviceId }, { status: 202 }); }
       const revision = image === 'old' ? 'current-1' : 'current-2';
-      return Response.json({ id: serviceId, location: 'northeurope', properties: { environmentId: managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { ingress: { fqdn: 'app.example' } }, template: { containers: [{ name: 'app', image, env: [{ name: 'UNCHANGED', secretRef: 'private-ref' }] }] } } });
+      const moved = condition === 'web-moved' && calls.some(call => call.url === 'https://app.example/health');
+      return Response.json({ id: serviceId, location: 'northeurope', properties: { environmentId: moved ? managedEnvironmentId + '-other' : managedEnvironmentId, provisioningState: 'Succeeded', latestRevisionName: revision, latestReadyRevisionName: revision, configuration: { activeRevisionsMode: 'Single', ingress: { fqdn: 'app.example' } }, template: { containers: [{ name: 'app', image, env: [{ name: 'UNCHANGED', secretRef: 'private-ref' }] }] } } });
     }
     throw new Error('Unexpected Azure operation');
   }));
   const result = await executeEngineCiRelease(f);
+  if (condition === 'web-moved' || condition === 'web-no-health-path') {
+    expect(result.status).toBe(condition === 'web-moved' ? 'unknown' : 'failed');
+    expect(calls.some(call => call.url.startsWith('https://app.example/'))).toBe(true);
+    return;
+  }
   if (!['ready', 'web-ready', 'worker-ready'].includes(condition)) {
     if (condition === 'web-private') expect(calls).toEqual([]);
     expect(result.status).toBe('blocked'); expect(calls.some((r) => r.url.includes('listBuildSourceUploadUrl') || r.url.includes('scheduleRun') || r.method === 'PATCH')).toBe(false);
@@ -203,6 +297,11 @@ it.each(['ready', 'web-ready', 'web-private', 'worker-ready', 'registry-403', 'r
     return;
   }
   expect(result).toMatchObject({ status: 'released', results: [{ service: 'nightly', serviceId, imageUri: `${registry.loginServer}/app@${digest}` }] });
+  serveReleaseArtifact({ sha: f.github.sha, repository, environment: f.environmentName, spec: f.rawSpec, bindings: f.bindings,
+    workflow: renderEngineCiWorkflow(f.binding), receipt: result });
+  expect(await ciRollbackCandidate(projectSpecSchema.parse(f.rawSpec), f.environmentName, f.github.sha)).toMatchObject({
+    commit: f.github.sha, runStartedAt: '2026-07-10T10:00:00Z', workloads: [{ resource: serviceId, image: result.results![0]!.imageUri }],
+  });
   const schedule = calls.find((r) => r.url.includes('/scheduleRun?'))!;
   expect(schedule.url).toContain(registry.id); expect(schedule.body).toMatchObject({ type: 'TaskRunRequest', taskId: binding.azure.buildTaskId });
   expect(calls.findIndex((r) => r.url.includes(serviceId))).toBeLessThan(calls.findIndex((r) => r.url.includes('/listBuildSourceUploadUrl?')));
@@ -231,11 +330,17 @@ it('releases a paused ECS worker at zero and waits for the acknowledged rollout'
   expect(calls.find((r) => r.target.endsWith('RegisterTaskDefinition'))?.body.containerDefinitions[0].environment).toEqual([{ name: 'UNCHANGED', value: 'retained' }]);
   expect(calls.filter((r) => r.target.endsWith('DescribeTaskDefinition')).every((r) => r.body.taskDefinition === old)).toBe(true);
 });
-it('reports a release AWS rolled back as failed, never as released', async () => {
+it.each([
+  ['ROLLBACK_REQUESTED', 'unknown'], ['ROLLBACK_IN_PROGRESS', 'unknown'], ['STOP_REQUESTED', 'unknown'],
+  ['ROLLBACK_FAILED', 'failed'], ['ROLLBACK_SUCCESSFUL', 'failed'], ['STOPPED', 'failed'],
+])('reports AWS deployment state %s without claiming the previous version is serving', async (state, outcome) => {
   const { releaseWebService } = await import('../../adapters/providers/aws/aws-release.client.js');
-  const f = fixture(); transport(f.github, { rolledBack: true });
-  const result = await releaseWebService({ region, accountId: account, prefix, credentials: { accessKeyId: 'AKIACI000000000000', secretAccessKey: 'private-cloud-secret', sessionToken: 'private-cloud-session' } }, 'web', webArn, `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}@${digest}`, '/health');
-  expect(result).toMatchObject({ status: 'failed', message: expect.stringContaining('AWS kept the previous one running') });
+  const stopAt = Date.now() + 3 * 60_000;
+  const f = fixture(); transport(f.github, { rollbackState: state, afterRolloutRead: () => vi.spyOn(Date, 'now').mockReturnValue(stopAt + 1) });
+  const result = await releaseWebService({ deadlineMs: stopAt, region, accountId: account, prefix, credentials: { accessKeyId: 'AKIAFIXTURE', secretAccessKey: 'synthetic', sessionToken: 'synthetic' } },
+    'web', webArn, `${account}.dkr.ecr.${region}.amazonaws.com/${prefix}@${digest}`, '/health', false, 0);
+  expect(result).toMatchObject({ status: outcome, message: expect.stringContaining(state) });
+  expect(result.message).not.toContain('kept the previous one running');
   expect(fetch).not.toHaveBeenCalled();
 });
 it.each(['node b.js', undefined])('reconciles a same-image AWS command change or removal (%s)', async startCommand => {

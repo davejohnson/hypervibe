@@ -1,3 +1,4 @@
+import { mayIncludeAllProjectServiceAccounts } from './gcp-iam-principals.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -6,6 +7,7 @@ import { GcpBootstrapClient } from './gcp-bootstrap.client.js';
 import { TransferEvidenceError, type TransferSlotEvidence } from './gcp-transfer-slot-evidence.js';
 import { transferSlot, type TransferSlotTarget } from './tofu/transfer-slot.js';
 import { isolationGrants, isolationRecoveryRequired, type TransferIsolationEvidence, type TransferIsolationScope } from './tofu/transfer-isolation.js';
+import { backupStorageRole, unpackBackupCondition } from './tofu/backup-archive-access.js';
 
 function reject(reason: string): never { throw new TransferEvidenceError(reason); }
 
@@ -62,11 +64,9 @@ function validatePolicyVersion(observed: z.infer<typeof policy>) {
 }
 
 function includesRuntimeOrPublic(member: string, scope: TransferIsolationScope): boolean {
-  if (member === 'serviceAccount:' + scope.runtimeEmail || member === 'allUsers' || member === 'allAuthenticatedUsers') return true;
-  if (member === 'principal://iam.googleapis.com/projects/-/serviceAccounts/' + scope.runtimeUniqueId) return true;
-  // A folder/organization service-account set could contain this project's identity.
-  const set = /^principalSet:\/\/cloudresourcemanager\.googleapis\.com\/(projects|folders|organizations)\/([^/]+)\/type\/ServiceAccount$/.exec(member);
-  return !!set && (set[1] !== 'projects' || [scope.projectNumber, scope.target.projectId].includes(set[2]!));
+  return member === 'serviceAccount:' + scope.runtimeEmail
+    || member === 'principal://iam.googleapis.com/projects/-/serviceAccounts/' + scope.runtimeUniqueId
+    || mayIncludeAllProjectServiceAccounts(member, scope.target.projectId, scope.projectNumber);
 }
 
 function touchesTransfer(permission: string): boolean {
@@ -122,9 +122,10 @@ async function inspectProjectBindings(bindings: Binding[], scope: TransferIsolat
       otherRoles.add(b.role);
       continue;
     }
-    const state = b.condition ? 'restricted' : 'broad';
+    const baseCondition = b.role === backupStorageRole ? unpackBackupCondition(b.condition).base : b.condition;
+    const state = baseCondition ? 'restricted' : 'broad';
     const previous = states[b.role];
-    if (relevant.length !== 1 || relevant[0] !== grant.member || previous === state || (b.condition && !isDeepStrictEqual(b.condition, grant.condition))) {
+    if (relevant.length !== 1 || relevant[0] !== grant.member || previous === state || (baseCondition && !isDeepStrictEqual(baseCondition, grant.condition))) {
       reject('The runtime has an additional or unrecognized project grant for the transfer secret or dump objects. Review the direct policy before changing it.');
     }
     if (previous) reject('Google still lists both the broad and restricted versions of the same app grant. ' + isolationRecoveryRequired);

@@ -2,12 +2,12 @@ import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cl
 import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ListTasksCommand, ECSClient, type Service, type Task } from '@aws-sdk/client-ecs';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type { ProviderRuntimeLogsRequest, ProviderRuntimeLogsResult } from '../../../domain/ports/provider-logs.port.js';
-import { stateResources, stateString, workloadBinding, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
+import { stateResources, stateString, workloadBinding, workloadOwnerTag, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
 import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 import type { AwsEngineCredentials } from './aws-engine.adapter.js';
 import { awsEngineAuthentication } from './tofu/aws-engine.backend.js';
 import { awsKey } from './tofu/aws-engine.config.js';
-import { taskDefinitionIdentity, matchesTaskDefinitionFamily } from './aws-task-identity.js';
+import { ecsWorkerRolloutStatus, taskDefinitionIdentity, matchesTaskDefinitionFamily } from './aws-task-identity.js';
 
 /** Parses an ECS service ARN into its cluster ARN. */
 const clusterOfService = (serviceArn: string): string | undefined => {
@@ -24,7 +24,7 @@ function serviceActivity(service: Service, failed: boolean): NonNullable<Workloa
     : desired === 0 && pending === 0 ? 'idle' : 'starting' };
 }
 
-export function projectAwsWorkloadBindings(state: unknown, services: Record<string, { workloadKind?: string }>, scope: { accountId: string; region: string }): Record<string, EngineWorkloadBinding> {
+export function projectAwsWorkloadBindings(state: unknown, services: Record<string, { workloadKind?: string }>, scope: { accountId: string; region: string; includeReleaseOwner?: true }): Record<string, EngineWorkloadBinding> {
   const resources = stateResources(state); const result: Record<string, EngineWorkloadBinding> = {};
   for (const [name, spec] of Object.entries(services)) {
     const key = awsKey(name); const kind = spec.workloadKind ?? 'web';
@@ -35,6 +35,8 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
     if (!serviceId) continue;
     if (!serviceId.startsWith(`arn:aws:ecs:${scope.region}:${scope.accountId}:`)) throw new Error('Engine workload identity is outside the reviewed account or region.');
     const binding: EngineWorkloadBinding = { serviceId, workloadKind: kind, resourceType: express ? 'ecs-express' : kind === 'cron' ? 'ecs-task' : 'ecs-service', region: scope.region };
+    const owner = scope.includeReleaseOwner && workloadOwnerTag(resource?.tags_all);
+    if (owner) binding.ownerEnvironmentId = owner;
     if (express) {
       const container = (Array.isArray(express.primary_container) ? express.primary_container[0] : undefined) as { aws_logs_configuration?: Array<{ log_group?: string; log_stream_prefix?: string }> } | undefined;
       const logs = container?.aws_logs_configuration?.[0];
@@ -48,6 +50,7 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
       binding.clusterArn = stateString(resources.get('aws_ecs_cluster.main')?.arn);
       const task = resources.get(`aws_ecs_task_definition.${key}`);
       binding.taskDefinitionArn = stateString(task?.arn);
+      if (scope.includeReleaseOwner && kind === 'cron') binding.scheduleArn = stateString(resources.get(`aws_scheduler_schedule.${key}`)?.arn);
       const containers = JSON.parse(String(task?.container_definitions ?? '[]')) as Array<{ name?: string; logConfiguration?: { options?: Record<string, string> } }>;
       const logs = containers.find((c) => c.name === 'app')?.logConfiguration?.options;
       binding.logGroup = logs?.['awslogs-group'];
@@ -139,17 +142,26 @@ export class AwsWorkloadDiagnostics {
             seen.add(nextToken);
           }
         }
-        const tasks: Task[] = []; const ids = [...arns];
+        const tasks: Task[] = []; const earlier: Task[] = []; const ids = [...arns];
         for (let offset = 0; offset < ids.length; offset += 100) {
           const chunk = ids.slice(offset, offset + 100);
           const described = await ecs.send(new DescribeTasksCommand({ cluster: b.clusterArn, tasks: chunk }));
           if (described.failures?.length || described.tasks?.length !== chunk.length || new Set(described.tasks.map((task) => task.taskArn)).size !== chunk.length || described.tasks.some((task) => !task.taskArn || !chunk.includes(task.taskArn) || task.clusterArn !== b.clusterArn)) throw new Error('AWS did not confirm every exact scheduled task identity.');
           tasks.push(...described.tasks.filter((task) => task.taskDefinitionArn === currentArn));
+          earlier.push(...described.tasks.filter((task) => task.taskDefinitionArn !== currentArn && taskDefinitionIdentity(task.taskDefinitionArn)?.familyArn === recorded.familyArn));
         }
         if (tasks.some((task) => !task.createdAt || !Number.isFinite(task.createdAt.getTime()))) throw new Error('AWS task history has no reliable ordering.');
         tasks.sort((a, b) => b.createdAt!.getTime() - a.createdAt!.getTime());
         const latest = tasks[0];
-        if (!latest) return { presence: 'present', status: 'unknown', reason: 'No retained execution for the current task definition was observed. ECS keeps stopped task history for a limited time.' };
+        if (!latest) {
+          // Every release registers a new revision, so a job reads as never run until its next scheduled run. Say what its last run did.
+          const previous = earlier.filter((task) => task.createdAt && Number.isFinite(task.createdAt.getTime())).sort((a, b) => b.createdAt!.getTime() - a.createdAt!.getTime())[0];
+          if (!previous) return { presence: 'present', status: 'unknown', reason: 'No retained execution for the current task definition was observed. ECS keeps stopped task history for a limited time.' };
+          const ended = previous.containers ?? [];
+          const outcome = previous.stopCode === 'TaskFailedToStart' || ended.some((c) => typeof c.exitCode === 'number' && c.exitCode !== 0) ? 'failed'
+            : previous.lastStatus === 'STOPPED' && ended.length > 0 && ended.every((c) => c.exitCode === 0) ? 'succeeded' : 'did not finish with a readable result';
+          return { presence: 'present', status: 'unknown', reason: `The current release has not run yet. The last retained run, made by an earlier release at ${previous.createdAt!.toISOString()}, ${outcome}.` };
+        }
         if (tasks[1]?.createdAt?.getTime() === latest.createdAt!.getTime()) return { presence: 'present', status: 'unknown', reason: 'Current task executions have an ambiguous latest timestamp.' };
         const containers = latest.containers ?? [];
         const failed = latest.stopCode === 'TaskFailedToStart' || containers.some((c) => typeof c.exitCode === 'number' && c.exitCode !== 0);
@@ -163,7 +175,8 @@ export class AwsWorkloadDiagnostics {
       const latest = primary[0]!;
       const current = taskDefinitionIdentity(service.taskDefinition);
       if (!current || current.familyArn !== recorded.familyArn || current.revision < recorded.revision || latest.taskDefinition !== service.taskDefinition) return { presence: 'present', status: 'unknown', reason: 'The current service and primary revision do not confirm the bound task family release.' };
-      return { presence: 'present', runtime: serviceActivity(service, latest.rolloutState === 'FAILED'), status: latest.rolloutState === 'FAILED' ? 'failed' : latest.rolloutState === 'COMPLETED' && service.status === 'ACTIVE' && service.pendingCount === 0 && typeof service.desiredCount === 'number' && service.runningCount === service.desiredCount ? 'ready' : 'unknown' };
+      const status = ecsWorkerRolloutStatus(service, latest);
+      return { presence: 'present', runtime: serviceActivity(service, status === 'failed'), status };
     } catch (error) {
       throw new Error(redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
     }

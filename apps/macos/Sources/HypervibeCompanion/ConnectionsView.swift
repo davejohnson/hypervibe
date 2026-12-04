@@ -8,6 +8,7 @@ struct ConnectionsView: View {
     let preselectedProvider: String?
 
     @State private var showingAdd = false
+    @State private var showingOtherConnections = false
     @State private var didResolveInitialRoute = false
     @State private var busyConnections: Set<String> = []
     @State private var pendingDelete: ConnectionSummary?
@@ -163,10 +164,30 @@ struct ConnectionsView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(catalog.connections, selection: .constant(nil as String?)) { connection in
-                        connectionRow(connection, catalog: catalog)
+                    // Credentials are shared across projects on this Mac; show
+                    // this project's first and keep the rest out of the way.
+                    let needs = model.connections[project.id] ?? []
+                    let used = catalog.connections.filter { saved in needs.contains { $0.mayUse(saved) } }
+                    let others = catalog.connections.filter { saved in !needs.contains { $0.mayUse(saved) } }
+                    List(selection: .constant(nil as String?)) {
+                        if !used.isEmpty {
+                            Section("Used by \(project.displayName)") {
+                                ForEach(used) { connectionRow($0, catalog: catalog) }
+                            }
+                        }
+                        if !others.isEmpty {
+                            Section(isExpanded: Binding(
+                                // Never open on an empty-looking window.
+                                get: { showingOtherConnections || used.isEmpty },
+                                set: { showingOtherConnections = $0 }
+                            )) {
+                                ForEach(others) { connectionRow($0, catalog: catalog) }
+                            } header: {
+                                Text("\(others.count) other saved \(others.count == 1 ? "connection" : "connections") on this Mac")
+                            }
+                        }
                     }
-                    .listStyle(.inset)
+                    .listStyle(.sidebar)
                 }
             }
         } else {

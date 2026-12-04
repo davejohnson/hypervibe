@@ -139,12 +139,39 @@ public struct DriftedResource: Codable, Equatable, Sendable {
     public let name: String
     public let actionType: String
     public let provider: String
+    // Optional so snapshots cached by older companion builds still decode.
+    /// Why Hypervibe wants this change, in its own words.
+    public let reason: String?
+    /// Names of the settings that differ. Their values are never kept.
+    public let fields: [String]?
 
-    public init(kind: String, name: String, actionType: String, provider: String) {
+    public init(
+        kind: String,
+        name: String,
+        actionType: String,
+        provider: String,
+        reason: String? = nil,
+        fields: [String]? = nil
+    ) {
         self.kind = kind
         self.name = name
         self.actionType = actionType
         self.provider = provider
+        self.reason = reason
+        self.fields = fields
+    }
+
+    /// "Update documents", in everyday words.
+    public var title: String {
+        let verb: String
+        switch actionType {
+        case "create": verb = "Add"
+        case "update": verb = "Update"
+        case "replace": verb = "Replace"
+        case "destroy": verb = "Remove"
+        default: verb = "Change"
+        }
+        return "\(verb) \(name)"
     }
 }
 
@@ -290,6 +317,9 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var id: String { name }
 
     public let name: String
+    /// Older caches and unmarked specs have no recorded live role.
+    public let production: Bool?
+    public let isPrimary: Bool
     public let specRevision: Int
     public let resources: [ResourceSummary]
     public let deployment: DeploymentConfiguration?
@@ -304,12 +334,16 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         name: String,
         specRevision: Int,
         resources: [ResourceSummary],
+        production: Bool? = nil,
+        isPrimary: Bool = false,
         deployment: DeploymentConfiguration? = nil,
         deploymentKnown: Bool = true,
         observation: ObservationSummary?,
         publicEndpointHealth: [PublicEndpointHealth]? = nil
     ) {
         self.name = name
+        self.production = production
+        self.isPrimary = isPrimary
         self.specRevision = specRevision
         self.resources = resources
         self.deployment = deployment
@@ -319,12 +353,14 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
+        case name, production, isPrimary, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decode(String.self, forKey: .name)
+        production = try container.decodeIfPresent(Bool.self, forKey: .production)
+        isPrimary = try container.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
         specRevision = try container.decode(Int.self, forKey: .specRevision)
         resources = try container.decode([ResourceSummary].self, forKey: .resources)
         deployment = try container.decodeIfPresent(DeploymentConfiguration.self, forKey: .deployment)
@@ -334,8 +370,14 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isProductionTarget: Bool {
-        name.localizedCaseInsensitiveContains("prod")
-            || deployment?.promoteFrom != nil
+        production == true
+    }
+
+    /// Every public address that was checked answered. Says nothing about
+    /// whether settings match, which needs cloud access.
+    public var isResponding: Bool {
+        guard let checks = publicEndpointHealth, !checks.isEmpty else { return false }
+        return checks.allSatisfy(\.ok)
     }
 }
 
@@ -377,16 +419,64 @@ public struct ConnectionSummary: Equatable, Identifiable, Sendable {
     }
 }
 
+/// One account this project needs access to, and whether this Mac has it.
+/// Hypervibe works this out from the project's own setup.
+public struct ConnectionNeed: Equatable, Identifiable, Sendable {
+    public enum Status: String, Equatable, Sendable {
+        case verified
+        /// A credential is saved but has not been confirmed to work.
+        case unverified
+        case missing
+    }
+
+    public var id: String { "\(provider)|\(scope ?? "")|\(purposes.joined(separator: ","))" }
+
+    public let provider: String
+    public let scope: String?
+    public let status: Status
+    /// What the project uses it for, such as "hosting" or "domain DNS".
+    public let purposes: [String]
+    public let environments: [String]
+
+    public init(
+        provider: String,
+        scope: String? = nil,
+        status: Status,
+        purposes: [String] = [],
+        environments: [String] = []
+    ) {
+        self.provider = provider
+        self.scope = scope
+        self.status = status
+        self.purposes = purposes
+        self.environments = environments
+    }
+
+    /// Whether a saved connection plausibly serves this need. Used only to
+    /// sort the saved list; Hypervibe decides what is actually used.
+    public func mayUse(_ connection: ConnectionSummary) -> Bool {
+        guard connection.provider.caseInsensitiveCompare(provider) == .orderedSame else { return false }
+        guard let scope = scope?.lowercased(), connection.scope != "global" else { return true }
+        let saved = connection.scope.lowercased()
+        // A domain's access is often saved under its parent zone.
+        return saved == scope || scope.hasSuffix("." + saved)
+    }
+}
+
 public struct CompanionRefresh: Equatable, Sendable {
     public let snapshot: ProjectSnapshot
-    public let connections: [ConnectionSummary]
+    public let connections: [ConnectionNeed]
+    /// Nil when the project has no GitHub repository or this copy of Hypervibe cannot report usage.
+    public let actionsUsage: ActionsUsage?
 
     public init(
         snapshot: ProjectSnapshot,
-        connections: [ConnectionSummary]
+        connections: [ConnectionNeed],
+        actionsUsage: ActionsUsage? = nil
     ) {
         self.snapshot = snapshot
         self.connections = connections
+        self.actionsUsage = actionsUsage
     }
 }
 
@@ -454,6 +544,8 @@ public struct ProjectSnapshot: Codable, Equatable, Sendable {
                     name: environment.name,
                     specRevision: environment.specRevision,
                     resources: environment.resources,
+                    production: environment.production,
+                    isPrimary: environment.isPrimary,
                     deployment: environment.deployment,
                     deploymentKnown: environment.deploymentKnown,
                     observation: ObservationSummary(

@@ -4,8 +4,8 @@ import {
 } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 
 export {
-  composeGcpProjectConfiguration, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getGcpRuntimeIsolation,
-  hasGcpProjectSetup, type GcpProjectSetupContribution, type GcpProjectSetupDependencies,
+  composeGcpProjectConfiguration, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
+  hasGcpProjectSetup, withGcpProjectDisplayName, type GcpProjectSetupContribution, type GcpProjectSetupDependencies,
   type GcpProjectSetupParams, type GcpProjectSetupResult,
 } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 

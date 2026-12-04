@@ -2,7 +2,7 @@ import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { DatabaseAccessAcquireResult } from './database-access.service.js';
 import { adapterFactory } from './adapter.factory.js';
-import { supportsEngineDatabaseAccess, type AwsDatabaseBinding, type AzureDatabaseBinding } from '../ports/engine-database-access.port.js';
+import { supportsEngineDatabaseAccess, type EngineDatabaseObservationOptions, type AwsDatabaseBinding, type AzureDatabaseBinding } from '../ports/engine-database-access.port.js';
 export type { AwsDatabaseBinding, AzureDatabaseBinding } from '../ports/engine-database-access.port.js';
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -41,13 +41,13 @@ const fail = (error: string, provider: string, connectionUnavailable = false): D
 
 
 /** Capability routing keeps native SDKs, credentials and engine state outside the domain. */
-export async function observeManagedEngineDatabase(project: Project, environment: Environment): Promise<Record<string, unknown>> {
+export async function observeManagedEngineDatabase(project: Project, environment: Environment, options?: EngineDatabaseObservationOptions): Promise<Record<string, unknown>> {
   const provider = object(environment.platformBindings.aws).kind === 'opentofu' || environment.platformBindings.provider === 'aws' ? 'aws' : 'azure';
   try {
     const resolved = await adapterFactory.getProviderAdapter(provider, project);
     if (!resolved.success || !resolved.adapter) return { provider, state: 'unknown', authentication: 'unchecked', reason: 'A verified cloud connection for this repository is required.' };
     if (!supportsEngineDatabaseAccess(resolved.adapter)) throw new Error('The provider has no managed database access capability.');
-    return await resolved.adapter.observeManagedDatabase(project, environment);
+    return await resolved.adapter.observeManagedDatabase(project, environment, options);
   } catch { return { state: 'unknown', authentication: 'unchecked', reason: 'The accepted database identity or its scoped provider observation could not be verified.' }; }
 }
 

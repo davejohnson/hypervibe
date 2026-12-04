@@ -1,6 +1,7 @@
 import { isDatabasePasswordAction, DATABASE_PASSWORD_OPERATIONS } from './database-password-plan.contract.js';
 import { isServiceInstanceAction } from '../services/service-instance.service.js';
 import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
+import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
 import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
@@ -47,7 +48,7 @@ import {
   isStripeWebhookAction,
 } from '../services/stripe-env.service.js';
 import { isHostingEnvRemovalAction } from '../services/hosting-env.service.js';
-import { isProviderNativeDeploySourceAction } from '../services/provider-native-deploy-source.service.js';
+import { PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { CACHE_OPERATIONS, isCacheAction } from '../services/cache-plan.service.js';
 import {
   GITHUB_ACTIONS_ROLLBACK_OPERATION,
@@ -74,6 +75,7 @@ import {
 
 export type PlanMutationCapability =
   | 'database.bootstrap'
+  | 'database.source-version'
   | 'database.fresh-initialization'
   | 'credential.lifecycle.update'
   | 'database.credential-aliases.repair'
@@ -103,6 +105,7 @@ export type PlanMutationCapability =
   | 'stripe.webhook.mutate'
   | 'hosting.env.remove'
   | 'hosting.deploy-source.disconnect'
+  | 'hosting.auto-deploy.set'
   | 'cache.provision'
   | 'cache.env.remove'
   | 'cache.destroy'
@@ -279,7 +282,10 @@ function managedSecretAuthorityMetadataIsValid(action: PlanAction): boolean {
   // those persisted plans while requiring the complete generated contract for
   // Hypervibe-owned values.
   if (ownership === undefined || ownership === 'delegated') {
-    return true;
+    // Accepting a live value authorizes recording one exact fingerprint and nothing else.
+    return action.metadata?.acceptLive === undefined
+      || (metadataBoolean(action, 'acceptLive') === true && metadataSha256(action, 'expectedValueHash') !== undefined
+        && metadataBoolean(action, 'inputProvided') === false);
   }
   if (ownership !== 'hypervibe' || principal !== 'hypervibe') {
     return false;
@@ -425,6 +431,7 @@ export function resolvePlanActionAuthority(
 ): PlanActionAuthority | null {
   if (action.type === 'noop') return null;
   if (isRepositoryVariableAction(action)) return authority(action, 'ci.repository-variable.sync');
+  if (migrationVersionActionSchema.safeParse(action).success) return authority(action, 'database.source-version');
   if (isDatabaseBootstrapAction(action)) return authority(action, 'database.bootstrap');
   if (DATABASE_PASSWORD_OPERATIONS.includes(action.metadata?.operation as typeof DATABASE_PASSWORD_OPERATIONS[number])) return isDatabasePasswordAction(action) ? authority(action, 'credential.lifecycle.update') : null;
   if (action.metadata?.operation === CREDENTIAL_OPERATION) return isCredentialAction(action) ? authority(action, 'credential.lifecycle.update') : null;
@@ -829,12 +836,15 @@ export function resolvePlanActionAuthority(
     return authority(action, 'hosting.env.remove');
   }
   if (
-    isProviderNativeDeploySourceAction(action)
+    action.metadata?.operation === PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION
     && exactResource(action, 'service')
     && action.type === 'update'
     && metadataString(action, 'serviceId')
   ) {
     return authority(action, 'hosting.deploy-source.disconnect');
+  }
+  if (reviewedNativeAutoDeploy(action) && providerRegistry.getMetadata(action.resource.provider)?.orchestration?.nativeBranchDeploy?.environmentAutoDeploy) {
+    return authority(action, 'hosting.auto-deploy.set');
   }
   if (
     isCacheAction(action)

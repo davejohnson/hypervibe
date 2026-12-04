@@ -189,13 +189,29 @@ function hasConnectionSetup(data: Record<string, unknown>): boolean {
 
 const CONNECTION_SETUP_AGENT_MESSAGE = 'Stop before any dependent operation. Show the user the exact clickable setup links and required permissions from connectionSetup, recommend its recommendedSetupUrl, and offer to open that page in their browser. Preserve the complete query string, including the name and description; Hypervibe has prepared the supported known fields. Never replace a pre-filled form link with a dashboard URL or a click-by-click navigation checklist, and do not invent or rewrite query parameters. Explain only the remaining manual fields, review, or consent from the guidance; never put secrets in URLs. Then explain where to save the credential and show the complete credentialExample with /absolute/path replaced by the real local path. Never summarize this as a vague "Hypervibe credential flow" or ask the user to paste a token into chat.';
 
+const SIGN_IN_SETUP_AGENT_MESSAGE = 'Stop before any dependent operation. This connection is a browser sign-in: there is no page to prepare and nothing for the user to create, save or paste. Run the credentialExample command from connectionSetup yourself now. It opens the sign-in and returns what to show the user (for GitHub, a short code and link); after they approve, run the same command again to finish, then retry the blocked step. If connectionSetup also lists a key to create (roles), handle it after the sign-in using its link and command. Never ask the user to paste a token into chat, and do not bypass Hypervibe with provider tools.';
+
+/** A sign-in has a command to run and no recommended page; a form has a page to open and a credential to save. */
+function isSignInSetup(setup: Record<string, unknown>): boolean {
+  return typeof setup.credentialExample === 'string' && setup.credentialExample.includes('action="connect"')
+    && typeof setup.recommendedSetupUrl !== 'string';
+}
+
+function connectionSetupAgentMessage(data: Record<string, unknown>): string {
+  const setups = (Array.isArray(data.connectionSetup) ? data.connectionSetup : [data.connectionSetup]).filter(isRecord);
+  const signIns = setups.filter(isSignInSetup);
+  if (setups.length > 0 && signIns.length === setups.length) return SIGN_IN_SETUP_AGENT_MESSAGE;
+  if (signIns.length === 0) return CONNECTION_SETUP_AGENT_MESSAGE;
+  return `${CONNECTION_SETUP_AGENT_MESSAGE} Where a connectionSetup entry's credentialExample is a sign-in (action="connect") with no recommendedSetupUrl, there is nothing to open or save for it: run that command yourself and show the user what it returns.`;
+}
+
 function successAgentInstruction(data: unknown): CommandEnvelope['agentInstruction'] | undefined {
   if (!isRecord(data)) return undefined;
   if (isNonEmptyArrayField(data, 'blocked') || isNonEmptyArrayField(data, 'actionScopedBlocked')) {
     if (hasConnectionSetup(data)) {
       return {
         action: 'ask_user',
-        message: CONNECTION_SETUP_AGENT_MESSAGE,
+        message: connectionSetupAgentMessage(data),
       };
     }
     return {
@@ -216,7 +232,7 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   if (isRecord(details) && hasConnectionSetup(details)) {
     return {
       action: 'ask_user',
-      message: CONNECTION_SETUP_AGENT_MESSAGE,
+      message: connectionSetupAgentMessage(details),
     };
   }
   if (code === 'CONFIRM_REQUIRED') {
@@ -951,6 +967,8 @@ export function wrapCommandHandler<Args>(
 ): (args: Args) => Promise<CommandEnvelope> {
   return async (args: Args) => {
     try {
+      // GitHub sign-in access lasts hours; renew it before work that reads it. Never blocks or fails a command.
+      await import('./github-sign-in.js').then(signIn => signIn.renewGitHubSignInIfDue()).catch(() => undefined);
       return await fn(args);
     } catch (error) {
       return commandErrorFromUnknown(error);

@@ -32,6 +32,22 @@ and `hv_ci_status` to monitor the result. Verify service health after a successf
 release. Do not dispatch or inspect managed CI through a code-host connector,
 provider CLI, browser, or direct API to work around a Hypervibe blocker.
 
+Production can release independently when the project also has staging. Set
+`deploy.promoteFrom` when the owner requests promotion of a verified release.
+If an installed workflow already requires staging, explain the effect of
+removing that requirement in the workflow pull request.
+
+For an existing Railway app linked to a GitHub branch, keep `strategy="branch"`
+and `trigger="native"` to retain the source for manual releases. To turn off
+automatic releases before a policy change lands, run `hv_plan` with
+`scope="pause-autodeploy"` from the published production branch, review its
+service targets and apply that plan. Check the switches in
+`hv_status.deploySource.autoDeployByService`. Each service should read
+`false` before merging the policy change. An unknown value needs a fresh
+provider check. Set `deploy.autoDeploy=false` in the environment's published
+spec to keep this policy. A later explicit `hv_deploy` releases the reviewed
+branch commit for that environment.
+
 ### Change a setting without releasing new code
 
 Save the value first, then apply it. Non-secret values go in the environment's
@@ -50,19 +66,75 @@ Save the value first, then apply it. Non-secret values go in the environment's
   Do not dispatch an older `commit_sha` through `hv_ci_trigger` for this: a
   forward deploy is blocked whenever the spec changed after that commit.
 
-`hv_rollback` is not a restart. It only restores an earlier release and refuses
-the one already running. Do not push a commit, re-run a provider deployment or use
+The existing Railway rollback workflow refuses the release already running. Do not push a commit, re-run a provider deployment or use
 a provider console to force a restart. If the deploy workflow needs a sync first,
 the tools say so: complete that reviewed `hv_plan`/`hv_apply` before dispatching.
+
+### Roll back application code
+
+On Google Cloud, AWS and Azure, pass the full Git commit SHA to
+`hv_rollback project=<project> env=<env> action=preview toSha=<sha>`.
+Hypervibe looks for a successful complete deployment in this environment. It
+first checks local deploy receipts, then the configured GitHub release workflow
+and its original image artifact. Show the target services, image digests and
+source run to the owner. Execute the same SHA with `action=execute` and
+`confirm=true` for a protected environment.
+
+This operation switches the app images and keeps the current database, files
+and runtime settings. Check whether the older code can use the current schema.
+Hypervibe skips the release-command job. Any migration embedded in application
+startup still runs when the app starts. If one workload fails, inspect the
+returned results and `hv_status` to see which workloads switched. Check a
+representative record through the restored app before reporting data recovery.
+
+For a manual AWS deployment with one public stateless web service, an owner can
+declare `deploy.statelessRollback: true` and a public readiness route. When the
+owner asks to roll back, use `hv_runs` for that project and environment. Inspect
+the earlier successful apply with `action: "get"`, then preview its run ID with
+`hv_rollback action="preview" toRunId=…`. Describe the release and time in the
+approval. If several releases match, ask which one the owner meant. Execution
+checks the exact service, image,
+startup settings and the same public readiness endpoint. Stateful apps, historic
+runs without this evidence and changed runtime contracts remain blocked. The
+path has offline coverage; a live AWS restore is still outstanding.
 
 Ordinary deployment does not require backup setup, an archive bucket or fresh
 recovery evidence. Read backup coverage through `hv_status` or an explicit backup
 plan; ordinary plans do not run recurring-backup health checks or read recovery
 archives. Keep backup gaps visible without presenting them as release
-prerequisites. Requested backup work uses `hv_plan scope="backups"` and its exact
-confirmations; preserving native snapshots and accepted backup programs does not
-authorize new resources. Explicit destructive-operation checkpoints retain their
-separate prerequisite and confirmation rules.
+prerequisites. To request the cloud's built-in PostgreSQL backups, set
+`database.automatedBackups: true` and review the infrastructure plan.
+Independent daily backup programs use `hv_plan scope="backups"` and their own
+confirmations. Explicit destructive-operation checkpoints retain their separate
+prerequisite and confirmation rules.
+
+### Recover a file from a daily bucket backup
+
+Use `hv_backup_file` on Google Cloud, AWS or Azure. Choose the environment and
+its application bucket name from the spec (`storageName`). List the available
+UTC dates, then list the files for one date. If the response has a `nextOffset`,
+pass it as `offset` to see the next page. To download, supply the exact
+`objectKey` and an absolute `outputFile` path on the computer running Hypervibe.
+
+After backup setup, commit the updated `.hypervibe/bindings.json` so teammates
+can recover files from their own checkout using the project’s cloud connection.
+For a backup created by an older version, use the original installation to
+review and apply its existing backup setup, then commit the updated bindings.
+
+These commands recover one invoice from the production uploads bucket.
+
+```sh
+hypervibe backup file --env production --storage-name uploads
+hypervibe backup file --env production --storage-name uploads --date 2026-11-01
+hypervibe backup file --env production --storage-name uploads --date 2026-11-01 \
+  --action download --object-key 'invoices/42.pdf' --output-file /tmp/recovered-invoice.pdf
+```
+
+The containing directory must exist. Hypervibe creates a new private file
+after its length and SHA-256 match the retained copy. It preserves existing
+files and reports the saved path. Cloud storage reads and outbound transfer
+can incur the provider's usual charges. Access requires the original
+environment and archive records and a working connection to that cloud.
 
 Ordinary repository changes preserve existing backup programs and never publish
 a new one. Plan backup publication for the environment whose backups are
@@ -135,6 +207,14 @@ deployment, or provider tool to restart the app around that boundary. A paused
 environment cannot switch hosting providers; prepare a separate target through
 its own Hypervibe plan and apply instead.
 
+When Railway already serves the hostname but Hypervibe has no binding, inspect
+the exact Railway web attachment and Cloudflare traffic record. Set the
+hostname, zone, proxy setting and observed record ID and value in the source
+spec. Use a source plan with `scope="domain-adoption"` to review the attachment
+and DNS import. Apply each reviewed stage until that scope verifies the route.
+For a target protected by staging promotion, configure the original public URL
+before promoting so the release uses the intended links and redirects.
+
 After the user's manual copy, verify the target app against its intended data
 and storage before moving visitors. If the user wants the existing public URL
 to reach a prepared `next` environment's public `web` service, set this on the
@@ -163,6 +243,42 @@ After an uncertain routing result, preserve the requested page/target and saved
 transition state. Follow Hypervibe's recovery result before selecting another
 target or page; do not clear bindings or retry through Cloudflare directly.
 
+To retire Railway after forwarding has been verified, set `edgeDomain` on
+the Google Cloud target with `hostname`, `service` and `fromEnvironment`.
+Use the target's `hv_plan scope="domain-handoff"` and review each saved step.
+Hypervibe updates the existing proxied CNAME, verifies the Worker through the
+public hostname, releases the Railway attachment, and records the target as
+owner. Verify that the target serves the hostname before retiring the source.
+
+If the target needs repair before you request the Railway release, remove
+only its `edgeDomain` with `hv_spec`. Keep the source paused and forwarding.
+If a handoff apply already started, run the same target handoff plan. Review
+and apply each step. Hypervibe verifies the original Railway attachment and
+Worker and, if needed, restores the same proxied CNAME to Railway before
+cancelling the transfer. The Worker continues forwarding to the Google target
+throughout. Plan the target repair normally after cancellation.
+
+Once Railway release has been requested, keep the target's original
+`edgeDomain` and review the handoff plan again. After Railway confirms the
+attachment is gone, Hypervibe can verify the same native Google service,
+Worker and DNS, remove the obsolete Railway verification records and finish
+transferring ownership even if the app is unhealthy. Use `hv_status` to check
+the app and the ordinary target infrastructure plan for repairs. Verify a
+healthy public response before retiring the source. An unknown attachment or
+changed service identity keeps the transfer pending.
+
+After the move, `hv_status` names the Cloudflare Worker that forwards the
+hostname to the target. It is in use even though its name starts with
+`hv-maintenance-`; never delete it in Cloudflare. To stop forwarding, for
+example before tearing the target down, remove the target's `edgeDomain` with
+`hv_spec` and review `hv_plan scope="domain-handoff"` on the target. Apply the
+step and run the same plan again: the first step removes the DNS record
+Hypervibe manages (the address stops working until the user points it
+elsewhere), the second removes the Worker and route. Tell the user this before
+they confirm. Other plans and teardown stay blocked until both are applied. If
+a step stops because Cloudflare cannot be read or the route changed, nothing
+was removed; fix access and plan again. This path is tested with fakes only.
+
 To show the maintenance page again, change `page` to `"active"` while keeping
 application maintenance enabled and the target declared, then plan and apply.
 This restores the 503 response on the same route without restarting the source
@@ -177,7 +293,26 @@ any writes made since the switch before proposing a return to the source, and
 never call traffic restoration a data rollback. Verify provider and application
 results for this move; offline tests are not proof of live compatibility.
 
+## Observe an existing environment on a schedule
+
+When the user requests ongoing cloud runtime observation, set
+`runtimeObservation: { "branch": "<default branch>" }` on the selected
+Cloud Run, AWS ECS or Azure Container Apps environment through `hv_spec`.
+Use `hv_launch stopAfter="infrastructure"` to review access, plan and apply
+the observer and native monitoring resources. Plan again after a Google Cloud infrastructure change to review monitoring for its applied targets. An enrolled environment can keep its native storage, database, cache or queue monitoring after the final workload is retired. Show the plan’s coverage gaps and the cloud resource each alert measures. For environments with workloads, GitHub runs a separate
+observer every five minutes by default. Set `intervalMinutes` to 10, 15 or 30 for a lower polling frequency. Explain the runner usage, retained artifacts
+and potential cloud monitoring charges when reviewing costs.
+Commit the resulting spec, applied bindings and generated
+`.github/workflows/hypervibe-observe-<environment>.yml` to the default
+branch. Verify a subsequent scheduled report’s log and job coverage.
+Provider read failures or delayed runs can leave a monitoring gap.
+To retire it, remove the option, apply the reviewed removal and commit the
+binding and workflow changes. Use a released runner that includes the
+observer command before enrolling an application.
+
 ## Diagnose, inspect, and adopt
+
+Before retiring a Railway source after a Google Cloud move, use `hv_migrate retirementStatus=true` with the project, source and target names. Report remaining source dependencies and checks the owner needs to resolve.
 
 Use `hv_status`, `hv_health`, `hv_logs`, `hv_ci_status`, or the appropriate current
 read-only capability for the user's question. Preserve known public URLs and
@@ -194,6 +329,8 @@ Use `hv_import` only when the user explicitly wants to adopt existing provider
 infrastructure. Present the exact observed resources and mappings, then use its
 required confirmation. Do not use import as a repair shortcut that replaces
 accepted desired state, or as a way to perform read-only discovery.
+
+When the app supplies a support reference, use `hv_logs source="request"` with its exact project, environment and reference. Use `verifyReceipt=true` to check a linked SendGrid message. Report the last observed step, app-reported delivery and provider-confirmed delivery separately. The [request marker format](https://github.com/davejohnson/hypervibe/blob/main/docs/engine-diagnostics.md#trace-a-customer-request) explains how to carry the reference through queued work and link a receipt.
 
 Keep diagnostics value-free. Configuration-key presence does not prove active
 usage, credential validity, monitoring access, or runtime health. A successful

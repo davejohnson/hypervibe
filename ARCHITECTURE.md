@@ -27,6 +27,51 @@ rollback, recovery, observability, secrets and third-party integrations belong i
 that same experience. Ask for access and meaningful decisions, not a DevOps setup
 checklist. Follow the [product rules](docs/development/product.md).
 
+### How Hypervibe chooses an environment
+
+An environment name is an identifier. Renaming an otherwise identical proposal
+must have no effect on capacity, availability, release checks, sharing or routing.
+Cloud resource identifiers can include the label. Applied resources keep their
+bound native identities. Changing a label in Git does not move infrastructure.
+
+1. **Choose from intent.** For “put this site online,” inspect the app and existing
+   routes, then propose a single live environment on the requested cloud. For
+   “give me a copy to test,” propose a separate environment. Do not create a
+   staging environment merely because a live one exists.
+2. **Record the decision in Git.** `primaryEnvironment` identifies the normal
+   target for operating the site. The environment's `production` flag describes
+   its release policy. Its domain and DNS declarations identify the hostname
+   that should serve the app. A hostname selects a public service within that
+   environment. Additional names inherit the primary service or select another
+   one, such as an API. A preview can have its own hostname. A change
+   to the primary selection alone never transfers a hostname or copies data.
+3. **Choose resources once.** Honor stated cost, latency and isolation needs.
+   Give a new live database its own server by default. A test environment on AWS
+   or Azure can use its own database and credentials on a shared server.
+   Write the chosen capacity and placement into the spec. Use the existing
+   project settings for logging and backups, and the deploy settings for branch,
+   automatic releases and promotion. Explicit choices win. Changing a role
+   does not silently rewrite an existing resource configuration.
+4. **Run the recorded configuration.** The same target selector serves preview,
+   launch, apply and rollback. An explicit target takes precedence. A project
+   with multiple plausible live targets needs the agent to identify the intended
+   one from the request before taking action. Provider adapters implement
+   the selected resources. Teardown uses the recorded owners and checks for
+   remaining tenants, including those still bound after a spec edit.
+5. **Verify the result.** Report the reachable app URL. When a custom hostname
+   was requested, distinguish an issued provider URL from confirmed HTTPS on the
+   requested hostname. Review any paid allocation or DNS change before applying.
+   The hosting engine supplies the native route and certificate requirements.
+   The shared DNS engine owns the approved record changes. Launch reports the
+   provider address while custom HTTPS is pending. Cloud Run, AWS and Azure use
+   this workflow. AWS and Azure custom hostnames have offline coverage. Their
+   live issuance, traffic switch and teardown still need a disposable run.
+
+The acceptance cases are a fresh live site, adding a preview, two arbitrary
+labels with identical settings, an explicit resource override, an existing
+checkout on a second machine, and removing either environment while its sibling
+continues serving. Test release and rollback against the same Git selection.
+
 The central loop remains:
 
 1. `hv_spec` records the intended app and infrastructure.
@@ -122,6 +167,12 @@ Keep desired intent, execution state, credentials and evidence distinct:
   versions. The exact configuration used for a plan is frozen with that plan.
 - OpenTofu state records the engine's cloud resource identities and dependencies.
   It may contain secrets; never commit it or expose raw state through MCP/CLI.
+- New GitHub-linked managed-cloud projects keep environment state in their own cloud. Ordinary
+  planning reviews the private, versioned store and project encryption key before
+  creation. GCS, S3 and Azure Blob apply their native locks. Git records the
+  repository, cloud scope, resource location and established state lineages.
+  Existing local-state projects can transfer selected partitions through a
+  reviewed plan. Each operator connects with their own cloud access.
 - Non-secret bindings connect logical app resources to exact engine/provider
   identities and scope. They are references, not a competing lifecycle state store.
 - Hypervibe local storage retains encrypted credentials and sensitive operation
@@ -209,6 +260,22 @@ Keep source credentials separate from deployed app secrets. Scope every consumer
 to its project, environment, service and purpose. Missing credentials are not
 permission to widen access or silently create a new identity. See the
 [connection rules](docs/development/connections.md).
+
+One exception is accepted (owner's decision, 2026-11-26). While a migration copy
+job runs in a Google Cloud project, the access it needs to the source is held in
+a temporary secret in that project: a signed link to a database export, a source
+database URL, or a source bucket's access keys. The target app's own identity can
+read every secret of its project, so it could read these for as long as the job
+runs. That is accepted because one owner holds both sides of a migration.
+Hypervibe creates the secret directly, marks it as belonging to that one job,
+records it before writing it, mounts it by reference at one pinned version, and
+deletes it with the job or on the next run; Secret Manager also expires it by
+itself. A database export file is deleted from the project's bucket when its
+restore job ends. Its value still never reaches a plan, result, log, error, OpenTofu state
+or job definition. The isolated route, a copy account of its own and a container
+the app is denied
+([#747](https://github.com/davejohnson/hypervibe/issues/747)), is not used by
+this path.
 
 ## Runtime Secrets
 

@@ -4,10 +4,13 @@ import '../../../application/providers.js';
 import * as githubCredentialActivation from '../../../adapters/providers/github/github-credential-activation.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'crypto';
+import { gunzipSync } from 'node:zlib';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { parse, stringify } from 'yaml';
+import { makePlanReport } from '../../plan/plan-report.js';
+import { renderPlanReportHtml } from '../../../presentation/plan-report-html.js';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { RailwayAdapter } from '../../../adapters/providers/railway/railway.adapter.js';
@@ -31,6 +34,8 @@ import {
   environmentUsesGitHubActionsDeploy,
   githubActionsWorkflowInputHash,
   githubCiDeployPermissionProblem,
+  observeManagedWorkflowFiles,
+  resolveManagedWorkflowContract,
   managedWorkflowPublicationBranch,
   missingProviderSecretsMessage,
   planGitHubActionsAppliedSpecHash,
@@ -488,42 +493,56 @@ describe('ci-deploy.service', () => {
       expect(message).not.toContain('GHCR');
     });
 
-    it('includes GHCR reconnect guidance when IMAGE_REGISTRY_* secrets are missing', () => {
-      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN']);
+    it('asks a Railway app to sign in to GitHub first, then for the one pasted image key', () => {
+      const message = missingProviderSecretsMessage('railway', ['IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'], { scope: 'acme/storefront' });
       expect(message).toContain('Missing provider secrets: IMAGE_REGISTRY_USERNAME, IMAGE_REGISTRY_TOKEN.');
-      expect(message).toContain('For Railway GHCR image pulls, packageReadToken');
-      expect(message).toContain('packageReadToken needs read:packages');
+      expect(message).toContain('Sign in to GitHub with hv_connections provider="github" scope="acme/storefront" action="connect".');
+      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages) to pull the app\'s private image');
+      expect(message).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo|combined/);
       expect(message).not.toContain('Connect and verify railway');
     });
 
     it('includes both guidance blocks when API and registry secrets are missing', () => {
       const message = missingProviderSecretsMessage('railway', ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_TOKEN']);
       expect(message).toContain('Connect and verify railway');
-      expect(message).toContain('For Railway GHCR image pulls, packageReadToken');
+      expect(message).toContain('Railway then needs one pasted GitHub key (read:packages)');
     });
 
   });
 
   describe('githubCiDeployPermissionProblem', () => {
     it('returns null when no scopes are reported', () => {
-      expect(githubCiDeployPermissionProblem({})).toBeNull();
-      expect(githubCiDeployPermissionProblem({ scopes: [] })).toBeNull();
+      expect(githubCiDeployPermissionProblem({}, { connectionScope: null })).toBeNull();
+      expect(githubCiDeployPermissionProblem({ scopes: [] }, { connectionScope: null })).toBeNull();
     });
 
-    it('reports missing classic scopes with a reconnect hint', () => {
+    it('sends an older pasted key that lacks access to the sign-in instead of asking for another key', () => {
       const problem = githubCiDeployPermissionProblem(
         { scopes: ['read:packages'] },
-        { repo: 'davejohnson/billforge' }
+        { connectionScope: 'davejohnson/billforge' }
       );
       expect(problem).not.toBeNull();
       expect(problem!.missingScopes).toEqual(['repo', 'workflow']);
-      expect(problem!.hint).toContain('missing classic PAT scope(s): repo, workflow');
-      expect(problem!.hint).toContain('Reconnect GitHub with CI deploy permissions.');
-      expect(problem!.hint).toContain('scope="davejohnson/billforge"');
+      expect(problem!.hint).toContain('cannot set up deploys (it lacks repo, workflow)');
+      expect(problem!.hint).toContain('Sign in instead with hv_connections provider="github" action="connect".');
+      expect(problem!.hint).toContain('hv_connections provider="github" scope="davejohnson/billforge" action="remove"');
+      expect(problem!.hint).not.toContain('github.com/settings/');
+    });
+
+    it('names the saved key that actually matched, and what removing it affects', () => {
+      // An owner-wide key is the one in use for acme/shop; nothing is saved under acme/shop itself.
+      const ownerWide = githubCiDeployPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: 'acme/*' })!.hint;
+      expect(ownerWide).toContain('hv_connections provider="github" scope="acme/*" action="remove"');
+      expect(ownerWide).not.toContain('scope="acme/shop"');
+      expect(ownerWide).toContain('every acme repository');
+
+      const unscoped = githubCiDeployPermissionProblem({ scopes: ['read:packages'] }, { connectionScope: null })!.hint;
+      expect(unscoped).toContain('Signing in replaces it');
+      expect(unscoped).not.toContain('action="remove"');
     });
 
     it('returns null when repo and workflow scopes are both present', () => {
-      expect(githubCiDeployPermissionProblem({ scopes: ['repo', 'workflow', 'read:packages'] })).toBeNull();
+      expect(githubCiDeployPermissionProblem({ scopes: ['repo', 'workflow', 'read:packages'] }, { connectionScope: null })).toBeNull();
     });
   });
 
@@ -565,6 +584,29 @@ describe('ci-deploy.service', () => {
 
   describe('planGitHubActionsDeploy', () => {
     const environmentSpec = environmentSpecSchema.parse(CI_ENVIRONMENT_SPEC);
+
+    it('explains the loss of push deployments before approving a regenerated workflow', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
+      const previous = buildBranchDeployWorkflow('railway', preview, migration);
+      acceptWorkflow(project, envRepo, environmentId, previous, { binding: {
+        contentHash: sha256(previous.content), inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration }),
+      } });
+      const changedSpec = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC, services: { web: { startCommand: 'npm run serve' } } });
+      new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: changedSpec } });
+      const params = { project, environmentName: 'production', environmentSpec: changedSpec, environment: envRepo.findById(environmentId) };
+      const plan = await planGitHubActionsDeploy(params);
+      expect(plan.action?.metadata?.workflowPublicationRequired).toBe(true);
+      const report = makePlanReport({ planId: 'test', project: 'example', environment: 'production', scope: 'full', actions: [plan.action] });
+      expect(renderPlanReportHtml(report).split('id="action-')[0]).toContain('pushing code will no longer deploy to “production”');
+      mockVerifiedGitHub();
+      const { createPull } = mockManagedPublication(1);
+      vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue({ sha: 'previous', content: previous.content });
+      await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
+      expect(createPull.mock.calls[0]?.[2].body).toContain('pushing code will no longer deploy to “production”');
+    });
 
     it('preserves the accepted role input instead of restoring an older connection token', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
@@ -798,6 +840,134 @@ describe('ci-deploy.service', () => {
         'main'
       );
       expect(listEnvironmentSecrets).not.toHaveBeenCalled();
+    });
+
+    it('recovers the exact installed preview trigger from accepted inputs for an unmarked environment', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
+      const workflow = buildBranchDeployWorkflow('railway', preview, migration);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration });
+      acceptWorkflow(project, envRepo, environmentId, workflow, { binding: { inputHash, contentHash: sha256(workflow.content) } });
+      const select = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
+      for (const intent of ['use-installed', 'publish', 'rollback'] as const) {
+        const contract = resolveManagedWorkflowContract(select, intent);
+        if (!contract.ok) throw new Error(contract.error);
+        expect(contract.target.autoDeployOnPush).toBe(true);
+        expect(contract.workflow.content).toEqual(workflow.content);
+        const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract });
+        expect(observed.acceptance).not.toBe('drift');
+      }
+      new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: { ...CI_ENVIRONMENT_SPEC, production: true } } });
+      const guarded = resolveManagedWorkflowContract({ ...select, environmentSpec: { ...environmentSpec, production: true } });
+      if (!guarded.ok) throw new Error(guarded.error);
+      expect(guarded.target.autoDeployOnPush).toBe(false);
+      expect(guarded.workflow.content).toContain('Verify production branch head');
+    });
+
+    it.each(['implicit staging', 'explicit staging', 'explicit qa'])('accepts the published %s promotion for rollback while its upgrade is reviewed', async mode => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const source = mode === 'explicit qa' ? 'qa' : 'staging';
+      const explicit = mode !== 'implicit staging';
+      const production = explicit ? { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: source } } : CI_ENVIRONMENT_SPEC;
+      new SpecStore().replace(project, {
+        version: 1, project: project.name,
+        environments: { production, [source]: CI_ENVIRONMENT_SPEC },
+      });
+      envRepo.create({ projectId: project.id, name: source, platformBindings: {
+        provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+      } });
+      // Archived output and accepted input hash from 9a2c3f88, with this unchanged spec.
+      const archivedStaging = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
+      // The same historical renderer changed only these source references and its native bindings fingerprint for qa.
+      const acceptedContent = source === 'staging' ? archivedStaging : archivedStaging.replaceAll('staging', 'qa')
+        .replace('d3c5b62156a19cb15f861b4cf7c6b4aa1df047f742b46db762b71f0e10f2c717', '35bd5be6d7a12a719827ea4f29da93d36233f234faed572e06ce971dfebf0340');
+      if (source === 'qa') expect(sha256(acceptedContent)).toBe('1ba68f177e6cc2c2f51531a15336382c24f41b68f3c2f320d5e1b96f8c9a94b2');
+      const oldHash = source === 'qa' ? 'c6bd3d0b2d0ec7c7b908f604989c314865b13e72fde88ee6e92c98ad113bb376' : '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48';
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const target = targets.find(target => target.environmentName === 'production')!;
+      const workflow = buildBranchDeployWorkflow('railway', target, migration);
+      acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
+        binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
+      const params = { project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) };
+      expect(workflow.content.includes('Verify promotion release evidence')).toBe(explicit);
+      const installed = resolveManagedWorkflowContract(params, 'rollback');
+      if (!installed.ok) throw new Error(installed.error);
+      expect(installed.inputHash).toBe(oldHash);
+      expect(installed.workflow.promoteFromEnvironment).toBe(source);
+      const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
+      expect(observed.acceptance).toBe('pinned');
+      // This installation predates the branch-head check required for a new production release.
+      const release = await planGitHubActionsRelease(params);
+      expect(release.action?.metadata?.blockedReason).toBe('github_release_workflow_drift');
+
+      const plan = await planGitHubActionsDeploy(params);
+      expect(plan.action).toMatchObject({ type: 'update', verified: true,
+        metadata: { workflowPublicationRequired: true } });
+      mockVerifiedGitHub();
+      const { write, createPull } = mockManagedPublication(73);
+      vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue({ sha: 'accepted-file', content: acceptedContent });
+      const dispatch = vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow');
+      const publication = await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
+      expect(publication).toMatchObject({ success: false, status: 'pending' });
+      expect(write.mock.calls[0][4]).toEqual([{path: workflow.path, content: workflow.content}]);
+      expect(createPull.mock.calls[0][2]).toMatchObject({ base: 'main' });
+      if (!explicit) {
+        expect(plan.action!.reason).toContain('staging release');
+        expect(createPull.mock.calls[0][2].body).toContain('staging release');
+      }
+      expect(dispatch).not.toHaveBeenCalled();
+
+      vi.mocked(GitHubAdapter.prototype.getFileContent).mockResolvedValue(acceptedContent + '\n# edit');
+      const edited = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: installed });
+      expect(edited.acceptance).toBe('drift');
+
+      acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
+        binding: { contentHash: sha256(acceptedContent), inputHash: 'a'.repeat(64), managedPaths: [workflow.path] } });
+      const wrongBinding = resolveManagedWorkflowContract({ ...params, environment: envRepo.findById(environmentId) }, 'rollback');
+      if (!wrongBinding.ok) throw new Error(wrongBinding.error);
+      const unrecognized = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract: wrongBinding });
+      expect(unrecognized.acceptance).toBe('drift');
+    });
+
+    it.each([false, true])('keeps an exact installed promotion available during reviewed removal, including a source with an upstream release (%s)', async (hasUpstream) => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      const store = new SpecStore();
+      const staging = hasUpstream ? { ...CI_ENVIRONMENT_SPEC,
+        deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'review', autoDeploy: false } } : CI_ENVIRONMENT_SPEC;
+      const spec = { version: 1, project: project.name, environments: {
+        production: CI_ENVIRONMENT_SPEC, staging, ...(hasUpstream ? { review: CI_ENVIRONMENT_SPEC } : {}),
+      } };
+      const protectedProduction = { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'staging' } };
+      store.replace(project, { ...spec, environments: { ...spec.environments, production: protectedProduction } });
+      // Explicit promotion has the same execution inputs as the historical default. Use current versions of all other guards.
+      const selection = { project, environmentName: 'production', environmentSpec };
+      const protectedContract = resolveManagedWorkflowContract(selection);
+      if (!protectedContract.ok) throw new Error(protectedContract.error);
+      store.replace(project, spec);
+      const desired = resolveManagedWorkflowContract(selection);
+      if (!desired.ok) throw new Error(desired.error);
+      const protectedTarget = { ...protectedContract.target, deploymentContractFingerprint: desired.target.deploymentContractFingerprint };
+      const acceptedWorkflow = buildBranchDeployWorkflow('railway', protectedTarget, { includeStep: false });
+      const binding = { contentHash: sha256(acceptedWorkflow.content), inputHash: protectedContract.inputHash, managedPaths: [acceptedWorkflow.path] };
+      acceptWorkflow(project, envRepo, environmentId, acceptedWorkflow, { binding });
+      const inspect = async () => {
+        const contract = resolveManagedWorkflowContract(selection);
+        if (!contract.ok) throw new Error(contract.error);
+        const observed = await observeManagedWorkflowFiles({ adapter: new GitHubAdapter(), owner: 'example', repo: 'app', contract });
+        return { supported: contract.workflow.supportsImmutableRollback, inputHash: contract.inputHash, acceptance: observed.acceptance };
+      };
+      expect(await inspect()).toEqual({ supported: true, inputHash: protectedContract.inputHash, acceptance: 'pinned' });
+      vi.mocked(GitHubAdapter.prototype.getFileContent).mockResolvedValue(acceptedWorkflow.content + '\n# unreviewed edit');
+      expect((await inspect()).acceptance).toBe('drift');
+      acceptWorkflow(project, envRepo, environmentId, acceptedWorkflow, { binding: { ...binding, inputHash: 'a'.repeat(64) } });
+      expect((await inspect()).acceptance).toBe('drift');
+      // A newly explicit opposite direction is valid. Trying the historical default would create a cycle.
+      store.replace(project, { ...spec, environments: { ...spec.environments, staging: {
+        ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, autoDeploy: false, promoteFrom: 'production' },
+      } } });
+      expect((await inspect()).acceptance).toBe('drift');
     });
 
     it.each([

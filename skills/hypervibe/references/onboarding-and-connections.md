@@ -65,6 +65,19 @@ its generated project and credential creation. Preserve the preview's exact
 project/account and repository scope. Do not assume a provider supports a
 bootstrap or local setup action merely because another provider does.
 
+New Google projects use the app name as their display name, adapted to Google's
+naming rules. Existing projects keep their display name. To rename a project
+created by bootstrap, use the computer with its saved setup state. Preview
+`hv_connections` with `action="bootstrap"`, `provider="cloudrun"`,
+`adminAuth="default"`, the Hypervibe project, its exact `gcpProjectId` and
+`gcpProjectDisplayName`. Select the environment if it declares a dedicated
+Google project. The CLI flag is `--gcp-project-display-name`. Review the
+display name and approve its exact plan. The rename keeps the current payer,
+Google project ID and connections.
+For older projects without Hypervibe's creation labels, keep the original
+setup state after a rename. Another computer uses the old name and setup
+identities as its fallback evidence for removing those projects.
+
 If Google created the project but billing setup failed, preview bootstrap again
 with the same project, region and selected billing account. When Hypervibe
 returns `projectRecovery`, explain which existing project the local repair
@@ -95,7 +108,13 @@ may leave some fields manual; report those honestly. The application should
 construct contextual links rather than requiring the agent to recreate a
 provider's permission or URL contract.
 
-Explain where the user should save the credential privately and use the returned
+When the returned `credentialExample` uses `action="connect"`, run it: a local
+page opens where the person signs in or pastes the key, and Hypervibe stores it
+encrypted. Nothing is saved in the app's `.env` and nothing goes through chat.
+Share the returned link and call again when they finish. This covers GitHub,
+AWS, Azure, Cloudflare, SendGrid, Railway and the GitHub package key.
+
+Otherwise explain where the user should save the credential privately and use the returned
 `credentialExample` with its real local path. Prefer `credentialsRef` or the
 declared mapping to local environment variables, a private dotenv/JSON file, or
 a verified secret manager. Never ask for a token pasted into chat. Once the
@@ -106,10 +125,76 @@ If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
 
+## Google reCAPTCHA for a website
+
+Use this flow when the app needs a website SCORE key and the legacy secret for
+an existing third-party integration. Google owns the key even if another cloud
+hosts the app. Keep its control-plane identity out of runtime. Ask which Google
+project and environment should own the key if the repository does not identify
+them. An existing verified Cloud Run connection for this repository and the
+same Google project can also supply access.
+
+1. In `hv_spec`, declare both runtime slots under project `secrets` with
+   `ownership: "delegated"`, their principal and the selected environment.
+   Choose names dedicated to reCAPTCHA. Database, cache and Azure worker login
+   names stay reserved even after the corresponding resource leaves the spec.
+   Set that environment’s `recaptcha` declaration, for example:
+
+   ```json
+   {
+     "googleProjectId": "my-app-staging",
+     "allowedDomains": ["staging.example.com"],
+     "siteKeySlot": "RECAPTCHA_SITE_KEY",
+     "legacySecretSlot": "RECAPTCHA_SECRET_KEY"
+   }
+   ```
+
+   If the app already uses a Google key, include its exact public resource name
+   as `existingKey` in the form `projects/PROJECT_ID/keys/SITE_KEY`. The numeric
+   project number from Google’s canonical resource name also works. Use a
+   separate key per app environment. Google allows all subdomains of each named
+   hostname. A hostname change replaces the complete allowlist.
+2. To connect Google for key management, run
+   `hv_connections action="add" provider="google-recaptcha" project="<app>" environment="<environment>"`.
+   It uses the Google Application Default Credentials already available on this
+   computer. To select an existing service account from the declared Google
+   project, include `credentialsRef="file:/absolute/private/service-account.json"`.
+   Hypervibe binds this connection to the repository and declared Google
+   project. Verification reads the active project and lists its keys. Give the
+   operator `resourcemanager.projects.get` and `recaptchaenterprise.keys.list`
+   for verification, then the key permissions for the requested operations
+   (get, create, update, or retrieve the legacy secret). Using local ADC also
+   requires `serviceusage.services.use` on the selected quota project. The app
+   can run on any supported host. [Google key permissions](https://docs.cloud.google.com/recaptcha/docs/access-control)
+3. Run `hv_plan scope="recaptcha"` for the selected environment. Review the
+   Google project and action. Apply only after approval. Adoption first records
+   the existing key in private state. Plan again to review its ownership label
+   and domain changes. Continue until the plan verifies the key with no changes.
+4. Run `hv_plan scope="recaptcha-install"`. Approval permits the private read
+   of this exact key and its legacy secret to prepare installation. The apply
+   receipt either confirms matching values or identifies a destination plan.
+   Review that plan and approve its slot changes separately with `hv_apply`.
+   Activate the values through the app’s normal release workflow.
+5. The private installation path uses environment-wide delegated runtime
+   slots. Railway requires an existing managed-CI environment. Google Cloud,
+   AWS and Azure require a verifiable native runtime secret store. Missing
+   access or uncertain writes block. Re-plan the private installation after
+   resolving access to check which slots still differ. Keep the original
+   private Hypervibe state for subsequent key updates. Removing the declaration
+   retains the Google key. Deletion and rotation are outside this workflow.
+
+The existing Google project must have the reCAPTCHA Enterprise API enabled.
+Its connected identity needs project read, key read, and permission for each
+requested operation: key listing/creation for a new key, update for domain and
+owner-label changes, and `recaptchaenterprise.keys.retrievelegacysecretkey` for
+private installation. This workflow does not grant IAM roles or enable billing.
+Google can charge for assessment usage. [Google website keys](https://docs.cloud.google.com/recaptcha/docs/create-key-website)
+and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys/retrieveLegacySecretKey).
+
 ## API key and webhook services
 
 Most third-party services (for example Twilio, Slack, OpenAI, Anthropic,
-reCAPTCHA or an auth vendor) need no Hypervibe connection. Use this template:
+or an auth vendor) need no Hypervibe connection. Use this template:
 
 1. Declare each key the app reads under project `secrets` as a delegated secret
    with the environments that need it, and `githubActions` only when a workflow
@@ -145,7 +230,25 @@ from its database settings to use the hosting platform's own database (Railway
 Postgres, Cloud SQL, RDS or Azure PostgreSQL). Preserve an explicit provider choice.
 Leave the database block absent when the app does not need a database.
 
+For a Google Cloud site with staging, use separate Google projects for the two
+environments. Give staging its own database and login on the site's Cloud SQL
+instance. The default for a new preview records the host environment and an
+isolated Google project when the app or repository can identify it. Keep existing
+resource bindings. A new tenant on an established server requires restricted
+production logins and a reviewed grant for staging to connect. The staging
+plan covers its database, credentials and any additional storage or worker
+costs. Review any changes to the host instance separately with its owner.
+
 ## Application configuration
+
+To save a delegated runtime key to a Google Cloud, AWS or Azure environment,
+run `hv_secrets action="collect" project="..." env="..."`. The private page
+offers each missing key. To replace an existing key, include its name with
+`key="INBOX_TOKEN"`. A delegated key can declare a source such as
+`credential.source="dotenv:.env.staging#INBOX_TOKEN"`. The name after
+`#` must match the key, and the file must be a regular dotenv file at the
+project checkout root. Review the filename, key and cloud destination on the
+page, then choose the file value to save it.
 
 For credential adoption or rotation, first inspect `hv_secrets` with an explicit
 environment and `view="inventory"`. Declare a non-secret `credential` descriptor
@@ -192,3 +295,7 @@ scope. Shared storage connections may reuse compatible cloud authority through
 Hypervibe, but control-plane access never authorizes copying that credential
 into a workload. Let the lifecycle establish supported workload identities and
 explicit grants.
+
+## Repository maintenance for new GitHub projects
+
+When `hv_spec` enables repository maintenance, run `hv_plan scope="repository"` for the project. Read the proposed changes, apply the approved plan and follow the returned repository pull request. Its default-branch merge starts the generated schedules. This step uses the GitHub connection and applies independently of the AWS, Azure or Google Cloud infrastructure plan. The project’s GitHub settings select eligible security protections, patch updates, branch cleanup and the daily backlog review. General PR reviews are opt-in.

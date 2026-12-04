@@ -11,13 +11,47 @@ state. A GitHub connection and the `OPENAI_API_KEY` secret are optional: without
 edit/read the spec, inspect local state and history, use the desktop companion,
 and manage every independently connected provider.
 
-GitHub capabilities are opt-in, but ownership is not split after a capability
-is enabled. Hypervibe exclusively owns the files and settings generated for
-that capability and reconciles manual drift. For example, requiring pull
+The project spec selects GitHub capabilities. Hypervibe owns the files and
+settings it generates for each selected capability and reconciles manual drift. For example, requiring pull
 requests means Hypervibe owns the canonical
 `.github/pull_request_template.md`. Disable the capability if the repository
 must own that surface itself. `externalWorkflows` is the deliberate exception:
 those workflows remain read-only inputs to Hypervibe automation.
+
+## Defaults for a new GitHub project
+
+The first `hv_spec` write for a new GitHub project records Dependabot alerts,
+security fixes, and automatic deletion of merged pull request branches.
+Existing project specs keep their saved settings. Set `github.enabled` to
+`false` to opt out of GitHub infrastructure when creating a project.
+With canonical DevOps settings, keep the repository and owning environment
+in `devops`, and put GitHub feature choices in `github`.
+
+The first repository plan proposes weekly updates for recognized root package
+manifests and GitHub Actions when selected. An existing repository-owned
+Dependabot file keeps its schedule. Set `github.dependencies.versionUpdates`
+to choose ecosystems and directories, or use an empty list to omit the file.
+Generated configurations skip major upgrades until
+`github.dependencies.majorVersionUpdates` is set to `true`.
+
+When GitHub Actions is selected, `github.dependencies.autoMergePatches`
+defaults to `true`. The proposed workflow runs daily or on demand. It merges
+single-commit Dependabot patches only after the repository reports a clean,
+review-eligible pull request and at least one successful required check. It
+verifies the signed GitHub commit, Dependabot push activity and current head.
+Branches with no required checks, skipped checks or an outstanding review stay
+open. The workflow uses hosted runner minutes. Publication requires plan
+confirmation and file review. GitHub can suppress follow-on workflows for
+merges performed with the workflow token. Set this option to `false` if your
+release depends on a push workflow. [GitHub workflow trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+
+New projects request `whenAvailable` for secret scanning, push protection and
+CodeQL. Hypervibe checks the live repository visibility and enabled products.
+A private repository needs an already-enabled security product for automatic
+setup. Private CodeQL runs also require plan confirmation. Existing CodeQL
+analyses, custom CodeQL workflows, and unresolved reusable workflows keep
+their existing setup. Plan warnings explain unavailable or unverified scans.
+Use `false` on individual controls to leave their GitHub setting alone.
 
 ## What happens when you apply
 
@@ -174,65 +208,33 @@ diagnosis are staged outside the checked-out repository, so the summary cannot
 become part of the patch. The summary is included in the draft pull request;
 human-facing labels are not tied to one hardcoded model name.
 
-The dependency and security booleans are enable-only controls in this version:
-`true` asks Hypervibe to enable and verify the feature; `false` or omission
-leaves an existing provider setting alone. Hypervibe does not silently disable
-repository security features.
+For native security settings, `true` requests enablement and `false` leaves the
+provider setting alone. Existing specs that omit these controls retain their
+previous behavior. Changing a managed workflow or Dependabot configuration
+produces a reviewable file change.
 
 ## Connect GitHub
 
-Credential type for the simplest one-token setup: a classic GitHub personal
-access token with `repo`, `workflow`, and `read:packages`. Create it with the
-[combined Hypervibe scopes](https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages&description=Hypervibe%20CI%20deploys).
-
-For least privilege, use a
-[pre-filled fine-grained GitHub personal access token](https://github.com/settings/personal-access-tokens/new?name=Hypervibe%20repository&description=Manage%20one%20repository%20with%20Hypervibe&expires_in=90&actions=write&administration=write&contents=write&environments=write&issues=write&pull_requests=write&secrets=write&actions_variables=write&workflows=write)
-for repository management and a separate classic `read:packages` token. Choose
-the repository owner and select only the repositories Hypervibe should manage.
-The link pre-fills a 90-day expiry and the core permissions below; GitHub still
-requires you to choose the resource owner and repositories. Create the package
-token from the
-[pre-filled GHCR package-read link](https://github.com/settings/tokens/new?scopes=read:packages&description=Hypervibe%20GHCR%20pull).
-For the full `github` feature set, grant the fine-grained token:
-
-- Metadata: read (GitHub adds this automatically)
-- Administration: read/write
-- Actions: read/write
-- Contents: read/write
-- Pull requests: read/write
-- Issues: read/write
-- Secrets: read/write
-- Workflows: read/write
-- Dependabot alerts: read/write when dependency alerts/updates are enabled
-- Code scanning alerts: read/write when code scanning is enabled
-- Secret scanning alerts: read/write when secret scanning is enabled
-
-Organization policy can prevent a repository token from enabling Actions,
-scanning, or pull-request creation. Hypervibe reports that as blocked rather
-than claiming success. GitHub Advanced Security/code scanning can also require
-an eligible paid plan for private repositories; enabling it is confirmation-
-gated. See [GitHub's fine-grained permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
-
-To use one classic token with `repo`, `workflow` and `read:packages`, save it
-as `HYPERVIBE_GITHUB_TOKEN` in a local, gitignored dotenv file. Assign that
-one value to both roles for the repository.
+Sign in through the browser. There is no key to create or paste.
 
 ```text
-hv_connections provider="github" scope="OWNER/REPOSITORY" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_GITHUB_TOKEN","packageReadToken":"HYPERVIBE_GITHUB_TOKEN"}
+hv_connections provider="github" action="connect"
 ```
 
-An existing `NODE_AUTH_TOKEN` works with the same mapping. Use its name for
-both values in `credentialsMap`. A single reference with the default role gives
-Hypervibe repository access only. If this repository already has API access,
-you can assign the existing token to the package role alone.
+Hypervibe shows a short code and opens GitHub. Enter the code, approve, and
+choose the repositories Hypervibe may use; run the command again to finish, or
+any time to add repositories. One sign-in per computer covers every project.
+See [how the sign-in works](development/connections.md#github-browser-sign-in).
 
-```text
-hv_connections provider="github" scope="OWNER/REPOSITORY" credentialsKey="packageReadToken" credentialsRef="env:NODE_AUTH_TOKEN"
-```
+Organization policy can prevent Hypervibe from enabling Actions, scanning or
+pull-request creation. Hypervibe reports that as blocked rather than claiming
+success. GitHub Advanced Security/code scanning can also require an eligible
+paid plan for private repositories; enabling it is confirmation-gated.
 
-For least privilege, a fine-grained repository token can still be supplied as
-`apiToken`, with a separate classic `read:packages` PAT as
-`packageReadToken`. See [GitHub's PAT guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+Apps hosted on Railway need one more thing: a pasted `read:packages` key so
+Railway can pull the app's private image. Hypervibe asks for it when needed; see
+[the package key](github-package-read-connection.md). Google Cloud, AWS and
+Azure never need it.
 
 ## Provide the OpenAI key (only for AI automations)
 
@@ -309,3 +311,13 @@ The former environment-level `environments.<env>.autofix` runtime repair agent
 has been removed. Existing specs that contain it fail validation with migration
 guidance instead of silently losing intent. Scheduled runtime-error alerts or a
 desktop error inbox can be added later as a separate desired-state capability.
+
+## Daily issue and pull request maintenance
+
+New GitHub Actions projects include `github.backlogReview`. Run `hv_plan scope="repository"` and review the proposed daily workflow and standalone, licensed Hyperteam reviewer. Apply the saved plan to open the repository infrastructure PR. Merging the generated files enables the schedule. Set the field to false to retire the managed files. Existing projects can opt in with `hv_spec`.
+
+The first workflow run and every rerun show proposed changes in the Actions summary. On later runs, a review proposing more than three closures also previews the entire batch for individual review.
+
+The workflow checks current repository evidence, closes completed or obsolete work and applies priority labels to relevant issues and ready pull requests as they age. Each changed item has a reason, an evidence link and an undo instruction. The Actions run records completed changes for the daily email. Optionally configuring the repository Actions secret `HYPERTEAM_ANTHROPIC_API_KEY` allows bounded assessment of repository excerpts through that Anthropic account.
+
+The bundled runner comes from [Hyperteam’s reviewer](https://github.com/davejohnson/hyperteam/commit/fd4e799e59fe534e536f807fc975ba5ba135764a). To refresh it, build the reviewed upstream revision and run `node scripts/sync-backlog-review.mjs /path/to/hyperteam` before reviewing the generated diff.

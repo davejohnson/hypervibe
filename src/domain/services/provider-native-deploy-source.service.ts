@@ -1,14 +1,125 @@
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
+import { z } from 'zod';
+import { normalizeGitSourceRepo } from '../../lib/git-remote.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { ObservedService, ObservedState } from '../ports/observe.port.js';
-import { parseHostingBindings } from '../ports/hosting.port.js';
+import { parseHostingBindings, type ParsedHostingBindings } from '../ports/hosting.port.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import type { ActionResult } from '../plan/converge.executor.js';
 import { adapterFactory } from './adapter.factory.js';
+import type { GitDeploySource } from './deploy-source.js';
 
 export const PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION = 'providerNativeDeploySourceDisconnect';
+export const PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION = 'providerNativeAutoDeploySet';
+
+const requiredId = z.string().min(1).refine(value => value.trim() === value);
+const nativeAutoDeployMetadata = z.object({
+  operation: z.literal(PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION),
+  projectId: requiredId,
+  environmentId: requiredId,
+  serviceId: requiredId,
+  sourceRepo: requiredId,
+  sourceBranch: requiredId,
+  enabled: z.boolean(),
+}).strict();
+
+interface SourcePlanOptions {
+  environmentSpec: EnvironmentSpec;
+  observed: ObservedState | null;
+  providerDisplayName: string;
+  nonNativeSourcePolicy?: 'disconnect' | 'block';
+  expectedSource?: GitDeploySource;
+  bindings?: ParsedHostingBindings;
+  supportsEnvironmentAutoDeploy?: boolean;
+  /** A reviewed pause can disable a native trigger before publishing the durable spec. */
+  pauseAutoDeploy?: boolean;
+}
+
+export function desiredNativeAutoDeploy(spec: EnvironmentSpec, pause = false): boolean | undefined {
+  if (spec.deploy?.strategy !== 'branch' || spec.deploy.trigger !== 'native') return undefined;
+  return pause ? false : spec.deploy.autoDeploy;
+}
+
+export function isNativeAutoDeployAction(action: PlanAction): boolean {
+  return action.resource.kind === 'service' && action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION;
+}
+
+export function reviewedNativeAutoDeploy(action: PlanAction) {
+  if (!isNativeAutoDeployAction(action) || action.type !== 'update' || !action.verified
+    || action.id !== `service:${action.resource.name}:auto-deploy`) return undefined;
+  const result = nativeAutoDeployMetadata.safeParse(action.metadata);
+  if (!result.success || action.diff?.length !== 1) return undefined;
+  const [{ field, from, to }] = action.diff;
+  return field === 'autoDeploy' && from === String(!result.data.enabled) && to === String(result.data.enabled)
+    ? result.data : undefined;
+}
+
+function boundServiceMatches(bindings: ParsedHostingBindings | undefined, name: string, id: string): boolean {
+  return bindings?.services?.[name]?.serviceId === id
+    && Object.values(bindings.services).filter(service => service.serviceId === id).length === 1;
+}
+
+function nativeAutoDeployTargetIssue(options: SourcePlanOptions, name: string, matches: ObservedService[]): string | undefined {
+  const { observed, bindings, expectedSource, environmentSpec, supportsEnvironmentAutoDeploy } = options;
+  const provider = environmentSpec.hosting.provider;
+  if (!supportsEnvironmentAutoDeploy) return `${provider} cannot control automatic deployment for one service environment.`;
+  if (!expectedSource) return 'The desired GitHub repository and branch could not be established.';
+  if (!bindings?.projectId || !bindings.environmentId || bindings.provider !== provider
+    || !observed?.projectExists || observed.provider !== provider || observed.projectId !== bindings.projectId
+    || observed.environmentId !== bindings.environmentId || observed.completeness?.project === 'unknown'
+    || observed.completeness?.environment === 'unknown') return 'The bound provider project and environment could not be verified.';
+  const identities = observed.completeness?.serviceIdentities ?? observed.completeness?.services;
+  if (identities === 'unknown' || !identities && observed.partial) {
+    return 'The service inventory is incomplete.';
+  }
+  const live = matches[0];
+  if (!live || matches.length !== 1 || !live.externalId || !boundServiceMatches(bindings, name, live.externalId)
+    || observed.services.filter(service => service.externalId === live.externalId).length !== 1) {
+    return 'A unique live service matching the recorded provider service ID could not be verified.';
+  }
+  if (live.sourceState !== 'connected' || normalizeGitSourceRepo(live.source?.repo) !== normalizeGitSourceRepo(expectedSource.repo)
+    || live.source?.branch !== expectedSource.branch) {
+    return `The provider must confirm the existing source ${expectedSource.repo}@${expectedSource.branch} in this environment.`;
+  }
+  if (typeof live.autoDeployEnabled !== 'boolean') return 'The provider did not confirm whether pushes deploy this service.';
+}
+
+function inspectNativeAutoDeploy(options: SourcePlanOptions) {
+  const groups = options.observed ? observedServiceGroups(options.observed) : new Map<string, ObservedService[]>();
+  return Object.keys(options.environmentSpec.services).map(name => {
+    const matches = groups.get(name) ?? [];
+    return { name, live: matches[0], issue: nativeAutoDeployTargetIssue(options, name, matches) };
+  });
+}
+
+export function observedNativeAutoDeployByService(options: SourcePlanOptions): Record<string, boolean | null> {
+  return Object.fromEntries(inspectNativeAutoDeploy(options).map(({ name, live, issue }) =>
+    [name, issue ? null : live.autoDeployEnabled ?? null]));
+}
+
+function planNativeAutoDeploy(options: SourcePlanOptions, enabled: boolean): { actions: PlanAction[]; warnings: string[] } {
+  const actions: PlanAction[] = [];
+  for (const { name, live, issue } of inspectNativeAutoDeploy(options)) {
+    const id = `service:${name}:auto-deploy`;
+    const resource = { kind: 'service' as const, name, provider: options.environmentSpec.hosting.provider };
+    if (issue) {
+      actions.push({ id, resource, type: 'update', verified: false, reason: `Cannot change automatic deployment for "${name}". ${issue}`,
+        metadata: { operation: PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, blockedReason: 'provider_native_auto_deploy_unverified' } });
+      continue;
+    }
+    if (live.autoDeployEnabled === enabled) continue;
+    const { repo, branch } = options.expectedSource!;
+    actions.push({ id, resource, type: 'update', verified: true,
+      reason: `${enabled ? 'Enable' : 'Pause'} deployment on pushes to ${repo}@${branch} for "${name}" in this environment. Keep the repository linked.`,
+      diff: [{ field: 'autoDeploy', from: String(live.autoDeployEnabled), to: String(enabled) }],
+      metadata: { operation: PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, projectId: options.observed!.projectId,
+        environmentId: options.observed!.environmentId, serviceId: live.externalId, sourceRepo: repo, sourceBranch: branch, enabled },
+    });
+  }
+  return { actions, warnings: [] };
+}
 
 function blockedAction(params: {
   provider: string;
@@ -51,13 +162,10 @@ function observedServiceGroups(observed: ObservedState): Map<string, ObservedSer
  * configuration. Manual and CI-owned environments are safe only when the
  * source is provider-confirmed disconnected; unknown observation blocks.
  */
-export function planProviderNativeDeploySources(params: {
-  environmentSpec: EnvironmentSpec;
-  observed: ObservedState | null;
-  providerDisplayName: string;
-  nonNativeSourcePolicy?: 'disconnect' | 'block';
-}): { actions: PlanAction[]; warnings: string[] } {
+export function planProviderNativeDeploySources(params: SourcePlanOptions): { actions: PlanAction[]; warnings: string[] } {
   const { environmentSpec, observed, providerDisplayName, nonNativeSourcePolicy } = params;
+  const enabled = desiredNativeAutoDeploy(environmentSpec, params.pauseAutoDeploy);
+  if (enabled !== undefined) return planNativeAutoDeploy(params, enabled);
   const deployStrategy = environmentSpec.deploy?.strategy ?? 'manual';
   const deployTrigger = deployStrategy === 'branch'
     ? environmentSpec.deploy?.trigger ?? 'ci'
@@ -191,8 +299,34 @@ export function planProviderNativeDeploySources(params: {
 }
 
 export function isProviderNativeDeploySourceAction(action: PlanAction): boolean {
-  return action.resource.kind === 'service'
-    && action.metadata?.operation === PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION;
+  return isNativeAutoDeployAction(action)
+    || (action.resource.kind === 'service' && action.metadata?.operation === PROVIDER_NATIVE_SOURCE_DISCONNECT_OPERATION);
+}
+
+/** Compare the saved authority with the current desired source and durable provider binding. */
+export function currentNativeAutoDeployTarget(action: PlanAction, environment: Environment, spec: EnvironmentSpec,
+  expectedSource: GitDeploySource | undefined, pause: boolean) {
+  const target = reviewedNativeAutoDeploy(action);
+  const bindings = parseHostingBindings(environment);
+  if (!target || target.enabled !== desiredNativeAutoDeploy(spec, pause) || !Object.hasOwn(spec.services, action.resource.name)
+    || bindings.provider !== action.resource.provider || spec.hosting.provider !== action.resource.provider
+    || target.projectId !== bindings.projectId || target.environmentId !== bindings.environmentId
+    || !boundServiceMatches(bindings, action.resource.name, target.serviceId)
+    || !expectedSource || target.sourceRepo !== expectedSource.repo || target.sourceBranch !== expectedSource.branch) return undefined;
+  return target;
+}
+
+export async function applyNativeAutoDeploy(params: { project: Project; environment: Environment; environmentSpec: EnvironmentSpec;
+  expectedSource?: GitDeploySource; action: PlanAction; pause: boolean }): Promise<ActionResult> {
+  const { project, environment, environmentSpec, expectedSource, action, pause } = params;
+  const target = currentNativeAutoDeployTarget(action, environment, environmentSpec, expectedSource, pause);
+  if (!target) return { success: false, status: 'blocked', message: 'The reviewed automatic deployment target changed. Run hv_plan again.' };
+  const hosting = await adapterFactory.getHostingAdapterByName(action.resource.provider, project);
+  if (!hosting.success || hosting.adapter?.name !== action.resource.provider || !hosting.adapter.setServiceAutoDeploy) {
+    return { success: false, status: 'blocked', message: `The ${action.resource.provider} connection cannot change this environment's automatic deployment setting.` };
+  }
+  return hosting.adapter.setServiceAutoDeploy({ projectId: target.projectId, environmentId: target.environmentId,
+    serviceId: target.serviceId, repo: target.sourceRepo, branch: target.sourceBranch, enabled: target.enabled });
 }
 
 function stringMetadata(action: PlanAction, key: string): string | undefined {

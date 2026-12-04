@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
 import { createCommandContext } from '../context.js';
@@ -89,7 +90,24 @@ describe('shared engine plan recording', () => {
     expect(result.confirmActions).toEqual(['secret:A', 'service:web', 'service:worker']);
     const saved = createCommandContext().repos.runs.findById(result.planRunId)!;
     expect(saved.plan).toMatchObject({ reviewConfirmActions: result.confirmActions });
-    expect(readFileSync(runPlanReportPath(saved.id), 'utf8')).toContain('Confirmation required <b>3</b>');
+    expect(readFileSync(runPlanReportPath(saved.id), 'utf8')).toContain('data-badge="confirm"');
+  });
+
+  it('exports the site from the reviewed revision for a plan without DNS changes, including on regeneration', () => {
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'Example' });
+    const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    const specs = new ProjectSpecRepository();
+    const spec = (domain: string) => ({ environments: { staging: { hosting: { provider: 'aws' }, domain } } });
+    specs.insert(project.id, 1, spec('staging.example.com'));
+    const result = recordEnginePlan({ projectId: project.id, environmentId: environment.id, environmentName: environment.name,
+      specRevision: 1, actions, warnings: [], engine: { aws: { accountId: '111122223333' } } });
+    const link = 'href="https://staging.example.com"';
+    expect(readFileSync(runPlanReportPath(result.planRunId), 'utf8')).toContain(link);
+    specs.insert(project.id, 2, spec('replacement.example.com'));
+    const regenerated = readFileSync(ctx.repos.runs.planReport(result.planRunId, true)!.htmlPath, 'utf8');
+    expect(regenerated).toContain(link);
+    expect(regenerated).not.toContain('replacement.example.com');
   });
 
   it.each([
@@ -104,7 +122,7 @@ describe('shared engine plan recording', () => {
     const result = recordEnginePlan({ projectId: project.id, environmentId: env.id, environmentName: env.name,
       specRevision: 1, actions: [], warnings: [], engine });
     const html = readFileSync(runPlanReportPath(result.planRunId), 'utf8');
-    expect(html).toContain('<dt>Target</dt><dd>');
+    expect(html).toContain('<span>Target ');
     expect(html).not.toContain('href="https:');
   });
 
@@ -145,8 +163,8 @@ describe('shared engine plan recording', () => {
       expect(links.some(link => link.includes(target))).toBe(true);
       if (provider === 'azure') expect(links.some(link => link.includes(target) && link.includes('test-group'))).toBe(true);
       const confirmed = [...html.matchAll(/<li id="action-\d+"[\s\S]*?<\/details><\/li>/g)]
-        .map(([row]) => row).filter(row => row.includes('Confirmation required'))
-        .map(row => /<dt>Action ID<\/dt><dd><code>([^<]+)<\/code>/.exec(row)?.[1]);
+        .map(([row]) => row).filter(row => row.includes('Needs your OK'))
+        .map(row => /data-action="([^"]+)"/.exec(row)?.[1]);
       expect(confirmed).toEqual(expected);
     }
     expectReview();

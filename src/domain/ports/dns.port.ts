@@ -2,6 +2,13 @@
 export type DnsProvider = 'cloudflare' | 'gcp' | 'aws' | 'azure';
 export type DnsRecordType = 'A' | 'AAAA' | 'CNAME' | 'TXT' | 'CAA' | 'MX';
 
+/** Cloudflare always flattens an apex CNAME. Its non-address records can coexist at that owner. */
+export function cnameConflictTypes(zone: DnsZoneIdentity, name: string): readonly DnsRecordType[] {
+  const hostname = (value: string) => value.toLowerCase().replace(/\.$/, '');
+  return zone.provider === 'cloudflare' && hostname(zone.zoneName) === hostname(name)
+    ? ['A', 'AAAA'] : ['A', 'AAAA', 'TXT', 'MX', 'CAA'];
+}
+
 /** Exact provider-native zone identity. Names alone never establish ownership. */
 export interface DnsZoneIdentity {
   provider: DnsProvider;
@@ -15,6 +22,17 @@ export interface DnsZoneIdentity {
   };
 }
 
+/** A Route 53 alias stores its DNS name in values and inherits its target's TTL. */
+export interface Route53Alias {
+  hostedZoneId: string;
+  evaluateTargetHealth: boolean;
+}
+export const cloudFrontAliasZoneId = 'Z2FDTNDATAQYW2';
+export function isCloudFrontAlias(type: DnsRecordType, hostname: string, alias: Route53Alias): boolean {
+  return (type === 'A' || type === 'AAAA') && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudfront\.net\.?$/i.test(hostname)
+    && alias.hostedZoneId === cloudFrontAliasZoneId && alias.evaluateTargetHealth === false;
+}
+
 export interface DnsObservedRecord {
   /** Canonical, provider-importable identity including the zone scope. */
   nativeId: string;
@@ -23,6 +41,7 @@ export interface DnsObservedRecord {
   /** TXT is unquoted content; CAA is `flags tag "value"`; MX is `preference exchange.`. */
   values: string[];
   ttl: number;
+  route53Alias?: Route53Alias;
   proxied?: boolean;
 }
 
@@ -60,7 +79,10 @@ export interface DnsRecordIntent {
   /** TXT is unquoted content; CAA is `flags tag "value"`; MX is `preference exchange.`. */
   values: string[];
   ttl: number;
+  route53Alias?: Route53Alias;
   proxied?: boolean;
+  /** Certificate validation and exclusive public traffic have distinct DNS requirements. */
+  purpose?: 'traffic' | 'verification';
   authority: DnsRecordAuthority;
 }
 
@@ -86,6 +108,7 @@ export interface DnsRecord {
   type: string;
   content: string;
   ttl: number;
+  route53Alias?: Route53Alias;
   proxied?: boolean;
   priority?: number;
 }

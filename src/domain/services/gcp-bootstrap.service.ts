@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { runGcpProjectRename } from './gcp-project-rename.service.js';
+import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
-import { hasGcpProjectSetup, runGcpProjectSetup } from './gcp-project-setup.service.js';
+import { getGcpProjectSetupContribution, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import {
@@ -38,6 +39,8 @@ export {
   gcpBootstrapServiceAccountEmail,
 } from '../../adapters/providers/gcp/gcp-identities.js';
 
+// Google Resource Manager and the pinned google_project provider accept the same display-name alphabet.
+const GOOGLE_PROJECT_DISPLAY_NAME = /^[a-zA-Z0-9'" !-]{4,30}$/;
 const GCP_IAM_SERVICE = 'iam.googleapis.com';
 const DEFAULT_GCP_REGION = 'us-central1';
 const GCP_ADC_SETUP_URL =
@@ -162,6 +165,7 @@ export async function runGcpBootstrap(
     gcpProjectId?: string;
     environment?: string;
     environmentProjectId?: string;
+    gcpProjectDisplayName?: string;
     scope?: string;
     billingAccountName?: string;
     recoverProjectState?: string;
@@ -214,6 +218,13 @@ export async function runGcpBootstrap(
     serviceAccountEmail,
     runtimeServiceAccountEmail
   );
+  if (params.gcpProjectDisplayName !== undefined && (!GOOGLE_PROJECT_DISPLAY_NAME.test(params.gcpProjectDisplayName)
+    || params.gcpProjectDisplayName !== params.gcpProjectDisplayName.trim())) {
+    return { success: false, mode, scope, error: 'Choose a Google project display name of 4–30 letters, numbers, hyphens, spaces, quotation marks or exclamation points, with no leading or trailing spaces.' };
+  }
+  if (params.gcpProjectDisplayName !== undefined && mode === 'confirm' && !params.gcpSetupPlanId) {
+    return { success: false, mode, scope, error: 'Confirm the requested Google project display name with the exact gcpSetupPlanId from its preview.' };
+  }
   if (params.gcpSetupPlanId !== undefined && (mode !== 'confirm' || !params.gcpSetupPlanId.trim() || params.recoverProjectState !== undefined)) {
     return { success: false, mode, scope, error: 'Use gcpSetupPlanId only when confirming the cloud plan shown by a bootstrap preview.' };
   }
@@ -221,7 +232,7 @@ export async function runGcpBootstrap(
     || !params.gcpProjectId || !params.billingAccountName?.trim())) {
     return { success: false, mode, scope, error: 'Project recovery requires the exact project ID, billing account and recovery reference from the preview. Omit confirm to request a local repair and a fresh plan.' };
   }
-  if (mode === 'confirm' && !params.billingAccountName?.trim()) {
+  if (mode === 'confirm' && params.gcpProjectDisplayName === undefined && !params.billingAccountName?.trim()) {
     const error = 'confirm=true requires an explicit billingAccountName from the open accounts shown by preview.';
     recordBootstrapAudit(params.project, 'gcp.bootstrap.failed', {
       outcome: 'failed',
@@ -253,6 +264,11 @@ export async function runGcpBootstrap(
     adcLoaded = true;
     sensitiveValues.add(accessToken);
     client = dependencies.createClient(accessToken);
+    if (params.gcpProjectDisplayName !== undefined) {
+      if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
+      return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+        retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+    }
     const observation = await observeBootstrapTarget(
       client,
       scope,
@@ -261,18 +277,24 @@ export async function runGcpBootstrap(
       runtimeServiceAccountEmail
     );
 
+    const displayName = observation.project ? observation.project.displayName : defaultProjectDisplayName(params.project.name, projectId.value);
+    if (displayName) target.displayName = displayName;
+
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
       if (!observation.billingAccounts.some((account) => account.open && account.name === params.billingAccountName!.trim())) {
         throw new Error('The selected billingAccountName is not an open billing account visible to Application Default Credentials.');
       }
-      if (observation.project && !hasGcpProjectSetup(params.project.id, projectId.value)) {
+      if (observation.project && !getGcpProjectSetupContribution(params.project.id, projectId.value, 'bootstrap')?.resources['google_project.hypervibe']) {
         throw new Error('This existing Google project is not owned by the project setup state. Hypervibe will not adopt it or replace its resources through bootstrap.');
       }
       if (observation.project) assertActiveProject(observation.project, projectId.value);
       if (observation.serviceAccount) assertActiveServiceAccount(observation.serviceAccount, projectId.value, serviceAccountEmail);
       if (observation.runtimeServiceAccount) assertActiveServiceAccount(observation.runtimeServiceAccount, projectId.value, runtimeServiceAccountEmail);
-      const configuration = buildGcpBootstrapConfiguration({ projectId: projectId.value,
+      if (!displayName) {
+        throw new Error('Google did not return the existing project display name. Preview setup again once it can be read.');
+      }
+      const configuration = buildGcpBootstrapConfiguration({ projectId: projectId.value, displayName,
         billingAccountName: params.billingAccountName.trim(), deployServiceAccountEmail: serviceAccountEmail,
         runtimeServiceAccountEmail, region: params.region });
       const projectNumber = observation.project?.name.match(/^projects\/([1-9][0-9]*)$/)?.[1];
@@ -365,6 +387,7 @@ export async function runGcpBootstrap(
     ]);
     if (!verifiedProject || !serviceAccount || !runtimeServiceAccount) throw new Error('Google project setup identities could not be verified after OpenTofu apply.');
     assertActiveProject(verifiedProject, projectId.value);
+    if (verifiedProject.displayName !== displayName) throw new Error('Google did not verify the planned project display name after apply. Preview the current project before continuing.');
     assertActiveServiceAccount(serviceAccount, projectId.value, serviceAccountEmail);
     assertActiveServiceAccount(runtimeServiceAccount, projectId.value, runtimeServiceAccountEmail);
     if (verifiedBilling?.billingAccountName !== billingAccountName || !verifiedBilling.billingEnabled) throw new Error('Google project billing did not converge after OpenTofu apply.');
@@ -553,7 +576,7 @@ export async function runGcpBootstrap(
 function bootstrapPreviewRetry(
   projectName: string,
   gcpProjectId: string,
-  selection: { environment?: string; scope?: string; region?: string }
+  selection: { environment?: string; scope?: string; region?: string; gcpProjectDisplayName?: string }
 ): {
   retryCall: Record<string, string>;
   retryCommand: string;
@@ -563,6 +586,7 @@ function bootstrapPreviewRetry(
     ...(selection.environment !== undefined ? { environment: selection.environment } : {}),
     ...(selection.scope ? { scope: selection.scope } : {}),
     ...(selection.region ? { region: selection.region } : {}),
+    ...(selection.gcpProjectDisplayName && { gcpProjectDisplayName: selection.gcpProjectDisplayName }),
     provider: 'cloudrun',
     action: 'bootstrap',
     gcpProjectId,
@@ -883,9 +907,12 @@ export function existingRepositoryGcpProjectId(scope: string): ReturnType<typeof
 function defaultGcpProjectId(project: Project, scope: string): ReturnType<typeof resolveGcpProjectId> {
   const existing = existingRepositoryGcpProjectId(scope);
   if (existing) return existing;
-  const name = project.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 17) || 'app';
-  const suffix = createHash('sha256').update(scope.toLowerCase()).digest('hex').slice(0, 8);
-  return resolveGcpProjectId(`hv-${name}-${suffix}`);
+  return resolveGcpProjectId(proposedGcpProjectId(project.name, scope.toLowerCase()));
+}
+
+function defaultProjectDisplayName(appName: string, projectId: string): string {
+  const name = appName.normalize('NFKD').replace(/\p{M}/gu, '').replace(/[^a-zA-Z0-9'" !-]+/g, ' ').trim().slice(0, 30).trimEnd();
+  return GOOGLE_PROJECT_DISPLAY_NAME.test(name) ? name : projectId;
 }
 
 function resolveGcpProjectId(
@@ -958,6 +985,7 @@ function safeObservation(observation: BootstrapObservation): Record<string, unkn
   return {
     project: observation.project === null ? 'absent' : 'present',
     projectState: observation.project?.state ?? 'absent',
+    ...(observation.project?.displayName && { projectDisplayName: observation.project.displayName }),
     billing: observation.billing?.billingEnabled === true ? 'linked' : 'not-linked',
     billingAccountName: observation.billing?.billingAccountName || null,
     iamService: observation.project === null

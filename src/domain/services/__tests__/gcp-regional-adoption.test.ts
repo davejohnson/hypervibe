@@ -58,14 +58,15 @@ function fixture() {
   const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async ({ approvedAddresses }) => ({ outcomes: Object.fromEntries(approvedAddresses.map((address) => [address, 'succeeded' as const])), diagnostics: [] }));
   let condition: 'owned' | 'foreign' | 'unknown' | 'malformed' | 'missing' | 'public' = 'owned';
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-    if (init?.method && init.method !== 'GET' && !url.endsWith(':getIamPolicy')) throw new Error('Provider infrastructure mutation is forbidden in the admission probe.');
+    const policyRead = new URL(url).pathname.endsWith(':getIamPolicy');
+    if (init?.method && init.method !== 'GET' && !(init.method === 'POST' && policyRead)) throw new Error('Provider infrastructure mutation is forbidden in the admission probe.');
     if (url.includes('cloudresourcemanager.googleapis.com/v3/projects/')) return Response.json({ projectId: gcpProjectId, name: 'projects/123456789', state: 'ACTIVE' });
     if (url.includes('serviceusage.googleapis.com/')) {
       const service = url.split('/').at(-1); return Response.json({ name: `projects/123456789/services/${service}`, parent: 'projects/123456789', config: { name: service }, state: 'ENABLED' });
     }
     if (url.includes('/serviceAccounts/')) {
       const email = decodeURIComponent(url.split('/serviceAccounts/')[1]!.split(':getIamPolicy')[0]!);
-      if (url.endsWith(':getIamPolicy')) return Response.json({ etag: 'test-etag', bindings: [{ role: 'roles/iam.serviceAccountUser', members: [`serviceAccount:${deploy}`] }, { role: 'roles/iam.serviceAccountTokenCreator', members: [`serviceAccount:${deploy}`] }] });
+      if (policyRead) return Response.json({ etag: 'test-etag', bindings: [{ role: 'roles/iam.serviceAccountUser', members: [`serviceAccount:${deploy}`] }, { role: 'roles/iam.serviceAccountTokenCreator', members: [`serviceAccount:${deploy}`] }] });
       return Response.json({ name: `projects/${gcpProjectId}/serviceAccounts/${email}`, projectId: gcpProjectId, email, uniqueId: email === runtime ? '123456789012345678902' : '123456789012345678901', disabled: false });
     }
     // Both resources hold content, so adoption depends on release evidence, not on being empty.
@@ -76,7 +77,7 @@ function fixture() {
       if (condition === 'unknown') return new Response('{}', { status: 403 });
       return Response.json({ name: condition === 'malformed' ? 'different-bucket' : bucket, projectNumber: '123456789', location: 'US', labels: { 'managed-by': condition === 'foreign' ? 'another-owner' : 'hypervibe' }, iamConfiguration: { uniformBucketLevelAccess: { enabled: true }, publicAccessPrevention: 'enforced' }, lifecycle: { rule: [{ action: { type: 'Delete' }, condition: { age: 14 } }] } });
     }
-    if (url.endsWith(':getIamPolicy')) {
+    if (policyRead) {
       if (condition === 'public') return Response.json({ bindings: [{ role: 'roles/artifactregistry.reader', members: ['allUsers'] }] });
       const resources = (configurations[0]?.files['project-setup.tf.json'] as { resource?: { google_project_iam_member?: Record<string, { role: string; member: string }> } } | undefined)?.resource?.google_project_iam_member ?? {};
       return Response.json({ bindings: Object.values(resources).map((entry) => ({ role: entry.role, members: [entry.member] })) });
@@ -88,8 +89,8 @@ function fixture() {
 }
 
 describe('legacy engine regional setup adoption', () => {
-  it('previews explicit imports for exact proven existing build resources', async () => {
-    const f = fixture(); const result = await runCloudPrepare(f.params);
+  it.each([undefined, gcpProjectId])('previews imports for the exact repository and bucket used by a release (project selection: %s)', async environmentProjectId => {
+    const f = fixture(); const result = await runCloudPrepare({ ...f.params, environmentProjectId });
     expect(result.success, String(result.error)).toBe(true);
     expect(f.configurations[0]?.imports).toMatchObject({ 'google_storage_bucket.build_source': bucket, [repositoryAddress]: repository });
     expect(JSON.stringify(f.configurations[0])).toContain('prevent_destroy');
@@ -156,7 +157,7 @@ describe('legacy engine regional setup adoption', () => {
   });
   it('keeps previously approved bootstrap resources in their existing contribution', async () => {
     const f = fixture();
-    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
     Object.keys(bootstrap.resources).forEach((address) => f.managed.add(address));
     const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: gcpProjectId, partition: 'project-shared' }, directory);
     ensureEngineStateDirectories(paths);
@@ -177,7 +178,7 @@ describe('legacy engine regional setup adoption', () => {
   });
   it('blocks a create for an observed existing resource when shared engine state is missing', async () => {
     const f = fixture();
-    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId: gcpProjectId, displayName: 'Hypervibe', billingAccountName: 'billingAccounts/123456-ABCDEF-789012', deployServiceAccountEmail: deploy, runtimeServiceAccountEmail: runtime });
     const paths = engineStatePaths({ provider: 'gcp', projectId: f.project.id, environmentId: gcpProjectId, partition: 'project-shared' }, directory);
     ensureEngineStateDirectories(paths);
     fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { bootstrap } }), { mode: 0o600 });

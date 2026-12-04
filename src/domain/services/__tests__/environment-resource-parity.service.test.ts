@@ -39,12 +39,12 @@ describe('environmentResourceWarnings', () => {
       repository: { hosting: { provider: 'unconfigured' } },
     });
     const warnings = environmentResourceWarnings(input);
-    expect(warnings).toHaveLength(3);
+    expect(warnings).toHaveLength(10);
     expect(warnings.some((warning) => warning.includes('only in "staging": service:reports'))).toBe(true);
-    expect(warnings.join('\n')).not.toContain('localOnly');
-    expect(warnings.join('\n')).not.toContain('repository');
-    expect(environmentResourceWarnings(input, 'production')).toHaveLength(2);
-    expect(environmentResourceWarnings(input, 'local')).toEqual([]);
+    expect(warnings.join('\n')).toContain('localOnly');
+    expect(warnings.join('\n')).toContain('repository');
+    expect(environmentResourceWarnings(input, 'production')).toHaveLength(4);
+    expect(environmentResourceWarnings(input, 'local')).toHaveLength(4);
     const reversed = { ...input, environments: Object.fromEntries(Object.entries(input.environments).reverse()) };
     expect(environmentResourceWarnings(reversed)).toEqual(warnings);
   });

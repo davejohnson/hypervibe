@@ -1,7 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
+import { checkoutPreview } from '../../lib/workspace-context.js';
+import { legacyEnvironmentName, resolveLegacyDeployBranch, retainInstalledRepositoryOwner } from '../services/spec.service.js';
 import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/repositories/spec.repository.js';
 import { HvError } from '../../application/results.js';
 import type { Project } from '../entities/project.entity.js';
-import { projectSpecSchema, type ProjectSpec, type EnvironmentSpec, type ServiceSpec } from './spec.schema.js';
+import { currentProjectSpecSchema, projectSpecSchema, type ProjectSpec, type EnvironmentSpec, type ServiceSpec } from './spec.schema.js';
 import {
   preflightRepoSpecWrite,
   readRepoSpecFile,
@@ -35,22 +38,19 @@ interface LegacyDesiredState {
   migrations?: { mode?: 'none' | 'releaseCommand' | 'tool'; runInDeploy?: boolean; command?: string };
 }
 
-function classifyEnvironmentName(name: string): 'staging' | 'production' | null {
-  const normalized = name.trim().toLowerCase();
-  if (normalized.includes('prod')) return 'production';
-  if (normalized.includes('stag')) return 'staging';
-  return null;
-}
-
 /**
  * Convert a legacy policies.desiredState blob into a v1 ProjectSpec.
  * Returns null when the project has no legacy desired state.
  */
-export function desiredStateToSpec(project: Project): ProjectSpec | null {
+type LegacySpecEdit = { primaryEnvironment?: unknown; environments?: Record<string, { deploy?: { branch?: unknown } } | null> };
+
+export function desiredStateToSpec(project: Project, proposed?: unknown): ProjectSpec | null {
   const desired = (project.policies as { desiredState?: LegacyDesiredState })?.desiredState;
   if (!desired || typeof desired !== 'object') return null;
 
-  const envName = desired.environmentName?.trim() || 'staging';
+  const edit = proposed as LegacySpecEdit | undefined;
+  const envName = legacyEnvironmentName(project.id, desired.environmentName, edit?.primaryEnvironment);
+  if (!envName) throw new HvError('VALIDATION', 'Several installed environments could own the legacy settings. Record primaryEnvironment in hv_spec to select the existing target.');
 
   const services: Record<string, ServiceSpec> = {};
   const serviceNames = new Set<string>(desired.services ?? []);
@@ -78,13 +78,15 @@ export function desiredStateToSpec(project: Project): ProjectSpec | null {
     };
   }
 
-  const branchKind = classifyEnvironmentName(envName);
-  const branch = desired.deploy?.strategy === 'branch'
-    ? desired.deploy.branch
-      ?? (branchKind === 'production' ? desired.deploy.branches?.production : undefined)
-      ?? (branchKind === 'staging' ? desired.deploy.branches?.staging : undefined)
-      ?? 'main'
-    : undefined;
+  const selection = desired.deploy?.strategy === 'branch' ? resolveLegacyDeployBranch(project, envName, desired.deploy) : undefined;
+  let branch: string | undefined;
+  if (selection && 'error' in selection) {
+    const supplied = edit?.environments?.[envName]?.deploy?.branch;
+    if (typeof supplied !== 'string' || !supplied.trim()) throw new HvError('VALIDATION', selection.error);
+    branch = supplied;
+  } else {
+    branch = selection?.branch;
+  }
 
   const environment: EnvironmentSpec = {
     hosting: { provider: project.defaultPlatform },
@@ -175,6 +177,7 @@ export interface SpecResult {
   source?: { kind: 'repo'; path: string } | { kind: 'local' };
   envTemplate?: { path: string; addedKeys: string[]; commentedKeys: string[] };
   environmentEnvFiles?: import('./repo-env-file.js').RepoEnvFileWrite[];
+  removedEnvironmentEnvFiles?: import('./repo-env-file.js').RepoEnvFileRemoval[];
   localEnv?: {
     path: string;
     addedKeys: string[];
@@ -268,12 +271,26 @@ function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'wr
 export class SpecStore {
   private repo = new ProjectSpecRepository();
 
-  /** Read the desired input for editing or discovery without recording a revision or creating local files. */
-  preview(project: Project): ProjectSpec | null {
+  private withRepositoryOwner(projectId: string, spec: ProjectSpec, previous?: ProjectSpec): ProjectSpec {
+    const issue = retainInstalledRepositoryOwner(projectId, spec, previous);
+    if (issue) throw new HvError('VALIDATION', issue);
+    return spec;
+  }
+
+  /** Read desired input for editing without recording a revision or creating local files. */
+  preview(project: Project, proposed?: unknown): ProjectSpec | null {
     const repoSpec = readRepoSpecFile();
-    if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) return repoSpec.spec;
+    if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
+      return this.withRepositoryOwner(project.id, repoSpec.spec);
+    }
     const latest = this.repo.findLatest(project.id);
-    return latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project);
+    const spec = latest ? parseStoredSpec(latest, project.id) : desiredStateToSpec(project, proposed);
+    return spec && this.withRepositoryOwner(project.id, spec);
+  }
+
+  /** Read settings for observation. A new checkout may preview settings before its first recorded revision. */
+  inspect(project: Project): ProjectSpec | null {
+    return this.getForInspection(project)?.spec ?? this.preview(project);
   }
 
   /** Inspect already recorded desired state without adopting edits or bootstrapping legacy projects. */
@@ -284,11 +301,14 @@ export class SpecStore {
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       if (!sameSpec(spec, repoSpec.spec)) {
-        throw new Error('Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.');
+        throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.', {
+          hint: `Review ${repoSpec.path}. To record the checkout setup on this device, run hv_spec project=${JSON.stringify(project.name)} spec={} and repeat the preview.`,
+          next: ['hv_spec'],
+        });
       }
-      return { spec, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
+      return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
     }
-    return { spec, revision: latest.revision, source: { kind: 'local' } };
+    return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'local' } };
   }
 
   /**
@@ -296,29 +316,24 @@ export class SpecStore {
    * blob into revision 1 the first time a project is read.
    */
   get(project: Project): SpecResult | null {
+    if (checkoutPreview.getStore()) return this.getForInspection(project);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);
-      if (latest) {
-        // The validated repository document is authoritative. An older cached
-        // revision may no longer satisfy the current schema; retain its history
-        // and adopt the repository as a new revision instead of blocking repair.
-        // Corrupt JSON still fails in the repository reader, and cache-only
-        // reads below continue to fail closed on invalid desired state.
-        const parsed = projectSpecSchema.safeParse(latest.document);
-        if (parsed.success && sameSpec(parsed.data, repoSpec.spec)) {
-          return { spec: repoSpec.spec, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
-        }
+      const effective = this.withRepositoryOwner(project.id, structuredClone(repoSpec.spec));
+      // A repaired repository document can supersede an invalid historical revision.
+      const previous = latest && projectSpecSchema.safeParse(latest.document);
+      if (latest && previous?.success && sameSpec(previous.data, repoSpec.spec)) {
+        return { spec: effective, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
       }
-
       const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, repoSpec.spec);
-      return { spec: repoSpec.spec, revision: row.revision, source: { kind: 'repo', path: repoSpec.path }, adopted: true };
+      return { spec: effective, revision: row.revision, source: { kind: 'repo', path: repoSpec.path }, adopted: true };
     }
 
     const latest = this.repo.findLatest(project.id);
     if (latest) {
       return {
-        spec: parseStoredSpec(latest, project.id),
+        spec: this.withRepositoryOwner(project.id, parseStoredSpec(latest, project.id)),
         revision: latest.revision,
         source: { kind: 'local' },
       };
@@ -333,7 +348,7 @@ export class SpecStore {
       spec: converted,
       revision: row.revision,
       source: written ? { kind: 'repo', path: written.path } : { kind: 'local' },
-      ...(written ? { envTemplate: written.envTemplate, localEnv: written.localEnv, environmentEnvFiles: written.environmentEnvFiles } : {}),
+      ...(written ? { envTemplate: written.envTemplate, localEnv: written.localEnv, environmentEnvFiles: written.environmentEnvFiles, removedEnvironmentEnvFiles: written.removedEnvironmentEnvFiles } : {}),
     };
   }
 
@@ -343,24 +358,42 @@ export class SpecStore {
     return parseStoredSpec(row, projectId);
   }
 
+  latestRevision(projectId: string): number {
+    return this.repo.findLatest(projectId)?.revision ?? 0;
+  }
+
+  /** A delayed edit can commit only while its checkout and journal inputs are still current. */
+  replacePreview(project: Project, spec: ProjectSpec, expected: { revision: number; spec: ProjectSpec | null }, patch: unknown): SpecResult {
+    return this.repo.withWriteTransaction(() => {
+      if (this.latestRevision(project.id) !== expected.revision || !isDeepStrictEqual(this.preview(project, patch), expected.spec)) {
+        throw new HvError('VALIDATION', 'Project settings changed while this edit was being prepared.', {
+          hint: 'Read the current settings with hv_spec, then retry the changes that still apply.',
+        });
+      }
+      return this.replace(project, spec);
+    });
+  }
+
   /** Replace the spec wholesale. Returns the new revision. */
   replace(project: Project, spec: unknown): SpecResult {
-    const parsed = projectSpecSchema.parse(spec);
+    const parsed = currentProjectSpecSchema.parse(spec);
     if (parsed.project !== project.name) {
       throw new Error(`Spec project "${parsed.project}" does not match target project "${project.name}".`);
     }
     // Validate the repository source of truth and local-env safety boundary
     // before appending a revision. A failed repo write must not leave the
     // journal claiming desired state that never reached the checkout.
-    const preflight = preflightRepoSpecWrite(parsed, undefined, project.gitRemoteUrl);
     const latest = this.repo.findLatest(project.id);
+    const previous = latest && projectSpecSchema.safeParse(latest.document);
+    this.withRepositoryOwner(project.id, parsed, previous?.success ? previous.data : undefined);
+    const preflight = preflightRepoSpecWrite(parsed, undefined, project.gitRemoteUrl);
     const written = preflight ? writePreflightedRepoSpecFile(parsed, preflight) : null;
     const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, parsed);
     return {
       spec: parsed,
       revision: row.revision,
       source: written ? { kind: 'repo', path: written.path } : { kind: 'local' },
-      ...(written ? { envTemplate: written.envTemplate, localEnv: written.localEnv, environmentEnvFiles: written.environmentEnvFiles } : {}),
+      ...(written ? { envTemplate: written.envTemplate, localEnv: written.localEnv, environmentEnvFiles: written.environmentEnvFiles, removedEnvironmentEnvFiles: written.removedEnvironmentEnvFiles } : {}),
     };
   }
 

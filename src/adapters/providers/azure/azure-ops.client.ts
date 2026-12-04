@@ -13,6 +13,14 @@ import { azureSecretName } from './tofu/azure-engine.config.js';
 type Fetch = typeof fetch;
 export type AzureAccess = Pick<AzureEngineCredentials, 'tenantId' | 'clientId' | 'clientSecret'>;
 export const ARM = 'https://management.azure.com';
+/**
+ * Azure reports a location by name ("westus2") or by display name ("West US 2"), depending on the resource type.
+ * Container Apps answer with the display name (observed live on 2026-12-01).
+ */
+export const sameAzureLocation = (a: unknown, b: unknown): boolean => typeof a === 'string' && typeof b === 'string'
+  && a.replace(/\s+/g, '').toLowerCase() === b.replace(/\s+/g, '').toLowerCase();
+/** A systemData time. Container Apps omit the zone ("2026-12-01T06:10:33.4291288", observed live); the time is UTC either way. */
+export const AZURE_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/i;
 export const AZURE_SCOPES = {
   arm: 'https://management.azure.com/.default',
   vault: 'https://vault.azure.net/.default',

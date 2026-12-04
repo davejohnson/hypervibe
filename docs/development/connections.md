@@ -84,11 +84,11 @@ Redacting a failed provider observation must preserve a closed, locally classifi
 
 ## DG-093
 
-Generated dotenv placeholders must be commented, idempotent, value-free, and receipt-bearing: never overwrite an existing value, never write before proving each exact private env path is untracked and repository-ignored, never make an ignored template trackable until every assignment is proven empty, reject symlinks and special files, remove group/world access without adding owner permissions, treat blanks as missing, and never copy provider credentials into runtime or environment-specific deploy files. Enforce default private-file permissions in the shared env loader so plan and deploy paths cannot diverge; explicitly selected arbitrary files remain owner-controlled. Refresh Hypervibe-owned guidance when its source contract changes, while leaving owner comments and values intact. Test the composed scaffold-then-load path so a generated empty slot cannot mask a selected base value.
+Generated dotenv placeholders must be commented, idempotent, value-free, and receipt-bearing: never overwrite an existing value, never write before proving each exact private env path is untracked and repository-ignored, never make an ignored template trackable until every assignment is proven empty, reject symlinks and special files, remove group/world access without adding owner permissions, treat blanks as missing, and never copy provider credentials into runtime or environment-specific deploy files. A plan reads existing private, Git-ignored default files and combines eligible base and environment-specific values in memory. After editing an input file, run `hv_plan` and review the new plan before applying. Setup writes protect those files. If an existing default file allows group or other access, explain how to restrict it before loading it. Explicitly selected arbitrary files remain owner-controlled. Refresh Hypervibe-owned guidance when its source contract changes, while leaving owner comments and values intact. Write these fill-in slots only for environments that read their values from local files (Railway). Google Cloud, AWS and Azure environments collect outside keys on the local page and keep them in the cloud's secret store, so they get no slots and no empty `.env.<environment>` file; a value already saved in such a file stays and is still offered on the page. When a key leaves the setup, remove its empty slot and the Hypervibe comment above it from the private files and the template; a line that holds a value, a slot under the owner's own comment and a connection key's slot stay. Keys for Hypervibe's own connections that a local page takes (the SendGrid management key, the Railway token, the GitHub package key and the Cloudflare API token) get no slot: `hv_connections action="connect"` opens the page, checks the key with the provider and stores it encrypted, so it never sits in the app's files. A slot is still written for such a key only when the same connection also needs a value the page cannot take (a Cloudflare account ID or registrar token), because one file reference then reads them together. When Hypervibe next prepares `.env`, remove the empty slot an earlier version wrote for these keys, under either Hypervibe comment form; never touch a line that holds a value or sits under the owner's own comment. A key already kept in a private file keeps working through its `credentialsRef`. Test the composed scaffold-then-load path so a generated empty slot cannot mask a selected base value.
 
 ## DG-094
 
-Provider-declared local credential inputs must have one opinionated env slot per credential role, and every such slot must be classified as control-plane-only by the deploy-env boundary. Keep compatibility aliases out of generated placeholder lists.
+Provider-declared local credential inputs must have one opinionated env slot per credential role, and every such slot must be classified as control-plane-only by the deploy-env boundary. Keep compatibility aliases out of generated placeholder lists. A role Hypervibe takes on its local page keeps its declared name, so a value already in a file stays control-plane-only, but gets no generated slot (DG-093).
 
 ## DG-101
 
@@ -175,6 +175,14 @@ Project context selects the command's repository; it does not widen a connection
 durable scope. Keep control-plane inputs out of runtime dotenv projection and
 preserve the [reserved runtime namespace](../reserved-runtime-env.md).
 
+A Stripe key scoped to the selected payment connection identifies its own live
+or sandbox mode. If the connection is shared or supplies both keys, read
+`payments.stripe.mode` or the mode recorded with the environment's existing
+catalog and webhook bindings. A conflicting selection stops planning and apply.
+Old shared connections without a recorded mode need that setting before the
+next payment change. Treat a declared hosted environment named `local` like
+other environments when checking secret and ordinary variable coverage.
+
 The existing Stripe Projects credential source is read-only. It may inspect the
 active environment's redacted metadata and select declared keys from an existing,
 owner-only regular file inside the linked repository. Ambiguous configurations,
@@ -183,11 +191,57 @@ switch environments, mutate services or rotate credentials; the operator perform
 those actions explicitly and then renews the verified Hypervibe connection.
 
 
+## GitHub browser sign-in
+
+`hv_connections provider="github" action="connect"` signs in through Hypervibe's GitHub App
+([hypervibe-auth](https://github.com/apps/hypervibe-auth)) with GitHub's device flow. The person enters a short code
+on github.com and chooses which repositories the app may use; nothing is created or pasted. Hypervibe holds no app
+secret.
+
+- A code waiting for approval is kept encrypted in the data directory (`github-sign-in.pending`), so a second CLI
+  run continues the same sign-in at GitHub's pace. It is removed on approval, decline or expiry.
+- One sign-in per computer, saved as the unscoped GitHub connection, so every project uses it. A pasted key saved
+  for one repository still takes precedence for that repository until it is removed.
+- GitHub's access lasts eight hours. Hypervibe renews it before a command when under an hour is left. Each renewal
+  token works once, so only the holder of the renewal lock (`github-renewal.lock` in the data directory) calls
+  GitHub. Its answer is always saved onto the sign-in it renewed, keeping anything another write added to that row
+  meanwhile (a package key); a different sign-in or pasted key that replaced it is left alone.
+- A renewal GitHub rejects marks the connection failed, and the next `connect` starts a new sign-in. An unreachable
+  GitHub leaves the saved access unchanged. A process that dies between GitHub's answer and the save loses the
+  renewal token; the person signs in again.
+- A repository the person has not included answers as absent. `connect` reports that as "choose repositories" with
+  the app's install link, and keeps "could not check" separate.
+- The sign-in cannot read GitHub Packages; GitHub accepts only classic keys there. One pasted `read:packages` key
+  (`packageReadToken`) therefore remains, and only for a host that pulls the app's private image from GitHub
+  (`requiresGitHubPackagePull`, today Railway). It is saved on the verified GitHub connection Hypervibe uses for the
+  repository: the sign-in (no scope), or a key saved earlier for that repository or its owner. The key on the sign-in
+  is shared by every Railway app on this computer; replacing it changes what all of them use on their next apply.
+  Renewals keep it. A new sign-in keeps it only for the same account, judged by GitHub's number for the account
+  (a name can be renamed and claimed by someone else); a sign-in saved before that number was recorded does not
+  carry it over.
+- Setup guidance for GitHub is the sign-in. It contains no key-creation link, and asks for the package key only when
+  the caller names it for such a host. Keys pasted before the sign-in existed keep working; nothing tells a person
+  to create another.
+- Saved GitHub access never leaves Hypervibe. A deploy passes the repository address and revision only, never the
+  access itself, which GitHub cancels at each renewal.
+
+When GitHub rejects a saved access token with HTTP 401 and `Bad credentials`
+during an ordinary API request, the matching connection shows failed verification.
+Replace the failed token in Connections. Hypervibe checks that the same credential
+is still saved before recording the failure. Browser sign-ins use the renewal flow
+above. [GitHub REST authentication](https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api#failed-login-limit)
+
+Verified live on 2026-12-02 with `hypervibe-auth`: sign-in, renewal without a secret, an included repository,
+reading workflows, secret names and the billing usage report, and that GitHub rejects the previous access straight
+after a renewal. Not yet verified: writes, organization-owned repositories, and adding the package key to a
+signed-in connection against live GitHub (covered by local tests only).
+Tracking: [#991](https://github.com/davejohnson/hypervibe/issues/991).
+
 ## Credential roles during setup
 
-A GitHub management connection uses the explicitly selected repository PAT. Private image pulls use the separately assigned package-read role. Hypervibe suggests `HYPERVIBE_GITHUB_TOKEN` and `HYPERVIBE_GITHUB_PACKAGES_TOKEN` as reference names. Existing private references and explicitly mapped names still work, including an intentionally shared source mapped to both fields. A token with package permissions is assigned to the package role only when configured for that role. A build may receive a package credential as `NODE_AUTH_TOKEN`. GitHub itself issues the per-job `GITHUB_TOKEN`.
+GitHub repository access comes from the [browser sign-in](#github-browser-sign-in). The package key above is the only GitHub value a person supplies. They paste it on the local page that `hv_connections provider="github" action="connect" role="packageReadToken"` opens; `HYPERVIBE_GITHUB_PACKAGES_TOKEN` is the name Hypervibe suggests for the key on GitHub and for an existing file reference. GitHub itself issues the per-job `GITHUB_TOKEN`.
 
-For SendGrid, use a scoped private reference for the management connection and a separate `SENDGRID_API_KEY` runtime secret with `mail.send`. The suggested management reference name is `HYPERVIBE_SENDGRID_API_KEY`. Environments and repository secrets with the same destination name are separate consumers. Record the scope when reviewing their inventory. [GitHub package authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [SendGrid key permissions](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys).
+For SendGrid, paste the management key on the local page that `hv_connections provider="sendgrid" action="connect"` opens (Railway's token works the same way with `provider="railway"`), and use a separate `SENDGRID_API_KEY` runtime secret with `mail.send`. `HYPERVIBE_SENDGRID_API_KEY` remains the name for a management key already kept in a private file. Environments and repository secrets with the same destination name are separate consumers. Record the scope when reviewing their inventory. [GitHub package authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [SendGrid key permissions](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys).
 
 ## Package tokens in managed builds
 

@@ -17,7 +17,7 @@ import { parseGitHubDelegatedBindings } from '../domain/services/github-infrastr
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { managedCiCredentialSources } from '../domain/services/ci-deploy.service.js';
 import { isProviderOnlyDeployEnvKey, loadDeployEnvFile } from '../domain/services/deploy-env-file.js';
-import { gcpConnectionScope } from '../domain/services/gcp-environment-target.js';
+import { findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { githubActionsCanonicalEnvironment, resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -156,7 +156,7 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
         const info = lstatSync(file);
         if (!info.isFile() || info.size > 1024 * 1024) { gaps.add('A local dotenv candidate is not a bounded regular file; it was not read.'); continue; }
         const values = parseEnvFile(file); exactValues.push(...Object.values(values));
-        const selected = loadDeployEnvFile({ envFile: file, syncEnvSpecific: false,
+        const selected = loadDeployEnvFile({ envFile: file,
           mode: desired ? desired.envFile?.mode : 'off', includeKeys: desired?.envFile?.include, excludeKeys: desired?.envFile?.exclude });
         local.push({ path: file, values, selected: new Set(Object.keys(selected?.vars ?? {})) });
       } catch (error) {
@@ -438,7 +438,7 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
     const metadata = definition.metadata;
     const gcpTarget = usesGcpEnvironmentConnection(metadata.name) ? desired?.hosting.gcpProjectId : undefined;
     const best = gcpTarget
-      ? (repository ? ctx.repos.connections.findByProviderAndScope(metadata.name, gcpConnectionScope(repository, gcpTarget)) : null)
+      ? (repository ? findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, [metadata.name], project.gitRemoteUrl, gcpTarget) : null)
       : ctx.repos.connections.findBestMatchFromHints(metadata.name, getProjectScopeHints(project));
     const selectedIds = new Set([best?.id, ...ciTargets.flatMap(target => target.sources.map(source => source.connectionId))]);
     for (const connection of ctx.repos.connections.findAllByProvider(metadata.name).filter(connection => selectedIds.has(connection.id))) {
@@ -455,7 +455,10 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
       try { credentials = ctx.secretStore.decryptObject(connection.credentialsEncrypted); }
       catch { gaps.add('A saved connection could not be read; credential source evidence is incomplete.'); continue; }
       const inputs = providerRegistry.getMetadata(metadata.name)?.credentials?.localEnvInputs ?? [];
-      const roles = inputs.length ? inputs : [{ envKey: '', credentialKeys: [metadata.credentials?.defaultScalarKey ?? 'credential'], comment: `${metadata.displayName} provider access` }];
+      // A provider's main credential is listed even when no local slot is suggested for it (GitHub's comes from the browser sign-in).
+      const mainKey = metadata.credentials?.defaultScalarKey ?? 'credential';
+      const roles = inputs.some(input => input.credentialKeys.includes(mainKey)) ? inputs
+        : [{ envKey: '', credentialKeys: [mainKey], comment: `${metadata.displayName} provider access` }, ...inputs];
       for (const input of roles) {
         for (const key of input.credentialKeys.filter(key => typeof credentials[key] === 'string')) {
           exactValues.push(credentials[key] as string);

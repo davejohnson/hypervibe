@@ -1,3 +1,6 @@
+import { hostname } from 'node:os';
+import { legacyApplyOwnerIsGone } from '../legacy-apply-owner.js';
+import { productionSource } from '../../../lib/production-source.js';
 import { randomUUID } from 'crypto';
 import { lstatSync } from 'node:fs';
 import { runPlanReportPath, writeRunPlanReport } from '../../storage/plan-report-files.js';
@@ -5,6 +8,7 @@ import { getDb } from '../sqlite.adapter.js';
 import { parseJsonColumn } from '../json.codec.js';
 import { runPlanColumnSchema, runReceiptsColumnSchema } from '../column.schemas.js';
 import type { Run, CreateRunInput, RunStatus, RunReceipt } from '../../../domain/entities/run.entity.js';
+import { engineSegmentOf, type AppliedEngineDeclaration, type EngineRetirementScope, type EngineStateIdentity } from '../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../domain/plan/plan.types.js';
 
 export interface ReserveApplyInput {
@@ -31,7 +35,85 @@ function isSavedPlan(run: Run): boolean {
   return run.type === 'plan' && 'kind' in run.plan && run.plan.kind === 'hv_plan';
 }
 
+/** A grouped action can remove one address while creating or updating another. */
+function retainedAfterApply(action: PlanAction, address: string): boolean {
+  const segment = engineSegmentOf(action);
+  if (!segment || new Set(segment.addresses).size !== segment.addresses.length
+    || (action.type === 'destroy' && segment.addresses.length === 1)) return false;
+  if (segment.operations !== undefined) {
+    const operation = segment.operations?.[address];
+    return operation === 'create' || operation === 'update' || operation === 'replace' || operation === 'import';
+  }
+  if (action.type === 'create' || action.type === 'update' || segment.addresses.length === 1) return true;
+
+  // Older plans recorded the individual operations in their generated review sentence.
+  // Require an exact clause for every segment address, in the same order, before using it.
+  const prefix = 'OpenTofu will ';
+  if (typeof action.reason !== 'string' || !action.reason.startsWith(prefix) || !action.reason.endsWith('.')) return false;
+  const clauses = action.reason.slice(prefix.length, -1).split(', ');
+  if (clauses.length !== segment.addresses.length) return false;
+  const operations = clauses.map((clause, index) => {
+    const match = /^(create|update|replace|delete|adopt the explicitly selected existing) (\S+)$/.exec(clause);
+    return match?.[2] === segment.addresses[index] ? match?.[1] : undefined;
+  });
+  return operations.every(Boolean) && (action.type !== 'destroy' || operations.includes('delete'))
+    && operations[segment.addresses.indexOf(address)] !== 'delete';
+}
+
+export const INTERRUPTED_APPLY = 'The process that started this apply stopped before it finished, so its outcome is unknown. Check the environment with hv_status, then plan again.';
+
+/**
+ * True only when the apply was started on this computer by a process that no longer exists. An apply with no
+ * recorded owner, or one started elsewhere, is left alone: it may still be running.
+ */
+export function applyOwnerIsGone(owner: unknown): boolean {
+  const { pid, host } = (owner ?? {}) as { pid?: unknown; host?: unknown };
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || host !== hostname() || pid === process.pid) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
 export class RunRepository {
+  /** Only the latest attempt that could have changed the resource can prove ownership. */
+  appliedEngineDeclarations(state: EngineStateIdentity, scope: EngineRetirementScope, addresses: string[]): AppliedEngineDeclaration[] {
+    if (!addresses.length || state.partition !== 'environment' || state.provider !== scope.provider) return [];
+    const rows = getDb().prepare(`
+      WITH history AS (
+        SELECT o.key AS address, o.value AS outcome, p.plan AS document, a.value AS action,
+          r.value AS receipt, ROW_NUMBER() OVER (PARTITION BY o.key ORDER BY u.rowid DESC, r.key DESC) AS latest
+        FROM runs u JOIN runs p ON p.id = json_extract(u.plan, '$.planRunId')
+        JOIN json_each(u.receipts) r JOIN json_each(r.value, '$.result.outcomes') o
+        JOIN json_each(p.plan, '$.actions') a ON json_extract(a.value, '$.id') = json_extract(r.value, '$.step')
+        WHERE u.project_id = ? AND u.environment_id = ? AND u.type = 'apply'
+          AND p.project_id = u.project_id AND p.environment_id = u.environment_id AND p.type = 'plan'
+          AND o.key IN (SELECT value FROM json_each(?))
+          AND o.value IS NOT 'not_started'
+          AND json_extract(r.value, '$.result.engineSegment') = 'opentofu:' || json_extract(p.plan, '$.engine.planId')
+      )
+      SELECT address, json_extract(document, '$.engine.planId') AS planId,
+        json_extract(action, '$.metadata.engineSegment.configurationDigest') AS configurationDigest,
+        json_extract(action, '$.id') AS actionId, json_extract(action, '$.resource.kind') AS kind,
+        json_extract(action, '$.resource.name') AS name, json_extract(document, ?) AS target, action
+      FROM history
+      WHERE latest = 1 AND outcome = 'succeeded'
+        AND json_extract(document, '$.kind') = 'hv_plan' AND json_extract(document, '$.scope') = 'infrastructure-engine'
+        AND json_extract(document, '$.engine.teardown') IS NOT 1
+        AND json_extract(document, '$.engine.state.provider') = ?
+        AND json_extract(document, '$.engine.state.partition') = 'environment'
+        AND json_extract(document, '$.engine.state.projectId') = ? AND json_extract(document, '$.engine.state.environmentId') = ?
+        AND json_extract(action, '$.resource.provider') = ? AND json_extract(action, '$.verified') = 1
+        AND json_extract(action, '$.type') IN ('create', 'update', 'replace', 'destroy')
+        AND json_extract(action, '$.metadata.engineSegment.id') = json_extract(receipt, '$.result.engineSegment')
+        AND address IN (SELECT value FROM json_each(action, '$.metadata.engineSegment.addresses'))
+    `).all(state.projectId, state.environmentId, JSON.stringify(addresses), '$.engine.' + scope.provider,
+      scope.provider, state.projectId, state.environmentId, scope.provider) as Array<AppliedEngineDeclaration & { target: string | null; action: string }>;
+    return rows.flatMap(({ target: rawTarget, action, ...proof }) => {
+      const target = JSON.parse(rawTarget ?? 'null') as Record<string, unknown> | null;
+      if (!target || !Object.entries(scope).every(([key, value]) => key === 'provider' || target[key] === value)) return [];
+      return retainedAfterApply(JSON.parse(action) as PlanAction, proof.address) ? [proof] : [];
+    });
+  }
+
   create(input: CreateRunInput): Run {
     if (input.type === 'apply') {
       throw new Error('Apply runs must be created with RunRepository.reserveApply().');
@@ -40,6 +122,9 @@ export class RunRepository {
     const db = getDb();
     const id = randomUUID();
     const now = new Date().toISOString();
+
+    const source = input.type === 'plan' ? productionSource.getStore() : undefined;
+    const plan = source !== undefined ? { ...input.plan, productionSource: source } : input.plan;
 
     // A report write failure must not leave an undisclosed executable plan.
     return db.transaction(() => {
@@ -52,7 +137,7 @@ export class RunRepository {
         input.environmentId,
         input.type,
         'pending',
-        JSON.stringify(input.plan ?? {}),
+        JSON.stringify(plan ?? {}),
         JSON.stringify([]),
         now
       );
@@ -119,6 +204,12 @@ export class RunRepository {
           candidate.plan,
           `runs.plan (${candidate.id})`
         ) as Record<string, unknown>;
+        // An apply whose process died can never finish. Close it here, or it would hold its environment for good.
+        if (applyOwnerIsGone(activeDocument.owner)) {
+          db.prepare(`UPDATE runs SET status = 'failed', error = ?, completed_at = ? WHERE id = ? AND status = 'running'`)
+            .run(INTERRUPTED_APPLY, new Date().toISOString(), candidate.id);
+          return false;
+        }
         const locked = Array.isArray(activeDocument.lockEnvironmentIds)
           ? activeDocument.lockEnvironmentIds.filter((value): value is string => typeof value === 'string')
           : [];
@@ -164,6 +255,7 @@ export class RunRepository {
           environmentName: input.environmentName,
           specRevision: input.specRevision,
           lockEnvironmentIds: [...requestedEnvironmentIds],
+          owner: { pid: process.pid, host: hostname() },
           ...(requestedResourceKeys.size ? { lockResourceKeys: [...requestedResourceKeys].sort() } : {}),
         }),
         JSON.stringify([]),
@@ -181,6 +273,20 @@ export class RunRepository {
     return row ? this.mapRow(row) : null;
   }
 
+  /** Preserve receipts and the unknown outcome. Current and foreign owner records follow the normal reservation path. */
+  markLegacyApplyInterrupted(run: Run): Run | undefined {
+    if (run.type !== 'apply' || 'owner' in run.plan || !('planRunId' in run.plan) || typeof run.plan.planRunId !== 'string') return;
+    if (run.status === 'failed' && run.error === INTERRUPTED_APPLY) return run;
+    const db = getDb();
+    if (run.status !== 'running' || !run.startedAt || !legacyApplyOwnerIsGone(db.name, run.startedAt)) return;
+    db.prepare(`UPDATE runs SET status = 'failed', error = ?, completed_at = ?
+      WHERE id = ? AND project_id = ? AND environment_id = ? AND type = 'apply' AND status = 'running'
+      AND started_at = ? AND json_type(plan, '$.owner') IS NULL AND json_extract(plan, '$.planRunId') = ?`)
+      .run(INTERRUPTED_APPLY, new Date().toISOString(), run.id, run.projectId, run.environmentId, run.startedAt.toISOString(), run.plan.planRunId);
+    const current = this.findById(run.id);
+    if (current?.status === 'failed' && current.error === INTERRUPTED_APPLY) return current;
+  }
+
   findByProjectId(projectId: string, limit = 50): Run[] {
     const db = getDb();
     const rows = db.prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?').all(projectId, limit) as Record<string, unknown>[];
@@ -191,6 +297,49 @@ export class RunRepository {
     const db = getDb();
     const rows = db.prepare('SELECT * FROM runs WHERE environment_id = ? ORDER BY created_at DESC LIMIT ?').all(environmentId, limit) as Record<string, unknown>[];
     return rows.map((row) => this.mapRow(row));
+  }
+
+  /** An unresolved submission survives unrelated plans, terminated processes and later observation attempts. */
+  latestNativeReleaseReceipt(environmentId: string, step: string): RunReceipt | undefined {
+    const row = getDb().prepare(`
+      SELECT a.id FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId'), json_each(a.receipts) r
+      WHERE a.type = 'apply' AND a.environment_id = ? AND p.environment_id = a.environment_id AND p.project_id = a.project_id
+        AND p.type = 'plan' AND json_extract(p.plan, '$.scope') = 'native-commit-release'
+        AND json_extract(r.value, '$.step') = ? AND json_type(r.value, '$.result.commitSha') = 'text'
+      ORDER BY a.rowid DESC LIMIT 1
+    `).get(environmentId, step) as { id: string } | undefined;
+    return row && this.findById(row.id)?.receipts.slice().reverse().find(receipt => receipt.step === step && typeof receipt.result?.commitSha === 'string');
+  }
+
+  infrastructureAccessHistory(projectId: string, environmentId: string, environmentName: string) {
+    const db = getDb();
+    const scope = `p.type = 'plan' AND p.project_id = ? AND p.environment_id = ?
+      AND json_extract(p.plan, '$.scope') = 'infrastructure-engine'
+      AND json_extract(p.plan, '$.environmentName') = ?`;
+    const args = [projectId, environmentId, environmentName];
+    const plan = db.prepare(`SELECT p.id FROM runs p WHERE ${scope}
+      ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1`).get(...args) as { id: string } | undefined;
+    const apply = db.prepare(`SELECT a.* FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+      AND p.project_id = a.project_id AND p.environment_id = a.environment_id
+      WHERE a.type = 'apply' AND ${scope} AND (? = 0 OR a.status = 'succeeded')
+      ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`);
+    const attempt = (successful: boolean) => {
+      const row = apply.get(...args, Number(successful)) as Record<string, unknown> | undefined;
+      return row && this.mapRow(row);
+    };
+    const latest = attempt(false);
+    return { planId: plan?.id, latest, successful: latest?.status === 'succeeded' ? latest : attempt(true) };
+  }
+
+  findSuccessfulApplyForStep(projectId: string, environmentId: string, step: string): Run | null {
+    const row = getDb().prepare(`
+      SELECT runs.* FROM runs WHERE project_id = ? AND environment_id = ?
+        AND type = 'apply' AND status = 'succeeded'
+        AND EXISTS (SELECT 1 FROM json_each(runs.receipts) WHERE json_extract(value, '$.step') = ?
+          AND json_extract(value, '$.status') = 'success')
+      ORDER BY created_at DESC LIMIT 1
+    `).get(projectId, environmentId, step) as Record<string, unknown> | undefined;
+    return row ? this.mapRow(row) : null;
   }
 
   /** Durable release provenance must not expire behind unrelated recent activity. */

@@ -9,6 +9,9 @@ import {
   type CommandEnvelope,
   type CommandTableColumn,
 } from './results.js';
+import { actionForReport, reviewActionReason } from '../domain/plan/plan-report.js';
+import { describePlanAction, routinePlanActions } from '../presentation/plan-action-copy.js';
+import { providerName } from '../presentation/plan-report-map.js';
 
 type PresentationTone = 'success' | 'info' | 'warning' | 'danger';
 
@@ -38,6 +41,7 @@ const COMMAND_PRESENTATION = {
   hv_runs: { label: 'RUNS' },
   hv_secrets: { label: 'SECRETS' },
   hv_db_query: { label: 'DATABASE QUERY' },
+  hv_backup_file: { label: 'BACKUP FILE' },
   hv_deploy: { label: 'DEPLOY' },
   hv_rollback: { label: 'ROLLBACK' },
   hv_inspect: { label: 'INSPECT' },
@@ -103,7 +107,7 @@ function compactId(value: unknown, max = 18): string | undefined {
   return `${id.slice(0, 8)}…${id.slice(-(max - 9))}`;
 }
 
-function actionRows(actions: unknown[]): string[] {
+function driftRows(actions: unknown[]): string[] {
   const parsed = actions.map(record).filter((action): action is DataRecord => Boolean(action));
   if (parsed.length === 0) return [];
   const labels = parsed.map((action) => {
@@ -128,6 +132,54 @@ function actionRows(actions: unknown[]): string[] {
       lines.push(`   ↳ ${action.reason}`);
     }
   });
+  return lines;
+}
+
+function reviewedPlanActions(values: unknown[], confirmActions: unknown) {
+  const ids = Array.isArray(confirmActions) && confirmActions.every((id): id is string => typeof id === 'string')
+    ? new Set(confirmActions) : undefined;
+  return values.map(value => {
+    const raw = record(value);
+    const action = actionForReport(value, ids);
+    const needsApproval = action?.requiresConfirm ?? (ids?.has(stringValue(raw?.id) ?? '') ?? raw?.requiresConfirm === true);
+    return { raw, action, needsApproval };
+  });
+}
+
+function planChangeRows(entries: ReturnType<typeof reviewedPlanActions>, lightTone: boolean): string[] {
+  const lines: string[] = [];
+  for (const { raw, action, needsApproval } of entries) {
+    const resource = record(raw?.resource);
+    const id = action?.id ?? stringValue(raw?.id);
+    const type = action?.type ?? stringValue(raw?.type);
+    const provider = action?.provider ?? stringValue(resource?.provider);
+    const name = action?.name ?? stringValue(resource?.name) ?? id;
+    const reason = action ? action.reason : typeof raw?.reason === 'string' ? reviewActionReason(id, raw.reason) : undefined;
+    if (action) {
+      const { title, effect, more } = describePlanAction(action, lightTone);
+      lines.push(`${ACTION_ICONS[action.type]} ${title}`);
+      if (effect) lines.push('   ' + effect);
+      for (const fact of more ?? []) lines.push('   ' + fact);
+      for (const file of action.repositoryFiles ?? []) {
+        lines.push(`   ${file.path} · ${file.comments.join(' ') || 'Review the changes in the pull request.'}`);
+      }
+      if (reason && !effect?.includes(reason) && !more?.includes(reason)) lines.push('   ' + reason);
+    } else {
+      // Preserve known facts for unfamiliar command versions without interpreting a new operation or diff.
+      const verb = type ? `Recorded action “${type}”` : 'Recorded change';
+      lines.push(`• ${verb}${name ? ' for ' + name : ''}. This version cannot describe its effect.`);
+      if (reason) lines.push('   ' + reason);
+      if (raw?.billable === true) lines.push('   This can incur charges.');
+      if (raw?.verified === false) lines.push('   The current state has not been confirmed with the provider.');
+    }
+    const facts = [
+      provider ? providerName(provider) : undefined,
+      (action?.dataBearing ?? raw?.dataBearing === true) ? 'Holds data' : undefined,
+      needsApproval ? 'Needs your OK' : undefined,
+      id && (needsApproval || !action) && id !== name ? `Action ID ${id}` : undefined,
+    ].filter(Boolean);
+    if (facts.length) lines.push('   ' + facts.join(' · '));
+  }
   return lines;
 }
 
@@ -229,8 +281,41 @@ function commandPresentation(commandId: string, value: unknown): CommandPresenta
   };
 }
 
-function planPresentation(data: DataRecord): CommandPresentation {
-  const actions = arrayValue(data.actions);
+function launchPresentation(data: DataRecord): CommandPresentation {
+  if (data.status !== 'needs_confirmation') return commandPresentation('hv_launch', data);
+  const { accessChanges, ...details } = data;
+  const changes = arrayValue(details.changes).map(record);
+  const hasReasons = changes.length > 0 && changes.every((change): change is DataRecord & { change: string } => typeof change?.change === 'string');
+  if (hasReasons) delete details.changes;
+  const presentation = commandPresentation('hv_launch', details);
+  if (hasReasons) {
+    const lines = changes.flatMap(change => {
+      const id = stringValue(change.id);
+      return ['• ' + reviewActionReason(id, change.change), ...(id ? ['   Action ID ' + id] : [])];
+    });
+    presentation.sections.unshift({ title: 'PROPOSED CHANGES', lines });
+  }
+  const access = record(accessChanges);
+  const lines: string[] = [];
+  for (const entry of arrayValue(access?.plannedControls)) {
+    const control = record(entry);
+    if (!control) continue;
+    const setting = stringValue(control.field)?.split('.').at(-1)?.replaceAll('_', ' ');
+    lines.push(`• Planned cloud access for ${control.resource} (${setting}) would change from ${control.from} to ${control.to}.`);
+  }
+  for (const entry of arrayValue(access?.secretReaderChangesSinceAppliedSpec)) {
+    const reader = record(entry);
+    if (!reader) continue;
+    const previous = arrayValue(reader.previous).join(', ') || 'no services';
+    const current = arrayValue(reader.current).join(', ') || 'no services';
+    lines.push(`• ${reader.name} declared recipients changed from ${previous} to ${current} since the last applied spec.`);
+  }
+  if (lines.length) presentation.sections.unshift({ title: 'ACCESS CHANGES', lines });
+  return { ...presentation, title: 'LAUNCH NEEDS APPROVAL', tone: 'info', icon: '📋' };
+}
+
+function planPresentation(data: DataRecord, envelope: CommandEnvelope): CommandPresentation {
+  const actions = reviewedPlanActions(arrayValue(data.actions), data.confirmActions);
   const blocked = arrayValue(data.blocked);
   const actionScopedBlocked = arrayValue(data.actionScopedBlocked);
   const inputRequired = arrayValue(data.inputRequired);
@@ -238,9 +323,9 @@ function planPresentation(data: DataRecord): CommandPresentation {
     record(value)?.policy !== 'action-scoped-if-independent-actions'
   ));
   const pending = numberValue(data.pendingActionCount)
-    ?? actions.filter((value) => record(value)?.type !== 'noop').length;
-  const noop = numberValue(data.noopActionCount) ?? 0;
-  const confirmations = actions.filter((value) => record(value)?.requiresConfirm === true).length;
+    ?? actions.filter(({ raw }) => raw?.type !== 'noop').length;
+  const noop = numberValue(data.noopActionCount) ?? numberValue(data.unchanged) ?? actions.filter(({ raw }) => raw?.type === 'noop').length;
+  const confirmations = actions.filter(({ needsApproval }) => needsApproval).length;
   const isBlocked = blocked.length > 0 || inputRequired.length > 0 || connectBeforeApply;
   const email = record(data.emailSenderReadiness);
   const dns = record(email?.dns);
@@ -249,7 +334,21 @@ function planPresentation(data: DataRecord): CommandPresentation {
   const domainNeedsReview = Boolean(domainSecurity && domainSecurity.status !== 'observed');
   const webhookReadiness = record(data.webhookReadiness);
   const webhooksNeedReview = Boolean(webhookReadiness && webhookReadiness.status !== 'configured');
-  const title = isBlocked ? 'PLAN BLOCKED' : emailNotReady ? 'EMAIL NOT READY' : domainNeedsReview ? 'DOMAIN SECURITY NEEDS REVIEW' : webhooksNeedReview ? 'WEBHOOKS NEED REVIEW' : pending === 0 ? 'IN SYNC' : 'PLAN READY';
+  const observation = data.mode === 'observation';
+  const described = actions.flatMap(({ action }) => action ? [action] : []);
+  const complete = Array.isArray(data.actions) && described.length === actions.length;
+  const verifiedIdle = pending === 0 && complete && data.verified === true && described.every(action => action.verified && action.type === 'noop');
+  const verificationIncomplete = pending === 0 && (data.verified === false || actions.some(({ action }) => !action?.verified));
+  const lightTone = data.scope === 'full' && data.verified === true && !isBlocked && !actionScopedBlocked.length
+    && !envelope.warnings?.length && !arrayValue(data.confirmActions).length && !arrayValue(data.unmanaged).length
+    && !emailNotReady && !domainNeedsReview && !webhooksNeedReview
+    && !data.credentialReview && !arrayValue(data.databaseConsumers).length && !data.backupReadiness && !observation
+    && complete && routinePlanActions(described);
+  const emptyTitle = observation ? 'OBSERVATION' : verificationIncomplete ? 'VERIFICATION INCOMPLETE'
+    : verifiedIdle ? 'IN SYNC' : 'NO CHANGES PROPOSED';
+  const title = isBlocked ? 'PLAN BLOCKED' : emailNotReady ? 'EMAIL NOT READY' : domainNeedsReview ? 'DOMAIN SECURITY NEEDS REVIEW' : webhooksNeedReview ? 'WEBHOOKS NEED REVIEW' : pending === 0 ? emptyTitle : 'PLAN READY';
+  const needsAttention = emailNotReady || domainNeedsReview || webhooksNeedReview || verificationIncomplete;
+  const idleSummary = lightTone && verifiedIdle && noop > 0 ? 'No changes proposed. The to-do list can take a nap.' : 'No changes proposed.';
   const stats = [
     plural(pending, 'change'),
     noop > 0 ? `${noop} already in sync` : undefined,
@@ -261,7 +360,9 @@ function planPresentation(data: DataRecord): CommandPresentation {
     compactId(data.planId) ? `plan ${compactId(data.planId)}` : undefined,
   ].filter(Boolean).join(' · ');
   const sections: PresentationSection[] = [];
-  if (actions.length > 0) sections.push({ title: '🛠️  CHANGES', lines: actionRows(actions) });
+  if (data.afterRemoval) sections.push({ title: 'COSTS AFTER REMOVAL', lines: formatCommandDataLines(data.afterRemoval) });
+  if (data.costReview) sections.push({ title: 'COST AT ZERO TRAFFIC', lines: formatCommandDataLines({ costReview: data.costReview }) });
+  if (actions.length > 0) sections.push({ title: '🛠️  PROPOSED CHANGES', lines: planChangeRows(actions, lightTone) });
   if (blocked.length > 0 || actionScopedBlocked.length > 0) {
     const blockerData = {
       ...(blocked.length > 0 ? { blocked } : {}),
@@ -271,15 +372,15 @@ function planPresentation(data: DataRecord): CommandPresentation {
   }
   const details = genericLines(data, new Set([
     'environment', 'planId', 'htmlPath', 'pendingActionCount', 'noopActionCount', 'totalActionCount',
-    'actions', 'blocked', 'actionScopedBlocked', 'summary',
+    'actions', 'blocked', 'actionScopedBlocked', 'summary', 'unchanged',
   ]));
   if (details.length > 0) sections.push({ title: '📎  DETAILS', lines: details });
   return {
-    tone: isBlocked || emailNotReady || domainNeedsReview || webhooksNeedReview ? 'warning' : pending === 0 ? 'success' : 'info',
-    icon: isBlocked ? '🚧' : emailNotReady || domainNeedsReview || webhooksNeedReview ? '⚠️' : pending === 0 ? '✅' : '📋',
+    tone: isBlocked || needsAttention ? 'warning' : verifiedIdle ? 'success' : 'info',
+    icon: isBlocked ? '🚧' : needsAttention ? '⚠️' : verifiedIdle ? '✅' : '📋',
     title,
     ...(context ? { context } : {}),
-    summary: pending === 0 ? 'No infrastructure changes.' : stats,
+    summary: pending === 0 ? idleSummary : stats,
     sections,
   };
 }
@@ -321,8 +422,9 @@ function statusPresentation(data: DataRecord): CommandPresentation {
     verified ? 'provider verified' : 'verification incomplete',
   ].filter(Boolean).join(' · ');
   const sections: PresentationSection[] = [];
+  if (data.spend) sections.push({ title: 'MONTH-TO-DATE SPEND', lines: formatCommandDataLines({ spend: data.spend, coverage: data.costCoverage, requestedWarning: data.requestedSpendWarning }) });
   if (apiPolicy) sections.push({ title: 'API RELEASE POLICY', lines: formatCommandDataLines({ apiReleasePolicy: apiPolicy }) });
-  if (drift.length > 0) sections.push({ title: '🛠️  DRIFT', lines: actionRows(drift) });
+  if (drift.length > 0) sections.push({ title: '🛠️  DRIFT', lines: driftRows(drift) });
   if (blocked.length > 0) {
     sections.push({ title: '🚧  BLOCKED', lines: formatCommandDataLines({ blocked }) });
   }
@@ -602,6 +704,16 @@ function logsPresentation(data: DataRecord): CommandPresentation {
     const deployments = arrayValue(data.deployments);
     summary = plural(deployments.length, 'deployment');
     sections.push({ title: '🚀  DEPLOYMENTS', lines: deploymentRows(deployments) });
+  } else if (source === 'request') {
+    const events = arrayValue(data.events);
+    summary = [plural(events.length, 'request event'), 'App-reported delivery ' + (stringValue(data.appReportedDelivery) ?? 'unknown'),
+      'Provider-confirmed delivery ' + (stringValue(data.delivery) ?? 'unknown')].join(' · ');
+    const lines = events.slice(-25).flatMap(item => {
+      const event = record(item);
+      return event ? [[event.at, event.service, event.stage, 'attempt ' + event.attempt].join(' · ')] : [];
+    });
+    if (events.length > lines.length) lines.unshift('Showing the latest ' + lines.length + ' events.');
+    sections.push({ title: 'REQUEST EVENTS', lines: lines.length ? lines : ['No events matched this reference in the searched logs.'] });
   } else if (source === 'stripe-webhooks') {
     const webhooks = arrayValue(data.webhooks);
     summary = [plural(webhooks.length, 'webhook'), stringValue(data.mode)].filter(Boolean).join(' · ');
@@ -610,7 +722,7 @@ function logsPresentation(data: DataRecord): CommandPresentation {
 
   const details = genericLines(data, new Set([
     'source', 'provider', 'environment', 'service', 'deploymentStatus', 'deploymentId',
-    'count', 'logs', 'execution', 'buildLogs', 'lineCount', 'returnedLines', 'truncated', 'deployments', 'webhooks',
+    'count', 'logs', 'execution', 'buildLogs', 'lineCount', 'returnedLines', 'truncated', 'deployments', 'webhooks', ...(source === 'request' ? ['events', 'appReportedDelivery', 'delivery'] : []),
   ]));
   if (details.length > 0) sections.push({ title: '📎  DETAILS', lines: details });
   return {
@@ -783,6 +895,22 @@ function specPresentation(data: DataRecord): CommandPresentation {
   };
 }
 
+function backupFilePresentation(data: DataRecord): CommandPresentation {
+  const { files, dates, nextOffset, ...details } = data;
+  const view = commandPresentation('hv_backup_file', details);
+  if (Array.isArray(dates)) {
+    const lines = dates.map(row => `${row.date}  ·  ${row.objectCount} files  ·  ${row.totalBytes} bytes`);
+    view.sections.push({ title: 'BACKUP DATES (UTC)', lines: lines.length ? lines : ['No completed dates are available.'] });
+  }
+  if (Array.isArray(files)) {
+    // Quoting preserves spaces and escapes control characters in object names.
+    const lines = files.map(file => `${JSON.stringify(file.objectKey)}  ·  ${file.bytes} bytes`);
+    if (typeof nextOffset === 'number') lines.push(`To see more files, continue at offset ${nextOffset}.`);
+    view.sections.push({ title: 'FILES', lines: lines.length ? lines : ['No files at this position.'] });
+  }
+  return view;
+}
+
 function rollbackPresentation(data: DataRecord): CommandPresentation {
   const presentation = commandPresentation('hv_rollback', data);
   if (data.mode !== 'preview') return presentation;
@@ -829,9 +957,11 @@ function inspectionPresentation(data: DataRecord): CommandPresentation {
   return presentation;
 }
 
-const PRESENTERS: Record<string, (data: DataRecord) => CommandPresentation> = {
+const PRESENTERS: Record<string, (data: DataRecord, envelope: CommandEnvelope) => CommandPresentation> = {
+  hv_launch: launchPresentation,
   hv_inspect: inspectionPresentation,
   hv_rollback: rollbackPresentation,
+  hv_backup_file: backupFilePresentation,
   hv_spec: specPresentation,
   hv_plan: planPresentation,
   hv_apply: applyPresentation,
@@ -884,7 +1014,7 @@ export function formatCommandResult(commandId: string, envelope: CommandEnvelope
   const data = record(envelope.data);
   const presenter = PRESENTERS[commandId];
   return renderPresentation(
-    data && presenter ? presenter(data) : commandPresentation(commandId, envelope.data),
+    data && presenter ? presenter(data, envelope) : commandPresentation(commandId, envelope.data),
     original
   );
 }

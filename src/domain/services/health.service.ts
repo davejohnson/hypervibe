@@ -1,14 +1,13 @@
 import { hasWorkloadDiagnostics, type WorkloadActivity } from '../ports/workload-diagnostics.port.js';
-import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { serviceWorkloadKind } from '../entities/service.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER, type Project } from '../entities/project.entity.js';
 import type { Service } from '../entities/service.entity.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
+import { ownedEdgeEndpoint } from '../plan/domain-handoff.js';
 import { adapterFactory } from './adapter.factory.js';
 
-const envRepo = new EnvironmentRepository();
 const serviceRepo = new ServiceRepository();
 
 type HealthCheckResult = {
@@ -233,20 +232,6 @@ export async function collectProjectDeploymentHealth(params: {
   };
 }
 
-export function resolveHealthEnvironment(projectId: string, environmentName?: string): Environment | null {
-  if (environmentName) {
-    return envRepo.findByProjectAndName(projectId, environmentName);
-  }
-
-  for (const candidate of ['production', 'prod', 'staging']) {
-    const environment = envRepo.findByProjectAndName(projectId, candidate);
-    if (environment) return environment;
-  }
-
-  const environments = envRepo.findByProjectId(projectId);
-  return environments.find((environment) => environment.name !== 'local') ?? environments[0] ?? null;
-}
-
 export function resolveHealthService(projectId: string, serviceName?: string): Service | null {
   if (serviceName) {
     return serviceRepo.findByProjectAndName(projectId, serviceName);
@@ -280,6 +265,8 @@ export function resolveServiceBaseUrl(
   serviceName: string,
   declaredDomain?: string
 ): string | null {
+  const edge = ownedEdgeEndpoint(environment);
+  if (edge?.service === serviceName) return edge.publicUrl;
   const bindings = parseHostingBindings(environment);
   const serviceBinding = bindings.services?.[serviceName];
   const candidate = serviceBinding?.url ?? serviceBinding?.customDomains?.[0];

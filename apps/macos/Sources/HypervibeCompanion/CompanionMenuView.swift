@@ -26,8 +26,12 @@ struct CompanionMenuView: View {
                         status: model.status(for: project),
                         snapshot: model.selectedSnapshot,
                         connections: model.selectedConnections,
+                        actionsUsage: model.selectedActionsUsage,
                         refreshError: model.refreshErrors[project.id],
-                        isRefreshing: model.refreshingProjectIDs.contains(project.id)
+                        selectedEnvironment: Binding(
+                            get: { model.selectedEnvironments[project.id.uuidString] },
+                            set: { model.selectedEnvironments[project.id.uuidString] = $0 }
+                        )
                     )
                 }
             }
@@ -52,23 +56,16 @@ struct CompanionMenuView: View {
                 .frame(width: 20, height: 20)
                 .foregroundStyle(.secondary)
 
-            if model.projects.isEmpty {
+            if let project = model.selectedProject {
+                ProjectMenu(
+                    projects: model.projects.map { ($0, model.status(for: $0).level) },
+                    selected: project,
+                    selection: $model.selectedProjectID,
+                    addProject: showProjectSetup
+                )
+            } else {
                 Text("Hypervibe")
                     .font(.headline)
-            } else {
-                Picker("Project", selection: $model.selectedProjectID) {
-                    ForEach(model.projects) { project in
-                        Label(
-                            project.displayName,
-                            systemImage: model.status(for: project).level.systemImage
-                        )
-                        .tag(Optional(project.id))
-                    }
-                }
-                .labelsHidden()
-                .labelStyle(.titleAndIcon)
-                .frame(maxWidth: 250)
-                .clickTargetCursor()
             }
 
             Spacer()
@@ -103,7 +100,10 @@ struct CompanionMenuView: View {
     }
 
     private var footer: some View {
-        HStack {
+        let isRefreshing = model.selectedProject.map {
+            model.refreshingProjectIDs.contains($0.id)
+        } == true
+        return HStack {
             Button {
                 Task {
                     await model.refreshSelectedProject()
@@ -112,19 +112,19 @@ struct CompanionMenuView: View {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .clickTargetCursor()
-            .disabled(
-                model.selectedProject == nil
-                    || model.selectedProject.map {
-                        model.refreshingProjectIDs.contains($0.id)
-                    } == true
-            )
+            .disabled(model.selectedProject == nil || isRefreshing)
 
-            Button {
-                showProjectSetup()
-            } label: {
-                Label("Add", systemImage: "plus")
+            if isRefreshing {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Checking now…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let snapshot = model.selectedSnapshot {
+                Text("Checked \(snapshot.generatedAt.formatted(.relative(presentation: .named)))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .clickTargetCursor()
 
             Spacer()
 
@@ -157,5 +157,37 @@ struct CompanionMenuView: View {
         let menuPanel = NSApplication.shared.keyWindow
         openWindow(id: "project-setup", value: "add-project")
         menuPanel?.orderOut(nil)
+    }
+}
+
+/// The project's name is the control: click it to switch project or add one.
+struct ProjectMenu: View {
+    let projects: [(project: CompanionProject, level: StatusLevel)]
+    let selected: CompanionProject
+    @Binding var selection: UUID?
+    let addProject: () -> Void
+
+    var body: some View {
+        Menu {
+            Picker("Project", selection: $selection) {
+                ForEach(projects, id: \.project.id) { entry in
+                    Label(entry.project.displayName, systemImage: entry.level.systemImage)
+                        .tag(Optional(entry.project.id))
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            Divider()
+            Button("Add Project…", action: addProject)
+        } label: {
+            Text(selected.displayName)
+                .font(.headline)
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Switch project or add another")
+        .accessibilityLabel("Project: \(selected.displayName)")
+        .clickTargetCursor()
     }
 }

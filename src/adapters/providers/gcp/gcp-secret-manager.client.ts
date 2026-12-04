@@ -69,6 +69,17 @@ export function addSecretVersion(token: string, gcpProjectId: string, secretId: 
   });
 }
 
+/**
+ * Creates an empty container that Secret Manager itself deletes after `ttlSeconds`, whatever becomes of its creator.
+ * Only for a short-lived secret that belongs to one temporary job; every lasting container is OpenTofu's to create.
+ * Attempted once: a thrown error means the outcome is unknown.
+ */
+export function createTemporarySecret(token: string, gcpProjectId: string, secretId: string, labels: Record<string, string>, ttlSeconds: number): Promise<Response> {
+  return request(token, `${API}/projects/${gcpProjectId}/secrets?secretId=${encodeURIComponent(secretId)}`, {
+    method: 'POST', body: JSON.stringify({ labels, replication: { automatic: {} }, ttl: `${ttlSeconds}s` }),
+  });
+}
+
 export function deleteSecret(token: string, gcpProjectId: string, secretId: string): Promise<Response> {
   return request(token, secretUrl(gcpProjectId, secretId), { method: 'DELETE' });
 }
@@ -90,4 +101,18 @@ export function disableSecretVersion(token: string, versionName: string): Promis
 /** Reads the latest version's value. The caller must not log or return it. */
 export function accessLatestSecretVersion(token: string, gcpProjectId: string, secretId: string): Promise<Response> {
   return fetch(`${secretUrl(gcpProjectId, secretId)}/versions/latest:access`, { headers: { Authorization: `Bearer ${token}` } });
+}
+
+/** Reads one exact version's value, for use in memory only. The caller must not log, return or put it in a message. */
+export async function readSecretVersionValue(token: string, gcpProjectId: string, secretId: string, version: string, expectedName?: string): Promise<SecretObservation<string>> {
+  if (!/^[1-9][0-9]*$/.test(version)) return { state: 'unknown', reason: `Secret ${secretId} was asked for without an exact version.` };
+  let response: Response;
+  try { response = await fetch(`${secretUrl(gcpProjectId, secretId)}/versions/${version}:access`, { headers: { Authorization: `Bearer ${token}` } }); }
+  catch { return { state: 'unknown', reason: `Secret ${secretId} could not be read.` }; }
+  if (response.status === 404) return { state: 'absent' };
+  if (!response.ok) return { state: 'unknown', reason: `Reading version ${version} of ${secretId} returned HTTP ${response.status}.` };
+  const body = await response.json().catch(() => undefined) as { name?: string; payload?: { data?: string } } | undefined;
+  if (expectedName && body?.name !== expectedName) return { state: 'unknown', reason: 'Secret Manager did not return the requested secret version.' };
+  const data = body?.payload?.data;
+  return typeof data === 'string' && data ? { state: 'present', value: Buffer.from(data, 'base64').toString('utf8') } : { state: 'unknown', reason: `Version ${version} of ${secretId} came back empty.` };
 }

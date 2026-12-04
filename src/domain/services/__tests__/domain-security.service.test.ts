@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { inspectDomainSecurity } from '../domain-security.service.js';
+import { certificateIssuerProblem, inspectDomainSecurity } from '../domain-security.service.js';
 
 // Synthetic DNS observations reconstructed from Google's published JSON shape
 // (https://developers.google.com/speed/public-dns/docs/doh/json, 2024-09-03)
@@ -47,6 +47,34 @@ describe('domain security via the public DNS transport', () => {
     if (status === 'restricted') expect(result?.caa.issuerCompatibility).toBe('not_verified');
     expect(JSON.stringify(result)).not.toContain('230123');
     expect(JSON.stringify(result)).not.toContain('security@example.com');
+  });
+
+  it('checks the prospective CNAME and inherits the original hostname parent for Azure issuance', async () => {
+    const host = 'api.example.com', target = 'new.azurecontainerapps.io';
+    transport({ [host]: [record(host, 'old.example.net.', 5)],
+      'old.example.net': [record('old.example.net', '0 issue "letsencrypt.org"')],
+      'example.com': [record('example.com', '0 issue "DigiCert.COM."')], 'azurecontainerapps.io': [record('azurecontainerapps.io', '0 issue ";"')],
+    });
+    const before = await inspectDomainSecurity(host);
+    const after = await inspectDomainSecurity(host, { cnameTarget: target });
+    expect(certificateIssuerProblem(before?.caa, 'digicert.com')).toContain('CAA');
+    expect(after?.caa).toMatchObject({ inherited: true, issuers: ['digicert.com'], unconditionalIssuers: ['digicert.com'] });
+    expect(certificateIssuerProblem(after?.caa, 'digicert.com')).toBeUndefined();
+  });
+
+  it.each([
+    { rules: ['0 issue "digicert.com; validationmethods=dns-01"'], allowed: false },
+    { rules: ['0 issue "digicert.com; accounturi=https://example.net/private-account"'], allowed: false },
+    { rules: ['0 issue "letsencrypt.org"', '0 issuewild "digicert.com"'], allowed: false },
+    { rules: ['0 issue "digicert.com; validationmethods=dns-01"', '0 issue "DIGICERT.COM"'], allowed: true },
+    { rules: ['0 issuewild ";"'], allowed: true },
+    { rules: ['128 critical-new-tag "unrecognized"'], allowed: false },
+  ])('checks exact-host DigiCert authorization without disclosing CAA parameters $rules', async ({ rules, allowed }) => {
+    transport({ 'new.azurecontainerapps.io': rules.map(value => record('new.azurecontainerapps.io', value)),
+      'example.com': [record('example.com', '0 issue "digicert.com"')] });
+    const report = await inspectDomainSecurity('app.example.com', { cnameTarget: 'new.azurecontainerapps.io' });
+    expect(certificateIssuerProblem(report?.caa, 'digicert.com') === undefined).toBe(allowed);
+    expect(JSON.stringify(report)).not.toContain('private-account');
   });
 
   it('stops at the first CAA set instead of merging a parent restriction', async () => {

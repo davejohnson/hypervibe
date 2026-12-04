@@ -1,9 +1,20 @@
+import type { DailyBucketArchive } from '../domain/services/daily-bucket-backup.service.js';
+import type { writeEngineCiWorkflow } from './engine-ci-workflow.js';
+import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
+import type { SpendPlanResult, SpendApplyParams, executeSpendPlan } from './spend-plan.js';
+import type { SpendReview } from '../domain/plan/billing-read.contract.js';
+import type { SpendContext } from './environment-spend.js';
+import type { BillingReport } from '../domain/services/billing-report.js';
 import type { EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
-import type { ConvergeResult } from '../domain/plan/converge.executor.js';
+import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
+import type { StatelessRestoreInput } from './stateless-rollback.js';
+import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
-import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import type { EngineSecretStore } from './engine-secrets.js';
 import type { EngineReleaseResult, InfrastructurePlanResult } from './infrastructure-engine.js';
@@ -13,8 +24,11 @@ export interface EngineApplyParams { project: Project; spec: ProjectSpec; specRe
 export interface EngineReleaseParams {
   project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
   services?: string[]; revision?: string; sourceDirectory?: string;
+  cutoverReleaseId?: string;
+  /** Immutable application commit verified at the production command boundary. */
+  reviewedCommit?: string;
 }
-export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[] };
+export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[]; suggestedDns?: DnsSpec; suggestedDnsHostname?: string };
 export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string };
 export type EngineReleaseOutcome =
   | { results: EngineReleaseResult[]; applyRunId: string; source?: { kind: string; revision: string; commitSha?: string; uncommittedChangesExcluded?: boolean } }
@@ -61,6 +75,13 @@ export interface CloudEngine {
    * data; 'settings' copies runtime settings only. Absent: not built yet.
    */
   migration?: 'full' | 'settings';
+  prepareRollback(ctx: CommandContext, params: EngineRollbackParams): Promise<PreparedRollback | { blocked: string }>;
+  /** Reapply an earlier immutable web release and verify the serving target. */
+  statelessRestore?: {
+    currentImage(environment: Environment, spec: EnvironmentSpec, service: string): string | undefined;
+    pendingImage?(environment: Environment): string | undefined;
+    restore(ctx: CommandContext, input: StatelessRestoreInput): Promise<ActionResult>;
+  };
   /** OIDC-authenticated, exact-bound image-only release; never provisions infrastructure. */
   ciRelease?(binding: EngineCiBinding, context: GitHubOidcContext, spec: ProjectSpec): Promise<EngineCiReleaseTarget>;
   /**
@@ -68,18 +89,48 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
+  costReview(environment: EnvironmentSpec, environmentName: string, spec?: ProjectSpec): EnvironmentCostReview;
+  planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
+  applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
+  readSpend?(context: SpendContext): Promise<BillingReport>;
+  /** Current state of the environment's cloud alarms, read on demand. */
+  readAlarms?(context: SpendContext): Promise<import('../domain/services/alarm-report.js').AlarmReport>;
+  projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
+  observeDomain?(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<import('./cloud-domain.js').CloudDomainObservation>;
+  planBucketBackups(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
+  applyBucketBackups(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
+  openBucketArchive?(ctx: CommandContext, project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<DailyBucketArchive | undefined>;
+  observeBucketBackup?(project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<
+    { source: string; archive: string; latestAt: string; startedAt?: string; archiveLocation?: string; recoveryPoints?: Array<{ date: string; manifestKey: string }> } | undefined>;
+  /** Removes the app's shared database server, which belongs to no single environment, as a reviewed plan of its own. */
+  planSharedDatabaseRemoval?(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[] }>;
   /** Removes a whole environment as one reviewed plan. */
   planTeardown?(ctx: CommandContext, params: EnginePlanParams & { deleteFinalSnapshot?: boolean }): Promise<InfrastructurePlanResult | { blocked: string[] }>;
   /**
-   * Deletes the cloud project that Hypervibe's own setup created, once nothing is left in it.
-   * A preview until called again with that preview's id and `confirm`.
+   * Removes what Hypervibe's own setup created in the cloud, once nothing depends on it: the whole
+   * project on Google, Hypervibe's account access on AWS. A preview until called again with that
+   * preview's id and `confirm`. `cloudProjectId` is the Google project id or the AWS account id.
    */
   removeProject?(params: { project: Project; cloudProjectId: string; previewId?: string; confirm?: boolean }): Promise<EngineProjectRemoval>;
+  /** How a command reaches `removeProject`: which input names the target, and the words for it. */
+  projectRemoval?: {
+    idInput: 'gcpProjectId' | 'awsAccountId' | 'azureSubscriptionId';
+    /** The preview finds the target after sign-in, so the id is given only to confirm. */
+    idFromPreview?: true;
+    /** Removal signs in with the administrator's default Google credentials, so the command must say so. */
+    adminAuth?: 'default';
+    /** One sentence listing the fields the command takes. */
+    usage: string;
+    /** What the agent shows and asks the person before confirming. */
+    ask: (cloudProjectId: string, projectName: string) => string;
+    /** Used when a failed removal gives no reason. */
+    failure: string;
+  };
   apply(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
   release(ctx: CommandContext, params: EngineReleaseParams): Promise<EngineReleaseOutcome>;
   /** Generates a repository workflow only after the exact applied CI binding exists. */
-  ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<{ path: string; changed: boolean; branch: string }>;
+  ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<ReturnType<typeof writeEngineCiWorkflow>>;
   secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }>;
   /** True when a saved plan document was produced by this engine. */
   ownsPlan(document: { engine?: Record<string, unknown> }): boolean;
@@ -88,10 +139,30 @@ export interface CloudEngine {
 // Engine modules load on first use: they import shared code from each other's
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
+  prepareRollback: async (ctx, params) => (await import('./infrastructure-engine.js')).prepareGcpRollback(ctx, params),
+  costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
+  readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
+  readAlarms: async context => (await import('./environment-spend.js')).gcpAlarms(context),
+  planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./gcp-spend.js')).applyGcpSpend(ctx, params, review);
+  },
+  openBucketArchive: async (...params) => (await import('./gcp-bucket-backups.js')).openGcpBucketArchive(...params),
+  planBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).planGcpBucketBackups(ctx, params),
+  applyBucketBackups: async (ctx, params) => (await import('./gcp-bucket-backups.js')).applyGcpBucketBackups(ctx, params),
+  observeBucketBackup: async (...params) => (await import('./gcp-bucket-backups.js')).observeGcpBucketBackups(...params),
+  projectManagement: async (...args) => (await import('./gcp-project-management.js')).prepareGoogleProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine.js')).planGcpInfrastructureEngine(ctx, params),
   planTeardown: async (ctx, params) => (await import('./infrastructure-engine.js')).planGcpTeardown(ctx, params),
+  planSharedDatabaseRemoval: async (ctx, params) => (await import('./gcp-shared-database-removal.js')).planGcpSharedDatabaseRemoval(ctx, params),
   removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./gcp-project-removal.js')).runGcpProjectRemoval({ project, gcpProjectId: cloudProjectId, previewId, confirm }) }),
+  projectRemoval: {
+    idInput: 'gcpProjectId', adminAuth: 'default', failure: 'The Google project was not removed.',
+    usage: 'action="remove-project" takes provider="cloudrun", project, the exact gcpProjectId and adminAuth="default"; add previewId and confirm=true only after reviewing its preview.',
+    ask: (id) => `Show the user this preview for Google project ${id}: what was checked, what was not checked and every warning. Ask whether to delete the whole Google project. Confirm only after they say yes to deleting this exact project.`,
+  },
   apply: async (ctx, params) => (await import('./infrastructure-engine.js')).applyGcpInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine.js')).releaseGcpEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine.js')).gcpSecretStore(ctx, project, spec, environmentName),
@@ -99,11 +170,41 @@ const gcp: CloudEngine = {
 };
 
 const aws: CloudEngine = {
+  prepareRollback: async (ctx, params) => (await import('./infrastructure-engine-aws-release.js')).prepareAwsRollback(ctx, params),
+  costReview: awsCostReview,
   id: 'aws', hostingProvider: 'aws', migration: 'settings',
+  statelessRestore: {
+    currentImage: (environment, spec, service) => {
+      const binding = environment.platformBindings.aws as { imageUri?: string; webImageUri?: string } | undefined;
+      return spec.services[service]?.startCommand ? binding?.webImageUri ?? binding?.imageUri : binding?.imageUri;
+    },
+    pendingImage: environment => (environment.platformBindings.aws as { pendingReleaseImage?: string } | undefined)?.pendingReleaseImage,
+    restore: async (ctx, input) => (await import('./infrastructure-engine-aws-release.js')).restoreAwsStatelessImage(ctx, input),
+  },
+  openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAwsBucketArchive(...params),
+  planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAwsBucketBackups(ctx, params),
+  applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAwsBucketBackups(ctx, params),
+  observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
   ciWorkflow: async (root, binding) => (await import('./engine-ci-workflow.js')).writeEngineCiWorkflow(root, binding),
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/aws/aws-ci-release.js')).createAwsCiReleaseTarget(binding, context, spec),
+  projectManagement: async (...args) => (await import('./aws-project-management.js')).prepareAwsProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
-  planTeardown: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
+  readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
+  readAlarms: async context => (await import('./environment-spend.js')).awsAlarms(context),
+  planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
+  applySpend: async (ctx, params, review) => {
+    if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
+    return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
+  },
+  observeDomain: async (ctx, params, domain) => (await import('./aws-engine-domain.js')).observeAwsEngineDomain(ctx, params, domain),
+  planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
+    ?? (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
+  removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./aws-setup-removal.js')).runAwsSetupRemoval({ project, awsAccountId: cloudProjectId, previewId, confirm }) }),
+  projectRemoval: {
+    idInput: 'awsAccountId', failure: 'Hypervibe\'s setup was not removed from the AWS account.',
+    usage: 'action="remove-project" takes provider="aws", project and the exact awsAccountId; add previewId and confirm=true only after reviewing its preview.',
+    ask: (id) => `Show the user this preview for AWS account ${id}: everything in willDelete, everything left alone or left behind with its link, and every warning. Ask whether to remove Hypervibe's setup from this AWS account. Confirm only after they say yes for this exact account.`,
+  },
   apply: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).applyAwsInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine-aws-release.js')).releaseAwsEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine-aws.js')).awsSecretStore(ctx, project, environmentName, spec),
@@ -112,15 +213,33 @@ const aws: CloudEngine = {
 };
 
 const azure: CloudEngine = {
+  prepareRollback: async (ctx, params) => (await import('./infrastructure-engine-azure-release.js')).prepareAzureRollback(ctx, params),
+  costReview: azureCostReview,
   id: 'azure', hostingProvider: 'azure',
+  readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
+  readAlarms: async context => (await import('./environment-spend.js')).azureAlarms(context),
+  openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAzureBucketArchive(...params),
+  planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
+  applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),
+  observeBucketBackup: async (...params) => (await import('./aws-azure-bucket-backups.js')).observeAwsAzureBucketBackups(...params),
   ciWorkflow: async (root, binding) => (await import('./engine-ci-workflow.js')).writeEngineCiWorkflow(root, binding),
   ciRelease: async (binding, context, spec) => (await import('../adapters/providers/azure/azure-ci-release.js')).createAzureCiReleaseTarget(binding, context, spec),
+  projectManagement: async (...args) => (await import('./azure-project-management.js')).prepareAzureProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureInfrastructureEngine(ctx, params),
-  planTeardown: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
+  observeDomain: async (ctx, params, domain) => (await import('./infrastructure-engine-azure.js')).observeAzureEngineDomain(ctx, params, domain),
+  planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
+    ?? (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
   apply: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).applyAzureInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine-azure-release.js')).releaseAzureEngineServices(ctx, params),
-  secretStore: async (ctx, project, _spec, environmentName) => (await import('./infrastructure-engine-azure.js')).azureSecretStore(ctx, project, environmentName),
+  secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine-azure.js')).azureSecretStore(ctx, project, spec, environmentName),
   connect: async (params) => (await import('./azure-connect.js')).connectAzureStep(params),
+  // Azure has no project of its own to delete: this removes what one-time setup created. `cloudProjectId` is the subscription id, empty on a first preview.
+  removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./azure-setup-removal.js')).runAzureSetupRemoval({ project, subscriptionId: cloudProjectId, previewId, confirm }) }),
+  projectRemoval: {
+    idInput: 'azureSubscriptionId', idFromPreview: true, failure: 'Hypervibe\'s Azure setup was not removed.',
+    usage: 'action="remove-project" with provider="azure" takes project only; to confirm, add the preview\'s subscriptionId as azureSubscriptionId, its previewId and confirm=true.',
+    ask: (_id, name) => `Show the user this preview for ${name}: everything in willDelete, everything in willPurge (permanent), what is left behind and every warning. Ask whether to remove Hypervibe's Azure setup. Confirm only after they say yes to exactly this list.`,
+  },
   ownsPlan: (document) => Boolean(document.engine?.azure),
 };
 
@@ -143,12 +262,18 @@ export function cloudEngineForPlan(document: { environmentName: string; engine?:
   return [azure, aws].find((engine) => engine.ownsPlan(document)) ?? cloudEngineFor(spec, document.environmentName) ?? gcp;
 }
 
-/** The engine whose guided connection serves a connection provider name, if it has one. */
-/** The engine that can delete a cloud project created through this connection provider's setup. */
-export function cloudEngineForProjectRemoval(provider: string): CloudEngine | undefined {
-  return cloudEngines.find((engine) => engine.removeProject && engine.hostingProvider === provider);
+/** Plans removing the app's shared database server on the cloud that has one. */
+export async function planSharedDatabaseRemoval(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[] }> {
+  const engine = cloudEngines.find((candidate) => candidate.planSharedDatabaseRemoval);
+  return engine?.planSharedDatabaseRemoval ? engine.planSharedDatabaseRemoval(ctx, params) : { blocked: ['No cloud has a shared database server to remove.'] };
 }
 
+/** The engine that can remove what this connection provider's setup created in the cloud. */
+export function cloudEngineForProjectRemoval(provider: string): CloudEngine | undefined {
+  return cloudEngines.find((engine) => engine.removeProject && engine.projectRemoval && engine.hostingProvider === provider);
+}
+
+/** The engine whose guided connection serves a connection provider name, if it has one. */
 export function cloudEngineForConnection(provider: string): CloudEngine | undefined {
   return cloudEngines.find((engine) => engine.connect && engine.hostingProvider === provider);
 }

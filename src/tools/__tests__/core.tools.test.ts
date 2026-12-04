@@ -5,6 +5,9 @@ import '../../application/providers.js';
 import { z } from 'zod';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as publishedSetup from '../../application/production-git.js';
+import * as careBranch from '../../application/project-care-defaults.js';
+import { gcpCostReview } from '../../application/environment-costs.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -217,6 +220,415 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('gives a new cloud preview its own Google project and a database on the live app server', async () => {
+    const t = await makeClient();
+    const project = 'shared-site';
+    try {
+      const cloud = { hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { web: {} }, database: {} };
+      const result = await t.call('hv_spec', { project, spec: {
+        gitRemoteUrl: 'https://github.com/examples/shared-site.git', primaryEnvironment: 'site',
+        environments: { rehearsal: cloud, site: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
+          separate: { ...cloud, database: { placement: 'dedicated' } },
+          overseas: { ...cloud, hosting: { ...cloud.hosting, region: 'europe-west1' } },
+          nextMajor: { ...cloud, database: { version: 18 } } },
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
+      const saved = await read();
+      expect(saved.rehearsal.database).toMatchObject({ placement: 'app', hostEnvironment: 'site', version: 16 });
+      expect(saved.rehearsal.hosting.gcpProjectId).toMatch(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/);
+      expect(saved.rehearsal.hosting.gcpProjectId).not.toEqual(saved.site.hosting.gcpProjectId);
+      expect(saved.site.database).toMatchObject({ placement: 'dedicated', appAccess: 'database-only' });
+      expect(saved.separate.database).not.toHaveProperty('hostEnvironment');
+      expect(saved.overseas.database).toMatchObject({ placement: 'dedicated' });
+      expect(saved.nextMajor.database).toMatchObject({ placement: 'dedicated', version: 18 });
+      const databaseCosts = gcpCostReview(saved.rehearsal).items.filter(item => item.item.includes('Postgres'));
+      expect(databaseCosts).toEqual([expect.objectContaining({ item: expect.stringContaining('site’s existing Cloud SQL') })]);
+      expect(databaseCosts[0]).not.toHaveProperty('sharedMonthlyUsd');
+      expect((await t.call('hv_spec', { project, spec: {} })).ok).toBe(true);
+      expect(await read()).toEqual(saved);
+    } finally { await t.close(); }
+  });
+
+  it('records new managed database defaults and leaves existing database declarations alone', async () => {
+    const t = await makeClient();
+    const name = 'database-settings';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'cloudrun' });
+      const gcp = { hosting: { provider: 'cloudrun' } };
+      new SpecStore().replace(project, { version: 1, project: name, environments: {
+        staging: { ...gcp, database: {} }, existing: gcp, retained: gcp,
+      } });
+      new EnvironmentRepository().create({ projectId: project.id, name: 'retained', platformBindings: {
+        engine: { kind: 'opentofu', database: { instanceName: 'existing-cloudsql' } },
+      } });
+      const result = await t.call('hv_spec', { project: name, spec: { environments: {
+        existing: { database: {} }, retained: { database: {} }, production: { ...gcp, database: {} }, sandbox: { ...gcp, database: {} },
+        custom: { ...gcp, database: { size: 'large', deletionProtection: false } },
+        shared: { ...gcp, database: { placement: 'app' } },
+        aws: { hosting: { provider: 'aws' }, database: {} }, azure: { hosting: { provider: 'azure' }, database: {} },
+      } } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const recorded = (await t.call('hv_spec', { project: name })).data.spec;
+      const saved = recorded.environments;
+      expect(recorded.databaseServers).toEqual({
+        aws: { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false },
+        azure: { skuName: 'B_Standard_B1ms', storageMb: 32768 },
+      });
+      expect(saved.aws.database).toMatchObject({ provider: 'rds', engine: 'postgres', version: 17, placement: 'app' });
+      expect(saved.azure.database).toMatchObject({ provider: 'azure-postgres', engine: 'postgres', version: 17, placement: 'app' });
+      expect(saved.shared.database).toMatchObject({ version: 16, placement: 'app' });
+      for (const target of ['existing', 'production', 'sandbox']) {
+        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true, version: 16, placement: 'dedicated', appAccess: 'database-only' });
+      }
+      expect(saved.custom.database).toMatchObject({ size: 'large', deletionProtection: false });
+      for (const target of ['staging', 'retained', 'shared', 'aws', 'azure']) {
+        expect(saved[target].database).not.toHaveProperty('size');
+        expect(saved[target].database).not.toHaveProperty('deletionProtection');
+        expect(saved[target].database).not.toHaveProperty('appAccess');
+      }
+      const moved = await t.call('hv_spec', { project: name, spec: { environments: {
+        sandbox: { database: { placement: 'app', size: null, deletionProtection: null, appAccess: null } },
+      } } });
+      expect(moved.ok, JSON.stringify(moved)).toBe(true);
+      const movedDatabase = (await t.call('hv_spec', { project: name })).data.spec.environments.sandbox.database;
+      expect(movedDatabase.placement).toBe('app');
+      expect(movedDatabase).not.toHaveProperty('size');
+      expect(movedDatabase).not.toHaveProperty('deletionProtection');
+    } finally { await t.close(); }
+  });
+
+  it.each(['explicit first', 'implicit first'])('records shared database versions and project capacity with the %s in one write', async (order) => {
+    const t = await makeClient();
+    const name = 'custom-shared-database';
+    const servers = {
+      aws: { minCapacity: 1, maxCapacity: 4, pauseAfterSeconds: 900, deletionProtection: false },
+      azure: { skuName: 'B_Standard_B2ms', storageMb: 65536 },
+    };
+    const explicit = {
+      'aws-owner': { hosting: { provider: 'aws' }, database: { version: 16 } },
+      'azure-owner': { hosting: { provider: 'azure' }, database: { version: 15 } },
+    };
+    const implicit = {
+      'aws-sibling': { hosting: { provider: 'aws' }, database: {} },
+      'azure-sibling': { hosting: { provider: 'azure' }, database: {} },
+    };
+    try {
+      const environments = order === 'explicit first' ? { ...explicit, ...implicit } : { ...implicit, ...explicit };
+      const write = await t.call('hv_spec', { project: name, spec: { databaseServers: servers, environments } });
+      expect(write.ok, JSON.stringify(write)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec;
+      expect(saved.databaseServers).toEqual(servers);
+      for (const tenant of ['owner', 'sibling']) {
+        expect(saved.environments['aws-' + tenant].database).toMatchObject({ version: 16, placement: 'app' });
+        expect(saved.environments['azure-' + tenant].database).toMatchObject({ version: 15, placement: 'app' });
+      }
+      const enablePause = await t.call('hv_spec', { project: name, spec: { databaseServers: { aws: { minCapacity: 0 } } } });
+      expect(enablePause.ok, JSON.stringify(enablePause)).toBe(true);
+      expect((await t.call('hv_spec', { project: name })).data.spec.databaseServers.aws)
+        .toEqual({ ...servers.aws, minCapacity: 0 });
+    } finally { await t.close(); }
+  });
+
+  it('keeps existing shared database capacity implicit when a new tenant joins an older project spec', async () => {
+    const t = await makeClient();
+    const name = 'existing-shared-database';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'aws' });
+      const aws = { hosting: { provider: 'aws' } };
+      const azure = { hosting: { provider: 'azure' } };
+      new SpecStore().replace(project, { version: 1, project: name, environments: {
+        'old-aws': { ...aws, database: { version: 16 } }, 'old-azure': { ...azure, database: {} },
+      } });
+      const write = await t.call('hv_spec', { project: name, spec: { environments: {
+        'new-aws': { ...aws, database: {} }, 'new-azure': { ...azure, database: {} },
+      } } });
+      expect(write.ok, JSON.stringify(write)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec;
+      expect(saved).not.toHaveProperty('databaseServers');
+      expect(saved.environments['old-aws'].database).toEqual({ provider: 'rds', engine: 'postgres', version: 16 });
+      expect(saved.environments['old-azure'].database).toEqual({ provider: 'azure-postgres', engine: 'postgres' });
+      expect(saved.environments['new-aws'].database).toMatchObject({ version: 16, placement: 'app' });
+      expect(saved.environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
+    } finally { await t.close(); }
+  });
+
+  it.each([
+    { cloud: 'aws', declared: true }, { cloud: 'aws', declared: false }, { cloud: 'azure', declared: true },
+  ] as const)('requires an explicit second server beside a retained $cloud dedicated database (declared: $declared)', async ({ cloud, declared }) => {
+    const t = await makeClient();
+    const name = 'retained-dedicated-database';
+    const hosting = { provider: cloud };
+    const server = cloud === 'aws' ? { minCapacity: 1, maxCapacity: 8 } : { skuName: 'B_Standard_B2ms', storageMb: 65536 };
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: cloud });
+      new SpecStore().replace(project, { version: 1, project: name, environments: {
+        production: { hosting, ...(declared ? { database: { version: 16 } } : {}) },
+      } });
+      new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: {
+        [cloud]: { kind: 'opentofu', databaseLoginAt: '2026-10-01T00:00:00Z', ...(cloud === 'azure' && { databasePlacement: 'dedicated' }) },
+      } });
+      const saved = async () => (await t.call('hv_spec', { project: name })).data.spec;
+      const original = await saved();
+      const add = (database: Record<string, unknown>) => t.call('hv_spec', { project: name, spec: { environments: { staging: { hosting, database } } } });
+      const implicit = await add({});
+      expect(implicit.ok).toBe(false);
+      expect(implicit.error.message).toContain('production has a dedicated PostgreSQL server');
+      expect(await saved()).toEqual(original);
+      const separate = await add({ placement: 'app' });
+      expect(separate.ok, JSON.stringify(separate)).toBe(true);
+      expect((await saved()).environments.staging.database).toMatchObject({ placement: 'app', version: 17 });
+      const extra = await t.call('hv_spec', { project: name, spec: { environments: { isolated: { hosting, database: { server } } } } });
+      expect(extra.ok, JSON.stringify(extra)).toBe(true);
+      expect((await saved()).environments.isolated.database).toMatchObject({ placement: 'dedicated', server });
+      expect((await saved()).environments.production).toEqual(original.environments.production);
+    } finally { await t.close(); }
+  });
+
+  it('keeps database defaults implicit for a retained Cloud SQL instance and existing shared servers in a fresh checkout', async () => {
+    const oldCwd = process.cwd();
+    const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'hv-restored-db-')));
+    const name = 'restore-bound-instance';
+    const t = await makeClient();
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/apps/' + name + '.git'], { cwd: root });
+      mkdirSync(path.join(root, '.hypervibe'));
+      writeFileSync(path.join(root, '.hypervibe', 'bindings.json'), JSON.stringify({ version: 1, project: name,
+        environments: {
+          production: { platformBindings: { engine: { kind: 'opentofu', database: { instanceName: 'existing-cloudsql' } } } },
+          'previous-aws': { platformBindings: { aws: { kind: 'opentofu', sharedDatabase: true, databaseLoginAt: '2026-10-01T00:00:00Z' } } },
+          'previous-azure': { platformBindings: { azure: { kind: 'opentofu', databaseLoginAt: '2026-10-01T00:00:00Z' } } },
+        },
+      }));
+      process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
+      process.chdir(root);
+      const gcp = { hosting: { provider: 'cloudrun' }, database: {} };
+      const result = await t.call('hv_spec', { project: name, spec: { environments: { production: gcp, new: gcp,
+        'new-aws': { hosting: { provider: 'aws' }, database: {} },
+        'new-azure': { hosting: { provider: 'azure' }, database: {} },
+      } } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const saved = JSON.parse(readFileSync(path.join(root, '.hypervibe', 'spec.json'), 'utf8'));
+      expect(saved).not.toHaveProperty('databaseServers');
+      const { environments } = saved;
+      expect(environments['new-aws'].database).toMatchObject({ version: 17, placement: 'app' });
+      expect(environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
+      expect(environments.production.database).not.toHaveProperty('size');
+      expect(environments.production.database).not.toHaveProperty('deletionProtection');
+      expect(environments.production.database).not.toHaveProperty('appAccess');
+      expect(environments.new.database).toMatchObject({ size: 'micro', deletionProtection: true, appAccess: 'database-only' });
+    } finally {
+      process.chdir(oldCwd);
+      if (oldDisable === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+      else process.env.HYPERVIBE_DISABLE_REPO_SPEC = oldDisable;
+      await t.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('persists native backups and source-aware monitoring on a fresh cloud project and respects later exclusions', async () => {
+    const t = await makeClient();
+    const name = 'first-cloud-care';
+    try {
+      const repository = 'invoices/' + name;
+      const branch = vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue('trunk');
+      const result = await t.call('hv_spec', { project: name, spec: {
+        gitRemoteUrl: 'https://github.com/' + repository + '.git',
+        environments: {
+          production: {hosting: {provider:'aws'}, database: {}},
+          testing: {hosting: {provider:'aws'}, database: {}},
+        }
+      }});
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const saved = (await t.call('hv_spec', {project:name})).data.spec;
+      expect(saved.projectCare).toEqual({runtimeObservation:true, backups:true});
+      expect(branch).toHaveBeenCalledWith(repository, null);
+      expect(saved.environments.production.runtimeObservation.branch).toBe('trunk');
+      expect(saved.environments.production.database.automatedBackups).toBe(true);
+      // The supported Aurora testing profile reaches cloud connection setup with its native backup intent intact.
+      const plan = await t.call('hv_plan', {project: name, env: 'testing'});
+      expect(plan).toMatchObject({ok: false, error: {details: {blocked: [expect.stringContaining('no AWS access yet')]}}});
+      expect(saved.environments.production.backups).toBeUndefined();
+      const review = await t.call('hv_plan', {project: name, env: 'production', scope: 'backups'});
+      expect(review).toMatchObject({ok: true, data: {mode: 'observation', nativeBackups: {
+        database: {status: 'unknown'}, scheduledIsolatedRestore: 'unsupported',
+      }}});
+      const status = await t.call('hv_status', {project: name, env: 'production'});
+      expect(status.data.nativeBackups).toEqual(review.data.nativeBackups);
+      const disabled = await t.call('hv_spec', {project:name, spec:{environments:{production:{
+        backups:{mode:'disabled', reason:'Managed separately.'}, runtimeObservation:null
+      }}}});
+      expect(disabled.ok).toBe(true);
+      const next = (await t.call('hv_spec', {project:name})).data.spec;
+      expect(next.environments.production.runtimeObservation).toBeUndefined();
+      expect(next.environments.production.backups.mode).toBe('disabled');
+    } finally { vi.restoreAllMocks(); await t.close(); }
+  });
+
+  it('records push releases on the verified default branch for new cloud previews', async () => {
+    const project = 'preview-releases';
+    const cwd = process.cwd();
+    const root = realpathSync(mkdtempSync(path.join(tempDir, 'checkout-')));
+    const t = await makeClient();
+    const app = (provider: string) => ({ hosting: { provider }, services: { web: {} } });
+    try {
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: root });
+      git('init', '-q', '-b', 'feature');
+      git('-c', 'user.name=Example', '-c', 'user.email=example@example.com', 'commit', '-qm', 'Example app', '--allow-empty');
+      git('remote', 'add', 'origin', 'https://github.com/example/' + project + '.git');
+      git('update-ref', 'refs/remotes/origin/trunk', 'HEAD');
+      git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk');
+      process.chdir(root);
+      const result = await t.call('hv_spec', { project, spec: {
+        primaryEnvironment: 'staging',
+        environments: {
+          staging: app('cloudrun'), production: app('cloudrun'), verify: app('aws'), demo: app('azure'),
+          tools: { hosting: { provider: 'aws' }, database: {} },
+          manual: { ...app('azure'), deploy: { strategy: 'manual' } },
+          cleared: { ...app('aws'), deploy: null },
+          custom: { ...app('aws'), deploy: { strategy: 'branch', trigger: 'ci', branch: 'next', autoDeploy: false } },
+          legacyhost: app('railway'),
+          internal: { ...app('aws'), services: { api: { public: false } } },
+        },
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const { environments } = (await t.call('hv_spec', { project })).data.spec;
+      for (const name of ['production', 'verify', 'demo']) {
+        expect(environments[name].deploy).toEqual({ strategy: 'branch', trigger: 'ci', branch: 'trunk', autoDeploy: true });
+      }
+      for (const name of ['staging', 'tools', 'legacyhost', 'internal', 'cleared']) expect(environments[name].deploy).toBeUndefined();
+      expect(environments.manual.deploy).toEqual({ strategy: 'manual' });
+      expect(environments.custom.deploy).toEqual({ strategy: 'branch', trigger: 'ci', branch: 'next', autoDeploy: false });
+    } finally { process.chdir(cwd); await t.close(); }
+  });
+
+  it('keeps an offline preview manual and accepts its verified branch through an explicit spec edit', async () => {
+    const t = await makeClient();
+    const project = 'offline-preview';
+    const gitRemoteUrl = 'https://github.com/example/' + project + '.git';
+    const app = { hosting: { provider: 'aws' }, production: false, services: { web: {} } };
+    try {
+      const existing = new ProjectRepository().create({ name: project, gitRemoteUrl });
+      new SpecStore().replace(existing, { version: 1, project, environments: { legacy: app } });
+      new EnvironmentRepository().create({ projectId: existing.id, name: 'installed' });
+      const branch = vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue(undefined);
+      const added = await t.call('hv_spec', { project, spec: { environments: { preview: app, installed: app, cleared: { ...app, deploy: null } } } });
+      expect(added.ok, JSON.stringify(added)).toBe(true);
+      expect(added.warnings).toContainEqual(expect.stringContaining('Verify the default branch of example/' + project));
+      expect(branch).toHaveBeenCalledExactlyOnceWith('example/' + project, null);
+      branch.mockClear().mockResolvedValue('release');
+      const unrelated = await t.call('hv_spec', { project, spec: {} });
+      expect(unrelated.ok).toBe(true);
+      expect(branch).not.toHaveBeenCalled();
+      const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
+      const saved = await read();
+      for (const name of ['preview', 'legacy', 'installed', 'cleared']) expect(saved[name].deploy).toBeUndefined();
+      const deploy = { strategy: 'branch', trigger: 'ci', branch: 'release', autoDeploy: true };
+      const edited = await t.call('hv_spec', { project, spec: { environments: { preview: { deploy } } } });
+      expect(edited.ok, JSON.stringify(edited)).toBe(true);
+      expect((await read()).preview.deploy).toEqual(deploy);
+    } finally { await t.close(); }
+  });
+
+  it('preserves the manual release chosen while a new preview looks up the GitHub branch', async () => {
+    const t = await makeClient();
+    const project = 'concurrent-preview';
+    const remote = 'https://github.com/example/' + project;
+    const cwd = process.cwd();
+    const repoSetting = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+    const [first, second] = ['a', 'b'].map(dir => {
+      const checkout = path.join(tempDir, dir);
+      mkdirSync(checkout);
+      execFileSync('git', ['init', '-q'], { cwd: checkout });
+      execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: checkout });
+      return checkout;
+    });
+    try {
+      process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
+      process.chdir(first!);
+      const app = { hosting: { provider: 'aws' }, services: { web: {} } };
+      const initial = await t.call('hv_spec', { project, spec: {
+        gitRemoteUrl: remote, projectCare: { runtimeObservation: false, backups: false }, environments: { live: app },
+      } });
+      expect(initial.ok).toBe(true);
+      const file = '.hypervibe/spec.json';
+      mkdirSync(path.join(second!, '.hypervibe'));
+      writeFileSync(path.join(second!, file), readFileSync(path.join(first!, file)));
+      let lookupStarted!: () => void;
+      let finishLookup!: (branch: string) => void;
+      const started = new Promise<void>(resolve => { lookupStarted = resolve; });
+      vi.spyOn(careBranch, 'projectDefaultBranch').mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; lookupStarted(); }));
+      const edit = t.call('hv_spec', { project, spec: { environments: { test: app } } });
+      await started;
+      process.chdir(second!);
+      const manual = await t.call('hv_spec', { project, spec: { environments: { test: { ...app, deploy: { strategy: 'manual' } } } } });
+      process.chdir(first!);
+      finishLookup('trunk');
+      expect(manual.ok).toBe(true);
+      expect((await edit).error.message).toContain('Project settings changed');
+      expect(JSON.parse(readFileSync(path.join(first!, file), 'utf8')).environments.test).toBeUndefined();
+      expect(JSON.parse(readFileSync(path.join(second!, file), 'utf8')).environments.test.deploy).toEqual({ strategy: 'manual' });
+    } finally {
+      process.chdir(cwd);
+      if (repoSetting === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+      else process.env.HYPERVIBE_DISABLE_REPO_SPEC = repoSetting;
+      await t.close();
+    }
+  });
+
+  it('validates a promotion against the completed preview policy and the target cloud', async () => {
+    const t = await makeClient();
+    const project = 'review-promotion';
+    vi.spyOn(careBranch, 'projectDefaultBranch').mockResolvedValue('trunk');
+    try {
+      const app = { hosting: { provider: 'aws' }, services: { web: {} } };
+      const setup = { gitRemoteUrl: 'https://github.com/example/' + project, environments: {
+        preview: { ...app, production: false }, live: { ...app, production: true,
+          deploy: { strategy: 'branch', trigger: 'ci', branch: 'trunk', autoDeploy: false, promoteFrom: 'preview' } },
+      } };
+      const result = await t.call('hv_spec', { project, spec: setup });
+      expect(result.ok).toBe(false);
+      expect(result.error.message).toContain('deploy.promoteFrom is not yet managed');
+      const invalid = await t.call('hv_spec', { project, spec: { ...setup, environments: { ...setup.environments,
+        preview: { ...setup.environments.preview, deploy: { strategy: 'manual' } },
+      } } });
+      expect(invalid.error.details).toContainEqual(expect.objectContaining({ message: expect.stringContaining('promoteFrom source') }));
+    } finally { await t.close(); }
+  });
+
+  it('records where a new app is live and preserves that choice on a full spec replacement', async () => {
+    const t = await makeClient();
+    const project = 'environment-roles';
+    try {
+      const host = { hosting: { provider: 'railway' } };
+      const environments = { storefront: host, live: host, preprod: host, 'product-demo': host, rehearsal: { ...host, production: false } };
+      expect((await t.call('hv_spec', { project, spec: { primaryEnvironment: 'preprod', environments } })).ok).toBe(true);
+      const roles = async () => Object.fromEntries(Object.entries((await t.call('hv_spec', { project })).data.spec.environments)
+        .map(([name, env]) => [name, (env as { production?: boolean }).production]));
+      expect(await roles()).toEqual({ storefront: false, live: false, preprod: true, 'product-demo': false, rehearsal: false });
+      expect((await t.call('hv_spec', { project, replace: true, spec: { project, environments: { rehearsal: host } } })).ok).toBe(true);
+      expect(await roles()).toEqual({ rehearsal: false });
+    } finally { await t.close(); }
+  });
+
+  it.each(['aws', 'azure'])('records the first %s site as primary and shares its server with a later environment', async cloud => {
+    const t = await makeClient();
+    const project = 'purpose-defaults';
+    const app = { hosting: { provider: cloud }, database: {}, services: { web: {} } };
+    try {
+      const site = await t.call('hv_spec', { project, spec: { environments: { sandbox: app } } });
+      expect(site.ok, JSON.stringify(site)).toBe(true);
+      const extra = await t.call('hv_spec', { project, spec: { environments: { production: app } } });
+      expect(extra.ok, JSON.stringify(extra)).toBe(true);
+      const saved = (await t.call('hv_spec', { project })).data.spec;
+      expect(saved.primaryEnvironment).toBe('sandbox');
+      expect(saved.environments.sandbox).toMatchObject({ production: true, database: { placement: 'app', version: 17 } });
+      expect(saved.environments.production).toMatchObject({ production: false, database: { placement: 'app' } });
+    } finally { await t.close(); }
+  });
+
   it.each(['railway', 'fixture-hosting'])(
     'warns about resource differences on spec write/read without copying them for %s', async (provider) => {
       const t = await makeClient();
@@ -282,6 +694,7 @@ describe('hv_spec', () => {
   });
 
   it('bootstraps the read-first MCP workflow in a completely new git repository', async () => {
+    vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({});
     const oldCwd = process.cwd();
     const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'hypervibe-fresh-project-')));
@@ -370,6 +783,20 @@ describe('hv_spec', () => {
       });
       expect(new ProjectRepository().findByName('fresh-agent-app')).toBeNull();
 
+      // A file left by an earlier version: one empty connection slot, one in use, one under the owner's own comment.
+      const oldSlotHint = '; add the value locally, then reference this key with hv_connections.';
+      writeFileSync(path.join(repoDir, '.env'), [
+        `# Hypervibe: Key that lets Railway pull the app's private image from GitHub${oldSlotHint}`,
+        'HYPERVIBE_GITHUB_PACKAGES_TOKEN=',
+        '',
+        `# Hypervibe: Manage deployments through the selected Railway workspace connection.${oldSlotHint}`,
+        'HYPERVIBE_RAILWAY_TOKEN=railway-value-in-use',
+        '',
+        '# mine',
+        'HYPERVIBE_SENDGRID_API_KEY=',
+        '',
+      ].join('\n'), { mode: 0o600 });
+
       const initialized = await t.call('hv_spec', {
         project: 'fresh-agent-app',
         spec: {
@@ -385,6 +812,7 @@ describe('hv_spec', () => {
           },
           environments: {
             staging: {
+              production: false,
               hosting: { provider: 'railway' },
               services: { web: { startCommand: 'npm start' } },
               deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
@@ -394,6 +822,14 @@ describe('hv_spec', () => {
       });
       expect(initialized.ok).toBe(true);
       expect(initialized.data.revision).toBe(1);
+      const saved = JSON.parse(readFileSync(path.join(repoDir, '.hypervibe', 'spec.json'), 'utf8'));
+      expect(saved.github).toMatchObject({
+        backlogReview:true,
+        dependencies: { alerts: true, securityUpdates: true, autoMergePatches: true, majorVersionUpdates: false,
+          versionUpdates: [{ ecosystem: 'npm' }, { ecosystem: 'github-actions' }] },
+        security: { codeScanning: 'whenAvailable', secretScanning: 'whenAvailable', pushProtection: 'whenAvailable' },
+        collaboration: { pullRequests: { deleteBranchOnMerge: true, requireReview: false } },
+      });
       expect((await t.call('hv_spec', { project: 'fresh-agent-app' })).data.spec.runtime).toEqual({ kind: 'node', version: '24' });
       expect(initialized.data.runtimeReview).toMatchObject({ status: 'review-required' });
       expect(initialized.data.project).toMatchObject({
@@ -410,16 +846,14 @@ describe('hv_spec', () => {
         project: 'fresh-agent-app',
         runtime: { kind: 'node', version: '24' },
       });
+      // Connection keys are pasted on Hypervibe's local page: no slot is written, and the old empty one is cleared.
       const initializedLocalEnv = readFileSync(path.join(repoDir, '.env'), 'utf8');
-      for (const key of ['HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_GITHUB_TOKEN', 'HYPERVIBE_RAILWAY_TOKEN']) {
-        expect(initializedLocalEnv).toMatch(new RegExp(`# Hypervibe: [^\\n]+\\n${key}=`));
-      }
-      expect(initialized.data.localEnv.addedKeys).toEqual([
-        'HYPERVIBE_GITHUB_PACKAGES_TOKEN',
-        'HYPERVIBE_GITHUB_TOKEN',
-        'HYPERVIBE_RAILWAY_TOKEN',
-      ]);
-      expect(initializedLocalEnv).toContain('GitHub API token for repository and workflow management');
+      expect(initializedLocalEnv).not.toContain('HYPERVIBE_GITHUB_PACKAGES_TOKEN');
+      expect(initializedLocalEnv).toContain(`${oldSlotHint}\nHYPERVIBE_RAILWAY_TOKEN=railway-value-in-use\n`);
+      expect(initializedLocalEnv).toContain('# mine\nHYPERVIBE_SENDGRID_API_KEY=\n');
+      expect(initialized.data.localEnv.removedKeys).toEqual(['HYPERVIBE_GITHUB_PACKAGES_TOKEN']);
+      expect(initialized.data.localEnv.addedKeys).toEqual([]);
+      expect(initializedLocalEnv).not.toContain('HYPERVIBE_GITHUB_TOKEN');
 
       rmSync(path.join(repoDir, '.env'));
 
@@ -427,7 +861,7 @@ describe('hv_spec', () => {
         project: 'fresh-agent-app',
         env: 'staging',
       });
-      expect(plan.ok).toBe(true);
+      expect(plan.ok, JSON.stringify(plan)).toBe(true);
       expect(plan.data.scope).toBe('managed-ci-bindings');
       expect(plan.data.blocked).toContainEqual(expect.objectContaining({
         provider: 'railway',
@@ -436,11 +870,8 @@ describe('hv_spec', () => {
       expect(plan.data.actions.some((action: { resource: { kind: string } }) =>
         action.resource.kind === 'ci'
       )).toBe(false);
-      expect(plan.data.localEnv).toMatchObject({
-        path: path.join(repoDir, '.env.staging'),
-        addedKeys: [],
-      });
-      expect(readFileSync(path.join(repoDir, '.env'), 'utf8')).toContain('HYPERVIBE_RAILWAY_TOKEN=');
+      expect(existsSync(path.join(repoDir, '.env'))).toBe(false);
+      expect(plan.data.localEnv).toBeUndefined();
       expect(readFileSync(path.join(repoDir, '.env.staging'), 'utf8'))
         .not.toContain('HYPERVIBE_RAILWAY_TOKEN');
     } finally {
@@ -502,7 +933,8 @@ describe('hv_spec', () => {
   // This exercises local Git, filesystem permission checks, and multiple MCP
   // requests. Under the full serial suite it can exceed the global 10-second
   // unit-test budget without a product failure; retain a finite local deadline.
-  it('keeps delegated base values out of the environment scaffold while syncing explicit deploy inputs', async () => {
+  it('plans with portable base values while leaving private files unchanged', async () => {
+    vi.spyOn(publishedSetup, 'readPublishedSetup').mockResolvedValue({});
     const oldCwd = process.cwd();
     const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
     const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'hypervibe-environment-secret-inputs-')));
@@ -540,12 +972,14 @@ describe('hv_spec', () => {
           },
           environments: {
             production: {
+              production: true,
               hosting: { provider: 'railway' },
               services: { web: { startCommand: 'npm start' } },
               envFile: { mode: 'off' },
               envVarExceptions: ['PORTABLE_RUNTIME_VALUE'],
             },
             staging: {
+              production: false,
               hosting: { provider: 'railway' },
               services: { preview: { startCommand: 'npm start' } },
               envFile: { mode: 'explicit', include: ['PORTABLE_RUNTIME_VALUE'] },
@@ -588,6 +1022,7 @@ describe('hv_spec', () => {
         } as never,
       });
       const stagingPath = path.join(repoDir, '.env.staging');
+      const beforePlan = readFileSync(stagingPath, 'utf8');
 
       const plan = await t.call('hv_plan', {
         project: projectName,
@@ -595,7 +1030,7 @@ describe('hv_spec', () => {
         includeEnvFile: false,
       });
 
-      expect(plan.ok).toBe(true);
+      expect(plan.ok, JSON.stringify(plan)).toBe(true);
       expect(plan.data.inputRequired.map((entry: { key: string }) => entry.key)).toEqual([
         'OWNER_MANAGED_SECRET',
         'PUBLIC_WIDGET_KEY',
@@ -607,18 +1042,9 @@ describe('hv_spec', () => {
         requirements: plan.data.inputRequired,
       });
       expect(plan.next).toContain('hv_cloud_requests');
-      expect(plan.data.localEnv).toMatchObject({
-        path: stagingPath,
-        // Spec writes now scaffold every declared environment before planning.
-        addedKeys: [],
-      });
+      expect(plan.data.localEnv).toBeUndefined();
       expect(plan.hint).toContain(`dotenv:${stagingPath}#OWNER_MANAGED_SECRET`);
-      expect(plan.hint).toContain(`dotenv:${stagingPath}#PUBLIC_WIDGET_KEY`);
-      expect(plan.hint).toContain(`dotenv:${stagingPath}#WEBHOOK_SIGNING_SECRET`);
-      expect(plan.agentInstruction).toMatchObject({
-        action: 'ask_user',
-        message: expect.stringContaining(`Hypervibe prepared ${stagingPath}`),
-      });
+      expect(plan.agentInstruction.action).toBe('ask_user');
       expect(existsSync(stagingPath)).toBe(true);
       const stagingContent = readFileSync(stagingPath, 'utf8');
       for (const key of ['OWNER_MANAGED_SECRET', 'PUBLIC_WIDGET_KEY', 'WEBHOOK_SIGNING_SECRET']) {
@@ -641,20 +1067,31 @@ describe('hv_spec', () => {
         { cwd: repoDir }
       )).toEqual(Buffer.alloc(0));
 
-      const syncPlan = await t.call('hv_plan', {
-        project: projectName,
-        env: 'staging',
-        includeEnvFile: true,
-      });
+      const ignoreFile = path.join(repoDir, '.gitignore');
+      const protectedRules = readFileSync(ignoreFile, 'utf8');
+      const exposedRules = protectedRules + '\n!/.env.staging\n';
+      writeFileSync(ignoreFile, exposedRules);
+      const input = { project: projectName, env: 'staging', includeEnvFile: true };
+      const refused = await t.call('hv_plan', input);
+      expect(refused.ok).toBe(false);
+      expect(refused.error?.message).toMatch(/\.env\.staging.*\.gitignore/);
+      expect(readFileSync(ignoreFile, 'utf8')).toBe(exposedRules);
+      expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
+      writeFileSync(ignoreFile, protectedRules);
+      const syncPlan = await t.call('hv_plan', input);
       expect(syncPlan.ok).toBe(true);
+      // The staging file has empty slots, so the three delegated secrets are inherited from the shared .env,
+      // and the plan says where they came from instead of asking for them.
+      expect(syncPlan.data.inputRequired ?? []).toEqual([]);
+      expect(syncPlan.warnings).toContainEqual(
+        'Using OWNER_MANAGED_SECRET, PUBLIC_WIDGET_KEY, WEBHOOK_SIGNING_SECRET from the shared .env, because .env.staging has no value for them. Check these are right for "staging".'
+      );
+      expect(JSON.stringify(syncPlan)).not.toContain('production-owner-secret');
+      expect(readFileSync(stagingPath, 'utf8')).toBe(beforePlan);
+      expect(readFileSync(path.join(repoDir, '.env'), 'utf8')).toBe(baseValues);
       expect(syncPlan.warnings).toContainEqual(expect.stringContaining(
-        `Updated environment-specific deploy env file ${stagingPath} with 1 key(s) copied from base`
+        `Loaded 1 deploy env var(s) from ${stagingPath} and ${path.join(repoDir, '.env')} (inherited PORTABLE_RUNTIME_VALUE)`
       ));
-      expect(syncPlan.warnings).toContainEqual(expect.stringContaining(
-        `Loaded 1 deploy env var(s) from ${stagingPath}`
-      ));
-      expect(readFileSync(stagingPath, 'utf8'))
-        .toContain('PORTABLE_RUNTIME_VALUE=shared-runtime-value');
       const storedSyncPlan = new RunRepository().findById(syncPlan.data.planId)!.plan as Record<string, unknown>;
       const overrides = storedSyncPlan.overrides as Record<string, unknown>;
       expect(overrides.envFileKeys).toEqual(['PORTABLE_RUNTIME_VALUE']);
@@ -685,7 +1122,7 @@ describe('hv_spec', () => {
       });
       expect(reviewPlan.ok).toBe(true);
       expect(reviewPlan.data).not.toHaveProperty('credentialRequest');
-      expect(reviewPlan.data.localEnv).toMatchObject({ path: reviewPath });
+      expect(reviewPlan.data.localEnv).toBeUndefined();
       expect(existsSync(reviewPath)).toBe(true);
       expect(readFileSync(reviewPath, 'utf8')).toBe('');
       expect(statSync(reviewPath).mode & 0o777).toBe(0o600);
@@ -782,9 +1219,9 @@ describe('hv_spec', () => {
         project: project.name,
         env: 'production',
       });
-      expect(plan.ok).toBe(true);
-      expect(plan.data.specSource).toEqual({ kind: 'local' });
-      expect(plan.data.localEnv).toBeUndefined();
+      expect(plan.ok).toBe(false);
+      expect(plan.error).toMatchObject({ code: 'VALIDATION' });
+      expect(plan.error.message).toContain('repository recorded for this production project');
       expect(readFileSync(specPath, 'utf8')).toBe(foreignDocument);
       for (const fileName of ['.env', '.env.example', '.env.production', '.gitignore']) {
         expect(existsSync(path.join(repoDir, fileName))).toBe(false);
@@ -1369,7 +1806,7 @@ describe('hv_spec', () => {
     await t.close();
   });
 
-  it('checks the package role before a managed private image pull, including a combined PAT', async () => {
+  it('checks the package key before a managed private image pull, including an older key covering both', async () => {
     const t = await makeClient();
     const scope = 'acme/private-image-app';
     const envPath = path.join(tempDir, '.env');
@@ -1396,7 +1833,7 @@ describe('hv_spec', () => {
     const missing = saved.data.connections.missing.find((item: { provider: string }) => item.provider === 'github');
     expect(missing).toMatchObject({
       scope, environments: ['production'], missingCredentialKeys: ['packageReadToken'],
-      guidance: expect.stringContaining('packageReadToken'),
+      guidance: expect.stringContaining('Railway needs one pasted GitHub key (read:packages)'),
     });
     expect(JSON.stringify(missing)).not.toContain('fixture-combined-pat');
     expect((await connect(scope, true)).ok).toBe(true);
@@ -1441,7 +1878,7 @@ describe('hv_spec', () => {
         const listed = await t.call('hv_connections', { project, view: 'requirements', environment: 'production' });
         const github = listed.data.connections.find((item: { provider: string }) => item.provider === 'github');
         const missing = saved.data.connections.missing.find((item: { provider: string }) => item.provider === 'github');
-        const slots = saved.data.localEnv.addedKeys.filter((key: string) => key.startsWith('HYPERVIBE_GITHUB'));
+        const slots = (saved.data.localEnv?.addedKeys ?? []).filter((key: string) => key.startsWith('HYPERVIBE_GITHUB'));
         if (state === 'wildcard with package access') {
           expect(missing).toBeUndefined();
           expect(github.status).toBe('verified');
@@ -1465,22 +1902,39 @@ describe('hv_spec', () => {
           expect(reread.data.connections.missing).toContainEqual(expect.objectContaining({ scope, missingCredentialKeys: ['packageReadToken'] }));
           return;
         }
-        const exact = state === 'exact';
         const needPrimary = state === 'new';
+        // The key goes on the connection that holds GitHub access; the browser sign-in has no scope.
+        const keyScope = state === 'exact' ? scope : state === 'owner wildcard' ? 'acme/*' : undefined;
         expect(missing.environments).toEqual(needPrimary ? ['production', 'staging'] : ['production']);
         expect(missing.missingCredentialKeys).toEqual(needPrimary ? ['apiToken', 'packageReadToken'] : ['packageReadToken']);
-        expect(slots).toEqual(exact ? ['HYPERVIBE_GITHUB_PACKAGES_TOKEN'] : ['HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_GITHUB_TOKEN']);
+        // The key is pasted on the local page, so no file slot is written for it.
+        expect(slots).toEqual([]);
         expect(missing.connectionAction).toEqual(github.connectionAction);
-        const described = await t.call('hv_connections', github.connectionAction);
-        const setup = described.data.connectionSetup;
-        expect(setup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(exact ? ['packageReadToken'] : ['apiToken', 'packageReadToken']);
+        let action = github.connectionAction;
+        if (needPrimary) {
+          const first = (await t.call('hv_connections', action)).data.connectionSetup;
+          expect(first.credentialExample).toBe(`hv_connections project="${project}" provider="github" scope="${scope}" action="connect"`);
+          expect(JSON.stringify(first)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|github\.com\/settings\//);
+          expect(missing.guidance).toContain('Railway then needs one pasted GitHub key (read:packages)');
+          // The person signs in through the browser.
+          new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null,
+            credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'signed-in-access', login: 'acme-owner' }) }]);
+          action = (await t.call('hv_spec', { project })).data.connections.missing.find((item: { provider: string }) => item.provider === 'github').connectionAction;
+        }
+        expect(action).toEqual({ project, provider: 'github', action: 'describe', role: 'packageReadToken', ...(keyScope ? { scope: keyScope } : {}) });
+        const setup = (await t.call('hv_connections', action)).data.connectionSetup;
+        expect(setup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(['packageReadToken']);
+        expect(new URL(setup.recommendedSetupUrl).searchParams.get('scopes')).toBe('read:packages');
         const example = setup.credentialExample;
-        expect(example).toContain(`scope="${scope}"`);
-        expect(example).toContain(exact ? 'credentialsKey="packageReadToken"' : 'credentialsMap=');
-        writeFileSync(path.join(tempDir, '.env'), 'HYPERVIBE_GITHUB_TOKEN=api-value\nHYPERVIBE_GITHUB_PACKAGES_TOKEN=packages-value\n');
-        const credentialsRef = /credentialsRef="([^"]+)"/.exec(example)![1].replace('/absolute/path', tempDir);
-        const keys = exact ? { credentialsKey: 'packageReadToken' } : { credentialsMap: JSON.parse(/credentialsMap=(\{[^}]+\})/.exec(example)![1]) };
-        expect((await t.call('hv_connections', { provider: 'github', project, scope, credentialsRef, ...keys })).ok).toBe(true);
+        expect(example).toContain('action="connect" role="packageReadToken"');
+        expect(example).not.toContain('credentialsRef');
+        if (keyScope) expect(example).toContain(`scope="${keyScope}"`);
+        else expect(example).not.toContain('scope=');
+        // A key already kept in a private file still works through its reference.
+        writeFileSync(path.join(tempDir, '.env'), 'HYPERVIBE_GITHUB_PACKAGES_TOKEN=packages-value\n');
+        const credentialsRef = `dotenv:${path.join(tempDir, '.env')}#HYPERVIBE_GITHUB_PACKAGES_TOKEN`;
+        expect((await t.call('hv_connections', { provider: 'github', project, ...(keyScope ? { scope: keyScope } : {}),
+          credentialsRef, credentialsKey: 'packageReadToken' })).ok).toBe(true);
         const reread = await t.call('hv_spec', { project });
         expect(reread.data.connections.missing).not.toContainEqual(expect.objectContaining({ provider: 'github' }));
       } finally {
@@ -1556,7 +2010,7 @@ describe('hv_spec', () => {
     ]));
     expect(plan.data.actionScopedBlocked).toContainEqual(expect.objectContaining({
       provider: 'github',
-      actionIds: ['secret:github:repository:CI_TOKEN'],
+      actionIds: expect.arrayContaining(['secret:github:repository:CI_TOKEN', 'repo:github-infrastructure-pr']),
     }));
     await t.close();
   });
@@ -1611,6 +2065,7 @@ describe('hv_spec', () => {
         },
       },
     };
+    execFileSync('git', ['remote', 'add', 'origin', repoSpec.gitRemoteUrl], { cwd: repoDir });
     writeFileSync(specPath, `${JSON.stringify(repoSpec, null, 2)}\n`, 'utf8');
     writeFileSync(path.join(repoDir, '.hypervibe', 'bindings.json'), `${JSON.stringify({
       version: 1,
@@ -1854,6 +2309,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
   }
 
   function mockPendingGitHubPublication(_projectName: string, pullRequestNumber: number) {
+    // GitHub has no applied deployment marker for this fixture yet.
+    vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue(null);
     const getFileContent = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
       success: true,
@@ -1874,8 +2331,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expect(setup.ok).toBe(true);
     verifyConnection('github', {apiToken: 'fixture', login: 'davejohnson'});
     const current = await t.call('hv_spec', { project: name });
-    const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime);
-    const workflow = files.find(f => f.path.startsWith('.github/workflows/'))!;
+    const files = compileManagedGitHubFiles(current.data.spec.github, current.data.spec.runtime, [], 'davejohnson/' + name);
+    const workflow = files.find(f => f.path === '.github/workflows/hypervibe-tests.yml')!;
     let live: string | Error = workflow.content.replace('hv_spec;', 'hv_spec_set;');
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, filePath) => {
       if (filePath === workflow.path) {
@@ -2800,6 +3257,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
   });
 
   it.each(['repository', 'global'])('returns actionable package setup for a %s GitHub primary when plan/apply need a Railway image pull', async primary => {
+    const unexpectedRequest = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request in the package setup fixture'));
     const t = await makeClient();
     await t.call('hv_spec', {
       spec: {
@@ -2821,7 +3279,8 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const primaryConnection = repo.create({ provider: 'github', scope: primary === 'repository' ? scope : null,
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'gh-token', login: 'davejohnson' }) });
     repo.updateStatus(primaryConnection.id, 'verified');
-    const expectedKeys = primary === 'repository' ? ['packageReadToken'] : ['apiToken', 'packageReadToken'];
+    // Either saved connection already holds GitHub access; only the Railway image key is missing.
+    const expectedKeys = ['packageReadToken'];
     const project = new ProjectRepository().findByName('ci-missing-image-token-app')!;
     bindObservedRailwayWeb(project);
     const { getFileContent, setSecret } = mockPendingGitHubPublication(
@@ -2881,14 +3340,16 @@ describe('hv_plan / hv_status / hv_apply', () => {
       provider: 'github',
       scope, requiredCredentialKeys: expectedKeys,
     }));
-    expect(syncPlan.warnings).toContainEqual(expect.stringContaining(primary === 'repository' ? 'credentialsKey="packageReadToken"' : 'credentialsMap='));
+    expect(syncPlan.warnings).toContainEqual(expect.stringContaining('action="connect" role="packageReadToken"'));
     expect(syncPlan.next).toEqual(['hv_connections', 'hv_plan']);
     const setup = expectActionableConnectionSetup(syncPlan.data.connectionSetup, {
       provider: 'github',
       project: 'ci-missing-image-token-app',
-      scope: 'davejohnson/ci-missing-image-token-app',
+      ...(primary === 'repository' ? { scope } : {}),
     });
     expect(setup.roles.map((role: { credentialKey: string }) => role.credentialKey)).toEqual(expectedKeys);
+    // The command names the connection that receives the key; a connection without a scope gets none.
+    if (primary === 'global') expect(setup.credentialExample).not.toContain('scope=');
     expect(syncPlan.agentInstruction).toMatchObject({ action: 'ask_user' });
     expect(syncPlan.agentInstruction.message).toContain('exact clickable setup links');
     expect(syncPlan.agentInstruction.message).toContain('offer to open');
@@ -2905,15 +3366,16 @@ describe('hv_plan / hv_status / hv_apply', () => {
     expectActionableConnectionSetup(apply.error.details.connectionSetup, {
       provider: 'github',
       project: 'ci-missing-image-token-app',
-      scope: 'davejohnson/ci-missing-image-token-app',
+      ...(primary === 'repository' ? { scope } : {}),
     });
-    if (primary === 'repository') expect(apply.hint).not.toContain('combined classic PAT');
-    else expect(apply.hint).toContain('combined classic PAT');
-    expect(apply.hint).toContain('read:packages');
+    expect(apply.hint).not.toMatch(/combined|classic PAT|HYPERVIBE_GITHUB_TOKEN/);
+    expect(apply.hint).toContain('Railway needs one pasted GitHub key (read:packages)');
     expect(apply.hint).toContain('connectionSetup');
     expect(apply.next).toEqual(['hv_connections', 'hv_plan', 'hv_apply']);
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'RAILWAY_API_TOKEN', 'railway-token');
     expect(setSecret).not.toHaveBeenCalledWith('davejohnson', 'ci-missing-image-token-app', 'IMAGE_REGISTRY_TOKEN', expect.any(String));
+    expect(repo.findById(primaryConnection.id)?.status).toBe('verified');
+    expect(unexpectedRequest).not.toHaveBeenCalled();
     await t.close();
   });
 
@@ -3184,6 +3646,76 @@ describe('hv_plan / hv_status / hv_apply', () => {
       type: 'update',
       metadata: expect.objectContaining({ bindingOnly: true }),
     }));
+    await t.close();
+  });
+
+  async function nativeRailwayFixture(switches: Record<string, boolean | null>, desired?: boolean) {
+    const t = await makeClient();
+    const name = 'native-push-status';
+    const repo = 'davejohnson/' + name;
+    const names = Object.keys(switches);
+    const setup = await t.call('hv_spec', {
+      confirmNativeDeploy: true,
+      spec: {
+        project: name, gitRemoteUrl: 'https://github.com/' + repo,
+        environments: { production: {
+          hosting: { provider: 'railway' }, services: Object.fromEntries(names.map(key => [key, { startCommand: 'npm start' }])),
+          envVars: {}, deploy: { strategy: 'branch', trigger: 'native', branch: 'main', autoDeploy: desired },
+        } },
+      },
+    });
+    expect(setup.ok).toBe(true);
+    verifyRailwayConnection();
+    const project = new ProjectRepository().findByName(name)!;
+    new EnvironmentRepository().create({
+      projectId: project.id, name: 'production', platformBindings: {
+        provider: 'railway', projectId: 'rp-1', environmentId: 'rail-env-1',
+        services: Object.fromEntries(names.map(key => [key, { serviceId: 'svc-' + key }])),
+      },
+    });
+    mockObserved({
+      provider: 'railway', observedAt: new Date().toISOString(), projectExists: true,
+      projectId: 'rp-1', environmentId: 'rail-env-1', partial: false, warnings: [], databases: [],
+      services: Object.entries(switches).map(([key, enabled]) => ({
+        name: key, externalId: 'svc-' + key, workloadKind: 'web', customDomains: [],
+        config: { startCommand: 'npm start' }, source: { repo, branch: 'main' }, sourceState: 'connected',
+        ...(enabled !== null ? { autoDeployEnabled: enabled } : {}),
+        envVarKeys: [], envVarHashes: {}, status: 'running',
+      })),
+    });
+
+    return { t, name, repo };
+  }
+
+  it.each<{ switches: Record<string, boolean | null>; reported: boolean | null }>([
+    { switches: { web: true }, reported: true },
+    { switches: { web: false }, reported: false },
+    { switches: { web: null }, reported: null },
+    { switches: { web: false, worker: true }, reported: true },
+    { switches: { web: false, worker: null }, reported: null },
+  ])('reports Railway push-to-deploy from the live switches $switches', async ({ switches, reported }) => {
+    const { t, name, repo } = await nativeRailwayFixture(switches, false);
+    const status = await t.call('hv_status', { project: name, env: 'production' });
+    expect(status.ok).toBe(true);
+    expect(status.data.deploySource.observed.web).toBe(repo + '@main');
+    expect(status.data.deploySource.pushToDeploy).toBe(reported);
+    expect(status.data.deploySource.autoDeployByService).toEqual(switches);
+    await t.close();
+  });
+
+  it('previews only a pause on the published native configuration before a manual policy can merge', async () => {
+    const { t, name } = await nativeRailwayFixture({ web: true });
+    const input = { project: name, env: 'production', scope: 'pause-autodeploy' };
+    const plan = await t.call('hv_plan', input);
+    expect(plan.ok).toBe(true);
+    expect(plan.data.scope).toBe('pause-autodeploy');
+    expect(plan.data.actions).toHaveLength(1);
+    const action = storedPlanAction(plan.data.planId, plan.data.actions[0].id);
+    expect(action).toMatchObject({ type: 'update', verified: true, resource: { kind: 'service', name: 'web' },
+      metadata: { operation: 'providerNativeAutoDeploySet', enabled: false } });
+    const withRuntimeInput = await t.call('hv_plan', { ...input, envVars: { SHOULD_STAY_UNTOUCHED: 'yes' } });
+    expect(withRuntimeInput.ok).toBe(false);
+    expect(withRuntimeInput.error.message).toMatch(/only project|does not accept|takes only/i);
     await t.close();
   });
 

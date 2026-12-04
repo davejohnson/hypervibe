@@ -20,9 +20,15 @@ beforeEach(() => {
   adapter = initializeDatabase(path.join(directory, 'state.db'));
   const db = adapter.getDb();
   db.exec(`
-    DROP INDEX idx_runs_succeeded_apply_plan;
-    DROP INDEX idx_runs_running_apply_environment;
-    DELETE FROM schema_migrations WHERE version >= 11;
+    DROP TRIGGER invalidate_binding_source;
+    DROP TABLE environment_binding_sources;
+    DROP TABLE project_owner_journals;
+    DROP TABLE owner_restore_reviews;
+    DROP TABLE project_owner_derivations;
+    DROP TABLE restored_owner_plans;
+    ALTER TABLE project_specs DROP COLUMN writer_version;
+    ALTER TABLE project_specs DROP COLUMN writer_schema;
+    DELETE FROM schema_migrations WHERE version > 11;
     INSERT INTO projects(id, name) VALUES ('project', 'history-fixture');
     INSERT INTO environments(id, project_id, name) VALUES ('environment', 'project', 'production');
     INSERT INTO runs(id, project_id, environment_id, type, status, plan)
@@ -38,15 +44,17 @@ afterEach(() => {
 function historicalState(companion = true, kind: 'rotation' | 'login' = 'rotation'): void {
   const db = adapter.getDb();
   if (companion) {
+    // This historical branch recorded its own migration 11 instead of the canonical apply indexes.
+    db.exec(`
+      DROP INDEX idx_runs_succeeded_apply_plan;
+      DROP INDEX idx_runs_running_apply_environment;
+      DELETE FROM schema_migrations WHERE version = 11;
+    `);
     for (const object of fixture.companion) db.exec(object.sql);
     db.exec(`INSERT INTO companion_meta(id,schema_version,min_reader_schema_version,max_reader_schema_version,writer_version,updated_at)
       VALUES(1,1,1,1,'historical-fixture','2026-07-19');`);
     db.prepare('INSERT INTO schema_migrations(version,name,applied_at) VALUES (11,?,?)')
       .run('companion_read_model_v1', '2026-07-19 23:26:55');
-  } else {
-    // Canonical migration 11 is independent of either additive historical 12.
-    adapter.migrate();
-    db.exec('DELETE FROM schema_migrations WHERE version > 11');
   }
   for (const object of fixture[kind]) db.exec(object.sql);
   db.prepare('INSERT INTO schema_migrations(version,name,applied_at) VALUES (12,?,?)')
@@ -79,9 +87,13 @@ describe('historical migration reconciliation', () => {
     const historicalRows = db.prepare(`SELECT * FROM ${table}`).all();
     const companionRows = companion ? db.prepare('SELECT * FROM companion_meta').all() : null;
 
-    expect(adapter.migrate().map(({ version, name }) => ({ version, name }))).toEqual([
+    const upgraded = adapter.migrate().map(({ version, name }) => ({ version, name }));
+    expect(upgraded.pop()).toEqual({ version: 17, name: 'retire_portable_workspace_runs' });
+    expect(upgraded).toEqual([
       { version: 13, name: 'reconcile_historical_apply_serialization' },
       { version: 14, name: 'record_spec_writer_identity' },
+      { version: 15, name: 'record_portable_project_owners' },
+      { version: 16, name: 'record_binding_source_commits' },
     ]);
     expect(db.prepare('SELECT * FROM schema_migrations WHERE version <= 12 ORDER BY version').all()).toEqual(history);
     expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(historicalRows);

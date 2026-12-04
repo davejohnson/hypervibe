@@ -119,11 +119,62 @@ describe.each(providers)('$label self-migration boundary', (provider) => {
 
   it('allows a distinct new target to reach normal target preparation', async () => {
     const f = fixture(provider);
-    await expect(f.migrate({ to: 'replacement', copyData: true })).resolves.toEqual(preparationStop);
-    expect(f.effects.mergeSpec).toHaveBeenCalledOnce();
+    const review = await f.migrate({ to: 'replacement' });
+    if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
+    f.expectNoEffects();
+    expect(await f.migrate({ to: 'replacement', confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
+    expect(f.effects.replaceSpec).toHaveBeenCalledOnce();
+    await expect(f.migrate({ to: 'replacement' })).resolves.toEqual(preparationStop);
     expect(f.store.get(f.project)!.spec.environments.replacement).toMatchObject({ hosting: { provider: 'cloudrun' } });
     expect(launch.launchEnvironment).toHaveBeenCalledExactlyOnceWith(f.ctx, expect.objectContaining({ environmentName: 'replacement', stopAfter: 'prepare' }));
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+});
+
+describe('the migration source’s recorded placement', () => {
+  it.each(['aws', 'azure'])('prepares a Google target for the %s testing database on the app’s server', async provider => {
+    const f = fixture(providers[0]);
+    f.store.merge(f.project, { environments: { preview: {
+      hosting: { provider }, database: { placement: 'app' },
+    } } });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'preview' });
+    const request = { from: 'preview', to: 'replacement' };
+    const review = await f.migrate(request);
+    if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
+    expect(await f.migrate({ ...request, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16 });
+  });
+
+  it.each(['declaration', 'binding'])('refuses a shared Google source recorded only in its %s before creating a target', async evidence => {
+    const f = fixture(providers[1]);
+    if (evidence === 'declaration') {
+      f.store.merge(f.project, { environments: { production: { database: { placement: 'app' } } } });
+    } else {
+      f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { database: { instanceName: 'shared-db', placement: 'app' } } });
+    }
+    expect(await f.migrate({ to: 'replacement' })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/shared database server/) });
+    expect(f.store.get(f.project)!.spec.environments.replacement).toBeUndefined();
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+  });
+});
+
+describe('resuming a saved Railway migration', () => {
+  it.each(['importedSecrets', 'pendingImportedSecrets'])('requires a target mapping before reusing an old %s database name', async field => {
+    const f = fixture(providers[0]!);
+    const databaseEnvAliases = { APP_DB: 'DATABASE_URL' };
+    f.store.merge(f.project, { environments: {
+      production: { services: { web: { databaseEnvAliases } } },
+      replacement: { hosting: { provider: 'cloudrun' }, services: { web: { workloadKind: 'web' } }, database: { provider: 'cloudsql' } },
+    } });
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'replacement',
+      platformBindings: { engine: { kind: 'opentofu', [field]: ['APP_DB'] } } });
+    const resume = () => f.migrate({ to: 'replacement' });
+    expect(await resume()).toMatchObject({ status: 'blocked', message: expect.stringMatching(/APP_DB.*databaseEnvAliases/s) });
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+
+    f.store.merge(f.project, { environments: { replacement: { services: { web: { databaseEnvAliases } } } } });
+    expect(await resume()).toEqual(preparationStop);
+    expect(launch.launchEnvironment).toHaveBeenCalledOnce();
   });
 });
 

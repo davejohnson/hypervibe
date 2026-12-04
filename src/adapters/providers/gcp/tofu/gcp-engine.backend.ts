@@ -1,10 +1,16 @@
+import { addGoogleRecoveryCopy, type GoogleRecoverySource } from './gcp-recovery-copy.js';
+import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
+import { CLOUD_RUN_RESERVED_ENV, type GcpStorageEnv, type GcpS3StorageEnv } from '../../../../domain/services/gcp-runtime-env.js';
 import type {
   EngineAuthentication,
   EngineConfiguration,
   EngineResourceMapping,
   InfrastructureEngineBackend,
 } from '../../../../domain/ports/infrastructure-engine.port.js';
+import type { GcpDatabaseConnection } from './gcp-database-connection.js';
+import { workloadsOnNamedDatabase, type GcpWorkloadDatabase } from './gcp-workload-database.js';
+import { dedicatedDatabase, dedicatedDatabaseConnection, dedicatedDatabaseImports, type GcpCloudSqlInput } from './gcp-dedicated-database.js';
 
 /**
  * GCP half of the OpenTofu engine integration. Everything Google-specific
@@ -102,6 +108,11 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
+  recoveryCopy?: GoogleRecoverySource;
+  spendWarning?: SpendWarning;
+  retireSpendWarning?: boolean;
+  budgetDisplayName?: string;
+  labelForBillingExport?: true;
   projectId: string;
   region: string;
   services: GcpCloudRunServiceInput[];
@@ -118,7 +129,14 @@ export interface GcpCloudRunEngineInput {
   /** Cloud SQL Postgres owned by the engine. Users and passwords stay with Hypervibe. */
   database?: GcpCloudSqlInput;
   /** A database this environment previously created that is no longer desired. */
-  retiredDatabase?: boolean;
+  retiredDatabase?: boolean | 'with-setup-login';
+  /** A database this configuration does not create: workloads are simply connected to it. Never given together with `database`. */
+  databaseConnection?: GcpDatabaseConnection;
+  /**
+   * The database every workload uses, named outright with its connection secret. It wins over the database this
+   * configuration creates, which is still created and kept as declared: workloads can be on another database while it exists.
+   */
+  workloadDatabase?: GcpWorkloadDatabase;
   /** Custom domains mapped to services. Ownership verification and DNS stay with Hypervibe. */
   domains?: Array<{ domain: string; service: string }>;
   /** Domains this environment previously mapped that are no longer desired. */
@@ -191,13 +209,22 @@ export interface GcpStorageInput {
   versioning?: boolean;
   /** Allow browsers to send files straight to the bucket with a one-time upload address. */
   browserUploads?: boolean;
+  /** Autoclass: Google moves files not read for 30 days to Nearline and back to Standard when read. */
+  autoTiering?: boolean;
 }
 
 /** How long a replaced or deleted object stays recoverable in a versioned bucket. */
 export const STORAGE_VERSION_RETENTION_DAYS = 30;
+/**
+ * The coldest class Autoclass may use. Nearline (the Autoclass default) is the conservative choice: every
+ * class is read instantly, but if tiering is later turned off files keep their class and ordinary charges
+ * return, and Nearline has the smallest read fee and the shortest minimum storage time (30 days) of the
+ * colder classes. Archive would save more on files never read and cost far more to read or delete afterwards.
+ */
+export const STORAGE_AUTOCLASS_TERMINAL_CLASS = 'NEARLINE';
 
 /** Variables S3-SDK apps read, pointed at Cloud Storage's S3-compatible endpoint. */
-export const S3_COMPATIBLE_SECRET_KEYS = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'] as const;
+export { S3_COMPATIBLE_SECRET_KEYS } from '../../../../domain/services/gcp-runtime-env.js';
 
 export function storageEngineKey(name: string): string {
   return `storage_${name.replace(/[^a-z0-9]/g, '_')}`;
@@ -210,33 +237,6 @@ export function domainEngineKey(domain: string, additional = false): string {
 
 const DOMAIN_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
-export interface GcpCloudSqlInput {
-  /** Physical instance name; unique per project for a week after deletion, so Hypervibe picks and records it. */
-  instanceName: string;
-  databaseName: string;
-  tier?: string;
-  /** Refuse deletion, both in the engine and on Google's side, until turned off in a reviewed change. */
-  deletionProtection?: boolean;
-  /** Creation-only backup/PITR defaults; ordinary plans preserve existing native policy. */
-  retainedBackups?: number;
-  transactionLogDays?: number;
-  /** PostgreSQL major version (default 16). */
-  majorVersion?: number;
-  /**
-   * Wire services to the database (socket volume + CLOUD_SQL_CONNECTION_NAME).
-   * False until Hypervibe's credential exists, so a first deployment never
-   * points services at a database they cannot log in to.
-   */
-  wireServices: boolean;
-}
-
-export const DATABASE_ENGINE_ADDRESSES = ['google_sql_database_instance.db', 'google_sql_database.app', 'google_sql_user.worker_waker'] as const;
-
-/** The Cloud SQL IAM database user for a service account email. */
-export function iamDatabaseUser(serviceAccountEmail: string): string {
-  return serviceAccountEmail.replace(/\.gserviceaccount\.com$/, '');
-}
-
 function wakerAddresses(key: string): string[] {
   return [`google_workflows_workflow.${key}_waker`, `google_cloud_scheduler_job.${key}_waker`, `google_cloud_run_v2_worker_pool_iam_member.${key}_waker`];
 }
@@ -248,14 +248,14 @@ function wakerAddresses(key: string): string[] {
  * zero otherwise. If the count cannot be read it keeps one instance running,
  * so work is never stranded.
  */
-function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, key: string): string {
+function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, key: string, query: GcpDatabaseConnection['workerQuery']): string {
   const pool = `https://run.googleapis.com/v2/projects/${input.projectId}/locations/${input.region}/workerPools/${service.resourceName}`;
   return JSON.stringify({ main: { steps: [
     { count: { try: { steps: [
       { query: { call: 'http.post', args: {
-        url: `https://sqladmin.googleapis.com/v1/projects/${input.projectId}/instances/${input.database!.instanceName}/executeSql`,
+        url: `https://sqladmin.googleapis.com/v1/projects/${query.projectId}/instances/${query.instanceName}/executeSql`,
         auth: { type: 'OAuth2' },
-        body: { database: input.database!.databaseName, sqlStatement: service.pendingWorkQuery, autoIamAuthn: true, rowLimit: '1', application: `hv-waker-${key}`.slice(0, 32) },
+        body: { database: query.databaseName, sqlStatement: service.pendingWorkQuery, autoIamAuthn: true, rowLimit: '1', application: `hv-waker-${key}`.slice(0, 32) },
       }, result: 'sql' } },
       { read: { assign: [{ pending: '${int(sql.body.results[0].rows[0].values[0].value)}' }, { want: '${if(pending > 0, 1, 0)}' }, { readError: '' }] } },
     ] }, except: { as: 'error', steps: [{ fallback: { assign: [{ pending: -1 }, { want: 1 }, { readError: '${default(map.get(error, "message"), "the pending-work query failed")}' }] } }] } } },
@@ -273,12 +273,15 @@ function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServic
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const RESERVED_ENV = new Set(['PORT', 'K_SERVICE', 'K_REVISION', 'K_CONFIGURATION']);
 
-function engineKey(logicalName: string): string {
+export function engineKey(logicalName: string): string {
   const key = logicalName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
   if (!/^[a-z_][a-z0-9_]*$/.test(key)) throw new Error(`Service name ${logicalName} cannot be used as an engine address.`);
   return key;
+}
+
+export function gcpWorkloadLabel(logicalName: string): string {
+  return engineKey(logicalName).replace(/_/g, '-');
 }
 
 type CloudRunPlanRow = {
@@ -326,7 +329,7 @@ function assertImmutableImage(image: string): void {
   }
 }
 
-function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput): Record<string, unknown> {
+function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, connection: GcpDatabaseConnection | undefined): Record<string, unknown> {
   assertImmutableImage(service.initialImage);
   if (!service.runtimeServiceAccountEmail.endsWith(`@${input.projectId}.iam.gserviceaccount.com`)) {
     throw new Error(`Runtime identity for ${service.logicalName} must belong to project ${input.projectId}.`);
@@ -334,7 +337,7 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
   const plain = Object.entries(service.env ?? {});
   const secret = Object.entries(service.secretEnv ?? {});
   for (const [name] of [...plain, ...secret]) {
-    if (!ENV_NAME.test(name) || RESERVED_ENV.has(name)) throw new Error(`Environment variable ${name} cannot be managed for ${service.logicalName}.`);
+    if (!ENV_NAME.test(name) || CLOUD_RUN_RESERVED_ENV.has(name)) throw new Error(`Environment variable ${name} cannot be managed for ${service.logicalName}.`);
   }
   const duplicate = plain.find(([name]) => name in (service.secretEnv ?? {}));
   if (duplicate) throw new Error(`Environment variable ${duplicate[0]} is declared both as a value and as a secret.`);
@@ -357,25 +360,26 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
   if (buckets.length > 1) throw new Error(`Service ${service.logicalName} can receive only one bucket's variables.`);
   for (const bucket of buckets) {
     const reference = `\${google_storage_bucket.${storageEngineKey(bucket.name)}.name}`;
-    for (const [name, value] of Object.entries({
+    const nativeEnv: GcpStorageEnv = {
       OBJECT_STORAGE_PROVIDER: 'gcs', OBJECT_STORAGE_BUCKET: reference,
       GOOGLE_CLOUD_PROJECT: input.projectId, GOOGLE_CLOUD_STORAGE_BUCKET: reference,
-      ...(bucket.s3?.wired ? {
-        AWS_ENDPOINT_URL: 'https://storage.googleapis.com', AWS_DEFAULT_REGION: 'auto',
-        AWS_S3_BUCKET_NAME: reference, AWS_S3_URL_STYLE: 'path',
-        // Cloud Storage's S3 API does not accept the AWS SDK's newer default checksum headers.
-        AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
-      } : {}),
-    })) {
+    };
+    const s3Env = bucket.s3?.wired ? {
+      AWS_ENDPOINT_URL: 'https://storage.googleapis.com', AWS_DEFAULT_REGION: 'auto',
+      AWS_S3_BUCKET_NAME: reference, AWS_S3_URL_STYLE: 'path',
+      // Cloud Storage's S3 API does not accept the AWS SDK's newer default checksum headers.
+      AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
+    } satisfies GcpS3StorageEnv : {};
+    for (const [name, value] of Object.entries({ ...nativeEnv, ...s3Env })) {
       if (env.some((entry) => entry.name === name)) throw new Error(`Environment variable ${name} conflicts with storage ${bucket.name}.`);
       env.push({ name, value });
     }
   }
-  const wired = input.database?.wireServices === true;
-  if (wired) {
+  const wired = connection?.wireServices === true;
+  if (wired && connection) {
     // The socket path and connection name are infrastructure facts; the credential is a secret reference.
-    env.push({ name: 'CLOUD_SQL_CONNECTION_NAME', value: '${google_sql_database_instance.db.connection_name}' });
-    env.push({ name: 'PGHOST', value: '/cloudsql/${google_sql_database_instance.db.connection_name}' });
+    env.push({ name: 'CLOUD_SQL_CONNECTION_NAME', value: connection.connectionName });
+    env.push({ name: 'PGHOST', value: `/cloudsql/${connection.connectionName}` });
   }
   const container: Record<string, unknown> = {
     image: service.initialImage,
@@ -398,7 +402,8 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     ingress: isWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
     // Hypervibe's approval gate governs deletion; provider-side protection would block approved teardown.
     deletion_protection: false,
-    labels: { 'managed-by': 'hypervibe', 'hv-service': engineKey(service.logicalName).replace(/_/g, '-') },
+    labels: { 'managed-by': 'hypervibe', 'hv-service': gcpWorkloadLabel(service.logicalName),
+      ...((input.spendWarning || input.labelForBillingExport) && input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
     template: [{
       service_account: service.runtimeServiceAccountEmail,
       ...(configureScaling ? { scaling: [{
@@ -406,7 +411,7 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
         ...(service.maxInstances !== undefined ? { max_instance_count: service.maxInstances } : {}),
       }] } : {}),
       containers: [container],
-      ...(wired ? { volumes: [{ name: 'cloudsql', cloud_sql_instance: [{ instances: ['${google_sql_database_instance.db.connection_name}'] }] }] } : {}),
+      ...(wired ? { volumes: [{ name: 'cloudsql', cloud_sql_instance: [{ instances: [connection!.connectionName] }] }] } : {}),
       // Direct VPC egress reaches the private Redis address; everything else still leaves normally.
       ...(input.cache?.wireServices ? { vpc_access: [{
         network_interfaces: [{ network: input.cache.network, subnetwork: input.cache.subnetwork }],
@@ -428,8 +433,8 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
  * An always-on background worker: a Cloud Run worker pool. Unlike a service it
  * receives no requests and needs no listening port or startup probe.
  */
-function workerPoolResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput): Record<string, unknown> {
-  const base = serviceResource(input, service) as { labels: unknown; template: Array<Record<string, unknown>>; lifecycle: unknown };
+function workerPoolResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, connection: GcpDatabaseConnection | undefined): Record<string, unknown> {
+  const base = serviceResource(input, service, connection) as { labels: unknown; template: Array<Record<string, unknown>>; lifecycle: unknown };
   const template = base.template[0]!;
   const container = { ...(template.containers as Array<Record<string, unknown>>)[0] };
   const resources = (container.resources as Array<Record<string, unknown>>)[0]!;
@@ -470,13 +475,14 @@ function addScheduledJob(
   key: string,
   jobs: Record<string, unknown>,
   schedules: Record<string, unknown>,
-  jobIam: Record<string, unknown>
+  jobIam: Record<string, unknown>,
+  connection: GcpDatabaseConnection | undefined,
 ): void {
   const scheduled = service.workload === 'job';
   if (scheduled && (!service.schedule || !/^(\S+\s+){4}\S+$/.test(service.schedule.trim()))) throw new Error(`Scheduled job ${service.logicalName} needs a five-field cron schedule.`);
   if (!service.jobCommand?.trim()) throw new Error(`Scheduled job ${service.logicalName} needs an explicit command (startCommand).`);
   // Reuse the service builder for env, secrets and database wiring, then reshape it as a job.
-  const base = serviceResource(input, { ...service, workload: 'worker' }) as { labels: unknown; template: Array<Record<string, unknown>> };
+  const base = serviceResource(input, { ...service, workload: 'worker' }, connection) as { labels: unknown; template: Array<Record<string, unknown>> };
   const template = base.template[0]!;
   const container = { ...(template.containers as Array<Record<string, unknown>>)[0] };
   const resources = (container.resources as Array<Record<string, unknown>>)[0]!;
@@ -517,6 +523,11 @@ function addScheduledJob(
       body: Buffer.from('{}').toString('base64'),
       oauth_token: [{ service_account_email: service.runtimeServiceAccountEmail, scope: 'https://www.googleapis.com/auth/cloud-platform' }],
     }],
+    // A job is created before its first release, on an image that cannot run its command, and every scheduled run
+    // until that release failed (observed live on 2026-12-01). The schedule is created paused and the first
+    // release switches it on. After creation the release owns that switch, so it is never reported as drift.
+    paused: true,
+    lifecycle: [{ ignore_changes: ['paused'] }],
   };
   jobIam[`${key}_invoker`] = {
     project: input.projectId,
@@ -527,13 +538,31 @@ function addScheduledJob(
   };
 }
 
-export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): EngineConfiguration {
+export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): EngineConfiguration {
+  const input = workloadsOnNamedDatabase(given);
   if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(input.projectId)) throw new Error('GCP project id is invalid.');
   if (!/^[a-z]+-[a-z]+[0-9]$/.test(input.region)) throw new Error('GCP region is invalid.');
   const services: Record<string, unknown> = {};
   const iam: Record<string, unknown> = {};
   const resources: Record<string, EngineResourceMapping> = {};
+  const warning = input.spendWarning;
+  if (warning || input.retireSpendWarning) {
+    const budget = budgetMapping(warning, 'in the billing account currency');
+    resources['google_billing_budget.environment'] = budget;
+    resources['google_monitoring_notification_channel.budget_owner'] = budget;
+  }
+  if (warning && !input.environmentId) throw new Error('The monthly warning requires an environment identity.');
   const seen = new Set<string>();
+  const connection = input.workloadDatabase?.connection ?? dedicatedDatabaseConnection(input.projectId, input.database) ?? input.databaseConnection;
+  if (connection?.hostEnvironment) {
+    const { gcpProjectId, instanceName, region } = connection.hostEnvironment;
+    if (gcpProjectId === input.projectId || region !== input.region || connection.connectionName !== [gcpProjectId, region, instanceName].join(':')
+      || connection.workerQuery.projectId !== gcpProjectId || connection.workerQuery.instanceName !== instanceName
+      || connection.workerQuery.databaseName === 'app' || connection.workerQuery.databaseName === 'postgres') {
+      throw new Error('The workload socket and the worker query must target the same reviewed cross-project instance and the consumer database.');
+    }
+  }
+  const onDemand = input.services.some((service) => service.workload === 'worker' && service.pendingWorkQuery);
   const jobs: Record<string, unknown> = {};
   const schedules: Record<string, unknown> = {};
   const jobIam: Record<string, unknown> = {};
@@ -553,16 +582,16 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
           'template.*.scaling.*.max_instance_count', 'scaling.*.manual_instance_count'],
     };
     if (service.workload === 'job') {
-      addScheduledJob(input, service, key, jobs, schedules, jobIam);
+      addScheduledJob(input, service, key, jobs, schedules, jobIam, connection);
       for (const address of jobAddresses(key)) resources[address] = mapping;
       continue;
     }
     if (service.workload === 'worker') {
-      workerPools[key] = workerPoolResource(input, service);
+      workerPools[key] = workerPoolResource(input, service, connection);
       resources[`google_cloud_run_v2_worker_pool.${key}`] = mapping;
       for (const address of wakerAddresses(key)) resources[address] = mapping;
       if (service.pendingWorkQuery) {
-        if (!input.database) throw new Error(`Worker ${service.logicalName} counts pending work in the database, so it needs one.`);
+        if (!connection) throw new Error(`Worker ${service.logicalName} counts pending work in the database, so it needs one.`);
         // The waker acts as the pool's identity and reads the database as the shared identity's login.
         if (service.runtimeServiceAccountEmail !== input.runtimeServiceAccountEmail) throw new Error(`On-demand worker ${service.logicalName} must run as the shared runtime identity.`);
         workflows[`${key}_waker`] = {
@@ -573,7 +602,7 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
           service_account: service.runtimeServiceAccountEmail,
           deletion_protection: false,
           labels: { 'managed-by': 'hypervibe', ...(input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
-          source_contents: wakerWorkflow(input, service, key),
+          source_contents: wakerWorkflow(input, service, key, connection.workerQuery),
         };
         schedules[`${key}_waker`] = {
           name: `${service.resourceName}-waker`.slice(0, 500),
@@ -600,7 +629,7 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
       }
       continue;
     }
-    services[key] = serviceResource(input, service);
+    services[key] = serviceResource(input, service, connection);
     resources[`google_cloud_run_v2_service.${key}`] = mapping;
     if (service.public && service.workload === 'web') {
       iam[`${key}_public`] = {
@@ -613,80 +642,12 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
       resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = mapping;
     }
   }
-  const sql: Record<string, Record<string, unknown>> = {};
-  const databaseMapping: EngineResourceMapping = { actionId: 'database:postgres', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
-    costAttributes: ['settings.*.tier', 'settings.*.disk_size', 'settings.*.disk_type', 'settings.*.availability_type', 'settings.*.edition'] };
-  const onDemand = input.services.some((service) => service.workload === 'worker' && service.pendingWorkQuery);
-  if (input.database) {
-    if (!/^[a-z][a-z0-9-]{0,96}[a-z0-9]$/.test(input.database.instanceName)) throw new Error('Cloud SQL instance name is invalid.');
-    if (!/^[a-z][a-z0-9_]{0,62}$/.test(input.database.databaseName)) throw new Error('Database name is invalid.');
-    sql.google_sql_database_instance = { db: {
-      name: input.database.instanceName,
-      project: input.projectId,
-      region: input.region,
-      database_version: `POSTGRES_${input.database.majorVersion ?? 16}`,
-      // Hypervibe's confirmation gate always governs deletion. A protected database also refuses
-      // deletion here and in the Google console until protection is turned off in its own change.
-      deletion_protection: input.database.deletionProtection === true,
-      // Backup changes need their own scoped review. Retain the provider's full policy,
-      // including fields absent from our input, on updates and interrupted-create adoption.
-      // Enterprise Plus can retain longer PITR logs, so its edition must survive too.
-      lifecycle: [{
-        ignore_changes: ['settings[0].backup_configuration', 'settings[0].edition'],
-        // Enterprise-only defaults cannot resize a retained Plus instance.
-        // Evaluate the effective plan values, after ignore_changes preserves its
-        // edition, instead of hiding all tier drift (which would disable sizing).
-        // https://cloud.google.com/sql/docs/postgres/machine-series-overview
-        postcondition: [{
-          condition: '${self.settings[0].edition != "ENTERPRISE_PLUS" || !(startswith(self.settings[0].tier, "db-custom-") || contains(["db-f1-micro", "db-g1-small"], self.settings[0].tier))}',
-          error_message: 'This database uses Cloud SQL Enterprise Plus, but the requested size is only available on Enterprise. Hypervibe cannot apply this size change while preserving the database recovery settings.',
-        }],
-      }],
-      settings: [{
-        deletion_protection_enabled: input.database.deletionProtection === true,
-        // Shared-core tiers require the Enterprise edition.
-        edition: 'ENTERPRISE',
-        tier: input.database.tier ?? 'db-f1-micro',
-        availability_type: 'ZONAL',
-        ip_configuration: [{ ipv4_enabled: true }],
-        // On-demand workers count pending work through the Data API as an IAM database user.
-        ...(onDemand ? {
-          data_api_access: 'ALLOW_DATA_API',
-          database_flags: [{ name: 'cloudsql.iam_authentication', value: 'on' }],
-        } : {}),
-        backup_configuration: [{
-          enabled: true, point_in_time_recovery_enabled: true,
-          ...(input.database.transactionLogDays ? { transaction_log_retention_days: input.database.transactionLogDays } : {}),
-          ...(input.database.retainedBackups ? { backup_retention_settings: [{ retained_backups: input.database.retainedBackups, retention_unit: 'COUNT' }] } : {}),
-        }],
-        user_labels: { 'managed-by': 'hypervibe', ...(input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
-      }],
-    } };
-    sql.google_sql_database = { app: {
-      name: input.database.databaseName,
-      project: input.projectId,
-      instance: '${google_sql_database_instance.db.name}',
-      // Deleting the instance removes its databases; dropping one first fails while connections exist.
-      deletion_policy: 'ABANDON',
-    } };
-    if (onDemand) {
-      if (!input.runtimeServiceAccountEmail) throw new Error('On-demand workers require the runtime identity.');
-      sql.google_sql_user = { worker_waker: {
-        name: iamDatabaseUser(input.runtimeServiceAccountEmail),
-        project: input.projectId,
-        instance: '${google_sql_database_instance.db.name}',
-        type: 'CLOUD_IAM_SERVICE_ACCOUNT',
-        // Google cannot delete a PostgreSQL login that holds grants, and this one is granted read access.
-        // It is left in place when it leaves the plan and goes with the instance when the database is removed.
-        deletion_policy: 'ABANDON',
-      } };
-    }
-  }
-  if (input.database || input.retiredDatabase) {
-    for (const address of DATABASE_ENGINE_ADDRESSES) resources[address] = databaseMapping;
-  }
+  // The database's own resources come from its module; this generator only places them.
+  const database = dedicatedDatabase({ projectId: input.projectId, region: input.region, environmentId: input.environmentId, database: input.database, adoptInstance: input.adopt?.databaseInstance,
+    retired: input.retiredDatabase, workerLoginEmail: onDemand ? input.runtimeServiceAccountEmail ?? '' : undefined });
+  Object.assign(resources, database.mappings);
   if (input.releaseJob) {
-    addScheduledJob(input, { ...input.releaseJob, workload: 'worker' }, RELEASE_JOB_KEY, jobs, schedules, jobIam);
+    addScheduledJob(input, { ...input.releaseJob, workload: 'worker' }, RELEASE_JOB_KEY, jobs, schedules, jobIam, connection);
   }
   if (input.releaseJob || input.retiredReleaseJob) {
     resources[`google_cloud_run_v2_job.${RELEASE_JOB_KEY}`] = { actionId: 'release-job:migrations', kind: 'service', name: 'release command' };
@@ -753,6 +714,10 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
         versioning: [{ enabled: true }],
         lifecycle_rule: [{ action: [{ type: 'Delete' }], condition: [{ days_since_noncurrent_time: STORAGE_VERSION_RETENTION_DAYS, with_state: 'ARCHIVED' }] }],
       } : {}),
+      // Autoclass is changed in place (the provider never recreates the bucket for it). Google allows it beside the
+      // Delete rule above, and requires the bucket's default class to stay Standard, which it is when unset.
+      // When the setting is absent the block is omitted: the provider then turns Autoclass off on a bucket that had it.
+      ...(bucket.autoTiering ? { autoclass: [{ enabled: true, terminal_storage_class: STORAGE_AUTOCLASS_TERMINAL_CLASS }] } : {}),
       // Any origin may attempt an upload, but the bucket is private: a request succeeds only with
       // the one-time upload address (or signature) the app issued. CORS here is not access control.
       ...(bucket.browserUploads ? { cors: [{
@@ -865,19 +830,32 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
     if (!(input.secrets ?? []).some((entry) => entry.secretId === secretId)) throw new Error('Only a desired secret container can be adopted.');
     imports[`google_secret_manager_secret.${secretEngineKey(secretId)}`] = `projects/${input.projectId}/secrets/${secretId}`;
   }
-  if (input.adopt?.databaseInstance) {
-    if (input.adopt.databaseInstance !== input.database?.instanceName) throw new Error('Only the desired database instance can be adopted.');
-    imports['google_sql_database_instance.db'] = `projects/${input.projectId}/instances/${input.adopt.databaseInstance}`;
-  }
+  Object.assign(imports, dedicatedDatabaseImports(input.projectId, input.database, input.adopt?.databaseInstance));
   for (const name of input.adopt?.buckets ?? []) {
     const bucket = (input.storage ?? []).find((entry) => entry.name === name);
     if (!bucket) throw new Error(`Only desired storage can be adopted (${name}).`);
     imports[`google_storage_bucket.${storageEngineKey(name)}`] = bucket.bucketName;
   }
-  return {
+  const configuration: EngineConfiguration = {
     ...(Object.keys(imports).length ? { imports } : {}),
     files: {
       ...(Object.keys(imports).length ? { 'imports.tf.json': { import: Object.entries(imports).map(([to, id]) => ({ to, id })) } } : {}),
+      ...(warning ? { 'budget.tf.json': {
+        data: { google_project: { budget_scope: { project_id: input.projectId } } },
+        resource: {
+          google_monitoring_notification_channel: { budget_owner: { project: input.projectId, display_name: input.budgetDisplayName ?? `Hypervibe budget ${input.environmentId}`,
+            type: 'email', labels: { email_address: warning.ownerEmail } } },
+          google_billing_budget: { environment: {
+            billing_account: '${data.google_project.budget_scope.billing_account}', display_name: input.budgetDisplayName ?? `Hypervibe ${input.environmentId}`,
+            lifecycle: [{ precondition: [{ condition: '${try(length(data.google_project.budget_scope.billing_account), 0) > 0}',
+              error_message: 'The linked Google billing account could not be verified. Review billing access for this project.' }] }],
+            budget_filter: [{ projects: ['projects/${data.google_project.budget_scope.number}'], labels: { 'hv-environment': input.environmentId!.toLowerCase() }, calendar_period: 'MONTH' }],
+            amount: [{ specified_amount: [{ units: String(warning.monthlyAmount) }] }],
+            threshold_rules: [{ threshold_percent: 1, spend_basis: 'CURRENT_SPEND' }, { threshold_percent: 1, spend_basis: 'FORECASTED_SPEND' }],
+            all_updates_rule: [{ monitoring_notification_channels: ['${google_monitoring_notification_channel.budget_owner.id}'], disable_default_iam_recipients: true }],
+          } },
+        },
+      } } : {}),
       'secrets.tf.json': Object.keys(secretContainers).length ? { resource: { google_secret_manager_secret: secretContainers,
         ...(Object.keys(runtimeGrants).length ? { google_secret_manager_secret_iam_member: runtimeGrants } : {}) } } : {},
       'provider.tf.json': { provider: { google: [{ project: input.projectId, region: input.region }] } },
@@ -902,7 +880,7 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
           ...(Object.keys(domainMappings).length ? { google_cloud_run_domain_mapping: domainMappings } : {}),
         },
       } : {},
-      'cloudsql.tf.json': Object.keys(sql).length ? { resource: sql } : {},
+      'cloudsql.tf.json': Object.keys(database.resource).length ? { resource: database.resource } : {},
       'memorystore.tf.json': Object.keys(redis).length ? { resource: { google_redis_instance: redis } } : {},
       'pubsub.tf.json': Object.keys(topics).length ? { resource: { google_pubsub_topic: topics, google_pubsub_subscription: subscriptions } } : {},
       'storage.tf.json': Object.keys(buckets).length ? {
@@ -911,15 +889,20 @@ export function buildCloudRunConfiguration(input: GcpCloudRunEngineInput): Engin
     },
     resources,
   };
+  addGoogleRecoveryCopy(configuration, input.recoveryCopy);
+  return configuration;
 }
 
 /** Builds engine process credentials from a saved GCP connection. */
-export function gcpEngineAuthentication(connection: { projectId: string; credentials: string }): EngineAuthentication {
+export function gcpEngineAuthentication(connection: { projectId: string; credentials: string; operatorToken?: string }): EngineAuthentication {
   let parsed: { type?: string; private_key?: string; client_email?: string };
   try {
     parsed = JSON.parse(connection.credentials);
   } catch {
     throw new Error('The GCP connection credential is not valid JSON.');
+  }
+  if (connection.operatorToken && parsed.type === 'service_account' && parsed.client_email) {
+    return { env: { GOOGLE_OAUTH_ACCESS_TOKEN: connection.operatorToken, GOOGLE_PROJECT: connection.projectId }, redact: [connection.operatorToken] };
   }
   if (parsed.type !== 'service_account' || !parsed.private_key || !parsed.client_email) {
     throw new Error('The GCP connection must hold a Hypervibe-generated deployment service account.');

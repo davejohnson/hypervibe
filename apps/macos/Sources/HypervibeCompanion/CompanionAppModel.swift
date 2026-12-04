@@ -24,11 +24,25 @@ enum CompanionUpdateState: Equatable {
 final class CompanionAppModel: ObservableObject {
     @Published private(set) var projects: [CompanionProject] = []
     @Published private(set) var snapshots: [UUID: ProjectSnapshot] = [:]
-    @Published private(set) var connections: [UUID: [ConnectionSummary]] = [:]
+    @Published private(set) var connections: [UUID: [ConnectionNeed]] = [:]
+    /// Memory only, like connections: read fresh on each check.
+    @Published private(set) var actionsUsage: [UUID: ActionsUsage] = [:]
     @Published private(set) var connectionCatalogs: [UUID: ConnectionCatalog] = [:]
     @Published private(set) var loadingConnectionCatalogIDs: Set<UUID> = []
     @Published private(set) var connectionCatalogErrors: [UUID: String] = [:]
-    @Published var selectedProjectID: UUID?
+    @Published var selectedProjectID: UUID? {
+        didSet {
+            // Reopen on the project last looked at.
+            UserDefaults.standard.set(selectedProjectID?.uuidString, forKey: Self.selectedProjectKey)
+        }
+    }
+    private static let selectedProjectKey = "selectedProjectID"
+    /// The environment last looked at in each project, by project ID. Kept
+    /// apart from the project record, which a refresh in flight rewrites.
+    @Published var selectedEnvironments: [String: String] =
+        UserDefaults.standard.dictionary(forKey: "selectedEnvironments") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(selectedEnvironments, forKey: "selectedEnvironments") }
+    }
     @Published private(set) var refreshingProjectIDs: Set<UUID> = []
     @Published private(set) var refreshErrors: [UUID: String] = [:]
     @Published private(set) var loadError: String?
@@ -62,9 +76,13 @@ final class CompanionAppModel: ObservableObject {
         selectedProject.flatMap { snapshots[$0.id] }
     }
 
-    var selectedConnections: [ConnectionSummary] {
-        guard let projectID = selectedProject?.id else { return [] }
-        return connections[projectID] ?? []
+    /// nil until Hypervibe has answered for this project.
+    var selectedConnections: [ConnectionNeed]? {
+        selectedProject.flatMap { connections[$0.id] }
+    }
+
+    var selectedActionsUsage: ActionsUsage? {
+        selectedProject.flatMap { actionsUsage[$0.id] }
     }
 
     /// Any environment in any project is drifted, blocked, or failed to refresh.
@@ -148,7 +166,9 @@ final class CompanionAppModel: ObservableObject {
                 }
             )
             if selectedProjectID == nil {
-                selectedProjectID = projects.first?.id
+                let remembered = UserDefaults.standard.string(forKey: Self.selectedProjectKey)
+                    .flatMap(UUID.init(uuidString:))
+                selectedProjectID = projects.first { $0.id == remembered }?.id ?? projects.first?.id
             }
             loadError = nil
         } catch {
@@ -217,6 +237,7 @@ final class CompanionAppModel: ObservableObject {
             )
             snapshots[projectID] = refresh.snapshot
             connections[projectID] = refresh.connections
+            actionsUsage[projectID] = refresh.actionsUsage
             try await cache.replace(refresh.snapshot)
             refreshErrors.removeValue(forKey: projectID)
             if CompanionPreferences.notificationsEnabled {
@@ -605,13 +626,22 @@ final class CompanionAppModel: ObservableObject {
     private func reloadConnectionCatalog(project: CompanionProject) async throws {
         let catalog = try await mcpClient.connectionCatalog(project: project)
         connectionCatalogs[project.id] = catalog
-        connections[project.id] = catalog.connections
+    }
+
+    /// Adding or removing a credential can change what the project still needs.
+    private func reloadConnectionNeeds(project: CompanionProject) async {
+        guard let projectName = snapshots[project.id]?.projectName,
+            let needs = try? await mcpClient.connectionNeeds(project: project, projectName: projectName) else {
+            return
+        }
+        connections[project.id] = needs
     }
 
     private func refreshCatalogAfterSuccessfulMutation(
         _ result: ConnectionMutationResult,
         project: CompanionProject
     ) async {
+        await reloadConnectionNeeds(project: project)
         do {
             try await reloadConnectionCatalog(project: project)
             connectionCatalogErrors.removeValue(forKey: project.id)
@@ -644,7 +674,7 @@ final class CompanionAppModel: ObservableObject {
         lastVerifiedAt: Date?
     ) {
         let normalizedScope = normalizedConnectionScope(scope)
-        var updated = connections[projectID] ?? []
+        var updated = connectionCatalogs[projectID]?.connections ?? []
         updated.removeAll {
             $0.provider == provider
                 && $0.scope.caseInsensitiveCompare(normalizedScope) == .orderedSame
@@ -666,7 +696,7 @@ final class CompanionAppModel: ObservableObject {
         scope: String?
     ) {
         let normalizedScope = normalizedConnectionScope(scope)
-        let updated = (connections[projectID] ?? []).filter {
+        let updated = (connectionCatalogs[projectID]?.connections ?? []).filter {
             $0.provider != provider
                 || $0.scope.caseInsensitiveCompare(normalizedScope) != .orderedSame
         }
@@ -683,7 +713,6 @@ final class CompanionAppModel: ObservableObject {
             }
             return $0.provider.localizedCaseInsensitiveCompare($1.provider) == .orderedAscending
         }
-        connections[projectID] = updated
         if let catalog = connectionCatalogs[projectID] {
             connectionCatalogs[projectID] = ConnectionCatalog(
                 connections: updated,

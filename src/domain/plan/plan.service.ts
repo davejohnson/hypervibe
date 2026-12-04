@@ -1,3 +1,6 @@
+import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
+import { stagedPlanNote } from './staged-plan-note.js';
+import { localSecretRefs } from '../services/local-secret-refs.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { planServiceInstances } from '../services/service-instance.service.js';
@@ -10,7 +13,7 @@ import { planCredentialLifecycle, pendingCredentialUpdate } from '../services/cr
 import { planDatabaseCredentialAliases } from '../services/database-credential-aliases.service.js';
 import { planDatabaseFreshInitialization } from '../services/database-fresh-initialization.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
-import { scopedSecretObservation } from './scoped-secrets.js';
+import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
 import { planApiPolicy } from '../services/api-policy.js';
 import path from 'path';
 import { observeServiceVolumes, planServiceVolumes, retainedVolumeHostingBlock, wireServiceVolumeActions } from '../services/service-volume.service.js';
@@ -32,6 +35,7 @@ import { resolveBackupStrategy, withBackupStorageDefaults } from '../services/ba
 import { providerRegistry } from '../registry/provider.registry.js';
 import { firstProviderSpecValidationFailure } from '../services/provider-spec-validation.js';
 import { SpecStore, type SpecResult } from '../spec/spec.store.js';
+import { domainHandoffBlocker } from '../services/domain-handoff-guard.js';
 import {
   EMAIL_MANAGED_ENV_KEYS,
   type ProjectSpec,
@@ -65,11 +69,9 @@ import {
   orderActions,
   type PlanRunDocument,
 } from './converge.executor.js';
-import {
-  buildManagedDatabaseEnvVars,
-  DATABASE_ENV_KEYS,
-} from '../services/database-env.js';
-import { buildCacheEnvVarsFromComponent, CACHE_ENV_KEYS } from '../services/cache-env.js';
+import { buildManagedDatabaseEnvVars } from '../services/database-env.js';
+import { declaredInfrastructureKeys } from '../services/infrastructure-env-keys.js';
+import { buildCacheEnvVarsFromComponent } from '../services/cache-env.js';
 import { CACHE_OPERATIONS, planCache } from '../services/cache-plan.service.js';
 import { planDatabaseResilience, DATABASE_RESILIENCE_OPERATIONS } from '../services/database-resilience-plan.service.js';
 import { supportsDatabaseCheckpoint } from '../ports/database-checkpoint.port.js';
@@ -90,12 +92,11 @@ import { environmentUsesManagedCi, resolveDevOpsSelection } from '../spec/devops
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
 import { planIos } from '../services/appstore-plan.service.js';
 import { planQueues } from '../services/queue-plan.service.js';
-import { queueEnvVarSuffix, resolveQueueEnvVars } from '../services/queue-env.js';
+import { resolveQueueEnvVars } from '../services/queue-env.js';
 import {
   parseStorageBindings,
   parseStorageProviderContexts,
   planStorage,
-  storageEnvKeys,
 } from '../services/storage-plan.service.js';
 import { credentialFieldsFromSchema, formatConnectionGuidance } from '../services/connection-guidance.js';
 import { defaultDeployEnvFilePath, loadDeployEnvFile } from '../services/deploy-env-file.js';
@@ -104,6 +105,7 @@ import {
   delegatedSecretInputsForEnvironment,
   managedSecretsForEnvironment,
   planDelegatedSecrets,
+  delegatedSecretHasNoLiveValue,
   type DelegatedSecretInputRequirement,
 } from '../services/delegated-secret.service.js';
 import { deriveHypervibeSecretValues } from '../services/hypervibe-secret-value.js';
@@ -115,6 +117,7 @@ import {
 } from '../services/repo-collaboration.service.js';
 import {
   GITHUB_INFRASTRUCTURE_OPERATION,
+  githubCanonicalEnvironment,
   githubInfrastructureConnectionBlock,
   shouldPlanGitHubDelegatedSecrets,
   shouldPlanGitHubInfrastructure,
@@ -131,6 +134,7 @@ import { inspectWebhookReadiness, type WebhookReadiness } from '../services/webh
 import { reservedRuntimeEnvError } from '../services/runtime-env-policy.js';
 import { inspectEmailSenderReadiness, type EmailSenderReadiness } from '../services/email-sender-readiness.service.js';
 import {
+  desiredNativeAutoDeploy,
   isProviderNativeDeploySourceAction,
   planProviderNativeDeploySources,
 } from '../services/provider-native-deploy-source.service.js';
@@ -146,7 +150,7 @@ export interface PlanOptions {
   /** Restrict the plan to one lifecycle stage. Omission preserves full-plan behavior. */
   credential?: string;
   intent?: 'adopt' | 'rotate';
-  scope?: 'full' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups';
+  scope?: 'full' | 'repository' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups' | 'pause-autodeploy';
   /** Restrict the plan to these spec services (partial deploy); must be a subset of the spec. */
   serviceFilter?: string[];
   /** One-off env var overrides merged over spec.envVars, frozen (encrypted) into the plan. */
@@ -157,6 +161,13 @@ export interface PlanOptions {
   includeEnvFile?: boolean;
   /** Explicit chat-safe references for delegated secret slots declared in the spec. */
   secretRefs?: Record<string, string>;
+  /** Delegated secret keys whose value already on the provider is accepted as it stands; nothing is written. */
+  acceptLiveSecrets?: string[];
+  /**
+   * Local env files, most specific first, that a delegated secret with no value yet may be read from
+   * (.env.<env>, then the shared .env). Only consulted for keys the plan would otherwise ask for.
+   */
+  localSecretFiles?: string[];
 }
 
 export interface EnvironmentPlan {
@@ -169,7 +180,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy';
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   backupReadiness?: BackupReadiness;
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
@@ -313,7 +324,7 @@ export class PlanService {
     project: Project,
     environment: Environment | null,
     environmentSpec: EnvironmentSpec,
-    options: { hostingOnly?: boolean } = {}
+    options: { hostingOnly?: boolean; observedHosting?: ObservedState } = {}
   ): Promise<{ observed: ObservedState | null; warnings: string[] }> {
     const warnings: string[] = [];
     if (!environment) {
@@ -379,9 +390,11 @@ export class PlanService {
 
     try {
       const runtimeConfigurationKeys = runtimeRolloutConfigurationKeys(environment, provider);
-      const observed = await adapter.observe(environment, { databaseEnvAliases: Object.fromEntries(
-        Object.entries(environmentSpec.services).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])
-      ), ...(Object.keys(runtimeConfigurationKeys).length ? { runtimeConfigurationKeys } : {}) });
+      const observed = options.observedHosting ?? await adapter.observe(environment, {
+        desiredServiceNames: Object.keys(environmentSpec.services),
+        databaseEnvAliases: Object.fromEntries(Object.entries(environmentSpec.services).map(([name, service]) => [name, service.databaseEnvAliases ?? {}])),
+        ...(Object.keys(runtimeConfigurationKeys).length ? { runtimeConfigurationKeys } : {}),
+      });
       const reportedCompleteness = observed.completeness;
       const providerHasSeparateEnvironment = providerRegistry
         .getMetadata(provider)
@@ -841,7 +854,7 @@ export class PlanService {
         }
         return {
           bindings: { ...(currentBindings ?? {}), provider, projectId },
-          warnings: [`Replaced stale ${metadata.displayName} project binding ${currentProjectId} with shared project binding ${projectId} from environment "${envs[0]}" for environment "${environmentName}".`],
+          warnings: [`Plan to bind "${environmentName}" to shared ${metadata.displayName} project ${projectId} from "${envs[0]}". Its current project binding is ${currentProjectId}.`],
         };
       }
       if (candidates.size > 1 && !candidates.has(currentProjectId)) {
@@ -855,7 +868,7 @@ export class PlanService {
       if (currentProvider === provider) return { warnings: [] };
       return {
         bindings: { ...(currentBindings ?? {}), provider, projectId: currentProjectId },
-        warnings: [`Recorded ${metadata.displayName} as the provider for existing project binding ${currentProjectId} in environment "${environmentName}".`],
+        warnings: [`Use ${metadata.displayName} as the provider for existing project binding ${currentProjectId} in environment "${environmentName}".`],
       };
     }
 
@@ -1012,6 +1025,36 @@ export class PlanService {
     return resolved.source ?? undefined;
   }
 
+  nativeDeploySourcePlan(project: Project, environmentName: string, environment: Environment | null,
+    environmentSpec: EnvironmentSpec, observed: ObservedState | null, pauseAutoDeploy = false) {
+    const hosting = providerRegistry.getMetadata(environmentSpec.hosting.provider);
+    const policy = hosting?.orchestration?.nativeBranchDeploy;
+    return planProviderNativeDeploySources({ environmentSpec, observed, providerDisplayName: hosting?.displayName ?? environmentSpec.hosting.provider,
+      nonNativeSourcePolicy: policy?.nonNativeSourcePolicy, supportsEnvironmentAutoDeploy: policy?.environmentAutoDeploy,
+      bindings: parseHostingBindings(environment), expectedSource: this.expectedDeploySource(project, environmentName, environmentSpec), pauseAutoDeploy });
+  }
+
+  private async planNativeAutoDeployStage(project: Project, environmentName: string, spec: EnvironmentSpec,
+    specResult: SpecResult, scope: 'full' | 'pause-autodeploy'): Promise<EnvironmentPlan | { error: string } | { observedHosting: ObservedState }> {
+    const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
+    if (!environment) return { error: `Import the existing ${spec.hosting.provider} project, environment and service bindings for "${environmentName}" before changing automatic deployment.` };
+    const { observed, warnings } = await this.observeEnvironment(project, environment, spec, { hostingOnly: true });
+    const pause = scope === 'pause-autodeploy';
+    const { actions } = this.nativeDeploySourcePlan(project, environmentName, environment, spec, observed, pause);
+    if (!pause && !actions.length && observed) return { observedHosting: observed };
+    const blocked = this.providerPreflight([spec.hosting.provider]);
+    for (const action of actions.filter(candidate => candidate.metadata?.blockedReason)) {
+      blocked.push({ provider: spec.hosting.provider, policy: 'hard', reason: action.reason });
+    }
+    const document: PlanRunDocument = { kind: 'hv_plan', scope, environmentName, specRevision: specResult.revision,
+      observedFingerprint: null, actions, warnings };
+    const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
+      plan: document as unknown as Record<string, unknown> });
+    this.runRepo.updateStatus(run.id, 'succeeded');
+    return { planRunId: run.id, scope, specRevision: specResult.revision, specSource: specResult.source ?? { kind: 'local' },
+      environmentName, verified: !blocked.length, observed, actions, unmanaged: [], warnings, inputRequired: [], blocked };
+  }
+
   /**
    * For native repo-linked branch deploys, let providers verify any external
    * GitHub app visibility they need before apply records a source as connected.
@@ -1052,7 +1095,9 @@ export class PlanService {
       const installUrl = branchDeployMetadata.githubAppInstallUrl
         ?? 'the provider GitHub App installation page';
       return [
-        `${providerName}'s GitHub App cannot access ${repo}. Hypervibe can connect the repo via ${providerName}'s API for native deploys, but pushes to GitHub will NOT auto-deploy until ${providerName} can see the repo.`,
+        desiredNativeAutoDeploy(environmentSpec) === false
+          ? `${providerName}'s GitHub App cannot access ${repo}. Restore repository access before requesting an explicit release of this branch.`
+          : `${providerName}'s GitHub App cannot access ${repo}. Hypervibe can connect the repo via ${providerName}'s API for native deploys, but pushes to GitHub will NOT auto-deploy until ${providerName} can see the repo.`,
         `User action required: install/open the ${providerName} GitHub App at ${installUrl} and grant it access to ${repo}. If the app uses "Only select repositories", add ${repo} to that list.`,
         `User action required: make sure at least one ${providerName} project member has connected GitHub and has contributor access to the repository.`,
         `User action required: accept any pending ${providerName} GitHub App permission updates in GitHub. After changes, wait a few minutes for provider caches to refresh, then rerun hv_status or hv_plan.`,
@@ -1090,14 +1135,13 @@ export class PlanService {
     specResult: SpecResult,
     options?: PlanOptions
   ): Promise<EnvironmentPlan | { error: string }> {
-    if (
-      options?.serviceFilter?.length
-      || Object.keys(options?.envVarOverrides ?? {}).length > 0
-      || options?.envFile
-    ) {
-      return {
-        error: 'The repository project plan does not accept service, environment-variable, or env-file inputs.',
-      };
+    const scope = options?.scope === 'repository' ? 'repository' : 'full';
+    if (options?.scope === 'repository' && [options.serviceFilter, options.envVarOverrides,
+      options.envFile, options.includeEnvFile, options.secretRefs].some(input => input !== undefined)) {
+      return { error: 'Repository planning takes only project, scope and the optional canonical environment.' };
+    }
+    if (options?.serviceFilter?.length || Object.keys(options?.envVarOverrides ?? {}).length || options?.envFile) {
+      return { error: 'The repository project plan does not accept service, environment-variable, or env-file inputs.' };
     }
 
     const delegatedSecretSlots = new Map(
@@ -1137,8 +1181,10 @@ export class PlanService {
       spec: specResult.spec,
       environmentName,
       suppliedSecretValues: delegatedSecretValues,
+      includeDelegatedSecrets: scope !== 'repository',
     });
-    const actions = github.actions;
+    const collaboration = await planGitHubCollaboration({ project: projectForPlan, spec: specResult.spec, environmentName });
+    const actions = collaboration.action ? [...github.actions, collaboration.action] : github.actions;
     try {
       orderActions(actions);
     } catch (error) {
@@ -1150,15 +1196,17 @@ export class PlanService {
     const specWarnings = specResult.adopted && specResult.source?.kind === 'repo'
       ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
       : [];
+    const blocked = [...this.projectPreflight(projectForPlan, specResult.spec, environmentName), ...github.blocked];
     const document: PlanRunDocument = {
       kind: 'hv_plan',
-      scope: 'full',
+      scope,
       environmentName,
       specRevision: specResult.revision,
       observedFingerprint: null,
       actions,
       unmanaged: [],
-      warnings: [...specWarnings, ...github.warnings],
+      warnings: [...specWarnings, ...github.warnings, ...collaboration.warnings],
+      ...(scope === 'repository' && blocked.length ? { reviewBlockers: blocked.map(block => block.reason) } : {}),
       ...(github.inputRequired.length > 0 ? { inputRequired: github.inputRequired } : {}),
       ...(Object.keys(delegatedSecretValues).length > 0
         ? {
@@ -1181,7 +1229,7 @@ export class PlanService {
 
     return {
       planRunId: run.id,
-      scope: 'full',
+      scope,
       specRevision: specResult.revision,
       specSource: specResult.source ?? { kind: 'local' },
       environmentName,
@@ -1191,10 +1239,8 @@ export class PlanService {
       unmanaged: [],
       warnings: document.warnings ?? [],
       inputRequired: github.inputRequired,
-      blocked: [
-        ...this.projectPreflight(projectForPlan, specResult.spec, environmentName),
-        ...github.blocked,
-      ],
+      // Every action in this scope needs the same repository connection.
+      blocked: scope === 'repository' ? blocked.map(block => ({ ...block, policy: 'hard' })) : blocked,
     };
   }
 
@@ -1631,10 +1677,22 @@ export class PlanService {
     };
   }
 
-  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions): Promise<EnvironmentPlan | { error: string }> {
+  /** Private provider-issued inputs enter the same scoped writer as explicit secretRefs. */
+  async planRecaptchaSecrets(project: Project, environmentName: string, revision: number,
+    slots: { siteKeySlot: string; legacySecretSlot: string }, pair: { siteKey: string; legacySecret: string }): Promise<EnvironmentPlan | { error: string }> {
+    const current = this.specStore.get(project);
+    const env = current?.spec.environments[environmentName];
+    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !env.recaptcha
+      || env.recaptcha.siteKeySlot !== slots.siteKeySlot || env.recaptcha.legacySecretSlot !== slots.legacySecretSlot
+      || slots.siteKeySlot === slots.legacySecretSlot || !pair.siteKey || !pair.legacySecret) return { error: 'Re-plan the current reCAPTCHA runtime slots.' };
+    return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {},
+      { [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret });
+  }
+
+  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string }> {
     const spec = specResult.spec;
     const environmentSpec = spec.environments[environmentName];
-    const keys = Object.keys(options.secretRefs ?? {}).sort();
+    const keys = Object.keys(privatePair ?? options.secretRefs ?? {}).sort();
     if (!keys.length || options.serviceFilter !== undefined || options.envVarOverrides !== undefined
       || options.envFile !== undefined || options.includeEnvFile === true) {
       return { error: 'scope="secrets" requires nonempty secretRefs and accepts no services, envVars, envFile or bulk env-file input.' };
@@ -1660,7 +1718,7 @@ export class PlanService {
     const values: Record<string, string> = {};
     try {
       for (const key of keys) {
-        const value = await resolveSecretValueRef(options.secretRefs![key], { projectId: project.id, environmentName });
+        const value = privatePair?.[key] ?? await resolveSecretValueRef(options.secretRefs![key], { projectId: project.id, environmentName });
         if (!value) return { error: `secretRefs["${key}"] resolved to an empty value.` };
         values[key] = value;
       }
@@ -1671,11 +1729,18 @@ export class PlanService {
     const planned = planDelegatedSecrets({ spec: selectedSpec, environmentName, environment,
       hostingProvider: environmentSpec.hosting.provider, observed, suppliedValues: values });
     const actions = planned.actions.map(action => ({ ...action,
-      metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint } }));
+      ...(privatePair && action.type !== 'noop' ? { requiresConfirm: true } : {}),
+      metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint,
+        ...(privatePair && { privatePairSource: 'recaptcha' }) } }));
+    if (privatePair && (planned.blockers.length || actions.length !== 2 || !actions.every(isScopedSecretAction))) {
+      return { error: 'Both declared reCAPTCHA runtime slots must be eligible for private installation.' };
+    }
     warnings.push('This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.');
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,
       observedFingerprint: evidence.fingerprint, actions, warnings,
-      overrides: { delegatedSecretKeys: keys, delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) } };
+      overrides: { delegatedSecretKeys: keys, ...(privatePair
+        ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values }) }
+        : { delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) }) } };
     const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: document as unknown as Record<string, unknown> });
     this.runRepo.updateStatus(run.id, 'succeeded');
     return { planRunId: run.id, scope: 'secrets', specRevision: specResult.revision,
@@ -1696,13 +1761,35 @@ export class PlanService {
     }
     const scope = options?.scope ?? 'full';
     const selectedEnvironment = specResult.spec.environments[environmentName];
+    const pause = scope === 'pause-autodeploy';
+    let observedHosting: ObservedState | undefined;
+    if (pause) {
+      if (options?.serviceFilter !== undefined || options?.envVarOverrides !== undefined || options?.envFile !== undefined
+        || options?.includeEnvFile !== undefined || options?.secretRefs !== undefined || options?.credential !== undefined || options?.intent !== undefined) {
+        return { error: 'scope="pause-autodeploy" takes only the project and environment. Remove deployment inputs and service filters.' };
+      }
+      if (!selectedEnvironment || desiredNativeAutoDeploy(selectedEnvironment, true) === undefined
+        || !Object.keys(selectedEnvironment.services).length
+        || !providerRegistry.getMetadata(selectedEnvironment.hosting.provider)?.orchestration?.nativeBranchDeploy?.environmentAutoDeploy) {
+        return { error: 'Pausing automatic deployment requires declared services using a supported provider-native branch source.' };
+      }
+    }
+    if (selectedEnvironment && (pause || scope === 'full' && !isEngineManaged(selectedEnvironment)
+      && desiredNativeAutoDeploy(selectedEnvironment) !== undefined && Object.keys(selectedEnvironment.services).length > 0)) {
+      const stage = await this.planNativeAutoDeployStage(projectWithSpecGitRemoteUrl(project, specResult.spec),
+        environmentName, selectedEnvironment, specResult, pause ? 'pause-autodeploy' : 'full');
+      if (!('observedHosting' in stage)) return stage;
+      observedHosting = stage.observedHosting;
+    }
     const retainedEnvironment = scope === 'full' ? this.envRepo.findByProjectAndName(project.id, environmentName) : undefined;
+    const handoff = domainHandoffBlocker(specResult.spec, environmentName, retainedEnvironment ?? this.envRepo.findByProjectAndName(project.id, environmentName));
+    if (handoff) return { error: handoff };
     const retainedExecutionRecovery = Boolean(retainedEnvironment && this.componentRepo.findByEnvironmentId(retainedEnvironment.id)
       .some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
     // Existing credential values and already acknowledged task observation are
     // separate from infrastructure ownership. Their isolated planners validate
     // exact targets and cannot admit a service create/update as a side effect.
-    if (isEngineManaged(selectedEnvironment) && scope !== 'credentials' && !retainedExecutionRecovery) {
+    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'credentials' && !retainedExecutionRecovery) {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {
@@ -1729,7 +1816,7 @@ export class PlanService {
       this.componentRepo.findByEnvironmentId(environment.id).some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
     // Existing credential operations have their own exact-target capability checks;
     // they do not require permission to create the desired infrastructure.
-    const providerValidation = observationOrCleanup || scope === 'credentials'
+    const providerValidation = observationOrCleanup || scope === 'credentials' || scope === 'repository'
       ? undefined : firstProviderSpecValidationFailure(specResult.spec, environmentName);
     if (providerValidation) return { error: providerValidation.message };
     const pendingBootstrap = lifecycleEnvironments.some(environment =>
@@ -1754,6 +1841,17 @@ export class PlanService {
     }
     const pendingCredential = pendingCredentialUpdate(project.id);
     if (pendingCredential && scope !== 'database-credential-aliases' && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
+    if (scope === 'repository') {
+      const collaboration = collaborationCanonicalEnvironment(specResult.spec);
+      if (!collaboration) {
+        const issue = repositoryOwnershipIssue(specResult.spec, this.envRepo.findByProjectId(project.id));
+        if (issue) return { error: issue };
+      }
+      const canonical = collaboration ?? githubCanonicalEnvironment(specResult.spec);
+      if (!canonical) return { error: specResult.spec.github?.enabled ? repositoryEnvironmentGuidance : 'Enable GitHub repository management with hv_spec before planning repository changes.' };
+      if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
+      return this.planRepositoryInfrastructure(project, canonical, specResult, options);
+    }
     if (scope === 'full' && !pendingCredential) {
       const initialization = await planDatabaseFreshInitialization({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
         spec: specResult.spec, revision: specResult.revision, environmentName, options });
@@ -1842,6 +1940,7 @@ export class PlanService {
       if (
         shouldPlanGitHubInfrastructure(specResult.spec, environmentName)
         || shouldPlanGitHubDelegatedSecrets(specResult.spec, environmentName)
+        || collaborationCanonicalEnvironment(specResult.spec) === environmentName
       ) {
         return this.planRepositoryInfrastructure(project, environmentName, specResult, options);
       }
@@ -1969,6 +2068,13 @@ export class PlanService {
         error: `secretRefs contains keys that are not delegated secret slots for environment "${environmentName}": ${unknownSecretRefs.join(', ')}.`,
       };
     }
+    const acceptLiveSecrets = [...new Set(options?.acceptLiveSecrets ?? [])].sort();
+    const notAcceptable = acceptLiveSecrets.filter((key) => !delegatedSecretSlots.has(key) || requestedSecretRefs?.[key] !== undefined);
+    if (notAcceptable.length > 0 || (serviceFilter && acceptLiveSecrets.length > 0)) {
+      return { error: notAcceptable.length > 0
+        ? `acceptLiveSecrets can name only delegated secret slots of "${environmentName}" that are not also given in secretRefs: ${notAcceptable.join(', ')}.`
+        : 'Accepting a live secret value requires a full environment plan; remove services= and re-run hv_plan.' };
+    }
     const delegatedSecretValues: Record<string, string> = {};
     try {
       for (const [key, ref] of Object.entries(requestedSecretRefs ?? {})) {
@@ -1996,30 +2102,7 @@ export class PlanService {
         };
       }
     }
-    const declaredInfrastructureManagedEnvKeys = new Set([
-      ...Object.values(environmentSpec.services)
-        .flatMap((service) => Object.keys(service.databaseEnvAliases ?? {})),
-      ...stripeManagedEnvKeys(environmentSpec),
-      ...(environmentSpec.email.enabled ? EMAIL_MANAGED_ENV_KEYS : []),
-      ...(environmentSpec.database ? DATABASE_ENV_KEYS : []),
-      ...(environmentSpec.cache ? CACHE_ENV_KEYS : []),
-      ...(environmentSpec.queues && Object.keys(environmentSpec.queues).length > 0
-        ? [
-          'QUEUE_BACKEND',
-          'QUEUE_NAMES',
-          ...Object.keys(environmentSpec.queues).flatMap((name) => {
-            const suffix = queueEnvVarSuffix(name);
-            return [`QUEUE_TOPIC_${suffix}`, `QUEUE_SUBSCRIPTION_${suffix}`];
-          }),
-        ]
-        : []),
-      ...(environmentSpec.storage && Object.keys(environmentSpec.storage).length > 0
-        ? storageEnvKeys(Object.keys(environmentSpec.storage)[0])
-        : []),
-      ...(projectForPlan.gitRemoteUrl
-        ? ['HYPERVIBE_SOURCE_REPO_URL', 'HYPERVIBE_SOURCE_REVISION', 'HYPERVIBE_GITHUB_TOKEN']
-        : []),
-    ]);
+    const declaredInfrastructureManagedEnvKeys = declaredInfrastructureKeys(environmentSpec, projectForPlan.gitRemoteUrl);
     let envFile: ReturnType<typeof loadDeployEnvFile> = null;
     try {
       const envFilePolicy = environmentSpec.envFile;
@@ -2054,7 +2137,7 @@ export class PlanService {
         mode: envFilePolicy?.mode,
         includeKeys: envFilePolicy?.include,
         excludeKeys: excludedEnvKeys,
-        syncExcludeKeys: [...declaredInfrastructureManagedEnvKeys],
+        baseExcludeKeys: [...declaredInfrastructureManagedEnvKeys],
         envName: environmentName,
       });
     } catch (error) {
@@ -2107,7 +2190,7 @@ export class PlanService {
     let environmentForObserve = environment;
     if (sharedProjectBinding.bindings) {
       if (environment) {
-        environmentForObserve = this.envRepo.updatePlatformBindings(environment.id, sharedProjectBinding.bindings) ?? {
+        environmentForObserve = {
           ...environment,
           platformBindings: effectiveBindingRecord,
         };
@@ -2122,7 +2205,16 @@ export class PlanService {
         };
       }
     }
-    const { observed, warnings: observeWarnings } = await this.observeEnvironment(projectForPlan, environmentForObserve, environmentSpec);
+    // A full plan whose trigger already matched can extend its hosting observation
+    // with datastore and storage evidence without requesting the same services again.
+    const reuseHosting = observedHosting && observedHosting.projectId === effectiveBindingRecord.projectId
+      && observedHosting.environmentId === effectiveBindingRecord.environmentId && observedHosting.provider === boundHostingProvider;
+    const { observed, warnings: observeWarnings } = await this.observeEnvironment(projectForPlan, environmentForObserve, environmentSpec,
+      reuseHosting ? { observedHosting } : {});
+    if (sharedProjectBinding.bindings && observed?.completeness?.project === 'complete'
+      && (!observed.projectExists || observed.projectId !== sharedProjectBinding.bindings.projectId)) {
+      return { error: `The shared project ${sharedProjectBinding.bindings.projectId} could not be verified for ${environmentName}. Reconcile its project binding before planning changes.` };
+    }
     const databaseConsumers = databaseConsumerReadiness({ spec: environmentSpec, environment: environmentForObserve, observed });
     for (const consumer of databaseConsumers) if (consumer.reason) observeWarnings.push(`Database consumer ${consumer.service}: ${consumer.reason} SQL authentication and application operation remain unchecked.`);
     const hostingMetadata = providerRegistry.getMetadata(environmentSpec.hosting.provider);
@@ -2155,18 +2247,45 @@ export class PlanService {
         error: 'Environment maintenance must use a full environment plan. Remove services= and re-run hv_plan.',
       };
     }
-    const delegatedSecrets = serviceFilter
+    const delegatedSecretPlanInput = {
+      spec: specResult.spec,
+      environmentName,
+      hostingProvider: environmentSpec.hosting.provider,
+      environment: withReceiptValidatedManagedSecretBindings(environmentForObserve, this.runRepo),
+      observed,
+      suppliedValues: delegatedSecretValues,
+      generatedValues: generatedSecretValues,
+      destinationsAreKnownAbsent,
+      ...(acceptLiveSecrets.length ? { acceptLive: acceptLiveSecrets } : {}),
+    };
+    let delegatedSecrets: ReturnType<typeof planDelegatedSecrets> = serviceFilter
       ? { actions: [], desiredEnvVars: {}, inputRequired: [], warnings: [], blockers: [] }
-      : planDelegatedSecrets({
-        spec: specResult.spec,
-        environmentName,
-        hostingProvider: environmentSpec.hosting.provider,
-        environment: withReceiptValidatedManagedSecretBindings(environmentForObserve, this.runRepo),
-        observed,
-        suppliedValues: delegatedSecretValues,
-        generatedValues: generatedSecretValues,
-        destinationsAreKnownAbsent,
-      });
+      : planDelegatedSecrets(delegatedSecretPlanInput);
+    // A delegated secret nobody supplied inherits from the local env files: the environment's own file
+    // first, then the shared .env. Only keys the plan would otherwise ask for are read, so a value that is
+    // already live is never replaced by a local one.
+    // A value someone put on the provider directly, or changed there since it was accepted, is theirs: a
+    // local file must not overwrite it. Only a secret with nothing live is filled from the files.
+    const nothingLive = delegatedSecrets.inputRequired.filter(delegatedSecretHasNoLiveValue);
+    if (!serviceFilter && options?.localSecretFiles?.length && nothingLive.length > 0) {
+      const found = localSecretRefs(nothingLive.map(({ key }) => key), options.localSecretFiles);
+      try {
+        for (const [key, ref] of Object.entries(found.refs)) {
+          const value = await resolveSecretValueRef(ref, { projectId: project.id, environmentName });
+          if (value) delegatedSecretValues[key] = value;
+        }
+      } catch (error) {
+        return { error: `Failed to read a delegated secret from the local env files: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const inherited = Object.keys(found.refs).filter((key) => delegatedSecretValues[key]).sort();
+      if (inherited.length > 0) {
+        delegatedSecrets = planDelegatedSecrets({ ...delegatedSecretPlanInput, suppliedValues: delegatedSecretValues });
+        const fromShared = inherited.filter((key) => found.shared.includes(key));
+        const fromOwn = inherited.filter((key) => !found.shared.includes(key));
+        if (fromOwn.length) delegatedSecrets.warnings.push(`Using ${fromOwn.join(', ')} from ${path.basename(options.localSecretFiles[0])}.`);
+        if (fromShared.length) delegatedSecrets.warnings.push(`Using ${fromShared.join(', ')} from the shared .env, because ${path.basename(options.localSecretFiles[0])} has no value for ${fromShared.length > 1 ? 'them' : 'it'}. Check ${fromShared.length > 1 ? 'these are' : 'this is'} right for "${environmentName}".`);
+      }
+    }
     const managedSecretValues = {
       ...delegatedSecretValues,
       ...generatedSecretValues,
@@ -2358,12 +2477,10 @@ export class PlanService {
     if (checkpointStageActive && serviceFilter) {
       return { error: 'A service-filtered plan cannot skip a pending database checkpoint. Run hv_plan without services to complete the isolated backup stage first.' };
     }
-    const nativeDeploySources = planProviderNativeDeploySources({
-      environmentSpec,
-      observed,
-      providerDisplayName: hostingMetadata?.displayName ?? environmentSpec.hosting.provider,
-      nonNativeSourcePolicy: hostingMetadata?.orchestration?.nativeBranchDeploy?.nonNativeSourcePolicy,
-    });
+    const nativeDeploySources = this.nativeDeploySourcePlan(projectForPlan, environmentName, environment, environmentSpec, observed);
+    if (desiredNativeAutoDeploy(environmentSpec) !== undefined && nativeDeploySources.actions.length) {
+      return { error: 'The provider-native deployment setting or target changed during planning. Run hv_plan again to review the trigger before other changes.' };
+    }
     const providerSafetyStageActive = checkpointStageActive || maintenanceStageActive
       || dataMigration.pending
       || nativeDeploySources.actions.length > 0;
@@ -2465,6 +2582,7 @@ export class PlanService {
         observedEnvironmentId
         && (
           !environment
+          || !!sharedProjectBinding.bindings
           || boundEnvironmentId !== observedEnvironmentId
         )
       );
@@ -2495,6 +2613,10 @@ export class PlanService {
           ...(projectAction ? { dependsOn: [projectAction.id] } : {}),
           metadata: {
             operation: HOSTING_ENVIRONMENT_ENSURE_OPERATION,
+            ...(sharedProjectBinding.bindings && { reviewedProjectBinding: {
+              previousId: recordValue(environment?.platformBindings, 'projectId') ?? null,
+              projectId: sharedProjectBinding.bindings.projectId,
+            } }),
             ...(observedEnvironmentId ? { expectedEnvironmentId: observedEnvironmentId } : {}),
             ...(environmentObservationBlocked
               ? { blockedReason: 'environment_observation_unknown' }
@@ -3016,6 +3138,7 @@ export class PlanService {
     let backupProvisioningStageActive = false;
     let backupReadinessStageActive = false;
     let ciCredentialsStageActive = false;
+    let stagedLaterActions: PlanAction[] = [];
     if (checkpointStageActive) {
       // A recovery checkpoint acts only on an already-bound database. It must
       // precede workflow publication and unrelated reconciliation, and must
@@ -3036,6 +3159,7 @@ export class PlanService {
       const retained = new Set(
         closure.filter(isManagedCiBindingAction).map((action) => action.id)
       );
+      stagedLaterActions = actions.filter((action) => !retained.has(action.id));
       actions = closure
         .filter((action) => retained.has(action.id))
         .map((action) => ({
@@ -3158,19 +3282,13 @@ export class PlanService {
       const shadowedByManaged = Object.keys(envFile.vars)
         .filter((key) => managedEnvKeys.has(key))
         .sort();
-      if (envFile.createdEnvSpecificPath && envFile.baseEnvPath) {
-        envFileWarnings.push(`Created environment-specific deploy env file at ${envFile.createdEnvSpecificPath} from base ${envFile.baseEnvPath} for environment "${environmentName}". Review it if these values should differ before apply.`);
-      } else if (envFile.syncedFromBaseKeys && envFile.syncedFromBaseKeys.length > 0 && envFile.baseEnvPath) {
-        envFileWarnings.push(`Updated environment-specific deploy env file ${envFile.path} with ${envFile.syncedFromBaseKeys.length} key(s) copied from base ${envFile.baseEnvPath}: ${envFile.syncedFromBaseKeys.join(', ')}.`);
-      }
-      if (envFile.divergentFromBaseKeys && envFile.divergentFromBaseKeys.length > 0 && envFile.baseEnvPath) {
-        envFileWarnings.push(`Preserved ${envFile.divergentFromBaseKeys.length} environment-specific .env key(s) in ${envFile.path} that differ from base ${envFile.baseEnvPath}: ${envFile.divergentFromBaseKeys.join(', ')}.`);
-      }
-      if (envFile.usedBaseEnvFallback && envFile.missingEnvSpecificPath) {
-        envFileWarnings.push(`No environment-specific deploy env file found at ${envFile.missingEnvSpecificPath}; using base ${envFile.path} for environment "${environmentName}" and copying selected runtime keys into the plan. Create ${envFile.missingEnvSpecificPath} or adjust envFile.mode/include/exclude if these values should differ.`);
+      if (envFile.missingEnvSpecificPath) {
+        envFileWarnings.push(`No environment-specific deploy env file found at ${envFile.missingEnvSpecificPath}. This plan is using base ${envFile.path} for environment "${environmentName}". To use different values, create ${envFile.missingEnvSpecificPath} as a private, Git-ignored file or adjust envFile.mode/include/exclude, then rerun hv_plan and review the new plan before applying.`);
       }
       if (loadedKeys.length > 0) {
-        envFileWarnings.push(`Loaded ${loadedKeys.length} deploy env var(s) from ${envFile.path}.`);
+        const inherited = loadedKeys.filter(key => envFile.inheritedKeys?.includes(key));
+        const sources = inherited.length ? `${envFile.path} and ${envFile.baseEnvPath} (inherited ${inherited.join(', ')})` : envFile.path;
+        envFileWarnings.push(`Loaded ${loadedKeys.length} deploy env var(s) from ${sources}.`);
       }
       if (envFile.ignoredKeys.length > 0) {
         envFileWarnings.push(`Ignored ${envFile.ignoredKeys.length} .env key(s) that do not match envFile policy: ${envFile.ignoredKeys.join(', ')}.`);
@@ -3182,7 +3300,7 @@ export class PlanService {
         envFileWarnings.push(`Skipped ${envFile.localValueKeys.length} .env key(s) with local-only values in runtime mode: ${envFile.localValueKeys.join(', ')}.`);
       }
       if (envFile.emptyKeys.length > 0) {
-        envFileWarnings.push(`Missing values for ${envFile.emptyKeys.length} selected .env key(s): ${envFile.emptyKeys.join(', ')}. Fill them before apply.`);
+        envFileWarnings.push(`Missing values for ${envFile.emptyKeys.length} selected .env key(s): ${envFile.emptyKeys.join(', ')}. Fill them locally, then rerun hv_plan and review the new plan before applying.`);
       }
       if (shadowedByManaged.length > 0) {
         envFileWarnings.push(`Ignored ${shadowedByManaged.length} .env key(s) because Hypervibe manages them from infrastructure: ${shadowedByManaged.join(', ')}.`);
@@ -3286,12 +3404,26 @@ export class PlanService {
       ...(planInputRequired.length > 0 ? { inputRequired: planInputRequired } : {}),
       ...(planOverrides ? { overrides: planOverrides } : {}),
     };
+    if (ciBindingStageActive) {
+      // This step asks for none of the later plan's secret values, so it must not say they are needed before apply.
+      const neededNow = new Set(planInputRequired.map((requirement) => requirement.key));
+      const laterInputs = delegatedSecrets.inputRequired.filter((requirement) => !neededNow.has(requirement.key));
+      const laterWarnings = new Set(delegatedSecrets.warnings.filter((warning) =>
+        laterInputs.some((requirement) => warning.startsWith(`${requirement.reason}.`))));
+      const note = stagedPlanNote({
+        environmentName,
+        inThisPlan: actions,
+        later: stagedLaterActions,
+        laterSecretInputs: laterInputs.map((requirement) => requirement.key),
+      });
+      if (note) document.warnings = [note, ...(document.warnings ?? []).filter((warning) => !laterWarnings.has(warning))];
+    }
     document.warnings = [...(document.warnings ?? []), ...(backupPolicy?.warnings ?? []), ...databaseScopeBinding.warnings];
 
     // Plans for untracked environments can't reference an environment row;
     // create the local record now so runs can attach to it.
     const environmentRecord = environment
-      ?? this.envRepo.create({ projectId: project.id, name: environmentName, platformBindings: effectiveBindingRecord });
+      ?? this.envRepo.create({ projectId: project.id, name: environmentName });
 
     const run = this.runRepo.create({
       projectId: project.id,

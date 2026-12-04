@@ -21,10 +21,14 @@ export function githubConnectionRank(scope: string | null, repo?: string): numbe
   return null;
 }
 
-/** A secondary-only update preserves a verified primary at the same repository scope. */
-export function githubPackagePullSetupKeys(repository?: string): string[] {
-  const exact = repository && new ConnectionRepository().findByProviderAndScope('github', repository);
-  return exact && exact.status === 'verified' ? ['packageReadToken'] : ['apiToken', 'packageReadToken'];
+/**
+ * What a repository still needs before its private image can be pulled, and which saved connection receives
+ * the pasted package-read key: the verified one Hypervibe uses for this repository (no scope for the browser sign-in).
+ */
+export function githubPackagePullSetup(repository?: string): { requiredCredentialKeys: string[]; scope?: string } {
+  const connection = new ConnectionRepository().findBestVerifiedMatch('github', repository);
+  if (!connection) return { requiredCredentialKeys: ['apiToken', 'packageReadToken'] };
+  return { requiredCredentialKeys: ['packageReadToken'], ...(connection.scope ? { scope: connection.scope } : {}) };
 }
 
 /**

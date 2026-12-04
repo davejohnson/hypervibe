@@ -25,6 +25,8 @@ enum HypervibeResponseMapper {
                     name: name,
                     specRevision: payload.revision,
                     resources: resources(for: environment),
+                    production: environment.production,
+                    isPrimary: payload.spec.primaryEnvironment == name,
                     deployment: environment.deploy.map {
                         DeploymentConfiguration(
                             strategy: $0.strategy,
@@ -147,7 +149,9 @@ enum HypervibeResponseMapper {
                         kind: resource.kind,
                         name: resource.name,
                         actionType: action.type ?? "change",
-                        provider: resource.provider
+                        provider: resource.provider,
+                        reason: action.reason,
+                        fields: action.diff?.map(\.field)
                     )
                 }
             },
@@ -262,6 +266,52 @@ enum HypervibeResponseMapper {
 
     static func decodeConnections(_ data: Data) throws -> [ConnectionSummary] {
         try decodeConnectionCatalog(data).connections
+    }
+
+    /// The answer to hv_connections view="requirements": what this project
+    /// needs, not everything saved on the Mac.
+    static func decodeConnectionNeeds(_ data: Data) throws -> [ConnectionNeed] {
+        let envelope: ToolEnvelope<ConnectionNeedsToolData> = try decodeEnvelope(data)
+        guard let payload = envelope.data else {
+            throw HypervibeClientError.malformedResponse("hv_connections returned no data.")
+        }
+        return payload.connections.map { need in
+            ConnectionNeed(
+                provider: need.provider,
+                scope: need.scope,
+                // Anything not confirmed is shown as needing a look, never as fine.
+                status: ConnectionNeed.Status(rawValue: need.status) ?? .unverified,
+                purposes: need.reasons ?? [],
+                environments: need.environments ?? []
+            )
+        }
+    }
+
+    /// Nil when the answer carries no usage section.
+    static func decodeActionsUsage(_ data: Data) throws -> ActionsUsage? {
+        let envelope: ToolEnvelope<ActionsUsageToolData> = try decodeEnvelope(data)
+        guard let usage = envelope.data?.usage else { return nil }
+        guard usage.state == "reported",
+              let account = usage.account,
+              let currency = usage.currency,
+              let through = usage.through,
+              let accountTotals = usage.accountTotals,
+              let projectTotals = usage.repositoryTotals
+        else {
+            // Anything that is not a complete report is unknown, never zero.
+            return .unknown(reason: String((usage.reason ?? "GitHub Actions usage is not available.").prefix(300)))
+        }
+        return .reported(
+            ActionsUsage.Report(
+                account: account,
+                currency: currency,
+                through: through,
+                accountTotals: accountTotals.totals,
+                projectTotals: projectTotals.totals,
+                projectedUsage: usage.projectedUsage?.amount,
+                projectedBillable: usage.projectedBillable?.amount
+            )
+        )
     }
 
     static func decodeConnectionCatalog(_ data: Data) throws -> ConnectionCatalog {
@@ -562,6 +612,7 @@ private struct ProjectReference: Decodable {
 }
 
 private struct DesiredProjectSpec: Decodable {
+    let primaryEnvironment: String?
     let environments: [String: DesiredEnvironment]
     let github: GitHub?
 
@@ -655,6 +706,7 @@ private struct DesiredProjectSpec: Decodable {
 }
 
 private struct DesiredEnvironment: Decodable {
+    let production: Bool?
     let hosting: Hosting
     let services: [String: DesiredService]
     let database: Database?
@@ -666,6 +718,7 @@ private struct DesiredEnvironment: Decodable {
     let ios: IOS?
 
     private enum CodingKeys: String, CodingKey {
+        case production
         case hosting
         case services
         case database
@@ -679,6 +732,7 @@ private struct DesiredEnvironment: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        production = try container.decodeIfPresent(Bool.self, forKey: .production)
         hosting = try container.decode(Hosting.self, forKey: .hosting)
         services = try container.decodeIfPresent(
             [String: DesiredService].self,
@@ -884,6 +938,13 @@ private struct StatusToolData: Decodable {
     struct DriftAction: Decodable {
         let type: String?
         let resource: Resource?
+        let reason: String?
+        let diff: [FieldDiff]?
+
+        /// Only the setting's name is kept; old and new values are discarded.
+        struct FieldDiff: Decodable {
+            let field: String
+        }
 
         struct Resource: Decodable {
             let kind: String
@@ -1005,6 +1066,18 @@ private struct UpgradeToolData: Decodable {
 
     struct SQLite: Decodable {
         let needsMigration: Bool
+    }
+}
+
+private struct ConnectionNeedsToolData: Decodable {
+    let connections: [Need]
+
+    struct Need: Decodable {
+        let provider: String
+        let status: String
+        let scope: String?
+        let environments: [String]?
+        let reasons: [String]?
     }
 }
 
@@ -1139,5 +1212,40 @@ private struct DiscardedValue: Decodable {
             in: container,
             debugDescription: "Unsupported JSON value."
         )
+    }
+}
+
+private struct ActionsUsageToolData: Decodable {
+    let usage: Usage?
+
+    struct Usage: Decodable {
+        let state: String
+        let reason: String?
+        let account: String?
+        let currency: String?
+        let through: String?
+        let accountTotals: Totals?
+        let repositoryTotals: Totals?
+        let projectedUsage: Estimate?
+        let projectedBillable: Estimate?
+    }
+
+    struct Totals: Decodable {
+        let minutes: Double
+        let usage: Double
+        let billable: Double
+
+        var totals: ActionsUsage.Totals {
+            ActionsUsage.Totals(minutes: Int(minutes.rounded()), usage: usage, billable: billable)
+        }
+    }
+
+    /// A number, or the word "unknown" early in the month.
+    struct Estimate: Decodable {
+        let amount: Double?
+
+        init(from decoder: Decoder) throws {
+            amount = try? decoder.singleValueContainer().decode(Double.self)
+        }
     }
 }

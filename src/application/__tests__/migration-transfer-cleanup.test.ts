@@ -110,7 +110,7 @@ describe('temporary Cloud Run transfer ownership and completion', () => {
     expect(await provider.run()).toMatchObject({ ok: false });
     expect(provider.calls.some((call) => call.startsWith('DELETE'))).toBe(false);
   });
-  it('does not write a credential into or remove an unreviewed secret container', async () => {
+  it('does not write a private source value when the transfer has nowhere to record its temporary secret', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
     expect(await runTransferJob(context, { ...job, sourceSecrets: { SOURCE_DATABASE_URL: 'private-fixture' } })).toMatchObject({ ok: false });
@@ -210,4 +210,64 @@ describe('explicit recovery of an interrupted transfer', () => {
       expect(jobReads).toBeGreaterThanOrEqual(2);
     }
   });
+});
+
+describe('recovering an earlier database copy result', () => {
+  const jobId = 'hv-migrate-database-1a2b3c4d5e6f7890';
+  const name = `${parent}/jobs/${jobId}`;
+  const resources = { gcpProjectId: project, region, jobId, jobUid: 'original-job', ownershipToken: 'original-owner', secretIds: [] };
+  const counts = { version: '16', tables: 3, rows: '42', sequences: 1, largeObjects: 0 };
+  const result = { ok: true, match: true, different: [], source: counts, target: counts };
+
+  it.each(['success', 'active', 'failed', 'retried', 'two-runs', 'wrong-job', 'denied-logs', 'missing-logs', 'conflicting-logs', 'revised-job', 'vanished-job'] as const)(
+    'reads evidence from the single successful task before deleting that job revision (%s)', async scenario => {
+      const events: string[] = [];
+      let deleted = false;
+      const execution = { name: name + '/executions/copy-run', job: jobId, uid: 'original-run', taskCount: 1,
+        succeededCount: scenario === 'failed' ? 0 : 1, failedCount: scenario === 'failed' ? 1 : 0, retriedCount: scenario === 'retried' ? 1 : 0,
+        completionTime: scenario === 'active' ? undefined : '2026-11-10T00:00:00Z' };
+      vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+        const url = new URL(input);
+        if (url.hostname === 'logging.googleapis.com') {
+          events.push('logs');
+          const { resourceNames, filter } = JSON.parse(String(init.body));
+          expect(resourceNames).toEqual([`projects/${project}`]);
+          for (const clause of [`resource.labels.job_name="${jobId}"`, `resource.labels.location="${region}"`,
+            'labels."run.googleapis.com/execution_name"="copy-run"', `logName="projects/${project}/logs/run.googleapis.com%2Fstdout"`]) {
+            expect(filter).toContain(clause);
+          }
+          if (scenario === 'denied-logs') return json({}, 403);
+          if (scenario === 'missing-logs') return json({});
+          const line = { textPayload: 'HV_TRANSFER_RESULT ' + JSON.stringify(result) };
+          return json({ entries: scenario === 'conflicting-logs' ? [line, { textPayload: 'HV_TRANSFER_RESULT {"ok":false}' }] : [line] });
+        }
+        if (url.pathname.endsWith('/executions')) {
+          events.push('executions');
+          return json({ executions: scenario === 'two-runs' ? [execution, { ...execution, name: name + '/executions/extra', uid: 'extra' }] : [execution] });
+        }
+        if (url.pathname !== '/v2/' + name) throw new Error('Unexpected Cloud Run request');
+        if (init.method === 'DELETE') {
+          expect(url.searchParams.get('etag')).toBe('first');
+          events.push('delete');
+          deleted = true;
+          return json({ name: parent + '/operations/delete', done: true });
+        }
+        return deleted || (scenario === 'vanished-job' && events.includes('logs')) ? json({}, 404) : json({ name, uid: scenario === 'wrong-job' ? 'replacement-job' : resources.jobUid,
+          etag: scenario === 'revised-job' && events.includes('logs') ? 'later' : 'first',
+          executionCount: scenario === 'two-runs' ? 2 : 1, latestCreatedExecution: { name: 'copy-run' },
+          labels: { 'managed-by': 'hypervibe', 'hv-temporary': 'true', 'hv-transfer': resources.ownershipToken } });
+      }));
+      const onResult = vi.fn(() => { events.push('result'); });
+      const recovery = recoverTerminalTransferResources(context, resources, onResult);
+      await vi.runAllTimersAsync();
+      const cleaned = !['active', 'wrong-job', 'revised-job', 'vanished-job'].includes(scenario);
+      expect(await recovery).toBe(cleaned);
+      expect(deleted).toBe(cleaned);
+      if (scenario === 'success') {
+        expect(onResult).toHaveBeenCalledExactlyOnceWith(result);
+        expect(events).toEqual(['executions', 'logs', 'result', 'delete']);
+      } else if (scenario !== 'revised-job' && scenario !== 'vanished-job') {
+        expect(onResult).not.toHaveBeenCalled();
+      }
+    });
 });

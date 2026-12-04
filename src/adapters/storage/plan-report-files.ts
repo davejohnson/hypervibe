@@ -1,10 +1,12 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type Database from 'better-sqlite3';
 import type { Run } from '../../domain/entities/run.entity.js';
-import { makePlanReport, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
+import { makePlanReport, reportSiteHostname, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
 import { getDb } from '../db/sqlite.adapter.js';
 import { ProjectRepository } from '../db/repositories/project.repository.js';
+import { savedWorkflowReviewActions } from './saved-workflow-review.js';
 import { planReportPath, writePlanReport } from './write-plan-report.js';
 
 export { findTransferAccessProbeReport } from './transfer-access-probe.js';
@@ -51,7 +53,33 @@ function savedTarget(engine: Record<string, unknown> | undefined): { target?: st
   return { target };
 }
 
-export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'plan'>, projectName: string): PlanReport {
+function reviewedEnvironment(db: Database.Database, projectId: string, revision: unknown, environment: unknown):
+  Pick<PlanReport, 'hostingProvider' | 'siteHostname'> {
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || typeof environment !== 'string') return {};
+  // Use the plan's immutable spec revision even after another site becomes current.
+  const row = db.prepare<[string, number, string], {
+    provider: unknown; primaryDomain: unknown; edgeDomain: unknown; aliases: number | null; firstAlias: unknown;
+  }>(`SELECT env.value->>'$.hosting.provider' AS provider, env.value->>'$.domain' AS primaryDomain,
+      env.value->>'$.edgeDomain.hostname' AS edgeDomain, json_array_length(env.value,'$.domains') AS aliases,
+      env.value->>'$.domains[0].domain' AS firstAlias
+    FROM project_specs s, json_each(CASE WHEN json_valid(s.document) THEN s.document END, '$.environments') env
+    WHERE s.project_id=? AND s.revision=? AND env.key=? AND env.type='object'`).get(projectId, revision, environment);
+  if (!row) return {};
+  const { provider } = row;
+  const hostingProvider = provider === 'cloudrun' || provider === 'aws' || provider === 'azure' || provider === 'railway'
+    ? provider : undefined;
+  let siteHostname = reportSiteHostname(row.primaryDomain);
+  if (row.primaryDomain == null && (row.aliases ?? 0) <= 1) {
+    const routes = row.aliases === 1 ? [row.firstAlias] : [];
+    if (row.edgeDomain != null) routes.push(row.edgeDomain);
+    const names = new Set(routes.map(reportSiteHostname));
+    if (names.size === 1) siteHostname = [...names][0];
+  }
+  return { hostingProvider, siteHostname };
+}
+
+export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'plan'> & { projectId?: string }, projectName: string,
+  actions?: unknown, db?: Database.Database): PlanReport {
   const document = run.plan as Record<string, unknown>;
   if (run.type !== 'plan' || document.kind !== 'hv_plan') throw new Error('This run does not contain a saved infrastructure plan.');
   const engine = document.engine as Record<string, unknown> | undefined;
@@ -69,13 +97,16 @@ export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'pla
   return makePlanReport({
     planId: run.id, project: projectName, createdAt: run.createdAt.toISOString(),
     environment: typeof document.environmentName === 'string' ? document.environmentName : undefined,
+    ...(db && run.projectId && reviewedEnvironment(db, run.projectId, document.specRevision, document.environmentName)),
     ...savedTarget(engine),
     scope: typeof document.scope === 'string' ? document.scope : 'full',
-    actions: document.actions, confirmActions, blocked: blockers, warnings: document.warnings,
+    actions: actions ?? document.actions, confirmActions, blocked: blockers, warnings: document.warnings,
   });
 }
 
 export function writeRunPlanReport(run: Run): { htmlPath: string } {
   const project = new ProjectRepository().findById(run.projectId);
-  return writePlanReport(reportDirectory(), savedRunReport(run, project?.name ?? run.projectId));
+  const db = getDb();
+  const actions = savedWorkflowReviewActions(db, run.id, (run.plan as Record<string, unknown>).actions);
+  return writePlanReport(reportDirectory(), savedRunReport(run, project?.name ?? run.projectId, actions, db));
 }

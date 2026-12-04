@@ -1,3 +1,4 @@
+import { reviewedAccess } from './access-review.js';
 import {
   ENGINE_ACTION_TYPE,
   type EngineActionSegment,
@@ -21,6 +22,29 @@ interface RawResourceChange {
     after_sensitive?: unknown;
     importing?: unknown;
   };
+}
+
+// These provider attributes identify the same database copy and contain only its generated name.
+const copyNames: Record<string, { provider: string; field: string }> = {
+  google_sql_database_instance: { provider: 'gcp', field: 'name' },
+  aws_rds_cluster: { provider: 'aws', field: 'cluster_identifier' },
+  aws_rds_cluster_instance: { provider: 'aws', field: 'identifier' },
+  azurerm_postgresql_flexible_server: { provider: 'azure', field: 'name' },
+  azurerm_private_endpoint: { provider: 'azure', field: 'name' },
+  azurerm_postgresql_flexible_server_active_directory_administrator: { provider: 'azure', field: 'server_name' },
+};
+
+function previousRecoveryCopy(raw: RawResourceChange): string | undefined {
+  const field = typeof raw.type === 'string' && copyNames[raw.type]?.field;
+  if (!field || raw.address !== raw.type + '.restore_copy') return;
+  const before = raw.change?.before;
+  const sensitive = raw.change?.before_sensitive;
+  if (!before || typeof before !== 'object' || sensitive === true
+    || (sensitive && typeof sensitive === 'object' && containsSensitive((sensitive as Record<string, unknown>)[field]))) return;
+  const value = (before as Record<string, unknown>)[field];
+  if (typeof value !== 'string') return;
+  const pattern = raw.type === 'aws_rds_cluster_instance' ? /^(hv-recovery-[a-f0-9]{16})-writer$/ : /^(hv-recovery-[a-f0-9]{16})$/;
+  return pattern.exec(value)?.[1];
 }
 
 function classify(actions: unknown): EngineChangeAction | 'unsupported' {
@@ -47,7 +71,7 @@ function containsSensitive(value: unknown): boolean {
   return false;
 }
 
-function changedPaths(before: unknown, after: unknown, afterUnknown: unknown, path: Array<string | number> = []): Array<Array<string | number>> {
+export function changedPaths(before: unknown, after: unknown, afterUnknown: unknown, path: Array<string | number> = []): Array<Array<string | number>> {
   // OpenTofu omits unknown values from `after`. A true marker may cover an
   // entire block, so keep the ancestor and require approval for any cost below it.
   if (afterUnknown === true) return [path];
@@ -91,7 +115,12 @@ export function parseEnginePlan(json: string): ParsedEnginePlan {
     }
     if (raw.mode === 'data' || action === 'read') continue;
     const paths = action === 'noop' ? [] : changedPaths(raw.change?.before, raw.change?.after, raw.change?.after_unknown);
+    const { facts: access, approve } = reviewedAccess(raw.type, raw.change ?? {}, action, paths);
+    const oldCopy = (action === 'delete' || action === 'replace') && previousRecoveryCopy(raw);
     changes.push({
+      ...(oldCopy && { previousRecoveryCopy: oldCopy }),
+      ...(access.length ? { access } : {}),
+      ...(approve ? { accessNeedsApproval: true } : {}),
       address: raw.address,
       type: raw.type,
       action,
@@ -122,6 +151,7 @@ export interface EnginePlanTranslation {
 export function translateEnginePlan(params: {
   provider: string;
   parsed: ParsedEnginePlan;
+  environmentState?: boolean;
   configuration: EngineConfiguration;
   segment: Omit<EngineActionSegment, 'addresses'>;
 }): EnginePlanTranslation {
@@ -129,8 +159,16 @@ export function translateEnginePlan(params: {
     `OpenTofu proposed an unsupported action for ${address}; Hypervibe will not apply it.`);
   const grouped = new Map<string, { changes: EngineResourceChange[] }>();
   const unmanagedDeletes: string[] = [];
+  const mappings = { ...params.configuration.resources };
   for (const change of params.parsed.changes) {
-    const mapping = params.configuration.resources[change.address];
+    // Removing restoreCopy drops it from the generated configuration. Its managed state contains the
+    // original provider address and refreshed native name. An unrelated unmapped delete stays blocked.
+    if (!mappings[change.address] && params.environmentState && change.action === 'delete' && change.previousRecoveryCopy
+      && copyNames[change.type]?.provider === params.provider) {
+      mappings[change.address] = { actionId: 'database:restore-copy', kind: 'database', name: change.previousRecoveryCopy,
+        dataBearing: true, billable: true, requiresConfirm: true };
+    }
+    const mapping = mappings[change.address];
     if (!mapping) {
       if (change.action === 'delete') unmanagedDeletes.push(change.address);
       if (change.action !== 'noop') {
@@ -145,18 +183,27 @@ export function translateEnginePlan(params: {
 
   const actions: PlanAction[] = [];
   for (const [actionId, { changes }] of grouped) {
-    const mapping = params.configuration.resources[changes[0]!.address]!;
+    const mapping = mappings[changes[0]!.address]!;
     const dominant = changes.reduce((best, change) =>
       ACTION_RANK[change.action] > ACTION_RANK[best.action] ? change : best);
     // Deleting one resource while creating its successor (a service becoming a worker pool) is a replacement.
     const succession = changes.some((change) => change.action === 'delete') && changes.some((change) => change.action === 'create');
     const type = succession ? ENGINE_ACTION_TYPE.replace : ENGINE_ACTION_TYPE[dominant.action as Exclude<EngineChangeAction, 'read'>];
     const destructive = changes.some((change) => change.action === 'delete' || change.action === 'replace');
+    let removal = '';
+    if (actionId === 'database:restore-copy' && destructive) {
+      const oldCopies = new Set(changes.filter(c => c.action === 'delete' || c.action === 'replace').map(c => c.previousRecoveryCopy));
+      if (oldCopies.size !== 1 || oldCopies.has(undefined)) {
+        blockers.push('The database copy selected for removal could not be identified.');
+        continue;
+      }
+      removal = ' This removes the existing database copy ' + [...oldCopies][0] + '.';
+    }
     const adopting = changes.some((change) => change.action === 'import');
     // A database major-version change is irreversible and needs its own explicit approval.
     // Resizing in place changes the bill without creating anything.
     const costChange = changes.some((change) => change.action === 'update'
-      && params.configuration.resources[change.address]?.costAttributes?.some(attribute =>
+      && mappings[change.address]?.costAttributes?.some(attribute =>
         change.changedAttributePaths.some(path => overlapsCostPath(path, attribute))));
     const majorUpgrade = changes.some((change) => change.action === 'update' && change.changedAttributes.includes('database_version'));
     // Field lists help review changes to existing resources; for creates and deletes they are noise.
@@ -166,6 +213,15 @@ export function translateEnginePlan(params: {
       .flatMap((change) => [...new Set(change.changedAttributePaths.map((path) => path.join('.') || '*'))].sort()
         .map((field) => ({ field: `${change.type}.${field}` })));
     const mutating = changes.filter((change) => change.action !== 'noop').map((change) => change.address);
+    const operations = changes.some(change => change.action === 'delete')
+      && changes.some(change => ['create', 'update', 'import', 'replace'].includes(change.action))
+      ? Object.fromEntries(changes.filter(change => change.action !== 'noop').map(change => [change.address, change.action]))
+      : undefined;
+    const access = changes.flatMap(change => (change.access ?? []).map(fact => ({ ...fact, field: change.address + '.' + fact.field })));
+    const accessChanges = access.filter(fact => fact.from !== fact.to);
+    const confirmAccess = changes.some(change => change.accessNeedsApproval
+      || (change.type === 'google_cloud_run_v2_service_iam_member' && change.action === 'create'));
+    diff.push(...accessChanges);
     actions.push({
       id: actionId,
       type,
@@ -174,14 +230,15 @@ export function translateEnginePlan(params: {
       reason: type === 'noop'
         ? 'OpenTofu reports no changes.'
         : `OpenTofu will ${changes.filter((c) => c.action !== 'noop').map((c) => c.action === 'import'
-          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.`,
+          ? `adopt the explicitly selected existing ${c.address}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
       ...(diff.length ? { diff } : {}),
-      ...(mapping.dataBearing && destructive ? { dataBearing: true } : {}),
+      ...(changes.some(change => (change.action === 'delete' || change.action === 'replace')
+        && mappings[change.address]?.dataBearing) ? { dataBearing: true } : {}),
       ...(costChange || (mapping.billable && (dominant.action === 'create' || dominant.action === 'replace')) ? { billable: true } : {}),
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
-      ...(destructive || adopting || majorUpgrade || costChange || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
-      ...(type === 'noop' ? {} : {
-        metadata: { engineSegment: { ...params.segment, addresses: mutating } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
+      ...(destructive || adopting || majorUpgrade || costChange || confirmAccess || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
+      ...(type === 'noop' ? (access.length ? { metadata: { access } } : {}) : {
+        metadata: { ...(access.length ? { access } : {}), engineSegment: { ...params.segment, addresses: mutating, ...(operations ? { operations } : {}) } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
       }),
     });
   }

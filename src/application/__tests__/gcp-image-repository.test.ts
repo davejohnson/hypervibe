@@ -9,6 +9,9 @@ describe('image repository for the environment region', () => {
     expect(await observeImageRepository('t', 'demo-project', 'us-west1', reply(404))).toEqual({ state: 'absent' });
     expect((await observeImageRepository('t', 'demo-project', 'us-west1', reply(403))).state).toBe('unknown');
     expect((await observeImageRepository('t', 'demo-project', 'us-west1', reply(500))).state).toBe('unknown');
+    // Right after setup Google refuses for a minute or two; the message says retrying is expected to work.
+    expect(await observeImageRepository('t', 'demo-project', 'us-west1', reply(403))).toMatchObject({ reason: expect.stringContaining('try again in a minute or two') });
+    expect(JSON.stringify(await observeImageRepository('t', 'demo-project', 'us-west1', reply(500)))).not.toContain('try again in a minute');
     const offline = (async () => { throw new Error('offline'); }) as unknown as typeof fetch;
     expect((await observeImageRepository('t', 'demo-project', 'us-west1', offline)).state).toBe('unknown');
   });
