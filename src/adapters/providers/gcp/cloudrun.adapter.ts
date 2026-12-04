@@ -1,5 +1,6 @@
 import { googleTokenError } from './google-key-rejection.js';
 import { createCloudRunRegistryCredentialLifecycle } from './cloudrun-registry-credential.js';
+import { readGcpProjectNumber } from './gcp-data.client.js';
 import { z } from 'zod';
 import type {
   IProviderAdapter,
@@ -1750,6 +1751,7 @@ export class CloudRunAdapter implements
   ): Promise<CloudRunDomainMapping[]> {
     const mappings: CloudRunDomainMapping[] = [];
     const seenNames = new Set<string>();
+    let projectNumber: string | undefined;
     let continuation: string | undefined;
     do {
       const response = await fetch(
@@ -1771,7 +1773,11 @@ export class CloudRunAdapter implements
         throw new Error(`Cloud Run domain-mapping observation was incomplete for: ${body.unreachable!.join(', ')}.`);
       }
       for (const mapping of body.items) {
-        this.assertDomainMappingIdentity(mapping);
+        if (!projectNumber && /^[1-9][0-9]*$/.test(mapping.metadata?.namespace ?? '')) {
+          projectNumber = await readGcpProjectNumber(token, this.credentials!.projectId);
+          if (!projectNumber) throw new Error('Google did not verify the active project number for these Cloud Run domain mappings.');
+        }
+        this.assertDomainMappingIdentity(mapping, projectNumber);
         const name = mapping.metadata!.name!.toLowerCase();
         if (seenNames.has(name)) {
           throw new Error(`Cloud Run returned duplicate domain mapping ${mapping.metadata!.name}.`);
@@ -1786,7 +1792,7 @@ export class CloudRunAdapter implements
 
   private assertDomainMappingIdentity(
     mapping: CloudRunDomainMapping,
-    expectedDomain?: string
+    projectNumber?: string
   ): void {
     const name = mapping.metadata?.name;
     const uid = mapping.metadata?.uid;
@@ -1794,11 +1800,8 @@ export class CloudRunAdapter implements
     if (!name || !uid || !namespace) {
       throw new Error('Cloud Run returned an incomplete domain-mapping identity.');
     }
-    if (namespace !== this.credentials!.projectId) {
+    if (namespace !== this.credentials!.projectId && namespace !== projectNumber) {
       throw new Error(`Cloud Run domain mapping ${name} belongs to namespace ${namespace}, not ${this.credentials!.projectId}.`);
-    }
-    if (expectedDomain && name.toLowerCase() !== expectedDomain.toLowerCase()) {
-      throw new Error(`Cloud Run domain mapping identity ${name} does not match ${expectedDomain}.`);
     }
   }
 

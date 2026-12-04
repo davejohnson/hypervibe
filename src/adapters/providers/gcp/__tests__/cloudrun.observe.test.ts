@@ -562,12 +562,20 @@ describe('CloudRunAdapter.observe', () => {
     ]);
   });
 
-  it('attributes observed Cloud Run mapping and certificate state to its exact route', async () => {
+  it.each([
+    ['gcp-project', 'gcp-project', true],
+    ['123456789', 'gcp-project', true],
+    ['987654321', 'gcp-project', false],
+    ['123456789', 'other-project', false],
+  ] as const)('attributes a Cloud Run mapping in namespace %s only to the verified project %s', async (namespace, projectId, matches) => {
     const adapter = await connectedAdapter();
     const domain = 'cloudrun.domain-test.hypervibe.dev';
     const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
+      if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/gcp-project' && method === 'GET') {
+        return Response.json({ projectId, name: 'projects/123456789', state: 'ACTIVE' });
+      }
       if (url.startsWith('https://run.googleapis.com/v2/projects/gcp-project/locations/us-central1/services?')) {
         return Response.json({ services: [webService] });
       }
@@ -577,7 +585,7 @@ describe('CloudRunAdapter.observe', () => {
       if (url.includes('/domainmappings?')) {
         return Response.json({
           items: [{
-            metadata: { name: domain, namespace: 'gcp-project', uid: 'mapping-uid-1' },
+            metadata: { name: domain, namespace, uid: 'mapping-uid-1' },
             spec: { routeName: 'gcp-project-web' },
             status: {
               conditions: [{ type: 'Ready', status: 'True' }],
@@ -600,6 +608,11 @@ describe('CloudRunAdapter.observe', () => {
       services: { web: { serviceId: 'gcp-project-web' } },
     }));
 
+    if (!matches) {
+      expect(observed.services[0].customDomains).toEqual([]);
+      expect(observed.warnings).toContainEqual(expect.stringContaining('domain mappings'));
+      return;
+    }
     expect(observed.services[0]).toMatchObject({
       customDomains: [domain],
       customDomainStatus: {
