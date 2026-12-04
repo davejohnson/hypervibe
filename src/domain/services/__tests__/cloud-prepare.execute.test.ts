@@ -52,7 +52,7 @@ describe('runCloudPrepare', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  function seedProject(runtimeServiceAccountEmail?: string, deployClientId?: string) {
+  function seedProject(runtimeServiceAccountEmail?: string, deployClientId?: string, scope = 'davejohnson/hls-property-care') {
     const projectRepo = new ProjectRepository();
     const connectionRepo = new ConnectionRepository();
     const project = projectRepo.create({
@@ -60,9 +60,9 @@ describe('runCloudPrepare', () => {
       defaultPlatform: 'cloudrun',
       gitRemoteUrl: 'git@github.com:davejohnson/hls-property-care.git',
     });
-    connectionRepo.create({
+    const connection = connectionRepo.create({
       provider: 'cloudrun',
-      scope: 'davejohnson/hls-property-care',
+      scope,
       credentialsEncrypted: getSecretStore().encryptObject({
         projectId: 'hls-property-care',
         runtimeServiceAccountEmail,
@@ -76,6 +76,7 @@ describe('runCloudPrepare', () => {
         }),
       }),
     });
+    if (scope.includes('#gcp:')) connectionRepo.updateStatus(connection.id, 'verified');
     return project;
   }
 
@@ -523,12 +524,12 @@ describe('runCloudPrepare', () => {
   });
 
   it('prepares Google HTTPS access as a separate deployment identity contribution', async () => {
-    const project = seedProject();
-    const input = { project, provider: 'cloudrun', environmentName: 'production', frontendAccess: 'lifecycle' as const };
+    const project = seedProject(undefined, undefined, 'davejohnson/hls-property-care#gcp:hls-property-care');
+    const input = { project, provider: 'cloudrun', environmentName: 'production', environmentProjectId: 'hls-property-care', frontendAccess: 'lifecycle' as const };
     const preview = await runCloudPrepare(input);
     expect(preview.plan).toMatchObject({ frontendAccess: 'lifecycle', enableApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
       grantRoles: ['roles/certificatemanager.owner','roles/compute.loadBalancerAdmin'], runtimeGrantRoles: [] });
-    for (const extra of [{ deployServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL }, { runtimeServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL }, { confirm: true }, { confirm: true, gcpSetupPlanId: 'unused' }]) {
+    for (const extra of [{ environmentProjectId: undefined }, { deployServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL }, { runtimeServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL }, { confirm: true }, { confirm: true, gcpSetupPlanId: 'unused' }]) {
       const refused = await runCloudPrepare({ ...input, ...extra });
       expect(refused).toMatchObject({ success: false, error: expect.stringMatching(/browser approval|saved deployment identity/) });
     }

@@ -172,7 +172,7 @@ export async function runCloudPrepare(params: {
     return { success: false, error: `Cloud preparation does not support provider: ${provider}` };
   }
 
-  if (frontendAccess && (!params.environmentName || deployServiceAccountEmail || runtimeServiceAccountEmail)) {
+  if (frontendAccess && (!params.environmentProjectId || !params.environmentName || deployServiceAccountEmail || runtimeServiceAccountEmail)) {
     return { success: false, error: 'Select the Cloud Run environment and use its saved deployment identity for HTTPS frontend access.' };
   }
   if (frontendAccess && confirm && (!params.requireBrowserApproval || !params.gcpSetupPlanId)) {
