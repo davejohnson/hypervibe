@@ -322,7 +322,10 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
   const descriptor = loaded.document.dns?.descriptor;
   const environmentName = loaded.document.environmentName;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, environmentName);
-  const spec = params.spec.environments[environmentName];
+  const savedSource = loaded.document.dns?.source;
+  const retiring = savedSource?.kind === 'test-inbound-retirement' && retirementReview.safeParse(savedSource.review).data?.delivery === 'discard';
+  const spec = params.spec.environments[environmentName] ?? (environment && retiring
+    ? (await import('./test-inbound-retirement.js')).retiredInboxEnvironment(environment)?.spec : undefined);
   if (loaded.document.scope !== 'dns-engine' || !descriptor || !environment || !spec
     || loaded.run.projectId !== params.project.id || loaded.run.environmentId !== environment.id
     || descriptor.state.projectId !== params.project.id || descriptor.state.environmentId !== dnsEngineState(environment, descriptor.zone.provider, descriptor.owner).environmentId) {
