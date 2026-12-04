@@ -24,7 +24,7 @@ import { buildTokenKey, collectOutsideKeys } from './engine-secrets.js';
 import { accessChangesForApproval, ownerAccessReview } from './owner-access-review.js';
 import { isNetworkError } from '../utils/fetch-retry.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import type { ProjectSpec, EnvironmentSpec } from '../domain/spec/spec.schema.js';
+import { effectiveBranchCiAutoDeploy, type ProjectSpec, type EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 import { ConvergeExecutor, type ActionReceipt } from '../domain/plan/converge.executor.js';
 import { runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
@@ -41,6 +41,9 @@ import { applyDnsPlan } from './dns-hosting.js';
 import { gcpCiReleaseScopes } from './gcp-ci-release-scope.js';
 import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
+import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
+import { gcpRuntimeSecretScopeBlocker, needsGcpRuntime, prepareGcpEnvironmentRuntime } from './gcp-environment-runtime.js';
+import { GCP_ARTIFACT_REPOSITORY } from '../adapters/providers/gcp/tofu/gcp-project.backend.js';
 import { ensureGcpRuntimeObserver } from './gcp-runtime-observer.js';
 import { connectAzure } from './azure-connect.js';
 import { connectAws } from './aws-connect.js';
@@ -57,7 +60,7 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { gcpPreparationProjectId, isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import {
   applyInfrastructureEngine,
   gcpUnboundStateConflict,
@@ -99,7 +102,7 @@ export type LaunchResult =
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: LaunchWorkflow };
 
-export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
+export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'gcp-runtime', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
 export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
 
@@ -411,25 +414,28 @@ function browserAccessPlan(params: { browserAccess?: string; gcpSetupPlanId?: st
 async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof runLaunch>[1], environmentSpec: EnvironmentSpec,
   approvedAccess: Set<string>, resourceAccess: Array<{ id: string; label: string }>): Promise<LaunchResult | undefined> {
   // 1. Select billing, then review and approve the exact project setup plan.
-  const environmentProjectId = environmentSpec.hosting.gcpProjectId;
+  const targetProjectId = gcpEnvironmentProject(params.spec, params.environmentName,
+    name => ctx.repos.environments.findByProjectAndName(params.project.id, name)?.platformBindings);
+  const environmentProjectId = gcpPreparationProjectId(params.project, targetProjectId, environmentSpec.hosting.gcpProjectId);
   const region = environmentSpec.hosting.region ?? 'us-central1';
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
   const binding = environment?.platformBindings;
-  const boundConflict = gcpEnvironmentBindingConflict(binding, environmentProjectId, region)
-    ?? gcpUnboundStateConflict(environment, environmentProjectId);
+  const boundConflict = gcpEnvironmentBindingConflict(binding, targetProjectId, region)
+    ?? gcpUnboundStateConflict(environment, targetProjectId);
   if (boundConflict) return { status: 'blocked', message: boundConflict };
   const bootstrapTarget = environmentProjectId ? { environment: params.environmentName, environmentProjectId } : {};
-  const adapter = await engineGcpAdapter(params.project, environmentSpec.hosting, environmentProjectId ? environment : undefined);
+  const targetHosting = { ...environmentSpec.hosting, gcpProjectId: targetProjectId };
+  let adapter = await engineGcpAdapter(params.project, targetHosting, targetProjectId ? environment : undefined);
   const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId,
     ...(adapter?.usesProjectOperator && { allowRepositoryDefault: false }),
   } : {};
-  const repositoryDefault = environmentProjectId ? undefined : { project: params.project.name, environment: params.environmentName };
-  if (binding?.projectId && adapter && !environmentProjectId) {
+  const repositoryDefault = targetProjectId ? undefined : { project: params.project.name, environment: params.environmentName };
+  if (binding?.projectId && adapter && !targetProjectId) {
     const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
-    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project });
+    const preview = await runGcpBootstrap({ ...bootstrapTarget, ...(targetProjectId && { gcpProjectId: targetProjectId }), region, project: params.project });
     if (!preview.success) return { status: 'blocked', message: String(preview.error ?? 'GCP setup preview failed.'), details: preview };
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
@@ -466,7 +472,11 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
         confirmationHint: `Review the remaining setup. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
       } : {}),
     };
+    adapter = await engineGcpAdapter(params.project, targetHosting, targetProjectId ? environment : undefined);
   }
+
+  const connection = adapter?.engineConnection();
+  const needsRuntime = connection && needsGcpRuntime(ctx, params.project, params.spec, params.environmentName, connection.projectId, environment);
 
   // A connected project can host several environments in different regions.
   // Each regional repository belongs to retained project-shared engine state.
@@ -474,10 +484,26 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const browser = browserAccessPlan(params, 'gcp-region');
     const confirm = Boolean(browser) || approvedAccess.has('gcp-region');
     const prepared = await runCloudPrepare({ ...preparationTarget, project: params.project, provider: 'cloudrun',
-      gcpProjectId: environmentProjectId ?? await scopedGcpProjectId(params.project), region, adminAuth: 'default', confirm, ...browser });
+      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), region, adminAuth: 'default', confirm, ...browser });
     if (!prepared.success) return { status: 'blocked', message: String(prepared.error ?? 'Regional Google Cloud setup failed.'), details: prepared };
     if (!confirm) return { status: 'needs_access', accessId: 'gcp-region',
       access: `Prepare build resources in ${region} using this saved OpenTofu plan. Shared resources in other regions are retained.`, grants: prepared };
+  }
+
+  if (connection && needsRuntime) {
+    const secretScopeBlocker = gcpRuntimeSecretScopeBlocker(params.spec, params.environmentName);
+    if (secretScopeBlocker) return { status: 'blocked', message: secretScopeBlocker };
+    const deploy = JSON.parse(connection.credentials).client_email as string | undefined;
+    if (!deploy?.endsWith(`@${connection.projectId}.iam.gserviceaccount.com`)) {
+      return { status: 'blocked', message: 'Google Cloud has no verified deployment account for setting up this environment’s runtime.' };
+    }
+    const accountEnvironment = environment ?? ctx.repos.environments.create({ projectId: params.project.id, name: params.environmentName });
+    const setup = await prepareGcpEnvironmentRuntime(ctx, params.project, accountEnvironment, environmentSpec, connection.projectId, deploy,
+      browserAccessPlan(params, 'gcp-runtime')?.gcpSetupPlanId);
+    if (!setup.success) return { status: 'blocked', message: setup.error ?? 'Google Cloud runtime setup failed.' };
+    if (!('ready' in setup)) return { status: 'needs_access', accessId: 'gcp-runtime',
+      access: `Give ${params.environmentName} its own Google Cloud account for running the app.`, grants: { ...setup },
+      confirmationHint: `After the user approves the Google access review in their browser, continue with browserAccess "gcp-runtime" and gcpSetupPlanId ${JSON.stringify(setup.planId)}.` };
   }
 
   const dnsAccess = await prepareLaunchDns(ctx, params, environmentSpec);
@@ -524,7 +550,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const browser = browserAccessPlan(params, request.id);
     const confirm = Boolean(browser) || approvedAccess.has(request.id);
     const result = await runCloudPrepare({ ...preparationTarget, region, project: params.project, provider: 'cloudrun',
-      gcpProjectId: environmentProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', confirm, ...browser });
+      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', confirm, ...browser });
     if (!result.success) return { status: 'blocked', message: String(result.error ?? 'Google Cloud access setup failed.'), details: result };
     if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result };
     if (request.id === 'storage-s3') {
@@ -623,7 +649,7 @@ export function ciReleaseCommand(environmentSpec: EnvironmentSpec, releaseJob: s
 
 /** What the release workflow updates: every bound service, scheduled job and worker pool. */
 export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> | undefined,
-  target: { region: string; gcpProjectId: string; environmentName: string }) {
+  target: { region: string; gcpProjectId: string; environmentName: string; imageRepository?: string }) {
   return Object.entries(environmentSpec.services).flatMap(([name, service]) => {
     const bound = bindings?.[name];
     const resource = bound?.serviceId ?? bound?.jobName ?? bound?.workerPoolName;
@@ -631,7 +657,7 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
     return resource ? [{
       name, resource, kind, ...(kind === 'services' && service.workloadKind !== 'worker' ? { healthPath: service.healthCheckPath ?? '/', ...(strictHealthCheck(service) ? { strictHealth: true } : {}) } : {}),
       ...(kind !== 'jobs' && service.startCommand ? { startCommand: service.startCommand } : {}),
-      image: `${target.region}-docker.pkg.dev/${target.gcpProjectId}/hypervibe/${target.environmentName}-${name}`.toLowerCase(),
+      image: `${target.region}-docker.pkg.dev/${target.gcpProjectId}/${target.imageRepository ?? GCP_ARTIFACT_REPOSITORY}/${target.environmentName}-${name}`.toLowerCase(),
     }] : [];
   });
 }
@@ -665,10 +691,15 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   }
   const repositoryId = String(observed.id);
   try {
-    const releases = gcpCiReleaseScopes(ctx, params.project, params.spec, repository, params.environmentName, context.gcpProjectId);
+    const releaseSpec = params.spec.environments[params.environmentName]!;
+    const scoped = context.ciReleaseAccount ? { environmentId: environment.id, region: context.region } : undefined;
+    const releases = scoped ? [{
+      environmentName: params.environmentName, branch: releaseSpec.deploy?.branch ?? 'main',
+      autoDeploy: effectiveBranchCiAutoDeploy(releaseSpec.deploy?.autoDeploy, releaseSpec.production),
+    }] : gcpCiReleaseScopes(ctx, params.project, params.spec, repository, params.environmentName, context.gcpProjectId);
     const access = { projectId: params.project.id, gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
-      runtimeServiceAccountEmail: context.runtimeServiceAccountEmail };
-    const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
+      runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, ...(scoped && { scoped }) };
+    const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases, ...(scoped ? [scoped] : [])])).digest('hex');
     if (!ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const browser = browserAccessPlan(params, 'ci-release');
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
@@ -684,10 +715,11 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',
         access: `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
-        grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, context.runtimeServiceAccountEmail, releases),
+        grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, access.runtimeServiceAccountEmail, releases, scoped),
           gcpProjectId: context.gcpProjectId, planId: granted.planId, htmlPath: granted.htmlPath, actions: granted.actions },
       };
-      ci = { repository, trust, provider: granted.provider, releaseIdentity: granted.releaseIdentity };
+      ci = { repository, trust, provider: granted.provider, releaseIdentity: granted.releaseIdentity,
+        ...(granted.imageRepository && { imageRepository: granted.imageRepository }) };
       ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
     }
   } catch (error) {
@@ -705,7 +737,8 @@ export function gcpBoundRelease(spec: ProjectSpec, environmentName: string,
   const environmentSpec = spec.environments[environmentName]!;
   const runtime = spec.runtime as ProjectRuntime | undefined;
   // Each service gets its own generated Dockerfile, since web and workers start differently.
-  const services = ciReleaseTargets(environmentSpec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName })
+  const services = ciReleaseTargets(environmentSpec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName,
+    imageRepository: ci.imageRepository })
     .map((target) => {
       if (!runtime) return target;
       try { return { ...target, generatedDockerfile: generatedContainerDockerfile(runtime, environmentSpec.services[target.name]?.startCommand) }; } catch { return target; }

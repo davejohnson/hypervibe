@@ -22,7 +22,9 @@ const receipt = z.object({
   })).min(1),
 });
 const gcpBindings = z.object({ projectId: z.string(), environmentId: z.string(), engine: z.object({
-  kind: z.literal('opentofu'), releaseJob: z.string().optional(), ci: z.object({ repository: z.string(), provider: z.string(), releaseIdentity: z.string() }),
+  kind: z.literal('opentofu'), releaseJob: z.string().optional(), ci: z.object({
+    repository: z.string(), provider: z.string(), releaseIdentity: z.string(), imageRepository: z.string().regex(/^hv-ci-[a-f0-9]{18}$/).optional(),
+  }),
 }), services: z.record(z.string(), z.object({ resourceUid: z.string().min(1).optional(), serviceId: z.string().optional(), jobName: z.string().optional(), workerPoolName: z.string().optional() })) });
 
 /** The one refusal a person can act on: every other failure here means the release evidence itself is inconsistent. */

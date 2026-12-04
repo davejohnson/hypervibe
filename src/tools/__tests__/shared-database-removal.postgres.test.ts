@@ -5,6 +5,8 @@
  * local, disposable PostgreSQL. Google's interfaces are answered by an
  * in-memory fake and the lifecycle engine by a stand-in; no cloud is contacted.
  */
+import { gcpRuntimeEmail } from '../../application/gcp-environment-runtime.js';
+import type { Environment } from '../../domain/entities/environment.entity.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -180,7 +182,7 @@ let directory: string | undefined;
 let ctx: CommandContext;
 const registry = new CommandRegistry();
 let project: ReturnType<CommandContext['repos']['projects']['create']>;
-const environments: Record<string, { id: string }> = {};
+const environments: Record<string, Environment> = {};
 const stopServer = () => {
   if (directory && existsSync(path.join(directory, 'data/postmaster.pid'))) spawnSync(`${bin}/pg_ctl`, ['-D', path.join(directory, 'data'), '-m', 'fast', '-w', 'stop'], { stdio: 'pipe' });
 };
@@ -242,6 +244,10 @@ beforeAll(async () => {
     credentials: JSON.stringify({ type: 'service_account', project_id: GCP, client_email: `deployer@${GCP}.iam.gserviceaccount.com`, private_key: 'synthetic-key' }) }) });
   ctx.repos.connections.updateStatus(connection.id, 'verified');
   for (const name of ['production', 'staging']) environments[name] = ctx.repos.environments.create({ projectId: project.id, name });
+  const staging = environments.staging!;
+  ctx.repos.environments.updatePlatformBindings(staging.id, {
+    gcpRuntime: { projectId: GCP, email: gcpRuntimeEmail(GCP, staging), queues: false, onDemand: false },
+  });
 }, 60_000);
 
 afterAll(async () => {

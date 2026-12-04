@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { verifyPublishedGcpWorkflows } from '../gcp-ci-published-workflows.js';
-import { buildCiReleaseConfiguration } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import { buildCiReleaseConfiguration, ciTrustCondition, scopedCiId } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { grantCiReleaseAccess, renderReleaseWorkflow } from '../infrastructure-engine-ci.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../../domain/services/gcp-project-setup.service.js';
 
@@ -71,6 +71,28 @@ function google(override: Record<string, unknown> = {}) {
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe('review GitHub release access when the Google project already hosts this app', () => {
+  it('does not enable the preview workflow while the old project account trusts the whole repository', async () => {
+    google();
+    const scoped = { environmentId: 'preview-id', region: 'us-central1' };
+    await expect(grantCiReleaseAccess({ ...request, scoped, releases: [releases[1]!] })).rejects.toThrow(/existing Google deploy account/);
+    expect(runGcpProjectSetup).not.toHaveBeenCalled();
+  });
+
+  it('reviews independent preview access once the live account trusts only the live workflow', async () => {
+    google({ ['/v1/' + provider]: { name: provider, state: 'ACTIVE',
+      attributeMapping: { 'google.subject': 'assertion.sub', 'attribute.repository_id': 'assertion.repository_id' },
+      attributeCondition: ciTrustCondition({ ...request, releases: [releases[0]!] }),
+    } });
+    const scoped = { environmentId: 'preview-id', region: 'us-central1' };
+    expect(await grantCiReleaseAccess({ ...request, scoped, releases: [releases[1]!] })).toMatchObject({
+      provider: expect.stringContaining('/' + scopedCiId(scoped.environmentId) + '/providers/github'),
+      imageRepository: scopedCiId(scoped.environmentId),
+    });
+    expect(runGcpProjectSetup).toHaveBeenCalledWith(expect.objectContaining({
+      ciReleaseAccess: expect.arrayContaining([expect.stringContaining('hypervibe-release-staging.yml on main, environment staging (push or manual)')]),
+    }));
+  });
+
   it('imports the historical account, pool, provider and exact grants and reviews the new workflow trust', async () => {
     google();
     await grantCiReleaseAccess(request);

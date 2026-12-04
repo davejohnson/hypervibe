@@ -17,6 +17,7 @@ import { gcsBucketBackupIdentity, readGcsDailyBucketBackups } from '../adapters/
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { engineBucketName, engineGcpAdapter } from './infrastructure-engine.js';
+import { gcpRuntimeBinding } from './gcp-environment-runtime.js';
 import { openTofuEngine, recordEnginePlan } from './engine-shared.js';
 import type { CommandContext } from './context.js';
 import type { EngineApplyParams, EnginePlanParams } from './cloud-engines.js';
@@ -33,10 +34,10 @@ import type { PlanAction } from '../domain/plan/plan.types.js';
 const bindingSchema = z.object({ projectId: z.string(), environmentId: z.string(), provider: z.literal('cloudrun'),
   engine: z.object({ kind: z.literal('opentofu'), storage: z.array(z.string()) }) });
 const emptyConfig = { files: {}, resources: {} };
-function connectionAccounts(connection: { projectId: string; credentials: string; runtimeServiceAccountEmail?: string }) {
+function connectionAccounts(connection: { projectId: string; credentials: string; runtimeServiceAccountEmail?: string }, environment: Environment) {
   const key = z.object({ type: z.literal('service_account'), project_id: z.literal(connection.projectId), client_email: z.email() }).safeParse(JSON.parse(connection.credentials));
   if (!key.success || !connection.runtimeServiceAccountEmail) throw new GoogleBucketBackupError('Reconnect the original Google Cloud application and deployment identities before setting up daily file backups.');
-  return { deployEmail: key.data.client_email, runtimeEmail: connection.runtimeServiceAccountEmail };
+  return { deployEmail: key.data.client_email, runtimeEmail: gcpRuntimeBinding(environment, connection.projectId)?.email ?? connection.runtimeServiceAccountEmail };
 }
 function selectedTarget(project: Project, env: Environment, declared: EnvironmentSpec, storageName: string, requireDaily = true) {
   const storage = declared.storage?.[storageName], binding = bindingSchema.safeParse(env.platformBindings).data;
@@ -65,6 +66,26 @@ async function readProgram(project: Project, env: Environment, spec: Environment
     raw => googleBackupSourceFromState(raw, target));
   if (!source) throw new GoogleBucketBackupError('The selected bucket has no original private environment state. Apply it before setting up daily backups.');
   const program = gcpBucketBackupProgram(source);
+  const managedStorage = gcpRuntimeBinding(env, source.projectId) ? undefined : await originalBackupStorageGrant(project, engine, auth, program);
+  const state = program.state(project.id);
+  const owned = await inspect(engine, auth, state, raw => googleBackupOwnershipFromState(raw, program)) ?? {};
+  const live = await observeGoogleBackupProgram(program, owned, token, { managedStorage });
+  const records = savedRecords.parse(env.platformBindings.gcpBucketBackups ?? {});
+  const saved = Object.hasOwn(records, storageName) ? records[storageName] : undefined;
+  const targetRecord = { projectId: source.projectId, source: source.bucket, sourceCreated: source.timeCreated,
+    archive: program.archiveName, schedule: program.jobName };
+  const pending = { ...targetRecord, status: 'pending' as const };
+  const complete = Object.keys(program.configuration.resources).every(key => !!live[key]);
+  const identity = complete ? { ...targetRecord, archiveCreated: live[backupAddresses.archive]!,
+    jobUid: live[backupAddresses.job]!, workerUid: live[backupAddresses.worker]!, timerUid: live[backupAddresses.timer]! } : undefined;
+  if (saved && !equal(saved, 'status' in saved ? pending : identity)) {
+    throw new GoogleBucketBackupError('This environment already recorded a different backup resource identity. Preserve its archive and recover the original program.');
+  }
+  return { auth, state, source, program, owned, identity, pending };
+}
+
+async function originalBackupStorageGrant(project: Project, engine: OpenTofuEngine, auth: EngineAuthentication, program: ReturnType<typeof gcpBucketBackupProgram>) {
+  const source = program.source;
   const contributions = getGcpProjectSetupContributions(project.id, source.projectId);
   const configuration = composeGcpProjectConfiguration(contributions);
   if (!configuration.resources[backupAccessAddress(source.runtimeEmail)]) {
@@ -83,22 +104,7 @@ async function readProgram(project: Project, env: Environment, spec: Environment
     project: document => matchesManagedProjectStorage(document, source.projectId, source.runtimeEmail, condition) ? 'current' :
       enrollment && matchesManagedProjectStorage(document, source.projectId, source.runtimeEmail, priorCondition) ? 'previous' : undefined });
   if (!grant.ok || !grant.present || !grant.value) throw new GoogleBucketBackupError('The original application storage permission differs from its private project setup state. Review the original Google storage setup before requesting a backup.');
-  const state = program.state(project.id);
-  const owned = await inspect(engine, auth, state, raw => googleBackupOwnershipFromState(raw, program)) ?? {};
-  const live = await observeGoogleBackupProgram(program, owned, token, { managedStorage: {
-    condition: grant.value === 'previous' ? priorCondition : condition, archiveEnrolled: grant.value === 'current' && !!enrollment } });
-  const records = savedRecords.parse(env.platformBindings.gcpBucketBackups ?? {});
-  const saved = Object.hasOwn(records, storageName) ? records[storageName] : undefined;
-  const targetRecord = { projectId: source.projectId, source: source.bucket, sourceCreated: source.timeCreated,
-    archive: program.archiveName, schedule: program.jobName };
-  const pending = { ...targetRecord, status: 'pending' as const };
-  const complete = Object.keys(program.configuration.resources).every(key => !!live[key]);
-  const identity = complete ? { ...targetRecord, archiveCreated: live[backupAddresses.archive]!,
-    jobUid: live[backupAddresses.job]!, workerUid: live[backupAddresses.worker]!, timerUid: live[backupAddresses.timer]! } : undefined;
-  if (saved && !equal(saved, 'status' in saved ? pending : identity)) {
-    throw new GoogleBucketBackupError('This environment already recorded a different backup resource identity. Preserve its archive and recover the original program.');
-  }
-  return { auth, state, source, program, owned, identity, pending };
+  return { condition: grant.value === 'previous' ? priorCondition : condition, archiveEnrolled: grant.value === 'current' && !!enrollment };
 }
 
 /** Never let a refresh create a replacement, adopt an outside grant or repair an unreviewed resource. */
@@ -151,7 +157,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
       if (!connected || connected.engineConnection().projectId !== selected.projectId) {
         return { blocked: 'Reconnect the original Google Cloud project for this environment before reviewing its bucket backups.' };
       }
-      const accounts = connectionAccounts(connected.engineConnection());
+      const accounts = connectionAccounts(connected.engineConnection(), env);
       // The deployment account cannot create identities. Use the same short-lived user sign-in as Google project setup.
       ownerToken ??= getDefaultAdminAccessToken().catch(() => { throw new GoogleBucketBackupError('Sign in to Google with an account that can set up the backup worker and scheduler in ' + selected.projectId + '.'); });
       const token = await ownerToken, engine = await openTofuEngine();
@@ -277,7 +283,7 @@ export async function observeGcpBucketBackups(project: Project, env: Environment
     const engine = await openTofuEngine();
     if ('blocked' in engine) return;
     const getToken = () => adapter.engineAccessToken();
-    const { program, identity } = await readProgram(project, env, spec, storageName, engine, await getToken(), connectionAccounts(adapter.engineConnection()), adapter.engineConnection());
+    const { program, identity } = await readProgram(project, env, spec, storageName, engine, await getToken(), connectionAccounts(adapter.engineConnection(), env), adapter.engineConnection());
     if (!identity) return;
     const { points } = await readGcsDailyBucketBackups(program.runtime(identity.archiveCreated), getToken);
     const latest = points[0];
@@ -294,7 +300,7 @@ export async function openGcpBucketArchive(_ctx: CommandContext, project: Projec
   const adapter = await engineGcpAdapter(project, selected.projectId);
   if (!adapter || adapter.engineConnection().projectId !== selected.projectId) return;
   const getToken = () => adapter.engineAccessToken();
-  const target = { ...selected, ...connectionAccounts(adapter.engineConnection()) };
+  const target = { ...selected, ...connectionAccounts(adapter.engineConnection(), env) };
   const receipt = bucketArchiveBinding(env.platformBindings, storageName);
   let program: ReturnType<typeof gcpBucketBackupProgram>;
   let created: string | undefined;

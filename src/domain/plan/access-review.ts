@@ -41,7 +41,7 @@ export type AccessClass = 'none' | 'fields' | 'grant' | 'ask' | { ask: string[] 
 const classed = (kind: AccessClass, names: string) => Object.fromEntries(names.trim().split(/\s+/).map(name => [name, kind]));
 export const accessClasses: Record<string, AccessClass> = {
   ...classed('fields', Object.keys(accessFields).join(' ')),
-  ...classed('grant', `google_project_iam_member google_service_account_iam_member google_cloud_run_v2_job_iam_member
+  ...classed('grant', `google_project_iam_member google_service_account_iam_member google_cloud_run_v2_job_iam_member google_artifact_registry_repository_iam_member
     google_cloud_run_v2_worker_pool_iam_member google_kms_crypto_key_iam_member google_pubsub_topic_iam_member
     google_pubsub_subscription_iam_member google_sql_user aws_iam_role aws_iam_role_policy aws_iam_role_policy_attachment
     aws_iam_role_policy_attachments_exclusive aws_iam_role_policies_exclusive aws_s3_bucket_cors_configuration

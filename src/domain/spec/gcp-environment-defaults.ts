@@ -1,15 +1,27 @@
 import { createHash } from 'node:crypto';
+import { recordedGcpProjectId } from '../services/gcp-environment-target.js';
 import { primaryEnvironment } from './environment-purpose.js';
 import type { ProjectSpec } from './spec.schema.js';
 
-export function primaryCloudSqlHost(spec: ProjectSpec) {
-  const name = primaryEnvironment(spec);
-  if (!name) return;
-  const environment = spec.environments[name];
-  const database = environment?.database;
-  if (environment?.production !== false && environment?.hosting.provider === 'cloudrun'
-    && database?.provider === 'cloudsql' && database.placement !== 'app' && !database.hostEnvironment) {
-    return { name, hosting: environment.hosting, database };
+type EnvironmentBindings = (name: string) => Record<string, unknown> | undefined;
+
+/** Reuse a known project without moving a bound environment. */
+export function gcpEnvironmentProject(spec: ProjectSpec, name: string, bindings: EnvironmentBindings): string | undefined {
+  const selected = spec.environments[name];
+  if (selected?.hosting.provider !== 'cloudrun') return;
+  if (selected.hosting.gcpProjectId || selected.database?.hostEnvironment) return selected.hosting.gcpProjectId;
+  const primary = primaryEnvironment(spec);
+  if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return;
+  const projectId = recordedGcpProjectId(bindings(primary)) ?? spec.environments[primary].hosting.gcpProjectId;
+  const existingProject = recordedGcpProjectId(bindings(name));
+  if (!existingProject || existingProject === projectId) return projectId;
+}
+
+export function recordGcpProjectDefaults(spec: ProjectSpec, existing: ReadonlySet<string>, bindings: EnvironmentBindings) {
+  for (const [name, { hosting }] of Object.entries(spec.environments)) {
+    if (existing.has(name) || hosting.provider !== 'cloudrun' || hosting.gcpProjectId) continue;
+    const inherited = gcpEnvironmentProject(spec, name, bindings);
+    if (inherited) hosting.gcpProjectId = inherited;
   }
 }
 

@@ -22,6 +22,7 @@ import { prepareSecretScopeAccess } from '../application/secret-scope-access.js'
 import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
+import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { connectCloudflareInBrowser, connectProviderKeyInBrowser, keyPageProviders, pastedKeyRole } from '../application/local-connect-page.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -55,7 +56,8 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   if (environment === undefined && !(planningOrConfirming && gcpProjectId !== undefined)) {
     return input.region ? { region: input.region } : {};
   }
-  const environments = new SpecStore().get(project)?.spec.environments ?? {};
+  const spec = new SpecStore().get(project)?.spec;
+  const environments = spec?.environments ?? {};
   if (input.migrationSourceEnvironment !== undefined && (input.migrationSourceEnvironment === environment
     || !Object.hasOwn(environments, input.migrationSourceEnvironment)
     || environments[input.migrationSourceEnvironment].hosting.provider !== input.transferSourceProvider)) {
@@ -75,7 +77,8 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   const placement = region ? { region } : {};
   const selected = environment !== undefined ? ctx.repos.environments.findByProjectAndName(project.id, environment) : null;
   const operator = input.checkWorkerAccess && selected ? selectedWorkerOperator(ctx, project, selected, hosting?.gcpProjectId, region ?? 'us-central1') : undefined;
-  const environmentProjectId = operator?.environmentProjectId ?? hosting?.gcpProjectId;
+  const environmentProjectId = operator?.environmentProjectId ?? (spec && environment !== undefined ? gcpEnvironmentProject(spec, environment,
+    name => ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings) : undefined);
   if (environment !== undefined && environmentProjectId !== undefined) {
     if (gcpProjectId !== undefined && gcpProjectId !== environmentProjectId) {
       throw new HvError('VALIDATION', 'The requested gcpProjectId differs from hosting.gcpProjectId for the selected environment.');

@@ -237,14 +237,13 @@ from its database settings to use the hosting platform's own database (Railway
 Postgres, Cloud SQL, RDS or Azure PostgreSQL). Preserve an explicit provider choice.
 Leave the database block absent when the app does not need a database.
 
-For a Google Cloud site with staging, use separate Google projects for the two
-environments. Give staging its own database and login on the site's Cloud SQL
-instance. The default for a new preview records the host environment and an
-isolated Google project when the app or repository can identify it. Keep existing
-resource bindings. A new tenant on an established server requires restricted
-production logins and a reviewed grant for staging to connect. The staging
-plan covers its database, credentials and any additional storage or worker
-costs. Review any changes to the host instance separately with its owner.
+New Google Cloud environments use the app's Google project by default. AWS
+environments reuse the app's AWS account connection, and Azure environments
+reuse its subscription and resource group. Keep existing resource bindings.
+An environment gets its own database and login. On Google Cloud, choose
+`database.placement: "app"` for environments that should share a Cloud SQL
+server in the same project and region. Keep the settings and access for any
+existing database where they are until a separate migration is reviewed.
 
 ## Application configuration
 

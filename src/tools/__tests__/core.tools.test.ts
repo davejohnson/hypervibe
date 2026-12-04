@@ -7,7 +7,6 @@ import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as publishedSetup from '../../application/production-git.js';
 import * as careBranch from '../../application/project-care-defaults.js';
-import { gcpCostReview } from '../../application/environment-costs.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -220,31 +219,60 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
-  it('gives a new cloud preview its own Google project and a database on the live app server', async () => {
+  it('takes the default Google project from the live environment binding when the spec is unpinned', async () => {
+    const t = await makeClient();
+    try {
+      const name = 'existing-google-site';
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'cloudrun' });
+      const environment = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+      new SpecStore().replace(project, { version: 1, project: name, primaryEnvironment: 'site', environments: { site: environment } });
+      new EnvironmentRepository().create({ projectId: project.id, name: 'site',
+        platformBindings: { provider: 'cloudrun', projectId: 'customer-established-site', environmentId: 'us-central1' } });
+      expect((await t.call('hv_spec', { project: name, spec: { environments: { preview: environment } } })).ok).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec.environments;
+      expect(saved.preview.hosting.gcpProjectId).toBe('customer-established-site');
+      expect(saved.site.hosting.gcpProjectId).toBeUndefined();
+    } finally { await t.close(); }
+  });
+
+  it('puts new Google environments in the app project and preserves explicit and existing placements', async () => {
     const t = await makeClient();
     const project = 'shared-site';
     try {
       const cloud = { hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { web: {} }, database: {} };
+      const earlier = new ProjectRepository().create({ name: project, defaultPlatform: 'cloudrun' });
+      new SpecStore().replace(earlier, { version: 1, project, primaryEnvironment: 'site', environments: {
+        site: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' },
+          database: { placement: 'dedicated', version: 16, appAccess: 'database-only' } },
+        existing: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-original-preview' },
+          database: { placement: 'app', version: 16, hostEnvironment: 'site' } },
+        unpinned: { hosting: cloud.hosting },
+      } });
       const result = await t.call('hv_spec', { project, spec: {
         gitRemoteUrl: 'https://github.com/examples/shared-site.git', primaryEnvironment: 'site',
         environments: { rehearsal: cloud, site: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
           separate: { ...cloud, database: { placement: 'dedicated' } },
+          staticPreview: { hosting: cloud.hosting, services: { web: {} } },
+          split: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-split' } },
           overseas: { ...cloud, hosting: { ...cloud.hosting, region: 'europe-west1' } },
           nextMajor: { ...cloud, database: { version: 18 } } },
       } });
       expect(result.ok, JSON.stringify(result)).toBe(true);
       const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
       const saved = await read();
-      expect(saved.rehearsal.database).toMatchObject({ placement: 'app', hostEnvironment: 'site', version: 16 });
-      expect(saved.rehearsal.hosting.gcpProjectId).toMatch(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/);
-      expect(saved.rehearsal.hosting.gcpProjectId).not.toEqual(saved.site.hosting.gcpProjectId);
+      expect(saved.rehearsal.database).toMatchObject({ placement: 'dedicated', version: 16 });
+      expect(saved.rehearsal.database).not.toHaveProperty('hostEnvironment');
+      for (const name of ['rehearsal', 'staticPreview', 'separate', 'overseas', 'nextMajor']) {
+        expect(saved[name].hosting.gcpProjectId).toEqual(saved.site.hosting.gcpProjectId);
+      }
+      expect(saved.split.hosting.gcpProjectId).toBe('site-customer-split');
+      expect(saved.existing.hosting.gcpProjectId).toBe('site-original-preview');
+      expect(saved.existing.database).toMatchObject({ placement: 'app', hostEnvironment: 'site' });
+      expect(saved.unpinned.hosting).not.toHaveProperty('gcpProjectId');
       expect(saved.site.database).toMatchObject({ placement: 'dedicated', appAccess: 'database-only' });
       expect(saved.separate.database).not.toHaveProperty('hostEnvironment');
       expect(saved.overseas.database).toMatchObject({ placement: 'dedicated' });
       expect(saved.nextMajor.database).toMatchObject({ placement: 'dedicated', version: 18 });
-      const databaseCosts = gcpCostReview(saved.rehearsal).items.filter(item => item.item.includes('Postgres'));
-      expect(databaseCosts).toEqual([expect.objectContaining({ item: expect.stringContaining('site’s existing Cloud SQL') })]);
-      expect(databaseCosts[0]).not.toHaveProperty('sharedMonthlyUsd');
       expect((await t.call('hv_spec', { project, spec: {} })).ok).toBe(true);
       expect(await read()).toEqual(saved);
     } finally { await t.close(); }

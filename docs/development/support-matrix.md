@@ -45,6 +45,14 @@ identities out of the state bucket; this path has fake-store tests only and
 its first live setup (2026-12-03, #1090) has not yet been finished.
 [Infrastructure management from a clone](../opentofu-engine.md#infrastructure-management-from-a-clone)
 
+A new Cloud Run environment can share the app's Google project with a separate
+runtime account and its own secret, bucket and queue grants. GitHub releases for
+that environment use a separate deploy account, workload permissions and image
+repository. Existing deployments keep their project and accounts. The shared
+project release path has been exercised offline. Removing the environment
+removes its workload permissions, while its image repository stays with the
+Google project for release history.
+
 | Capability | GCP | AWS | Azure |
 | --- | --- | --- | --- |
 | [Replace and retire a dedicated test inbox](../disposable-inbound-email.md#replace-and-retire-a-disposable-receiver) | yes, nonproduction Cloud Run with SendGrid and Cloudflare, synthetic coverage | blocked | blocked |

@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -11,11 +12,18 @@ import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { CommandRegistry } from '../commands.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import * as prepare from '../../domain/services/cloud-prepare.execute.js';
+import * as preparation from '../../domain/services/cloud-prepare.js';
 import * as bootstrap from '../../domain/services/gcp-bootstrap.service.js';
+import * as projectSetup from '../../domain/services/gcp-project-setup.service.js';
+import { GcpBootstrapClient } from '../../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
 import { engineGcpAdapter, resolveEngineContext } from '../infrastructure-engine.js';
+import { gcpRuntimeEmail, gcpRuntimeSetupConfiguration } from '../gcp-environment-runtime.js';
 import { launchEnvironment } from '../launch.js';
+import { gcpCiReleaseScopes } from '../gcp-ci-release-scope.js';
 
 let directory: string;
 const repository = 'example/app';
@@ -42,11 +50,11 @@ afterEach(() => {
 });
 
 function connect(scope: string, projectId: string, credentials = JSON.stringify({
-  type: 'service_account', project_id: projectId, client_email: `deployer@${projectId}.iam.gserviceaccount.com`,
-})) {
+  type: 'service_account', project_id: projectId, client_email: `deployer@${projectId}.iam.gserviceaccount.com`, private_key: 'synthetic-key',
+}), runtimeServiceAccountEmail?: string) {
   const ctx = createCommandContext();
   const row = ctx.repos.connections.upsert({ provider: 'cloudrun', scope,
-    credentialsEncrypted: ctx.secretStore.encryptObject({ projectId, credentials }) });
+    credentialsEncrypted: ctx.secretStore.encryptObject({ projectId, credentials, runtimeServiceAccountEmail }) });
   ctx.repos.connections.updateStatus(row.id, 'verified');
 }
 
@@ -60,6 +68,159 @@ it('only accepts a valid project ID on Google Cloud hosting', () => {
   expect(projectSpecSchema.safeParse(specFor()).success).toBe(true);
   expect(projectSpecSchema.safeParse(specFor('railway')).success).toBe(false);
   expect(projectSpecSchema.safeParse(specFor('cloudrun', 'example/app')).success).toBe(false);
+});
+
+it.each([true, false])('selects the live Google project for a checkout-defined preview (pinned: %s)', async pinned => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const runtime = (projectId: string) => 'runner@' + projectId + '.iam.gserviceaccount.com';
+  connect(repository, staging, undefined, runtime(staging));
+  connect(repository + '#gcp:' + production, production, undefined, runtime(production));
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const edit = { version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl, primaryEnvironment: 'site', environments: {
+    site: { ...cloud, hosting: pinned ? pinnedHosting : cloud.hosting }, rehearsal: cloud,
+  } };
+  const checkout = path.join(directory, 'checkout');
+  mkdirSync(path.join(checkout, '.hypervibe'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: checkout });
+  execFileSync('git', ['remote', 'add', 'origin', projectInput.gitRemoteUrl], { cwd: checkout });
+  writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify(edit));
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  const saved = await runWithWorkspaceDirectories([checkout], async () => new SpecStore().get(project));
+  expect(saved?.source?.kind).toBe('repo');
+  const spec = saved!.spec;
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({
+    blocked: expect.stringContaining(`runtime account for rehearsal in Google project ${production}`),
+  });
+  const preview = ctx.repos.environments.create({ projectId: project.id, name: 'rehearsal' });
+  const email = gcpRuntimeEmail(production, preview);
+  ctx.repos.environments.updatePlatformBindings(preview.id, { gcpRuntime: { projectId: production, email, queues: false, onDemand: false } });
+  const context = { gcpProjectId: production, runtimeServiceAccountEmail: email, schedulerServiceAccountEmail: runtime(production) };
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject(context);
+  ctx.repos.environments.updatePlatformBindings(preview.id, { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' });
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject(context);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('creates a preview account without access to the live project’s secrets, buckets or queues', () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  const preview = ctx.repos.environments.create({ projectId: project.id, name: 'rehearsal' });
+  const deploy = `deployer@${production}.iam.gserviceaccount.com`;
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { rehearsal: {
+    hosting: { provider: 'cloudrun' }, services: { web: {} }, queues: { work: {} },
+  } } });
+  const setup = gcpRuntimeSetupConfiguration(production, preview, spec.environments.rehearsal!, deploy);
+  const { resource } = setup.files['project-setup.tf.json'] as { resource: Record<string, Record<string, { member?: string; role?: string }>> };
+  const grants = Object.values(resource.google_project_iam_member ?? {});
+  const member = 'serviceAccount:' + gcpRuntimeEmail(production, preview);
+  expect(grants.filter(grant => grant.member === member).map(grant => grant.role)).toEqual(['roles/cloudsql.client']);
+  expect(grants).toContainEqual(expect.objectContaining({
+    member: 'serviceAccount:' + deploy, role: `projects/${production}/roles/hypervibeQueueRuntimeAccess`,
+  }));
+  expect(Object.values(resource.google_service_account_iam_member ?? {})).toEqual([
+    expect.objectContaining({ member: 'serviceAccount:' + deploy, role: 'roles/iam.serviceAccountUser' }),
+  ]);
+});
+
+it('launches a preview after approval of its exact runtime setup', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site',
+    environments: { site: cloud, rehearsal: cloud } });
+  vi.spyOn(preparation, 'isCloudPreparedForRegion').mockReturnValue(true);
+  vi.spyOn(prepare, 'getDefaultAdminAccessToken').mockResolvedValue('synthetic-admin');
+  vi.spyOn(GcpBootstrapClient.prototype, 'getProject').mockResolvedValue({ projectId: production, name: 'projects/101', state: 'ACTIVE' });
+  const setup = vi.spyOn(projectSetup, 'runGcpProjectSetup').mockResolvedValueOnce({ success: true, mode: 'preview', planId: 'exact-review' })
+    .mockResolvedValueOnce({ success: true, mode: 'confirm' });
+  const account = vi.spyOn(GcpBootstrapClient.prototype, 'getServiceAccount');
+  const request = { project, spec, specRevision: 1, environmentName: 'rehearsal', stopAfter: 'prepare' as const };
+  expect(await launchEnvironment(ctx, request)).toMatchObject({
+    status: 'needs_access', accessId: 'gcp-runtime', grants: { planId: 'exact-review' },
+  });
+  const preview = ctx.repos.environments.findByProjectAndName(project.id, 'rehearsal')!;
+  expect(preview.platformBindings.gcpRuntime).toBeUndefined();
+  expect(account).not.toHaveBeenCalled();
+  const email = gcpRuntimeEmail(production, preview);
+  account.mockResolvedValue({ name: `projects/${production}/serviceAccounts/${email}`, projectId: production, email, uniqueId: '201' });
+  expect(await launchEnvironment(ctx, { ...request, browserAccess: 'gcp-runtime', gcpSetupPlanId: 'exact-review' })).toMatchObject({
+    status: 'ready', phase: 'prepare',
+  });
+  expect(setup).toHaveBeenLastCalledWith(expect.objectContaining({
+    gcpProjectId: production, authenticationScope: `projects/101:${preview.id}`,
+    confirm: true, requireBrowserApproval: true, gcpSetupPlanId: 'exact-review',
+  }));
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({ gcpProjectId: production, runtimeServiceAccountEmail: email });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('requires a separate runtime before planning a new preview on the live project', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site',
+    environments: { site: cloud, rehearsal: cloud } });
+  expect(await resolveEngineContext(ctx, project, spec, 'site')).toMatchObject({ runtimeServiceAccountEmail: `runner@${production}.iam.gserviceaccount.com` });
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({ blocked: expect.stringContaining('runtime account') });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('does not use the live runtime when an older checkout lists its new preview first', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { rehearsal: cloud, site: cloud } });
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({ blocked: expect.stringContaining('runtime account') });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('does not let a preview branch into the live GitHub deployment account', () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site', environments: {
+    site: { ...cloud, deploy: { strategy: 'branch', branch: 'main' } },
+    rehearsal: { ...cloud, deploy: { strategy: 'branch', branch: 'preview' } },
+  } });
+  expect(gcpCiReleaseScopes(ctx, project, spec, repository, 'site', production).map(scope => scope.environmentName)).toEqual(['site']);
+  expect(gcpCiReleaseScopes(ctx, project, spec, repository, 'rehearsal', production).map(scope => scope.environmentName)).toEqual(['site']);
+});
+
+it('allows a GitHub release to prepare after verifying the preview runtime', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const preview = ctx.repos.environments.create({ projectId: project.id, name: 'rehearsal' });
+  ctx.repos.environments.updatePlatformBindings(preview.id, { gcpRuntime: {
+    projectId: production, email: gcpRuntimeEmail(production, preview), queues: false, onDemand: false, ci: true,
+  } });
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site', environments: {
+    site: { ...cloud, deploy: { strategy: 'branch', branch: 'main' } },
+    rehearsal: { ...cloud, deploy: { strategy: 'branch', branch: 'preview' } },
+  } });
+  vi.spyOn(preparation, 'isCloudPreparedForRegion').mockReturnValue(true);
+  expect(await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'rehearsal', stopAfter: 'prepare' })).toMatchObject({
+    status: 'ready', phase: 'prepare',
+  });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('isolates the default and dedicated connections and checks their native target', async () => {

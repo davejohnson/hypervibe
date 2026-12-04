@@ -101,6 +101,7 @@ export interface SetupManifest {
   contributions: Record<string, EngineConfiguration>;
   /** Set only after the shared CI configuration converges. Older executors drop this receipt when recording approved CI intent. */
   verifiedCiRelease?: string;
+  verifiedScopedCiReleases?: Record<string, string>;
 }
 export interface SetupPreview {
   planId: string; baseline: string; intent: string; planned: EnginePlanResult;
@@ -128,9 +129,16 @@ export function hasGcpProjectSetup(projectId: string, gcpProjectId: string, data
   const paths = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
   return fs.existsSync(path.join(paths.root, 'setup-manifest.json'));
 }
-export function getVerifiedGcpCiRelease(projectId: string, gcpProjectId: string, dataDir?: string): string | undefined {
+export function getVerifiedGcpCiRelease(projectId: string, gcpProjectId: string, dataDir?: string, contribution = 'ci-release'): string | undefined {
   const paths = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
-  return readJson<SetupManifest>(path.join(paths.root, 'setup-manifest.json'), { contributions: {} }).verifiedCiRelease;
+  const manifest = readJson<SetupManifest>(path.join(paths.root, 'setup-manifest.json'), { contributions: {} });
+  return contribution === 'ci-release' ? manifest.verifiedCiRelease : manifest.verifiedScopedCiReleases?.[contribution];
+}
+
+function verifiedCiManifest(manifest: SetupManifest, contribution: GcpProjectSetupContribution): SetupManifest {
+  const verified = configurationDigest(contribution.configuration);
+  return contribution.id === 'ci-release' ? { ...manifest, verifiedCiRelease: verified }
+    : { ...manifest, verifiedScopedCiReleases: { ...manifest.verifiedScopedCiReleases, [contribution.id]: verified } };
 }
 export function getGcpProjectSetupContribution(projectId: string, gcpProjectId: string, id: string, dataDir?: string): EngineConfiguration | undefined {
   const paths = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
@@ -410,9 +418,14 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const configuration = billingRetryConfiguration(params.contribution.configuration, recorded, params.gcpProjectId);
       params = { ...params, contribution: { ...params.contribution, configuration } };
     }
-    const ciRelease = params.contribution.id === 'ci-release';
+    const legacyCi = params.contribution.id === 'ci-release';
+    const scopedCi = /^ci-release-hv-ci-[a-f0-9]{18}$/.test(params.contribution.id);
+    const ciRelease = legacyCi || scopedCi;
+    const verifiedScopedCiReleases = { ...existing.verifiedScopedCiReleases };
+    if (scopedCi) delete verifiedScopedCiReleases[params.contribution.id];
     const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration },
-      ...(!ciRelease && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }) };
+      ...(!legacyCi && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }),
+      ...(Object.keys(verifiedScopedCiReleases).length && { verifiedScopedCiReleases }) };
     const scopes = retainedIsolations(manifest.contributions, params.gcpProjectId);
     for (const scope of scopes) assertOriginalIsolationOwners(manifest.contributions, scope);
     const protectedAddresses = new Set(scopes.flatMap(scope => isolationGrants(scope).map(grant => grant.address)));
@@ -476,7 +489,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         return fail('Review this exact runtime observer identity, grants and monitoring resources before applying them.');
       }
       if (params.requireBrowserApproval || bucketReview) {
-        if (params.contribution.id === 'ci-release' && (!params.ciReleaseAccess?.length || !preview.ciReleaseAccess?.length
+        if (ciRelease && (!params.ciReleaseAccess?.length || !preview.ciReleaseAccess?.length
           || digest(params.ciReleaseAccess) !== digest(preview.ciReleaseAccess))) {
           return fail('Preview GitHub release access again to review the workflows, branches, environments and triggers before approving.');
         }
@@ -521,7 +534,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       saved = { planId: `setup-${randomUUID()}`, reviewContributionId: params.contribution.id, createdAt: new Date().toISOString(), projectName: params.projectName,
         ...(bootstrap && params.bootstrapConnection && { bootstrapConnection: params.bootstrapConnection }),
         ...(params.contribution.id.startsWith('observer_') && params.runtimeObservationAccess && { runtimeObservationAccess: params.runtimeObservationAccess }),
-        ...(params.contribution.id === 'ci-release' && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
+        ...(ciRelease && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
         intent, baseline: digest(existing), manifest, configuration, planned: undefined as unknown as EnginePlanResult };
     }
     if (isolation) saved.setupPurpose = 'railway-transfer-isolation';
@@ -722,7 +735,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       // The refreshed plan must account for every CI resource before a launch can skip the approval step.
       if (ciRelease && !planned.unmanagedDeletes.length && planned.actions.every(action => action.verified && action.type === 'noop')
         && reviewedAllCiResources(params.contribution.configuration, planned.actions)) {
-        writeJson(manifestFile, { ...manifest, verifiedCiRelease: configurationDigest(params.contribution.configuration) });
+        writeJson(manifestFile, verifiedCiManifest(manifest, params.contribution));
         return { success: true, mode, planId: saved.planId, actions: planned.actions, ciReleaseAlreadyCurrent: true, ...report };
       }
       return { success: true, mode, planId: saved.planId, actions: planned.actions, ...(saved.requiresPlanId ? { requiresPlanId: true } : {}), ...report };
@@ -799,7 +812,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
     if (ciRelease && reviewedAllCiResources(params.contribution.configuration, saved.planned.actions)) {
-      writeJson(manifestFile, { ...saved.manifest, verifiedCiRelease: configurationDigest(params.contribution.configuration) });
+      writeJson(manifestFile, verifiedCiManifest(saved.manifest, params.contribution));
     }
     executing = undefined;
     if (bucketJob) fs.unlinkSync(previewFile);

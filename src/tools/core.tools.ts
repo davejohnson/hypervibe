@@ -5,6 +5,7 @@ import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/s
 import { planTestInbound, testInboundStatus } from '../application/test-inbound-email.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
+import { recordGcpProjectDefaults } from '../domain/spec/gcp-environment-defaults.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
@@ -636,9 +637,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const retained = project ? ctx.repos.environments.findByProjectId(project.id)
           : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
             .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
+        const bindings = Object.fromEntries(retained.map(env => [env.name, env.platformBindings]));
+        recordGcpProjectDefaults(candidateSpec, new Set([...Object.keys(existingEnvironments), ...Object.keys(bindings)]), name => bindings[name]);
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
-          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
-            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);
+          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec, bindings);
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
