@@ -22,6 +22,9 @@ import { registerHvObservabilityTools } from '../hv-observability.tools.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
+import * as awsEngine from '../../application/infrastructure-engine-aws.js';
+import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient } from '@aws-sdk/client-codebuild';
+import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import '../../adapters/providers/railway/railway.adapter.js';
 
 let tempDir: string;
@@ -63,6 +66,60 @@ async function makeClient() {
 }
 
 describe('hv_logs', () => {
+  it('reads the exact AWS image build before its first workload is created', async () => {
+    const project = new ProjectRepository().create({ name: 'build-test', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/build-test' });
+    const region = 'us-west-2';
+    const accountId = '111122223333';
+    const prefix = 'hv-build-test-preview';
+    const deploymentId = prefix + '-images:003dd4cd-dcd6-4a7c-92f9-8cb07f5b78e3';
+    const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'preview' });
+    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
+      preview: { hosting: { provider: 'aws', region }, services: { web: {} } },
+    } });
+    vi.spyOn(SpecStore.prototype, 'preview').mockReturnValue(spec);
+    const context = vi.spyOn(awsEngine, 'resolveAwsEngineContext').mockResolvedValue({
+      prefix, connection: { accountId, region }, auth: { redact: ['synthetic-private-token'] }, credentials: {}, environment,
+    } as never);
+    const logGroup = '/hypervibe/' + prefix + '/builds';
+    const logStream = 'the-build-log-stream';
+    let owner = environment.id;
+    const codebuild = vi.spyOn(CodeBuildClient.prototype, 'send').mockImplementation(async command => {
+      if (command instanceof BatchGetProjectsCommand) {
+        const arn = `arn:aws:codebuild:${region}:${accountId}:project/${prefix}-images`;
+        expect(command.input).toEqual({ names: [arn] });
+        return { projects: [{ arn, tags: [{ key: 'managed-by', value: 'hypervibe' }, { key: 'hv-environment', value: owner }] }] } as never;
+      }
+      if (!(command instanceof BatchGetBuildsCommand)) throw new Error('Unexpected CodeBuild request');
+      expect(command.input).toEqual({ ids: [deploymentId] });
+      return { builds: [{ id: deploymentId, arn: `arn:aws:codebuild:${region}:${accountId}:build/${deploymentId}`,
+        projectName: prefix + '-images', buildStatus: 'FAILED', startTime: new Date('2026-12-04T01:00:00Z'),
+        logs: { groupName: logGroup, streamName: logStream }, phases: [{ phaseType: 'BUILD', phaseStatus: 'FAILED', contexts: [{ statusCode: 'COMMAND_EXECUTION_ERROR', message: 'Docker exited' }] }],
+      }] } as never;
+    });
+    const fakeNpmToken = 'npm_' + '0'.repeat(36);
+    const logs = vi.spyOn(CloudWatchLogsClient.prototype, 'send').mockImplementation(async command => {
+      if (!(command instanceof FilterLogEventsCommand)) throw new Error('Unexpected CloudWatch request');
+      expect(command.input).toMatchObject({ logGroupName: logGroup, logStreamNames: [logStream] });
+      return { events: [{ message: `Build error: synthetic-private-token ${fakeNpmToken}` }] } as never;
+    });
+    const client = await makeClient();
+    const call = (id: string) => client.call('hv_logs', { project: project.name, env: 'preview', source: 'build', deploymentId: id });
+    try {
+      const accepted = await call(deploymentId);
+      expect(accepted).toMatchObject({ ok: true, data: { provider: 'aws', status: 'FAILED', deploymentId } });
+      expect(JSON.stringify(accepted.data)).toContain('Docker exited');
+      expect(JSON.stringify(accepted.data)).toContain('Build error');
+      expect(JSON.stringify(accepted)).not.toContain('synthetic-private-token');
+      expect(JSON.stringify(accepted)).not.toContain(fakeNpmToken);
+      expect(context).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ id: project.id }), environment.name, spec, undefined, { recoverImageRecord: false });
+      owner = 'different-environment';
+      expect((await call(deploymentId)).ok).toBe(false);
+      expect((await call(deploymentId.replace(prefix, 'hv-other-app'))).ok).toBe(false);
+      expect(codebuild).toHaveBeenCalledTimes(3);
+      expect(logs).toHaveBeenCalledOnce();
+    } finally { await client.close(); }
+  });
+
   it('keeps application delivery separate from a provider-confirmed receipt for the same request', async () => {
     const project = new ProjectRepository().create({ name: 'receipt-trace', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/receipt-trace' });
     new EnvironmentRepository().create({ projectId: project.id, name: 'production',

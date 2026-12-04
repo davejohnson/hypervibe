@@ -37,6 +37,9 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { verifyCredentialOperations } from '../application/credential-operation-verification.js';
+import { resolveAwsEngineContext } from '../application/infrastructure-engine-aws.js';
+import { readAwsImageBuildLogs } from '../adapters/providers/aws/aws-release.client.js';
+import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
   const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
@@ -105,10 +108,10 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       env: envField,
       service: z.string().optional().describe('Service name. Defaults to the first bound service for source=service/build.'),
       source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request']).describe('What to fetch'),
-      limit: z.number().int().min(1).max(500).optional().describe('Max entries, or tail lines for build logs (default 100 service logs, 10 deployments, 50 SendGrid messages/events; build logs are unbounded when omitted)'),
+      limit: z.number().int().min(1).max(500).optional().describe('Max entries or tail lines (default 100 service logs, 10 deployments, 50 SendGrid messages/events, 120 AWS build events). Railway build logs are unbounded when omitted.'),
       errorsOnly: z.boolean().optional().describe('source=service or release-command: error-like lines; source=sendgrid search: deferred, dropped, bounced or blocked messages'),
       execution: z.string().min(1).max(512).optional().describe('source=release-command only: full Cloud Run execution name from hv_deploy. Omit to view the bound job across executions.'),
-      deploymentId: z.string().optional().describe('source=build only: specific deployment (defaults to latest)'),
+      deploymentId: z.string().optional().describe('source=build only: exact CodeBuild ID required for AWS, or a Railway deployment ID (defaults to latest on Railway).'),
       mode: z.enum(['sandbox', 'live']).optional().describe('source=stripe-webhooks only: optional assertion against the selected environment-scoped connection mode'),
       reference: z.uuid().toLowerCase().optional().describe('source=request: opaque support reference supplied by the app.'),
       verifyReceipt: z.boolean().optional().describe('source=request: verify one linked SendGrid receipt using its exact message ID.'),
@@ -201,6 +204,24 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           : { errorsOnly, deploymentId, mode, messageId, recipient, since, until });
 
       const { project, environment, bindings, provider } = resolveEnvOrThrow(ctx, projectRef, env);
+      const buildSpec = source === 'build' && (!bindings.provider || provider === 'aws') ? new SpecStore().preview(project) ?? undefined : undefined;
+      const buildProvider = bindings.provider ?? buildSpec?.environments[environment.name]?.hosting.provider ?? provider;
+      if (source === 'build' && buildProvider === 'aws') {
+        if (!deploymentId) throw new HvError('VALIDATION', 'Pass the exact CodeBuild ID from the image release.');
+        const context = await resolveAwsEngineContext(ctx, project, environment.name, buildSpec, undefined, { recoverImageRecord: false });
+        if ('blocked' in context) throw new HvError('VALIDATION', context.blocked);
+        const redact = [...context.auth.redact, ...Object.values(context.credentials)].filter(Boolean);
+        try {
+          const { buildLogs, logWarning, logsTruncated, ...build } = await readAwsImageBuildLogs(
+            { ...context.connection, prefix: context.prefix, credentials: context.credentials, environmentId: environment.id }, deploymentId, Math.min(limit ?? 120, 500), redact);
+          const tail = tailBuildLog(buildLogs, limit);
+          return commandSuccess({ source, provider: 'aws', service: 'image', deploymentId, ...build, ...tail,
+            truncated: tail.truncated || Boolean(logsTruncated) }, { warnings: [...warnings ?? [], ...(service ? ['AWS image builds belong to the environment; the service filter was ignored.'] : []),
+              ...(logWarning ? [logWarning] : [])] });
+        } catch (error) {
+          throw new HvError('PROVIDER_ERROR', redactEngineOutput(error instanceof Error ? error.message : String(error), redact));
+        }
+      }
       const boundServices = Object.keys(bindings.services ?? {});
       if (source !== 'release-command' && service && !bindings.services?.[service]) {
         throw new HvError('NOT_FOUND', `Service "${service}" is not bound in ${environment.name}.`, {

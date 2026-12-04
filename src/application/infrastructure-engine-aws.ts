@@ -264,7 +264,8 @@ function awsTenantName(ctx: CommandContext, environment: Environment, placement:
   return name;
 }
 
-export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
+export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal,
+  options: { recoverImageRecord?: boolean } = {}): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
   const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
   if ('blocked' in target) return target;
   const { connection, environment } = target;
@@ -295,7 +296,7 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
   // A release keeps its image record on the computer that made it. Any other computer rebuilds the record from AWS here.
   let recorded = environment;
   let imageRecordUnknown: string | undefined;
-  if (desired && lacksAwsImageRecord(environment)) {
+  if (options.recoverImageRecord !== false && desired && lacksAwsImageRecord(environment)) {
     const read = await readAwsImageRecord({ ...connection, prefix, credentials }, desired, (environment.platformBindings.services ?? {}) as Record<string, EngineWorkloadBinding>);
     if (read && 'unknown' in read) imageRecordUnknown = read.unknown;
     else if (read) recorded = ctx.repos.environments.updatePlatformBindings(environment.id, { aws: { ...awsBinding(environment), ...read } }) ?? environment;
@@ -1001,7 +1002,8 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
           if ('error' in token) return { success: false, status: 'blocked', message: token.error };
           const target = { environmentId: context.environment.id, ...(token.key ? { packageTokenParameter: `${context.parameterPath}${token.key}` } : {}), region: context.connection.region, accountId: context.connection.accountId, prefix: context.prefix, credentials: context.credentials };
           const built = await buildAwsCommitImage(target, params.spec, environmentName, directory, commitSha);
-          if ('error' in built) return { success: false, ...(built.unknown ? { status: 'pending' as const } : {}), message: built.error, error: built.error };
+          if ('error' in built) return { success: false, ...(built.unknown ? { status: 'pending' as const } : {}), message: built.error, error: built.error,
+            ...(built.logsUrl && { data: { buildLogsUrl: built.logsUrl, buildId: built.buildId } }) };
           // Record the reference the reviewed plan creates the services from (the registry's tags are immutable), not the digest, or the next plan replaces them.
           const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
           // An image built only for services that have not started is not the environment's release: the others still run the earlier one.
