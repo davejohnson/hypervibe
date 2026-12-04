@@ -145,6 +145,50 @@ function fixture(withJob = false, environmentName = 'testing') {
   return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan, connect };
 }
 
+it('retires old imported database names only after their plan is applied and keeps them out of later workloads', async () => {
+  const f = fixture();
+  f.connect();
+  const desired = f.spec.environments.testing!;
+  desired.database = { provider: 'azure-postgres', engine: 'postgres', placement: 'dedicated' };
+  desired.services.web!.databaseEnvAliases = { APP_DB: 'DIRECT_URL', OLDER_DB: 'DATABASE_URL' };
+  const binding = { ...f.binding(), databaseLoginAt: '2026-01-01', databasePlacement: 'dedicated' };
+  const environment = () => f.ctx.repos.environments.findById(f.environment.id)!;
+  const setImports = (importedSecrets: string[], pendingImportedSecrets: string[]) => f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+    azure: binding, engine: { importedSecrets, pendingImportedSecrets },
+  });
+  setImports(['APP_DB'], []);
+  const configurations: EngineConfiguration[] = [];
+  const plan = vi.fn(async (request: { configuration: EngineConfiguration }) => {
+    configurations.push(request.configuration);
+    return { ok: true, blockers: [], actions: [] };
+  });
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan, inspectState: async () => ({ ok: true, present: false }) } as never);
+  const params = { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'testing' };
+  const review = async () => {
+    const planned = await azure.planAzureInfrastructureEngine(f.ctx, params);
+    if ('blocked' in planned) throw new Error(planned.blocked.join(' '));
+    return planned;
+  };
+  const old = await review();
+  expect(environment().platformBindings.engine).toEqual({ importedSecrets: ['APP_DB'], pendingImportedSecrets: [] });
+  setImports(['APP_DB'], ['OLDER_DB']);
+  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: old.planRunId, confirmActions: old.confirmActions }))
+    .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('target database aliases') });
+  const current = await review();
+  expect(current.actions).toContainEqual(expect.objectContaining({ id: 'database-alias-imports:retain',
+    metadata: expect.objectContaining({ keys: ['APP_DB', 'OLDER_DB'] }) }));
+  const applied = await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: current.planRunId, confirmActions: current.confirmActions });
+  if (applied.kind === 'blocked') throw new Error(applied.reason);
+  expect(applied.result.success, applied.result.error).toBe(true);
+  expect(environment().platformBindings.engine).toEqual({ importedSecrets: [], pendingImportedSecrets: [], retainedDatabaseAliasImports: ['APP_DB', 'OLDER_DB'] });
+  delete desired.services.web!.databaseEnvAliases;
+  configurations.length = 0;
+  expect((await review()).actions.some(action => action.id === 'database-alias-imports:retain')).toBe(false);
+  const final = configurations.find(config => config.resources['azurerm_container_app.web']);
+  expect(final).toBeDefined();
+  expect(JSON.stringify(final!.files)).not.toMatch(/APP_DB|OLDER_DB|testing--app-db|testing--older-db/);
+});
+
 it('plans both newly declared databases on one private Flexible Server and retires only the staging tenant', async () => {
   const f = fixture(false, 'production');
   f.connect();
@@ -167,6 +211,41 @@ it('plans both newly declared databases on one private Flexible Server and retir
   });
   expect(removal.actions.find(action => action.id === 'cleanup:leftovers')?.metadata?.sharedRemoved).toBe(false);
   expect(plan.mock.calls.some(([request]) => request.state.partition === 'project-shared')).toBe(false);
+});
+
+it('refuses a service-only secret when the shared runtime identity can grant data access to its vault', async () => {
+  const f = fixture(true);
+  f.connect();
+  const spec = projectSpecSchema.parse({ ...f.spec, secrets: { SIGNING_KEY: { ownership: 'hypervibe',
+    generator: 'random-base64url-32-v1', generation: 1, environments: ['testing'], services: ['nightly'] } } });
+  const role = '8b54135c-b56d-4d72-a534-26097cfdc8d8';
+  let scope = f.layout.vault.id;
+  let paginated = false;
+  let lastPage: Response | undefined;
+  const fallback = fetch;
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    const request = new URL(url);
+    if (request.hostname === new URL(f.layout.vault.uri).hostname && request.pathname === '/secrets') return Response.json({ value: [] });
+    if (request.pathname.endsWith('/userAssignedIdentities/' + f.layout.prefix + '-runtime')) return Response.json({ properties: { principalId: uuid } });
+    if (request.pathname.endsWith('/roleAssignments') && request.searchParams.get('$filter') === `principalId eq '${uuid}'`) {
+      if (paginated && !request.searchParams.has('page')) return Response.json({ value: [], nextLink: request.href + '&page=2' });
+      if (lastPage) return lastPage;
+      return Response.json({ value: [{ properties: { principalId: uuid, scope, roleDefinitionId: '/providers/Microsoft.Authorization/roleDefinitions/' + role } }] });
+    }
+    return fallback(url, init);
+  });
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async () => ({ ok: true, blockers: [], actions: [] }) } as never);
+  const plan = () => azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'testing' });
+  expect(await plan()).toEqual({ blocked: [expect.stringMatching(/Key Vault Data Access Administrator.*SIGNING_KEY/)] });
+  paginated = true;
+  expect(await plan()).toEqual({ blocked: [expect.stringMatching(/Key Vault Data Access Administrator.*SIGNING_KEY/)] });
+  scope += '-other';
+  expect(await plan()).toHaveProperty('actions');
+  for (const incomplete of [new Response(null, { status: 503 }), Response.json({ value: [] }, { status: 206 }),
+    Response.json({ value: [], nextLink: false })]) {
+    lastPage = incomplete;
+    expect(await plan()).toEqual({ blocked: [expect.stringContaining('complete list of roles')] });
+  }
 });
 
 it.each(['server ID', 'environment scope', 'missing scope'])('checks the production shared server %s before provisioning staging in another Azure subscription', async evidence => {

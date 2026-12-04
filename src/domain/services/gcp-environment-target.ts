@@ -65,17 +65,28 @@ export function findPinnedGcpConnection(
   return null;
 }
 
+export function recordedGcpProjectId(bindings: Record<string, unknown> | undefined): string | undefined {
+  return bindings?.provider === 'cloudrun' && typeof bindings.projectId === 'string' && GCP_PROJECT_ID_PATTERN.test(bindings.projectId)
+    ? bindings.projectId : undefined;
+}
+
 /** A recorded provider, project, or region cannot move as part of Google project setup. */
 export function gcpEnvironmentBindingConflict(
   bindings: Record<string, unknown> | undefined,
   projectId: string | undefined,
   region: string,
+  repositoryDefault?: { project: string; environment: string },
 ): string | undefined {
   if (!bindings) return undefined;
   if (bindings.provider !== undefined && bindings.provider !== 'cloudrun') {
     return 'This environment is already bound to a different hosting provider.';
   }
   if (projectId !== undefined && bindings.projectId !== undefined && bindings.projectId !== projectId) {
+    const recorded = recordedGcpProjectId(bindings);
+    if (recorded && repositoryDefault) {
+      const patch = { environments: { [repositoryDefault.environment]: { hosting: { gcpProjectId: recorded } } } };
+      return `Environment ${repositoryDefault.environment} is bound to Google Cloud project ${recorded}. Its saved setup uses the repository default, which selects a different project. To keep the bound project, run hv_spec project=${JSON.stringify(repositoryDefault.project)} spec=${JSON.stringify(patch)} and retry.`;
+    }
     const boundProject = typeof bindings.projectId === 'string' && GCP_PROJECT_ID_PATTERN.test(bindings.projectId)
       ? `Google Cloud project ${bindings.projectId}` : 'a different Google Cloud project';
     return `This environment is already bound to ${boundProject}. Choose a separate migration target to change projects.`;

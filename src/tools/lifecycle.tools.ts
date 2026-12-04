@@ -1,3 +1,4 @@
+import { savedEngineProjectPaths } from '../adapters/engine/opentofu/workspace.js';
 import { credentialRecoveryDeletionOwners } from '../domain/services/credential-lifecycle.service.js';
 import { domainHandoffDeletionOwners } from '../domain/services/domain-handoff-guard.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -108,6 +109,13 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
       if (scope === 'project') {
         const environments = ctx.repos.environments.findByProjectId(project.id);
         const services = ctx.repos.services.findByProjectId(project.id);
+        const warnings: string[] = [];
+        try {
+          const retained = savedEngineProjectPaths(project.id);
+          if (retained.length) warnings.push('Saved cloud resource records and plans may be needed to finish cloud teardown. Hypervibe keeps them in ' + retained.join(', ') + '.');
+        } catch {
+          warnings.push('Hypervibe could not check which cloud resource records are on this computer. Local project removal keeps those files.');
+        }
         const summary = {
           project: { id: project.id, name: project.name },
           environments: environments.map((e) => e.name),
@@ -117,6 +125,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
         if (!confirm) {
           return commandError('CONFIRM_REQUIRED', `This would delete the local project "${project.name}" with ${environments.length} environment(s) and ${services.length} service(s). No provider resources are affected.`, {
             details: summary,
+            warnings,
             hint: 'Re-run hv_destroy with confirm=true to delete these local records.',
           });
         }
@@ -129,7 +138,7 @@ export function registerLifecycleTools(commands: CommandRegistrar, ctx: CommandC
           details: { name: project.name },
         });
 
-        return commandSuccess({ deleted: { scope: 'project', ...summary } }, { hint: providerNote });
+        return commandSuccess({ deleted: { scope: 'project', ...summary } }, { hint: providerNote, warnings });
       }
 
       if (scope === 'environment') {

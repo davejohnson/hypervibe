@@ -107,21 +107,6 @@ describe('engine-owned Secret Manager containers', () => {
 
   });
 
-  it('stops an on-demand worker plan when its permissions were recorded for a different deployment key', async () => {
-    const { ctx, project } = engineFixture();
-    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { staging: {
-      hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql' },
-      services: { worker: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } },
-    } } });
-    ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: { ...WORKER_WAKE_PREPARE_ADDON,
-      gcpProjectId: 'demo-project', deployServiceAccountEmail: 'previous@demo-project.iam.gserviceaccount.com',
-      runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', runtimeRequiredRoles: ['roles/workflows.invoker', 'roles/cloudsql.instanceUser'],
-      runtimeSelfRoles: ['roles/iam.serviceAccountUser'], preparedAt: '2026-05-01', version: 'gcp-cloudrun-v2' } } }));
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 403 })));
-    expect(await planInfrastructureEngine(ctx, { project, spec, environmentName: 'staging', specRevision: 1 }))
-      .toMatchObject({ blocked: [infrastructure.ENGINE_WORKER_ACCESS_BLOCKER] });
-  });
-
   it('reviews the fresh setup login, requires its exact engine-owned state before use, and skips it on an existing permission upgrade', async () => {
     const { ctx, project, environment, labels } = engineFixture();
     const instance = 'hv-staging-db-example';
@@ -131,10 +116,7 @@ describe('engine-owned Secret Manager containers', () => {
       services: { worker: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } },
     } } });
     ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { kind: 'opentofu', database: { instanceName: instance } } });
-    ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: { ...WORKER_WAKE_PREPARE_ADDON, preparedAt: '2026-05-01', version: 'gcp-cloudrun-v2',
-      gcpProjectId: 'demo-project', deployServiceAccountEmail: 'deploy@demo-project.iam.gserviceaccount.com',
-      runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', runtimeRequiredRoles: ['roles/workflows.invoker', 'roles/cloudsql.instanceUser'],
-      runtimeSelfRoles: ['roles/iam.serviceAccountUser'] } } }));
+    ctx.repos.projects.updatePolicies(project.id, () => ({ cloudPreparation: { cloudrun: { ...WORKER_WAKE_PREPARE_ADDON, preparedAt: '2026-05-01', version: 'gcp-cloudrun-v2' } } }));
     let version = false;
     let recordedSetup = false;
     let retainedInState = false;
@@ -539,7 +521,7 @@ describe('engine-owned Secret Manager containers', () => {
       adapter: { engineAccessToken: async () => 'test-token' } } as unknown as infrastructure.EngineContext;
     vi.spyOn(infrastructure, 'resolveEngineContext').mockResolvedValue(engineContext);
     vi.spyOn(hosting, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'railway',
-      variables: { API_KEY: 'private-value', ...(legacyAlias ? { OLD_DB: 'service=legacy' } : {}) } });
+      variables: { API_KEY: 'private-value', ...(legacyAlias ? { OLD_DB: 'service=legacy', old__db: 'service=renamed' } : {}) } });
     const write = vi.spyOn(infrastructure, 'writeSecretVersion').mockImplementation(async () => { events.push('copy-value'); return undefined; });
     let authorized = false;
     let rounds = 0;

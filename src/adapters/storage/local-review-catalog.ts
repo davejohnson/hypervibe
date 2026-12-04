@@ -10,7 +10,7 @@ import { addSavedFiles, localReviewId, nativeId, resolveLocalReview, unreadableR
 import { matchingRunEngineFiles } from './local-review-engine.js';
 import { migrationResults } from './local-review-migration.js';
 import { gcpReviewPlans } from './local-review-gcp.js';
-import { readReviewHistory, recordReviewApproval, regularReviewDatabase, reviewDigest, setupDataDigest } from './review-authorization.js';
+import { readReviewHistory, recordReviewApproval, regularReviewDatabase, reviewDigest, savedAccessReviews, setupDataDigest } from './review-authorization.js';
 
 export { resolveLocalReview, type ReviewArtifact } from './local-review-files.js';
 
@@ -35,6 +35,7 @@ function runReviews(root: string, wanted?: string): NativeReviewArtifact[] {
     const wherePlan = wanted ? ' AND r.id = ?' : '';
     const whereApply = wanted ? " AND json_extract(plan,'$.planRunId') = ?" : '';
     const args = wanted ? [wanted] : [];
+    const withSite = wanted && db.prepare<[], {name: string}>('PRAGMA table_info(project_specs)').all().some(column => column.name === 'document');
     const plans = db.prepare(`SELECT r.id,r.project_id,r.environment_id,r.plan,r.created_at,r.status,
       p.name,e.name AS environment,(SELECT max(s.revision) FROM project_specs s WHERE s.project_id=r.project_id) AS revision
       FROM runs r JOIN projects p ON p.id=r.project_id JOIN environments e ON e.id=r.environment_id AND e.project_id=r.project_id
@@ -54,7 +55,8 @@ function runReviews(root: string, wanted?: string): NativeReviewArtifact[] {
         if (!Number.isFinite(age)) continue;
         const plan = JSON.parse(row.plan);
         const actions = wanted ? savedWorkflowReviewActions(db, row.id, plan.actions) : plan.actions;
-        const report = savedRunReport({id:row.id, type:'plan', createdAt, plan},row.name,actions);
+        const report = savedRunReport({id:row.id, type:'plan', createdAt, plan, projectId:row.project_id},
+          row.name, actions, withSite ? db : undefined);
         const apply = latest.get(JSON.stringify([row.id,row.project_id,row.environment_id]));
         const fresh = row.status === 'succeeded' && age >= 0 && age <= DEFAULT_MAX_PLAN_AGE_MS
           && plan.specRevision === row.revision && plan.environmentName === row.environment;
@@ -104,9 +106,10 @@ export class LocalReviewCatalog {
     if (!fs.lstatSync(this.dataDir,{throwIfNoEntry:false})?.isDirectory()) return [];
     const history = readReviewHistory(this.dataDir);
     const items = new Map<string,NativeReviewArtifact>();
-    const native = [
+    const native: NativeReviewArtifact[] = [
       ...(!wanted || !/^(setup|probe)-/.test(wanted) ? runReviews(this.dataDir,wanted) : []),
       ...gcpReviewPlans(this.dataDir,history,wanted),
+      ...savedAccessReviews(this.dataDir,wanted),
     ];
     for (const item of native) {
       if (items.has(item.id)) {
@@ -134,6 +137,10 @@ export class LocalReviewCatalog {
 
   get(id: string): ReviewArtifact | undefined {
     if (!localReviewId.test(id)) return;
+    if (/^access-[a-f0-9]{64}$/.test(id)) {
+      const access = savedAccessReviews(this.dataDir,id)[0];
+      if (access) return access;
+    }
     if (nativeId.test(id)) {
       const direct = this.collect(id).find(item => item.id === id);
       if (direct) return direct;

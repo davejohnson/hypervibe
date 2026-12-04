@@ -22,6 +22,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         .describe('Exact openBillingAccounts[].name the user chose after a needs_billing_choice result.'),
       azureSubscriptionId: z.string().uuid().optional()
         .describe('Exact subscriptionId the user chose after a needs_subscription result, or the one a needs_access "azure-setup" result was shown for.'),
+      setupPreviewId: z.string().uuid().optional().describe('The exact AWS or Azure setup preview the user approved in chat. Pass it with the same account or subscription.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional()
         .describe('The accountId a needs_access "aws-setup" result was shown for, passed with approveAccess after the user approved it.'),
       approveAccess: z.array(z.enum(LAUNCH_ACCESS_IDS)).optional()
@@ -30,7 +31,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
       confirmActions: z.array(z.string().min(1)).optional()
         .describe('Exact confirmActions from a needs_confirmation result, passed only after the user approved them.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, planId, confirmActions, approveAccess }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, setupPreviewId, planId, confirmActions, approveAccess }) => {
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
       if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
         return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
@@ -43,6 +44,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         ...(stopAfter && { stopAfter }),
         project, spec: specResult.spec, specRevision: specResult.revision, environmentName,
         ...(localRepositoryFor(project, specResult.source) ? { sourceDirectory: localRepositoryFor(project, specResult.source)! } : {}),
+        ...(setupPreviewId && { setupPreviewId }),
         ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
         ...(browserAccess && { browserAccess }),
         ...(billingAccountName ? { billingAccountName } : {}), ...(azureSubscriptionId ? { azureSubscriptionId } : {}), ...(awsAccountId ? { awsAccountId } : {}),
@@ -99,9 +101,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           const awsReview = 'Use data.access to explain what the AWS role can read, change or delete, including sensitive data it can access. Show the account, region, each proposed change and the setup cost before asking for approval.';
           return commandSuccess({ ...result, ...(typeof result.grants.htmlPath === 'string' ? { htmlPath: result.grants.htmlPath } : {}) }, {
             hint: result.confirmationHint ?? (result.accessId === 'aws-setup'
-              ? `${awsReview} After the user approves, call hv_launch again with approveAccess including "aws-setup" and awsAccountId ${JSON.stringify(result.grants.accountId)}.`
+              ? `${awsReview} After the user approves, call hv_launch again with "aws-setup" in approveAccess, awsAccountId ${JSON.stringify(result.grants.accountId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : result.accessId === 'azure-setup'
-              ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with approveAccess including "azure-setup" and azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)}.`
+              ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with "azure-setup" in approveAccess, azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : `Explain the access in plain language. After the user approves, call hv_launch again with approveAccess including "${result.accessId}" (keep any earlier approvals).`),
             agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? (result.accessId === 'aws-setup' ? awsReview : 'Ask the user to approve this access. Do not approve it for them.') },
             next: ['hv_launch'],
@@ -130,6 +132,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           const live = result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.';
           return commandSuccess(result, {
             ...(result.ciWorkflow?.filesToCommit?.length ? { warnings: [
+              ...(result.ciWorkflow.deployNotice ? [result.ciWorkflow.deployNotice] : []),
               `Commit and push ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch} so teammates can use this release workflow for rollback.`,
             ] } : {}),
             hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : live,

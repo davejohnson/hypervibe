@@ -20,8 +20,9 @@ import { prepareSecretScopeAccess } from '../application/secret-scope-access.js'
 import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
-import { connectCloudflareInBrowser } from '../application/local-connect-page.js';
+import { connectCloudflareInBrowser, connectProviderKeyInBrowser, keyPageProviders, pastedKeyRole } from '../application/local-connect-page.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
+import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { parseSecretRef } from '../domain/ports/secretmanager.port.js';
 import {
   credentialFieldsFromSchema,
@@ -184,17 +185,21 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
     throw new Error('No providers registered. Ensure adapters are imported before registering tools.');
   }
 
+  // Providers whose key is pasted on Hypervibe's local page, named from their registered roles.
+  const keyPages = keyPageProviders();
+  const keyPageNames = keyPages.map((page) => page.issuer).join(' and ');
+
   commands.register(
     'hv_connections',
-    [CONTEXTUAL_SETUP_HINT, '{} lists every connection/provider. {project} lists the same saved connections and provider catalog with contextual setup links. Use repositoryContext to select the current repository. Use view="requirements" to see the connections a project needs, optionally filtered by environment. Pass provider to manage a connection. With provider, action="add" is the default. Use action="bootstrap" with provider="cloudrun" for the short, opinionated GCP setup; "verify", "remove", and "prepare" remain explicit advanced operations. Project context alone never changes provider scope. For GCP bootstrap and prepare, select the environment to use its declared project. Credentials are encrypted at rest and never returned; credentialsRef is preferred. Providers and credential sources that declare native CLI authentication may omit credentials to use the active local/default credential chain.'].join(' '),
+    [CONTEXTUAL_SETUP_HINT, '{} lists every connection/provider. {project} lists the same saved connections and provider catalog with contextual setup links. Use repositoryContext to select the current repository. Use view="requirements" to see the connections a project needs, optionally filtered by environment. Pass provider to manage a connection. With provider, action="add" is the default. Use action="bootstrap" with provider="cloudrun" for the short, opinionated GCP setup; "verify", "remove", and "prepare" remain explicit advanced operations. Project context alone never changes provider scope. For GCP bootstrap and prepare, select the environment to use its declared project. Credentials are encrypted at rest and never returned. Where a provider has a sign-in or key page, action="connect" is preferred (GitHub, AWS, Azure, Cloudflare, ' + keyPages.map((page) => page.issuer).join(', ') + ', and the GitHub package key): the person signs in or pastes the key on a local page, never in chat or the app\'s .env. Otherwise credentialsRef is preferred. Providers and credential sources that declare native CLI authentication may omit credentials to use the active local/default credential chain.'].join(' '),
     {
       view: z.enum(['catalog', 'requirements']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter.'),
-      role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken (the pasted key some hosts need to pull the app\'s private image).'),
+      role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken (the pasted key some hosts need to pull the app\'s private image). action="connect" with provider="github" role="packageReadToken" opens the local page that takes that key.'),
       provider: z.string().optional().describe(`Omit to list. Otherwise select a provider (available: ${providerNames.join(', ')}). action="remove" also accepts unregistered providers so stale connections can be deleted.`),
-      action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For GitHub, "connect" is the recommended setup: it signs in through the browser with a short code (no token to create or paste), and the user chooses which repositories Hypervibe may use; call it again to wait for the approval. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
+      action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For GitHub, "connect" is the recommended setup: it signs in through the browser with a short code (no token to create or paste), and the user chooses which repositories Hypervibe may use; call it again to wait for the approval. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For ' + keyPageNames + ', "connect" is the recommended setup: it opens a local page that links to the provider\'s key page and takes the key directly, checks it and stores it encrypted, never in chat or the app\'s .env; scope is optional. For the GitHub package key, use "connect" with role="packageReadToken" after the GitHub sign-in. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
       credentials: z.record(z.string(), z.unknown()).optional().describe('action="add": provider-specific credentials object. Omit for providers supporting native CLI/default authentication. credentialsRef is recommended for explicit credentials, but raw credentials are accepted when intentional.'),
       credentialsRef: z.string().optional().describe('action="add": recommended credential reference resolved by Hypervibe. Supports env:NAME, dotenv:/absolute/path/.env#KEY, file:/absolute/path for token/JSON files, secret-manager refs like aws-secrets://name#key, or an already-pulled active Stripe Projects environment with stripe-projects://<environment>/<provider>/<service>. The resolved value may be a JSON credentials object or a scalar.'),
-      credentialsKey: z.string().optional().describe('action="add": wraps a scalar credentialsRef value under this provider credential key, e.g. apiToken or accessToken. GitHub packageReadToken adds the key some hosts need to pull the app\'s private image to the saved GitHub connection at the same scope (no scope for the browser sign-in) and keeps its GitHub access. Optional for common single-token providers.'),
+      credentialsKey: z.string().optional().describe('action="add": wraps a scalar credentialsRef value under this provider credential key, e.g. apiToken or accessToken. GitHub packageReadToken adds the key some hosts need to pull the app\'s private image to the saved GitHub connection at the same scope (no scope for the browser sign-in) and keeps its GitHub access. Optional for common single-token providers. action="connect" with provider="github" credentialsKey="packageReadToken" opens the local page for that key instead of reading a reference.'),
       credentialsMap: z.record(z.string(), z.string()).optional().describe('action="add": for dotenv or structured secret-manager references, maps provider credential keys to source fields, e.g. {"apiToken":"CLOUDFLARE_API_TOKEN","accountId":"CLOUDFLARE_ACCOUNT_ID"}.'),
       scope: z.string().optional().describe('Optional scope (e.g., "example.com" for Cloudflare; "owner/repo" for GitHub names the repository to check with action="connect", or a key saved earlier for one repository). Use "org/*" for wildcard matching. Leave empty for global except action="bootstrap", which derives an exact repository scope from the selected project when omitted and never creates global GCP access.'),
       project: projectField.describe('Hypervibe project name/id for validated context. Required explicitly for action="bootstrap". With no provider, project-only still lists. Omit for an unscoped list. For GCP bootstrap or prepare, specify environment to select its declared GCP project.'),
@@ -214,13 +219,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       migrationSourceEnvironment: z.string().min(1).optional().describe('Existing source environment in the selected project for migration access preparation.'),
       purpose: z.string().max(160).optional().describe('action="connect": what Hypervibe will do with this access, as a short phrase that follows "so it can", for example "move staging.example.com to Google Cloud". Shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements" by environment or select the environment for setup guidance. For GCP bootstrap and prepare, this selects the declared hosting.gcpProjectId and default region. For connect, the environment appears on the connect page.'),
+      setupPreviewId: z.string().uuid().optional().describe('The exact AWS or Azure setup preview the user approved in chat. Pass it with the same account or subscription.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('provider="aws" action="connect": the exact accountId from the preview, passed only after the user approves its changes. action="remove-project": the exact account to remove Hypervibe\'s setup from.'),
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
       budgetAccess: z.literal(true).optional().describe('Prepare project-scoped Google billing warning and notification channel access for the deploy identity.'),
       workerAccess: z.enum(['check', 'lifecycle']).optional().describe('For cloudrun preparation, check reads the current on-demand worker grants and API state without creating a plan. lifecycle previews or applies worker setup.'),
       secretScopeAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun, with environment: make secrets limited to named services (secret "services" in the spec) an access boundary. Creates one Google service identity per named service and narrows Secret Manager access so other identities cannot read those secrets. Needs a Google Cloud administrator sign-in (adminAuth="default" or adminAccessTokenRef). Preview, then confirm; hv_plan says when to run it again.'),
-      adminAuth: z.literal('default').optional().describe('Use Hypervibe’s Google sign-in for bootstrap or confirmed ordinary prepare. It uses existing Google Application Default Credentials or opens browser sign-in when configured. Migration access preparation requires existing credentials.'),
+      adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap, a read-only worker check or confirmed ordinary prepare. Migration access preparation uses these credentials automatically.'),
       adminCredentialsJson: z.string().optional().describe('action="prepare": one-time admin service account JSON. Not stored.'),
       adminCredentialsJsonRef: z.string().optional().describe('action="prepare": env:NAME or file:/absolute/path resolving to one-time admin service account JSON. Not stored.'),
       adminAccessToken: z.string().optional().describe('action="prepare": one-time OAuth admin access token. Not stored.'),
@@ -261,6 +267,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         awsAccountId,
         azureSubscriptionId,
         azureApproved,
+        setupPreviewId,
         adminAuth,
         adminCredentialsJson,
         adminCredentialsJsonRef,
@@ -270,6 +277,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         confirm: explicitConfirmation,
       } = input;
       let scope = requestedScope;
+      if (setupPreviewId && (action !== 'connect' || (provider !== 'aws' && provider !== 'azure'))) {
+        return commandError('VALIDATION', 'Use setupPreviewId with action="connect" for the AWS or Azure setup you reviewed.');
+      }
       if (gcpProjectDisplayName !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
         return commandError('VALIDATION', 'Use gcpProjectDisplayName with action="bootstrap" and provider="cloudrun".');
       }
@@ -338,8 +348,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       // sign-in): earlier setup actions named it, and the answer is then the sign-in guidance.
       const mainCredential = provider ? providerRegistry.getMetadata(provider)?.credentials?.defaultScalarKey : undefined;
       const knownRoles = selectedRoles?.filter(name => name !== mainCredential) ?? [];
-      if (selectedRoles && (!provider || action !== 'describe' || connectionRoles(provider, knownRoles).length !== knownRoles.length)) {
-        return commandError('VALIDATION', 'Use role with a registered credential field and action="describe".');
+      if (selectedRoles && (!provider || (action !== 'describe' && action !== 'connect') || connectionRoles(provider, knownRoles).length !== knownRoles.length)) {
+        return commandError('VALIDATION', 'Use role with a registered credential field and action="describe" or action="connect".');
       }
       if (repositoryContext && projectRef !== undefined) {
         return commandError('VALIDATION', 'Choose project or repositoryContext, not both.');
@@ -421,12 +431,41 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if (!connectProject) return commandError('VALIDATION', `provider="${provider}" action="connect" needs the project (run it from the app repository or pass project).`, { next: ['hv_connections'] });
         const specResult = new SpecStore().preview(connectProject);
         const step = await connecting.connect({ project: connectProject, ...(specResult ? { spec: specResult } : {}),
-          input: { awsAccountId, azureSubscriptionId, azureApproved } });
+          input: { awsAccountId, azureSubscriptionId, azureApproved, setupPreviewId } });
         if (step.status === 'invalid') return commandError('VALIDATION', step.message ?? 'The connection input is invalid.', { next: ['hv_connections'] });
         if (step.status === 'failed') return commandError('PROVIDER_ERROR', step.message ?? 'The connection did not complete.', { next: ['hv_connections'] });
         if (step.status === 'connected') return commandSuccess(step.result, { ...(step.next ? { next: step.next } : {}) });
         return commandSuccess(step.result, { ...(step.hint ? { hint: step.hint } : {}),
           ...(step.ask ? { agentInstruction: { action: 'ask_user', message: step.ask } } : {}), next: ['hv_connections'] });
+      }
+      // One key pasted on Hypervibe's local page: a provider's management key, or the GitHub package key when it is named.
+      const requestedKey = credentialsKey?.trim() || (typeof role === 'string' ? role : role?.length === 1 ? role[0] : undefined);
+      const keyRole = requestedAction === 'connect' && (provider !== 'github' || requestedKey === 'packageReadToken')
+        ? pastedKeyRole(provider, requestedKey) : undefined;
+      if (keyRole) {
+        const keyScope = scope?.trim() || undefined;
+        if (provider === 'github') {
+          const signedIn = ctx.repos.connections.findByProviderAndScope('github', normalizeConnectionScope(keyScope) ?? null);
+          if (signedIn?.status !== 'verified') {
+            return commandError('VALIDATION', `The GitHub package key is added to a GitHub connection, and none is verified ${keyScope ? `for ${keyScope}` : 'yet'}. Sign in first with hv_connections provider="github" action="connect"${keyScope ? ', or leave scope out to add the key to the sign-in' : ''}, then call this again.`, { next: ['hv_connections'] });
+          }
+        }
+        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
+        const result = await connectProviderKeyInBrowser({ provider, ...(provider === 'github' ? { credentialKey: keyRole.credentialKey } : {}),
+          ...(keyScope ? { scope: keyScope } : {}), context: {
+            ...(contextProject?.name ? { project: contextProject.name } : {}), ...(repository ? { repository } : {}),
+            ...(environment ? { environment } : {}), ...(purpose ? { purpose } : {}),
+          } });
+        return result.status === 'connected'
+          ? commandSuccess(result, provider === 'github'
+            ? { hint: 'Run hv_plan and hv_apply to send the key to the deploy workflow.', next: ['hv_plan'] }
+            : { next: ['hv_launch', 'hv_plan'] })
+          : commandSuccess(result, {
+            hint: `Tell the user a ${keyRole.issuer} page is open in their browser and give them the link in case it did not open. They paste the key there, never in chat or a file. Call action="connect" again after they finish.`,
+            agentInstruction: { action: 'ask_user', message: `Ask the user to paste the ${keyRole.issuer} key in the browser tab that opened, then continue.` },
+            next: ['hv_connections'],
+          });
       }
       if (requestedAction === 'connect' && provider === 'github') {
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
@@ -450,7 +489,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (requestedAction === 'connect') {
         if (provider !== 'cloudflare' || !scope?.trim()) {
-          return commandError('VALIDATION', 'action="connect" supports provider="github", or provider="cloudflare" with scope set to the domain to manage.', { next: ['hv_connections'] });
+          return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
         }
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
@@ -558,11 +597,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || migrationAccess || secretScopeAccess)) {
         return commandError('VALIDATION', 'Review Google project billing warning access separately with action="prepare" and provider="cloudrun".');
       }
-      if (workerAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun')) {
+      if (requestedAction === 'prepare' && workerAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'workerAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (workerAccess === 'check' && (confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
-        return commandError('VALIDATION', 'Run the worker permission check on its own, without confirmation or another preparation option.');
+      if (workerAccess === 'check' && (requestedAction !== 'prepare' || confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
+        return commandError('VALIDATION', 'Use action="prepare" to check worker permissions on their own. Omit confirmation and other preparation options.');
       }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
@@ -585,13 +624,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'Pass one admin authentication method for action="prepare": default Google credentials, service-account JSON, or an access token.');
       }
       if (requestedAction === 'prepare' && workerAccess !== 'check' && !confirm && (adminJsonSupplied || adminTokenSupplied || adminDefaultSupplied)) {
-        return commandError('VALIDATION', 'Supply administrator credentials when continuing an approved preparation plan.', {
-          hint: 'Omit the administrator credential options for the preview. After approval, use its gcpSetupPlanId and one administrator sign-in method.',
+        return commandError('VALIDATION', 'Admin credentials are accepted only with confirm=true for action="prepare".', {
+          hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
         });
       }
       if (requestedAction === 'prepare' && !migrationAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
         return commandError('VALIDATION', 'confirm=true requires one admin authentication method for action="prepare".', {
-          hint: 'Use adminAuth="default" for Hypervibe’s Google sign-in. To select an existing private credential, use adminCredentialsJsonRef or adminAccessTokenRef.',
+          hint: 'Prefer adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.',
         });
       }
       if (requestedAction === 'bootstrap' && provider !== 'cloudrun') {
@@ -605,7 +644,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (requestedAction === 'bootstrap' && adminAuth !== 'default') {
         return commandError('VALIDATION', 'adminAuth="default" is required for action="bootstrap".', {
-          hint: 'Hypervibe uses existing Google credentials or opens browser sign-in when configured. The administrator access token stays in memory.',
+          hint: 'Hypervibe uses your current Google Application Default Credentials in memory for this one-time setup and never stores them.',
         });
       }
       if (requestedAction === 'bootstrap' && confirm && gcpProjectDisplayName === undefined && !billingAccountName?.trim()) {
@@ -815,15 +854,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           };
         }
         if (migrationAccess || workerAccess === 'check') return commandSuccess({ ...projectContext, ...payload });
-        if (payload.mode === 'preview') {
-          if (typeof payload.planId !== 'string' || !payload.planId.trim()) {
-            return commandError('PROVIDER_ERROR', 'Google Cloud preparation did not return a saved plan ID. Preview the setup again.');
-          }
-          return commandSuccess({ ...projectContext, ...payload }, {
-            hint: `Review and approve the Google Cloud changes on the saved plan page. Then repeat this call with gcpSetupPlanId=${JSON.stringify(payload.planId)} and adminAuth="default" for Hypervibe’s Google sign-in. Omit confirm to use the approval on that page.`,
-          });
-        }
-        return commandSuccess({ ...projectContext, ...payload }, { next: ['hv_plan'] });
+        return commandSuccess({ ...projectContext, ...payload }, payload.mode === 'preview'
+          ? { hint: 'Recommended: re-run with confirm=true and adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.' }
+          : { next: ['hv_plan'] });
       }
 
       if (requestedAction === 'remove') {

@@ -17,23 +17,22 @@ export const planReportBrowser = localTimeScript + `
   let previousGroup = null;
 
   function filter() {
-    if (!search) return;
-    const query = search.value.trim().toLowerCase();
+    const query = search?.value.trim().toLowerCase() ?? '';
     let visible = 0;
     for (const row of rows) {
       row.hidden = (activeGroup !== null && row.dataset.group !== activeGroup) ||
-        (type.value && row.dataset.type !== type.value) || !row.textContent.toLowerCase().includes(query);
+        (type?.value && row.dataset.type !== type.value) || !row.textContent.toLowerCase().includes(query);
       if (!row.hidden) visible++;
     }
+    if (!count) return;
     count.textContent = visible + ' of ' + rows.length + ' actions';
     document.getElementById('empty-filter').hidden = visible !== 0;
   }
   function clearFilters() {
-    search.value = '';
-    type.value = '';
+    if (search) search.value = '';
+    if (type) type.value = '';
   }
   function synchronize(moveFocus) {
-    if (!search) return;
     const hash = location.hash.slice(1);
     const node = nodes.find(item => 'group-' + item.dataset.group === hash);
     const row = rows.find(item => item.id === hash);
@@ -99,16 +98,13 @@ export const planReportBrowser = localTimeScript + `
     search.addEventListener('input', filter);
     type.addEventListener('change', filter);
     document.getElementById('reset').addEventListener('click', () => { clearFilters(); filter(); search.focus(); });
+  }
+  if (rows.length) {
     window.addEventListener('hashchange', () => synchronize(true));
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && activeGroup !== null) { event.preventDefault(); back.click(); }
     });
     synchronize(Boolean(location.hash));
-  } else {
-    // A short plan has no filters; a link to one of its actions still opens that action.
-    const reveal = () => { const row = rows.find(item => item.id === location.hash.slice(1)); if (row) row.querySelector('details').open = true; };
-    window.addEventListener('hashchange', reveal);
-    reveal();
   }
   if (canvas) {
     if ('ResizeObserver' in window) new ResizeObserver(drawWires).observe(canvas);

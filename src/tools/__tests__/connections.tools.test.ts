@@ -690,26 +690,6 @@ describe('hv_connections', () => {
     } finally { await t.close(); }
   });
 
-  it('continues ordinary Google preparation from its saved browser review', async () => {
-    const project = new ProjectRepository().create({ name: 'gcp-review', defaultPlatform: 'cloudrun' });
-    const input = { provider: 'cloudrun', project: project.name, action: 'prepare' };
-    const id = 'setup-b63aeb23-c508-4653-88ce-ad1090b958cf';
-    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValueOnce({ success: true, mode: 'preview', planId: id });
-    const t = await makeClient();
-    try {
-      const preview = await t.call('hv_connections', input);
-      expect(preview.ok).toBe(true);
-      expect(preview.hint).toContain(id);
-      expect(preview.hint).not.toContain('confirm=true');
-      prepare.mockResolvedValueOnce({ success: true, mode: 'confirm' });
-      const resumed = await t.call('hv_connections', { ...input, adminAuth: 'default', gcpSetupPlanId: id });
-      expect(resumed.ok).toBe(true);
-      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, requireBrowserApproval: true, gcpSetupPlanId: id }));
-      prepare.mockResolvedValueOnce({ success: true, mode: 'preview' });
-      expect((await t.call('hv_connections', input)).ok).toBe(false);
-    } finally { await t.close(); }
-  });
-
   it('binds bootstrap and prepare to the declared environment project and rejects conflicting or missing selections', async () => {
     const project = new ProjectRepository().create({ name: 'scoped-gcp', defaultPlatform: 'cloudrun', gitRemoteUrl: 'https://github.com/owner/repo.git' });
     new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name, environments: {
@@ -721,7 +701,7 @@ describe('hv_connections', () => {
     new ConnectionRepository().upsertVerifiedBatch([{ provider: 'cloudrun', scope: 'owner/repo',
       credentialsEncrypted: getSecretStore().encryptObject({ projectId: 'staging-project' }) }]);
     vi.mocked(runGcpBootstrap).mockResolvedValue({ success: true, mode: 'preview' });
-    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview', planId: 'setup-scoped' });
+    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview' });
     const t = await makeClient();
     try {
       for (const action of ['bootstrap', 'prepare']) {

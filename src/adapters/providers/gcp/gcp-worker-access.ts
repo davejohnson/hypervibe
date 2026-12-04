@@ -85,7 +85,7 @@ export async function observeWorkerAccess(
     binding(projectPolicy, resource, serviceAgent, 'roles/workflows.serviceAgent'),
   ];
   return {
-    projectId, runtimeServiceAccountUniqueId: runtimeAccount?.uniqueId, observedAt: new Date().toISOString(), checks,
+    projectId, observedAt: new Date().toISOString(), checks,
     ...(readIssues.length && { readIssues }),
     allPresent: checks.every(check => check.status === 'present'),
     description: 'Current Google API state and direct, unconditional IAM grants. Unknown means Hypervibe could not verify the item. Effective access and worker execution require separate evidence.',

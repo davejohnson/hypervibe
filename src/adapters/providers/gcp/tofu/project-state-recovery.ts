@@ -1,6 +1,8 @@
 import type { EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
+import { isDeepStrictEqual } from 'node:util';
+import { GCP_CREATED_PROJECT_LABELS } from '../gcp-project-removal.client.js';
 
 export const bootstrapProjectAddress = 'google_project.hypervibe';
 export interface ObservedUnlinkedProject {
@@ -30,6 +32,21 @@ export function selectedProjectBilling(configuration: EngineConfiguration, proje
   const project = configuredBootstrapProject(configuration);
   if (project.project_id === projectId && project.deletion_policy === 'PREVENT'
     && record(project.lifecycle).prevent_destroy === true && typeof project.billing_account === 'string' && project.billing_account) return project.billing_account;
+}
+
+/** Existing projects keep the labels from their approved create. The November
+ * generator predates creation labels and the corresponding ignore_changes rule. */
+export function billingRetryConfiguration(requested: EngineConfiguration, recorded: EngineConfiguration, projectId: string): EngineConfiguration {
+  const payer = selectedProjectBilling(requested, projectId);
+  const previous = configuredBootstrapProject(recorded);
+  if (!payer || !selectedProjectBilling(recorded, projectId) || 'labels' in previous || 'ignore_changes' in record(previous.lifecycle)) return requested;
+  const retry = structuredClone(recorded);
+  configuredBootstrapProject(retry).billing_account = payer;
+  const currentTemplate = structuredClone(retry);
+  const project = configuredBootstrapProject(currentTemplate);
+  project.labels = GCP_CREATED_PROJECT_LABELS;
+  record(project.lifecycle).ignore_changes = ['labels'];
+  return isDeepStrictEqual(currentTemplate, requested) ? retry : requested;
 }
 
 /** OpenTofu can emit the current and a deposed instance at the same address. */

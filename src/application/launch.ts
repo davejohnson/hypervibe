@@ -30,6 +30,7 @@ import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { syncMovedDomainRecord } from './moved-domain-record.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
@@ -54,11 +55,10 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import {
   applyInfrastructureEngine,
   gcpUnboundStateConflict,
-  isEngineWorkerPrepared,
   observeStorageS3Access,
   ENGINE_PLAN_SCOPE,
   type InfrastructurePlanResult,
@@ -72,7 +72,7 @@ import {
   type DomainReadiness,
 } from './infrastructure-engine.js';
 
-type LaunchWorkflow = { path: string; changed: boolean; branch: string; filesToCommit?: string[] };
+type LaunchWorkflow = ReturnType<typeof writeReleaseWorkflow> & { branch: string; filesToCommit?: string[] };
 
 /**
  * One guided path from a desired spec to a working app on an OpenTofu-managed
@@ -149,6 +149,7 @@ async function runLaunch(ctx: CommandContext, params: {
   azureSubscriptionId?: string;
   /** AWS: the account a needs_access "aws-setup" result was shown for. */
   awsAccountId?: string;
+  setupPreviewId?: string;
   confirmActions?: string[];
   /** Exact persisted plan returned for review; its approval never transfers to another plan. */
   planId?: string;
@@ -164,6 +165,8 @@ async function runLaunch(ctx: CommandContext, params: {
 }): Promise<LaunchResult> {
   const environmentSpec = params.spec.environments[params.environmentName];
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
+  const sharedRecord = await syncMovedDomainRecord(ctx, params);
+  if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);
@@ -258,7 +261,7 @@ async function runLaunch(ctx: CommandContext, params: {
       const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
       const imported = (environment?.platformBindings as { engine?: EngineBinding } | undefined)?.engine?.importedSecrets;
       const collected = await collectOutsideKeys(ctx, { project: params.project, spec: params.spec, environmentName: params.environmentName,
-        keys: planned.missingOutsideKeys, ...(imported ? { importedSecrets: imported } : {}),
+        keys: planned.missingOutsideKeys, missingOnly: true, ...(imported ? { importedSecrets: imported } : {}),
         ...(params.sourceDirectory ? { sourceDirectory: params.sourceDirectory } : {}), purpose: `launch ${params.environmentName}` });
       if (collected.status !== 'collected') return collected;
       planned = await planInfrastructureEngine(ctx, params);
@@ -418,8 +421,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId,
     ...(adapter?.usesProjectOperator && { allowRepositoryDefault: false }),
   } : {};
+  const repositoryDefault = environmentProjectId ? undefined : { project: params.project.name, environment: params.environmentName };
   if (binding?.projectId && adapter && !environmentProjectId) {
-    const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region);
+    const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
@@ -428,7 +432,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
     if (!target) return { status: 'blocked', message: 'GCP setup could not choose a project id.', details: preview };
-    const conflict = gcpEnvironmentBindingConflict(binding, target, region);
+    const conflict = gcpEnvironmentBindingConflict(binding, target, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
     if (!params.billingAccountName) {
       if (accounts.length === 0) {
@@ -497,7 +501,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       ready: isCloudPreparedForCache, options: { memorystoreAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage a private Redis cache and connect the app to it.' },
     { id: 'workers' as const, needed: Object.values(environmentSpec.services).some((service) => service.onDemand),
-      ready: (project: Project, projectId?: string) => isEngineWorkerPrepared(project, projectId, adapter), options: { workerAccess: 'lifecycle' as const },
+      ready: isCloudPreparedForWorkerWake, options: { workerAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage the scheduled checks and permissions for workers that run only while they have work.' },
     { id: 'queues' as const, needed: Object.keys(environmentSpec.queues ?? {}).length > 0,
       ready: (project: Project, projectId?: string) => isCloudPreparedForQueues(project, 'cloudrun', projectId), options: { queueAccess: 'lifecycle' as const },
@@ -515,18 +519,11 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       if (access.state === 'ready') continue;
       if (access.state === 'blocked') return { status: 'blocked', message: access.message };
     } else if (request.ready(ctx.repos.projects.findById(params.project.id) ?? params.project, environmentProjectId)) continue;
-    if (request.id === 'workers' && adapter?.usesProjectOperator) {
-      return { status: 'blocked', message: 'This environment uses a portable Google operator. Inspect worker access with hv_connections action="prepare" workerAccess="check". Reusing or changing its managed worker setup requires the verified Cloud Run connection for this project.' };
-    }
     const browser = browserAccessPlan(params, request.id);
     const confirm = Boolean(browser) || approvedAccess.has(request.id);
     const result = await runCloudPrepare({ ...preparationTarget, region, project: params.project, provider: 'cloudrun',
       gcpProjectId: environmentProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', confirm, ...browser });
     if (!result.success) return { status: 'blocked', message: String(result.error ?? 'Google Cloud access setup failed.'), details: result };
-    if (request.id === 'workers' && result.mode === 'verified' && result.requiresConfirmation === false) {
-      if (request.ready(ctx.repos.projects.findById(params.project.id) ?? params.project, environmentProjectId)) continue;
-      return { status: 'blocked', message: 'The verified worker access differs from this deployment connection. Retry launch with the selected project and environment.' };
-    }
     if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result };
     if (request.id === 'storage-s3') {
       const verified = await storageS3Access();
@@ -540,7 +537,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
 /**
  * AWS access: reused when this account is already connected; otherwise one AWS
  * sign-in in the browser, where the person approves the exact setup. The chat
- * fallback is approveAccess "aws-setup" for the account it was shown for.
+ * fallback needs the approved setup preview ID and its account.
  */
 async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof runLaunch>[1], approvedAccess: Set<string>): Promise<LaunchResult | undefined> {
   const existing = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
@@ -555,21 +552,22 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };
   const shownAccount = approvedAccess.has('aws-setup') ? params.awsAccountId : undefined;
   if (approvedAccess.has('aws-setup') && !shownAccount) return { status: 'blocked', message: 'Approving AWS setup needs the awsAccountId it was shown for.' };
-  const connected = await connectAws({ project: params.project, spec: params.spec, ...(shownAccount ? { approveAccountId: shownAccount } : {}) });
+  const connected = await connectAws({ project: params.project, spec: params.spec,
+    ...(shownAccount && { approveAccountId: shownAccount }), ...(params.setupPreviewId && { setupPreviewId: params.setupPreviewId }) });
   switch (connected.status) {
     case 'connected': return undefined;
     case 'waiting': return { status: 'needs_connection', provider: 'aws', url: connected.url, message: connected.message };
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { accountId: connected.accountId, region: connected.region, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes } };
   }
 }
 
 /**
  * Azure access: one Microsoft sign-in in the browser, where the person also
  * approves the exact setup. The chat fallback needs approveAccess "azure-setup"
- * together with the subscription it was shown for.
+ * together with the approved setup preview ID and its subscription.
  */
 async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], approvedAccess: Set<string>): Promise<LaunchResult | undefined> {
   const access = resolveAzureConnection(params.project);
@@ -586,7 +584,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
   const approved = approvedAccess.has('azure-setup');
   if (approved && !params.azureSubscriptionId) return { status: 'blocked', message: 'Approving Azure setup needs the azureSubscriptionId it was shown for.' };
   const connected = await connectAzure({ project: params.project, spec: params.spec,
-    ...(params.azureSubscriptionId ? { subscriptionId: params.azureSubscriptionId } : {}), ...(approved ? { approved: true } : {}) });
+    ...(params.azureSubscriptionId && { subscriptionId: params.azureSubscriptionId }), ...(approved && { approved: true }),
+    ...(params.setupPreviewId && { setupPreviewId: params.setupPreviewId }) });
   switch (connected.status) {
     case 'connected': return undefined;
     case 'waiting': return { status: 'needs_connection', provider: 'azure', url: connected.url, message: connected.message };
@@ -596,7 +595,7 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
   }
 }
 
