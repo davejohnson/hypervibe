@@ -632,6 +632,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && gcsAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'gcsAccess is supported only when preparing the shared cloudrun connection.');
       }
+      if (frontendAccess && (!environment || !projectRef || suppliedOptionNames(input).some(key =>
+        !['action', 'provider', 'project', 'environment', 'region', 'gcpProjectId', 'frontendAccess', 'gcpSetupPlanId'].includes(key)))) {
+        return commandError('VALIDATION', 'Select the project and environment. Use the saved deployment identity and approve HTTPS frontend access on the review page.');
+      }
       if (frontendAccess && (provider !== 'cloudrun' || requestedAction !== 'prepare' || secretScopeAccess || migrationAccess || queueAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
         return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a budgeted HTTPS frontend.');
       }
@@ -672,7 +676,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
         });
       }
-      if (requestedAction === 'prepare' && !migrationAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
+      if (requestedAction === 'prepare' && !migrationAccess && !frontendAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
         return commandError('VALIDATION', 'confirm=true requires one admin authentication method for action="prepare".', {
           hint: 'Prefer adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.',
         });
@@ -826,7 +830,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           ...(migrationAccess ? { migrationAccess, migrationSourceEnvironment, ...(migrationStorage && { migrationStorage }) } : {}),
           ...(gcpSetupPlanId && { gcpSetupPlanId }),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
-          adminAuth,
+          adminAuth: frontendAccess && confirm ? 'default' : adminAuth,
           adminCredentialsJson: resolvedAdminCredentialsJson,
           adminAccessToken: resolvedAdminAccessToken,
           adminCredentialSource: adminAuth === 'default'
@@ -844,6 +848,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         });
         if (!payload.success) {
           return commandError('PROVIDER_ERROR', String(payload.error ?? 'Cloud preparation failed'), { details: payload });
+        }
+        if (frontendAccess && !confirm) {
+          if (payload.mode !== 'preview' || typeof payload.planId !== 'string') {
+            return commandError('PROVIDER_ERROR', 'The Google HTTPS access preview did not return a saved plan.');
+          }
+          const message = 'Approve the Google certificate and load-balancer permissions for the deployment identity in ' + (selection.environmentProjectId ?? gcpProjectId ?? targetProject.name) + '.';
+          return { ...commandSuccess({ ...projectContext, ...payload }, { agentInstruction: { action: 'ask_user', message } }),
+            confirmation: { message, retryInput: { action: 'prepare', provider, project: projectRef!, environment: environment!, frontendAccess,
+              ...(gcpProjectId && { gcpProjectId }), ...(region && { region }), gcpSetupPlanId: payload.planId }, completeInput: true } };
         }
         if (migrationAccess && !confirm) {
           if (payload.mode !== 'preview' || typeof payload.planId !== 'string' || !payload.planId.trim()) {

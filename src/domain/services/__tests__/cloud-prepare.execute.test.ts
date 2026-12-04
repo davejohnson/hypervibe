@@ -524,9 +524,14 @@ describe('runCloudPrepare', () => {
 
   it('prepares Google HTTPS access as a separate deployment identity contribution', async () => {
     const project = seedProject();
-    const preview = await runCloudPrepare({ project, provider: 'cloudrun', frontendAccess: 'lifecycle' });
+    const input = { project, provider: 'cloudrun', environmentName: 'production', frontendAccess: 'lifecycle' as const };
+    const preview = await runCloudPrepare(input);
     expect(preview.plan).toMatchObject({ frontendAccess: 'lifecycle', enableApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
       grantRoles: ['roles/certificatemanager.owner','roles/compute.loadBalancerAdmin'], runtimeGrantRoles: [] });
+    for (const extra of [{ deployServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL }, { runtimeServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL }, { confirm: true }, { confirm: true, gcpSetupPlanId: 'unused' }]) {
+      const refused = await runCloudPrepare({ ...input, ...extra });
+      expect(refused).toMatchObject({ success: false, error: expect.stringMatching(/browser approval|saved deployment identity/) });
+    }
     const mixed = await runCloudPrepare({ project, provider: 'cloudrun', frontendAccess: 'lifecycle', queueAccess: 'lifecycle' });
     expect(mixed).toMatchObject({ success: false });
   });
