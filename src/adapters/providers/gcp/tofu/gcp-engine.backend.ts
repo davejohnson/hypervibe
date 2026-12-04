@@ -269,7 +269,7 @@ export function wakerWorkflow(input: Pick<GcpCloudRunEngineInput, 'projectId' | 
       body: { scaling: { scalingMode: 'MANUAL', manualInstanceCount: '${want}' } },
     } } },
     { done: { return: '${outcome}' } },
-  ] } }).replace(/\$\{/g, () => '$${'); // Workflows expressions, escaped from OpenTofu interpolation.
+  ] } });
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -602,7 +602,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
           service_account: service.runtimeServiceAccountEmail,
           deletion_protection: false,
           labels: { 'managed-by': 'hypervibe', ...(input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
-          source_contents: wakerWorkflow(input, service, key, connection.workerQuery),
+          // OpenTofu consumes the extra dollar; Google stores the original workflow expressions.
+          source_contents: wakerWorkflow(input, service, key, connection.workerQuery).replaceAll('${', () => '$${'),
         };
         schedules[`${key}_waker`] = {
           name: `${service.resourceName}-waker`.slice(0, 500),

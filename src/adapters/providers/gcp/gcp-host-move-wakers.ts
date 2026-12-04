@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { retainedGoogleWorkloadOwner } from './gcp-workload-owner.js';
 import { engineKey, wakerWorkflow } from './tofu/gcp-engine.backend.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 
@@ -6,12 +7,10 @@ type InitialWorker = { pool: string; uid: string; workflowCreated: string; enabl
 export interface HostMoveWakeState { phase: 'pausing' | 'paused' | 'resuming'; workers: InitialWorker[] }
 interface Inputs {
   projectId: string; region: string; environmentId: string; runtime: string; token: string;
-  workers: { name: string; pool: string; query: string }[];
+  workers: { name: string; pool: string; query: string; resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean }[];
   database: { projectId: string; instanceName: string; databaseName: string };
-  operation: 'pause' | 'resume';
-  saved?: HostMoveWakeState;
-  save(state: HostMoveWakeState | undefined): boolean;
 }
+type Operation = { operation: 'inspect' } | { operation: 'pause' | 'resume'; saved?: HostMoveWakeState; save(state: HostMoveWakeState | undefined): boolean };
 interface Native {
   name?: string; uid?: string; createTime?: string; etag?: string; state?: string; serviceAccount?: string; sourceContents?: string; labels?: Record<string, string>;
   httpTarget?: { uri?: string; httpMethod?: string; oauthToken?: { serviceAccountEmail?: string } };
@@ -21,7 +20,7 @@ interface Native {
 
 /** The saved initial schedule and scale precede all writes. A retry resumes only the same pool and workflow.
  * A waker is quiet when its scheduler is paused, queued and active workflows are gone, and scaling to zero has reconciled. */
-export async function reconcileHostMoveWakers(input: Inputs): Promise<{ success: boolean; message: string }> {
+export async function reconcileHostMoveWakers(input: Inputs & Operation): Promise<{ success: boolean; message: string }> {
   const limited = (message: string) => ({ success: false, message });
   if (!input.workers.length) return { success: true, message: 'No waker changes are pending.' };
   const headers = { Authorization: 'Bearer ' + input.token, 'Content-Type': 'application/json' };
@@ -50,17 +49,18 @@ export async function reconcileHostMoveWakers(input: Inputs): Promise<{ success:
       const expected = wakerWorkflow(input, { resourceName: worker.pool, pendingWorkQuery: worker.query }, engineKey(worker.name), input.database);
       const email = workflow.serviceAccount?.split('/').at(-1);
       const instances = pool.scaling?.manualInstanceCount ?? 0;
-      if (pool.name !== poolPath || !owned(pool) || !pool.uid || !pool.etag || !Number.isInteger(instances) || ![0,1].includes(instances)
-        || workflow.name !== workflowPath || !owned(workflow) || !workflow.createTime || email !== input.runtime || workflow.state !== 'ACTIVE'
-        || !isDeepStrictEqual(JSON.parse(workflow.sourceContents ?? 'null'), JSON.parse(expected))
-        || scheduler.name !== schedulePath || !['PAUSED','ENABLED'].includes(scheduler.state ?? '') || scheduler.httpTarget?.httpMethod !== 'POST'
-        || scheduler.httpTarget.uri !== execUrl || scheduler.httpTarget.oauthToken?.serviceAccountEmail !== input.runtime) {
-        return limited('The bound worker, workflow, scheduler or database query differs from the reviewed environment.');
-      }
+      if (!pool.uid || !pool.etag || worker.environmentLabel && worker.environmentLabel !== input.environmentId.toLowerCase()
+        || !retainedGoogleWorkloadOwner(worker, pool, poolPath, worker.name)) return limited('The Google worker pool identity or ownership differs from the reviewed pool.');
+      if (!Number.isInteger(instances) || ![0,1].includes(instances)) return limited('The Google worker pool scale differs from the expected on-demand range.');
+      if (workflow.name !== workflowPath || !owned(workflow) || !workflow.createTime || workflow.state !== 'ACTIVE') return limited('The Google worker workflow identity, ownership or active state differs from the reviewed workflow.');
+      if (email !== input.runtime) return limited('The worker workflow runs under a different identity from the reviewed runtime account.');
+      if (!isDeepStrictEqual(JSON.parse(workflow.sourceContents ?? 'null'), JSON.parse(expected))) return limited('The deployed worker workflow differs from the reviewed database query, target or scaling steps.');
+      if (scheduler.name !== schedulePath || !['PAUSED','ENABLED'].includes(scheduler.state ?? '')) return limited('The worker scheduler identity or state differs from the reviewed schedule.');
+      if (scheduler.httpTarget?.httpMethod !== 'POST' || scheduler.httpTarget.uri !== execUrl || scheduler.httpTarget.oauthToken?.serviceAccountEmail !== input.runtime) return limited('The worker scheduler target or calling account differs from the reviewed workflow.');
       const initial = { pool: worker.pool, uid: pool.uid, workflowCreated: workflow.createTime, instances, enabled: scheduler.state === 'ENABLED' };
       workers.push({ initial, pool, scheduler, poolUrl, execUrl, scheduleUrl });
     }
-    if (input.operation === 'resume' && !input.saved) {
+    if (input.operation === 'inspect' || input.operation === 'resume' && !input.saved) {
       return { success: true, message: 'Verified the current worker schedules and database queries.' };
     }
     const original = input.saved?.workers ?? workers.map(w => w.initial);

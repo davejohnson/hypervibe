@@ -6,9 +6,11 @@ it('retains the original schedule through a queued execution and a lost pause re
   const projectId = 'stage-project', region = 'us-central1', runtime = 'worker@stage-project.iam.gserviceaccount.com';
   const root = `projects/${projectId}/locations/${region}`, workflow = root + '/workflows/pool-waker', pool = root + '/workerPools/pool', scheduler = root + '/jobs/pool-waker';
   const labels = { 'managed-by': 'hypervibe', 'hv-environment': 'stage' };
-  const input = { projectId, region, runtime, environmentId: 'stage', token: 'fixture', workers: [{ name: 'worker', pool: 'pool', query: 'select count(*) from jobs' }],
+  const input = { projectId, region, runtime, environmentId: 'stage', token: 'fixture', workers: [{ name: 'worker', pool: 'pool', resourceUid: 'uid', environmentLabel: 'stage', query: 'select count(*) from jobs' }],
     database: { projectId, instanceName: 'source', databaseName: 'app' } };
   let saved: HostMoveWakeState | undefined, paused = false, inFlight = true, scale = 1, lost = true, drift = false;
+  let poolUid = 'uid';
+  let poolLabels: Record<string, string> = { 'managed-by': 'hypervibe', 'hv-service': 'worker' };
   const writes: string[] = [];
   const mock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
     const link = new URL(String(url)), method = init?.method ?? 'GET';
@@ -19,13 +21,24 @@ it('retains the original schedule through a queued execution and a lost pause re
     if (link.hostname === 'cloudscheduler.googleapis.com') return Response.json({ name: scheduler, state: paused ? 'PAUSED' : 'ENABLED',
       httpTarget: { httpMethod: 'POST', uri: 'https://workflowexecutions.googleapis.com/v1/' + workflow + '/executions', oauthToken: { serviceAccountEmail: runtime } } });
     if (link.hostname === 'run.googleapis.com') return Response.json({ name: pool, generation: '3', observedGeneration: '3', terminalCondition: { state: 'CONDITION_SUCCEEDED' },
-      uid: 'uid', etag: 'etag', labels, scaling: { manualInstanceCount: scale } });
+      uid: poolUid, etag: 'etag', labels: poolLabels, scaling: { manualInstanceCount: scale } });
     if (link.hostname === 'workflows.googleapis.com') return Response.json({ name: workflow, labels, state: 'ACTIVE', serviceAccount: runtime, createTime: '2026-01-01',
-      sourceContents: drift ? '{}' : wakerWorkflow(input, { resourceName: 'pool', pendingWorkQuery: input.workers[0]!.query }, 'worker', input.database) });
+      sourceContents: drift ? '{}' : wakerWorkflow(input, { resourceName: 'pool', pendingWorkQuery: input.workers[0]!.query }, 'worker', input.database).replaceAll('$${', '${') });
     return Response.json(inFlight && link.searchParams.get('filter') === 'state="QUEUED"' ? { executions: [{}] } : {});
   });
   const run = (operation: 'pause' | 'resume') => reconcileHostMoveWakers({ ...input, operation, saved, save: s => { saved = s; return true; } });
   try {
+    expect((await reconcileHostMoveWakers({ ...input, operation: 'inspect' })).success).toBe(true);
+    poolUid = 'replacement';
+    expect((await reconcileHostMoveWakers({ ...input, operation: 'inspect' })).success).toBe(false);
+    poolUid = 'uid';
+    poolLabels = { ...poolLabels, 'hv-environment': 'other' };
+    expect((await reconcileHostMoveWakers({ ...input, operation: 'inspect' })).success).toBe(false);
+    delete poolLabels['hv-environment'];
+    drift = true;
+    expect(await reconcileHostMoveWakers({ ...input, operation: 'inspect' })).toMatchObject({ success: false, message: expect.stringContaining('deployed worker workflow') });
+    expect([writes, saved]).toEqual([[], undefined]);
+    drift = false;
     expect((await run('pause')).success).toBe(false);
     expect([scale, paused, saved?.phase]).toEqual([1,true,'pausing']);
     expect((await run('pause')).success).toBe(false);

@@ -767,6 +767,18 @@ async function ensureStorageS3Key(token: string, action: PlanAction): Promise<Ac
 
 // ---------------------------------------------------------------- Database login lifecycle
 
+function hostedWorkerTargets(context: EngineContext, env: EnvironmentSpec) {
+  const bindings = context.environment.platformBindings.services as Record<string, {
+    workerPoolName?: string; resourceUid?: string; environmentLabel?: string; releaseIdentityUnknown?: boolean;
+  }> | undefined;
+  const workers = workerWakeNames(env).map(name => {
+    const binding = bindings?.[name];
+    return { name, pool: binding?.workerPoolName ?? '', query: env.services[name]!.onDemand!.pendingWorkQuery,
+      resourceUid: binding?.resourceUid, environmentLabel: binding?.environmentLabel, releaseIdentityUnknown: binding?.releaseIdentityUnknown };
+  });
+  return { workers, projectId: context.gcpProjectId, region: context.region, environmentId: context.environment.id, runtime: context.runtimeServiceAccountEmail };
+}
+
 function workerWakeNames(environment: EnvironmentSpec): string[] {
   return Object.entries(environment.services)
     .filter(([, service]) => service.workloadKind === 'worker' && service.onDemand).map(([name]) => name);
@@ -1382,6 +1394,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // A database that is leaving that server: the environment's own instance is planned below like any other, and `move`
   // says where the workloads stay meanwhile and which steps of its own come before or after.
   const move = outcome?.move;
+  const wakeSource = host?.receipt.moveSource;
+  if (move?.stage === 'switch' && wakeSource?.worker) {
+    const checked = await reconcileHostMoveWakers({ ...hostedWorkerTargets(context, environmentSpec!), operation: 'inspect',
+      database: { projectId: wakeSource.project, instanceName: wakeSource.instance, databaseName: 'app' }, token: await context.adapter.engineAccessToken() });
+    if (!checked.success) return { blocked: [checked.message] };
+  }
   const placed = move ? undefined : outcome;
   const leaving = move !== undefined && move.stage !== 'cleanup';
   if (leaving && (copy || !host?.receipt.moveSource && Object.values(environmentSpec!.services).some((service) => service.onDemand))) {
@@ -2507,13 +2525,11 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         }
         const hostWakers: HostMoveWakers = async (operation, database, recoveringPause) => {
           const env = params.spec.environments[environmentName]!;
-          const workers = workerWakeNames(env).map(name => ({ name, pool: boundWorkloads(context.environment).find(w => w.name === name && w.kind === 'workerPools')?.resource ?? '',
-            query: env.services[name]!.onDemand!.pendingWorkQuery }));
-          if (!host?.receipt.onDemand || !workers.length || !host.receipt.moveSource?.worker) return { success: false, message: 'The bound on-demand workers changed after review.' };
+          const targets = hostedWorkerTargets(context, env);
+          if (!host?.receipt.onDemand || !targets.workers.length || !host.receipt.moveSource?.worker) return { success: false, message: 'The bound on-demand workers changed after review.' };
           let expected = bindingNow().engine?.hostMoveWake;
           if (recoveringPause && (!expected || expected.phase === 'resuming')) return { success: false, message: 'The original worker pause could not be confirmed for this copy.' };
-          return reconcileHostMoveWakers({ operation, database, workers, projectId: context.gcpProjectId, region: context.region,
-            environmentId: context.environment.id, runtime: context.runtimeServiceAccountEmail, token, saved: expected, save(next) {
+          return reconcileHostMoveWakers({ ...targets, operation, database, token, saved: expected, save(next) {
               const current = ctx.repos.environments.findById(context.environment.id);
               const binding = current?.platformBindings.engine as EngineBinding | undefined;
               if (!current || !binding || !isDeepStrictEqual(binding.hostMoveWake, expected) || !isDeepStrictEqual(binding.databaseHost, host.receipt)) return false;
