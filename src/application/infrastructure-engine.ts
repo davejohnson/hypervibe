@@ -1307,7 +1307,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (recovered) {
       const action: PlanAction = { id: recordRetiredSourceAction, type: 'update', verified: true,
         resource: { kind: 'environment', provider: 'gcp', name: environmentName },
-        reason: 'Record that the approved dedicated database removal finished. Google and the engine report the old instance absent, and the original tenant still serves the workloads.',
+        reason: 'Record that the approved dedicated database removal finished. Google and the engine report the old instance absent, and the workloads use the verified copy on the shared server.',
         metadata: { operation: recordRetiredSourceOperation } };
       return withProductionCheckout(ctx, 'hv_plan', { project: project.id, env: environmentName }, () =>
         recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
