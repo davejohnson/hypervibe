@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -49,7 +50,7 @@ describe('guided connection through the engine registry', () => {
     const { commands, project } = fixture();
     const accountId = '123456789012', subscriptionId = '22222222-2222-4222-8222-222222222222';
     const tenantId = '11111111-1111-4111-8111-111111111111';
-    const change = { id: 'permissions', change: 'Deploy the app', state: 'update' as const };
+    const change: awsSetup.AwsSetupChange = { id: 'permissions', change: 'Deploy the app', state: 'update' };
     const awsPlan = { accountId, region: 'us-east-1', signedInAs: 'operator', deployRole: 'deploy', githubOwners: [],
       retiringRoles: [], changes: [change], ready: false };
     const azurePlan = { tenantId, subscriptionId, subscriptionName: 'Example', location: 'westus2', signedInAs: 'operator',
@@ -68,8 +69,61 @@ describe('guided connection through the engine registry', () => {
     const run = (input: Record<string, unknown> = {}) => commands.execute('hv_connections', { action: 'connect', provider, project: project.name, ...input });
     const target = provider === 'aws' ? { awsAccountId: accountId } : { azureSubscriptionId: subscriptionId, azureApproved: true };
     const apply = provider === 'aws' ? awsApply : azureApply;
-    return { run, change, target, apply, awsSignIn, azureSignIn, accountId, subscriptionId, tenantId };
+    return { run, change, target, apply, awsSignIn, azureSignIn, awsPlan, azurePlan, accountId, subscriptionId, tenantId };
   }
+
+  describe.each(['aws', 'azure'] as const)('%s access review history', provider => {
+    it.each(['browser', 'chat'] as const)('keeps echoed sign-in credentials out of the %s review', async flow => {
+      const f = accessFixture(provider);
+      const secrets = Array.from({ length: provider === 'aws' ? 3 : 2 }, () => randomUUID());
+      const session = provider === 'aws'
+        ? { accountId: f.accountId, accessKeyId: secrets[0], secretAccessKey: secrets[1], sessionToken: secrets[2] }
+        : { tenantId: f.tenantId, accessToken: secrets[0], refreshToken: secrets[1] };
+      // Model a provider echo in ordinary role descriptions or the subscription's display name.
+      if (provider === 'aws') f.change.change = 'Remove old roles ' + secrets.join(', ');
+      else {
+        f.azurePlan.subscriptionName = 'Example ' + secrets[0];
+        vi.mocked(azureSetup.listAzureSubscriptions).mockResolvedValue({ subscriptions: [{
+          subscriptionId: f.subscriptionId, tenantId: f.tenantId, displayName: f.azurePlan.subscriptionName,
+        }], unreachable: [] });
+        f.change.change = 'Update the role ' + secrets[1];
+      }
+      let shown: BrowserSignInReview | undefined;
+      const signIn = async (params: { review?: (session: never) => Promise<BrowserSignInReview | undefined> }) => {
+        if (flow === 'chat') return { status: 'signed_in' as const, session: session as never };
+        shown = await params.review!(session as never);
+        return { status: 'waiting' as const, url: 'http://127.0.0.1', message: 'Review in browser' };
+      };
+      if (provider === 'aws') f.awsSignIn.mockImplementation(signIn);
+      else f.azureSignIn.mockImplementation(signIn);
+      const preview = await f.run();
+      const catalog = new LocalReviewCatalog(directory);
+      const [saved] = catalog.list();
+      expect(saved?.status).toBe('Preview');
+      const contents = [
+        readFileSync(path.join(directory, 'local-reviews.sqlite')).toString('latin1'),
+        reviewDetail(catalog.get(saved!.id)!, '/reviews/', '/reviews/r/' + saved!.id, []),
+        JSON.stringify(shown ?? preview.data),
+      ];
+      expect(contents.map(content => secrets.some(secret => content.includes(secret)))).toEqual([false, false, false]);
+      expect(f.apply).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes existing permissions from requested changes in the saved chat review', async () => {
+      const f = accessFixture(provider);
+      const plan = provider === 'aws' ? f.awsPlan : f.azurePlan;
+      plan.changes.push({ id: 'existing', change: 'Read deployment logs', state: 'ok' });
+      const preview = await f.run();
+      expect(preview.data).toMatchObject({ status: 'needs_approval', changes: [{ state: 'update' }, { state: 'ok' }] });
+      const catalog = new LocalReviewCatalog(directory);
+      const [saved] = catalog.list();
+      await f.run({ ...f.target, setupPreviewId: (preview.data as { setupPreviewId: string }).setupPreviewId });
+      const completed = catalog.get(saved!.id);
+      expect(completed?.status).toBe('Setup completed');
+      expect(completed?.details).toContain('Deploy the app');
+      expect(completed?.details).toContain('Read deployment logs (already in place)');
+    });
+  });
 
   it.each(['aws', 'azure'] as const)('requires fresh chat approval when %s permissions change within the same target', async provider => {
     const { run, change, target, apply } = accessFixture(provider);

@@ -90,22 +90,30 @@ function journal(dataDir: string, write: boolean): Database.Database | undefined
 }
 
 /** Only the text shown in the access review belongs in history. Sessions and native setup plans can contain credentials. */
-export interface AccessReviewDisplay { target: string; region: string; permissions: string[] }
+interface AccessReviewDisplay {
+  project: string;
+  target: string;
+  region: string;
+  note?: string;
+  changes: Array<{ change: string; state: 'create' | 'update' | 'ok' }>;
+}
 type AccessProvider = 'aws' | 'azure';
 
 // The public history link must not reveal the ID used to confirm a still-pending chat preview.
 function accessHistoryId(id: string) { return 'access-' + setupDataDigest(['access-history', id]); }
 
-function saveAccessPreview(db: Database.Database, id: string, project: Project, provider: AccessProvider, display: AccessReviewDisplay) {
+function saveAccessPreview(db: Database.Database, id: string, provider: AccessProvider, display: AccessReviewDisplay) {
+  const permissions = display.changes.map(({ change, state }) => state === 'ok' ? change + ' (already in place)' : change);
+  if (display.note) permissions.unshift(display.note);
   db.prepare(`INSERT OR IGNORE INTO access_reviews (id,provider,project,target,region,permissions,createdAt,stage)
-    VALUES (?,?,?,?,?,?,?,'preview')`).run(accessHistoryId(id), provider, project.name, display.target, display.region, JSON.stringify(display.permissions), new Date().toISOString());
+    VALUES (?,?,?,?,?,?,?,'preview')`).run(accessHistoryId(id), provider, display.project, display.target, display.region, JSON.stringify(permissions), new Date().toISOString());
 }
 
-export function browserAccessPreview(project: Project, provider: AccessProvider, display: AccessReviewDisplay): string {
+export function browserAccessPreview(provider: AccessProvider, display: AccessReviewDisplay): string {
   const db = journal(getDataDir(), true)!;
   try {
     const id = randomUUID();
-    saveAccessPreview(db, id, project, provider, display);
+    saveAccessPreview(db, id, provider, display);
     return id;
   } finally { db.close(); }
 }
@@ -171,14 +179,14 @@ export function reviewChatSetup(project: Project, provider: AccessProvider, plan
         .get(project.id, provider) as { previewId: string; digest: string } | undefined;
       if (saved?.digest === digest) {
         // A preview from before history was added can still be confirmed under its original authorization.
-        saveAccessPreview(db, saved.previewId, project, provider, display);
+        saveAccessPreview(db, saved.previewId, provider, display);
         if (submittedId !== saved.previewId) return { approved: false as const, setupPreviewId: saved.previewId };
         db.prepare('DELETE FROM chat_setup_previews WHERE projectId=? AND provider=?').run(project.id, provider);
         db.prepare("UPDATE access_reviews SET stage='approved' WHERE id=? AND stage='preview'").run(accessHistoryId(saved.previewId));
         return { approved: true, setupPreviewId: saved.previewId };
       }
       const setupPreviewId = randomUUID();
-      saveAccessPreview(db, setupPreviewId, project, provider, display);
+      saveAccessPreview(db, setupPreviewId, provider, display);
       db.prepare('INSERT OR REPLACE INTO chat_setup_previews(projectId, provider, previewId, digest) VALUES (?, ?, ?, ?)')
         .run(project.id, provider, setupPreviewId, digest);
       return { approved: false as const, setupPreviewId };

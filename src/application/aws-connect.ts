@@ -12,6 +12,7 @@ import { browserAccessPreview, reviewChatSetup, runReviewedAccess } from '../ada
 import { escapeHtml } from './local-paste-page.js';
 import { ACCOUNT_DEPLOY_ROLE, applyAwsSetup, awsAccessCurrent, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
+import { redactExactValues } from '../utils/redact-exact-values.js';
 
 /** Closest AWS region to the app's other environments; us-east-1 otherwise (newest services launch there first). */
 export function chooseAwsRegion(spec?: ProjectSpec): string {
@@ -31,9 +32,12 @@ export type AwsConnectResult =
   | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
-function accessDisplay(plan: AwsSetupPlan, visible: AwsSetupChange[]) {
-  return { target: 'AWS account ' + plan.accountId, region: plan.region,
-    permissions: [awsCertificateAccessReview(plan.customDomains), ...visible.map(change => change.change)] };
+function accessDisplay(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, visible: AwsSetupChange[]) {
+  const display = redactExactValues({
+    project: project.name, accountId: plan.accountId, region: plan.region, signedInAs: plan.signedInAs,
+    note: awsCertificateAccessReview(plan.customDomains), changes: visible.map(({ id, change, state }) => ({ id, change, state })),
+  }, [session.accessKeyId, session.secretAccessKey, session.sessionToken].filter(Boolean));
+  return { ...display, target: 'AWS account ' + display.accountId };
 }
 
 /**
@@ -71,13 +75,14 @@ export async function connectAws(params: {
       const plan = await planFor(session);
       const pending = plan.changes.filter((change) => change.state !== 'ok');
       const visible = pending.length ? pending : plan.changes;
-      const reviewId = browserAccessPreview(params.project, 'aws', accessDisplay(plan, visible));
+      const display = accessDisplay(params.project, session, plan, visible);
+      const reviewId = browserAccessPreview('aws', display);
       return {
         // The person knows their app, not AWS region codes: the app leads, the region is a small aside.
-        titleHtml: `Set up Hypervibe for ${escapeHtml(params.project.name)}`,
-        leadHtml: `Hypervibe creates its own limited access in AWS account ${escapeHtml(plan.accountId)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(awsCertificateAccessReview(plan.customDomains))} `
-          + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(region)}</span>`,
-        items: visible.map((change) => escapeHtml(change.change)),
+        titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
+        leadHtml: `Hypervibe creates its own limited access in ${escapeHtml(display.target)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(display.note)} `
+          + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
+        items: display.changes.map((change) => escapeHtml(change.change)),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
           finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan, repo));
@@ -89,12 +94,13 @@ export async function connectAws(params: {
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
   const plan = await planFor(signedIn.session);
-  const approval = reviewChatSetup(params.project, 'aws', plan, accessDisplay(plan, plan.changes), params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
+  const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
+  const approval = reviewChatSetup(params.project, 'aws', plan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan, repo));
   return {
-    status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: plan.accountId, region, signedInAs: plan.signedInAs,
-    changes: plan.changes.map(({ id, change, state }) => ({ id, change, state })),
-    message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to AWS account ${plan.accountId}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${awsCertificateAccessReview(plan.customDomains)}`,
+    status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: display.accountId, region: display.region, signedInAs: display.signedInAs,
+    changes: display.changes,
+    message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to ${display.target}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${display.note}`,
   };
 }
 
