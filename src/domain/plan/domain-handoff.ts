@@ -18,12 +18,13 @@ export const handoffReviewSchema = z.object({
 }).strict();
 export type HandoffReview = z.infer<typeof handoffReviewSchema>;
 /** `release` stops forwarding a moved hostname: it removes the Worker and route, then forgets the hostname. */
-export const handoffSteps = ['detach', 'claim', 'verify', 'cancel', 'release'] as const;
+export const handoffSteps = ['detach', 'claim', 'verify', 'cancel', 'release', 'withdraw', 'verify-direct', 'forget-direct', 'resume-worker'] as const;
 export type HandoffStep = typeof handoffSteps[number];
 
-export type HandoffDnsStage = { stage: 'route' | 'cleanup' } | { stage: 'restore'; sourceHost: string };
+export type HandoffDnsStage = { stage: 'route' | 'cleanup' } | { stage: 'restore'; sourceHost: string } | { stage: 'direct' | 'restore-worker'; googleHost: string };
 
 export function handoffDnsTarget(review: HandoffReview, dns: HandoffDnsStage): string {
+  if (dns.stage === 'direct') return dnsHostnameSchema.parse(dns.googleHost);
   return dns.stage === 'restore' ? dnsHostnameSchema.parse(dns.sourceHost)
     : new URL(normalizedTrafficOrigin(review.hostname, review.edge.origin)).hostname;
 }
@@ -44,7 +45,7 @@ export function ownedEdgeEndpoint(environment: Environment | null) {
 export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dns: HandoffDnsStage): boolean {
   const { stage } = dns;
   const rows = (shown as { resource_changes?: unknown } | null)?.resource_changes;
-  if (!Array.isArray(rows)) return false;
+  if (!Array.isArray(rows) || (stage === 'direct' || stage === 'restore-worker') && rows.length !== 1) return false;
   const allowed = new Map([[review.recordAddress, { id: review.recordId, name: review.hostname, type: 'CNAME' }],
     ...review.verification.map(record => [record.address, { id: record.id, name: record.name, type: 'TXT' }] as const)]);
   const targetHost = handoffDnsTarget(review, dns);
@@ -66,6 +67,19 @@ export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dn
       continue;
     }
     const after = change.after;
+    if (stage === 'direct' || stage === 'restore-worker') {
+      const proxied = stage === 'restore-worker';
+      // Only the current CNAME's public destination and proxy flag change. Keep the original TTL (1 = automatic).
+      if (!after || !['update', 'no-op'].includes(action) || before.ttl !== 1 || after.ttl !== 1
+        || before.proxied !== (action === 'update' ? !proxied : proxied) || after.proxied !== proxied || after.content !== targetHost
+        || before.content !== (action === 'update' ? (proxied ? dns.googleHost : new URL(review.edge.origin).hostname) : targetHost)
+        || change.after_unknown === true || ['content','proxied','ttl'].some(key => change.after_unknown?.[key])) return false;
+      for (const field of ['zone_id','name','type','private_routing','comment','tags','settings','priority','data']) {
+        if (change.after_unknown?.[field] || !isDeepStrictEqual(before[field], after[field])) return false;
+      }
+      if (after.id && after.id !== before.id) return false;
+      continue;
+    }
     if (!(action === 'no-op' || stage !== 'cleanup' && action === 'update') || !after || before.proxied !== true || before.ttl !== 1
       || typeof before.content !== 'string' || typeof after.content !== 'string'
       || after.content.toLowerCase().replace(/\.$/, '') !== targetHost || action === 'no-op' && !isDeepStrictEqual(before, after)
@@ -74,5 +88,5 @@ export function exactHandoffDnsChanges(shown: unknown, review: HandoffReview, dn
       if (change.after_unknown?.[field] === true || !isDeepStrictEqual(before[field], after[field])) return false;
     }
   }
-  return seen.has(review.recordAddress) && (stage === 'cleanup' || review.verification.every(record => seen.has(record.address)));
+  return seen.has(review.recordAddress) && (stage === 'direct' || stage === 'restore-worker' || stage === 'cleanup' || review.verification.every(record => seen.has(record.address)));
 }

@@ -329,6 +329,11 @@ traffic: do not delete it in Cloudflare.
 
 ### Stop forwarding a moved hostname
 
+To keep this hostname and serve it directly from Google, replace the target
+`edgeDomain` with a native domain on the same service and DNS-only zone.
+See [Move the forwarded hostname to native Google HTTPS](../skills/hypervibe/references/deployment-and-recovery.md#move-the-forwarded-hostname-to-native-google-https)
+for certificate eligibility, the reviewed DNS change and rollback.
+
 To give the hostname up, for example before tearing the target down or
 pointing the address somewhere else, remove `edgeDomain` from the target
 environment with `hv_spec`. Then run `hv_plan env="next" scope="domain-handoff"`

@@ -11,6 +11,9 @@ import type { DnsRecordIntent } from '../../domain/ports/dns.port.js';
 import * as origin from '../../domain/services/domain-target.service.js';
 import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
 import * as dns from '../dns-engine.js';
+import * as googleOrigin from '../google-direct-origin.js';
+import * as googleMapping from '../infrastructure-engine-domain.js';
+import * as googleOwnership from '../gcp-domain-ownership.js';
 import { planDomainHandoff } from '../domain-handoff.js';
 import { executePlanApply } from '../apply-plan.js';
 import { domainHandoffBlocker } from '../../domain/services/domain-handoff-guard.js';
@@ -74,7 +77,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     } });
     const targetEnv = ctx.repos.environments.create({ projectId: app.id, name: 'next', platformBindings: { provider: 'cloudrun' } });
     const mutable = { running: false, present: true, marker: true, endpoint: 200, routeTo: original, proof: true, unknown: false, scopedReadUnknown: false, replacedAttachment: false, lostAck: false, refuseRoute: false, requiredCname: original, targetChanged: false, targetUnreadable: false, latestReady: true,
-      cloudflareMissing: false, edge: 'present' as 'present' | 'changed' | 'unreadable' | 'gone', script: true, failAfterRouteRemoval: false, cname: true };
+      cloudflareMissing: false, proxied: true, modifiedAt: new Date(0).toISOString(), edge: 'present' as 'present' | 'changed' | 'unreadable' | 'gone', script: true, failAfterRouteRemoval: false, cname: true };
     const railwayInstance = { activeDeployments: [] as { id: string }[] | undefined };
     const railway = new RailwayAdapter();
     Object.assign(railway, { client: { request: async (query: string, variables: unknown) => {
@@ -104,6 +107,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { success: true, message: 'removed' };
     });
     vi.spyOn(cloudflare, 'getCloudflareAdapter').mockImplementation(() => (mutable.cloudflareMissing ? { error: 'No Cloudflare connection found.' } : { adapter: {
+      verifyTrafficScript: vi.fn(async () => mutable.script && mutable.edge === 'present'),
+      withdrawTrafficRoute: vi.fn(async () => { mutable.edge = 'gone'; writes.push('withdraw-route'); return { success: true, message: 'withdrawn' }; }),
       prepareTrafficEdge: vi.fn(async () => { if (mutable.edge !== 'present') throw new Error('The exact retained maintenance route is missing, changed or shadowed.'); }),
       ensureTrafficEdge: vi.fn(), ensureMaintenanceEdge: vi.fn(), removeMaintenanceEdge,
       observeMaintenanceEdge: vi.fn(async () => ({ state: mutable.edge === 'gone' ? 'inactive' : 'unknown', markerVerified: false, hostname })),
@@ -136,11 +141,22 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(env.id).toBe(transferred ? targetEnv.id : sourceEnv.id);
       expect(env.platformBindings[transferred ? 'dnsEngine_edge-domain' : 'dnsEngine']).toMatchObject({ fixture: 'private-state-receipt' });
       return { zone, connectionId: 'dns-connection', traffic: { id: 'zone/record', key: 'traffic', name: hostname, type: 'CNAME' as const,
-        value: mutable.routeTo, address: trafficAddress }, verification: mutable.proof ? [proof] : [], pending: false };
+        value: mutable.routeTo, proxied: mutable.proxied, modifiedAt: mutable.modifiedAt, address: trafficAddress }, verification: mutable.proof ? [proof] : [], pending: false };
     });
     const segment = { engine: 'opentofu' as const, id: 'saved', planDigest: 'plan-digest', configurationDigest: 'config-digest',
       engineVersion: '1.12.2', providerVersions: { cloudflare: '5.19.1' } };
     vi.spyOn(dns, 'prepareDnsEnginePlan').mockImplementation(async input => {
+      if (input.handoff?.stage === 'direct' || input.handoff?.stage === 'restore-worker') {
+        const proxied = input.handoff.stage === 'restore-worker';
+        expect(input.records[0]).toMatchObject({ key: 'traffic', type: 'CNAME', ttl: 1, proxied,
+          values: [proxied ? native : input.handoff.googleHost] });
+        const action: PlanAction = { id: 'dns:' + trafficAddress, type: 'update', verified: true, requiresConfirm: true,
+          resource: { provider: 'dns-cloudflare', kind: 'domain', name: hostname }, reason: 'update one CNAME', metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: [trafficAddress] } } };
+        return { actions: [action], ready: false, descriptor: { version: 1, planId: 'direct-dns-plan', segment, zone, owner: 'edge-domain',
+          state: { provider: 'dns-cloudflare', projectId: app.id, environmentId: sourceEnv.id, partition: 'environment' },
+          domain: hostname, connectionId: 'dns-connection', zoneFingerprint: 'dns-zone', payloadEncrypted: ctx.secretStore.encryptObject({
+            records: [{ ...trafficIntent, values: input.records[0]!.values, proxied }], retired: [] }) } };
+      }
       if (input.remove) {
         expect(input).toMatchObject({ owner: 'edge-domain', domain: hostname, records: [], environment: { id: targetEnv.id } });
         const action: PlanAction = { id: `dns:${trafficAddress}`, type: 'destroy', verified: true, requiresConfirm: true,
@@ -166,7 +182,11 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     });
     vi.spyOn(dns, 'executeDnsEngineSegment').mockImplementation(async ({ segment, descriptor }) => {
       const [address] = segment.addresses;
-      if (descriptor.owner === 'edge-domain') { expect(address).toBe(trafficAddress); writes.push('remove-cname'); mutable.cname = false; }
+      if (descriptor.planId === 'direct-dns-plan') {
+        const payload = ctx.secretStore.decryptObject<{ records: DnsRecordIntent[] }>(descriptor.payloadEncrypted);
+        mutable.routeTo = payload.records[0]!.values[0]!; mutable.proxied = Boolean(payload.records[0]!.proxied); mutable.modifiedAt = new Date().toISOString();
+        writes.push('switch-cname-in-place');
+      } else if (descriptor.owner === 'edge-domain') { expect(address).toBe(trafficAddress); writes.push('remove-cname'); mutable.cname = false; }
       else if (address === trafficAddress) {
         if (mutable.refuseRoute) return { outcomes: { [address]: 'not_started' }, diagnostics: ['DNS apply rejected'] };
         const payload = ctx.secretStore.decryptObject<{ records: DnsRecordIntent[] }>(descriptor.payloadEncrypted);
@@ -551,6 +571,86 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { f, commands, target, donor, review, teardown, removeFromSpec, step };
     }
     const releaseStep = `domain-handoff:release:${hostname}`;
+
+    it('keeps the live DNS and Worker when the owner asks Cloud Run to serve that same hostname directly', async () => {
+      const { f, target, review } = await moved();
+      const next = f.params.spec.environments.next!;
+      delete next.edgeDomain;
+      next.domain = hostname;
+      next.domainService = 'web';
+      next.dns = { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'off' } };
+      // The old source has already released this address. Its own spec can be retired.
+      delete f.params.spec.environments.production;
+      f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
+      const result = await review();
+      expect(result).toMatchObject({ ok: false });
+      expect(JSON.stringify(result)).not.toContain('step 1 of 2');
+      expect(f.writes).toEqual([]);
+      expect(target().platformBindings.edgeDomain).toBeDefined();
+      expect(domainHandoffBlocker(f.params.spec, 'next', target())).toBeUndefined();
+      expect(domainHandoffBlocker(f.params.spec, 'next', target(), true)).toMatch(/hostname|forward/i);
+    });
+
+    it.each([false, true])('switches an issued mapping after checking TLS again, preserving the old route for one TTL (rollback %s)', async rollback => {
+      const { f, target } = await moved();
+      const env = f.params.spec.environments.next!;
+      const original = structuredClone(f.params.spec);
+      delete env.edgeDomain;
+      delete f.params.spec.environments.production;
+      env.domain = hostname;
+      env.dns = { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'off' } };
+      f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
+      vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({ environment: target(), adapter: {}, gcpProjectId: 'demo-project', region: 'us-central1' } as engine.EngineContext);
+      const mapping = { state: 'present' as const, domain: hostname, uid: 'mapping-1', namespace: 'demo-project', serviceName: 'web-next', ready: false, certificate: 'pending',
+        sourceFingerprint: 'mapped-native-identity', dnsRecords: [{ name: hostname, key: 'gcp_domain_a', type: 'A' as const, values: ['216.239.32.21'], ttl: 300, proxied: false }] };
+      vi.spyOn(googleMapping, 'observeDomainMapping').mockResolvedValue(mapping);
+      vi.spyOn(googleOwnership, 'verifyGcpDomainEngineOwnership').mockResolvedValue({ ready: true });
+      vi.spyOn(googleOrigin, 'directAddresses').mockResolvedValue(['216.239.32.21']);
+      const probe = vi.spyOn(googleOrigin, 'verifyDirectHttps').mockResolvedValue(true);
+      vi.spyOn(googleMapping, 'domainHttpsReady').mockResolvedValue(true);
+      await expect(f.plan()).rejects.toThrow(/certificate/);
+      expect(f.writes).toEqual([]);
+      mapping.ready = true;
+      const plan = await f.plan();
+      expect(plan.confirmActions).toEqual(['dns:' + f.trafficAddress]);
+      probe.mockResolvedValue(false);
+      expect(await f.apply(plan)).toMatchObject({ result: { success: false } });
+      expect(f.writes).toEqual([]);
+      probe.mockResolvedValue(true);
+      expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
+      expect(f.writes).toEqual(['switch-cname-in-place']);
+      await expect(f.plan()).rejects.toThrow(/five-minute/);
+      expect(f.mutable.script).toBe(true);
+      expect(f.mutable.cname).toBe(true);
+      f.mutable.modifiedAt = new Date(Date.now() - 310_000).toISOString();
+      if (rollback) {
+        f.params.spec = original;
+        f.params.specRevision = new SpecStore().replace(f.params.project, original).revision;
+        f.mutable.script = false;
+        await expect(f.plan()).rejects.toThrow(/script/);
+        f.mutable.script = true;
+        expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
+        expect(f.mutable.proxied).toBe(true);
+        expect(f.mutable.routeTo).toBe(f.native);
+        await expect(f.plan()).rejects.toThrow(/five minutes/);
+        f.mutable.modifiedAt = new Date(Date.now() - 310_000).toISOString();
+        expect(await f.apply(await f.plan())).toMatchObject({ result: { success: true } });
+        expect(target().platformBindings.directDomainSwitch).toBeUndefined();
+        expect(target().platformBindings.edgeDomain).toBeDefined();
+        expect(f.writes).not.toContain('withdraw-route');
+        return;
+      }
+      const withdraw = await f.plan();
+      expect(withdraw.confirmActions).toEqual(['domain-handoff:withdraw:' + hostname]);
+      expect(await f.apply(withdraw)).toMatchObject({ result: { success: true } });
+      expect(f.writes).toEqual(['switch-cname-in-place', 'withdraw-route']);
+      expect(target().platformBindings.directDomain).toBeDefined();
+      expect(target().platformBindings.edgeDomain).toBeUndefined();
+      const complete = await f.plan();
+      expect(complete.confirmActions).toEqual([]);
+      expect(complete.actions[0]?.reason).toContain('directly');
+      expect(await f.apply(complete)).toMatchObject({ result: { success: true } });
+    });
 
     it('refuses to tear down an environment that still forwards a moved hostname and names the way out', async () => {
       const { f, target, teardown } = await moved();

@@ -6,6 +6,7 @@ import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostD
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
+import { googleDirectTarget } from './google-direct-origin.js';
 import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval, withDomainReadiness } from './cloud-domain.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
@@ -57,7 +58,7 @@ import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
-import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
@@ -403,7 +404,7 @@ export async function resolveEngineContext(
   };
 }
 
-function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
+export function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
   const binding = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services?.[serviceName];
   const bound = binding?.serviceId ?? binding?.jobName ?? binding?.workerPoolName;
   return bound ?? resourceName(serviceName, { maxLength: 49, scope: [context.gcpProjectId, environmentName] });
@@ -1482,6 +1483,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const serviceName = serviceResourceName(context, environmentName, service);
     const owner = ownerFor(domain);
     domainClaims[domain] = { zone: dnsZoneIdentity(dns), connectionScope: dns.connectionScope, owner };
+    const replacing = forwardedDirectRoute(environmentSpec, context.environment);
+    if (replacing && 'blocked' in replacing) return { blocked: [replacing.blocked!] };
+    if (replacing?.review?.hostname === domain && (domain.length > 64 || !['asia-east1','asia-northeast1','asia-southeast1','europe-north1','europe-west1',
+      'europe-west4','us-central1','us-east1','us-east4','us-west1'].includes(context.region))) return { blocked: ['This hostname or region is outside the Cloud Run domain-mapping limits. The forwarding Worker stays in service.'] };
     const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name);
     if (actions.blocked) return { blocked: [actions.blocked] };
     domainPlans.set(domain, actions);
@@ -1500,6 +1505,15 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       }
       proofOwners.set(actions.verificationDomain, domain);
     }
+    if (replacing && 'review' in replacing && replacing.review?.hostname === domain && actions.ownershipPresent && actions.mappingPresent) {
+      // The normal DNS planner may create an unclaimed A/AAAA RRset while an adopted CNAME still serves the apex.
+      // A replacement must instead verify direct TLS and switch the exact transferred DNS record in its own plan.
+      const direct = actions.mapping && googleDirectTarget(actions.mapping, replacing.review.zone.zoneName);
+      if (!direct) return { blocked: ['Google has not supplied a supported direct route for this hostname. Keep its forwarding Worker.'] };
+      actions.dnsRecords = direct.records;
+      actions.after = [];
+      actions.serving = Boolean(context.environment.platformBindings.directDomain) && actions.serving;
+    }
     if (!actions.ownershipPresent || actions.mappingPresent) {
       const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: routeEnvironment(environmentSpec!, domain),
         owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'] });
@@ -1507,7 +1521,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
         specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
           gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
-          sourceFingerprint: actions.sourceFingerprint, remove: false } }), customDomains, primary);
+          sourceFingerprint: actions.sourceFingerprint,
+          ...(replacing && 'review' in replacing && replacing.review?.hostname === domain && { forwarded: replacing.review.recordId }), remove: false } }), customDomains, primary);
       if (actions.serving) readiness.status = 'serving';
     }
   }
@@ -1995,6 +2010,10 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
     ...(route?.service && { serviceName: serviceResourceName(context, source.environmentName, route.service) }) };
   if (!source.remove && (!route?.service || source.serviceName !== domainContext.serviceName)) return fail('The custom-domain service changed after review.');
+  const replacement = forwardedDirectRoute(environmentSpec, context.environment);
+  const forwarded = replacement && 'review' in replacement && replacement.review?.hostname === source.domain ? replacement.review.recordId : undefined;
+  if (replacement && 'blocked' in replacement) return fail(replacement.blocked!);
+  if (!source.remove && source.forwarded !== forwarded) return fail('The serving DNS ownership changed after review. Run hv_plan again.');
   const observed = await observeDomainMapping(domainContext, source.domain);
   if (observed.state === 'unknown') return fail(observed.reason);
   const fingerprint = observed.state === 'present' ? observed.sourceFingerprint : 'absent';

@@ -135,7 +135,7 @@ export class HttpDnsObserver implements DnsObserver {
               if (!Number.isInteger(caa.flags) || Number(caa.flags) < 0 || Number(caa.flags) > 255) throw new Error('Invalid CAA flags.');
               return `${caa.flags} ${textValue(caa.tag)} ${JSON.stringify(textValue(caa.value))}`;
             })() : textValue(row.content);
-            records.push({ nativeId: `${zone.zoneId}/${textValue(row.id)}`, name: fqdn, type, values: [value], ttl: ttl(row.ttl), ...(typeof row.proxied === 'boolean' ? { proxied: row.proxied } : {}) });
+            records.push({ nativeId: `${zone.zoneId}/${textValue(row.id)}`, name: fqdn, type, values: [value], ttl: ttl(row.ttl), ...(typeof row.modified_on === 'string' && { modifiedAt: row.modified_on }), ...(typeof row.proxied === 'boolean' ? { proxied: row.proxied } : {}) });
           } else if (zone.provider === 'gcp') {
             if (row.name !== fqdn || row.type !== type || row.routingPolicy !== undefined) throw new Error('Unsupported DNS record identity or routing policy.');
             const values = strings(row.rrdatas);
