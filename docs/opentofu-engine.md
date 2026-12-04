@@ -109,6 +109,17 @@ and Google uses Cloud Storage and Cloud KMS. Storage, retained object versions
 and key operations or retention can incur cloud charges. On GCP the setup also
 reviews a project tag and deny policy to protect the tagged resources.
 
+Google only allows that deny policy on a project inside a Google organization.
+A project with no parent, the usual case for a personal Google account, gets the
+same store and tag without the policy, and every review of it says that the
+app’s own identities may be able to read or change the records. Hypervibe
+decides this from the project’s own record; when the parent cannot be read it
+plans the policy as usual. The committed binding records `denyPolicy:
+"no-organization"`, which an installation older than this change cannot read.
+If the project later joins an organization, the store keeps working unchanged;
+adding the policy then is not built. A setup that stops part way keeps what it
+created: review a new plan, which creates only what is missing.
+
 AWS setup creates an IAM role for each project state store and attaches the
 existing account-wide Hypervibe app deployment policy. An operator uses a
 personal IAM user or IAM Identity Center sign-in with `sts:AssumeRole`

@@ -29,6 +29,8 @@ export interface ProjectStateSetup {
   googleOperator?: import('../domain/spec/project-engine-state.js').GoogleProjectOperator;
   prerequisiteId?: string;
   setupConsequences?: string;
+  /** A lasting limitation of this store that every review of it must show. */
+  notice?: string;
   /** Probe exact names and scope before their first creation. */
   available: (auth: EngineAuthentication, creates: string[]) => Promise<'absent' | 'present' | 'unknown'>;
   /** Admin is used only for setup. Subsequent plans always use the project connection. */
@@ -161,7 +163,7 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
   if (originalMissing(target, sources, inherited)) return { blocked: ['The original engine state for this existing environment is missing here. Run this one-time transfer from the installation that still has its infrastructure state, then commit the generated bindings.'] };
   const descriptor = { configuration: configurationDigest(target.configuration), repository, sources, ...(inherited.length > 0 && { sharedDigest: canonicalJsonSha256(inherited) }), bindingDigest: bindingDigest(target), ...(target.googleOperator && { googleOperatorDigest: canonicalJsonSha256(target.googleOperator) }), label: target.label };
   const base = { scope: 'project-engine-state' as const, projectId: params.project.id, environmentId: target.environment.id,
-    environmentName: params.environmentName, specRevision: params.specRevision, warnings: placement.warnings };
+    environmentName: params.environmentName, specRevision: params.specRevision, warnings: [...placement.warnings, ...(target.notice ? [target.notice] : [])] };
   if (binding) {
     if (!target.accepts(binding.store)) return { blocked: ['The project store does not match the connected cloud account.'] };
     const core = target.partitions[0]!;
@@ -206,7 +208,7 @@ export async function planProjectManagement(ctx: CommandContext, params: EngineP
   const actions = plan.actions.filter(a => a.type !== 'noop').map(a => ({ ...a, requiresConfirm: true, reason:
     target.prerequisite ?? (stateExists ? `Finish the setup for ${target.label}. Preserve existing resources and create only the following missing resources: ${creates.join(', ')}. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}` : `Create ${target.label} for the project's reviewed infrastructure state, with version history, encryption and access for authorized infrastructure operators. Cloud storage and key charges apply. ${target.setupConsequences ?? ''}`) }));
   if (!actions.length) actions.push({ id: 'project-state:bind', type: 'update', verified: true, requiresConfirm: true,
-    resource: { kind: 'storage', provider: target.backend.provider, name: target.label }, reason: 'Verify the saved setup and record the project state location in this repository.' });
+    resource: { kind: 'storage', provider: target.backend.provider, name: target.label }, reason: 'Verify the saved setup and record the project state location in this repository.' + (target.notice ? ' ' + target.notice : '') });
   return recordEnginePlan({ ...base, actions, engine: { projectManagement: { ...descriptor, step: 'setup', setupPlanId } satisfies Review } });
 }
 
@@ -300,7 +302,7 @@ export async function applyProjectManagement(ctx: CommandContext, params: Engine
       if (review.step !== 'setup' || !review.setupPlanId || segment.id !== 'opentofu:' + review.setupPlanId || binding) return stopped(addresses, 'The saved project setup plan differs from the reviewed one.');
       const admin = await target.administrator();
       if ('blocked' in admin) return stopped(addresses, admin.blocked);
-      if (!target.prerequisite && await target.available(admin, addresses) !== 'absent') return stopped(addresses, 'The storage names changed after review.');
+      if (!target.prerequisite && await target.available(admin, addresses) !== 'absent') return stopped(addresses, 'Some of this storage already exists, from an earlier attempt at this setup or because its names were taken after review. Review a new plan. It keeps what exists and creates only what is missing.');
       const applied = await engine.apply({ backend: target.backend, state, auth: admin, planId: review.setupPlanId, segment: { ...segment, addresses }, approvedAddresses: addresses,
         ...(target.backend.provider === 'aws' && addresses.includes('aws_kms_key.state') && { guardCreateAddress: 'aws_kms_key.state' }),
         verifySavedPlan: setupChanges(target.configuration, new Set(addresses)) });
