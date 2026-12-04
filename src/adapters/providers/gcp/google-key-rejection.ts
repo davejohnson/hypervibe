@@ -1,6 +1,4 @@
-import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
-
-export const invalidGoogleSignature = 'Token exchange failed: 400 (Invalid JWT Signature.)';
+import { invalidGoogleSignature, RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
 
 function rejectedSignature(value: unknown): boolean {
   const body = value as { error?: unknown; error_description?: unknown } | null;

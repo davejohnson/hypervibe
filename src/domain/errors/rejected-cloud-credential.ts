@@ -8,3 +8,6 @@ export class RejectedCloudCredential extends Error {
     super(`${provider} rejected the saved deployment key. Reconnect ${provider} in Connections and retry.`);
   }
 }
+
+/** A newly created Google key can briefly fail signature verification while it propagates. */
+export const invalidGoogleSignature = 'Token exchange failed: 400 (Invalid JWT Signature.)';

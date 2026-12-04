@@ -264,7 +264,7 @@ function awsTenantName(ctx: CommandContext, environment: Environment, placement:
   return name;
 }
 
-export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true }> {
+export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
   const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
   if ('blocked' in target) return target;
   const { connection, environment } = target;
@@ -276,7 +276,7 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
       auth = operator;
     } else auth = await awsEngineAuthentication(target.access.credentials, undefined, signal, target.access.onCredentialRejected);
   } catch (error) {
-    if (error instanceof RejectedCloudCredential) return { blocked: error.message };
+    if (error instanceof RejectedCloudCredential) return { blocked: error.message, credentialRejected: true };
     return { blocked: `Hypervibe could not use its AWS deploy role: ${error instanceof Error ? error.name : String(error)}.` };
   }
   const legacyNames = awsLegacyNames(environment, awsStateExists(project.id, environment.id));

@@ -270,6 +270,11 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   return problems;
 }
 
+async function azureSetupBlock(check: Promise<boolean>, setupMessage: string): Promise<string | undefined> {
+  try { return await check ? undefined : setupMessage; }
+  catch (error) { return RejectedCloudCredential.reason(error, setupMessage); }
+}
+
 export function resolveAzureConnection(project: Project): { connection: AzureEngineCredentials; onCredentialRejected: () => boolean; tokens: AzureTokens } | { blocked: string } {
   const scope = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined) ?? project.name;
   const connections = new ConnectionRepository();
@@ -761,16 +766,15 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     try { context.observerRepository = await observeObserverRepository(observerIntent); }
     catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
   }
-  try {
-    if (monitorsEnvironment(environmentSpec) && !(await azureMonitoringSetupReady(context.connection, fetch, context.tokens))) {
-      return { blocked: ['Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.'] };
-    }
-    if (engineCiIntent(spec, environmentName) || needsCollector) {
-      const ready = await azureCiSetupReady(context.connection, fetch, needsCollector, context.tokens);
-      if (!ready) return { blocked: ['Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.'] };
-    }
-  } catch (error) {
-    return { blocked: [RejectedCloudCredential.reason(error, 'Azure setup access could not be checked. Retry when Azure is available.')] };
+  if (monitorsEnvironment(environmentSpec)) {
+    const reason = await azureSetupBlock(azureMonitoringSetupReady(context.connection, fetch, context.tokens),
+      'Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.');
+    if (reason) return { blocked: [reason] };
+  }
+  if (engineCiIntent(spec, environmentName) || needsCollector) {
+    const reason = await azureSetupBlock(azureCiSetupReady(context.connection, fetch, needsCollector, context.tokens),
+      'Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.');
+    if (reason) return { blocked: [reason] };
   }
 
   const aliasReview = databaseAliasImportReview(context.environment, environmentSpec, { subscriptionId: context.connection.subscriptionId });

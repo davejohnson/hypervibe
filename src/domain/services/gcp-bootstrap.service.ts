@@ -1,4 +1,4 @@
-import { invalidGoogleSignature } from '../../adapters/providers/gcp/google-key-rejection.js';
+import { invalidGoogleSignature } from '../errors/rejected-cloud-credential.js';
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';

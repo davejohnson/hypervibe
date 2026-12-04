@@ -136,7 +136,7 @@ it('opens the SQL connector with production credentials for the bound production
   const acquire = vi.spyOn(CloudSqlAdapter.prototype, 'acquireTemporaryDatabaseAccess')
     .mockRejectedValue(new Error('Stopped at the SQL connector boundary.'));
   expect(await query('production')).toMatchObject({ ok: false, error: { message: expect.stringContaining('SQL connector boundary') } });
-  expect(connect).toHaveBeenCalledWith(expect.objectContaining({ projectId: selected }));
+  expect(connect).toHaveBeenCalledWith(expect.objectContaining({ projectId: selected }), expect.any(Function));
   expect(acquire).toHaveBeenCalledOnce();
 });
 

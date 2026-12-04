@@ -68,7 +68,7 @@ export async function awsSpend({ ctx, project, environment, spec, signal }: Spen
     return saved.report;
   }
   const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
-  if ('blocked' in context) return unknownSpend(context.blocked);
+  if ('blocked' in context) return unknownSpend(context.credentialRejected ? context.blocked : 'The AWS billing account could not be verified.');
   if (context.environment.id !== environment.id || context.connection.accountId !== environment.platformBindings.projectId) return unknownSpend('The AWS billing account could not be verified.');
   const { readAwsBudget } = await import('../adapters/providers/aws/aws-environment-spend.js');
   try { return await readAwsBudget(context.connection.accountId, context.prefix, environment.id, context.credentials, signal); }
@@ -94,7 +94,7 @@ export async function azureSpend({ project, environment, signal }: SpendContext)
 export async function awsAlarms({ ctx, project, environment, spec, signal }: SpendContext): Promise<AlarmReport> {
   const { resolveAwsEngineContext } = await import('./infrastructure-engine-aws.js');
   const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
-  if ('blocked' in context) return unknownAlarms(context.blocked);
+  if ('blocked' in context) return unknownAlarms(context.credentialRejected ? context.blocked : 'The AWS connection for this environment could not be verified.');
   if (context.environment.id !== environment.id) return unknownAlarms('The AWS connection for this environment could not be verified.');
   const { awsAlarmNames, readAwsAlarms } = await import('../adapters/providers/aws/aws-alarms.js');
   const names = awsAlarmNames(context.prefix, spec.environments[environment.name]!, { dedicated: context.shared.placement === 'dedicated' });
