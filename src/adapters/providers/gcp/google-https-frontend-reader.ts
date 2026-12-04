@@ -1,3 +1,5 @@
+import { readGcpProjectNumber } from './gcp-data.client.js';
+
 const certificateCollections = ['dnsAuthorizations', 'certificates', 'certificateMaps'] as const;
 const computeCollections = ['backendServices', 'urlMaps', 'targetHttpsProxies', 'addresses', 'forwardingRules'] as const;
 const redirectCollections = ['urlMaps', 'targetHttpProxies', 'forwardingRules'] as const;
@@ -8,11 +10,16 @@ type FrontendResource = typeof certificateCollections[number] | typeof computeCo
 export class GoogleHttpsFrontendReader {
   constructor(private readonly project: string, private readonly region: string, private readonly name: string, private readonly accessToken: string) {}
 
-  matchesCertificateResource(value: string, nativeProject: string, suffix: string) {
-    return [this.project, nativeProject].some(project => {
-      const resource = 'projects/' + project + '/locations/global/' + suffix;
-      return value === resource || value === '//certificatemanager.googleapis.com/' + resource;
-    });
+  private projectNumber?: Promise<string | undefined>;
+
+  async matchesCertificateResource(value: string, suffix: string): Promise<boolean> {
+    const name = value.replace(/^\/\/certificatemanager\.googleapis\.com\//, '');
+    const project = /^projects\/([^/]+)\//.exec(name)?.[1];
+    if (!project || name !== 'projects/' + project + '/locations/global/' + suffix) return false;
+    if (project === this.project) return true;
+    if (!/^[1-9][0-9]*$/.test(project)) return false;
+    this.projectNumber ??= readGcpProjectNumber(this.accessToken, this.project);
+    return project === await this.projectNumber;
   }
 
   async read(resource: FrontendResource): Promise<unknown> {
