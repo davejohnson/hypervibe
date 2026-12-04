@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore, getSecretStore } from '../../adapters/secrets/secret-store.js';
+import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { createCommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
@@ -43,16 +46,22 @@ it('opens the GitHub package key page only after the GitHub sign-in, and leaves 
   const open = vi.spyOn(page, 'connectProviderKeyInBrowser').mockResolvedValue({ status: 'connected', provider: 'github', scope: 'global', message: 'GitHub accepted the key.' });
   const github = vi.spyOn(signIn, 'connectGitHub').mockResolvedValue({ status: 'failed', message: 'not signed in' });
 
-  const early = await connect({ provider: 'github', role: 'packageReadToken' });
+  const gitRemoteUrl = 'https://github.com/dave/shop';
+  const project = new ProjectRepository().create({ name: 'shop', gitRemoteUrl });
+  new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name, gitRemoteUrl,
+    environments: { site: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } } }));
+  const keyRequest = { project: project.name, provider: 'github', role: 'packageReadToken' };
+  const context = { project: project.name, repository: 'dave/shop' };
+  const early = await connect(keyRequest);
   expect(early).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('provider="github" action="connect"') } });
   expect(open).not.toHaveBeenCalled();
 
   signedIn();
-  expect(await connect({ provider: 'github', role: 'packageReadToken' })).toMatchObject({ ok: true, data: { status: 'connected' }, next: ['hv_plan'] });
-  expect(open).toHaveBeenLastCalledWith({ provider: 'github', credentialKey: 'packageReadToken', context: {} });
+  expect(await connect(keyRequest)).toMatchObject({ ok: true, data: { status: 'connected' }, next: ['hv_plan'] });
+  expect(open).toHaveBeenLastCalledWith({ provider: 'github', credentialKey: 'packageReadToken', context });
   signedIn('dave/shop');
-  await connect({ provider: 'github', credentialsKey: 'packageReadToken', scope: 'dave/shop' });
-  expect(open).toHaveBeenLastCalledWith({ provider: 'github', credentialKey: 'packageReadToken', scope: 'dave/shop', context: {} });
+  await connect({ project: project.name, provider: 'github', credentialsKey: 'packageReadToken', scope: 'dave/shop' });
+  expect(open).toHaveBeenLastCalledWith({ provider: 'github', credentialKey: 'packageReadToken', scope: 'dave/shop', context });
   expect(github).not.toHaveBeenCalled();
 
   await connect({ provider: 'github' });

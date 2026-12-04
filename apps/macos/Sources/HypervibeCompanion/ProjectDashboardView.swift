@@ -779,7 +779,7 @@ struct ProjectDashboardView: View {
 
                 if github != nil && !githubConnected {
                     connectionPrompt(
-                        "GitHub access is not connected on this Mac. Use credentials you control, or ask chat for an owner handoff.",
+                        "Sign in with GitHub to connect this repository.",
                         provider: "github"
                     )
                 }

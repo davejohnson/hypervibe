@@ -228,7 +228,8 @@ secret.
   (a name can be renamed and claimed by someone else); a sign-in saved before that number was recorded does not
   carry it over.
 - Setup guidance for GitHub is the sign-in. It contains no key-creation link, and asks for the package key only when
-  the caller names it for such a host. Keys pasted before the sign-in existed keep working; nothing tells a person
+  the selected project has a matching image deployment. The Mac app's **Sign in with GitHub** button shows the
+  device code and checks access to the selected checkout after GitHub approves it. Keys pasted before the sign-in existed keep working; nothing tells a person
   to create another.
 - Saved GitHub access never leaves Hypervibe. A deploy passes the repository address and revision only, never the
   access itself, which GitHub cancels at each renewal.

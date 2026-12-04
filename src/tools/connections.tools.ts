@@ -5,7 +5,7 @@ import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../ap
 import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { connectionRoles } from '../domain/services/connection-roles.js';
-import { requiredConnectionChecklist } from '../application/spec-connections.js';
+import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
 import { parseCredentialRef, resolveLocalSecretRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -155,7 +155,8 @@ function providerDiscoveryEntry(metadata: Pick<
   'name' | 'displayName' | 'setupHelpUrl' | 'credentialsSchema' | 'credentials' | 'maturity' | 'lifecycle'
 >, context: ConnectionGuidanceContext = {}): ProviderDiscoveryEntry {
   const guidance = getConnectionGuidance(metadata.name, context);
-  const credentialFields = credentialFieldsFromSchema(metadata.credentialsSchema, {
+  const browserSignIn = metadata.credentials?.guidedSetupAction;
+  const credentialFields = browserSignIn ? undefined : credentialFieldsFromSchema(metadata.credentialsSchema, {
     exclude: metadata.credentials?.agentManagedKeys,
   });
   return {
@@ -164,8 +165,8 @@ function providerDiscoveryEntry(metadata: Pick<
     ...(metadata.maturity ? { maturity: metadata.maturity } : {}),
     ...(metadata.lifecycle ? { lifecycle: metadata.lifecycle } : {}),
     ...(credentialFields !== undefined ? { credentialFields } : {}),
-    ...(metadata.credentials?.defaultScalarKey ? { defaultScalarKey: metadata.credentials.defaultScalarKey } : {}),
-    ...(metadata.credentials?.guidedSetupAction ? { localSetup: { cloud: metadata.name, connectionAction: metadata.credentials.guidedSetupAction } } : {}),
+    ...(!browserSignIn && metadata.credentials?.defaultScalarKey ? { defaultScalarKey: metadata.credentials.defaultScalarKey } : {}),
+    ...(browserSignIn ? { localSetup: { cloud: metadata.name, connectionAction: browserSignIn } } : {}),
     ...(metadata.credentials?.environmentVariableAliases?.length
       ? { environmentVariableAliases: metadata.credentials.environmentVariableAliases }
       : {}),
@@ -358,10 +359,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (repositoryContext !== undefined && provider && action !== 'describe') {
         return commandError('VALIDATION', 'repositoryContext is accepted only for discovery or describe.');
       }
-      const resolveGuidanceContext = async () => {
+      const resolveGuidanceContext = async (useCheckout = false) => {
         let project: Project | null;
         let repositoryUrl: string | undefined;
-        if (!repositoryContext) {
+        if (!repositoryContext && (!useCheckout || projectRef)) {
           project = projectRef ? await ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true }) : null;
         } else {
           const directories = currentWorkspaceDirectories() ?? [primaryWorkspaceDirectory()];
@@ -444,14 +445,18 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const keyRole = requestedAction === 'connect' && (provider !== 'github' || requestedKey === 'packageReadToken')
         ? pastedKeyRole(provider, requestedKey) : undefined;
       if (keyRole) {
+        const { project: contextProject } = provider === 'github' ? await resolveGuidanceContext(true)
+          : await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const keyScope = scope?.trim() || undefined;
         if (provider === 'github') {
+          const spec = contextProject && new SpecStore().preview(contextProject);
+          if (!spec || !usesGitHubImageKey(spec, environment)) return commandError('VALIDATION',
+            'This key is for a hosting environment that pulls its deployment image from GitHub. Select the project and environment that needs the key. For GitHub access, use provider="github" action="connect".');
           const signedIn = ctx.repos.connections.findByProviderAndScope('github', normalizeConnectionScope(keyScope) ?? null);
           if (signedIn?.status !== 'verified') {
             return commandError('VALIDATION', `The GitHub package key is added to a GitHub connection, and none is verified ${keyScope ? `for ${keyScope}` : 'yet'}. Sign in first with hv_connections provider="github" action="connect"${keyScope ? ', or leave scope out to add the key to the sign-in' : ''}, then call this again.`, { next: ['hv_connections'] });
           }
         }
-        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
         const result = await connectProviderKeyInBrowser({ provider, ...(provider === 'github' ? { credentialKey: keyRole.credentialKey } : {}),
           ...(keyScope ? { scope: keyScope } : {}), context: {
@@ -469,8 +474,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           });
       }
       if (requestedAction === 'connect' && provider === 'github') {
-        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
-        const repository = scope?.trim() || (contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined) || undefined;
+        const { project } = await resolveGuidanceContext();
+        let repository = scope?.trim() || parseGitHubRepoFromRemote(project?.gitRemoteUrl) || undefined;
+        if (!repository) {
+          const roots = currentWorkspaceDirectories() ?? [primaryWorkspaceDirectory()];
+          if (roots.length === 1 && (!project || project.id === (await runWithWorkspaceDirectories(roots,
+            async () => ctx.resolveProject({ readOnly: 'identity' })))?.id)) {
+            repository = parseGitHubRepoFromRemote(detectGitRemoteUrl(roots[0]) ?? undefined) ?? undefined;
+          }
+        }
         const { connectGitHub } = await import('../application/github-sign-in.js');
         const result = await connectGitHub({ ...(repository ? { repository } : {}) });
         if (result.status === 'failed') return commandError('PROVIDER_ERROR', result.message, { next: ['hv_connections'] });
@@ -518,7 +530,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
         if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
-        const { context: repositoryGuidance } = await resolveGuidanceContext();
+        const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
+        const { context: repositoryGuidance, project } = await resolveGuidanceContext(requestedImageKey);
+        const spec = requestedImageKey && project ? new SpecStore().preview(project) : undefined;
+        const formRoles = requestedImageKey && (!spec || !usesGitHubImageKey(spec, environment))
+          ? selectedRoles?.filter(name => name !== 'packageReadToken') : selectedRoles;
         const context: ConnectionGuidanceContext = {
           ...repositoryGuidance,
           ...(environment ? { environment } : {}),
@@ -527,7 +543,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const metadata = providerRegistry.getMetadata(provider) ?? secretManagerRegistry.getMetadata(provider)!;
         return commandSuccess({
           provider: role ? { name: provider, displayName: metadata.displayName } : providerDiscoveryEntry(metadata, context),
-          connectionSetup: connectionSetupDetails(provider, { ...context, ...(selectedRoles ? { requiredCredentialKeys: selectedRoles } : {}) }),
+          connectionSetup: connectionSetupDetails(provider, { ...context, ...(formRoles ? { requiredCredentialKeys: formRoles } : {}) }),
         }, { hint: 'Setup guidance only; no credential was resolved, connection verified, or setup preview created. Provider-owned bootstrap takes precedence. Preserve the complete returned URL and review the remaining manual fields.' });
       }
       const sharedGcpFields = {

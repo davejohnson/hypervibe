@@ -277,6 +277,16 @@ final class CompanionAppModel: ObservableObject {
         )
     }
 
+    func connectGitHub(projectID: UUID) async throws -> GitHubSignInStep {
+        let project = try connectionProject(id: projectID)
+        let result = try await mcpClient.connectGitHub(project: project, projectName: snapshots[projectID]?.projectName)
+        if case .connected = result {
+            await loadConnectionCatalog(projectID: projectID)
+            await reloadConnectionNeeds(project: project)
+        }
+        return result
+    }
+
     func addConnection(
         projectID: UUID,
         request: ConnectionRequest
