@@ -195,6 +195,7 @@ describe('CloudflareAdapter maintenance edge', () => {
   it.each([
     ['a different script', 'export default { fetch() { return new Response("customer code"); } }', false],
     ['an unreadable script', 503, false],
+    ['hidden from a token without Workers permission', 403, false],
     ['the same maintenance script from an interrupted first attempt', 'same', true],
   ] as const)('with no binding, an existing account Worker of that name that is %s is overwritten: %s', async (_label, existing, overwritten) => {
     const hostname = 'production.example.com';
@@ -207,7 +208,7 @@ describe('CloudflareAdapter maintenance edge', () => {
       const url = String(input); const method = init?.method ?? 'GET';
       if (url.includes('/workers/routes') && method === 'GET') return cfResponse([]);
       if (url.includes('/workers/scripts/') && method === 'GET') {
-        if (existing === 503) return new Response('', { status: 503 });
+        if (typeof existing === 'number') return new Response('', { status: existing });
         return new Response(existing === 'same' ? source : existing, { status: 200 });
       }
       if (url.includes('/workers/scripts/') && method === 'PUT') { puts.push(url); return new Response('', { status: 200 }); }
@@ -218,7 +219,7 @@ describe('CloudflareAdapter maintenance edge', () => {
     const result = await adapter.ensureMaintenanceEdge(hostname, contentHash);
     expect(puts.length > 0).toBe(overwritten);
     expect(result.success).toBe(overwritten);
-    if (!overwritten) expect(result.error).toMatch(/Worker named|could not be read/);
+    if (!overwritten) expect(result.error).toMatch(existing === 403 ? /not allowed to read Workers.*Workers Scripts and Workers Routes edit/ : /Worker named|could not be read/);
   });
 
   it('does not replace an existing unrelated Worker route', async () => {

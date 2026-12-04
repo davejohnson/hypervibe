@@ -115,6 +115,18 @@ function applyOrdinaryPlan(f: Pick<ReturnType<typeof fixture>, 'ctx' | 'project'
   return executePlanApply(f.ctx, { ...f, specRevision: 1, planId: plan.id, confirmActions: actions.map(action => action.id) });
 }
 
+it('completes a requirement the host names relative to the zone, and no other name', async () => {
+  const f = fixture();
+  f.observed.services[0]!.customDomainStatus!['app.example.com']!.dnsRecords = [
+    { name: 'app.example.com', type: 'DNS_RECORD_TYPE_CNAME', value: 'web.up.railway.app.', purpose: 'DNS_RECORD_PURPOSE_TRAFFIC_ROUTE' },
+    { name: '_railway-verify.app', type: 'DNS_RECORD_TYPE_TXT', value: 'railway-verify=abc', purpose: 'DNS_RECORD_PURPOSE_VERIFICATION' },
+    { name: 'elsewhere', type: 'DNS_RECORD_TYPE_TXT', value: 'x', purpose: 'DNS_RECORD_PURPOSE_VERIFICATION' },
+  ];
+  await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: 1 });
+  expect(dns.prepare.mock.calls[0]![0].records.map((record: { name: string }) => record.name))
+    .toEqual(['app.example.com', '_railway-verify.app.example.com', 'elsewhere']);
+});
+
 describe('hosting DNS saved-plan boundary', () => {
   it('stages owned DNS removal without replacing the reviewed service retarget action', async () => {
     const f = retargetFixture();
