@@ -1,3 +1,4 @@
+import { planTestInboundRetirement, applyTestInboundRetirement } from '../test-inbound-retirement.js';
 import { exactTestInboundMxCreate } from '../dns-engine.js';
 import { retainedGoogleCallbackOwner } from '../engine-workload-bindings.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,6 +23,7 @@ import { applyDnsPlan } from '../dns-hosting.js';
 const hostname = 'signup.staging.example.com', oldHostname = 'old.staging.example.com';
 const zoneId = 'a'.repeat(32), accountId = 'b'.repeat(32), recordId = 'c'.repeat(32);
 const parent = 'staging.example.com', callback = 'https://service.a.run.app/mail';
+const keeperHostname = 'keeper.staging.example.com', keeperCallback = 'https://keeper.a.run.app/mail';
 const routeData = { hostname, url: callback, spam_check: true, send_raw: false };
 let directory: string;
 beforeEach(() => {
@@ -53,6 +55,8 @@ function fixture() {
   const google = vi.spyOn(targetOrigin, 'observeEngineDomainOrigin').mockResolvedValue({ state: 'ready', target: { origin: 'https://service.a.run.app', targetFingerprint: 'identity' } });
   let route: typeof routeData | null = null, response = 201, publicMx = false, exactFails = false, parentVerified = true;
   let conflict: Record<string, unknown>[] = [], records: Record<string, unknown>[] = [];
+  let keeperRoute: typeof routeData | null = null, keeperDns = false, retiring = false, lostDelete = false, account = 1234;
+  const keeperRecord = { id: 'd'.repeat(32), name: keeperHostname, content: 'mx.sendgrid.net', priority: 10, type: 'MX', ttl: 300 };
   const oldRoute = { ...routeData, hostname: oldHostname, url: 'https://old.example.com/mail' };
   const writes: string[] = [];
   const transport = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -60,20 +64,33 @@ function fixture() {
     const request = init?.method ?? 'GET';
     if (request !== 'GET') {
       writes.push(request + ' ' + url.pathname);
+      if (retiring && request === 'DELETE' && url.hostname === 'api.sendgrid.com' && url.pathname === '/v3/user/webhooks/parse/settings/' + hostname) {
+        route = null;
+        if (lostDelete) throw Error('lost delete acknowledgement');
+        return new Response(null, { status: 204 });
+      }
       if (url.hostname !== 'api.sendgrid.com' || request !== 'POST' || url.pathname !== '/v3/user/webhooks/parse/settings') throw Error('unapproved mutation');
-      expect(JSON.parse(String(init?.body))).toEqual(routeData);
+      const submitted = JSON.parse(String(init?.body));
+      if (submitted.hostname === keeperHostname) {
+        expect(submitted).toEqual({ ...routeData, hostname: keeperHostname, url: keeperCallback });
+        keeperRoute = submitted;
+        return Response.json(keeperRoute, { status: 201 });
+      }
+      expect(submitted).toEqual(routeData);
       if (response === 0) { route = routeData; throw Error('lost response'); }
       if (response === 201) route = routeData;
       return Response.json(response === 201 ? route : {}, { status: response });
     }
     if (url.hostname === 'api.sendgrid.com') {
+      if (url.pathname === '/v3/user/username') return Response.json({ user_id: account });
+      if (url.pathname === '/v3/user/webhooks/parse/settings/' + keeperHostname) return Response.json(keeperRoute ?? {}, { status: keeperRoute ? 200 : 404 });
       if (url.pathname === '/v3/whitelabel/domains/123') return Response.json({ id: 123, domain: parent, valid: parentVerified });
-      if (url.pathname === '/v3/user/webhooks/parse/settings') return Response.json({ result: [oldRoute, ...(route ? [route] : [])] });
+      if (url.pathname === '/v3/user/webhooks/parse/settings') return Response.json({ result: [oldRoute, ...(keeperRoute ? [keeperRoute] : []), ...(route ? [route] : [])] });
       if (url.pathname === '/v3/user/webhooks/parse/settings/' + hostname) return Response.json(route ?? {}, { status: exactFails ? 403 : route ? 200 : 404 });
     }
     if (url.hostname === 'dns.google') {
       const name = url.searchParams.get('name')!, type = Number(url.searchParams.get('type'));
-      const answers = type === 2 ? [{ name, type, data: 'ns.example.net.' }] : type === 15 && publicMx ? [{ name, type, data: '10 mx.sendgrid.net.' }] : [];
+      const answers = type === 2 ? [{ name, type, data: 'ns.example.net.' }] : type === 15 && (name.replace(/\.$/, '') === keeperHostname ? keeperDns : publicMx) ? [{ name, type, data: '10 mx.sendgrid.net.' }] : [];
       return Response.json({ Question: [{ name, type }], AD: false, CD: false, TC: false, Status: answers.length || type !== 15 ? 0 : 3, Answer: answers });
     }
     if (url.hostname === 'api.cloudflare.com') {
@@ -81,7 +98,7 @@ function fixture() {
       if (url.pathname.endsWith('/dnssec')) return wrap({ status: 'disabled' });
       if (url.pathname.endsWith('/' + zoneId)) return wrap({ id: zoneId, name: 'example.com', account: { id: accountId }, name_servers: ['ns.example.net'] });
       if (url.pathname.endsWith('/dns_records')) {
-        const data = [...records, ...conflict, { id: 'old', type: 'MX', name: oldHostname, content: 'mx.sendgrid.net', priority: 10, ttl: 300 }];
+        const data = [...records, ...(keeperDns ? [keeperRecord] : []), ...conflict, { id: 'old', type: 'MX', name: oldHostname, content: 'mx.sendgrid.net', priority: 10, ttl: 300 }];
         return wrap(data.filter(r => (!url.searchParams.has('type') || r.type === url.searchParams.get('type'))
           && (!url.searchParams.has('name') || r.name === url.searchParams.get('name'))));
       }
@@ -93,23 +110,33 @@ function fixture() {
   const commands = new CommandRegistry(); registerCoreTools(commands, ctx);
   const plan = () => planTestInbound(ctx, params);
   const segment = { id: 'mx-plan', engine: 'opentofu', planDigest: 'digest', configurationDigest: 'config', engineVersion: '1.12.2', providerVersions: { cloudflare: '5.0.0' } };
-  let plannedAddress = '';
+  let plannedAddress = '', isKeeper = false;
   let saved = false;
   let loseDnsReceipt = false;
   let dnsDidNotStart = false;
   const tofu = { plan: vi.fn(async ({ configuration }: { configuration: EngineConfiguration }) => {
     const actions = Object.entries(configuration.resources).map(([address, mapping]) => {
       plannedAddress = address;
-      return { id: mapping.actionId, resource: { kind: 'domain', provider: 'dns-cloudflare', name: mapping.name }, type: saved ? 'noop' : 'create',
+      isKeeper = mapping.name.startsWith(keeperHostname + '.');
+      return { id: mapping.actionId, resource: { kind: 'domain', provider: 'dns-cloudflare', name: mapping.name }, type: (isKeeper ? keeperDns : saved) ? retiring && !isKeeper && records.length ? 'destroy' : 'noop' : 'create',
         verified: true, reason: 'Synthetic saved engine plan', metadata: { engineSegment: { ...segment, addresses: [address] } } };
     });
     return { ok: true, segment, unmanagedDeletes: [], blockers: [], actions };
   }), apply: vi.fn(async () => {
     if (dnsDidNotStart) return { outcomes: { [plannedAddress]: 'not_started' }, diagnostics: ['fixture saved plan expired before execution'] };
+    if (isKeeper) {
+      keeperDns = true;
+      return { outcomes: { [plannedAddress]: 'succeeded' }, diagnostics: [] };
+    }
+    if (retiring) {
+      records = [];
+      publicMx = false;
+      return { outcomes: { [plannedAddress]: loseDnsReceipt ? 'failed' : 'succeeded' }, diagnostics: [] };
+    }
     saved = true;
     records = [{ id: recordId, name: hostname, content: 'mx.sendgrid.net', priority: 10, type: 'MX', ttl: 300 }];
     return { outcomes: { [plannedAddress]: loseDnsReceipt ? 'failed' : 'succeeded' }, diagnostics: [] };
-  }), inspectState: vi.fn(async () => ({ ok: true, present: saved, value: saved ? { [plannedAddress]: recordId } : {} })) };
+  }), inspectState: vi.fn(async () => ({ ok: true, present: isKeeper ? keeperDns : saved, value: isKeeper && keeperDns ? { [plannedAddress]: keeperRecord.id } : saved && records.length ? { [plannedAddress]: recordId } : {} })) };
   vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue(tofu as never);
   async function first() {
     await observeTestInbound(ctx, params);
@@ -118,7 +145,8 @@ function fixture() {
     if (!('planRunId' in result) || !result.planRunId) throw new Error('missing plan');
     return { ...params, planId: result.planRunId, confirmActions: result.confirmActions };
   }
-  return { ctx, params, target, google, commands, plan, first, tofu, writesBefore, setRoute: (value: typeof routeData) => { route = value; },
+  return { ctx, params, target, google, commands, plan, first, tofu, writesBefore, retire: () => { retiring = true; },
+    loseDelete: () => { lostDelete = true; }, switchAccount: () => { account++; }, setRoute: (value: typeof routeData) => { route = value; },
     setResponse: (value: number) => { response = value; }, loseDnsReceipt: () => { loseDnsReceipt = true; }, dnsNotStarted: () => { dnsDidNotStart = true; },
     loseEngineState: () => { saved = false; },
     changeMxId: () => { records[0]!.id = 'd'.repeat(32); }, unknown: () => { exactFails = true; }, unverifyParent: () => { parentVerified = false; },
@@ -275,5 +303,126 @@ describe('create-only disposable inbox', () => {
     expect(await f.plan()).toMatchObject({ state: 'route_creation' });
     expect(f.writesBefore()).toHaveLength(1);
     expect(f.ctx.repos.environments.findByProjectAndName(f.params.project.id, 'owner')!.platformBindings.email).toMatchObject({ inbound: { hostname: oldHostname } });
+  });
+});
+
+async function replacementFixture() {
+  const f = fixture();
+  const { ctx, params, target } = f;
+  const setup = async (p: typeof params) => {
+    const route = await planTestInbound(ctx, p);
+    if (!('planRunId' in route) || !route.planRunId) throw Error(JSON.stringify(route));
+    expect(await applyTestInbound(ctx, { ...p, planId: route.planRunId, confirmActions: route.confirmActions })).toMatchObject({ success: true });
+    const mx = await planTestInbound(ctx, p);
+    if (!('planRunId' in mx) || !mx.planRunId) throw Error(JSON.stringify(mx));
+    expect(await applyDnsPlan(ctx, { ...p, planId: mx.planRunId, confirmActions: mx.confirmActions })).toMatchObject({ kind: 'executed', result: { success: true } });
+  };
+  await setup(params);
+  f.propagate();
+  const old = ctx.repos.environments.findById(target.id)!;
+  const original = old.platformBindings.testInboundEmail as { review: unknown };
+  ctx.repos.environments.updatePlatformBindings(old.id, { testInboundEmail: { review: original.review, state: 'submitted' }, other: 'retained' });
+  const next = params.spec.environments.next!;
+  const spec = projectSpecSchema.parse({ ...params.spec, environments: { ...params.spec.environments, next: { ...next, inboundTestEmail: undefined },
+    keeper: { ...next, inboundTestEmail: { ...next.inboundTestEmail, hostname: keeperHostname } } } });
+  const keeper = ctx.repos.environments.create({ projectId: params.project.id, name: 'keeper' });
+  f.google.mockImplementation(async (_project, env) => ({ state: 'ready', target: env.id === keeper.id
+    ? { origin: 'https://keeper.a.run.app', targetFingerprint: 'keeper' } : { origin: 'https://service.a.run.app', targetFingerprint: 'identity' } }));
+  new ProjectSpecRepository().insert(params.project.id, 2, spec);
+  const p = { ...params, spec, specRevision: 2 };
+  await setup({ ...p, environmentName: 'keeper' });
+  f.retire();
+  const delivery = { environment: 'keeper', hostname: keeperHostname, callback: keeperCallback, receivedAt: new Date().toISOString(), evidence: 'test-run/381' };
+  const plan = async () => {
+    const result = await planTestInboundRetirement(ctx, p, delivery);
+    if (!('planRunId' in result) || !result.planRunId) throw Error(JSON.stringify(result));
+    return { ...p, ...result, planId: result.planRunId, confirmActions: result.confirmActions };
+  };
+  const removeMx = async () => {
+    const mx = await plan();
+    expect(mx.state).toBe('mx_retirement');
+    const result = await applyDnsPlan(ctx, mx);
+    expect(result, JSON.stringify(result)).toMatchObject({ kind: 'executed', result: { success: true } });
+  };
+  return { ...f, keeper, p, delivery, reviewRetirement: plan, removeMx };
+}
+
+describe('retirement of an externally managed replaced disposable receiver', () => {
+  it('requires application evidence, separately reviews the owned MX and permanent route deletion, and preserves other routes and receipts', async () => {
+    const f = await replacementFixture();
+    const { ctx, p, delivery } = f;
+    const args = { project: p.project.name, env: p.environmentName, scope: 'test-inbound-retirement' };
+    expect(await f.commands.execute('hv_plan', args)).toMatchObject({ ok: false });
+    expect(await f.commands.execute('hv_plan', { ...args, replacementDelivery: { ...delivery, callback } })).toMatchObject({ ok: false });
+    expect(await f.commands.execute('hv_plan', { ...args, replacementDelivery: { ...delivery, receivedAt: '2000-01-01T00:00:00Z' } })).toMatchObject({ ok: false });
+    const dns = await f.commands.execute('hv_plan', { ...args, replacementDelivery: delivery });
+    expect(dns, JSON.stringify(dns)).toMatchObject({ ok: true, data: { state: 'mx_retirement', actions: [{ type: 'destroy' }] } });
+    await f.removeMx();
+    const plan = await f.reviewRetirement();
+    expect(plan.state).toBe('delete');
+    const review = readFileSync(ctx.repos.runs.planReport(plan.planId)!.htmlPath, 'utf8');
+    for (const text of [hostname, callback, keeperHostname, keeperCallback, '1234', 'unknown', 'submitted', 'test-run/381', 'Permanently delete']) expect(review).toContain(text);
+    expect((await applyTestInboundRetirement(ctx, { ...plan, confirmActions: [] })).success).toBe(false);
+    expect(await applyTestInboundRetirement(ctx, await f.reviewRetirement())).toMatchObject({ success: true });
+    expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toEqual(['DELETE /v3/user/webhooks/parse/settings/' + hostname]);
+    expect(ctx.repos.environments.findById(f.target.id)!.platformBindings).toEqual({ other: 'retained' });
+    expect(await f.commands.execute('hv_plan', { ...args, replacementDelivery: delivery })).toMatchObject({ ok: true, data: { state: 'retirement_recorded', actions: [] } });
+    expect(await testInboundStatus(ctx, { ...p, environmentName: 'keeper' })).toMatchObject({ state: 'configured' });
+  });
+  it('reconciles the disappeared MX from readable private state without performing a second DNS mutation', async () => {
+    const f = await replacementFixture();
+    f.loseDnsReceipt();
+    const mx = await f.reviewRetirement();
+    expect(await applyDnsPlan(f.ctx, mx)).toMatchObject({ kind: 'executed', result: { success: false } });
+    const recovery = await f.reviewRetirement();
+    expect(recovery.state).toBe('mx_reconciliation');
+    const writes = f.tofu.apply.mock.calls.length;
+    expect(await applyDnsPlan(f.ctx, recovery)).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(f.tofu.apply).toHaveBeenCalledTimes(writes);
+    expect((await f.reviewRetirement()).state).toBe('delete');
+  });
+  it('preserves foreign mail or a changed native host even after its review was saved', async () => {
+    const f = await replacementFixture();
+    const mx = await f.reviewRetirement();
+    f.conflict(hostname, 'MX');
+    const writes = f.tofu.apply.mock.calls.length;
+    expect(await applyDnsPlan(f.ctx, mx)).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(f.tofu.apply).toHaveBeenCalledTimes(writes);
+    expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toEqual([]);
+  });
+  it('submits only one deletion when two independently approved plans race', async () => {
+    const f = await replacementFixture();
+    await f.removeMx();
+    const first = await f.reviewRetirement();
+    const second = await f.reviewRetirement();
+    const results = await Promise.all([applyTestInboundRetirement(f.ctx, first), applyTestInboundRetirement(f.ctx, second)]);
+    expect(results.filter(r => r.success)).toHaveLength(1);
+    expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toHaveLength(1);
+  });
+  it('refuses permanent deletion if the old callback changed even after public mail stopped', async () => {
+    const f = await replacementFixture();
+    await f.removeMx();
+    const plan = await f.reviewRetirement();
+    f.setRoute({ ...routeData, url: 'https://different.a.run.app/mail' });
+    expect((await applyTestInboundRetirement(f.ctx, plan)).success).toBe(false);
+    expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toEqual([]);
+  });
+  it('checks the account again under the apply lock and leaves both routes intact on drift', async () => {
+    const f = await replacementFixture();
+    await f.removeMx();
+    const review = await f.reviewRetirement();
+    f.switchAccount();
+    expect((await applyTestInboundRetirement(f.ctx, review)).success).toBe(false);
+    expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toEqual([]);
+  });
+  it('confirms a lost deletion reply from independent list and exact absence without repeating the deletion', async () => {
+    const f = await replacementFixture();
+    await f.removeMx();
+    f.loseDelete();
+    expect((await applyTestInboundRetirement(f.ctx, await f.reviewRetirement())).success).toBe(false);
+    const resumed = await f.reviewRetirement();
+    expect(resumed.state).toBe('record-absence');
+    expect((await applyTestInboundRetirement(f.ctx, resumed)).success).toBe(true);
+    expect(f.writesBefore().filter(s => s.startsWith('DELETE'))).toHaveLength(1);
   });
 });

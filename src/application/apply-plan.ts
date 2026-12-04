@@ -875,6 +875,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
       || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
     return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
   }
+  if (planScope === 'test-inbound-retirement') {
+    if (invalidSpec) return invalidSpec;
+    const { applyTestInboundRetirement } = await import('./test-inbound-retirement.js');
+    const result = await applyTestInboundRetirement(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'test-inbound-email') {
     if (invalidSpec) return invalidSpec;
     const result = await applyTestInbound(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });

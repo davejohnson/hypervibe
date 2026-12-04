@@ -607,6 +607,16 @@ export class SendGridAdapter {
     }
   }
 
+  async readAccountId(): Promise<number> {
+    const identity = await this.request('GET', '/user/username', undefined, 200);
+    return z.object({ user_id: z.number().int().positive().safe() }).parse(identity).user_id;
+  }
+
+  async retireTestInboundParseWebhook(hostname: string): Promise<void> {
+    sendGridParseHostname.parse(hostname);
+    await this.request('DELETE', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`, undefined, 204);
+  }
+
   /** Only a positive creation receipt can establish ownership of a new test route. */
   async createTestInboundParseWebhook(hostname: string, url: string): Promise<void> {
     const route = sendGridParseSettings.parse({ hostname, url, spam_check: true, send_raw: false });

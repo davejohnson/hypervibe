@@ -1,3 +1,4 @@
+import { retirementAction, retirementLocks, retirementOperation, retirementReview, retiringMxReason } from './test-inbound-retirement.js';
 import { inboundCreateAction, testInboundReview } from './test-inbound-email.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
@@ -297,6 +298,7 @@ export const planRunDocumentSchema = z.object({
     'project-engine-state',
     'domain-handoff',
     'test-inbound-email',
+    'test-inbound-retirement',
     'dns-engine',
     'domain-adoption',
     'domain-registration',
@@ -458,7 +460,23 @@ export const planRunDocumentSchema = z.object({
     const mx = document.actions[0];
     const mxSegment = mx && engineSegmentOf(mx);
     const recovery = document.dns?.source?.recoverId;
-    if ((descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
+    const retiring = document.dns?.source?.kind === 'test-inbound-retirement';
+    if (retiring) {
+      const review = retirementReview.safeParse(document.dns?.source?.review).data;
+      const old = review?.original.review;
+      const reconcile = document.dns?.source?.reconcile;
+      if (!review || !old || descriptor?.owner !== 'test-inbound-email' || descriptor.domain !== old.hostname || !isDeepStrictEqual(descriptor.zone, old.zone)
+        || descriptor.connectionId !== old.dnsId || descriptor.state.projectId !== old.projectId || descriptor.state.environmentId !== old.targetId + '-test-inbound-email'
+        || document.environmentName !== old.environment || !isDeepStrictEqual(document.lockEnvironmentIds, retirementLocks(review))
+        || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.kind !== 'domain' || mx.resource.provider !== 'dns-cloudflare'
+        || mx.reason !== retiringMxReason(review, reconcile === true)
+        || (reconcile === true ? mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment
+          : reconcile !== false || mx.id !== 'dns:' + review.address || mx.type !== 'destroy' || mx.metadata?.operation !== 'dnsEngine'
+            || !isDeepStrictEqual(mxSegment?.addresses, [review.address]) || mx.resource.name !== old.hostname + '. MX')) {
+        ctx.addIssue({ code: 'custom', message: 'MX retirement requires exactly the reviewed isolated native record and replacement.' });
+      }
+    }
+    if ((!retiring && descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
       || descriptor.domain !== inbox.data.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.zone)
       || descriptor.state.environmentId !== inbox.data.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.projectId
       || document.environmentName !== inbox.data.environment || descriptor.connectionId !== inbox.data.dnsId
@@ -477,7 +495,7 @@ export const planRunDocumentSchema = z.object({
       && document.actions[0]?.resource.name === descriptor.domain
       && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
     if (!descriptor || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || (handoff ? !handoffLocks : !inbox && document.lockEnvironmentIds?.length)
+      || document.integrationFingerprints || (handoff ? !handoffLocks : !inbox && !retiring && document.lockEnvironmentIds?.length)
       || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
       || descriptor.state.partition !== 'environment'
       || !reconciliation && document.actions.some(action => {
@@ -488,6 +506,17 @@ export const planRunDocumentSchema = z.object({
         const { addresses: _addresses, ...reviewed } = member;
         return !isDeepStrictEqual(reviewed, descriptor.segment);
       })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+    return;
+  }
+  if (document.scope === 'test-inbound-retirement' || document.actions.some(action => action.metadata?.operation === 'testInboundRetire')) {
+    const action = document.actions[0];
+    const review = retirementReview.safeParse(action?.metadata?.review).data;
+    const step = retirementOperation.safeParse(action?.metadata?.step).data;
+    if (document.scope !== 'test-inbound-retirement' || !review || !step || !isDeepStrictEqual(document.actions, [retirementAction(review, step)])
+      || document.environmentName !== review.original.review.environment || !isDeepStrictEqual(document.lockEnvironmentIds, retirementLocks(review))
+      || document.engine || document.dns || document.overrides || document.inputRequired?.length || document.observedFingerprint !== null) {
+      ctx.addIssue({ code: 'custom', message: 'Test receiver retirement must contain one exact separately approved step.' });
+    }
     return;
   }
   if (document.scope === 'test-inbound-email' || document.actions.some(action => action.metadata?.operation === 'testInboundCreate')) {
@@ -1074,6 +1103,7 @@ function dnsZoneLockKey(zone: z.infer<typeof dnsPlanDescriptorSchema>['zone']): 
 
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
+  if (document.scope === 'test-inbound-retirement') return [dnsZoneLockKey(retirementReview.parse(document.actions[0]?.metadata?.review).original.review.zone)];
   if (document.scope === 'test-inbound-email') return [dnsZoneLockKey(testInboundReview.parse(document.actions[0]?.metadata?.review).zone)];
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
   if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];

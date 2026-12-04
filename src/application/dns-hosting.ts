@@ -1,3 +1,4 @@
+import { retirementLocks, retirementReview } from '../domain/plan/test-inbound-retirement.js';
 import { testInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -37,6 +38,7 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
   const document: PlanRunDocument = {
     kind: 'hv_plan', scope: 'dns-engine', environmentName: params.environmentName, specRevision: params.specRevision,
     ...(params.source?.kind === 'test-inbound-email' && { lockEnvironmentIds: [testInboundReview.parse(params.source.review).sourceId] }),
+    ...(params.source?.kind === 'test-inbound-retirement' && { lockEnvironmentIds: retirementLocks(retirementReview.parse(params.source.review)) }),
     ...(params.source?.kind === 'domain-handoff' && params.source.stage !== 'release' && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
     observedFingerprint: null, actions: params.prepared.actions,
     dns: { descriptor: params.prepared.descriptor, ...(params.source ? { source: params.source } : {}) },
@@ -290,8 +292,8 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     return { kind: 'blocked', reason: 'The saved DNS plan does not match this project and environment. Run hv_plan again.' };
   }
   const source = loaded.document.dns?.source;
-  if ((descriptor.owner === 'test-inbound-email') !== (source?.kind === 'test-inbound-email')) {
-    return { kind: 'blocked', reason: 'A dedicated test inbox DNS plan requires its recorded create-only source.' };
+  if ((descriptor.owner === 'test-inbound-email') !== (source?.kind === 'test-inbound-email' || source?.kind === 'test-inbound-retirement')) {
+    return { kind: 'blocked', reason: 'A dedicated test inbox DNS plan requires its exact recorded source.' };
   }
   if (source?.kind === 'hosting-domain') {
     const adapterResult = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, params.project);
@@ -326,7 +328,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
     const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
-  } else if (source && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email') {
+  } else if (source && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email' && source.kind !== 'test-inbound-retirement') {
     const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
     const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
@@ -337,6 +339,10 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       const { verifyCloudDomainDns } = await import('./cloud-domain.js');
       const issue = await verifyCloudDomainDns(ctx, { ...params, environmentName }, descriptor, source, cloudEngineFor(params.spec, environmentName)?.observeDomain);
       if (issue) throw new Error(issue);
+    }
+    if (source.kind === 'test-inbound-retirement') {
+      const { verifyRetiringMx } = await import('./test-inbound-retirement.js');
+      await verifyRetiringMx(ctx, { ...params, environmentName }, source, descriptor);
     }
     if (source.kind === 'test-inbound-email') {
       const { verifyTestInboundMx } = await import('./test-inbound-email.js');

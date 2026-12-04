@@ -24,3 +24,30 @@ The planner checks a complete Cloudflare record inventory, the public nameserver
 Keep the donor declaration through both approvals and confirmed MX ownership. After that, the Google environment owns the receipts. You can remove the donor’s Railway workloads and its web-domain attachment, or retire the donor declaration entirely. The target keeps the original `fromEnvironment` name as provenance and verifies the saved provider identities directly. The authenticated SendGrid parent, its required DNS records, the Cloudflare zone and the verified provider connections must remain available. Changing or deleting those shared resources requires its own migration. This feature neither migrates them nor verifies that another retirement plan preserves them.
 
 `configured` means that the provider route and public MX have been observed. To verify delivery before switching public web traffic, have the test runner allocate a mailbox on the verified target, send one synthetic message and retrieve the expected link through the application's authenticated inbox. Record only the outcome. Routing status and mock tests do not establish live delivery.
+
+## Replace and retire a disposable receiver
+
+Choose a fresh permanent test hostname under the same verified parent for the new nonproduction Cloud Run environment. Use the normal two creation reviews there, then send a synthetic message and retrieve it from the new application. Save the UTC receipt time, its exact native callback and a nonsecret test run reference. Keep the original service running and remove its old `inboundTestEmail` declaration from the spec.
+
+Run the following on the old environment with the original local profile. Supply the same delivery receipt on subsequent plans. The time must follow the replacement's successful MX confirmation in this profile. The operator attests to application delivery. DNS and SendGrid observations independently confirm its current route.
+
+```json
+{
+  "project": "example",
+  "env": "old-staging",
+  "scope": "test-inbound-retirement",
+  "replacementDelivery": {
+    "environment": "staging",
+    "hostname": "signup-checks.staging.example.com",
+    "callback": "https://staging-web.example.run.app/__test/inbox/inbound",
+    "receivedAt": "2026-12-01T12:30:00Z",
+    "evidence": "signup-test/run-318"
+  }
+}
+```
+
+1. Run `hv_plan` with those arguments. Review and apply removal of the single old Cloudflare MX. Wait for the old hostname to disappear from public DNS.
+2. Run the same plan again. Check the displayed numeric SendGrid account, old and replacement hostnames, native callbacks, test run, and security policy association. SendGrid can omit this association. Approving permanent deletion removes this exact parse setting, including its association with any policy, and stops direct mail to the old receiver. The policy object and the replacement stay in place.
+3. Apply that plan. Hypervibe checks the account's route list and the exact old hostname before releasing the old local receipts. An interrupted operation needs a new plan. Once disappearance is independently verified, the recovery review only records the result. An indeterminate deletion with a remaining route, foreign DNS records, a different callback, missing native identity or an unreadable account keeps the receiver in place.
+
+A previous `submitted` creation receipt can identify the old disposable receiver. The separate permanent-deletion review authorizes its removal. The old callback cannot be safely retargeted in place when the associated security policy is unknown. SendGrid documents hostname-based deletion; it offers no conditional delete tied to the observed callback. Avoid concurrent out-of-band changes during these reviews. [Parse settings](https://www.twilio.com/docs/sendgrid/api-reference/settings-inbound-parse/delete-a-parse-setting) and [webhook security policies](https://www.twilio.com/docs/sendgrid/for-developers/parsing-email/securing-your-parse-webhooks).

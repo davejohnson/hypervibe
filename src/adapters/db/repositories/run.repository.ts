@@ -311,6 +311,28 @@ export class RunRepository {
     return row && this.findById(row.id)?.receipts.slice().reverse().find(receipt => receipt.step === step && typeof receipt.result?.commitSha === 'string');
   }
 
+  confirmedTestInboxRetirement(projectId: string, environmentId: string) {
+    const row = getDb().prepare(`
+      SELECT a.id FROM runs a, json_each(a.receipts) r
+      WHERE a.project_id = ? AND a.environment_id = ? AND a.type = 'apply'
+        AND json_extract(r.value, '$.step') = 'test-inbound-retired' AND json_extract(r.value, '$.status') = 'success'
+      ORDER BY a.created_at DESC LIMIT 1
+    `).get(projectId, environmentId) as { id: string } | undefined;
+    return row && this.findById(row.id)?.receipts.find(r => r.step === 'test-inbound-retired' && r.status === 'success');
+  }
+
+  latestTestInboxMxConfirmation(projectId: string, environmentId: string, hostname: string): Date | undefined {
+    const row = getDb().prepare(`
+      SELECT a.completed_at FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
+      WHERE a.project_id = ? AND a.environment_id = ? AND a.status = 'succeeded' AND a.type = 'apply'
+        AND p.project_id = a.project_id AND p.environment_id = a.environment_id AND p.type = 'plan'
+        AND json_extract(p.plan, '$.scope') = 'dns-engine' AND json_extract(p.plan, '$.dns.source.kind') = 'test-inbound-email'
+        AND json_extract(p.plan, '$.dns.source.review.hostname') = ? AND a.completed_at IS NOT NULL
+      ORDER BY a.completed_at DESC LIMIT 1
+    `).get(projectId, environmentId, hostname) as { completed_at: string } | undefined;
+    return row && new Date(row.completed_at);
+  }
+
   infrastructureAccessHistory(projectId: string, environmentId: string, environmentName: string) {
     const db = getDb();
     const scope = `p.type = 'plan' AND p.project_id = ? AND p.environment_id = ?
