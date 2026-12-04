@@ -1,4 +1,3 @@
-import { issuedPairLabel, issuedPairSlots, type IssuedPairSource } from '../spec/turnstile.js';
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
@@ -1699,20 +1698,17 @@ export class PlanService {
 
   /** Private provider-issued inputs enter the same scoped writer as explicit secretRefs. */
   async planRecaptchaSecrets(project: Project, environmentName: string, revision: number,
-    slots: { siteKeySlot: string; legacySecretSlot: string }, pair: { siteKey: string; legacySecret: string },
-    source: IssuedPairSource = 'recaptcha'): Promise<EnvironmentPlan | { error: string }> {
+    slots: { siteKeySlot: string; legacySecretSlot: string }, pair: { siteKey: string; legacySecret: string }): Promise<EnvironmentPlan | { error: string }> {
     const current = this.specStore.get(project);
     const env = current?.spec.environments[environmentName];
-    const declared = issuedPairSlots(env, source);
-    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !declared
-      || declared.siteKeySlot !== slots.siteKeySlot || declared.legacySecretSlot !== slots.legacySecretSlot
-      || slots.siteKeySlot === slots.legacySecretSlot || !pair.siteKey || !pair.legacySecret) return { error: `Re-plan the current ${issuedPairLabel[source]} runtime slots.` };
+    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !env.recaptcha
+      || env.recaptcha.siteKeySlot !== slots.siteKeySlot || env.recaptcha.legacySecretSlot !== slots.legacySecretSlot
+      || slots.siteKeySlot === slots.legacySecretSlot || !pair.siteKey || !pair.legacySecret) return { error: 'Re-plan the current reCAPTCHA runtime slots.' };
     return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {},
-      { [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret }, source);
+      { [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret });
   }
 
-  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>,
-    pairSource: IssuedPairSource = 'recaptcha'): Promise<EnvironmentPlan | { error: string }> {
+  private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string }> {
     const spec = specResult.spec;
     const environmentSpec = spec.environments[environmentName];
     const keys = Object.keys(privatePair ?? options.secretRefs ?? {}).sort();
@@ -1754,16 +1750,15 @@ export class PlanService {
     const actions = planned.actions.map(action => ({ ...action,
       ...(privatePair && action.type !== 'noop' ? { requiresConfirm: true } : {}),
       metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint,
-        ...(privatePair && { privatePairSource: pairSource }) } }));
+        ...(privatePair && { privatePairSource: 'recaptcha' }) } }));
     if (privatePair && (planned.blockers.length || actions.length !== 2 || !actions.every(isScopedSecretAction))) {
-      return { error: `Both declared ${issuedPairLabel[pairSource]} runtime slots must be eligible for private installation.` };
+      return { error: 'Both declared reCAPTCHA runtime slots must be eligible for private installation.' };
     }
     warnings.push('This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.');
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,
       observedFingerprint: evidence.fingerprint, actions, warnings,
       overrides: { delegatedSecretKeys: keys, ...(privatePair
-        ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values,
-          ...(pairSource !== 'recaptcha' && { source: pairSource }) }) }
+        ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values }) }
         : { delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) }) } };
     const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: document as unknown as Record<string, unknown> });
     this.runRepo.updateStatus(run.id, 'succeeded');

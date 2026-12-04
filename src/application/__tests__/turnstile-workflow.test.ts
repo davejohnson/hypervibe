@@ -45,8 +45,9 @@ const owned = { sitekey: siteKey, name: turnstileWidgetName('staging', owner), d
   bot_fight_mode: false, region: 'world', created_on: '2026-01-02T15:01:02Z', modified_on: '2026-01-02T15:01:02Z' };
 const listed = (rows: unknown[]) => Response.json({ success: true, result: rows, result_info: { page: 1, total_pages: 1 } });
 
-it('previews retrieval without reading the secret, then privately prepares and verifies a separately approved installation', async () => {
+it.each(['aws', 'cloudrun', 'azure'])('previews retrieval without reading the secret, then privately installs after separate approval on %s', async provider => {
   const { ctx, commands, connect } = start('hv-widget-workflow-');
+  const hosted = { ...environment, hosting: { provider } };
   const call = async (name: string, args: Record<string, unknown>) => {
     const out = await commands.execute(name, { project, ...args });
     for (const value of [secret, siteKey, token]) expect(JSON.stringify(out)).not.toContain(value);
@@ -54,7 +55,7 @@ it('previews retrieval without reading the secret, then privately prepares and v
     return out.data as { applied?: boolean; planId: string; confirmActions: string[];
       receipts?: { status: string; data?: { destinationPlanId: string; confirmActions: string[]; changedSlots: string[]; htmlPath?: string } }[] };
   };
-  await call('hv_spec', { spec: { gitRemoteUrl: 'https://github.com/example/website.git', environments: { staging: environment }, secrets: fields } });
+  await call('hv_spec', { spec: { gitRemoteUrl: 'https://github.com/example/website.git', environments: { staging: hosted }, secrets: fields } });
   let privateReads = 0;
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (new Headers(init?.headers).get('authorization') !== 'Bearer ' + token) return Response.json({ success: false }, { status: 403 });
@@ -64,8 +65,8 @@ it('previews retrieval without reading the secret, then privately prepares and v
   }));
   vi.spyOn(tofu, 'openTofuEngine').mockResolvedValue({ inspectState: async () => ({ ok: true, present: true, value: siteKey }) } as never);
   const values = new Map<string, string>();
-  vi.spyOn(secrets, 'engineSecretStore').mockResolvedValue({ name: 'AWS Parameter Store', observe: async () => 'absent',
-    nativeSecretId: key => 'arn:aws:ssm:us-west-2:123456789012:parameter/web/staging/' + key,
+  vi.spyOn(secrets, 'engineSecretStore').mockResolvedValue({ name: provider + ' secret store', observe: async () => 'absent',
+    nativeSecretId: key => provider + '/web/staging/' + key,
     inspectValueHash: async key => values.has(key) ? hashEnvValue(values.get(key)!) : null,
     write: async (key, value) => { values.set(key, value); return undefined; } });
 
@@ -95,7 +96,7 @@ it('previews retrieval without reading the secret, then privately prepares and v
   expect(values).toEqual(new Map([['WIDGET_ID', siteKey], ['SERVER_KEY', secret]]));
   // The app resolves missing keys through this flow, never by asking the owner to paste them.
   const collected = await secrets.collectOutsideKeys({} as never, { project: { name: project, id: 'local' } as never,
-    spec: projectSpecSchema.parse({ version: 1, project, secrets: fields, environments: { staging: environment } }), environmentName: 'staging',
+    spec: projectSpecSchema.parse({ version: 1, project, secrets: fields, environments: { staging: hosted } }), environmentName: 'staging',
     keys: ['SERVER_KEY'], openBrowser: () => { throw new Error('No page should open.'); }, store: { name: 'Fixture', observe: async () => 'absent', write: async () => undefined } });
   expect(collected).toMatchObject({ status: 'needs_secrets', message: expect.stringContaining('scope="turnstile-install"') });
 });
@@ -274,18 +275,31 @@ it('approves only the reviewed widget change and keeps settings the environment 
   expect(reviewTurnstilePlan(shown(planned), branded)).toBe(false);
 });
 
-it('accepts a private installation plan only when both secret actions name one issuer', () => {
-  const action = (name: string, privatePairSource: string) => ({ id: 'secret:' + name, type: 'update', verified: true, requiresConfirm: true,
-    resource: { kind: 'secret', name, provider: 'railway' }, reason: 'Update the delegated secret.',
-    metadata: { operation: 'delegatedSecretSync', principal: 'cloudflare', inputProvided: true, driftPolicy: 'preserve', services: ['web'],
-      deferDeployment: true, targetFingerprint: 'a'.repeat(64), privatePairSource } });
-  const document = (sources: [string, string]) => ({ kind: 'hv_plan', scope: 'secrets', environmentName: 'staging', specRevision: 1,
-    observedFingerprint: 'b'.repeat(64), actions: [action('WIDGET_ID', sources[0]), action('SERVER_KEY', sources[1])],
-    overrides: { delegatedSecretKeys: ['SERVER_KEY', 'WIDGET_ID'], recaptchaRuntimePairEncrypted: 'encrypted' } });
-  const problems = (sources: [string, string]) => planRunDocumentSchema.safeParse(document(sources)).error?.issues.map(issue => issue.message) ?? [];
-  expect(problems(['turnstile', 'recaptcha']).some(message => message.includes('one issuer'))).toBe(true);
-  expect(problems(['turnstile', 'turnstile']).some(message => message.includes('one issuer'))).toBe(false);
+it('does not set up a widget on Railway, where its keys could not be installed', async () => {
+  const { commands, connect } = start('hv-widget-railway-');
+  const declared = await commands.execute('hv_spec', { project, spec: { gitRemoteUrl: 'https://github.com/example/website.git',
+    environments: { staging: { ...environment, hosting: { provider: 'railway' } } }, secrets: fields } });
+  expect(declared.ok, JSON.stringify(declared.error)).toBe(true);
+  connect('staging.example.org');
+  const requests = vi.fn();
+  vi.stubGlobal('fetch', requests);
+  for (const scope of ['turnstile', 'turnstile-install']) {
+    const answer = await commands.execute('hv_plan', { project, env: 'staging', scope });
+    expect(answer.error?.message).toContain('available for Google Cloud, AWS and Azure environments');
+  }
+  expect(requests).not.toHaveBeenCalled();
+  // The shared installer refuses the same thing on its own, and Railway's reCAPTCHA plan rules are unchanged.
+  const { previewRecaptchaDelivery } = await import('../recaptcha-delivery.js');
+  const spec = projectSpecSchema.parse({ version: 1, project, secrets: fields, environments: { staging: { ...environment, hosting: { provider: 'railway' } } } });
+  expect(await previewRecaptchaDelivery({} as never, { project: { name: project, id: 'local' } as never, spec, environmentName: 'staging', specRevision: 1 },
+    { siteKeySlot: 'WIDGET_ID', legacySecretSlot: 'SERVER_KEY' }, { siteKey, legacySecret: secret }, 'turnstile'))
+    .toMatchObject({ kind: 'blocked', message: expect.stringContaining('not Railway') });
+});
+
+it('lets only a scoped Turnstile plan carry a widget action', () => {
   const widgetPlan = { kind: 'hv_plan', scope: 'secrets', environmentName: 'staging', specRevision: 1, observedFingerprint: 'b'.repeat(64),
-    actions: [{ ...action('WIDGET_ID', 'turnstile'), id: 'turnstile:create:' + 'c'.repeat(64) }], turnstileEncrypted: 'encrypted' };
+    actions: [{ id: 'turnstile:create:' + 'c'.repeat(64), type: 'update', verified: true, requiresConfirm: true,
+      resource: { kind: 'secret', name: 'WIDGET_ID', provider: 'railway' }, reason: 'Update the delegated secret.', metadata: { operation: 'delegatedSecretSync' } }],
+    turnstileEncrypted: 'encrypted' };
   expect(planRunDocumentSchema.safeParse(widgetPlan).error?.issues.some(issue => issue.message.includes('Only a scoped Turnstile plan'))).toBe(true);
 });

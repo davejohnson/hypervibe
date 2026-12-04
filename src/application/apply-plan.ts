@@ -1,4 +1,3 @@
-import { issuedPairLabel, issuedPairSlots } from '../domain/spec/turnstile.js';
 import { applyTestInbound } from './test-inbound-email.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
@@ -1445,16 +1444,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
     ? getSecretStore().decryptObject<Record<string, string>>(overrides.envVarsEncrypted)
     : undefined;
   const recaptchaRuntime = overrides?.recaptchaRuntimePairEncrypted
-    ? getSecretStore().decryptObject<{ projectId: string; environmentId: string; revision: number; values: Record<string, string>; source?: 'turnstile' }>(overrides.recaptchaRuntimePairEncrypted)
+    ? getSecretStore().decryptObject<{ projectId: string; environmentId: string; revision: number; values: Record<string, string> }>(overrides.recaptchaRuntimePairEncrypted)
     : undefined;
-  const pairSource = recaptchaRuntime?.source === 'turnstile' ? 'turnstile' : 'recaptcha';
-  const pairSlots = recaptchaRuntime && issuedPairSlots(envSpec, pairSource);
-  if (recaptchaRuntime && (!secretsOnly || !pairSlots || recaptchaRuntime.source !== undefined && recaptchaRuntime.source !== 'turnstile'
-    || loaded.document.actions.some(action => action.metadata?.privatePairSource !== pairSource) || recaptchaRuntime.projectId !== project.id
+  if (recaptchaRuntime && (!secretsOnly || !envSpec.recaptcha || recaptchaRuntime.projectId !== project.id
     || recaptchaRuntime.environmentId !== environment?.id || recaptchaRuntime.revision !== params.specRevision
     || !recaptchaRuntime.values || Object.keys(recaptchaRuntime.values).length !== 2
-    || ![pairSlots.siteKeySlot, pairSlots.legacySecretSlot].every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: `The private pair must match the reviewed app environment and its two current ${issuedPairLabel[pairSource]} slots.` }] };
+    || ![envSpec.recaptcha.siteKeySlot, envSpec.recaptcha.legacySecretSlot].every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The private pair must match the reviewed app environment and its two current reCAPTCHA slots.' }] };
   }
   let googlePairVerified: Promise<boolean> | undefined;
   const delegatedSecretEnvVars = recaptchaRuntime ? recaptchaRuntime.values : overrides?.delegatedSecretVarsEncrypted
@@ -1599,13 +1595,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
       return blockedActionIdentity(action, 'Secret-only apply permits only the reviewed delegated secret updates.');
     }
     if (recaptchaRuntime) {
-      const slots = pairSlots!;
-      const issuerTarget = { project, spec, environmentName: envName, specRevision: params.specRevision };
-      const issued = { siteKey: recaptchaRuntime.values[slots.siteKeySlot]!, legacySecret: recaptchaRuntime.values[slots.legacySecretSlot]! };
-      googlePairVerified ??= (pairSource === 'turnstile'
-        ? import('./turnstile.js').then(({ verifyTurnstileInstallSource }) => verifyTurnstileInstallSource(ctx, issuerTarget, issued))
-        : import('./recaptcha.js').then(({ verifyRecaptchaInstallSource }) => verifyRecaptchaInstallSource(ctx, issuerTarget, issued))).catch(() => false);
-      if (!await googlePairVerified) return blockedActionIdentity(action, `The reviewed ${pairSource === 'turnstile' ? 'Cloudflare widget' : 'Google key'}, allowed domains, or private pair could not be verified. Prepare a fresh installation.`);
+      const slots = envSpec.recaptcha!;
+      googlePairVerified ??= import('./recaptcha.js').then(({ verifyRecaptchaInstallSource }) =>
+        verifyRecaptchaInstallSource(ctx, { project, spec, environmentName: envName, specRevision: params.specRevision },
+          { siteKey: recaptchaRuntime.values[slots.siteKeySlot]!, legacySecret: recaptchaRuntime.values[slots.legacySecretSlot]! })).catch(() => false);
+      if (!await googlePairVerified) return blockedActionIdentity(action, 'The reviewed Google key, allowed domains, or private pair could not be verified. Prepare a fresh installation.');
     }
     if (ciCredentialsOnly && !isManagedCiCredentialAction(action)) {
       return { success: false, status: 'blocked', message: 'This stage can synchronize only reviewed CI credentials; no application or release mutation is authorized.' };

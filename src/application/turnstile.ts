@@ -11,6 +11,7 @@ import {
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
 import { turnstileAction, type TurnstileDecision } from '../domain/plan/turnstile.contract.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
+import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { turnstileProvider, type TurnstileSpec } from '../domain/spec/turnstile.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -59,6 +60,8 @@ async function access(ctx: CommandContext, target: Target) {
   const { project, spec, environmentName } = target;
   const selected = spec.environments[environmentName]?.turnstile;
   if (!selected) return stop('Declare the Cloudflare account, allowed domains and two delegated runtime secret slots in this environment’s turnstile settings.');
+  // Its keys can only be installed in a cloud secret store, so a widget is not set up where they could not be delivered.
+  if (!isEngineManaged(spec.environments[environmentName])) return stop('Turnstile setup is available for Google Cloud, AWS and Azure environments. This environment’s hosting is not supported.');
   const repository = parseGitHubRepoFromRemote(spec.gitRemoteUrl ?? project.gitRemoteUrl);
   const recorded = parseGitHubRepoFromRemote(project.gitRemoteUrl);
   if (recorded && recorded.toLowerCase() !== repository?.toLowerCase()) return stop('The declared repository differs from this app’s saved repository. Verify the project identity before using its Cloudflare access.');
@@ -169,14 +172,6 @@ async function verifiedPair(source: Source, intent: TurnstileWidgetIntent): Prom
   return source.cloudflare.pair(intent.before!.siteKey);
 }
 
-export async function verifyTurnstileInstallSource(ctx: CommandContext, target: Target, pair: { siteKey: string; legacySecret: string }): Promise<boolean> {
-  try {
-    const source = await access(ctx, target);
-    const fresh = await verifiedPair(source, await widgetIntent(source, target));
-    return fresh.siteKey === pair.siteKey && fresh.secret === pair.legacySecret;
-  } catch { return false; }
-}
-
 async function execute(ctx: CommandContext, target: Target, review: PrivateReview): Promise<ActionResult> {
   try {
     const source = await access(ctx, target);
@@ -198,8 +193,8 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
       const result = await previewRecaptchaDelivery(ctx, target, slots, pair, 'turnstile');
       if (result.kind === 'blocked') return stop(result.message);
       if (!result.changedSlots.length) return { success: true, message: 'The declared runtime secret slots already match the verified Cloudflare pair.' };
-      const next = result.kind === 'railway' ? { planId: result.planId, confirmActions: result.changedSlots.map(key => 'secret:' + key) } : save(ctx, target,
-        { ...review, decision: 'install', delivery: { pair: issued, evidence: result.evidence } }, result.changedSlots);
+      if (result.kind !== 'engine') return stop('Turnstile installation is available for Google Cloud, AWS and Azure environments.');
+      const next = save(ctx, target, { ...review, decision: 'install', delivery: { pair: issued, evidence: result.evidence } }, result.changedSlots);
       const origin = await currentLocalReviewOrigin().catch(() => undefined);
       return { success: true, message: 'The private read completed. Open the destination plan with hv_runs and review its exact slot changes before approving the installation.',
         data: { destinationPlanId: next.planId, ...(origin && { reviewUrl: localReviewUrl(origin, next.planId) }), confirmActions: next.confirmActions, ...ctx.repos.runs.planReport(next.planId), changedSlots: result.changedSlots } };

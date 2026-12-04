@@ -26,7 +26,6 @@ export type TurnstileSpec = z.infer<typeof turnstileSpecSchema>;
 
 /** A provider that issues a public site key together with a server-side secret. */
 export type IssuedPairSource = 'recaptcha' | 'turnstile';
-export const issuedPairSources: readonly IssuedPairSource[] = ['recaptcha', 'turnstile'];
 export const issuedPairLabel: Record<IssuedPairSource, string> = { recaptcha: 'Google reCAPTCHA', turnstile: 'Cloudflare Turnstile' };
 export type IssuedPairSlots = Pick<RecaptchaSpec, 'siteKeySlot' | 'legacySecretSlot'>;
 

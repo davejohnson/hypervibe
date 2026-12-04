@@ -201,8 +201,10 @@ and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/refer
 
 ## Cloudflare Turnstile for a website
 
-Use this flow when the app's public forms need a bot check. Cloudflare owns the
-widget whichever cloud hosts the app. Ask which Cloudflare account and
+Use this flow when the app's public forms need a bot check and the environment
+runs on Google Cloud, AWS or Azure. Railway environments are not supported; use
+ordinary delegated secrets there. Cloudflare owns the widget whichever cloud
+hosts the app. Ask which Cloudflare account and
 environment should own it if the repository does not identify them.
 
 1. In `hv_spec`, declare both runtime slots under project `secrets` with

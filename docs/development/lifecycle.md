@@ -293,7 +293,8 @@ reviewing its name, mode and hostname changes. Send the widget's other live
 settings back unchanged on an update. Disallow destroy and replacement. Reviews
 read the widget list, which omits secrets. The private read of the secret and
 its installation into the two declared runtime slots have separate approvals.
-See the
+Only Google Cloud, AWS and Azure environments are served; Railway is refused
+before any Cloudflare request. See the
 [customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#cloudflare-turnstile-for-a-website).
 
 Stripe price replacement must move declared consumers to the new price before

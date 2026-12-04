@@ -341,11 +341,10 @@ export const planRunDocumentSchema = z.object({
   }).passthrough().optional(),
 }).passthrough().superRefine((document, ctx) => {
   const recaptchaRuntime = document.overrides?.recaptchaRuntimePairEncrypted;
-  const markedPair = document.actions.filter(action => ['recaptcha', 'turnstile'].includes(action.metadata?.privatePairSource as string));
+  const markedPair = document.actions.filter(action => action.metadata?.privatePairSource === 'recaptcha');
   if ((recaptchaRuntime || markedPair.length) && (document.scope !== 'secrets' || !recaptchaRuntime || document.overrides?.delegatedSecretVarsEncrypted
-    || markedPair.length !== 2 || document.actions.length !== 2
-    || markedPair[0]!.metadata?.privatePairSource !== markedPair[1]!.metadata?.privatePairSource)) {
-    ctx.addIssue({ code: 'custom', message: 'Private installation of an issued key pair requires its two reviewed Railway secret actions from one issuer and an encrypted pair.' });
+    || markedPair.length !== 2 || document.actions.length !== 2)) {
+    ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires its two reviewed Railway secret actions and an encrypted pair.' });
   }
 
   if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {

@@ -73,8 +73,9 @@ export async function previewRecaptchaDelivery(ctx: CommandContext, target: Reca
     const problem = destinationProblem(target, slots, pair, source);
     if (problem) return blocked(problem);
     if (target.spec.environments[target.environmentName]!.hosting.provider === 'railway') {
+      if (source !== 'recaptcha') return blocked(`Private ${issuedPairLabel[source]} installation is available for Google Cloud, AWS and Azure environments, not Railway.`);
       const { PlanService } = await import('../domain/plan/plan.service.js');
-      const plan = await new PlanService().planRecaptchaSecrets(target.project, target.environmentName, target.specRevision, slots, pair, source);
+      const plan = await new PlanService().planRecaptchaSecrets(target.project, target.environmentName, target.specRevision, slots, pair);
       if ('error' in plan) {
         if (target.spec.environments[target.environmentName]!.deploy?.trigger !== 'ci') return blocked('Private Railway installation requires an existing app deployed through managed CI.');
         return blocked('The two existing Railway runtime destinations could not be verified. Check the Railway connection and hosting bindings.');

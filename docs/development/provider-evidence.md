@@ -183,8 +183,9 @@ collision checks but cannot be selected.
 Required CI exercises the pinned provider against a local Cloudflare API
 fixture and the shared command workflow with synthetic credentials. It proves
 create, a refused create, a repeated create, a create with no usable answer,
-adoption, an update that keeps other settings and private delivery to cloud and
-Railway runtime slots against those contracts.
+adoption, an update that keeps other settings and private delivery to Google
+Cloud, AWS and Azure runtime slots against those contracts. Railway
+environments are refused before any Cloudflare request.
 Not yet observed against Cloudflare itself: token permission errors, whether
 Cloudflare reorders hostnames or resets settings omitted from an update, and
 whether it accepts an explicit `clearance_level` on every plan. A widget
