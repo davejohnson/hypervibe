@@ -82,10 +82,12 @@ export function needsAttention(warning: string): boolean {
   return !workingNotes.some(pattern => pattern.test(warning));
 }
 
+export const addedAccessChange = 'Change access from resource absent to access rule added, details not reviewed.';
+
 /** A setting change the review could name but not read, told as what it means for the reader. */
 export function plainChange(change: string): string {
-  if (change === 'Change access from existing access rule to access rule changed, details not reviewed.') return 'Changes an access rule. Hypervibe has not reviewed the details.';
-  if (change === 'Change access from resource absent to access rule added, details not reviewed.') return 'Adds an access rule. Hypervibe has not reviewed the details.';
+  if (change === 'Change access from existing access rule to access rule changed, details not reviewed.') return 'Changes an access rule. The permission details are incomplete.';
+  if (change === addedAccessChange) return 'Adds an access rule. The permission details are incomplete.';
   return change;
 }
 

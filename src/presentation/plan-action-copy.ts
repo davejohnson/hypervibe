@@ -1,7 +1,7 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
 import { actionTitle, isSecretReadPermission, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
 import { describeCloudChanges } from './plan-cloud-changes.js';
-import { plainChange, plainReason } from './plan-plain-words.js';
+import { addedAccessChange, plainChange, plainReason } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
   project: 'project', environment: 'environment', service: 'app service', volume: 'storage volume',
@@ -62,6 +62,39 @@ function databaseHostPermissions(action: PlanReportAction, environment: string) 
   }
   const verb = grants.size && removals.size ? 'Change' : grants.size ? 'Allow' : 'Remove';
   return { title: verb + ' database access for ' + environment, effect: effects.join(' ') };
+}
+
+const googleSetupGrants = {
+  'hypervibe-deploy roles/workflows.editor': {
+    title: 'Let Hypervibe manage workflows in this Google Cloud project',
+    effect: 'Hypervibe can create, change, and delete workflows in this project. It uses them to start workers when jobs arrive.',
+  },
+  'hypervibe-runtime roles/workflows.invoker': {
+    title: 'Let the app run Google Cloud workflows',
+    effect: 'The app can run workflows in this project, including the one that starts a worker when a job is waiting.',
+  },
+  'hypervibe-runtime roles/cloudsql.instanceUser': {
+    title: 'Let the app sign in to Cloud SQL with its Google account',
+    effect: 'This lets the background worker sign in to check for jobs. Its database login controls which tables it can read.',
+  },
+  'hypervibe-deploy roles/storage.admin': {
+    title: 'Let Hypervibe manage storage in this Google Cloud project',
+    effect: 'Hypervibe can create and delete buckets, manage access, and read or change files so it can set up the app’s storage.',
+  },
+  'hypervibe-runtime roles/storage.objectUser': {
+    title: 'Let the app manage files in Cloud Storage',
+    effect: 'The app can read, add, change, and delete files in this project’s buckets so it can save and retrieve uploads.',
+  },
+};
+
+function googleSetupGrant(action: PlanReportAction, target?: PlanReport['cloudTarget']) {
+  if (target?.provider !== 'gcp' || action.provider !== 'gcp' || action.kind !== 'project' || !action.verified || action.type !== 'create'
+    || !action.id.startsWith('project-setup:google_project_iam_member:') || action.addresses.length !== 1
+    || !action.addresses[0]!.startsWith('google_project_iam_member.')) return;
+  const grant = /^serviceAccount:([a-z0-9-]+)@([a-z0-9-]+)\.iam\.gserviceaccount\.com (roles\/[\w.]+)$/.exec(action.name);
+  if (!grant || grant[2] !== target.projectId) return;
+  const key = `${grant[1]} ${grant[3]}`;
+  if (Object.hasOwn(googleSetupGrants, key)) return googleSetupGrants[key as keyof typeof googleSetupGrants];
 }
 
 function actionLabel(action: PlanReportAction): string {
@@ -143,7 +176,7 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment' | 'externalInboxMx'>): { title: string; effect?: string; more?: string[] } {
+export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment' | 'externalInboxMx' | 'cloudTarget'>): { title: string; effect?: string; more?: string[] } {
   // Mail destinations can contain long hexadecimal labels. Show the exact reviewed URL.
   if (report?.externalInboxMx && action.reason) {
     return { title: report.externalInboxMx === 'recover' ? 'Save the MX receipt for ' + action.name : actionLabel(action), effect: action.reason };
@@ -154,7 +187,8 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     && action.type === 'update' && action.name.match(/^Rename Google project [1-9][0-9]* from (“[^”]+”) to (“[^”]+”)$/);
   const login = databaseLoginScope(action);
   const consumer = report?.environment ? '“' + report.environment + '”' : 'this environment';
-  const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action);
+  const grant = googleSetupGrant(action, report?.cloudTarget);
+  const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action) ?? grant;
   const cloud = describeCloudChanges(action);
   const title = login === 'database' ? 'Set up the database and app login for ' + consumer
     : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
@@ -163,9 +197,10 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   const components = cloud?.effects ?? [];
   // An abandoned cloud login leaves management. A generic engine access diff describes
   // its state in the plan and cannot establish that the database revoked access.
-  const changes = components.length > 0
+  const describedChanges = components.length > 0
     ? (action.fieldChanges ?? []).filter(change => change !== 'Change access from existing access rule to resource absent.')
     : action.fieldChanges ?? [];
+  const changes = grant ? describedChanges.filter(change => change !== addedAccessChange) : describedChanges;
   const more = changes.slice(3);
   if (action.dataBearing && (action.type === 'destroy' || action.type === 'replace')) {
     facts.push(isCloudGroup(action) ? 'Hypervibe flags this step because it touches stored data.'
