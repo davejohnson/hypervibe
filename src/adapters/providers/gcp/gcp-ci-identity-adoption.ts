@@ -98,7 +98,7 @@ export async function reviewCiIdentityAdoption(input: {
 
   const [providers, keys, projectPolicy, releasePolicy, runtime] = await Promise.all([
     read(iam + poolName + '/providers'), read(iam + account.name + '/keys?keyTypes=USER_MANAGED'),
-    client.getProjectIamPolicy(number), client.getServiceAccountIamPolicy(project, account.uniqueId),
+    client.getProjectIamPolicy(project), client.getServiceAccountIamPolicy(project, account.uniqueId),
     client.getServiceAccount(project, input.runtimeServiceAccountEmail.split('@')[0]!),
   ]);
   // A pool-wide principal can authenticate through any provider in that pool.

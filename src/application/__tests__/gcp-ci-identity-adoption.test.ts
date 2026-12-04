@@ -40,7 +40,7 @@ function google(override: Record<string, unknown> = {}) {
       { role: 'roles/iam.workloadIdentityUser', members: [memberBase + '/attribute.repository/owner/app'] }] },
     ['/v1/projects/' + project + '/serviceAccounts/345:getIamPolicy']: { etag: 'runtime-iam', bindings: [
       { role: 'roles/iam.serviceAccountUser', members: ['serviceAccount:' + releaseIdentity] }] },
-    ['/v3/projects/' + number + ':getIamPolicy']: { etag: 'project-iam', bindings: [
+    ['/v1/projects/' + project + ':getIamPolicy']: { etag: 'project-iam', bindings: [
       { role: 'roles/run.developer', members: ['serviceAccount:' + releaseIdentity] }] },
     ['/v1/' + account + '/keys']: {},
     ...Object.fromEntries(['iam', 'iamcredentials', 'sts'].map(api => {
@@ -89,7 +89,7 @@ describe('review GitHub release access when the Google project already hosts thi
   });
   it.each([
     ['different repo', { ['/v1/' + provider]: { name: provider, state: 'ACTIVE', attributeCondition: "assertion.repository == 'owner/other'", attributeMapping: mapping } }],
-    ['unreviewed project owner', { ['/v3/projects/' + number + ':getIamPolicy']: { etag: 'project-iam', bindings: [
+    ['unreviewed project owner', { ['/v1/projects/' + project + ':getIamPolicy']: { etag: 'project-iam', bindings: [
       { role: 'roles/owner', members: ['serviceAccount:' + releaseIdentity] }] } }],
     ['runtime credential creation', { ['/v1/projects/' + project + '/serviceAccounts/345:getIamPolicy']: { etag: 'iam', bindings: [
       { role: 'roles/iam.serviceAccountTokenCreator', members: ['serviceAccount:' + releaseIdentity] }] } }],
