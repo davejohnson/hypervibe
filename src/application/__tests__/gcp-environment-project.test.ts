@@ -89,7 +89,7 @@ it.each([true, false])('selects the live Google project for a checkout-defined p
   writeFileSync(path.join(checkout, '.hypervibe', 'spec.json'), JSON.stringify(edit));
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
   const saved = await runWithWorkspaceDirectories([checkout], async () => new SpecStore().get(project));
-  expect(saved?.source.kind).toBe('repo');
+  expect(saved?.source?.kind).toBe('repo');
   const spec = saved!.spec;
   expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({
     blocked: expect.stringContaining(`runtime account for rehearsal in Google project ${production}`),
