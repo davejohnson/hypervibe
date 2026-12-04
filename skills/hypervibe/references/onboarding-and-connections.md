@@ -186,7 +186,11 @@ same Google project can also supply access.
    private Hypervibe state for subsequent key updates. Removing the declaration
    retains the Google key. Deletion and rotation are outside this workflow.
 
-The existing Google project must have the reCAPTCHA Enterprise API enabled.
+If the Google project needs the reCAPTCHA Enterprise API, preview it with
+`hv_connections action="prepare" provider="google-recaptcha" project="<app>" environment="<environment>"`.
+An exact `scope="owner/repository#gcp:project-id"` also works. This setup
+uses your Google sign-in. Review the selected project and approve its saved plan
+in the browser, then verify the reCAPTCHA connection again.
 Its connected identity needs project read, key read, and permission for each
 requested operation: key listing/creation for a new key, update for domain and
 owner-label changes, and `recaptchaenterprise.keys.retrievelegacysecretkey` for
