@@ -4,6 +4,7 @@ import { get } from 'node:https';
 import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { GoogleHttpsFrontendReader } from '../adapters/providers/gcp/google-https-frontend-reader.js';
 import { googleFrontendName } from '../adapters/providers/gcp/tofu/gcp-https-load-balancer.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { inspectDomainSecurity, certificateIssuerProblem } from '../domain/services/domain-security.service.js';
@@ -39,13 +40,6 @@ export type FrontendObservation = { phase: 'authorize' | 'certificate' | 'serve'
 const fingerprint = (values: unknown) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const name = normalizeDnsName;
 
-async function providerGet(url: URL, accessToken: string) {
-  const res = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken }, redirect: 'error', signal: AbortSignal.timeout(12_000) });
-  if (res.status === 404) return undefined;
-  if (!res.ok) throw new Error('The selected Google frontend could not be read (HTTP ' + res.status + '). Check its reviewed project access.');
-  return await res.json() as unknown;
-}
-
 function directHealth(hostname: string, path: string, address: string): Promise<boolean> {
   const url = new URL(path, 'https://' + hostname);
   if (isIP(address) !== 4 || url.origin !== 'https://' + hostname || url.username || url.password || url.hash) return Promise.resolve(false);
@@ -63,21 +57,16 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const project = context.gcpProjectId;
   const short = googleFrontendName(context.environment.id, selected.hostname);
   const certificateRoot = 'projects/' + project + '/locations/global';
-  const certificate = (resource: string) => new URL('https://certificatemanager.googleapis.com/v1/' + certificateRoot + '/' + resource + '/' + short);
-  const compute = (resource: string) => new URL('https://compute.googleapis.com/compute/v1/projects/' + project + '/global/' + resource + '/' + short);
   const authId = certificateRoot + '/dnsAuthorizations/' + short;
-  const token = await context.adapter.engineAccessToken();
-  const auth = await providerGet(certificate('dnsAuthorizations'), token);
+  const google = new GoogleHttpsFrontendReader(project, context.region, short, await context.adapter.engineAccessToken());
+  const auth = await google.read('dnsAuthorizations');
   if (!auth) return { phase: 'authorize', records: [], fingerprint: 'absent', publicReady: false };
   const parsed = authSchema.safeParse(auth);
   if (!parsed.success || parsed.data.domain !== selected.hostname) throw new Error(proofError);
   const nativeProject = parsed.data.name.split('/')[1];
   if (!nativeProject || nativeProject !== project && !/^\d+$/.test(nativeProject)
     || parsed.data.name !== 'projects/' + nativeProject + '/locations/global/dnsAuthorizations/' + short) throw new Error(proofError);
-  const certMatches = (value: string, suffix: string) => [project, nativeProject].some(p => {
-    const resource = 'projects/' + p + '/locations/global/' + suffix;
-    return value === resource || value === '//certificatemanager.googleapis.com/' + resource;
-  });
+  const certMatches = (value: string, suffix: string) => google.matchesCertificateResource(value, nativeProject, suffix);
   const proof = parsed.data.dnsResourceRecord;
   const label = name(proof.name);
   if (!label.endsWith('.' + selected.hostname) || !/^_acme-challenge_[a-z0-9-]+\./.test(label) || !name(proof.data).endsWith('.authorize.certificatemanager.goog')) throw new Error(proofError);
@@ -90,8 +79,8 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   if (saved?.id !== authId || !storedProof.success || name(storedProof.data[0]!.name) !== label || name(storedProof.data[0]!.data) !== name(proof.data)) throw new Error(proofError);
   const records: DesiredDnsRecord[] = [{ key: 'certificate', purpose: 'verification', name: label, type: 'CNAME', values: [name(proof.data)], ttl: 300, proxied: false }];
   const stamp = [authId, label, name(proof.data)];
-  const cert = await providerGet(certificate('certificates'), token);
-  const forward = await providerGet(compute('forwardingRules'), token);
+  const cert = await google.read('certificates');
+  const forward = await google.read('forwardingRules');
   const c = cert === undefined ? undefined : certSchema.parse(cert).managed;
   if (c && (c.domains.length !== 1 || c.domains[0] !== selected.hostname || c.dnsAuthorizations.length !== 1
     || !certMatches(c.dnsAuthorizations[0]!, 'dnsAuthorizations/' + short))) throw new Error(proofError);
@@ -109,13 +98,13 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
     throw new Error('The managed certificate, retained Google forwarding rule or direct HTTPS health response could not be verified. Keep the current traffic records.');
   }
   const [proxy, urlMap, backend, neg, entry] = await Promise.all([
-    providerGet(compute('targetHttpsProxies'), token).then(v => z.object({ urlMap: z.string(), certificateMap: z.string() }).parse(v)),
-    providerGet(compute('urlMaps'), token).then(v => z.object({ defaultService: z.string(), hostRules: z.array(z.unknown()).default([]) }).parse(v)),
-    providerGet(compute('backendServices'), token).then(v => z.object({ loadBalancingScheme: z.literal('EXTERNAL_MANAGED'),
+    google.read('targetHttpsProxies').then(v => z.object({ urlMap: z.string(), certificateMap: z.string() }).parse(v)),
+    google.read('urlMaps').then(v => z.object({ defaultService: z.string(), hostRules: z.array(z.unknown()).default([]) }).parse(v)),
+    google.read('backendServices').then(v => z.object({ loadBalancingScheme: z.literal('EXTERNAL_MANAGED'),
       backends: z.array(z.object({ group: z.string() })).length(1) }).parse(v)),
-    providerGet(new URL('https://compute.googleapis.com/compute/v1/projects/' + project + '/regions/' + context.region + '/networkEndpointGroups/' + short), token)
+    google.read('networkEndpointGroups')
       .then(v => z.object({ networkEndpointType: z.literal('SERVERLESS'), cloudRun: z.object({ service: z.string(), tag: z.string().optional(), urlMask: z.string().optional() }) }).parse(v)),
-    providerGet(new URL(certificate('certificateMaps').href + '/certificateMapEntries/' + short), token)
+    google.read('certificateMapEntries')
       .then(v => z.object({ hostname: z.string(), certificates: z.array(z.string()).length(1) }).parse(v)),
   ]);
   const { serviceResourceName } = await import('./infrastructure-engine.js');
@@ -179,12 +168,8 @@ export async function verifyFrontendRelease(ctx: CommandContext, params: EngineP
   if (removingDns) return;
   if (getDnsOwnedDomain(context.environment, owner)) throw new Error('Finish the reviewed Google frontend DNS retirement before releasing its address.');
   const short = googleFrontendName(context.environment.id, prior.hostname);
-  const token = await context.adapter.engineAccessToken();
-  const project = context.gcpProjectId;
-  const [auth, address] = await Promise.all([
-    providerGet(new URL('https://certificatemanager.googleapis.com/v1/projects/' + project + '/locations/global/dnsAuthorizations/' + short), token),
-    providerGet(new URL('https://compute.googleapis.com/compute/v1/projects/' + project + '/global/addresses/' + short), token),
-  ]);
+  const google = new GoogleHttpsFrontendReader(context.gcpProjectId, context.region, short, await context.adapter.engineAccessToken());
+  const [auth, address] = await Promise.all([google.read('dnsAuthorizations'), google.read('addresses')]);
   const proof = auth === undefined ? prior.proofName : name(authSchema.parse(auth).dnsResourceRecord.name);
   if (!proof && !local && (prior.dnsPublication !== 'unstarted' || address !== undefined)) throw new Error('The original DNS proof could not be identified. Restore the DNS ownership journal to verify its retirement.');
   if (proof && (!proof.startsWith('_acme-challenge_') || !proof.endsWith('.' + prior.hostname) || (await values(proof, 'CNAME')).length)) {
@@ -275,18 +260,8 @@ export async function checkGoogleHttpsDns(ctx: CommandContext, params: EnginePla
 export async function googleHttpsAbsent(context: EngineContext, hostname: string, engine: Pick<OpenTofuEngine, 'inspectState'>): Promise<boolean> {
   if (getDnsOwnedDomain(context.environment, owner)) return false;
   const short = googleFrontendName(context.environment.id, hostname);
-  const project = context.gcpProjectId;
-  const cert = 'https://certificatemanager.googleapis.com/v1/projects/' + project + '/locations/global/';
-  const compute = 'https://compute.googleapis.com/compute/v1/projects/' + project + '/';
-  const resources = [
-    ...['dnsAuthorizations','certificates','certificateMaps'].map(type => cert + type + '/' + short),
-    cert + 'certificateMaps/' + short + '/certificateMapEntries/' + short,
-    ...['backendServices','urlMaps','targetHttpsProxies','addresses','forwardingRules'].map(type => compute + 'global/' + type + '/' + short),
-    compute + 'regions/' + context.region + '/networkEndpointGroups/' + short,
-  ];
-  const token = await context.adapter.engineAccessToken();
-  const live = await Promise.all(resources.map(url => providerGet(new URL(url), token)));
-  if (live.some(value => value !== undefined)) return false;
+  const google = new GoogleHttpsFrontendReader(context.gcpProjectId, context.region, short, await context.adapter.engineAccessToken());
+  if (!await google.allAbsent()) return false;
   const state = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth, configuration: { files: {}, resources: {} },
     project: value => stateSchema.parse(value).values?.root_module.resources.some(row => row.address.endsWith('.https')) ?? false });
   return state.ok && (!state.present || state.value === false);
