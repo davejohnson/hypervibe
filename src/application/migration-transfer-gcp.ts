@@ -83,6 +83,35 @@ const MANIFEST_FUNCTIONS = [
 ];
 
 /**
+ * Reads a running source at one moment: a held session exports its snapshot, fingerprints the
+ * tables inside it, and stays open while pg_dump reads the same snapshot. Otherwise a write
+ * between the fingerprint and the dump makes a faithful copy look different.
+ * Sets $SRC and $SNAPSHOT; `onFailure` runs when the source cannot be read this way.
+ */
+const frozenSource = (onFailure: string) => [
+  'rm -f /tmp/hold /tmp/frozen',
+  'mkfifo /tmp/hold',
+  // Paths stay in the shell: the session prints the snapshot, the fingerprint and a last line that says both are complete.
+  'PGTZ=UTC psql "$SOURCE_DATABASE_URL" -X -At -q -v ON_ERROR_STOP=1 < /tmp/hold > /tmp/frozen 2>/dev/null &',
+  'HOLD=$!',
+  'exec 3> /tmp/hold',
+  "cat >&3 <<'HV_FROZEN_SQL'",
+  'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;',
+  'SET LOCAL idle_in_transaction_session_timeout = 0;',
+  'SELECT pg_export_snapshot();',
+  POSTGRES_TRANSFER_MANIFEST_SQL + ';',
+  "SELECT 'hv-frozen';",
+  'HV_FROZEN_SQL',
+  `while ! grep -qx hv-frozen /tmp/frozen 2>/dev/null; do if ! kill -0 "$HOLD" 2>/dev/null; then ${onFailure}; fi; sleep 1; done`,
+  'SNAPSHOT=$(sed -n 1p /tmp/frozen)',
+  'SRC=$(sed -n 2p /tmp/frozen)',
+  `case "$SNAPSHOT" in ""|*[!0-9A-Fa-f-]*) ${onFailure} ;; esac`,
+  `case "$SRC" in '{"tables"'*'}') ;; *) ${onFailure} ;; esac`,
+];
+/** Ends the held session once the dump has been read. */
+const RELEASE_FROZEN_SOURCE = ['exec 3>&-', 'wait "$HOLD" 2>/dev/null || true'];
+
+/**
  * Verify-only database manifest (no copy): reports the manifest of
  * $SOURCE_DATABASE_URL and/or $DATABASE_URL, whichever this task can reach.
  */
@@ -225,8 +254,9 @@ export function databaseExportScript(options: SharedTargetOptions = {}): string 
     ...DATABASE_IDENTITY_FUNCTIONS,
     ...READ_SOURCE_IDENTITY,
     ...(options.sharedTarget ? SOURCE_FITS_SHARED_SERVER : []),
-    'SRC=$(manifest "$SOURCE_DATABASE_URL")',
-    'pg_dump --format=custom --no-owner --no-privileges "$SOURCE_DATABASE_URL" > /tmp/source.dump',
+    ...frozenSource('exit 1'),
+    'pg_dump --format=custom --no-owner --no-privileges --snapshot="$SNAPSHOT" "$SOURCE_DATABASE_URL" > /tmp/source.dump',
+    ...RELEASE_FROZEN_SOURCE,
     'curl -sf -X PUT -H "Content-Type: application/octet-stream" --upload-file /tmp/source.dump "$UPLOAD_URL"',
     `printf '${RESULT_MARKER}{"ok":true,"sourceIdentity":"%s","source":%s,"bytes":%s}\\n' "$SOURCE_IDENTITY" "$SRC" "$(wc -c < /tmp/source.dump)"`,
   ].join('\n');
@@ -305,11 +335,12 @@ export function databaseTransferScript(): string {
     ...DATABASE_IDENTITY_FUNCTIONS,
     ...READ_SOURCE_IDENTITY,
     ...READ_TARGET_IDENTITY,
-    'SRC=$(manifest "$SOURCE_DATABASE_URL")',
+    ...frozenSource('blocked "The source database could not be read at one point in time; no data was replaced."'),
     // A failed source dump must not destroy even a distinct target.
-    'if pg_dump --format=custom --no-owner --no-privileges "$SOURCE_DATABASE_URL" > /tmp/source.dump 2>/tmp/dump.log; then :; else',
+    'if pg_dump --format=custom --no-owner --no-privileges --snapshot="$SNAPSHOT" "$SOURCE_DATABASE_URL" > /tmp/source.dump 2>/tmp/dump.log; then :; else',
     '  DUMP=$?; blocked "The source database could not be read (pg_dump exit $DUMP); no data was replaced."',
     'fi',
+    ...RELEASE_FROZEN_SOURCE,
     ...guardedTargetReset(),
     'set +e',
     // Matching table contents cannot prove that schema objects were restored.

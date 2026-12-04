@@ -1,7 +1,7 @@
 {
  "scripts": {
-  "databaseTransferScript": "4f765af351626a80310a1b11680a4d1b554a98ac82e0973d4749231f159f021b",
-  "databaseExportScript": "c550d48083b478ba090555e37dc0aec6282039313f4cb8f1f45cc05632830df8",
+  "databaseTransferScript": "021511c5bee4aeadab2098148c074f57c44b9da756b83c54a294bed705ef18e1",
+  "databaseExportScript": "042db0411a528dec72a860b7493d5533fc3bfe6574831e5b13458202771e1554",
   "databaseRestoreScript": "e9465afeab922a345ad4cc2ae9cb6bb9252d9f0ecae329b5cccf42d7a5643520",
   "databaseManifestScript": "755550e6b6b59c31f9085458a2f1e95b70f3b71a40fc462d9c348d886668599d",
   "storageTransferScript": "cd1dbf02eaa1518bd50f86053386ab8760408d973fedd299fbb241ff0b36b5f3",
