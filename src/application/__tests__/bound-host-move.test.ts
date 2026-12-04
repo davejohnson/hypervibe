@@ -7,12 +7,17 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 
 afterEach(() => vi.restoreAllMocks());
 
-it('uses the verified source and host major versions for a populated consumer, even when the desired version matches the host', async () => {
+it.each([
+  [undefined, /staging.*PostgreSQL 18.*production.*PostgreSQL 16/],
+  [{ from: 'old', copiedAt: '2026-11-01T00:00:00Z' }, /staging.*PostgreSQL 18.*production.*PostgreSQL 16/],
+  [{ from: 'old', copiedAt: '2026-11-01T00:00:00Z', copyAttempt: { status: 'incomplete' } }, /Finish the current data migration/],
+  [{ from: 'old', copiedAt: '2026-11-01T00:00:00Z', release: { status: 'pending' } }, /Finish the current data migration/],
+] as const)('rehearses a populated database after an earlier migration has finished (%j)', async (migration, message) => {
   const project = { id: 'app', name: 'app' } as Project;
   const target = (id: string) => ({
     environment: { id, name: id, projectId: project.id, platformBindings: {
       provider: 'cloudrun', projectId: id + '-project', environmentId: 'us-central1',
-      engine: { kind: 'opentofu', database: { instanceName: id + '-instance' } },
+      engine: { kind: 'opentofu', database: { instanceName: id + '-instance' }, ...(id === 'staging' && { migration }) },
     } }, region: 'us-central1', gcpProjectId: id + '-project', runtimeServiceAccountEmail: 'runtime@' + id + '-project.iam.gserviceaccount.com',
     adapter: { engineAccessToken: async () => 'synthetic', engineConnection: () => ({ projectId: id + '-project' }) },
   }) as unknown as infrastructure.EngineContext;
@@ -38,6 +43,6 @@ it('uses the verified source and host major versions for a populated consumer, e
     production: { hosting: { ...hosting, gcpProjectId: host.gcpProjectId }, services: {}, database: { appAccess: 'database-only' } },
   } });
   const observed = await resolveDatabaseHost(ctx, project, spec, child, false);
-  expect(observed).toMatchObject({ blocked: expect.stringMatching(/staging.*PostgreSQL 18.*production.*PostgreSQL 16/) });
+  expect(observed).toMatchObject({ blocked: expect.stringMatching(message) });
   expect(reads.sort()).toEqual(['production', 'staging']);
 });

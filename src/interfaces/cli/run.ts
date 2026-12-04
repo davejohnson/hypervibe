@@ -45,6 +45,10 @@ export async function runCli(
       return 1;
     }
   }
+  if (argv[0] === 'diagram') {
+    const { runDiagram } = await import('./diagram.js');
+    return runDiagram(argv.slice(1), io);
+  }
   if (argv[0] === 'reviews') {
     const { runReviews } = await import('./reviews.js');
     return runReviews(argv.slice(1), io);
@@ -76,7 +80,7 @@ export async function runCli(
 
   // Help, version, and parse failures must not create or migrate local state.
   // Initialize only once we know a real command is going to execute.
-  if (options.initialize !== false) {
+  if (options.initialize !== false && invocation.command.id !== 'hv_review_wait') {
     initializeDatabase();
   }
 

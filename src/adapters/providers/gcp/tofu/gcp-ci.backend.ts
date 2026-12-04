@@ -15,6 +15,19 @@ export const CI_SCHEDULE_START_PERMISSIONS = ['cloudscheduler.jobs.get', 'clouds
 export const ciReleaseIdentity = (project: string): string => `${CI_RELEASE_ACCOUNT_ID}@${project}.iam.gserviceaccount.com`;
 export const ciWorkloadIdentityProvider = (number: string): string => `projects/${number}/locations/global/workloadIdentityPools/${CI_POOL_ID}/providers/${CI_PROVIDER_ID}`;
 
+export function ciTrustCondition(input: { repository: string; repositoryId: string; releases: GcpCiReleaseScope[] }) {
+  const scopes = input.releases.map(release => {
+    assertEngineCiIntent({ ...release, repository: input.repository });
+    const ref = `refs/heads/${release.branch}`;
+    const workflow = `${input.repository}/.github/workflows/hypervibe-release-${release.environmentName}.yml@${ref}`;
+    const events = release.autoDeploy ? "(assertion.event_name == 'push' || assertion.event_name == 'workflow_dispatch')" : "assertion.event_name == 'workflow_dispatch'";
+    return `(assertion.environment == '${release.environmentName}' && assertion.ref == '${ref}' && assertion.workflow_ref == '${workflow}' && ${events})`;
+  });
+  const condition = `assertion.repository_id == '${input.repositoryId}' && assertion.repository == '${input.repository}' && (${scopes.join(' || ')})`;
+  if (condition.length > 4096) throw new Error('The exact GitHub workflow restrictions exceed the Google identity provider condition limit.');
+  return condition;
+}
+
 /** Project-wide identities are reconciled once in shared engine state.
  * Contract: hashicorp/google's iam_workload_identity_pool_provider resource;
  * executable configuration is checked against the pinned provider in CI.
@@ -33,18 +46,10 @@ export function buildCiReleaseConfiguration(input: {
   const resource: Record<string, Record<string, unknown>> = {};
   const add = (type: string, key: string, config: Record<string, unknown>, name: string) => {
     (resource[type] ??= {})[key] = config;
-    resources[`${type}.${key}`] = { actionId: `ci-access:${key}`, kind: 'ci', name };
+    resources[`${type}.${key}`] = { actionId: `ci-access:${type}:${key}`, kind: 'ci', name };
   };
   const account = ciReleaseIdentity(input.projectId);
-  const scopes = input.releases.map(release => {
-    assertEngineCiIntent({ ...release, repository: input.repository });
-    const ref = `refs/heads/${release.branch}`;
-    const workflow = `${input.repository}/.github/workflows/hypervibe-release-${release.environmentName}.yml@${ref}`;
-    const events = release.autoDeploy ? "(assertion.event_name == 'push' || assertion.event_name == 'workflow_dispatch')" : "assertion.event_name == 'workflow_dispatch'";
-    return `(assertion.environment == '${release.environmentName}' && assertion.ref == '${ref}' && assertion.workflow_ref == '${workflow}' && ${events})`;
-  });
-  const condition = `assertion.repository_id == '${input.repositoryId}' && assertion.repository == '${input.repository}' && (${scopes.join(' || ')})`;
-  if (condition.length > 4096) throw new Error('The exact GitHub workflow restrictions exceed the Google identity provider condition limit.');
+  const condition = ciTrustCondition(input);
   const principal = `principalSet://iam.googleapis.com/projects/${input.projectNumber}/locations/global/workloadIdentityPools/${CI_POOL_ID}/attribute.repository_id/${input.repositoryId}`;
   const shared = buildGcpPreparationConfiguration({
     gcpProjectId: input.projectId, deployServiceAccountEmail: account,

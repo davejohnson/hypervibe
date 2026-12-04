@@ -1,3 +1,5 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
+import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
@@ -30,6 +32,7 @@ import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { syncMovedDomainRecord } from './moved-domain-record.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
@@ -164,6 +167,8 @@ async function runLaunch(ctx: CommandContext, params: {
 }): Promise<LaunchResult> {
   const environmentSpec = params.spec.environments[params.environmentName];
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
+  const sharedRecord = await syncMovedDomainRecord(ctx, params);
+  if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);
@@ -573,10 +578,10 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
     if (env?.deploy?.strategy !== 'branch' && !monitorsEnvironment(env)) return undefined;
     try {
       const needsCollector = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
-      const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection);
-      if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector))) return undefined;
+      const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection, fetch, access.tokens);
+      if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector, access.tokens))) return undefined;
     }
-    catch { return { status: 'blocked', message: 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.' }; }
+    catch (error) { return { status: 'blocked', message: RejectedCloudCredential.reason(error, 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.') }; }
   }
   const approved = approvedAccess.has('azure-setup');
   if (approved && !params.azureSubscriptionId) return { status: 'blocked', message: 'Approving Azure setup needs the azureSubscriptionId it was shown for.' };
@@ -667,8 +672,14 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     if (!ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const browser = browserAccessPlan(params, 'ci-release');
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
+      const recordedIdentities = releases.flatMap(scope => {
+        const member = ctx.repos.environments.findByProjectAndName(params.project.id, scope.environmentName);
+        const existing = (member?.platformBindings.engine as EngineBinding | undefined)?.ci;
+        return existing ? [{ ...existing, ...scope }] : [];
+      });
       const granted = await grantCiReleaseAccess({
-        ...access, projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
+        ...access, recordedIdentities, verifyLegacyWorkflows: () => verifyPublishedGcpWorkflows(github.adapter, repository, observed.default_branch, recordedIdentities),
+        projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
       });
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',

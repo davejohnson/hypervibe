@@ -1,9 +1,11 @@
-import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { environmentName } from '../domain/spec/environment-names.js';
+import { projectStateBindingSchema, type GoogleProjectOperator } from '../domain/spec/project-engine-state.js';
+import { selectedWorkerOperator } from '../application/project-management-state.js';
 import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
 import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { connectionRoles } from '../domain/services/connection-roles.js';
-import { requiredConnectionChecklist } from '../application/spec-connections.js';
+import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
 import { parseCredentialRef, resolveLocalSecretRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -46,8 +48,8 @@ const MIGRATION_ACCESS_OPTIONS = new Set(['action', 'provider', 'project', 'envi
 /** Resolve an environment's declared GCP target before admin secrets or provider operations. */
 function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   environment?: string; gcpProjectId?: string; scope?: string; region?: string; planningOrConfirming?: boolean;
-  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean;
-}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean } {
+  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean; checkWorkerAccess?: boolean;
+}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean; workerOperator?: GoogleProjectOperator } {
   const { environment, gcpProjectId, planningOrConfirming } = input;
   if (environment === undefined && !(planningOrConfirming && gcpProjectId !== undefined)) {
     return input.region ? { region: input.region } : {};
@@ -70,14 +72,16 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   }
   const region = input.region ?? hosting?.region;
   const placement = region ? { region } : {};
-  const environmentProjectId = hosting?.gcpProjectId;
+  const selected = environment !== undefined ? ctx.repos.environments.findByProjectAndName(project.id, environment) : null;
+  const operator = input.checkWorkerAccess && selected ? selectedWorkerOperator(ctx, project, selected, hosting?.gcpProjectId, region ?? 'us-central1') : undefined;
+  const environmentProjectId = operator?.environmentProjectId ?? hosting?.gcpProjectId;
   if (environment !== undefined && environmentProjectId !== undefined) {
     if (gcpProjectId !== undefined && gcpProjectId !== environmentProjectId) {
       throw new HvError('VALIDATION', 'The requested gcpProjectId differs from hosting.gcpProjectId for the selected environment.');
     }
-    const selected = ctx.repos.environments.findByProjectAndName(project.id, environment);
     const conflict = gcpEnvironmentBindingConflict(selected?.platformBindings, environmentProjectId, region ?? 'us-central1');
     if (conflict) throw new HvError('VALIDATION', conflict);
+    if (operator) return { ...placement, ...operator };
     if (input.prepare) {
       const members = selected ? [selected] : ctx.repos.environments.findByProjectId(project.id);
       const operatorOrUnknown = members.some(member => {
@@ -151,7 +155,8 @@ function providerDiscoveryEntry(metadata: Pick<
   'name' | 'displayName' | 'setupHelpUrl' | 'credentialsSchema' | 'credentials' | 'maturity' | 'lifecycle'
 >, context: ConnectionGuidanceContext = {}): ProviderDiscoveryEntry {
   const guidance = getConnectionGuidance(metadata.name, context);
-  const credentialFields = credentialFieldsFromSchema(metadata.credentialsSchema, {
+  const browserSignIn = metadata.credentials?.guidedSetupAction;
+  const credentialFields = browserSignIn ? undefined : credentialFieldsFromSchema(metadata.credentialsSchema, {
     exclude: metadata.credentials?.agentManagedKeys,
   });
   return {
@@ -160,8 +165,8 @@ function providerDiscoveryEntry(metadata: Pick<
     ...(metadata.maturity ? { maturity: metadata.maturity } : {}),
     ...(metadata.lifecycle ? { lifecycle: metadata.lifecycle } : {}),
     ...(credentialFields !== undefined ? { credentialFields } : {}),
-    ...(metadata.credentials?.defaultScalarKey ? { defaultScalarKey: metadata.credentials.defaultScalarKey } : {}),
-    ...(metadata.credentials?.guidedSetupAction ? { localSetup: { cloud: metadata.name, connectionAction: metadata.credentials.guidedSetupAction } } : {}),
+    ...(!browserSignIn && metadata.credentials?.defaultScalarKey ? { defaultScalarKey: metadata.credentials.defaultScalarKey } : {}),
+    ...(browserSignIn ? { localSetup: { cloud: metadata.name, connectionAction: browserSignIn } } : {}),
     ...(metadata.credentials?.environmentVariableAliases?.length
       ? { environmentVariableAliases: metadata.credentials.environmentVariableAliases }
       : {}),
@@ -221,9 +226,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
       budgetAccess: z.literal(true).optional().describe('Prepare project-scoped Google billing warning and notification channel access for the deploy identity.'),
-      workerAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly grant on-demand worker access: Google Workflows for the deployment identity, plus permission for the app runtime to run the worker waker and read pending work through the Cloud SQL Data API.'),
+      workerAccess: z.enum(['check', 'lifecycle']).optional().describe('For cloudrun preparation, check reads the current on-demand worker grants and API state without creating a plan. lifecycle previews or applies worker setup.'),
       secretScopeAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun, with environment: make secrets limited to named services (secret "services" in the spec) an access boundary. Creates one Google service identity per named service and narrows Secret Manager access so other identities cannot read those secrets. Needs a Google Cloud administrator sign-in (adminAuth="default" or adminAccessTokenRef). Preview, then confirm; hv_plan says when to run it again.'),
-      adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap or confirmed ordinary prepare. Migration access preparation uses these credentials automatically.'),
+      adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap, a read-only worker check or confirmed ordinary prepare. Migration access preparation uses these credentials automatically.'),
       adminCredentialsJson: z.string().optional().describe('action="prepare": one-time admin service account JSON. Not stored.'),
       adminCredentialsJsonRef: z.string().optional().describe('action="prepare": env:NAME or file:/absolute/path resolving to one-time admin service account JSON. Not stored.'),
       adminAccessToken: z.string().optional().describe('action="prepare": one-time OAuth admin access token. Not stored.'),
@@ -354,10 +359,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (repositoryContext !== undefined && provider && action !== 'describe') {
         return commandError('VALIDATION', 'repositoryContext is accepted only for discovery or describe.');
       }
-      const resolveGuidanceContext = async () => {
+      const resolveGuidanceContext = async (useCheckout = false) => {
         let project: Project | null;
         let repositoryUrl: string | undefined;
-        if (!repositoryContext) {
+        if (!repositoryContext && (!useCheckout || projectRef)) {
           project = projectRef ? await ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true }) : null;
         } else {
           const directories = currentWorkspaceDirectories() ?? [primaryWorkspaceDirectory()];
@@ -417,7 +422,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const required = spec ? requiredConnectionChecklist(ctx, spec, {
           environments: environment ? [environment] : undefined, gitRemoteUrl: project.gitRemoteUrl,
         }).required : [];
-        return commandSuccess({ project: { id: project.id, name: project.name }, connections: required },
+        return commandSuccess({ project: { id: project.id, name: project.name }, connections: spec?.environmentNames ? required.map(entry => ({ ...entry, environments: entry.environments.map(key => environmentName(spec.environmentNames, key)) })) : required },
           { hint: 'Follow each returned connectionAction with hv_connections. For other missing connections use action="describe" with the provider, project and scope.' });
       }
 
@@ -440,14 +445,18 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const keyRole = requestedAction === 'connect' && (provider !== 'github' || requestedKey === 'packageReadToken')
         ? pastedKeyRole(provider, requestedKey) : undefined;
       if (keyRole) {
+        const { project: contextProject } = provider === 'github' ? await resolveGuidanceContext(true)
+          : await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const keyScope = scope?.trim() || undefined;
         if (provider === 'github') {
+          const spec = contextProject && new SpecStore().preview(contextProject);
+          if (!spec || !usesGitHubImageKey(spec, environment)) return commandError('VALIDATION',
+            'This key is for a hosting environment that pulls its deployment image from GitHub. Select the project and environment that needs the key. For GitHub access, use provider="github" action="connect".');
           const signedIn = ctx.repos.connections.findByProviderAndScope('github', normalizeConnectionScope(keyScope) ?? null);
           if (signedIn?.status !== 'verified') {
             return commandError('VALIDATION', `The GitHub package key is added to a GitHub connection, and none is verified ${keyScope ? `for ${keyScope}` : 'yet'}. Sign in first with hv_connections provider="github" action="connect"${keyScope ? ', or leave scope out to add the key to the sign-in' : ''}, then call this again.`, { next: ['hv_connections'] });
           }
         }
-        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
         const result = await connectProviderKeyInBrowser({ provider, ...(provider === 'github' ? { credentialKey: keyRole.credentialKey } : {}),
           ...(keyScope ? { scope: keyScope } : {}), context: {
@@ -465,8 +474,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           });
       }
       if (requestedAction === 'connect' && provider === 'github') {
-        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
-        const repository = scope?.trim() || (contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined) || undefined;
+        const { project } = await resolveGuidanceContext();
+        let repository = scope?.trim() || parseGitHubRepoFromRemote(project?.gitRemoteUrl) || undefined;
+        if (!repository) {
+          const roots = currentWorkspaceDirectories() ?? [primaryWorkspaceDirectory()];
+          if (roots.length === 1 && (!project || project.id === (await runWithWorkspaceDirectories(roots,
+            async () => ctx.resolveProject({ readOnly: 'identity' })))?.id)) {
+            repository = parseGitHubRepoFromRemote(detectGitRemoteUrl(roots[0]) ?? undefined) ?? undefined;
+          }
+        }
         const { connectGitHub } = await import('../application/github-sign-in.js');
         const result = await connectGitHub({ ...(repository ? { repository } : {}) });
         if (result.status === 'failed') return commandError('PROVIDER_ERROR', result.message, { next: ['hv_connections'] });
@@ -514,7 +530,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
         if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
-        const { context: repositoryGuidance } = await resolveGuidanceContext();
+        const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
+        const { context: repositoryGuidance, project } = await resolveGuidanceContext(requestedImageKey);
+        const spec = requestedImageKey && project ? new SpecStore().preview(project) : undefined;
+        const formRoles = requestedImageKey && (!spec || !usesGitHubImageKey(spec, environment))
+          ? selectedRoles?.filter(name => name !== 'packageReadToken') : selectedRoles;
         const context: ConnectionGuidanceContext = {
           ...repositoryGuidance,
           ...(environment ? { environment } : {}),
@@ -523,7 +543,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const metadata = providerRegistry.getMetadata(provider) ?? secretManagerRegistry.getMetadata(provider)!;
         return commandSuccess({
           provider: role ? { name: provider, displayName: metadata.displayName } : providerDiscoveryEntry(metadata, context),
-          connectionSetup: connectionSetupDetails(provider, { ...context, ...(selectedRoles ? { requiredCredentialKeys: selectedRoles } : {}) }),
+          connectionSetup: connectionSetupDetails(provider, { ...context, ...(formRoles ? { requiredCredentialKeys: formRoles } : {}) }),
         }, { hint: 'Setup guidance only; no credential was resolved, connection verified, or setup preview created. Provider-owned bootstrap takes precedence. Preserve the complete returned URL and review the remaining manual fields.' });
       }
       const sharedGcpFields = {
@@ -597,6 +617,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && workerAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'workerAccess is supported only when preparing the shared cloudrun connection.');
       }
+      if (workerAccess === 'check' && (requestedAction !== 'prepare' || confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
+        return commandError('VALIDATION', 'Use action="prepare" to check worker permissions on their own. Omit confirmation and other preparation options.');
+      }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
         const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
@@ -617,7 +640,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && [adminJsonSupplied, adminTokenSupplied, adminDefaultSupplied].filter(Boolean).length > 1) {
         return commandError('VALIDATION', 'Pass one admin authentication method for action="prepare": default Google credentials, service-account JSON, or an access token.');
       }
-      if (requestedAction === 'prepare' && !confirm && (adminJsonSupplied || adminTokenSupplied || adminDefaultSupplied)) {
+      if (requestedAction === 'prepare' && workerAccess !== 'check' && !confirm && (adminJsonSupplied || adminTokenSupplied || adminDefaultSupplied)) {
         return commandError('VALIDATION', 'Admin credentials are accepted only with confirm=true for action="prepare".', {
           hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
         });
@@ -746,7 +769,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare') {
         const targetProject = project ?? ctx.resolveProjectOrThrow();
         const selection = gcpSetupSelection(ctx, targetProject, { environment, gcpProjectId, region, planningOrConfirming: true, prepare: true, migrationSourceEnvironment,
-          transferSourceProvider: transferAccess?.sourceProvider });
+          transferSourceProvider: transferAccess?.sourceProvider, checkWorkerAccess: workerAccess === 'check' });
+        if (selection.workerOperator && deployServiceAccountEmail && deployServiceAccountEmail !== selection.workerOperator.deployment.email) {
+          return commandError('VALIDATION', 'The requested deployment account differs from the operator for the selected environment.');
+        }
         const resolvedAdminCredentialsJson = adminCredentialsJsonRef
           ? resolveLocalSecretRef(adminCredentialsJsonRef)
           : adminCredentialsJson;
@@ -844,7 +870,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             confirmation: { message, retryInput, completeInput: true },
           };
         }
-        if (migrationAccess) return commandSuccess({ ...projectContext, ...payload });
+        if (migrationAccess || workerAccess === 'check') return commandSuccess({ ...projectContext, ...payload });
         return commandSuccess({ ...projectContext, ...payload }, payload.mode === 'preview'
           ? { hint: 'Recommended: re-run with confirm=true and adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.' }
           : { next: ['hv_plan'] });

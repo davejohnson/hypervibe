@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
 import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ListTasksCommand, ECSClient, type Service, type Task } from '@aws-sdk/client-ecs';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
@@ -62,7 +63,7 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
 }
 
 export class AwsWorkloadDiagnostics {
-  constructor(private readonly connection: AwsEngineCredentials) {}
+  constructor(private readonly connection: AwsEngineCredentials, private readonly onCredentialRejected?: () => boolean) {}
   private binding(environment: Environment, name: string): EngineWorkloadBinding {
     const b = workloadBinding(environment, name);
     if (!/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(b.region) || !b.serviceId.startsWith(`arn:aws:ecs:${b.region}:${this.connection.accountId}:`)
@@ -71,7 +72,10 @@ export class AwsWorkloadDiagnostics {
     return b;
   }
   private async access(region: string) {
-    const auth = await awsEngineAuthentication({ ...this.connection, region }).catch(() => { throw new Error('AWS deploy-role authentication failed; no workload observation was made.'); });
+    const auth = await awsEngineAuthentication({ ...this.connection, region }, undefined, undefined, this.onCredentialRejected).catch(error => {
+      if (error instanceof RejectedCloudCredential) throw error;
+      throw new Error('AWS deploy-role authentication failed; no workload observation was made.');
+    });
     return { options: { region, maxAttempts: 1, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } }, redact: [...auth.redact, auth.env.AWS_ACCESS_KEY_ID!, this.connection.accessKeyId] };
   }
   async readProviderLogs(request: ProviderRuntimeLogsRequest): Promise<ProviderRuntimeLogsResult> {

@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -55,13 +56,25 @@ function sameFiles(left, right) {
   return left.size === right.size && [...left].every(([name, bytes]) => right.get(name)?.equals(bytes) === true);
 }
 
+function desktopClient(buildDirectory) {
+  try {
+    return JSON.parse(readFileSync(path.join(buildDirectory, 'adapters/providers/gcp/google-desktop-client.json'), 'utf8'));
+  } catch {
+    throw new Error('Google desktop registration is missing or unreadable.');
+  }
+}
+
 try {
   assert.match(expectedVersion, /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
   assert.equal(JSON.parse(readFileSync(path.join(server, 'package.json'), 'utf8')).version,
     expectedVersion, 'Bundled package version does not match this build');
+  assert(isDeepStrictEqual(desktopClient(path.join(sourceRoot, 'src')), desktopClient(path.join(server, 'dist'))),
+    'Bundled Google desktop registration does not match this build.');
   const canonical = skillFiles(path.join(sourceRoot, 'skills/hypervibe'));
   const bundled = skillFiles(path.join(server, 'skills/hypervibe'));
   assert(sameFiles(bundled, canonical), 'Bundled skill does not match the canonical release skill');
+  const architecture = skillFiles(path.join(server, 'skills/hypervibe-architecture'));
+  assert(sameFiles(architecture, skillFiles(path.join(sourceRoot, 'skills/hypervibe-architecture'))), 'Bundled architecture skill differs from the release');
   assert(existsSync(path.join(resources, 'runtime/node')), 'Bundled Node runtime is missing');
   assert(existsSync(path.join(server, 'dist/index.js')), 'Bundled server entrypoint is missing');
 
@@ -160,6 +173,7 @@ try {
   installArguments([]);
   const installed = path.join(home, '.agents/skills/hypervibe');
   assert(sameFiles(skillFiles(installed, true), bundled), 'Installed skill differs from the bundled workflow');
+  assert(sameFiles(skillFiles(path.join(home, '.agents/skills/hypervibe-architecture'), true), architecture), 'Installed architecture skill differs from the release');
   const receipt = readFileSync(path.join(installed, '.hypervibe-install.json'));
   assert.equal(check('current').installedVersion, expectedVersion);
   assert.deepEqual(readFileSync(path.join(installed, '.hypervibe-install.json')), receipt, 'Read-only check changed the receipt');

@@ -191,7 +191,7 @@ describe('connection guidance', () => {
     expect(new URL(keyUrl).searchParams.get('description')).toBe('livetrainer: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
     expect(both.setupUrls).toEqual([`Create the Railway image key: ${keyUrl}`]);
     expect(both.notes!.at(-1)).toContain('Railway also needs one pasted key to pull the app\'s private image');
-    expect(both.notes!.at(-1)).toContain('hv_connections provider="github" action="connect" role="packageReadToken"');
+    expect(both.notes!.at(-1)).toContain('hv_connections project="livetrainer" provider="github" action="connect" role="packageReadToken"');
     expect(JSON.stringify(both)).not.toMatch(/HYPERVIBE_GITHUB_TOKEN|scopes=repo/);
   });
 

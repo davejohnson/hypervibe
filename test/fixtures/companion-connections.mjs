@@ -9,6 +9,11 @@ import { projectSpecSchema } from '../../dist/domain/spec/spec.schema.js';
 
 globalThis.fetch = async (url) => {
   if (String(url).endsWith('/actions/workflows')) return Response.json({ total_count: 1, workflows: [{ id: 101, name: 'Hypervibe / release', path: '.github/workflows/hypervibe-release.yml', state: 'active' }] });
+  if (process.argv[2] === 'browser-github') {
+    if (String(url).endsWith('/user')) return Response.json({ login: 'octo', id: 42 });
+    if (String(url).includes('/user/installations?')) return Response.json({ installations: [] });
+    if (String(url).endsWith('/repos/example/companion-contract')) return new Response(null, { status: 404 });
+  }
   throw new Error('Offline companion contract test');
 };
 process.env.HYPERVIBE_SECRET_KEY = '00'.repeat(32);
@@ -39,7 +44,13 @@ if (!existsSync('.git')) {
   writeFileSync('.hypervibe/spec.json', JSON.stringify(spec));
   // "verified-github" as an argument gives the deployment test a usable GitHub
   // connection; the connections test keeps the plain pending one.
-  if (process.argv[2] === 'verified-github') {
+  if (process.argv[2] === 'browser-github') {
+    const { getSecretStore } = await import('../../dist/adapters/secrets/secret-store.js');
+    const expires = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+    new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: null, credentialsEncrypted: getSecretStore().encryptObject({
+      apiToken: 'fixture-access', refreshToken: 'fixture-refresh', login: 'octo', userId: 42, accessExpiresAt: expires, refreshExpiresAt: expires,
+    }) }]);
+  } else if (process.argv[2] === 'verified-github') {
     const { getSecretStore } = await import('../../dist/adapters/secrets/secret-store.js');
     const connections = new ConnectionRepository();
     connections.updateStatus(connections.create({ provider: 'github', scope, credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'fixture-token' }) }).id, 'verified');

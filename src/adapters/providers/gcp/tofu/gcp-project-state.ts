@@ -28,7 +28,7 @@ export function googleProjectStoreConfiguration(store: Store, deploymentEmail: s
   requireStoreEvidence(/^[1-9]\d*$/.test(projectNumber) && /^[a-z][a-z0-9-]*@/.test(deploymentEmail) && deploymentEmail.endsWith('@' + project + '.iam.gserviceaccount.com'));
   const member = 'serviceAccount:' + deploymentEmail;
   const bucketRef = '${google_storage_bucket.state.name}', ringRef = '${google_kms_key_ring.state.id}', tag = '${google_tags_tag_value.state.id}';
-  const resource = {
+  const resource: Record<string, Record<string, unknown>> = {
     google_storage_bucket: { state: { project, location: region, name: bucket, uniform_bucket_level_access: true, public_access_prevention: 'enforced',
       versioning: [{ enabled: true }], force_destroy: false, labels, lifecycle: protect } },
     google_kms_key_ring: { state: { project, location: region, name: bucket, lifecycle: protect } },
@@ -41,6 +41,10 @@ export function googleProjectStoreConfiguration(store: Store, deploymentEmail: s
       bucket: { parent: '//storage.googleapis.com/projects/_/buckets/' + bucketRef, location: region, tag_value: tag },
       ring: { parent: '//cloudkms.googleapis.com/' + ringRef, location: region, tag_value: tag },
     },
+  };
+  // Deny policies can be administered only through an organization. A project
+  // without one keeps its tags, so the policy can be added if it joins one.
+  if (store.denyPolicy !== 'no-organization') Object.assign(resource, {
     // An application may inherit project-wide storage.objectUser. Adding a
     // bucket allow grant alone would leave it able to replace team state.
     google_iam_deny_policy: { state: { parent: attachment(projectNumber), name: bucket, display_name: 'Protect project infrastructure state',
@@ -49,7 +53,7 @@ export function googleProjectStoreConfiguration(store: Store, deploymentEmail: s
         denied_permissions: denied, denial_condition: [{ title: 'Project state storage and encryption key',
           expression: "resource.matchTagId('${google_tags_tag_key.state.id}', '${google_tags_tag_value.state.id}')" }] }] }],
       depends_on: ['google_tags_location_tag_binding.bucket', 'google_tags_location_tag_binding.ring'], lifecycle: protect } },
-  };
+  });
   return configuration(store, resource, bucket);
 }
 
@@ -77,6 +81,14 @@ export async function inspectGoogleStateApi(store: Store, token: string): Promis
   const service = await readGoogle('https://serviceusage.googleapis.com/v1/' + name, token);
   requireStoreEvidence(typeof service === 'object' && service.name === name && ['ENABLED', 'DISABLED'].includes(String(service.state)));
   return { projectNumber, kms: service.state === 'ENABLED' ? 'enabled' : 'disabled' };
+}
+
+/** Only a readable, active project that names no parent proves there is no organization. A folder always belongs to one. */
+export async function inspectGoogleOrganization(store: Store, token: string): Promise<'present' | 'none' | 'unknown'> {
+  const project = await readGoogle('https://cloudresourcemanager.googleapis.com/v3/projects/' + store.project, token);
+  if (typeof project !== 'object' || project.projectId !== store.project || project.state !== 'ACTIVE' || !/^projects\/[1-9]\d*$/.test(String(project.name))) return 'unknown';
+  if (!Object.hasOwn(project, 'parent')) return 'none';
+  return typeof project.parent === 'string' && /^(?:organizations|folders)\/[1-9]\d*$/.test(project.parent) ? 'present' : 'unknown';
 }
 
 type GoogleName = 'absent' | 'unknown' | { name: string };
@@ -167,7 +179,7 @@ export function googleProjectStoreFromState(store: Store, raw: unknown, email: s
   const bucket = row('google_storage_bucket.state'), ring = row('google_kms_key_ring.state'), key = row('google_kms_crypto_key.state');
   const bucketGrant = row('google_storage_bucket_iam_member.state'), keyGrant = row('google_kms_crypto_key_iam_member.state');
   const tag = row('google_tags_tag_key.state'), tagValue = row('google_tags_tag_value.state');
-  const bucketTag = row('google_tags_location_tag_binding.bucket'), ringTag = row('google_tags_location_tag_binding.ring'), policy = row('google_iam_deny_policy.state');
+  const bucketTag = row('google_tags_location_tag_binding.bucket'), ringTag = row('google_tags_location_tag_binding.ring');
   const member = 'serviceAccount:' + email, ringId = keyRing(store);
   requireStoreEvidence(projectStoreTags(bucket.labels) && projectStoreTags(key.labels) && bucket.id === store.bucket && bucket.name === store.bucket && bucket.project === store.project && String(bucket.project_number) === number &&
     String(bucket.location).toLowerCase() === store.region && bucket.force_destroy === false && bucket.public_access_prevention === 'enforced' &&
@@ -175,11 +187,15 @@ export function googleProjectStoreFromState(store: Store, raw: unknown, email: s
     ring.id === ringId && key.id === ringId + '/cryptoKeys/engine' && key.key_ring === ringId && key.purpose === 'ENCRYPT_DECRYPT' &&
     bucketGrant.member === member && [store.bucket, 'b/' + store.bucket].includes(String(bucketGrant.bucket)) && bucketGrant.role === 'roles/storage.objectAdmin' &&
     keyGrant.member === member && keyGrant.crypto_key_id === key.id && keyGrant.role === 'roles/cloudkms.cryptoKeyEncrypterDecrypter');
+  // Google records the key ring's tag binding under the project number, whichever form was sent.
   requireStoreEvidence(tag.parent === 'projects/' + number && tag.short_name === store.bucket && /^tagKeys\/\d+$/.test(String(tag.id)) &&
     tagValue.short_name === 'private' && tagValue.parent === tag.id && /^tagValues\/\d+$/.test(String(tagValue.id)) &&
-    bucketTag.parent === '//storage.googleapis.com/projects/_/buckets/' + store.bucket && ringTag.parent === '//cloudkms.googleapis.com/' + ringId &&
-    [bucketTag, ringTag].every(binding => binding.tag_value === tagValue.id && binding.location === store.region) &&
-    policy.name === store.bucket && policy.parent === attachment(number));
+    bucketTag.parent === '//storage.googleapis.com/projects/_/buckets/' + store.bucket && ['//cloudkms.googleapis.com/' + ringId, '//cloudkms.googleapis.com/' + ringId.replace('projects/' + store.project + '/', 'projects/' + number + '/')].includes(String(ringTag.parent)) &&
+    [bucketTag, ringTag].every(binding => binding.tag_value === tagValue.id && binding.location === store.region));
+  // The reviewed graph for a project without an organization has no policy row, and any extra row is rejected above.
+  if (store.denyPolicy === 'no-organization') return store;
+  const policy = row('google_iam_deny_policy.state');
+  requireStoreEvidence(policy.name === store.bucket && policy.parent === attachment(number));
   const rules = Array.isArray(policy.rules) && policy.rules.length === 1 ? policy.rules[0]?.deny_rule : undefined;
   const rule = Array.isArray(rules) && rules.length === 1 ? rules[0] : undefined;
   requireStoreEvidence(rule && JSON.stringify(rule.denied_principals) === '["principalSet://goog/public:all"]' &&

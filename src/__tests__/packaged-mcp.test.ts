@@ -13,10 +13,10 @@ describe('fresh npm package over stdio', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-packaged-mcp-'));
     const staging = path.join(directory, 'staging');
     mkdirSync(staging);
-    const run = (command: string, args: string[], cwd = root) => {
+    const run = (command: string, args: string[], cwd = root, env: NodeJS.ProcessEnv = {}) => {
       const result = spawnSync(command, args, {
         cwd, encoding: 'utf8', timeout: 90_000, maxBuffer: 2 * 1024 * 1024,
-        env: { ...process.env, npm_config_cache: path.join(directory, 'npm-cache') },
+        env: { ...process.env, ...env, npm_config_cache: path.join(directory, 'npm-cache') },
       });
       expect(result.error?.message, result.stderr).toBeUndefined();
       expect(result.status, result.stderr || result.stdout).toBe(0);
@@ -24,10 +24,22 @@ describe('fresh npm package over stdio', () => {
     };
     try {
       const metadata = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+      const source = path.join(directory, 'release-source');
+      cpSync(path.join(root, 'src'), path.join(source, 'src'), { recursive: true });
+      for (const file of ['tsconfig.json', 'tsconfig.build.json', 'package.json']) cpSync(path.join(root, file), path.join(source, file));
+      symlinkSync(path.join(root, 'node_modules'), path.join(source, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+      const clientId = '123456789-hypervibetest.apps.googleusercontent.com';
+      const clientSecret = 'GOCSPX-' + 'x'.repeat(28);
+      run(process.execPath, [path.join(root, 'scripts/configure-google-desktop-client.mjs')], source, {
+        HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION: JSON.stringify({ installed: {
+          client_id: clientId, client_secret: clientSecret, redirect_uris: ['http://localhost'],
+          auth_uri: 'https://accounts.google.com/o/oauth2/auth', token_uri: 'https://oauth2.googleapis.com/token',
+        } }),
+      });
       // Emit actual current sources once, independent of any shared/stale dist.
       // Full type validation remains the normal separate typecheck gate.
       run(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
-        '-p', path.join(root, 'tsconfig.build.json'), '--noCheck',
+        '-p', path.join(source, 'tsconfig.build.json'), '--noCheck',
         '--declaration', 'false', '--declarationMap', 'false', '--sourceMap', 'false',
         '--outDir', path.join(staging, 'dist'),
       ]);
@@ -51,7 +63,7 @@ describe('fresh npm package over stdio', () => {
       const [packed] = JSON.parse(run('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', directory], staging));
       const files = (packed.files as { path: string }[]).map(file => file.path);
       expect(files).toEqual(expect.arrayContaining([
-        'dist/mcp.js', 'skills/hypervibe/SKILL.md',
+        'dist/mcp.js', 'skills/hypervibe/SKILL.md', 'skills/hypervibe-architecture/SKILL.md',
         'node_modules/@azure/identity/package.json', 'node_modules/@azure/msal-node/package.json',
         'dist/agent-plugins/codex/plugin.json', 'dist/agent-plugins/codex/mcp.json',
         'dist/agent-plugins/claude/.claude-plugin/plugin.json', 'dist/agent-plugins/claude/.mcp.json',
@@ -85,6 +97,8 @@ describe('fresh npm package over stdio', () => {
         mkdirSync(path.dirname(destination), { recursive: true });
         symlinkSync(path.join(root, 'node_modules', name), destination, process.platform === 'win32' ? 'junction' : 'dir');
       }
+      cpSync(path.join(root, 'test/fixtures/packaged-google-sign-in.mjs'), path.join(installed, 'test-google-sign-in.mjs'));
+      run(process.execPath, ['test-google-sign-in.mjs', clientId, clientSecret], installed);
       const report = JSON.parse(run(process.execPath, [path.join(root, 'scripts/smoke-mcp-package.mjs'), installed]));
       expect(report.kind).toBe('sdk-stdio-contract');
       expect(report.version).toBe(metadata.version);

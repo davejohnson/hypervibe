@@ -41,6 +41,7 @@ struct ConnectionsView: View {
                 providers: catalog?.providers ?? [],
                 connections: catalog?.connections ?? [],
                 initialProvider: preselectedProvider,
+                onGitHubSignIn: { try await model.connectGitHub(projectID: project.id) },
                 onDescribe: { provider, scope in
                     try await model.describeConnection(projectID: project.id, provider: provider, scope: scope)
                 }
@@ -349,6 +350,7 @@ private struct AddConnectionView: View {
     let providers: [ProviderCatalogEntry]
     let connections: [ConnectionSummary]
     let initialProvider: String?
+    let onGitHubSignIn: () async throws -> GitHubSignInStep
     let onDescribe: (String, String) async throws -> ConnectionGuidance
     let onSubmit: (ConnectionRequest) async throws -> ConnectionMutationResult
 
@@ -371,12 +373,14 @@ private struct AddConnectionView: View {
         providers: [ProviderCatalogEntry],
         connections: [ConnectionSummary],
         initialProvider: String?,
+        onGitHubSignIn: @escaping () async throws -> GitHubSignInStep,
         onDescribe: @escaping (String, String) async throws -> ConnectionGuidance,
         onSubmit: @escaping (ConnectionRequest) async throws -> ConnectionMutationResult
     ) {
         self.providers = providers
         self.connections = connections
         self.initialProvider = initialProvider
+        self.onGitHubSignIn = onGitHubSignIn
         self.onDescribe = onDescribe
         self.onSubmit = onSubmit
         _selectedProviderName = State(initialValue: initialProvider)
@@ -397,16 +401,21 @@ private struct AddConnectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Add Provider Connection")
                         .font(.title3.weight(.semibold))
-                    Text("Credentials are sent directly to Hypervibe and are not saved by this app.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if selectedProviderName != "github" {
+                        Text("Credentials are sent directly to Hypervibe and are not saved by this app.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
             }
             .padding(16)
             Divider()
 
-            if let provider = selectedProvider {
+            if let provider = selectedProvider, provider.name == "github" {
+                GitHubSignInView(supported: provider.localSetup?.connectionAction == "connect",
+                    connect: onGitHubSignIn, back: clearCredentialState, close: { dismiss() })
+            } else if let provider = selectedProvider {
                 providerForm(provider)
             } else {
                 providerPicker
@@ -812,7 +821,7 @@ private struct AddConnectionView: View {
     }
 
     private func loadGuidance() async {
-        guard let requestedProvider = selectedProviderName else { return }
+        guard let requestedProvider = selectedProviderName, requestedProvider != "github" else { return }
         let requestedScope = scope
         let requestID = UUID()
         guidanceRequestID = requestID

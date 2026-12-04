@@ -56,6 +56,18 @@ Keep resource naming in the shared deterministic naming policy. Provider adapter
 
 Treat naming changes as lifecycle changes, not cosmetic string edits. Audit spec, plan, apply, observation/status, import, uncertain-write recovery, runtime wiring, generated CI, and teardown together. Existing provider IDs, recorded physical names, explicit names, and recovery markers outrank new defaults; never automatically rename or replace them. Legacy-name discovery is read-only and must block unknown or ambiguous ownership before a new create.
 
+An environment rename is a desired-state edit. The committed top-level
+`environmentNames` maps an immutable environment key to its public name. Keys
+remain authoritative for provider and CI identities, including GitHub environment
+secret destinations, dotenv files, release contracts, ownership records and
+engine partitions. CLI and MCP show public names in the editable spec and accept
+them as environment selectors. The companion selects its existing release workflow
+by immutable key. Hosted v1 receipts keep their authorization key in `name` and
+supply `displayName` for a renamed environment. An occupied destination is
+blocked. A Google teardown row may retain its history under the original key
+after verified cleanup with empty resource bindings. Other retained bindings
+require a different public name or their own verified retirement.
+
 ## DG-045
 
 A cross-provider naming change is incomplete until tests cover the affected native namespaces, two environments with the same logical names, normalization/truncation collisions, preserved legacy bindings, and mutation-free noop. Exercise real adapters and shared plan/apply paths with independently sourced provider contracts where available; a formatter snapshot, source-string assertion, or matching mock alone is not lifecycle or live API evidence. Extend these cases when adding a provider instead of copying its predecessor's naming code.
@@ -182,6 +194,16 @@ A committed Git revert can restore an earlier desired setup. A new clone can imp
 
 Planning and source inspection use the recorded setup and provider identities. Review and record changed checkout inputs with `hv_spec` before planning from them. Migration reviews a new destination or a required target database version before saving that change and preparing local dotenv files. Planning may journal a plan in Hypervibe’s local store.
 
+## Records shared between computers
+
+Several people work on one app, and every environment is treated the same. Hypervibe's code does not single out an environment by its name. How much an environment matters is a judgement: Hypervibe reports the signals (name, addresses, age, traffic, database size, what the person said it is for) and the assistant weighs them together before a risky change such as a deletion. People coordinate their own changes. Hypervibe adds one basic guard: a write to a shared record replaces exactly the copy that computer last read, so two changes cannot both land.
+
+When something was changed at a provider outside Hypervibe, Hypervibe does not guess. It says what it found, suggests what to do, and follows the person's decision. Before asking which copy to use, it uses what the person has already said they are doing to suggest the answer.
+
+For an environment with `hosting.managementState: project`, the copy in the project's cloud storage is the one everyone works from, and a computer's own records are a working copy. A computer with no copy uses the shared one and says so. A computer holding the only copy publishes it. When both exist and differ, Hypervibe does not work out which is right: it stops and asks one question, use the shared copy or keep this computer's copy, and the answer is given explicitly (`sharedRecord="use-shared"` or `"keep-local"`). A shared copy that cannot be read is unknown, never absent, and stops whatever depends on it. Changes made by hand at a provider are not modelled.
+
+This covers the record of a moved address on Google Cloud ([data migration](../data-migration.md#stop-forwarding-a-moved-hostname)). The other records kept outside the repository, AWS, Azure and environments with `managementState: local` still live on one computer.
+
 ## Runtime configuration ownership
 
 Existing Railway services can retire specific names with `services.<name>.removeEnvVars`. Shared configuration still applies to other services. A filtered plan may retire only the names explicitly selected for its services. Review and confirm retirement after a compatible release is running. OpenTofu-managed clouds currently block service-specific retirement.
@@ -215,6 +237,27 @@ ambiguous persistence must never trigger replacement, restart or an empty-volume
 repair. Explicit fresh initialization remains confined to the eligibility and
 confirmation boundaries in [database provisioning recovery](../database-provision-recovery.md)
 and [initialization/bootstrap](../database-initialization-bootstrap.md).
+
+Railway can detach a datastore volume when its service is deleted. A reviewed
+PostgreSQL or Redis teardown can resume using the bound volume ID after verifying
+service absence, the original project, environment and mount, and an explicit
+null service ID. Check every project environment for other active instances
+before deleting that disk. Verify the project no longer lists the exact disk
+before reporting completion. A retained datastore or saved volume target without
+a disk ID cannot establish which disk the teardown covers. Preserve its binding
+and service until the original disk identity is recorded and reviewed.
+
+After a partial database teardown, `hv_status` checks the bound disk without a
+provider write. An explicit deletion marker on its recorded instance proves
+pending deletion. A remaining project disk without an active instance has no
+project-level deletion status. Railway documents a recoverable deletion window
+of up to 48 hours. Neither the missing instance nor elapsed time proves the disk
+is gone or establishes its billing status. Once the project confirms disk
+absence and the service is gone, a new plan can clear the local record.
+Applying that plan rechecks both identities without another provider delete.
+An older plan that did not review disk deletion requires a fresh plan before
+a Railway database teardown can delete a recorded disk.
+[Railway volume deletion and restoration](https://docs.railway.com/volumes/reference#deletion-and-restoration)
 
 Keep database issuer references intact and reconcile missing legacy identity
 metadata through the isolated reviewed repair, preserving every recorded field.
@@ -263,7 +306,7 @@ External sender verification remains pending until observed complete. Follow
 [delivery-event signing](../sendgrid-webhook-signing.md) and
 [Inbound Parse signing](../sendgrid-inbound-signing.md); their unsupported security
 transitions must not be replaced with deletion and recreation.
-[Disposable test inboxes](../disposable-inbound-email.md) use separate create-only SendGrid and DNS approvals for a new Google staging hostname.
+[Disposable test inboxes](../disposable-inbound-email.md) use separate SendGrid creation and DNS approvals for a new Google staging hostname. An unacknowledged private creation attempt can support a DNS-only browser review if fresh account and exact-route reads agree on the original configuration. Applying or recovering the single MX preserves the unacknowledged attempt. The route stays externally managed. After verified replacement delivery, separate retirement approvals remove the exact old MX and test-only parse setting.
 
 Declared generic webhooks are configuration only; they do not authorize vendor
 API calls. Compose callbacks from the exact public-service binding and a

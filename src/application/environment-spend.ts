@@ -1,3 +1,4 @@
+import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { redactCommandEnvelope, type CommandEnvelope } from './results.js';
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -24,7 +25,7 @@ async function environmentSpend(engine: CloudEngine, ctx: CommandContext, projec
     }, 3_000);
   });
   try { return await Promise.race([deadline, engine.readSpend({ ctx, project, environment, spec, signal: controller.signal })]); }
-  catch { return unknownSpend('The cloud billing report could not be read. Access, reporting delays or a provider error may affect availability.'); }
+  catch (error) { return unknownSpend(RejectedCloudCredential.reason(error, 'The cloud billing report could not be read. Access, reporting delays or a provider error may affect availability.')); }
   finally { clearTimeout(timer); }
 }
 
@@ -37,7 +38,7 @@ async function environmentAlarms(engine: CloudEngine, ctx: CommandContext, proje
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<AlarmReport>(resolve => { timer = setTimeout(() => { resolve(unknownAlarms('The cloud alarm read timed out.')); controller.abort(); }, 8_000); });
   try { return await Promise.race([deadline, engine.readAlarms({ ctx, project, environment, spec, signal: controller.signal })]); }
-  catch { return unknownAlarms('The cloud alarms could not be read. Check the cloud connection and try again.'); }
+  catch (error) { return unknownAlarms(RejectedCloudCredential.reason(error, 'The cloud alarms could not be read. Check the cloud connection and try again.')); }
   finally { clearTimeout(timer); }
 }
 
@@ -67,7 +68,8 @@ export async function awsSpend({ ctx, project, environment, spec, signal }: Spen
     return saved.report;
   }
   const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
-  if ('blocked' in context || context.environment.id !== environment.id || context.connection.accountId !== environment.platformBindings.projectId) return unknownSpend('The AWS billing account could not be verified.');
+  if ('blocked' in context) return unknownSpend(context.credentialRejected ? context.blocked : 'The AWS billing account could not be verified.');
+  if (context.environment.id !== environment.id || context.connection.accountId !== environment.platformBindings.projectId) return unknownSpend('The AWS billing account could not be verified.');
   const { readAwsBudget } = await import('../adapters/providers/aws/aws-environment-spend.js');
   try { return await readAwsBudget(context.connection.accountId, context.prefix, environment.id, context.credentials, signal); }
   catch (error) {
@@ -86,13 +88,14 @@ export async function azureSpend({ project, environment, signal }: SpendContext)
   if ('blocked' in access || access.connection.subscriptionId !== environment.platformBindings.projectId
     || access.connection.resourceGroup !== environment.platformBindings.environmentId) return unknownSpend('The Azure connection does not match the saved billing scope.');
   const { azureEnvironmentSpend } = await import('../adapters/providers/azure/azure-environment-spend.js');
-  return azureEnvironmentSpend(access.connection, environment.id, new Date(), fetch, signal);
+  return azureEnvironmentSpend(access.connection, environment.id, new Date(), fetch, signal, access.onCredentialRejected);
 }
 
 export async function awsAlarms({ ctx, project, environment, spec, signal }: SpendContext): Promise<AlarmReport> {
   const { resolveAwsEngineContext } = await import('./infrastructure-engine-aws.js');
   const context = await resolveAwsEngineContext(ctx, project, environment.name, spec, signal);
-  if ('blocked' in context || context.environment.id !== environment.id) return unknownAlarms('The AWS connection for this environment could not be verified.');
+  if ('blocked' in context) return unknownAlarms(context.credentialRejected ? context.blocked : 'The AWS connection for this environment could not be verified.');
+  if (context.environment.id !== environment.id) return unknownAlarms('The AWS connection for this environment could not be verified.');
   const { awsAlarmNames, readAwsAlarms } = await import('../adapters/providers/aws/aws-alarms.js');
   const names = awsAlarmNames(context.prefix, spec.environments[environment.name]!, { dedicated: context.shared.placement === 'dedicated' });
   if (!names.length) return alarmReport([], []);
@@ -105,12 +108,11 @@ export async function azureAlarms({ project, environment, spec }: SpendContext):
   if ('blocked' in access || access.connection.subscriptionId !== environment.platformBindings.projectId
     || access.connection.resourceGroup !== environment.platformBindings.environmentId) return unknownAlarms('The Azure connection for this environment could not be verified.');
   const { readAzureAlarms } = await import('../adapters/providers/azure/azure-alarms.js');
-  const { AzureTokens } = await import('../adapters/providers/azure/azure-ops.client.js');
   // An environment whose database is on the project's shared server also depends on that server's storage alarm.
   const desired = spec.environments[environment.name]!;
   const { azureBinding, azureEngineLayout } = await import('./infrastructure-engine-azure.js');
   const sharesServer = Boolean(desired.database) && azureBinding(environment).databasePlacement !== 'dedicated';
-  const { own: read, shared } = await readAzureAlarms(new AzureTokens(access.connection), { subscriptionId: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup, environmentId: environment.id,
+  const { own: read, shared } = await readAzureAlarms(access.tokens, { subscriptionId: access.connection.subscriptionId, resourceGroup: access.connection.resourceGroup, environmentId: environment.id,
     ...(sharesServer ? { sharedLabel: azureEngineLayout(project, environment.name, environment.id, access.connection).shared.label } : {}) });
   // One alarm per service, one for storage and one for errors in the logs. Fewer than that means some are not created yet.
   const services = Object.keys(desired.services).length;

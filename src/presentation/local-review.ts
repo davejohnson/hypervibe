@@ -150,18 +150,20 @@ function page(title: string, home: string, body: string, script?: string, withRe
 ${withReport ? '<a class="skip" href="#review">Skip to plan actions</a>' + localTaskHeader(brand) : `<header><div class="bar">${brand}${navigation}</div></header>`}
 <main>${body}</main>${withReport ? navigation : ''}${withReport ? `<script>${planReportBrowser}</script>` : `<script>${localTimeScript}</script>`}${script ? `<script>${script}</script>` : ''}</body></html>`;
 }
-function state(item: ReviewArtifact) {
+function state(item: ReviewArtifact, detail = false) {
   const status = item.status;
-  const label = item.previouslyApproved && status !== 'Approved' ? 'Approved · ' + status : status;
-  const tone = /fail|block|cancel|error/i.test(status) ? 'failed' : /await|pending|running/i.test(status) ? 'pending'
+  const label = detail && item.kind === 'access' && status === 'Approved · No completion recorded'
+    ? 'You approved this setup. Hypervibe hasn’t confirmed that access is ready.'
+    : item.previouslyApproved && status !== 'Approved' ? 'Approved · ' + status : status;
+  const tone = /fail|block|cancel|error/i.test(status) ? 'failed' : /await|pending|running|no completion recorded/i.test(status) ? 'pending'
     : /approved|applied|success|completed|passed/i.test(status) ? 'done' : '';
   return `<span class="state ${tone}">${escape(label)}</span>`;
 }
-const kind = (item: ReviewArtifact) => item.kind === 'plan' ? 'Plan' : 'Result';
+const kind = (item: ReviewArtifact) => ({ plan: 'Plan', result: 'Result', access: 'Access review' })[item.kind];
 
 function recordList(items: ReviewArtifact[], home: string) {
   return `<ul class="records">${items.map(item => {
-    const context = [escape(kind(item)), item.project && escape(item.project), timeTag(item.createdAt)].filter(Boolean).join(' · ');
+    const context = [escape(kind(item)), item.project && escape(item.project), item.accessScope && escape(item.accessScope), timeTag(item.createdAt)].filter(Boolean).join(' · ');
     const slug = encodeURIComponent(item.aliases[0] ?? item.id);
     return `<li><a class="record" href="${home}r/${slug}"><span><span class="name">${escape(item.title)}</span><span class="sub">${context}</span></span>${state(item)}<span class="arrow" aria-hidden="true">→</span></a></li>`;
   }).join('')}</ul>`;
@@ -184,9 +186,11 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
   const title = repositoryOnly ? 'Review changes to ' + sole.name : single?.title ?? item.title;
   const time = timeTag(item.createdAt);
   const saved = time ? `<dl class="review-meta"><div><dt>Saved</dt><dd>${time}</dd></div></dl>` : '';
-  const details = item.details.length ? `<section class="evidence"><h2>${item.kind === 'result' ? 'Recorded outcome' : 'Plan summary'}</h2>
+  const details = item.details.length ? `<section class="evidence"><h2>${item.kind === 'access' ? 'Requested access' : item.kind === 'result' ? 'Recorded outcome' : 'Plan summary'}</h2>
 <ul>${item.details.map(detail => `<li>${escape(detail)}</li>`).join('')}</ul></section>` : '';
-  const approveLabel = rename ? 'Approve rename' : report && onlyPullRequestFiles(report.actions)?.length ? 'Approve pull request plan'
+  const approveLabel = report?.externalInboxMx === 'publish' ? 'Approve MX publication'
+    : report?.externalInboxMx === 'recover' ? 'Approve saving the MX receipt'
+    : rename ? 'Approve rename' : report && onlyPullRequestFiles(report.actions)?.length ? 'Approve pull request plan'
     : pending.length > 1 && !report?.approval ? `Approve all ${pending.length} actions` : 'Approve plan';
   const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision${report ? ' review-approval' : ''}"><form hidden id="approval" class="primary-actions" method="post" action="${path}/approve">
@@ -194,8 +198,8 @@ export function reviewDetail(item: ReviewArtifact, home: string, path: string, r
 <p id="approval-note">Approval gives your agent permission to carry out this plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
     : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Your agent can now apply this plan.</p></div>` : '';
   const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
-    ? '' : `<div class="current-state">${state(item)}</div>`;
-  const context = report ? renderPlanTarget(report) : item.project ? `<p class="review-context">${escape(item.project)}</p>` : '';
+    ? '' : `<div class="current-state">${state(item, true)}</div>`;
+  const context = report ? renderPlanTarget(report) : item.project ? `<p class="review-context">${escape(item.project)}${item.accessScope ? ' · ' + escape(item.accessScope) : ''}</p>` : '';
   const heading = `<h1>${escape(title)}</h1>${status}`;
   const links = related.length ? `<section><h2>Related reviews</h2>${recordList(related, home)}</section>` : '';
   const facts = report ? renderPlanFacts(report, true) : '';

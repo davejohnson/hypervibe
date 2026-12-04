@@ -14,6 +14,9 @@ Help the user bring their existing application to the web and operate it through
 Hypervibe's desired-state engine. Preserve their chosen providers, topology,
 environment policy, and task scope. Describe practical outcomes in plain language.
 
+For topology choices, migrations and consolidation, use the accompanying
+`hypervibe-architecture` skill before choosing the environment or data to move.
+
 The command names here are Hypervibe's canonical names. Use the corresponding
 connected tools as the client exposes them; client-added prefixes may differ.
 Use available Hypervibe MCP tools directly. If the integration is unavailable,
@@ -57,6 +60,12 @@ supports its workloads. Honor an explicit release choice. If the default branch
 is unavailable, follow the warning from `hv_spec` and set the verified branch
 explicitly once GitHub is connected. Review and approve the planned access
 before applying it, then publish the release workflow to activate it.
+To rename an environment, use `hv_spec` with
+`renameEnvironment: { from: "current-name", to: "new-name" }`. Commit the
+updated project spec. Use the new name for Hypervibe commands and spec patches.
+The repository's original key continues to identify cloud resources, release
+workflows, environment files and secret destinations. A destination that still
+owns resources needs its own reviewed teardown before its name can be reused.
 Do not require staging for a site that only needs a live environment. If several
 existing sites could be the target, use the request and route evidence to
 resolve which one before paying for resources or changing traffic.
@@ -77,7 +86,16 @@ lands after preview, update the checkout and preview production again.
    Also show the plan in chat in plain words. The user may approve in chat or in
    the browser; either way, use the returned continuation. Google Cloud setup and
    access checks are approved in the browser only.
+   After sharing the link, call `hv_review_wait` with the returned
+   `waitForApproval` fields. Follow the returned instruction. The agent watches
+   for up to five minutes. If the user leaves the review open, stop waiting and
+   leave the link available. On a later return, check the same review. When approved, use the
+   original command’s browser continuation immediately, without asking the user
+   to reply in chat. If the user declines, stop. If the exact review becomes
+   unavailable, check its outcome before preparing a replacement.
    Reopening the review checks its status without running it.
+   For a terminal resource map, use `hypervibe diagram --plan <plan-id>`.
+   To show the connections declared in a checkout, use `hypervibe diagram --env <name>`.
    `hypervibe reviews` prints a link to the local library. When the server is unavailable,
    `htmlPath` identifies the saved export. To reopen an older plan, use
    `hv_runs action="report" runId=<planId>`. For a Google Cloud setup plan,
@@ -185,6 +203,12 @@ The worker then runs only while that count is above zero and starts within
 about a minute of new work. Keep a worker always on only when it must react
 instantly or does not use the app database.
 
+To check Google Cloud worker permissions, use `hv_connections` with
+`provider="cloudrun"`, `action="prepare"`, the project and environment, and
+`workerAccess="check"`. It reports the current Workflows API state and direct,
+unconditional role grants. A `workerAccess="lifecycle"` preview includes these
+observations alongside its proposed changes.
+
 To move a Railway app's data to Google Cloud, use `hv_migrate`; it needs no
 separate preparation. Do not run the `hv_connections` `migrationAccess` modes
 (`empty-transfer-slot`, `restrict-app-access`, `verify-copy-access`,
@@ -222,6 +246,8 @@ storage entry and review `hv_plan scope="backups"`. The destination settings
 govern ongoing backups. Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
+
+For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. If the Google environment declares a replacement disposable inbox, use `hv_plan scope="test-inbound-email"` there. Switch the actual test consumers and verify that a message sent through each changed workflow reaches the Google app. Other senders may still use the old mailbox. Keep its receiver available until its route has moved or been deliberately retired through a separately supported operation. Hypervibe's test inbox plan creates a new route and MX only. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
 
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
@@ -276,6 +302,16 @@ with `hv_plan project="<name>" scope="shared-database" intent="remove"` and
 same `hv_plan` again and delete), each confirmed by the user, and is refused
 while any environment still has a database on the server. Offer it when a
 result says the server is still running and billed; never delete it another way.
+
+Each environment's database on that server accepts 5 connections at once unless
+its setup says otherwise. An app with a web service plus a worker or scheduled
+jobs usually needs more: "too many connections" in its logs means the cap was
+reached. Set `database.connections` (up to 20) with `hv_spec`, then `hv_plan`
+and `hv_apply`; the app does not restart. The server is the smallest size and
+has room for 20 across all of the app's environments. When they do not fit,
+give the busiest environment its own server with `"placement": "dedicated"`,
+which costs about the same as the shared one. AWS and Azure do not cap an
+environment's connections; there the shared server's size is the limit.
 
 Removing `"placement": "app"` from such a database moves it to a server of its
 own in three rounds of `hv_plan` and `hv_apply`: create the server (billable),
@@ -336,7 +372,7 @@ and the Hypervibe database stay local.
 
 ## Domains and DNS
 
-For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery.
+For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. If creation was unconfirmed and both SendGrid reads now match, share the DNS-only browser review for the externally managed route. After browser approval, use `hv_apply useBrowserApproval=true` with its exact plan ID. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery. To replace an existing receiver, use a fresh permanent hostname, obtain the new application’s synthetic delivery receipt, then remove the old test declaration. On the still-running old service, use `hv_plan scope="test-inbound-retirement"` with `replacementDelivery` to review the exact Cloudflare MX and permanent SendGrid route deletion in separate steps. Explain any unknown route security-policy association before requesting approval.
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,
@@ -385,6 +421,14 @@ competing routes require separate review. Verification values stay private.
 DNS ownership state currently requires the installation that managed the
 records. Project-owned DNS state for teammates is tracked in
 [the DNS ownership issue](https://github.com/davejohnson/hypervibe/issues/953).
+One exception: the record of an address moved from another host to a Google
+Cloud environment with `hosting.managementState: project` is shared through the
+project's cloud storage, so a teammate's installation can plan that environment
+and stop the forwarding. This is not yet verified against a live account. With
+`managementState: local` it still needs the original installation. If
+Hypervibe says this computer's record differs from the shared copy, ask the
+user which to keep and pass their answer as `sharedRecord` on
+`hv_plan scope="domain-handoff"`; never choose for them.
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.
@@ -424,7 +468,7 @@ describe that gap rather than claiming a proven live path.
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and
   chooses repositories, then call it again. Never ask the person to create or
-  paste a GitHub token. The one exception is an app hosted on Railway: when
+  paste a GitHub token. For a Railway deployment that pulls its image from GitHub, when
   `connectionSetup` asks for the `read:packages` key Railway needs to pull the
   app's private image, run its exact command
   (`hv_connections provider="github" action="connect" role="packageReadToken"`);
@@ -466,11 +510,13 @@ describe that gap rather than claiming a proven live path.
   asks for approval again, show the current preview before continuing.
 - Decide routine choices (region, sizes, names) and state them; ask only for what
   only the person can do.
-- Follow each result's `agentInstruction`. After blocked, failed, pending, or
-  confirmation-required work, report the stopping point and next decision.
-  Continue only within an explicit bounded continuation, or the user's explicit
-  request to investigate or iterate. Do not bypass a blocker through provider
-  CLIs, direct APIs, another connector, or an unrelated command.
+- Follow each result's `agentInstruction` for that operation and any work that
+  depends on it. Continue independent, authorized steps through their own
+  reviewed plans. When action from the owner is necessary, name the affected
+  resource, the consequence and the decision or manual step they can take.
+  Reuse an existing decision within its scope. Resume the blocked operation
+  only through its permitted continuation. Never bypass its controls through a
+  provider CLI, API or another connector.
 - Keep credential values out of chat, logs, URLs, and repository files. Use the
   returned safe local reference or private handoff flow. Ask only for external
   secrets the current plan actually requires; let Hypervibe generate secrets it

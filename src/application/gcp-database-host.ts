@@ -153,7 +153,10 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       || (env.database?.version && env.database.version !== observed.majorVersion)) {
       return { blocked: versions + ' The rehearsal needs verified instance creation times and PostgreSQL 15 through 18. The requested tenant version must match the host.' };
     }
-    if (env.dataMigration || binding?.migration) return { blocked: 'Finish the current data migration before moving this database to another host.' };
+    const migration = binding?.migration;
+    if (env.dataMigration || migration && (!migration.copiedAt || migration.copyAttempt?.status === 'incomplete' || migration.release?.status === 'pending')) {
+      return { blocked: 'Finish the current data migration before moving this database to another host.' };
+    }
     if (moveSource) {
       if (source.database.instanceName !== moveSource.instance || source.majorVersion !== moveSource.major || source.createdAt !== moveSource.createdAt
         || source.database.connectionName !== moveSource.connection || source.database.gcpProjectId !== moveSource.project || binding?.hostRestoreReview?.host.major !== observed.majorVersion
@@ -162,7 +165,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       const unavailable = { blocked: versions + ' Verify the current source database login and identity before rehearsing its restore.' };
       const sourceToken = await child.adapter.engineAccessToken();
       const secret = engineSecretId(child.environment.name, ENGINE_DATABASE_URL_KEY);
-      const current = await observeDatabaseCredential(sourceToken, child.gcpProjectId, secret, source.database.instanceName, child.environment.id.toLowerCase());
+      const current = await observeDatabaseCredential(sourceToken, source.database.gcpProjectId, secret, source.database.instanceName, child.environment.id.toLowerCase());
       if ('blocked' in current || !current.ready || !current.latestVersion || current.retirePending) return unavailable;
       const value = await readSecretVersionValue(sourceToken, child.gcpProjectId, secret, current.latestVersion);
       const login = value.state === 'present' && parseConnectionUrl(value.value);
@@ -172,10 +175,10 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
         async client => parsePostgresDatabaseIdentity((await client.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity), auth.operatorToken).catch(() => undefined);
       if (!databaseIdentity) return unavailable;
       const rehearsal: HostRestoreReview = {
-        source: { project: child.gcpProjectId, instance: source.database.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
+        source: { project: source.database.gcpProjectId, instance: source.database.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
           databaseIdentity, secret, version: current.latestVersion,
           ...(Object.values(env.services).some(s => s.workloadKind === 'worker' && s.onDemand) && { worker: iamDatabaseUser(child.runtimeServiceAccountEmail) }) },
-        host: { environment: owner.id, project: ownerContext.gcpProjectId, instance: observed.database.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
+        host: { environment: owner.id, project: observed.database.gcpProjectId, instance: observed.database.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
         runtime: child.runtimeServiceAccountEmail,
       };
       if (!isDeepStrictEqual(binding?.hostRestoreReview, rehearsal)) return { rehearsal };

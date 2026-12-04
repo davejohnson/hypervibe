@@ -801,7 +801,7 @@ export function connectionSetupDetails(
   const keyUrl = githubKey ? roles[0]?.creationUrl : undefined;
   const recommendedSetupUrl = onlyPackage ? keyUrl : guidance.setupUrl ?? guidance.setupUrls?.[0]?.url;
   const notes = onlyPackage ? [`${roles[0]!.description}.`]
-    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, open the local page that takes it: ${githubPackageKeyCommand()}`] : [])];
+    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, open the local page that takes it: ${credentialExample(guidance, { ...options, scope: undefined, requiredCredentialKeys: ['packageReadToken'] })}`] : [])];
 
   return {
     provider,

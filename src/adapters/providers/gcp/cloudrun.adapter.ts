@@ -1,4 +1,6 @@
+import { googleTokenError } from './google-key-rejection.js';
 import { createCloudRunRegistryCredentialLifecycle } from './cloudrun-registry-credential.js';
+import { readGcpProjectNumber } from './gcp-data.client.js';
 import { z } from 'zod';
 import type {
   IProviderAdapter,
@@ -411,6 +413,7 @@ export class CloudRunAdapter implements
   private serviceAccountCreds: ServiceAccountCredentials | null = null;
   private accessToken: string | null = null;
   private tokenExpiry: Date | null = null;
+  private onCredentialRejected?: () => boolean;
   private operatorToken?: (scope: string) => Promise<{token: string; expiresAt: number}>;
 
   get usesProjectOperator(): boolean {
@@ -425,7 +428,8 @@ export class CloudRunAdapter implements
     await this.getAccessToken();
   }
 
-  async connect(credentials: unknown): Promise<void> {
+  async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    this.onCredentialRejected = onCredentialRejected;
     this.operatorToken = undefined;
     this.accessToken = null;
     this.tokenExpiry = null;
@@ -461,6 +465,7 @@ export class CloudRunAdapter implements
    * Site Verification, used to prove domain ownership as the deployment identity.
    */
   async siteVerificationAccessToken(): Promise<string> {
+    const onCredentialRejected = this.onCredentialRejected;
     if (this.operatorToken) return (await this.operatorToken('https://www.googleapis.com/auth/siteverification')).token;
     if (!this.serviceAccountCreds?.private_key) throw new Error('No service account credentials');
     const now = Math.floor(Date.now() / 1000);
@@ -477,7 +482,7 @@ export class CloudRunAdapter implements
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: jwt }),
     }, 4, true);
-    if (!response.ok) throw new Error(`Site Verification token exchange failed: HTTP ${response.status}`);
+    if (!response.ok) throw await googleTokenError(response, onCredentialRejected);
     return ((await response.json()) as { access_token: string }).access_token;
   }
 
@@ -1746,6 +1751,7 @@ export class CloudRunAdapter implements
   ): Promise<CloudRunDomainMapping[]> {
     const mappings: CloudRunDomainMapping[] = [];
     const seenNames = new Set<string>();
+    let projectNumber: string | undefined;
     let continuation: string | undefined;
     do {
       const response = await fetch(
@@ -1767,7 +1773,11 @@ export class CloudRunAdapter implements
         throw new Error(`Cloud Run domain-mapping observation was incomplete for: ${body.unreachable!.join(', ')}.`);
       }
       for (const mapping of body.items) {
-        this.assertDomainMappingIdentity(mapping);
+        if (!projectNumber && /^[1-9][0-9]*$/.test(mapping.metadata?.namespace ?? '')) {
+          projectNumber = await readGcpProjectNumber(token, this.credentials!.projectId);
+          if (!projectNumber) throw new Error('Google did not verify the active project number for these Cloud Run domain mappings.');
+        }
+        this.assertDomainMappingIdentity(mapping, projectNumber);
         const name = mapping.metadata!.name!.toLowerCase();
         if (seenNames.has(name)) {
           throw new Error(`Cloud Run returned duplicate domain mapping ${mapping.metadata!.name}.`);
@@ -1782,7 +1792,7 @@ export class CloudRunAdapter implements
 
   private assertDomainMappingIdentity(
     mapping: CloudRunDomainMapping,
-    expectedDomain?: string
+    projectNumber?: string
   ): void {
     const name = mapping.metadata?.name;
     const uid = mapping.metadata?.uid;
@@ -1790,11 +1800,8 @@ export class CloudRunAdapter implements
     if (!name || !uid || !namespace) {
       throw new Error('Cloud Run returned an incomplete domain-mapping identity.');
     }
-    if (namespace !== this.credentials!.projectId) {
+    if (namespace !== this.credentials!.projectId && namespace !== projectNumber) {
       throw new Error(`Cloud Run domain mapping ${name} belongs to namespace ${namespace}, not ${this.credentials!.projectId}.`);
-    }
-    if (expectedDomain && name.toLowerCase() !== expectedDomain.toLowerCase()) {
-      throw new Error(`Cloud Run domain mapping identity ${name} does not match ${expectedDomain}.`);
     }
   }
 
@@ -2631,6 +2638,7 @@ export class CloudRunAdapter implements
   }
 
   private async getAccessToken(): Promise<string> {
+    const onCredentialRejected = this.onCredentialRejected;
     if (this.accessToken && this.tokenExpiry && new Date() < this.tokenExpiry) {
       return this.accessToken;
     }
@@ -2670,8 +2678,7 @@ export class CloudRunAdapter implements
     }, 4, true);
 
     if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Token exchange failed: ${response.status} ${text}`);
+      throw await googleTokenError(response, onCredentialRejected);
     }
 
     const data = (await response.json()) as { access_token: string; expires_in: number };
@@ -3213,9 +3220,9 @@ providerRegistry.register({
       },
     },
   },
-  factory: async (credentials) => {
+  factory: async (credentials, onCredentialRejected) => {
     const adapter = new CloudRunAdapter();
-    await adapter.connect(credentials);
+    await adapter.connect(credentials, onCredentialRejected);
     return adapter;
   },
   inspection: {

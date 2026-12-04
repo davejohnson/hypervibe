@@ -207,6 +207,33 @@ describe('Cloud SQL wiring', () => {
 });
 
 describe('adopting interrupted creates', () => {
+  it.each([
+    { provider: 'aws', type: 'aws_iam_role_policy_attachment', grant: { role: 'app', policy_arn: 'arn:aws:iam::123456789012:policy/read' } },
+    { provider: 'azure', type: 'azurerm_role_assignment', grant: { role_definition_name: 'Key Vault Secrets User', principal_id: 'existing-principal' } },
+  ] as const)('asks to adopt an existing $provider grant without reporting new access', ({ provider, type, grant }) => {
+    const address = type + '.existing';
+    const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{ address, type,
+      change: { actions: ['no-op'], before: grant, after: grant, importing: { id: 'existing-grant' } } }] }));
+    const { actions } = translateEnginePlan({ provider, parsed, segment,
+      configuration: { files: {}, resources: { [address]: { actionId: 'grant', name: 'existing grant', kind: 'project' } } } });
+    expect(actions[0]).toMatchObject({ requiresConfirm: true, metadata: { engineAdopt: true } });
+    expect(actions[0]?.diff ?? []).toEqual([]);
+  });
+  it.each(['no-op', 'update'])('distinguishes ownership from an additional Google IAM update during import (%s)', operation => {
+    const type = 'google_project_iam_member', address = type + '.deployer';
+    const before = { role: 'roles/run.admin', member: 'serviceAccount:deployer@demo-project.iam.gserviceaccount.com' };
+    const after = operation === 'no-op' ? before : { ...before, member: 'serviceAccount:replacement@demo-project.iam.gserviceaccount.com' };
+    const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{ address, type,
+      change: { actions: [operation], before, after, importing: { id: 'demo-project roles/run.admin ' + before.member } } }] }));
+    const { actions } = translateEnginePlan({ provider: 'gcp', parsed, segment,
+      configuration: { files: {}, resources: { [address]: { actionId: 'grant', name: 'deployment account', kind: 'project' } } } });
+    expect(actions[0]).toMatchObject({ requiresConfirm: true, metadata: { engineAdopt: true } });
+    if (operation === 'no-op') expect(actions[0]?.diff ?? []).toEqual([]);
+    else {
+      expect(actions[0]?.reason).toContain('update');
+      expect(actions[0]?.diff).toContainEqual({ field: type + '.member' });
+    }
+  });
   it('turns an engine import into a confirm-gated adoption action', () => {
     const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [{
       address: 'google_sql_database_instance.db', type: 'google_sql_database_instance', mode: 'managed',

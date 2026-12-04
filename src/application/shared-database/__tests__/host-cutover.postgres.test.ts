@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import type { MigrationTargetLease } from '../../../adapters/db/migration-target-lease.js';
 import { applySwitchToShared } from '../move.js';
 import { sharedDatabase, type SharedDatabasePlanRequest } from '../index.js';
 import { connectionUrl, databaseCopySecretId } from '../../infrastructure-engine-database.js';
@@ -41,7 +42,9 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   const staged = { placement: 'app' as const, instanceName: hostName, databaseName: database, activeLogin: targetLogin, tenantId: child.id, hostEnvironment: host };
   const binding: GcpDatabaseBinding = { database: { instanceName: sourceName, moveTo: staged } };
   const scope = { workerLogin: worker, administrator: ADMIN, projectId: 'p', projectName: 'demo', gcpProjectId: ownerProject, region, host, moveSource };
-  const changed = vi.fn();
+  let journal: ReturnType<MigrationTargetLease['pending']>;
+  let loseArrival = true;
+  const changed = vi.fn<MigrationTargetLease['record']>(entry => { journal = entry ?? undefined; });
   let underCopy = false, failedCopy = true, workersPaused = false, result: GcpDatabaseBinding['database'];
   const cloud: Partial<SharedDatabaseCloud> = {
     listServers: async id => ({ state: 'listed', servers: [{ instanceName: id === project ? sourceName : hostName, region, majorVersion: major,
@@ -72,6 +75,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
       try { return await work(session); } finally { await close(session); }
     },
     recoverCopyJob: async () => true,
+    earlierCopyJobs: async () => [],
     runCopyJob: async (id, job, checkpoint) => {
       expect(id).toBe(project);
       expect(underCopy).toBe(true);
@@ -83,6 +87,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
         failedCopy = false; checkpoint(null);
         return { ok: false, stage: 'restore', targetChanged: true, error: 'Fixture restore rejection.' };
       }
+      checkpoint({ gcpProjectId: project, region, jobId: 'copy', secretIds: [] });
       const { result } = await copy(copySource, target, job.env, undefined, '', job.script);
       checkpoint(null);
       return result;
@@ -95,8 +100,11 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   expect(planned).toMatchObject({ move: { stage: 'switch', workloads: { secretVersion: '2' }, before: [{ id: 'shared-database:switch', requiresConfirm: true }] } });
   if (!planned || 'blocked' in planned || !planned.move) throw Error('expected planned switch');
   const meta = planned.move.before[0]!.metadata!;
-  const context = { ...request, scope, metadata: meta, copyLease: { pending: () => null, record: changed },
-    record: (db: GcpDatabaseBinding['database']) => { result = db; },
+  const context = { ...request, scope, metadata: meta, copyLease: { pending: () => journal, record: changed },
+    record: (db: GcpDatabaseBinding['database']) => {
+      if (loseArrival) { loseArrival = false; throw Error('connection lost before recording arrival'); }
+      result = db;
+    },
     hostWakers: async (operation: 'pause' | 'resume', db: { projectId: string }) => {
       if (operation === 'pause') expect(db.projectId).toBe(project);
       workersPaused = operation === 'pause'; return { success: true, message: 'fixture' };
@@ -108,8 +116,12 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   expect(rejected, rejected.message).toMatchObject({ success: false, message: expect.stringContaining('original staging login was restored') });
   expect([workersPaused, underCopy, result]).toEqual([false,false,undefined]);
   expect(await scalar(source, 'SELECT amount FROM invoices')).toBe('43.21');
+  await expect(applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0])).rejects.toThrow('connection lost');
+  expect(journal?.confirmedCopy).toBeDefined();
+  workersPaused = false;
   const moved = await applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0]);
   expect(moved, moved.message).toMatchObject({ success: true });
+  expect(workersPaused).toBe(true);
   expect(result).toMatchObject({ instanceName: hostName, movedFrom: { instanceName: sourceName }, hostEnvironment: host });
   expect(await scalar(target, 'SELECT amount FROM invoices')).toBe('43.21');
   expect(await scalar(target, `SELECT has_table_privilege('${worker}','invoices','SELECT') AND NOT has_table_privilege('${worker}','invoices','UPDATE')`)).toBe(true);

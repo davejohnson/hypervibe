@@ -23,7 +23,7 @@ interface Native {
  * A waker is quiet when its scheduler is paused, queued and active workflows are gone, and scaling to zero has reconciled. */
 export async function reconcileHostMoveWakers(input: Inputs): Promise<{ success: boolean; message: string }> {
   const limited = (message: string) => ({ success: false, message });
-  if (!input.workers.length || input.operation === 'resume' && !input.saved) return { success: true, message: 'No waker changes are pending.' };
+  if (!input.workers.length) return { success: true, message: 'No waker changes are pending.' };
   const headers = { Authorization: 'Bearer ' + input.token, 'Content-Type': 'application/json' };
   const get = async (url: string) => {
     const response = await fetchWithRetry(url, { headers });
@@ -59,6 +59,9 @@ export async function reconcileHostMoveWakers(input: Inputs): Promise<{ success:
       }
       const initial = { pool: worker.pool, uid: pool.uid, workflowCreated: workflow.createTime, instances, enabled: scheduler.state === 'ENABLED' };
       workers.push({ initial, pool, scheduler, poolUrl, execUrl, scheduleUrl });
+    }
+    if (input.operation === 'resume' && !input.saved) {
+      return { success: true, message: 'Verified the current worker schedules and database queries.' };
     }
     const original = input.saved?.workers ?? workers.map(w => w.initial);
     if (original.length !== workers.length || original.some((w, i) => w.pool !== workers[i]!.initial.pool || w.uid !== workers[i]!.pool.uid || w.workflowCreated !== workers[i]!.initial.workflowCreated)) {

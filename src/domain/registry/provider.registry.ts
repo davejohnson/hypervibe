@@ -264,6 +264,8 @@ export interface ProviderMetadata {
     };
     /** Engines this provider can reconcile through its database adapter. */
     databaseEngines?: string[];
+    /** A database disk can outlive its service and requires separate identity review. */
+    databaseTeardownVolume?: true;
     /**
      * Hosting providers whose workloads can reach this database through the
      * implemented networking contract. Omit only when connectivity is
@@ -403,7 +405,7 @@ export interface MigrationAccessCapability {
 
 export interface RegisteredProvider {
   metadata: ProviderMetadata;
-  factory: (credentials: unknown) => unknown | Promise<unknown>;
+  factory: (credentials: unknown, onCredentialRejected?: () => boolean) => unknown | Promise<unknown>;
   /** Optional hook to install CLI tools or other dependencies when a connection is created. */
   ensureDependencies?: () => Promise<{ installed: string[]; errors: string[] }>;
   /** Optional narrow update which preserves an existing primary credential. */
@@ -942,12 +944,12 @@ export class ProviderRegistry {
   /**
    * Create an adapter instance for a provider
    */
-  async createAdapter<T = unknown>(name: string, creds: unknown): Promise<T> {
+  async createAdapter<T = unknown>(name: string, creds: unknown, onCredentialRejected?: () => boolean): Promise<T> {
     const provider = this.providers.get(name);
     if (!provider) {
       throw new Error(`Unknown provider: ${name}`);
     }
-    return await provider.factory(creds) as T;
+    return await provider.factory(creds, onCredentialRejected) as T;
   }
 
   /**
@@ -960,3 +962,9 @@ export class ProviderRegistry {
 
 // Export singleton instance
 export const providerRegistry = new ProviderRegistry();
+
+/** Display name when the bound database provider requires a separate disk review. */
+export function databaseTeardownVolumeProvider(provider: string): string | undefined {
+  const metadata = providerRegistry.getMetadata(provider);
+  return metadata?.lifecycle?.databaseTeardownVolume ? metadata.displayName : undefined;
+}

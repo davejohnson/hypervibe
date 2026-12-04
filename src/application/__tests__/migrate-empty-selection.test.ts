@@ -116,6 +116,15 @@ describe('hv_migrate empty selections', () => {
     expect(f.transferJob).not.toHaveBeenCalled();
   });
 
+  it('copies settings named after the environment being moved, because the new environment takes its place', async () => {
+    const f = fixture();
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { API_KEY: 'fixture-value', SOURCE_CANARY_KEY: 'canary-value', STAGING_CANARY_KEY: 'canary-value' } });
+    const preview = await f.run();
+    expect(preview).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['API_KEY', 'SOURCE_CANARY_KEY', 'STAGING_CANARY_KEY'] } });
+    expect(preview.data).not.toHaveProperty('leftOut');
+    expect(JSON.stringify(preview)).not.toContain('canary-value');
+  });
+
   it('requests approval for a real secret and proceeds to release after approval when no data is selected', async () => {
     const f = fixture();
     f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { API_KEY: 'fixture-value' } });
@@ -132,7 +141,7 @@ describe('hv_migrate empty selections', () => {
     const f = fixture(provider);
     f.read.mockImplementation(async ({ service }) => ({
       success: true, provider: 'railway', unresolvedKeys: ['UNRESOLVED_KEY'],
-      variables: { SOURCE_TOKEN: 'scoped-value', SERVICE_KEY: service.name + '-private-value' },
+      variables: { SERVICE_KEY: service.name + '-private-value' },
     }));
     const result = await f.run();
     if (provider === 'cloudrun') expect(result).toMatchObject({ ok: true, data: { status: 'needs_release_approval' } });
@@ -141,23 +150,10 @@ describe('hv_migrate empty selections', () => {
       expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();
     }
     const rendered = (result.warnings ?? []).join(' ');
-    for (const key of ['SOURCE_TOKEN', 'SERVICE_KEY', 'UNRESOLVED_KEY']) expect(rendered).toContain(key);
-    for (const value of ['scoped-value', 'private-value']) expect(JSON.stringify(result)).not.toContain(value);
+    for (const key of ['SERVICE_KEY', 'UNRESOLVED_KEY']) expect(rendered).toContain(key);
+    for (const value of ['private-value']) expect(JSON.stringify(result)).not.toContain(value);
     expect(f.write).not.toHaveBeenCalled();
     expect(f.writeAws).not.toHaveBeenCalled();
-  });
-
-  it('reviews source-only imported setting names before changing the target or preparing infrastructure', async () => {
-    const f = fixture();
-    const project = f.ctx.repos.projects.findByName('empty-selection')!;
-    const target = f.ctx.repos.environments.findByProjectAndName(project.id, 'target')!;
-    f.ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...f.binding(), importedSecrets: ['SOURCE_TOKEN', 'PUBLIC_KEY'] } });
-    const before = f.binding();
-    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['SOURCE_TOKEN'] } });
-    expect(f.binding()).toEqual(before);
-    expect(f.launched.mock.calls.map(([, params]) => params.stopAfter)).toEqual(['prepare']);
-    await f.run({ importSecrets: true });
-    expect(f.binding().importedSecrets).toEqual(['PUBLIC_KEY']);
   });
 
   it('does not infer an empty selection when a declared source service has no local record', async () => {

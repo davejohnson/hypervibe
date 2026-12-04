@@ -199,6 +199,22 @@ import(pathToFileURL(entry));
     expect(existsSync(path.dirname(skillPath(client)))).toBe(false);
   });
 
+  it.each(['claude', 'codex', 'opencode'])('installs the architecture skill alongside the operating skill for %s', async client => {
+    expect(await runInstall([client, '--skill-only'], { io })).toBe(0);
+    const architecture = path.join(path.dirname(skillPath(client)), 'hypervibe-architecture');
+    const source = new URL('../../../../skills/hypervibe-architecture/SKILL.md', import.meta.url);
+    expect(readFileSync(path.join(architecture, 'SKILL.md'), 'utf8')).toEqual(readFileSync(source, 'utf8'));
+    rmSync(architecture, { recursive: true });
+    stdout = '';
+    await runInstall([client, '--skill-only', '--check'], { io });
+    expect(JSON.parse(stdout).state).toBe('updateAvailable');
+    expect(existsSync(architecture)).toBe(false);
+    expect(await runInstall([client, '--skill-only'], { io })).toBe(0);
+    writeFileSync(path.join(architecture, 'SKILL.md'), 'my architecture guide');
+    expect(await runInstall([client, '--skill-only'], { io })).toBe(1);
+    expect(readFileSync(path.join(architecture, 'SKILL.md'), 'utf8')).toBe('my architecture guide');
+  });
+
   it('checks current and older owned skills without installing or touching MCP', async () => {
     installPreviousRelease('codex', true);
     const skillFile = path.join(skillPath('codex'), 'SKILL.md');

@@ -1,7 +1,7 @@
 import { repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { githubPackagePullSetup, githubPackagePullSource } from '../adapters/providers/github/package-pull.js';
 import type { CommandContext } from './context.js';
-import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
@@ -28,6 +28,16 @@ function summarizeUses(uses: ConnectionUse[]) {
     environments: [...new Set(uses.flatMap(use => use.environment ? [use.environment] : []))].sort(),
     reasons: [...new Set(uses.map(use => use.reason))].sort(),
   };
+}
+
+function needsGitHubImageKey(env: EnvironmentSpec, ci?: string): boolean {
+  return ci === 'github-actions' && env.deploy?.strategy === 'branch' && env.deploy.trigger !== 'native'
+    && providerRegistry.getMetadata(env.hosting.provider)?.orchestration?.ci?.requiresGitHubPackagePull === true;
+}
+
+export function usesGitHubImageKey(spec: ProjectSpec, environment?: string): boolean {
+  const ci = resolveDevOpsSelection(spec)?.ci?.provider;
+  return Object.entries(spec.environments).some(([name, env]) => (!environment || name === environment) && needsGitHubImageKey(env, ci));
 }
 
 export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSpec, options: {
@@ -64,8 +74,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
     if (envSpec.email.enabled) add('sendgrid', envName, 'transactional email');
     if (envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native' && devops?.ci) {
       const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
-      const packagePull = devops.ci.provider === 'github-actions'
-        && providerRegistry.getMetadata(envSpec.hosting.provider)?.orchestration?.ci?.requiresGitHubPackagePull === true;
+      const packagePull = needsGitHubImageKey(envSpec, devops.ci.provider);
       add(
         registration?.connectionProvider ?? devops.ci.provider,
         envName,

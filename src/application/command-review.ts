@@ -21,21 +21,21 @@ function reviewId(command: string, data: Fields) {
  * What the agent is told once a saved plan can be approved. A person may approve
  * where they are reading: in chat, by saying yes to the plan the agent showed
  * them, or on the review page. Both lead to the same saved plan and the same
- * checks. Google Cloud setup and access checks are the exception: they need an
- * administrator's approval on the review page, so only that route is offered.
+ * checks. Google Cloud setup, access checks and a test MX using an externally
+ * managed route require the saved review page.
  */
-export function approvalGuidance(command: string, id: string, data: Fields, input: Fields, approvedInBrowser: boolean, bootstrapConnection = false):
-  { hint: string; agentInstruction: { action: 'continue' | 'ask_user'; message: string } } | undefined {
+export function approvalGuidance(command: string, id: string, data: Fields, input: Fields, approval: { digest: string; approvedAt?: string }, options: { bootstrapConnection?: boolean; browserOnly?: boolean } = {}):
+  { hint: string; agentInstruction: { action: 'continue'; message: string } } | undefined {
   let browser: string;
   let chat: string | undefined;
   const confirmActions = Array.isArray(data.confirmActions) ? data.confirmActions.filter((entry): entry is string => typeof entry === 'string') : [];
   const exactly = confirmActions.length ? ' and confirmActions exactly ' + JSON.stringify(confirmActions) : '';
   if (id.startsWith('setup-') || id.startsWith('probe-')) {
     if ((command === 'hv_launch' || command === 'hv_migrate') && typeof data.accessId === 'string') {
-      if (data.accessId === 'gcp-setup' && !bootstrapConnection) return undefined;
+      if (data.accessId === 'gcp-setup' && !options.bootstrapConnection) return undefined;
       browser = 'Continue ' + command + ' with browserAccess=' + data.accessId + ' and gcpSetupPlanId ' + id + ', omitting approveAccess.';
     } else if (command === 'hv_connections') {
-      if (input.action === 'bootstrap' && !bootstrapConnection) return undefined;
+      if (input.action === 'bootstrap' && !options.bootstrapConnection) return undefined;
       browser = 'Continue the same hv_connections call with gcpSetupPlanId ' + id + ', omitting confirm and recoverProjectState.';
       if (input.action === 'prepare' && !input.migrationAccess) browser += ' Use adminAuth="default" to use the existing Google login.';
     } else {
@@ -49,16 +49,18 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
     chat = 'Call hv_apply with planId ' + id + exactly + '.';
   }
   const lower = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
-  if (approvedInBrowser) return { hint: browser, agentInstruction: { action: 'continue', message: 'The browser approval is recorded. ' + browser } };
-  if (!chat) {
+  if (approval.approvedAt) return { hint: browser, agentInstruction: { action: 'continue', message: 'The browser approval is recorded. ' + browser } };
+  const wait = 'Call hv_review_wait with the returned waitForApproval fields and follow its instruction. Stop if the user declines. ';
+  if (!chat || options.browserOnly) {
     return { hint: 'After browser approval, ' + lower(browser),
-      agentInstruction: { action: 'ask_user', message: 'Share the review link so the user can approve this plan in their browser. ' + browser } };
+      agentInstruction: { action: 'continue', message: 'Share the review link so the user can approve this plan in their browser. '
+        + wait + 'When approved, ' + lower(browser) } };
   }
   return {
     hint: 'The user can approve in chat or on the review page. In chat: ' + lower(chat) + ' On the review page: after they approve there, ' + lower(browser),
-    agentInstruction: { action: 'ask_user', message: 'Show the user this plan in chat in plain words: what it adds, changes and deletes, what costs money, and what needs their OK. '
+    agentInstruction: { action: 'continue', message: 'Show the user this plan in chat in plain words: what it adds, changes and deletes, what costs money, and what needs their OK. '
       + (data.accessChanges ? 'Explain the planned access changes and any changes in declared secret recipients before asking for approval. ' : '')
-      + 'Also share the review link, which shows the same plan. They can approve in either place. If they say yes in chat, ' + lower(chat)
+      + 'Also share the review link, which shows the same plan. They can approve in either place. ' + wait + 'If they say yes in chat, ' + lower(chat)
       + ' If they approve on the review page instead, ' + lower(browser) },
   };
 }
@@ -84,13 +86,22 @@ export async function withCommandReview(command: string, input: Fields, result: 
     if (!artifact) return result;
     const origin = running ?? await ensureLocalReviewOrigin();
     const reviewUrl = localReviewUrl(origin, artifact.id);
-    const shown = { ...data, reviewUrl, reviewStatus: artifact.status };
+    const shown = { ...data, reviewUrl, reviewStatus: artifact.status,
+      ...(command === 'hv_runs' && artifact.kind === 'plan' && artifact.approval && artifact.report && {
+        confirmActions: artifact.report.actions.filter(action => action.requiresConfirm).map(action => action.id),
+      }) };
     if (!result.ok) return { ...result, error: { ...result.error!, details: shown } };
     const response = { ...result, data: shown };
     if (!artifact.approval || data.status === 'pending' || command === 'hv_apply' || command === 'hv_deploy') return response;
 
-    const guidance = approvalGuidance(command, id, data, input, Boolean(artifact.approval.approvedAt), Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'));
-    return guidance ? { ...response, ...guidance } : response;
+    const guidance = approvalGuidance(command, id, shown, input, artifact.approval, {
+      bootstrapConnection: Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'),
+      browserOnly: Boolean(artifact.report?.externalInboxMx),
+    });
+    if (!guidance) return response;
+    const waitForApproval = { planId: artifact.id, reviewDigest: artifact.approval.digest,
+      waitUntil: new Date(Date.now() + 5 * 60_000).toISOString() };
+    return { ...response, ...guidance, ...(!artifact.approval.approvedAt && { data: { ...shown, waitForApproval }, next: ['hv_review_wait'] }) };
   } catch {
     // A local viewer failure cannot invalidate the saved plan or hide its original command result.
     return result;

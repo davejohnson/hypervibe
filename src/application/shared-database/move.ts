@@ -199,7 +199,7 @@ export async function planMove(request: MovePlanRequest): Promise<DatabaseMove> 
   if (seen.state !== 'present' || !own || seen.value.unrecorded || !seen.value.hasEnabledVersion || !seen.value.latestVersion || labels['hv-db-instance'] !== own) {
     throw blocked(`${name}'s connection secret (${secret.id}) holds neither the login of its database on the shared server nor one for a server of its own. Hypervibe will not guess which database the app should use; nothing was planned.`);
   }
-  if (labels['hv-db-retire'] || (Number(labels['hv-db-generation'] ?? '1') || 1) < generation) throw blocked(`Finish moving ${name}'s database before changing its password: put "passwordGeneration" back to what it was until the move is done.`);
+  if (labels['hv-db-retire'] || (Number(labels['hv-db-generation'] ?? '1') || 1) < generation) throw blocked(`Finish moving ${name}'s database before changing its password or its connection cap: put "passwordGeneration" and "connections" back to what they were until the move is done.`);
   const pinnedVersion = await oneRunningVersion(request, seen.value.latestVersion);
   const copySecret = await cloud.observeConnectionSecret(scope.gcpProjectId, copySecretId);
   if (copySecret.state === 'unknown') throw blocked(copySecret.reason);
@@ -256,7 +256,7 @@ export async function planCleanup(request: MovePlanRequest & { desired: MovePlan
       metadata: metadata as unknown as Record<string, unknown> }] };
 }
 
-export type HostMoveWakers = (operation: 'pause' | 'resume', database: { projectId: string; instanceName: string; databaseName: string }) => Promise<{ success: boolean; message: string }>;
+export type HostMoveWakers = (operation: 'pause' | 'resume', database: { projectId: string; instanceName: string; databaseName: string }, recoveringPause?: boolean) => Promise<{ success: boolean; message: string }>;
 
 export interface MoveStepContext extends Pick<MovePlanRequest, 'environment' | 'binding' | 'scope' | 'secret' | 'runningSecretVersions' | 'cloud'> {
   metadata: StepMetadata;
@@ -398,7 +398,14 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
         if (!refusedLogin(error)) return { success: false, status: 'pending',
           message: `The copy was checked. Hypervibe could not confirm that ${name}'s original database is still paused. Run hv_plan and hv_apply again to continue.` };
       }
-      if (currentFingerprint && currentFingerprint === earlier?.databaseMoveFingerprint) return finish(confirmedCopy);
+      if (currentFingerprint && currentFingerprint === earlier?.databaseMoveFingerprint) {
+        if (scope.moveSource?.worker) {
+          const source = scope.moveSource;
+          const quiet = await context.hostWakers?.('pause', { projectId: source.project, instanceName: source.instance, databaseName: OWN_DATABASE }, true);
+          if (!quiet?.success) return { success: false, status: 'pending', message: quiet?.message ?? 'The source worker pause could not be verified.' };
+        }
+        return finish(confirmedCopy);
+      }
     }
     lease.record(null);
   }
@@ -467,7 +474,7 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
   const own = binding!.database!.instanceName;
   if ((binding as { migration?: unknown }).migration) throw blocked(`${name} is part of a migration. Finish that before moving its database onto the app's shared database server.`);
   if (prepared.actions.some((action) => !['shared-database:server', 'shared-database:allocate'].includes(action.id))) {
-    throw blocked(`Finish moving ${name}'s database onto the app's shared database server before changing its password: put "passwordGeneration" back to what it was until the move is done.`);
+    throw blocked(`Finish moving ${name}'s database onto the app's shared database server before changing its password or its connection cap: put "passwordGeneration" and "connections" back to what they were until the move is done.`);
   }
   const consumer = scope.moveSource?.project ?? scope.gcpProjectId;
   const ownConnection = `${consumer}:${scope.region}:${own}`;

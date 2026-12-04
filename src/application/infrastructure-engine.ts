@@ -1,6 +1,7 @@
 import { reviewHostedSourceChange, type HostedSourceChange } from './gcp-host-move-source.js';
 import { reconcileHostMoveWakers, type HostMoveWakeState } from './gcp-host-move-wakers.js';
 import { hostMoveJobsIdle, hostedWorkloadConnection, type HostMoveConnection } from './gcp-host-move-workloads.js';
+import { withProductionCheckout } from './production-checkout.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
@@ -10,6 +11,7 @@ import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostD
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
 import { existedBeforeRelease } from '../domain/services/rollback-workload-identity.js';
+import { googleDirectTarget } from './google-direct-origin.js';
 import { cloudDomainProblem, cloudDomainRemovalPending, planCloudDomain, planCloudDomainRemoval, withDomainReadiness } from './cloud-domain.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
@@ -51,7 +53,7 @@ import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretC
 import {
   cloudRunGet, latestWakerExecution, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin } from '../adapters/providers/gcp/gcp-data.client.js';
+import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
@@ -61,7 +63,7 @@ import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
-import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
+import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
@@ -78,6 +80,8 @@ import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlo
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
+import { applyDatabaseAliasImports, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
+export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
@@ -204,6 +208,8 @@ export interface EngineBinding {
   storage?: string[];
   cache?: { instanceName: string };
   queues?: string[];
+  /** Native IDs retained across teardown attempts until Google confirms removal. */
+  teardownResourceIds?: string[];
   /** Cloud Run job that runs the release command. */
   releaseJob?: string;
   releaseJobIdentity?: GcpReleaseIdentity;
@@ -241,18 +247,6 @@ export interface EngineBinding {
     release?: { commit: string; specRevision: number; status: 'pending' } | { commit: string; specRevision: number; status: 'complete'; urls: Record<string, string> };
     finalCopy?: import('./migration-cutover-readiness.js').FinalCopyReceipt;
     previousCopy?: MigrationCopyEvidence;
-  };
-}
-
-/** Preserve existing containers while permanently dropping superseded imports from runtime and transfer lists. */
-export function retainDatabaseAliasImports(binding: EngineBinding, keys: Iterable<string>): EngineBinding {
-  const selected = new Set([...keys, ...(binding.retainedDatabaseAliasImports ?? [])]);
-  const superseded = [...(binding.importedSecrets ?? []), ...(binding.pendingImportedSecrets ?? [])].filter(key => selected.has(key));
-  if (!superseded.length) return binding;
-  return { ...binding,
-    ...(binding.importedSecrets ? { importedSecrets: binding.importedSecrets.filter(key => !selected.has(key)) } : {}),
-    ...(binding.pendingImportedSecrets ? { pendingImportedSecrets: binding.pendingImportedSecrets.filter(key => !selected.has(key)) } : {}),
-    retainedDatabaseAliasImports: [...new Set([...(binding.retainedDatabaseAliasImports ?? []), ...superseded])].sort(),
   };
 }
 
@@ -316,7 +310,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
     throw new HvError('VALIDATION', 'The saved Cloud Run connection does not identify the selected Google project. Verify its deployment identity before continuing.');
   }
   const adapter = new CloudRunAdapter();
-  await adapter.connect(credentials);
+  await adapter.connect(credentials, connections.onCredentialRejected(connection));
   return adapter;
 }
 
@@ -409,7 +403,7 @@ export async function resolveEngineContext(
   };
 }
 
-function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
+export function serviceResourceName(context: EngineContext, environmentName: string, serviceName: string): string {
   const binding = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services?.[serviceName];
   const bound = binding?.serviceId ?? binding?.jobName ?? binding?.workerPoolName;
   return bound ?? resourceName(serviceName, { maxLength: 49, scope: [context.gcpProjectId, environmentName] });
@@ -1094,7 +1088,7 @@ function gcpTeardownActions(planned: PlanAction[], context: EngineContext, envir
   const cleanup: PlanAction = {
     id: 'cleanup:leftovers', type: 'destroy', verified: true, requiresConfirm: true,
     resource: { kind: 'secret', name: 'environment leftovers', provider: 'gcp' },
-    reason: `Hypervibe will confirm with Google that ${environmentName}'s recorded services, jobs, workers, database, cache, queues, buckets and secrets are gone from ${context.gcpProjectId}, then remove ${environmentName} from the spec. Its release workflow file, if Hypervibe wrote one, is deleted from this repository. Schedules are removed by the steps above and are not read again.`,
+    reason: `Hypervibe will confirm with Google that ${environmentName}'s recorded resources are gone, including schedules, worker workflows and queue subscriptions. It will then remove the environment and its managed release workflow from this repository.`,
     ...(changing.length ? { dependsOn: changing } : {}),
     metadata: { operation: GCP_TEARDOWN_CLEANUP_OPERATION, gcpProjectId: context.gcpProjectId,
       workloads: [...boundWorkloads(context.environment), ...(binding.releaseJob ? [{ name: 'release-command', kind: 'jobs' as const, resource: binding.releaseJob }] : [])],
@@ -1134,7 +1128,7 @@ export async function emptyGcpBucket(token: string, action: PlanAction): Promise
 
 /** The last teardown step: every piece the plan removed must be confirmed gone before the environment leaves the spec. */
 export async function finishGcpTeardown(ctx: CommandContext, token: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'environment'>,
-  params: { project: Project; spec: ProjectSpec }, environmentName: string, action: PlanAction): Promise<ActionResult> {
+  params: { project: Project; spec: ProjectSpec }, environmentName: string, action: PlanAction, reviewedIds: Iterable<string> = []): Promise<ActionResult> {
   const meta = action.metadata as { workloads: Array<{ kind: WorkloadKind; resource: string }>; instanceName?: string; buckets: string[]; cacheInstanceName?: string; topics?: string[] };
   const left: string[] = [];
   for (const workload of meta.workloads) {
@@ -1153,6 +1147,13 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
     if (response.ok) left.push(name);
     else if (response.status !== 404) return { success: false, status: 'blocked', message: `Reading ${name} returned HTTP ${response.status}; whether it is gone is unknown.` };
   }
+  const recorded = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+  const ids = new Set([...(recorded.platformBindings.engine as EngineBinding | undefined)?.teardownResourceIds ?? [], ...reviewedIds]);
+  for (const id of ids) {
+    const response = await readTeardownResource(token, context.gcpProjectId, context.region, id);
+    if (response.ok) left.push(id);
+    else if (response.status !== 404) return { success: false, status: 'blocked', message: `Reading ${id} returned HTTP ${response.status}; whether it is gone is unknown.` };
+  }
   const secrets = await listEngineSecrets(token, context.gcpProjectId, context.environment.id);
   if (secrets.state === 'unknown') return { success: false, status: 'blocked', message: secrets.reason };
   if (secrets.state === 'present') left.push(...secrets.value);
@@ -1163,7 +1164,7 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
   ctx.repos.environments.updatePlatformBindings(current.id, { ...rest, services: {}, engine: {}, gcp: { tornDownAt: new Date().toISOString() } });
   // The environment is gone; removing it from the spec keeps the next plan from recreating it.
   const workflow = forgetTornDownEnvironment(params.project, params.spec, environmentName);
-  return { success: true, message: `Google confirms ${environmentName}'s services, jobs, workers, database, cache, queues, buckets and secrets are gone from ${context.gcpProjectId}. It was removed from the spec.${workflow}` };
+  return { success: true, message: `Google confirms ${environmentName}'s recorded resources are gone from ${context.gcpProjectId}. It was removed from the spec.${workflow}` };
 }
 
 export const GCP_STORAGE_EMPTY_OPERATION = 'gcpStorageEmpty';
@@ -1307,6 +1308,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       engine: { planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region, hostRestoreRehearsal: review },
     });
   }
+  const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>) => {
+    const save = () => recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName,
+      specRevision: params.specRevision, actions, warnings, ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
+      engine: { ...engine, ...(host && { databaseHost: host.receipt }) } });
+    // Use the same host that this plan locks, including a recorded host during removal.
+    // Independent stages such as DNS save their own plans without the host lock.
+    return host ? withProductionCheckout(ctx, 'hv_plan', { project: project.id, env: environmentName }, save, [host.receipt.identity.name]) : save();
+  };
   if (host) {
     if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud,
       engineBinding.database && (!engineBinding.database.hostEnvironment || engineBinding.database.movedFrom) ? host.receipt.moveSource : undefined)) {
@@ -1322,14 +1331,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (step || forget) {
       const action = step ?? forget!;
       action.metadata = { ...action.metadata, gcpProjectId: context.gcpProjectId };
-      return recordEnginePlan({
-        projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision,
-        lockEnvironmentIds: [host.receipt.identity.id], actions: [action], warnings: ['Run hv_plan again after this step to continue the database attachment or removal.'],
-        engine: {
-          planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-          ...(options.teardown && { teardown: true }), databaseHost: host.receipt,
-          ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
-        }
+      return recordPlan([action], ['Run hv_plan again after this step to continue the database attachment or removal.'], {
+        planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+        ...(options.teardown && { teardown: true }),
+        ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
       });
     }
   }
@@ -1419,8 +1424,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // Migration imports keep their private transfer stage instead of opening a collection page.
   // A teardown keeps nothing, imported values included.
   const pendingImportedSecrets = options.teardown ? [] : importBinding.pendingImportedSecrets ?? [];
-  const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets)
-    .filter((key) => !pendingImportedSecrets.includes(key));
+  const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets);
   const retainedAliasIds = new Set((options.teardown ? [] : importBinding.retainedDatabaseAliasImports ?? []).map(key => engineSecretId(environmentName, key)));
   const reused = retainedImportConflict(environmentName, retainedAliasIds, [...desiredKeys, ...importedSecrets, ...pendingImportedSecrets]);
   if (reused) return { blocked: [reused] };
@@ -1437,8 +1441,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       }
     } else outsideContainersMissing = true;
     if (observed.state !== 'present' || !observed.value.hasEnabledVersion || !observed.value.latestVersion) {
-      // required: false means the app runs without it: no value never blocks, and services simply do not receive it.
-      if (!optionalOutsideKeys(spec, environmentName).includes(key)) missingKeys.push(key);
+      // A pending import supplies its own value. Keep an existing verified version wired until then.
+      if (!pendingImportedSecrets.includes(key) && !optionalOutsideKeys(spec, environmentName).includes(key)) missingKeys.push(key);
       continue;
     }
     secretVersions[key] = observed.value.latestVersion;
@@ -1506,7 +1510,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const serviceName = serviceResourceName(context, environmentName, service);
     const owner = ownerFor(domain);
     domainClaims[domain] = { zone: dnsZoneIdentity(dns), connectionScope: dns.connectionScope, owner };
-    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name);
+    const replacing = forwardedDirectRoute(environmentSpec, context.environment);
+    if (replacing && 'blocked' in replacing) return { blocked: [replacing.blocked!] };
+    if (replacing?.review?.hostname === domain && (domain.length > 64 || !['asia-east1','asia-northeast1','asia-southeast1','europe-north1','europe-west1',
+      'europe-west4','us-central1','us-east1','us-east4','us-west1'].includes(context.region))) return { blocked: ['This hostname or region is outside the Cloud Run domain-mapping limits. The forwarding Worker stays in service.'] };
+    const forwardedHostname = replacing?.review?.hostname === domain;
+    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name, forwardedHostname ? undefined : dns);
     if (actions.blocked) return { blocked: [actions.blocked] };
     domainPlans.set(domain, actions);
     const readiness: DomainReadiness = { name: domain, status: 'pending' };
@@ -1524,14 +1533,27 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       }
       proofOwners.set(actions.verificationDomain, domain);
     }
+    if (replacing && 'review' in replacing && replacing.review?.hostname === domain && actions.ownershipPresent && actions.mappingPresent) {
+      // The normal DNS planner may create an unclaimed A/AAAA RRset while an adopted CNAME still serves the apex.
+      // A replacement must instead verify direct TLS and switch the exact transferred DNS record in its own plan.
+      const direct = actions.mapping && googleDirectTarget(actions.mapping, replacing.review.zone.zoneName);
+      if (!direct) return { blocked: ['Google has not supplied a supported direct route for this hostname. Keep its forwarding Worker.'] };
+      actions.dnsRecords = direct.records;
+      actions.after = [];
+      actions.serving = Boolean(context.environment.platformBindings.directDomain) && actions.serving;
+    }
     if (!actions.ownershipPresent || actions.mappingPresent) {
       const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: routeEnvironment(environmentSpec!, domain),
-        owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'] });
+        owner, domain, records: actions.dnsRecords ?? [], retainExistingTypes: ['TXT'],
+        ...(actions.retainedAlias && actions.mapping && { adoptOnly: { mode: 'plan', providerDomainId: actions.mapping.uid,
+          retainedAliasId: actions.retainedAlias.id } }) });
       if (prepared.blocked) return { blocked: prepared.blocked };
       if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
         specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
           gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
-          sourceFingerprint: actions.sourceFingerprint, remove: false } }), customDomains, primary);
+          sourceFingerprint: actions.sourceFingerprint,
+          ...(actions.retainedAlias && { retainedAlias: actions.retainedAlias }),
+          ...(replacing && 'review' in replacing && replacing.review?.hostname === domain && { forwarded: replacing.review.recordId }), remove: false } }), customDomains, primary);
       if (actions.serving) readiness.status = 'serving';
     }
   }
@@ -1641,6 +1663,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   let planId = crypto.randomUUID();
   let grantChanges: RuntimeSecretGrant[] = [];
   let checkCreatingInstance = true;
+  let plannedTeardownIds: string[] = [];
   let reviewedSetupLogin: 'create' | 'present' | undefined;
   let restoreSetupLogin = false;
   const planEnvironment = (adopt?: { databaseInstance?: string; buckets?: string[] }) => planWithCloudRunRevisionMinimums(input.services, async verifyPlannedChanges => {
@@ -1651,6 +1674,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
           databaseBlocker = 'The plan changes a Cloud SQL resource beyond the recorded source and its reviewed protection or removal.';
           return false;
         }
+        if (options.teardown) plannedTeardownIds = teardownResourceIds(shown, context.gcpProjectId, context.region);
         grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail);
         if (workerSettings?.changed && !reviewHostWorkerSettings(shown, { ...setupScope, projectId: context.gcpProjectId }, workerSettings.desired)) {
           databaseBlocker = 'The saved engine plan does not preserve the verified host and its other database flags.';
@@ -1946,25 +1970,22 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const observedGenerations = await serviceGenerations(token, context, environmentName);
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };
-  return withDomainReadiness(recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
-    ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
-    engine: {
-      ...(host?.receipt.moveSource && move?.ownServer && { hostedSourceChange: move.ownServer }),
-      ...(host && { databaseHost: host.receipt }),
-      planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
-      ...(options.teardown ? { teardown: true } : {}),
-      ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
-      ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
-      ...(scopeWorkloads ? { scopeWorkloads } : {}),
-      ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
-      ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
-      ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
-      observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
-      ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
-      ...(imageRepository ? { imageRepository } : {}),
-      ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
-      domainClaims, cancelledDomainProofs,
-    } }), customDomains, primary);
+  return withDomainReadiness(await recordPlan(actions, warnings, {
+    ...(host?.receipt.moveSource && move?.ownServer && { hostedSourceChange: move.ownServer }),
+    planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
+    ...(options.teardown ? { teardown: true, teardownResourceIds: plannedTeardownIds } : {}),
+    ...(aliasKeys.size || retainedAliasIds.size ? { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] } : {}),
+    ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
+    ...(scopeWorkloads ? { scopeWorkloads } : {}),
+    ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
+    ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
+    ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
+    observedGenerations: observedGenerations.generations, ...(databaseSpec && !placed ? { database: { instanceName } } : {}),
+    ...(placed ? { sharedDatabase: placed.reviewed } : move ? { sharedDatabase: move.reviewed } : {}),
+    ...(imageRepository ? { imageRepository } : {}),
+    ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
+    domainClaims, cancelledDomainProofs,
+  }), customDomains, primary);
 }
 
 /** Plan action that changes a workload's identity or secret references. */
@@ -2024,10 +2045,20 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
   const domainContext = { adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
     ...(route?.service && { serviceName: serviceResourceName(context, source.environmentName, route.service) }) };
   if (!source.remove && (!route?.service || source.serviceName !== domainContext.serviceName)) return fail('The custom-domain service changed after review.');
+  const replacement = forwardedDirectRoute(environmentSpec, context.environment);
+  const forwarded = replacement && 'review' in replacement && replacement.review?.hostname === source.domain ? replacement.review.recordId : undefined;
+  if (replacement && 'blocked' in replacement) return fail(replacement.blocked!);
+  if (!source.remove && source.forwarded !== forwarded) return fail('The serving DNS ownership changed after review. Run hv_plan again.');
   const observed = await observeDomainMapping(domainContext, source.domain);
   if (observed.state === 'unknown') return fail(observed.reason);
   const fingerprint = observed.state === 'present' ? observed.sourceFingerprint : 'absent';
   if (fingerprint !== source.sourceFingerprint) return fail('The Google domain mapping changed after DNS planning. Run hv_plan again.');
+  if (source.retainedAlias) {
+    const { existingGoogleAlias, domainHttpsReady } = await import('./infrastructure-engine-domain.js');
+    const healthy = await domainHttpsReady(source.domain, route?.service ? environmentSpec.services[route.service]!.healthCheckPath ?? '/' : '/');
+    const retained = await existingGoogleAlias(source.domain, route?.dns, observed, healthy);
+    if (!retained?.alias || !isDeepStrictEqual(retained.alias, source.retainedAlias)) return fail('The adopted Google alias or its public HTTPS proof changed after DNS planning.');
+  }
   if (observed.state === 'present') {
     const saved = (context.environment.platformBindings.engine as EngineBinding | undefined)?.domainClaims?.[source.domain];
     const owner = gcpDomainDnsOwner(context.environment, source.domain, environmentSpec.domain, saved && (saved.owner ?? 'gcp-domain'));
@@ -2128,7 +2159,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; hostedSourceChange?: HostedSourceChange; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
+    teardown?: boolean; teardownResourceIds?: string[]; hostedSourceChange?: HostedSourceChange; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2160,6 +2191,23 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   }
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
+  const teardownIds = new Set(reviewed.teardownResourceIds);
+  if (reviewed.teardown) {
+    // A pre-upgrade deletion may have already removed these IDs from both the bindings and OpenTofu state.
+    const earlier = ctx.repos.runs.unfinishedGoogleTeardowns(params.project.id, context.environment.id, context.gcpProjectId, context.region);
+    const legacy = earlier.map(run => run.plan as unknown as typeof document);
+    if (!reviewed.teardownResourceIds) legacy.push(document);
+    for (const previous of legacy) {
+      const planId = previous.engine?.planId;
+      const segment = previous.actions.map(engineSegmentOf).find(item => item?.addresses.some(address =>
+        /^(google_cloud_scheduler_job|google_workflows_workflow|google_pubsub_subscription)\./.test(address)));
+      if (!planId || !segment) continue;
+      const retained = await engine.inspectReviewedPlan({ backend: gcpEngineBackend, state: context.state, auth: context.auth, planId, segment,
+        project: shown => teardownResourceIds(shown, context.gcpProjectId, context.region) });
+      if (!retained.ok) return { kind: 'blocked', reason: `Hypervibe needs the saved Google teardown plan ${planId} to identify its schedules, workflows and subscriptions. Retry from the computer holding that plan. ${retained.error}` };
+      for (const id of retained.value) teardownIds.add(id);
+    }
+  }
   const token = await context.adapter.engineAccessToken();
 
   const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
@@ -2296,21 +2344,8 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       if (operation === 'gcpRuntimeObserverSetup') return applyToTarget(() => applyGcpRuntimeObserver(ctx,
         { project: params.project, spec: params.spec, environmentName }, action, params.confirmActions));
-      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() => {
-        const keys = action.metadata?.keys;
-        const current = ctx.repos.environments.findById(context.environment.id);
-        if (!current || !Array.isArray(keys) || !keys.every(key => typeof key === 'string')) {
-          return { success: false, status: 'blocked', message: 'The reviewed database alias imports are unavailable. Run hv_plan again.' };
-        }
-        const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
-        const next = retainDatabaseAliasImports(saved, databaseEnvAliasKeys(params.spec.environments[environmentName]!));
-        if (JSON.stringify(next.retainedDatabaseAliasImports) !== JSON.stringify(keys)
-          || !ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: next })) {
-          return { success: false, status: 'blocked', message: 'The database alias imports changed since review. Run hv_plan again.' };
-        }
-        ctx.repos.environments.syncRepoBindingsForId(current.id);
-        return { success: true, message: 'Removed previous database alias imports from active runtime settings.' };
-      });
+      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() =>
+        applyDatabaseAliasImports(ctx, context.environment.id, params.spec.environments[environmentName]!, action.metadata?.keys));
       if (operation === 'gcpDomainForget') {
         const domain = typeof action.metadata?.domain === 'string' ? action.metadata.domain : '';
         const selected = reviewed.domainClaims?.[domain];
@@ -2344,7 +2379,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         }
         return applyToTarget(() => emptyGcpBucket(token, action));
       }
-      if (operation === GCP_TEARDOWN_CLEANUP_OPERATION) return finishGcpTeardown(ctx, token, context, params, environmentName, action);
+      if (operation === GCP_TEARDOWN_CLEANUP_OPERATION) return finishGcpTeardown(ctx, token, context, params, environmentName, action, teardownIds);
       if (operation === ENGINE_SECRET_OPERATION) return applyToTarget(() => ensureSecret(token, action));
       if (operation === 'gcpSecretManagerDelete') return { success: false, status: 'blocked', message: 'Secret containers are managed by OpenTofu. Run hv_plan again.' };
       if (typeof operation === 'string' && DOMAIN_OPERATIONS.has(operation)) {
@@ -2426,12 +2461,13 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
           return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
         }
-        const hostWakers: import('./shared-database/move.js').HostMoveWakers = async (operation, database) => {
+        const hostWakers: import('./shared-database/move.js').HostMoveWakers = async (operation, database, recoveringPause) => {
           const env = params.spec.environments[environmentName]!;
           const workers = workerWakeNames(env).map(name => ({ name, pool: boundWorkloads(context.environment).find(w => w.name === name && w.kind === 'workerPools')?.resource ?? '',
             query: env.services[name]!.onDemand!.pendingWorkQuery }));
           if (!host?.receipt.onDemand || !workers.length || !host.receipt.moveSource?.worker) return { success: false, message: 'The bound on-demand workers changed after review.' };
           let expected = bindingNow().engine?.hostMoveWake;
+          if (recoveringPause && (!expected || expected.phase === 'resuming')) return { success: false, message: 'The original worker pause could not be confirmed for this copy.' };
           return reconcileHostMoveWakers({ operation, database, workers, projectId: context.gcpProjectId, region: context.region,
             environmentId: context.environment.id, runtime: context.runtimeServiceAccountEmail, token, saved: expected, save(next) {
               const current = ctx.repos.environments.findById(context.environment.id);
@@ -2571,6 +2607,12 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         for (const member of secretMembers) if (member.type === 'create') delete secretMetadata[member.resource.name];
         ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding, secretMetadata,
           secrets: [...new Set([...(binding.secrets ?? []), ...secretMembers.map((member) => member.resource.name)])].sort() } });
+      }
+      if (reviewed.teardown && teardownIds.size) {
+        const current = ctx.repos.environments.findById(context.environment.id)!;
+        const binding = current.platformBindings.engine as EngineBinding | undefined;
+        ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...binding,
+          teardownResourceIds: [...new Set([...(binding?.teardownResourceIds ?? []), ...teardownIds])] } });
       }
       // Applying a saved plan can refresh retained state for unchanged resources too.
       await preserveLegacyReleaseIdentities(ctx, context, params.spec.environments[environmentName]!.services, engine);

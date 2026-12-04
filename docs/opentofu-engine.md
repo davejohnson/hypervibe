@@ -109,6 +109,17 @@ and Google uses Cloud Storage and Cloud KMS. Storage, retained object versions
 and key operations or retention can incur cloud charges. On GCP the setup also
 reviews a project tag and deny policy to protect the tagged resources.
 
+Google only allows that deny policy on a project inside a Google organization.
+A project with no parent, the usual case for a personal Google account, gets the
+same store and tag without the policy, and every review of it says that the
+app’s own identities may be able to read or change the records. Hypervibe
+decides this from the project’s own record; when the parent cannot be read it
+plans the policy as usual. The committed binding records `denyPolicy:
+"no-organization"`, which an installation older than this change cannot read.
+If the project later joins an organization, the store keeps working unchanged;
+adding the policy then is not built. A setup that stops part way keeps what it
+created: review a new plan, which creates only what is missing.
+
 AWS setup creates an IAM role for each project state store and attaches the
 existing account-wide Hypervibe app deployment policy. An operator uses a
 personal IAM user or IAM Identity Center sign-in with `sts:AssumeRole`
@@ -210,9 +221,10 @@ reviewed plan; every action needs its own confirmation:
    side effect of another change.
 2. OpenTofu destroys what it created: services, workers, jobs, schedules, queues,
    the cache, buckets, the database instance and the secrets Hypervibe generated.
-3. Hypervibe reads the services, the database instance, the cache, the queues,
-   the buckets and its secrets again. If any still exists, or cannot be read, the apply fails and the
-   environment stays in the spec; run the teardown plan again.
+3. Hypervibe checks services, jobs, workers, schedules, worker wake-up workflows,
+   queue topics and subscriptions, the database, cache, buckets and secrets with Google.
+   If a resource remains or Google cannot confirm its removal, the environment stays
+   in the spec. Run the teardown plan again to retry the check.
 4. Only then are the environment's bindings cleared and the environment removed
    from the spec, so the next plan does not recreate it.
 
@@ -725,8 +737,20 @@ configuration as before the setting existed.
 On AWS the same setting adds a lifecycle rule that moves files of 128 KB or
 more to S3 Intelligent-Tiering; only its automatic, instantly readable tiers
 are used. Removing it stops new moves and leaves moved files where they are.
-The spec refuses the setting for Azure, Railway and any bucket its
-environment's engine does not manage, so it is never silently ignored.
+On Azure, the environment's containers share one locally redundant storage
+account. Smart tier is generally available in regions with zone redundancy and
+requires a zone-redundant Standard GPv2 account. Enabling it changes the default
+for eligible block blobs in every container. Hypervibe therefore declines a
+request to enable it on one container. Azure charges for monitoring objects
+larger than 128 KiB and bills access operations at hot-tier rates. Smart tier
+waives data retrieval fees. [Microsoft's Smart tier documentation](https://learn.microsoft.com/en-us/azure/storage/blobs/access-tiers-smart)
+
+Hypervibe's pinned AzureRM 5.11.0 exposes Smart tier on the storage account.
+[Account settings](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.11.0/website/docs/r/storage_account.html.markdown)
+and [container settings](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.11.0/website/docs/r/storage_container.html.markdown).
+
+The spec also refuses the setting for Railway and for buckets the environment's
+engine does not manage.
 
 No live run has been made of this setting on any cloud.
 
@@ -811,15 +835,21 @@ one Google project or region. Verified offline through `hv_plan` and
 
 Not available on the shared server yet; each is refused with a plain message
 before anything is requested or created: on-demand workers that count pending
-work, migration to or from it (by spec or by saved record), declarative
+work, migration from it (by spec or by saved record), migration to it from
+anything but a Railway PostgreSQL database, declarative
 `dataMigration`, direct queries (`hv_db_query`), `database.size`,
 `database.version`, `deletionProtection: true` (only the server is protected;
 removing an environment's database always asks for confirmation). Moving an
 existing database onto it or off it is described below. Backups, checkpoints and restore drills
-from the spec are refused for every engine database already. Extensions that
-need Cloud SQL's elevated role cannot be installed by the app's logins there,
-and Hypervibe cannot detect that a migration needs one: such an app must keep
-its own server for now.
+from the spec are refused for every engine database already. Extensions
+cannot be installed by the app's logins there. `hv_migrate` from Railway
+checks the source for them before exporting and refuses; an app that installs
+one later, in its own migrations, fails there, so such an app must keep its
+own server for now.
+
+`hv_migrate` from a Railway PostgreSQL database into an environment's database
+on the shared server is implemented and has not been run live
+([what it does and refuses](data-migration.md#into-a-database-on-the-apps-shared-database-server)).
 
 Run once against Google Cloud on November 23, 2026 (Hypervibe 0.1.52, a new
 project in `us-central1`, a scratch app with one web service and two
@@ -848,7 +878,9 @@ That is one run. Not exercised by it, and still unconfirmed:
   the server is busy with another change.
 - Taking over a server whose create was interrupted (the import id format).
 - A list response carrying the warnings field for an unreachable region.
-- That the smallest tier allows about 25 connections.
+- That the smallest tier allows about 25 connections. Hypervibe budgets 20 of
+  them across the app's environments (`database.connections`, 5 each unless
+  set) and refuses a setup that asks for more.
 - Approving a removal plan on the review page (chat approval was used).
 - Deleting the Google project while the server's deletion protection is on.
 - An app spanning more than one Google project or region.

@@ -2,7 +2,7 @@
 
 GitHub access comes from the browser sign-in
 (`hv_connections provider="github" action="connect"`). The sign-in cannot read
-GitHub Packages, so an app hosted on Railway needs one pasted classic key with
+GitHub Packages, so a Railway deployment that pulls its image from GitHub needs a classic key with
 `read:packages`: Railway uses it to pull the app's private image. Google Cloud,
 AWS and Azure never need it, and Hypervibe does not ask for it there.
 
@@ -10,7 +10,7 @@ AWS and Azure never need it, and Hypervibe does not ask for it there.
 hv_connections provider="github" action="connect" role="packageReadToken"
 ```
 
-This opens a page on this computer that links to GitHub's key form. The person
+Run this in the app checkout or include its Hypervibe project name. This opens a page on this computer that links to GitHub's key form. The person
 pastes the key there; Hypervibe checks it with GitHub and stores it encrypted.
 The key never goes through chat or into the app's `.env`. A key already kept in
 a private file still works:

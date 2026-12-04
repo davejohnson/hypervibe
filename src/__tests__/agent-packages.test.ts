@@ -24,6 +24,8 @@ describe('released agent packages', () => {
       const manifest = JSON.parse(readFileSync(path.join(plugin, client === 'codex' ? 'plugin.json' : '.claude-plugin/plugin.json'), 'utf8'));
       expect(manifest).toMatchObject({ name: 'hypervibe', version: metadata.version });
       expect(readFileSync(path.join(plugin, 'skills/hypervibe/SKILL.md'), 'utf8')).toBe(sourceSkill);
+      expect(readFileSync(path.join(plugin, 'skills/hypervibe-architecture/SKILL.md'), 'utf8'))
+        .toBe(readFileSync(path.join(root, 'skills/hypervibe-architecture/SKILL.md'), 'utf8'));
       const mcp = JSON.parse(readFileSync(path.join(plugin, client === 'codex' ? 'mcp.json' : '.mcp.json'), 'utf8'));
       expect(mcp.mcpServers.hypervibe).toMatchObject({ type: 'stdio', command: 'node' });
       expect(mcp.mcpServers.hypervibe.args).toEqual([
