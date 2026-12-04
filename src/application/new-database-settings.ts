@@ -3,8 +3,6 @@ import { HvError } from './results.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
-import { primaryCloudSqlHost, proposedGcpProjectId } from '../domain/spec/gcp-environment-defaults.js';
-import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 
 type Bindings = Record<string, unknown>;
 
@@ -74,32 +72,12 @@ function retainedDatabase(bindings: Bindings | undefined, provider: 'engine' | '
 }
 
 /** Write provisioning choices only when a database is first requested. Reading a spec never fills these in. */
-export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>, gitRemoteUrl?: string) {
-  const owner = primaryCloudSqlHost(spec);
-  const newOwner = owner && !previous?.environments[owner.name]?.database && !retainedDatabase(bindings[owner.name], 'engine');
-  const ownerVersion = owner?.database.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
+export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>) {
   const environments = Object.entries(spec.environments);
   for (const [name, { hosting, database }] of environments) {
     if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql'
       || previous?.environments[name]?.database || retainedDatabase(bindings[name], 'engine')) continue;
     if (database.hostEnvironment) continue;
-    if (owner && owner.name !== name && spec.environments[name]!.production === false
-      && (!hosting.region || hosting.region === (owner.hosting.region ?? 'us-central1'))
-      && (!database.version || !ownerVersion || database.version === ownerVersion)
-      && !database.placement && !database.size && !database.server && !database.restoreCopy
-      && !database.allowWorkerQueries && database.deletionProtection === undefined && !database.appAccess) {
-      const boundOwner = bindings[owner.name]?.projectId;
-      const ownerProject = owner.hosting.gcpProjectId ?? (typeof boundOwner === 'string' ? boundOwner : undefined);
-      const scope = ownerProject ?? normalizeGitRemoteIdentity(spec.gitRemoteUrl ?? gitRemoteUrl);
-      if (!hosting.gcpProjectId && scope && !previous?.environments[name] && !bindings[name]) {
-        hosting.gcpProjectId = proposedGcpProjectId(`${spec.project}-${name}`, JSON.stringify([scope, name]));
-      }
-      database.hostEnvironment = owner.name;
-      database.placement = 'app';
-      hosting.region ??= owner.hosting.region;
-      database.version ??= ownerVersion;
-      continue;
-    }
     database.placement ??= newCloudSqlSettings.placement;
     database.version ??= database.placement === 'app' ? sharedCloudSqlMajor : newCloudSqlSettings.version;
     if (database.placement === 'dedicated') {
