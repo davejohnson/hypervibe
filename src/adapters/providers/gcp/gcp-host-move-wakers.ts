@@ -93,17 +93,18 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
       return limited('The worker resources changed during the move. Their schedules and scale were preserved.');
     }
     if (input.operation === 'resume' && input.saved?.phase === 'resumed') {
-      if (!isDeepStrictEqual(input.saved.resumedDatabase, input.database) || workers.some((w,i) => w.initial.enabled !== original[i]!.enabled)) return limited('The verified worker schedule or database changed after the previous resume.');
+      if (!isDeepStrictEqual(input.saved.resumedDatabase, input.database) || workers.some((w,i) => w.initial.enabled !== original[i]!.enabled || !w.initial.enabled && w.initial.instances !== original[i]!.instances)) return limited('The verified worker schedule or database changed after the previous resume.');
       return { success: true, message: 'Verified the previously restored worker schedules and database queries.' };
     }
     if (!input.save({ phase: input.operation === 'pause' ? 'pausing' : 'resuming', workers: original })) return limited('The reviewed worker state changed. Replan the move.');
     for (const [i, worker] of workers.entries()) {
-      if (input.operation === 'pause' && worker.scheduler.state === 'ENABLED') {
+      const originalWorker = original[i]!;
+      const mustDrain = input.operation === 'pause' || !originalWorker.enabled;
+      if (mustDrain && worker.scheduler.state === 'ENABLED') {
         await change(worker.scheduleUrl + ':pause', 'POST', {});
         if ((await get(worker.scheduleUrl)).state !== 'PAUSED') return limited('Waiting for the worker schedule to pause.');
       }
-      if (input.operation === 'pause' && await hasOutstandingExecutions(worker.execUrl)) return limited('Waiting for previously dispatched worker workflows to finish.');
-      const originalWorker = original[i]!;
+      if (mustDrain && await hasOutstandingExecutions(worker.execUrl)) return limited('Waiting for previously dispatched worker workflows to finish.');
       const desired = input.operation === 'pause' ? 0 : originalWorker.instances;
       if (worker.initial.instances !== desired) await change(worker.poolUrl + '?updateMask=scaling', 'PATCH', { name: worker.pool.name, etag: worker.pool.etag, scaling: { manualInstanceCount: desired } });
       const current = await get(worker.poolUrl);
@@ -111,7 +112,7 @@ export async function reconcileHostMoveWakers(input: Inputs & Operation): Promis
         || current.terminalCondition?.state !== 'CONDITION_SUCCEEDED' || (current.scaling?.manualInstanceCount ?? 0) !== desired) return limited('Waiting for the reviewed worker pool scale to take effect.');
       if (input.operation === 'resume') {
         const expectedState = originalWorker.enabled ? 'ENABLED' : 'PAUSED';
-        if (worker.scheduler.state !== expectedState) await change(worker.scheduleUrl + (originalWorker.enabled ? ':resume' : ':pause'), 'POST', {});
+        if (originalWorker.enabled && worker.scheduler.state !== expectedState) await change(worker.scheduleUrl + ':resume', 'POST', {});
         if ((await get(worker.scheduleUrl)).state !== expectedState) return limited('Waiting for the original worker schedule to be restored.');
       }
     }

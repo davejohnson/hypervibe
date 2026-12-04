@@ -54,15 +54,21 @@ it('runs the reviewed hosted copy image between synthetic PostgreSQL 18 and 16 a
     }
     const app = (index: number, statement: string) => docker(['exec', servers[index]!, 'psql', '-U', 'app_owner', '-d', 'app',
       '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', statement]);
-    app(0, "CREATE TABLE invoices (id integer PRIMARY KEY, body text); INSERT INTO invoices VALUES (1,'portable')");
+    app(0, "CREATE TABLE invoices (id integer PRIMARY KEY, body text CONSTRAINT historical_required NOT NULL); INSERT INTO invoices VALUES (1,'portable')");
     const side = (index: number, project: string) => ({ identity: app(index, POSTGRES_DATABASE_IDENTITY_SQL), secret: { secretId: project, version: '1' },
       connectionName: project + ':us-central1:instance' });
-    const job = databaseMoveCopyJob({ majorVersion: 18, reviewedHostTargetMajor: 16, source: side(0, 'staging-project'), target: side(1, 'host-project') });
+    const sides = { majorVersion: 18, reviewedHostTargetMajor: 16, source: side(0, 'staging-project'), target: side(1, 'host-project') };
+    let job = databaseMoveCopyJob(sides);
     const run = () => parseTransferResult(docker(['run', '--rm', '--network', net,
       ...Object.entries(job.env).flatMap(([key, value]) => ['-e', key + '=' + value]),
       '-e', 'SOURCE_DATABASE_URL=postgresql://app_owner:fixture-app@staging/app',
       '-e', 'DATABASE_URL=postgresql://app_owner:fixture-app@host/app', '--entrypoint', '/bin/sh', '-i', job.image], job.script));
+    expect(run()).toMatchObject({ ok: true, match: false, different: ['definitions'] });
+    job = databaseMoveCopyJob({ ...sides, reviewedNotNullLabels: ['public.invoices|body|other_name'] });
+    expect(run()).toMatchObject({ ok: false, stage: 'dump', targetChanged: false });
+    job = databaseMoveCopyJob({ ...sides, reviewedNotNullLabels: ['public.invoices|body|historical_required'] });
     expect(run()).toMatchObject({ ok: true, match: true, different: [], source: { rows: '1' }, target: { rows: '1' } });
+    expect(() => app(1, 'INSERT INTO invoices VALUES (2,NULL)')).toThrow();
     expect(app(1, 'SELECT body FROM invoices')).toBe('portable');
     app(0, 'CREATE TABLE incompatible (n integer GENERATED ALWAYS AS (42) VIRTUAL)');
     app(1, 'DROP TABLE invoices');

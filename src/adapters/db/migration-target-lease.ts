@@ -30,6 +30,7 @@ export function acquireMigrationTargetLease(projectId: string, target: string) {
     db.pragma('locking_mode = EXCLUSIVE');
     db.exec('BEGIN EXCLUSIVE');
     db.exec('CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY CHECK (id = 1), resources TEXT NOT NULL)');
+    db.exec('CREATE TABLE IF NOT EXISTS source_pause (id INTEGER PRIMARY KEY CHECK (id = 1), fingerprint TEXT NOT NULL)');
     db.exec('COMMIT');
     const pending = (): JournalEntry | undefined => {
       const row = db.prepare('SELECT resources FROM pending WHERE id = 1').get() as { resources: string } | undefined;
@@ -37,6 +38,14 @@ export function acquireMigrationTargetLease(projectId: string, target: string) {
     };
     return {
       pending,
+      sourcePause(): string | undefined {
+        const row = db.prepare('SELECT fingerprint FROM source_pause WHERE id = 1').get() as { fingerprint: string } | undefined;
+        return row?.fingerprint;
+      },
+      recordSourcePause(fingerprint: string | null) {
+        if (fingerprint === null) db.prepare('DELETE FROM source_pause WHERE id = 1').run();
+        else db.prepare('INSERT OR REPLACE INTO source_pause (id, fingerprint) VALUES (1, ?)').run(fingerprint);
+      },
       record(resources: JournalEntry | null) {
         if (resources === null) {
           db.prepare('DELETE FROM pending WHERE id = 1').run();

@@ -72,7 +72,10 @@ it('retains the original schedule through a queued execution and a lost pause re
     expect(writes.filter(w => w.endsWith(':pause'))).toHaveLength(1);
     paused = true;
     expect((await run('pause')).success).toBe(true);
-    paused = false;
+    paused = false; inFlight = true; scale = 1;
+    expect((await run('resume')).success).toBe(false);
+    expect(paused).toBe(true);
+    inFlight = false;
     expect((await run('resume')).success).toBe(true);
     expect(paused).toBe(true);
     saved = undefined;

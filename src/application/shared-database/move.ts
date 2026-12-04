@@ -1,3 +1,4 @@
+import { checkedNotNullLabels, postgresNotNullLabelsSql } from '../postgres-not-null-labels.js';
 import { completedDatabaseMigration } from '../../domain/services/gcp-database-location.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -342,7 +343,7 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
     const source = await identityOf(cloud, jobProject, secretId, version, move.sourceConnection);
     if (scope.moveSource && source !== scope.moveSource.databaseIdentity) throw blocked('The original staging database changed after the rehearsal.');
     return databaseMoveCopyJob({ majorVersion: scope.moveSource?.major ?? move.majorVersion,
-      ...(scope.moveSource && { reviewedHostTargetMajor: move.majorVersion }),
+      ...(scope.moveSource && { reviewedHostTargetMajor: move.majorVersion, reviewedNotNullLabels: context.metadata.reviewedNotNullLabels }),
       ...(scope.moveSource?.worker && { hostedWorker: scope.moveSource.worker, ignoredGrantees: [scope.moveSource.worker] }), target: move.target,
     source: { identity: source,
       secret: { secretId, version }, connectionName: move.sourceConnection }, blockExtensions: move.blockExtensions });
@@ -356,6 +357,7 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
       catch { return { success: false, status: 'pending', message: 'The copy completed. The hosted tenant login or its permissions could not be verified, so the source remains paused and its workloads have not switched. Run the move again after restoring the reviewed permissions.' }; }
     }
     await move.arrived(counts);
+    if (scope.moveSource) lease.recordSourcePause(null);
     lease.record(null);
     return { success: true, message: move.done(`${counts.tables} tables, ${counts.rows} rows`) };
   };
@@ -416,14 +418,21 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
 
   if (scope.moveSource) {
     const source = scope.moveSource;
-    let observed: string;
+    const checkpoint = createHash('sha256').update(JSON.stringify([source, move.target, context.metadata.secretVersion])).digest('hex');
+    let observed: string | undefined;
     try {
       observed = await identityOf(cloud, source.project, source.secret, source.version, source.connection, true);
     } catch (error) {
-      if (!refusedLogin(error) || !copyLogin.value.latestVersion || copyLogin.value.unrecorded) throw error;
-      observed = await identityOf(cloud, source.project, secretId, copyLogin.value.latestVersion, source.connection, true);
+      if (!refusedLogin(error)) throw error;
+      // A lost password-write response can leave both application and former copy passwords unusable.
+      // Recover that pause only when this installation verified this exact move before rotating either password.
+      if (lease.sourcePause() !== checkpoint) {
+        if (!copyLogin.value.latestVersion || copyLogin.value.unrecorded) throw error;
+        observed = await identityOf(cloud, source.project, secretId, copyLogin.value.latestVersion, source.connection, true);
+      }
     }
-    if (observed !== source.databaseIdentity) throw blocked('The original staging database changed after the rehearsal.');
+    if (observed !== undefined && observed !== source.databaseIdentity) throw blocked('The original staging database changed after the rehearsal.');
+    lease.recordSourcePause(checkpoint);
   }
   const paused = await move.pause();
   if (!paused.success && paused.status === 'blocked') {
@@ -434,6 +443,7 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
       return { success: false, status: 'pending', message: `${why} The move has not switched databases. The app may still be paused. Run hv_plan and hv_apply again to continue.` };
     }
     const undone = await move.undo();
+    if (undone.success && scope.moveSource) lease.recordSourcePause(null);
     return undone.success
       ? { success: false, message: `${name}'s database was not moved: ${why} The app's login to its database ${move.from} works again, and nothing it uses has changed. The app itself may take a few minutes to come back: its instances lost their connections and are restarting.` }
       : { success: false, status: 'pending', message: `${name}'s database was not moved: ${why} Letting the app back into its database ${move.from} did not finish either, so it may still be shut out. Run hv_plan and hv_apply again.` };
@@ -456,11 +466,15 @@ async function switchOver(context: MoveStepContext, move: Switch): Promise<Actio
     return finish(counts);
   }
   if (cleaned) lease.record(null);
+  const compared = ['tables', 'sequences', 'largeobjects', 'extensions', 'definitions'].filter(part => result?.different?.includes(part));
   const why = typeof result?.error === 'string' && /^[\x20-\x7e]{1,900}$/.test(result.error) ? result.error
-    : result?.ok ? 'The copied data did not match the original.' : 'The copy did not return a verified result.';
+    : result?.ok ? 'The copy did not match the original' + (compared.length ? ' (' + compared.join(', ') + ').' : '.') : 'The copy did not return a verified result.';
   if (scope.moveSource && cleaned) {
     const resumed = await move.undo();
-    if (resumed.success) return { success: false, status: 'blocked', message: `${why} The copy job ended. The original staging login was restored and its workloads still use the source.` };
+    if (resumed.success) {
+      lease.recordSourcePause(null);
+      return { success: false, status: 'blocked', message: `${why} The copy job ended. The original staging login was restored and its workloads still use the source.` };
+    }
   }
   return { success: false, status: 'pending', message: `${why} ${name}'s app is still paused on its original database. Run hv_plan and hv_apply again to retry the copy.` };
 }
@@ -532,14 +546,33 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
   if (copySecret.state === 'unknown') throw blocked(copySecret.reason);
   if (prepared.actions.length || !prepared.credential.ready || !prepared.credential.version || !prepared.connection || copySecret.state === 'absent') return prepare(pinnedVersion);
 
+  let reviewedNotNullLabels: string[] = [];
+  if (scope.moveSource?.major === 18 && sharedVersion < 18) {
+    const from = async (id: string, version: string) => {
+      const stored = await cloud.readSecretVersion(consumer, id, version);
+      const url = stored.state === 'present' && parseConnectionUrl(stored.value);
+      if (!url || url.connectionName !== ownConnection || url.databaseName !== OWN_DATABASE) throw blocked('The staged source schema could not be identified.');
+      return cloud.withSession({ connectionName: ownConnection, user: url.login, password: url.password, database: url.databaseName }, async session =>
+        checkedNotNullLabels((await session.query(postgresNotNullLabelsSql)).rows.map(row => String(row.label))));
+    };
+    try { reviewedNotNullLabels = await from(secret.id, pinnedVersion); }
+    catch (error) {
+      if (!refusedLogin(error)) throw error;
+      if (copySecret.state === 'present' && copySecret.value.latestVersion && !copySecret.value.unrecorded) {
+        try { reviewedNotNullLabels = await from(copySecretId, copySecret.value.latestVersion); }
+        catch (copyError) { if (!refusedLogin(copyError)) throw copyError; }
+      }
+      // With both logins fenced only the existing pause may recover. A copy without a reviewed label exception still compares every definition.
+    }
+  }
   const identity = tenantFor(environment, onShared(binding));
   const metadata: StepMetadata = { operation: SHARED_DATABASE_OPERATION, step: 'switch', pauseOnCopyFailure: true, gcpProjectId: consumer, ...(scope.host && { host: scope.host }), region: scope.region, instanceName: String(prepared.reviewed.instanceName),
-    databaseName: identity.names.database, tenantId: identity.tenantId, secretId: secret.id, labels: secret.labels, secretVersion: pinnedVersion,
+    ...(reviewedNotNullLabels.length && { reviewedNotNullLabels }), databaseName: identity.names.database, tenantId: identity.tenantId, secretId: secret.id, labels: secret.labels, secretVersion: pinnedVersion,
     own: { instanceName: own, secretVersion: prepared.credential.version, majorVersion: sharedVersion } };
   return { ...base, stage: 'switch', workloads: { connection: prepared.connection, secretVersion: prepared.credential.version },
     warnings: [`${TO_SHARED(name)} This plan is step 2. While it runs, ${name}'s app cannot reach its database and will return database errors until the copy is checked and its services have restarted. ${outage}. Run hv_plan again afterwards for step 3.`],
     before: [{ id: 'shared-database:switch', type: 'update', resource, verified: true, requiresConfirm: true,
-      reason: `Move ${name}'s database from its own server ${own} onto the app's shared database server: shut the app out of its own server, copy the database, check the copy against the original, then point every service at the new one. ${switchOutage}`,
+      reason: `Move ${name}'s database from its own server ${own} onto the app's shared database server: shut the app out of its own server, copy the database, check the copy against the original, then point every service at the new one. ${switchOutage}${reviewedNotNullLabels.length ? ' The older server enforces the same required columns but drops these PostgreSQL constraint names: ' + reviewedNotNullLabels.join(', ') + '.' : ''}`,
       metadata: metadata as unknown as Record<string, unknown> }] };
 }
 

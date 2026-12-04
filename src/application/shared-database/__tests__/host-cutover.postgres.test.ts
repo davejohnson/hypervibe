@@ -44,7 +44,8 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   const binding: GcpDatabaseBinding = { database: { instanceName: sourceName, moveTo: staged } };
   const scope = { workerLogin: worker, administrator: ADMIN, projectId: 'p', projectName: 'demo', gcpProjectId: ownerProject, region, host, moveSource };
   let journal: ReturnType<MigrationTargetLease['pending']>;
-  let loseArrival = true;
+  let loseArrival = true, losePause = true;
+  let sourceCheckpoint: string | null = null;
   const changed = vi.fn<MigrationTargetLease['record']>(entry => { journal = entry ?? undefined; });
   let underCopy = false, failedCopy = true, workersPaused = false, result: GcpDatabaseBinding['database'];
   let wrongTenant = false;
@@ -108,7 +109,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   expect(planned).toMatchObject({ move: { stage: 'switch', workloads: { secretVersion: '2' }, before: [{ id: 'shared-database:switch', requiresConfirm: true }] } });
   if (!planned || 'blocked' in planned || !planned.move) throw Error('expected planned switch');
   const meta = planned.move.before[0]!.metadata!;
-  const context = { ...request, scope, metadata: meta, copyLease: { pending: () => journal, record: changed },
+  const context = { ...request, scope, metadata: meta, copyLease: { pending: () => journal, record: changed, sourcePause: () => sourceCheckpoint, recordSourcePause: (id: string | null) => { sourceCheckpoint = id; } },
     record: (db: GcpDatabaseBinding['database']) => {
       if (loseArrival) { loseArrival = false; throw Error('connection lost before recording arrival'); }
       result = db;
@@ -119,6 +120,7 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
     },
     ownPause: async (_db: unknown, undo: boolean) => { underCopy = !undo;
       await servers.own.boot.query(`ALTER ROLE ${source.login} PASSWORD '${undo ? PASSWORD : 'scrambled'}'`);
+      if (!undo && losePause) { losePause = false; underCopy = false; throw Error('lost before publishing the copy login'); }
       return { success: true, message: 'fixture', data: { copySecretId: copyId, copySecretVersion: '1' } }; } };
   wrongTenant = true;
   await expect(applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0])).rejects.toThrow('reviewed tenant');
@@ -128,6 +130,8 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   await expect(applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0])).rejects.toThrow('another database');
   expect([workersPaused, underCopy, failedCopy]).toEqual([false,false,true]);
   await servers.own.boot.query('DROP DATABASE other_app');
+  await expect(applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0])).rejects.toThrow('lost before publishing');
+  expect(sourceCheckpoint).toBeTruthy();
   const rejected = await applySwitchToShared(context as unknown as Parameters<typeof applySwitchToShared>[0]);
   expect(rejected, rejected.message).toMatchObject({ success: false, message: expect.stringContaining('original staging login was restored') });
   expect([workersPaused, underCopy, result]).toEqual([false,false,undefined]);
