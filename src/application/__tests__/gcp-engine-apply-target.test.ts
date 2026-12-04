@@ -41,7 +41,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Record<string, unknown>; actions: PlanAction[] }) {
+function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Record<string, unknown>; actions: PlanAction[]; teardown?: boolean; teardownResourceIds?: string[] }) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'target-test', gitRemoteUrl: 'https://github.com/example/app' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: options?.bindings ?? prior });
@@ -59,12 +59,13 @@ function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Recor
   const run = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: {
     kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: environment.name, specRevision: 1, observedFingerprint: null,
     engine: { planId: 'tofu-plan', state: { provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' },
-      gcpProjectId: production, region, ...(options ? { observedGenerations: { web: '1', worker: '1', cron: '1' } } : {}) },
+      gcpProjectId: production, region, ...(options?.teardown ? { teardown: true, teardownResourceIds: options.teardownResourceIds, observedGenerations: {} } : options ? { observedGenerations: { web: '1', worker: '1', cron: '1' } } : {}) },
     actions: options?.actions ?? [{ id: 'service:web', type, requiresConfirm: true, resource: { kind: 'service', name: 'web', provider: 'gcp' },
       verified: true, reason: 'Reviewed service', metadata: { engineSegment: { id: 'opentofu:tofu-plan', engine: 'opentofu',
         planDigest: 'p', configurationDigest: 'c', engineVersion: '1.13.9', providerVersions: {}, addresses: ['google_cloud_run_v2_service.web'] } } }],
   } });
   return {
+    run, runs: ctx.repos.runs, project, environment,
     owner: environment.id.toLowerCase(),
     state: engineStatePaths({ provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' }),
     context: (selected?: string) => resolveEngineContext(ctx, project, specFor(selected), environment.name),
@@ -88,6 +89,63 @@ it('retains the reviewed project across interruption of the first provider write
   expect(atDispatch).toEqual({ ...prior, provider: 'cloudrun', projectId: production, region, environmentId: region });
   expect(f.read()).toEqual(atDispatch);
   expect(await f.retry()).toEqual({ blocked: expect.stringContaining(production) });
+});
+
+const subscriptionId = `projects/${production}/subscriptions/recorded-subscription`;
+const queueAddress = 'google_pubsub_subscription.queue_events';
+const queueDestroy: PlanAction = { id: 'queue:events', type: 'destroy', requiresConfirm: true, verified: true,
+  resource: { kind: 'queue', name: 'events', provider: 'gcp' }, reason: 'Remove the queue',
+  metadata: { engineSegment: { id: 'opentofu:tofu-plan', engine: 'opentofu', planDigest: 'p', configurationDigest: 'c',
+    engineVersion: '1.13.9', providerVersions: {}, addresses: [queueAddress] } } };
+
+it('remembers the reviewed provider IDs across an interrupted deletion', async () => {
+  const previous = `projects/${production}/locations/${region}/jobs/old-schedule`;
+  const f = fixture('create', { teardown: true, teardownResourceIds: [subscriptionId],
+    bindings: { engine: { teardownResourceIds: [previous] } }, actions: [queueDestroy] });
+  const provider = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockRejectedValue(new Error('Interrupted after dispatch'));
+  const result = await f.apply(['queue:events']);
+  expect(provider, JSON.stringify(result)).toHaveBeenCalledOnce();
+  expect(result).toMatchObject({ kind: 'executed', result: { success: false } });
+  expect(f.read().engine).toMatchObject({ teardownResourceIds: [previous, subscriptionId] });
+});
+
+it('recovers the subscriptions from an older attempted teardown before a cleanup-only retry', async () => {
+  const cleanup: PlanAction = { id: 'cleanup:leftovers', type: 'destroy', verified: true, requiresConfirm: true,
+    resource: { kind: 'secret', name: 'environment leftovers', provider: 'gcp' }, reason: 'Finish teardown',
+    metadata: { operation: 'gcpTeardownCleanup', gcpProjectId: production, workloads: [], buckets: [] } };
+  const f = fixture('create', { bindings: {}, teardown: true, teardownResourceIds: [], actions: [cleanup] });
+  const { engine } = f.run.plan as { engine: Record<string, unknown> };
+  const { teardownResourceIds: _ids, ...legacyEngine } = engine;
+  const scope = { projectId: f.project.id, environmentId: f.environment.id };
+  const old = f.runs.create({ ...scope, type: 'plan', plan: { ...f.run.plan, engine: legacyEngine, actions: [queueDestroy, cleanup] } });
+  const reserved = f.runs.reserveApply({ ...scope, planRunId: old.id, environmentName: f.environment.name, specRevision: 1 });
+  if (!reserved.reserved) throw new Error(reserved.reason);
+  const unconfirmed = reserved.run;
+  const missingConfirmation = 'Requires explicit confirmation: pass confirmActions: ["queue:events"]';
+  f.runs.addReceipt(unconfirmed.id, { step: 'queue:events', status: 'blocked', result: { message: missingConfirmation }, timestamp: new Date().toISOString() });
+  f.runs.updateStatus(unconfirmed.id, 'blocked', missingConfirmation);
+  expect(f.runs.unfinishedGoogleTeardowns(f.project.id, f.environment.id, production, region)).toEqual([]);
+  const retry = f.runs.reserveApply({ ...scope, planRunId: old.id, environmentName: f.environment.name, specRevision: 1 });
+  if (!retry.reserved) throw new Error(retry.reason);
+  const interrupted = retry.run;
+  f.runs.updateStatus(interrupted.id, 'failed');
+  const inspect = vi.spyOn(OpenTofuEngine.prototype, 'inspectReviewedPlan');
+  inspect.mockResolvedValueOnce({ ok: false, stage: 'plan inspection', error: 'Unavailable' });
+  expect(await f.apply(['cleanup:leftovers'])).toMatchObject({ kind: 'blocked', reason: expect.stringContaining('tofu-plan') });
+  expect(fetch).not.toHaveBeenCalled();
+  inspect.mockImplementationOnce(async request => ({ ok: true, value: request.project({ resource_changes: [
+    { type: 'google_pubsub_subscription', mode: 'managed', change: { actions: ['delete'], before: { id: subscriptionId } } },
+  ] }) }));
+  const reads = vi.fn(async (url: string) => url.includes('/secrets?') ? Response.json({ secrets: [] }) :
+    new Response(null, { status: url.endsWith(subscriptionId) ? 200 : 404 }));
+  vi.stubGlobal('fetch', reads);
+  const result = await f.apply(['cleanup:leftovers']);
+  expect(result).toMatchObject({ kind: 'executed', result: { success: false } });
+  expect(reads.mock.calls.map(([url]) => url)).toContain('https://pubsub.googleapis.com/v1/' + subscriptionId);
+  expect(f.read()).not.toHaveProperty('gcp.tornDownAt');
+  // Once cleanup finishes, later environments with the same name do not inherit the old plan.
+  f.runs.addReceipt(interrupted.id, { step: cleanup.id, status: 'success', timestamp: new Date().toISOString() });
+  expect(f.runs.unfinishedGoogleTeardowns(f.project.id, f.environment.id, production, region)).toEqual([]);
 });
 
 it('requires the original project binding for an explicit selector when earlier environment state survives', async () => {

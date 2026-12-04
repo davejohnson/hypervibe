@@ -221,9 +221,10 @@ reviewed plan; every action needs its own confirmation:
    side effect of another change.
 2. OpenTofu destroys what it created: services, workers, jobs, schedules, queues,
    the cache, buckets, the database instance and the secrets Hypervibe generated.
-3. Hypervibe reads the services, the database instance, the cache, the queues,
-   the buckets and its secrets again. If any still exists, or cannot be read, the apply fails and the
-   environment stays in the spec; run the teardown plan again.
+3. Hypervibe checks services, jobs, workers, schedules, worker wake-up workflows,
+   queue topics and subscriptions, the database, cache, buckets and secrets with Google.
+   If a resource remains or Google cannot confirm its removal, the environment stays
+   in the spec. Run the teardown plan again to retry the check.
 4. Only then are the environment's bindings cleared and the environment removed
    from the spec, so the next plan does not recreate it.
 

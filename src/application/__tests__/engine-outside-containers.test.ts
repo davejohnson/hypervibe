@@ -202,7 +202,19 @@ describe('Google Cloud teardown plan', () => {
     const f = fixture();
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'web-1' } },
       engine: { kind: 'opentofu', storage: ['files'], secrets: ['hv-staging-legacy-key'], importedSecrets: ['LEGACY_KEY'] } });
-    f.enginePlan.mockImplementation(async ({ configuration }) => {
+    const prefix = 'projects/demo-project/locations/us-central1/';
+    const deleted = [
+      { type: 'google_cloud_scheduler_job', id: prefix + 'jobs/managed-schedule' },
+      { type: 'google_workflows_workflow', id: prefix + 'workflows/managed-waker' },
+      { type: 'google_pubsub_subscription', id: 'projects/demo-project/subscriptions/managed-subscription' },
+    ];
+    f.enginePlan.mockImplementation(async ({ configuration, verifyPlannedChanges }) => {
+      const row = ({ type, id }: typeof deleted[number], operation: string) => ({ type, address: type + '.resource', mode: 'managed',
+        change: { actions: [operation], before: { id } } });
+      expect(() => verifyPlannedChanges!({ resource_changes: [row({ ...deleted[0]!, id: 'projects/other/locations/europe-west1/jobs/mismatch' }, 'delete')] }))
+        .toThrow('reviewed Google project and region');
+      expect(verifyPlannedChanges!({ resource_changes: [...deleted.map(target => row(target, 'delete')),
+        row({ ...deleted[0]!, id: prefix + 'jobs/retained' }, 'no-op')] })).toBe(true);
       f.configurations.push(configuration);
       const segment = { id: 'engine-segment', engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { google: '8.9.0' } };
       const mapped = [...new Map(Object.values(configuration.resources).map((resource) => [resource.actionId, resource])).values()]
@@ -212,6 +224,8 @@ describe('Google Cloud teardown plan', () => {
     });
     const planned = await planGcpTeardown(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' });
     if ('blocked' in planned) throw new Error(planned.blocked.join('; '));
+    const saved = f.ctx.repos.runs.findById(planned.planRunId)!;
+    expect(saved.plan).toMatchObject({ engine: { teardownResourceIds: deleted.map(target => target.id) } });
     const ids = planned.actions.map((action) => action.id);
     expect(ids[0]).toBe('storage-empty:files');
     expect(ids.at(-1)).toBe('cleanup:leftovers');
