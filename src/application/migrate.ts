@@ -322,7 +322,7 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
   if ((params.confirmSetup || params.confirmRelease) && (params.verifyOnly || params.inspectSource || (params.confirmRelease && params.confirmSetup) || params.planId || params.confirmActions
     || params.browserAccess || params.approveAccess || params.billingAccountName || params.gcpSetupPlanId
     || params.copyData || params.importSecrets || params.cutover || params.confirmCutover)) {
-    return { status: 'blocked', message: 'Confirm the reviewed setup or release separately from cloud access, data copying and cutover.' };
+    return { status: 'blocked', message: 'Confirm the reviewed setup or release separately from cloud access, data copying and cutover: run hv_migrate again with only from, to and confirmSetup (or confirmRelease).' };
   }
   if (params.verifyOnly && (params.copyData || params.refreshData || params.cutover || params.confirmCutover
     || params.inspectSource || params.importSecrets || params.confirmRelease || params.planId || params.confirmActions?.length || params.browserAccess
@@ -337,7 +337,7 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
     const { specResult, sourceEnvironment } = source;
     if (params.copyData || params.refreshData || params.cutover || params.confirmCutover || params.verifyOnly
       || params.importSecrets || params.confirmRelease || params.approveAccess?.length || params.browserAccess || params.gcpSetupPlanId || params.billingAccountName || params.domain || params.region || params.gcpProjectId) {
-      return { status: 'blocked', message: 'Review the source inspection separately from target changes, data transfer and cutover.' };
+      return { status: 'blocked', message: 'Review the source inspection separately from target changes, data transfer and cutover: run hv_migrate again with only from, to and inspectSource, adding its planId and confirmActions to approve it.' };
     }
     if (suppliedPlan && params.planId) {
       const action = suppliedPlan.document.actions[0];
