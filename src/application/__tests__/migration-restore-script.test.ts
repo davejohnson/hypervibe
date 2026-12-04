@@ -19,12 +19,13 @@ function executeRestore(script: string, restoreExit: number, diagnostic: string)
     psql: `
       # The held session: answer once the last statement arrives, then stay until the script lets go.
       HELD=true; for ARG in "$@"; do case "$ARG" in -c|--command|--command=*) HELD=false ;; esac; done
-      if [ "$HELD" = true ] && [ -p /dev/stdin ]; then
-        while IFS= read -r LINE; do case "$LINE" in *hv-frozen*)
+      PIPED=""
+      if [ "$HELD" = true ]; then
+        # Anything else sent on standard input is kept for the checks below: some shells pipe a here-document.
+        while IFS= read -r LINE; do PIPED="$PIPED $LINE"; case "$LINE" in *hv-frozen*)
           printf 'manifest:%s\\n' "$1" >> "$TEST_TRACE"
           printf '00000003-0000001B-1\\n{"tables" : { "public.invoices" : "1:42" }, "totalRows" : "1", "version" : "160000"}\\nhv-frozen\\n'
           cat > /dev/null; exit 0 ;; esac; done
-        exit 0
       fi
       case "$*" in
         *pg_control_system*)

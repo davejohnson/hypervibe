@@ -31,19 +31,20 @@ function execute(script: string, options: ScriptOptions = {}) {
       if [ "$1" = "$SOURCE_DATABASE_URL" ]; then SIDE=source; else SIDE=target; fi
       # The held session: answer once the last statement arrives, then stay until the script lets go.
       HELD=true; for ARG in "$@"; do case "$ARG" in -c|--command|--command=*) HELD=false ;; esac; done
-      if [ "$HELD" = true ] && [ -p /dev/stdin ]; then
-        while IFS= read -r LINE; do case "$LINE" in *hv-frozen*)
+      PIPED=""
+      if [ "$HELD" = true ]; then
+        # Anything else sent on standard input is kept for the checks below: some shells pipe a here-document.
+        while IFS= read -r LINE; do PIPED="$PIPED $LINE"; case "$LINE" in *hv-frozen*)
           printf 'manifest:%s\\n' "$SIDE" >> "$TEST_TRACE"
           printf '00000003-0000001B-1\\n{"tables" : { "public.invoices" : "1:42" }, "totalRows" : "1", "version" : "160000"}\\nhv-frozen\\n'
           cat > /dev/null; exit 0 ;; esac; done
-        exit 0
       fi
       SQL="$*"
       HAS_SQL_ARG=false
       for ARG in "$@"; do
         case "$ARG" in -c|--command|--command=*) HAS_SQL_ARG=true ;; esac
       done
-      if [ "$HAS_SQL_ARG" = false ]; then SQL="$SQL $(cat)"; fi
+      if [ "$HAS_SQL_ARG" = false ]; then SQL="$SQL $PIPED"; fi
       case "$SQL" in
         *'ALTER SCHEMA'*|*'DROP OWNED'*|*'CREATE SCHEMA'*)
           printf 'write:%s\\n' "$SIDE" >> "$TEST_TRACE" ;;
