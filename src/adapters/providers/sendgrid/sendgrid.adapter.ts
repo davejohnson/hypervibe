@@ -594,38 +594,6 @@ export class SendGridAdapter {
 
   // Inbound Parse Webhook (for receiving emails)
 
-  async readInboundParseForCreation(hostname: string): Promise<SendGridInboundParseWebhook | null> {
-    sendGridParseHostname.parse(hostname);
-    try {
-      const result = await this.request<unknown>('GET', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`, undefined, 200);
-      const route = sendGridParseSettings.parse(result);
-      if (route.hostname.toLowerCase() !== hostname) throw new Error('The observed hostname differs from the requested hostname.');
-      return route;
-    } catch (error) {
-      if (error instanceof SendGridApiError && error.status === 404) return null;
-      throw error;
-    }
-  }
-
-  async readAccountId(): Promise<number> {
-    const identity = await this.request('GET', '/user/username', undefined, 200);
-    return z.object({ user_id: z.number().int().positive().safe() }).parse(identity).user_id;
-  }
-
-  async retireTestInboundParseWebhook(hostname: string): Promise<void> {
-    sendGridParseHostname.parse(hostname);
-    await this.request('DELETE', `/user/webhooks/parse/settings/${encodeURIComponent(hostname)}`, undefined, 204);
-  }
-
-  /** Only a positive creation receipt can establish ownership of a new test route. */
-  async createTestInboundParseWebhook(hostname: string, url: string): Promise<void> {
-    const route = sendGridParseSettings.parse({ hostname, url, spam_check: true, send_raw: false });
-    const created = sendGridParseSettings.parse(await this.request('POST', '/user/webhooks/parse/settings', route, 201));
-    if (created.hostname !== hostname || created.url !== url || created.spam_check !== true || created.send_raw !== false) {
-      throw new Error('SendGrid did not acknowledge creation of the reviewed route.');
-    }
-  }
-
   async getInboundParseWebhook(hostname: string): Promise<SendGridInboundParseWebhook> {
     try {
       sendGridParseHostname.parse(hostname);
@@ -693,10 +661,6 @@ export class SendGridAdapter {
         send_raw: options?.send_raw ?? false,
       }
     );
-  }
-
-  async deleteInboundParseWebhook(hostname: string): Promise<void> {
-    await this.request('DELETE', `/user/webhooks/parse/settings/${hostname}`);
   }
 }
 

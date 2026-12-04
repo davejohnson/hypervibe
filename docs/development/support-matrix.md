@@ -47,7 +47,6 @@ its first live setup (2026-12-03, #1090) has not yet been finished.
 
 | Capability | GCP | AWS | Azure |
 | --- | --- | --- | --- |
-| [Replace and retire a dedicated test inbox](../disposable-inbound-email.md#replace-and-retire-a-disposable-receiver) | yes, nonproduction Cloud Run with SendGrid and Cloudflare, synthetic coverage | blocked | blocked |
 | Manage existing infrastructure from a teammate’s clone | Project state in Cloud Storage, personal Google sign-in; without an organization the app’s own identities are not kept out of the state bucket | Project state in S3, personal AWS sign-in | Project state in Blob Storage, individually issued Azure credentials |
 | Record of an address moved from another host, from a teammate’s clone | Shared in the project state bucket; fake-store tests only, not yet run against live Cloud Storage or Cloudflare | kept on one computer | kept on one computer |
 | Web services | yes | yes: always-on containers with an HTTPS address; built 2026-11-17, not yet run live | yes |

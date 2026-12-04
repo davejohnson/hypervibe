@@ -18,7 +18,7 @@ const coordinates = [
   'github.actions.*.environment',
   'environments.*.deploy.promoteFrom', 'environments.*.ios.release.promoteFrom',
   'environments.*.database.hostEnvironment', 'environments.*.domainTarget.environment',
-  'environments.*.dataMigration.fromEnvironment', 'environments.*.edgeDomain.fromEnvironment', 'environments.*.inboundTestEmail.fromEnvironment',
+  'environments.*.dataMigration.fromEnvironment', 'environments.*.edgeDomain.fromEnvironment',
   'secrets.*.environments.*', 'secrets.*.credential.database.environment', 'secrets.*.credential.stripeWebhook.environment',
   'secrets.*.credential.runtimeConsumers.*.environment', 'secrets.*.credential.containerPull.*.environment', 'secrets.*.credential.verification.*.environment',
 ].map(path => path.split('.'));

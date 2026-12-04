@@ -96,7 +96,6 @@ export async function withCommandReview(command: string, input: Fields, result: 
 
     const guidance = approvalGuidance(command, id, shown, input, artifact.approval, {
       bootstrapConnection: Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'),
-      browserOnly: Boolean(artifact.report?.externalInboxMx),
     });
     if (!guidance) return response;
     const waitForApproval = { planId: artifact.id, reviewDigest: artifact.approval.digest,
