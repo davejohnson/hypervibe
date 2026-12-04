@@ -163,3 +163,16 @@ export function gcpRecordWithoutOwnInstance(binding: GcpDatabaseBinding | undefi
   const { movedFrom: _left, ...rest } = binding.database;
   return rest;
 }
+
+/** Local recovery of an already submitted hosted-source removal. */
+export const recordRetiredSourceAction = 'database-host:record-source-removal';
+export const recordRetiredSourceOperation = 'gcpRecordHostedSourceRetirement';
+
+/** A copy from an earlier provider remains in the binding as evidence after the move finishes. */
+export function completedDatabaseMigration(migration: unknown): boolean {
+  if (!migration || typeof migration !== 'object') return false;
+  const saved = migration as { copiedAt?: string; copyAttempt?: { status?: string }; release?: { status?: string } };
+  return typeof saved.copiedAt === 'string' && Number.isFinite(Date.parse(saved.copiedAt))
+    && (saved.copyAttempt === undefined || saved.copyAttempt?.status === 'complete')
+    && (saved.release === undefined || saved.release?.status === 'complete');
+}

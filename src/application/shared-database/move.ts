@@ -1,3 +1,4 @@
+import { completedDatabaseMigration } from '../../domain/services/gcp-database-location.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import type { MigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
@@ -472,7 +473,10 @@ export async function planMoveToShared(request: MovePlanRequest & { prepared: Pr
   const { environment, binding, cloud, scope, secret, desired, prepared } = request;
   const name = environment.name;
   const own = binding!.database!.instanceName;
-  if ((binding as { migration?: unknown }).migration) throw blocked(`${name} is part of a migration. Finish that before moving its database onto the app's shared database server.`);
+  const migration = (binding as { migration?: unknown }).migration;
+  if (migration && (!scope.moveSource || !completedDatabaseMigration(migration))) {
+    throw blocked(`${name} is part of a migration. Finish that before moving its database onto the app's shared database server.`);
+  }
   if (prepared.actions.some((action) => !['shared-database:server', 'shared-database:allocate'].includes(action.id))) {
     throw blocked(`Finish moving ${name}'s database onto the app's shared database server before changing its password or its connection cap: put "passwordGeneration" and "connections" back to what they were until the move is done.`);
   }

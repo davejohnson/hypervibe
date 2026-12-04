@@ -4,6 +4,7 @@ import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { readGcpProjectLifecycle } from '../adapters/providers/gcp/gcp-project-removal.client.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { openTofuEngine } from './engine-shared.js';
+import { completedDatabaseMigration } from '../domain/services/gcp-database-location.js';
 import { gcpDedicatedDatabaseOwner } from './gcp-database-location.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -70,14 +71,14 @@ export function hostDependants(ctx: CommandContext, project: Project, spec: Proj
   return [...new Set([...recorded, ...Object.entries(spec.environments).filter(([, env]) => env.database?.hostEnvironment === owner.name).map(([name]) => name)])].sort();
 }
 
-export async function freshHostConsumer(context: EngineContext, cloud: SharedDatabaseCloud, moving?: HostRestoreReview['source']): Promise<boolean> {
+export async function freshHostConsumer(context: EngineContext, cloud: SharedDatabaseCloud, moving?: HostRestoreReview['source'], removedInstance?: string): Promise<boolean> {
   const engine = await openTofuEngine();
   if ('blocked' in engine) return false;
   const own = await engine.inspectState({
     backend: gcpEngineBackend, state: context.state, auth: context.auth,
     configuration: gcpEngineBackend.buildAuthenticationProbe({ projectId: context.gcpProjectId }),
     project: state => {
-      if (isDeepStrictEqual(state, { format_version: '1.0' })) return !moving;
+      if (isDeepStrictEqual(state, { format_version: '1.0' })) return !moving && !removedInstance;
       const root = (state as { values?: { root_module?: { resources?: Array<{ type?: string }>; child_modules?: unknown[] } } }).values?.root_module;
       if (!root || typeof root !== 'object' || root.child_modules?.length || root.resources !== undefined && !Array.isArray(root.resources)) return false;
       if (moving) {
@@ -105,8 +106,8 @@ export async function freshHostConsumer(context: EngineContext, cloud: SharedDat
     return sources.length === 1 && sources[0]!.instanceName === moving.instance && sources[0]!.createdAt === moving.createdAt
       && sources[0]!.nativeConnectionName === moving.connection && sources[0]!.majorVersion === moving.major && sources[0]!.runnable;
   }
-  return own.ok && (!own.present || own.value) && native.state === 'listed'
-    && !native.servers.some(server => server.labels['hv-environment'] === context.environment.id.toLowerCase());
+  return own.ok && (!own.present ? !removedInstance : own.value) && native.state === 'listed'
+    && !native.servers.some(server => server.instanceName === removedInstance || server.labels['hv-environment'] === context.environment.id.toLowerCase());
 }
 
 export async function resolveDatabaseHost(ctx: CommandContext, project: Project, spec: ProjectSpec, child: EngineContext, removing: boolean, verifiedScope?: GcpSecretScopeGate) {
@@ -157,7 +158,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       return { blocked: versions + ' The rehearsal needs verified instance creation times and PostgreSQL 15 through 18. The requested tenant version must match the host.' };
     }
     const migration = binding?.migration;
-    if (env.dataMigration || migration && (!migration.copiedAt || migration.copyAttempt?.status === 'incomplete' || migration.release?.status === 'pending')) {
+    if (env.dataMigration || migration && !completedDatabaseMigration(migration)) {
       return { blocked: 'Finish the current data migration before moving this database to another host.' };
     }
     if (moveSource) {

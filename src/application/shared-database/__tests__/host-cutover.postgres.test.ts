@@ -96,7 +96,13 @@ it('restores a dedicated database into its isolated hosted tenant and withholds 
   const request = { environment: child, gcpProjectId: project, project: { id: 'p', name: 'demo' }, region, secret,
     cloud: cloud as SharedDatabaseCloud, binding, desired: { engine: 'postgres', provider: 'cloudsql', hostEnvironment: host.name },
     host: { identity: host, administrator: ADMIN, workerLogin: worker, moveSource }, engine: {}, runningSecretVersions: async () => ({ versions: ['1'] }) } as unknown as SharedDatabasePlanRequest;
-  const planned = await sharedDatabase.plan(request);
+  const withMigration = (migration: Record<string, unknown>) =>
+    sharedDatabase.plan({ ...request, binding: { ...binding, migration } } as SharedDatabasePlanRequest);
+  const historical = { from: 'previous-provider', copiedAt: '2026-11-08T23:03:29.226Z' };
+  for (const interrupted of [{}, { ...historical, copyAttempt: { status: 'incomplete' } }, { ...historical, release: { status: 'pending' } }]) {
+    expect(await withMigration(interrupted)).toMatchObject({ blocked: expect.stringContaining('migration') });
+  }
+  const planned = await withMigration(historical);
   expect(planned).toMatchObject({ move: { stage: 'switch', workloads: { secretVersion: '2' }, before: [{ id: 'shared-database:switch', requiresConfirm: true }] } });
   if (!planned || 'blocked' in planned || !planned.move) throw Error('expected planned switch');
   const meta = planned.move.before[0]!.metadata!;
