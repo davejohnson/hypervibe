@@ -17,6 +17,23 @@ describe('keyless release workflow', () => {
   });
   const parsed = YAML.parse(workflow);
 
+  it('explains a removed push trigger when preparing a local workflow for publication', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-push-change-'));
+    try {
+      const manual = 'on: { workflow_dispatch: {} }\njobs: {}\n';
+      for (const previous of ['on: push', 'on: [push, workflow_dispatch]', workflow]) {
+        writeReleaseWorkflow(root, 'preview', previous);
+        expect(writeReleaseWorkflow(root, 'preview', manual)).toMatchObject({
+          changed: true, deployNotice: expect.stringContaining('pushing code will no longer deploy to “preview”'),
+        });
+      }
+      for (const previous of ['on: [workflow_dispatch]', 'on: [', 'on: { workflow_dispatch: {} }\n# push:']) {
+        writeReleaseWorkflow(root, 'preview', previous);
+        expect(writeReleaseWorkflow(root, 'preview', manual)).not.toHaveProperty('deployNotice');
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('authenticates through OIDC with no stored secret', () => {
     expect(parsed.jobs.release.environment).toBe('staging');
     expect(parsed.permissions).toEqual({ contents: 'read', 'id-token': 'write' });

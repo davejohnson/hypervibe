@@ -28,12 +28,15 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
-it.each([false, true])('tells the team which rollback files to commit (workflow previously installed: %s)', async installed => {
+it.each(['missing', 'installed', 'removing push'])('explains what to publish after launch (workflow: %s)', async previous => {
+  const removingPush = previous === 'removing push';
+  const installed = previous === 'installed';
+  const policy = removingPush ? { autoDeploy: false } : {};
   const spec = projectSpecSchema.parse({ version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`,
-    environments: { preview: { production: false, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' },
+    environments: { preview: { production: false, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main', ...policy },
       services: { web: { workloadKind: 'web', public: true, healthCheckPath: '/health' } } } } });
   const project = new ProjectRepository().create({ name: 'app', gitRemoteUrl: spec.gitRemoteUrl });
-  const engineCi = { version: 1, provider: 'aws', repository, branch: 'main', environmentName: 'preview', production: false, environmentId: 'env1',
+  const engineCi = { version: 1, provider: 'aws', repository, branch: 'main', environmentName: 'preview', production: false, environmentId: 'env1', ...policy,
     appliedContractHash: environmentDeploymentContractHashForApply(spec, 'preview'), region, prefix,
     services: { web: { serviceId: `arn:aws:ecs:${region}:${account}:service/${prefix}/${prefix}-web`, resourceType: 'ecs-express', workloadKind: 'web', region } },
     aws: { accountId: account, roleArn: `arn:aws:iam::${account}:role/hypervibe/app/${prefix}-ci`, buildProjectArn: `arn:aws:codebuild:${region}:${account}:project/${prefix}-images`,
@@ -53,6 +56,7 @@ it.each([false, true])('tells the team which rollback files to commit (workflow 
   git('remote', 'add', 'origin', spec.gitRemoteUrl!);
   writeFileSync(path.join(root, '.hypervibe/spec.json'), JSON.stringify(spec));
   if (installed) writeEngineCiWorkflow(root, engineCi);
+  if (removingPush) writeEngineCiWorkflow(root, { ...engineCi, autoDeploy: true });
   git('add', '.'); git('commit', '-qm', 'Project before workflow recording');
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '');
   const commands = new CommandRegistry();
@@ -61,6 +65,7 @@ it.each([false, true])('tells the team which rollback files to commit (workflow 
   const result = await launch();
   expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'live', ciWorkflow: { changed: !installed } });
   const warning = result.warnings?.join(' ') ?? '';
+  expect(warning.includes('pushing code will no longer deploy to “preview”')).toBe(removingPush);
   expect(warning).toContain('.hypervibe/bindings.json');
   expect(warning.includes('hypervibe-release-preview.yml')).toBe(!installed);
   expect(warning).toContain('main');

@@ -43,7 +43,7 @@ function renderPinnedRunner(value: unknown, version: string, provideSourceToken:
   return '# Managed by Hypervibe. Native resources must already exist in the applied binding.\n' + YAML.stringify(workflow);
 }
 
-export function writeEngineCiWorkflow(repositoryRoot: string, value: unknown): { path: string; changed: boolean; branch: string } {
+export function writeEngineCiWorkflow(repositoryRoot: string, value: unknown) {
   const binding = parseEngineCiBinding(value);
   return { ...writeReleaseWorkflow(repositoryRoot, binding.environmentName, renderEngineCiWorkflow(binding)), branch: binding.branch };
 }

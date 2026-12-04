@@ -7,6 +7,11 @@ import { azureVaultUri } from './azure/azure-ops.client.js';
 
 export function projectStateConfiguration(store: ProjectStore, identity: EngineStateIdentity): ProjectEngineState {
   if (store.provider !== identity.provider) throw new Error('The project state store belongs to a different cloud.');
+  return projectStateConfigurationAt(store, identity);
+}
+
+/** The same store and key for state that is not the cloud's own, such as the DNS records of a moved address. Its path keeps that state's own provider name. */
+export function projectStateConfigurationAt(store: ProjectStore, identity: EngineStateIdentity): ProjectEngineState {
   const prefix = 'hypervibe/v1/' + engineStateKey(identity);
   let backend: ProjectEngineState['backend'];
   let kind: string;

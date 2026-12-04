@@ -129,7 +129,7 @@ function metadataFor(component: Component, bindings: Record<string, unknown>, va
     checkedNames: value.checkedNames, changeNames: value.changeNames };
 }
 function decrypt(value: string, target: Metadata['target']) { return inspection(getSecretStore().decryptObject(value), target); }
-const warnings = ['This plan repairs database variable references only. SQL authentication, application use and rollout are unchecked; deployment remains separate.'];
+const warnings = ['Deploying the app and checking that the app uses these settings to sign in to the database are separate steps.'];
 
 /** Public read-only projection; private provider evidence never leaves this service. */
 export async function observeDatabaseCredentialAliases(params: { project: Project; spec: EnvironmentSpec; environmentName: string }): Promise<{
@@ -209,10 +209,11 @@ export async function planDatabaseCredentialAliases(params: { project: Project; 
       encrypted = getSecretStore().encryptObject(observed);
     }
     if (params.onlyIfNeeded && !recovery && !metadata.changeNames.length) return null;
+    const settings = new Intl.ListFormat('en').format(metadata.changeNames);
     if (metadata.changeNames.length) actions.push({ id: actionId(current.component.id), type: 'update',
       resource: { kind: 'database', provider: current.target.provider, name: 'postgres' }, verified: true, requiresConfirm: true,
-      reason: recovery ? 'Verify the original database alias repair without repeating an uncertain write.'
-        : 'Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.', metadata });
+      reason: recovery ? `Check whether the earlier change to ${settings} took effect. This step only reads the saved settings.`
+        : `Link ${settings} to the password saved on the database service so future password changes carry over automatically.`, metadata });
   } catch (error) {
     metadata = undefined; encrypted = undefined; actions.length = 0;
     blocked.push({ category: 'prerequisite', provider: spec.database.provider,

@@ -12,6 +12,7 @@ import * as origin from '../../domain/services/domain-target.service.js';
 import * as cloudflare from '../../domain/services/cloudflare-ops.service.js';
 import * as dns from '../dns-engine.js';
 import { planDomainHandoff } from '../domain-handoff.js';
+import { movedDomainRecordDeps } from '../moved-domain-record.js';
 import { executePlanApply } from '../apply-plan.js';
 import { domainHandoffBlocker } from '../../domain/services/domain-handoff-guard.js';
 import { mergeRepoPlatformBindings } from '../../domain/spec/repo-bindings-file.js';
@@ -73,7 +74,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       maintenance: { state: 'active', mode: 'application', edge, workloads: { web: snapshot } }, dnsEngine: { fixture: 'private-state-receipt' },
     } });
     const targetEnv = ctx.repos.environments.create({ projectId: app.id, name: 'next', platformBindings: { provider: 'cloudrun' } });
-    const mutable = { running: false, present: true, marker: true, endpoint: 200, routeTo: original, proof: true, unknown: false, scopedReadUnknown: false, replacedAttachment: false, lostAck: false, refuseRoute: false, requiredCname: original, targetChanged: false, targetUnreadable: false, latestReady: true };
+    const mutable = { running: false, present: true, marker: true, endpoint: 200, routeTo: original, proof: true, unknown: false, scopedReadUnknown: false, replacedAttachment: false, lostAck: false, refuseRoute: false, requiredCname: original, targetChanged: false, targetUnreadable: false, latestReady: true,
+      cloudflareMissing: false, edge: 'present' as 'present' | 'changed' | 'unreadable' | 'gone', script: true, failAfterRouteRemoval: false, cname: true };
     const railwayInstance = { activeDeployments: [] as { id: string }[] | undefined };
     const railway = new RailwayAdapter();
     Object.assign(railway, { client: { request: async (query: string, variables: unknown) => {
@@ -92,8 +94,23 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     vi.spyOn(origin, 'observeEngineDomainIdentity').mockImplementation(async () => mutable.targetUnreadable
       ? { unknown: 'Unable to read Cloud Run.' }
       : { latestRevisionReady: mutable.latestReady, target: { ...edge, targetFingerprint: mutable.targetChanged ? '2'.repeat(64) : edge.targetFingerprint } });
-    vi.spyOn(cloudflare, 'getCloudflareAdapter').mockReturnValue({ adapter: { prepareTrafficEdge: vi.fn(), ensureTrafficEdge: vi.fn(),
-      observeTrafficEdge: vi.fn(async () => ({ state: mutable.marker ? 'active' : 'unknown', markerVerified: mutable.marker, hostname })) } } as never);
+    const removeMaintenanceEdge = vi.fn(async (binding: unknown) => {
+      expect(binding).toEqual(edge);
+      if (mutable.edge === 'changed') return { success: false, message: 'not removed', error: 'The bound Cloudflare route identity changed.' };
+      if (mutable.edge === 'unreadable') return { success: false, message: 'not removed', error: 'Cloudflare could not be read.' };
+      writes.push('remove-worker-route');
+      mutable.edge = 'gone';
+      if (mutable.failAfterRouteRemoval) { mutable.failAfterRouteRemoval = false; return { success: false, message: 'not removed', error: 'Cloudflare did not answer.' }; }
+      mutable.script = false;
+      return { success: true, message: 'removed' };
+    });
+    vi.spyOn(cloudflare, 'getCloudflareAdapter').mockImplementation(() => (mutable.cloudflareMissing ? { error: 'No Cloudflare connection found.' } : { adapter: {
+      prepareTrafficEdge: vi.fn(async () => { if (mutable.edge !== 'present') throw new Error('The exact retained maintenance route is missing, changed or shadowed.'); }),
+      ensureTrafficEdge: vi.fn(), ensureMaintenanceEdge: vi.fn(), removeMaintenanceEdge,
+      observeMaintenanceEdge: vi.fn(async () => ({ state: mutable.edge === 'gone' ? 'inactive' : 'unknown', markerVerified: false, hostname })),
+      observeTrafficEdge: vi.fn(async () => ({ state: mutable.marker ? 'active' : 'unknown', markerVerified: mutable.marker, hostname })) } }) as never);
+    vi.spyOn(dns, 'edgeDomainDnsHoldings').mockImplementation(environment =>
+      environment.platformBindings['dnsEngine_edge-domain'] === undefined ? 'missing' : mutable.cname ? 'records' : 'empty');
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: mutable.endpoint, headers: mutable.endpoint === 302 ? { Location: '/login' } : {} })));
     const detachCustomDomain = vi.fn(async (params: unknown) => {
       expect(params).toEqual({ projectId: 'rail-project', environmentId: 'rail-env', serviceId: 'web-id', customDomainId: 'attachment-id', domain: hostname });
@@ -125,6 +142,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const segment = { engine: 'opentofu' as const, id: 'saved', planDigest: 'plan-digest', configurationDigest: 'config-digest',
       engineVersion: '1.12.2', providerVersions: { cloudflare: '5.19.1' } };
     vi.spyOn(dns, 'prepareDnsEnginePlan').mockImplementation(async input => {
+      if (input.remove) {
+        expect(input).toMatchObject({ owner: 'edge-domain', domain: hostname, records: [], environment: { id: targetEnv.id } });
+        const action: PlanAction = { id: `dns:${trafficAddress}`, type: 'destroy', verified: true, requiresConfirm: true,
+          resource: { provider: 'dns-cloudflare', kind: 'domain', name: hostname },
+          reason: 'fixture', metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: [trafficAddress] } } };
+        return { actions: [action], ready: false, descriptor: { version: 1, planId: 'saved-release-plan', segment,
+          state: { provider: 'dns-cloudflare', projectId: app.id, environmentId: sourceEnv.id, partition: 'environment' }, zone, owner: 'edge-domain',
+          domain: hostname, connectionId: 'dns-connection', zoneFingerprint: 'dns-zone', payloadEncrypted: ctx.secretStore.encryptObject({ records: [], retired: [trafficIntent] }) } };
+      }
       const destination = input.records[0]?.values[0];
       expect(destination === native || destination === original).toBe(true);
       expect(input.records).toEqual([{ key: 'traffic', name: hostname, type: 'CNAME', values: [destination], ttl: 1, proxied: true }]);
@@ -141,7 +167,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     });
     vi.spyOn(dns, 'executeDnsEngineSegment').mockImplementation(async ({ segment, descriptor }) => {
       const [address] = segment.addresses;
-      if (address === trafficAddress) {
+      if (descriptor.owner === 'edge-domain') { expect(address).toBe(trafficAddress); writes.push('remove-cname'); mutable.cname = false; }
+      else if (address === trafficAddress) {
         if (mutable.refuseRoute) return { outcomes: { [address]: 'not_started' }, diagnostics: ['DNS apply rejected'] };
         const payload = ctx.secretStore.decryptObject<{ records: DnsRecordIntent[] }>(descriptor.payloadEncrypted);
         mutable.routeTo = payload.records.find(record => record.type === 'CNAME')!.values[0]!;
@@ -317,7 +344,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
     vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret ages in this fixture.' });
     const status = () => commands.execute('hv_status', { project: f.params.project.name, env: 'next' });
-    expect(await status()).toMatchObject({ ok: true, data: { edgeDomain: { state: 'serving', publicUrl: 'https://example.com', nativeOrigin: `https://${f.native}` } } });
+    expect(await status()).toMatchObject({ ok: true, data: { edgeDomain: { state: 'serving', publicUrl: 'https://example.com', nativeOrigin: `https://${f.native}`,
+      worker: 'forwarder', note: expect.stringMatching(/Cloudflare Worker named forwarder forwards example\.com to next and is in use\. Do not delete it/) } } });
     expect(resolveServiceBaseUrl(recipient, 'web')).toBe('https://example.com');
     expect(resolveServiceBaseUrl(recipient, 'worker')).toBeNull();
     f.mutable.marker = false;
@@ -497,5 +525,156 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     }
     expect(await commands.execute('hv_destroy', { project: f.params.project.name, scope: 'service', name: 'unrelated', confirm: true })).toMatchObject({ ok: true });
     expect(f.writes).toEqual(['detach']);
+  });
+  describe('stopping the forwarding of a moved hostname', () => {
+    async function moved() {
+      const f = await retirementAfterHandoff();
+      const commands = new CommandRegistry();
+      registerCoreTools(commands, f.ctx);
+      const target = () => f.ctx.repos.environments.findById(f.targetEnv.id)!;
+      const donor = () => f.ctx.repos.environments.findById(f.sourceEnv.id)!;
+      const review = () => commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'domain-handoff' });
+      const teardown = () => commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'teardown' });
+      const removeFromSpec = () => {
+        delete f.params.spec.environments.next!.edgeDomain;
+        f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
+      };
+      const step = async (expected: string, success = true) => {
+        const result = await review();
+        expect(result).toMatchObject({ ok: true, data: { confirmActions: [expected] } });
+        const plan = result.data as { planId: string; confirmActions: string[]; actions: PlanAction[] };
+        const applied = await commands.execute('hv_apply', { project: f.params.project.id, planId: plan.planId, confirmActions: plan.confirmActions });
+        if (success) expect(applied).toMatchObject({ ok: true, data: { applied: true } });
+        else expect(applied).not.toMatchObject({ data: { applied: true } });
+        return plan.actions;
+      };
+      f.writes.length = 0;
+      return { f, commands, target, donor, review, teardown, removeFromSpec, step };
+    }
+    const releaseStep = `domain-handoff:release:${hostname}`;
+
+    it('refuses to tear down an environment that still forwards a moved hostname and names the way out', async () => {
+      const { f, target, teardown } = await moved();
+      expect(await teardown()).toMatchObject({ ok: false, error: { details: { blocked: [
+        expect.stringMatching(/forwards example\.com.*remove edgeDomain.*hv_plan scope="domain-handoff"/s)] } } });
+      expect(target().platformBindings).toHaveProperty('edgeDomain');
+      expect(f.writes).toEqual([]);
+    });
+
+    it('removes the DNS record, then the Worker and route, and only then forgets the hostname', async () => {
+      const { f, target, donor, teardown, removeFromSpec, step, commands } = await moved();
+      expect(donor().platformBindings).toHaveProperty('edgeDomainReleased');
+      removeFromSpec();
+      // Every other plan stays blocked and names the exact next step.
+      expect(await teardown()).toMatchObject({ ok: false, error: { details: { blocked: [
+        expect.stringMatching(/still forwards example\.com.*hv_plan scope="domain-handoff"/s)] } } });
+      vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
+      vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret ages in this fixture.' });
+      expect(await commands.execute('hv_status', { project: f.params.project.name, env: 'next' })).toMatchObject({ ok: true,
+        data: { edgeDomain: { state: 'unverified', worker: 'forwarder', reason: expect.stringMatching(/hv_plan scope="domain-handoff"/) } } });
+
+      const [dnsAction] = await step(`dns:${f.trafficAddress}`);
+      expect(dnsAction).toMatchObject({ type: 'destroy', requiresConfirm: true,
+        reason: expect.stringMatching(/Stop forwarding example\.com.*DNS record.*stops working/s) });
+      expect(f.writes).toEqual(['remove-cname']);
+      expect(target().platformBindings).toHaveProperty('edgeDomain');
+      expect(await teardown()).toMatchObject({ ok: false });
+
+      const [edgeAction] = await step(releaseStep);
+      expect(edgeAction).toMatchObject({ type: 'destroy', requiresConfirm: true,
+        reason: expect.stringMatching(/Cloudflare Worker forwarder and the route.*next/s) });
+      expect(f.writes).toEqual(['remove-cname', 'remove-worker-route']);
+      expect(f.mutable).toMatchObject({ edge: 'gone', script: false });
+      expect(target().platformBindings).not.toHaveProperty('edgeDomain');
+      expect(target().platformBindings).not.toHaveProperty('dnsEngine_edge-domain');
+      expect(donor().platformBindings).not.toHaveProperty('edgeDomainReleased');
+
+      // The old source still names this target in the spec; that is its own, separate reason.
+      const retired = structuredClone(f.params.spec);
+      delete retired.environments.production;
+      expect(domainHandoffBlocker(retired, 'next', target(), true)).toBeUndefined();
+      expect(await commands.execute('hv_plan', { project: f.params.project.id, env: 'next', scope: 'domain-handoff' })).toMatchObject({ ok: false });
+    });
+
+    it('shares each step with teammates when the environment keeps its records in the project store', async () => {
+      const { f, target, removeFromSpec, step, review } = await moved();
+      const shared = { value: undefined as any, generation: 0 };
+      vi.spyOn(movedDomainRecordDeps, 'store').mockResolvedValue({
+        read: async () => shared.value === undefined ? { status: 'absent' } : { status: 'present', value: structuredClone(shared.value), generation: String(shared.generation) },
+        write: async (value, generation) => {
+          if (generation !== String(shared.generation)) return { ok: false, reason: 'changed' };
+          shared.value = structuredClone(value);
+          return { ok: true, generation: String(++shared.generation) };
+        },
+      });
+      vi.spyOn(movedDomainRecordDeps, 'publishDnsState').mockResolvedValue({ lineage: '0f0e0d0c-0b0a-0908-0706-050403020100' });
+      // The record was made before sharing existed: the next plan publishes it and says so.
+      expect(await review()).toMatchObject({ ok: true, warnings: [expect.stringMatching(/now saved in the project's shared cloud storage/)] });
+      expect(shared.value).toMatchObject({ record: { edgeDomain: { hostname }, released: { hostname } } });
+      expect(await review()).not.toHaveProperty('warnings');
+      removeFromSpec();
+      await step(`dns:${f.trafficAddress}`);
+      expect(shared.value).toMatchObject({ record: { edgeDomain: { hostname } } });
+      await step(releaseStep);
+      expect(shared.value).toEqual({ version: 1, environment: f.targetEnv.id, record: null });
+      expect(target().platformBindings).not.toHaveProperty('edgeDomainShared');
+      expect(f.writes).toEqual(['remove-cname', 'remove-worker-route']);
+    });
+
+    it('keeps forwarding when the owner puts edgeDomain back before applying anything', async () => {
+      const { f, review, removeFromSpec } = await moved();
+      removeFromSpec();
+      expect(await review()).toMatchObject({ ok: true, data: { confirmActions: [`dns:${f.trafficAddress}`] } });
+      f.params.spec.environments.next!.edgeDomain = route;
+      f.params.specRevision = new SpecStore().replace(f.params.project, f.params.spec).revision;
+      expect(await review()).toMatchObject({ ok: true, data: { confirmActions: [], actions: [{ type: 'noop' }] } });
+      expect(f.writes).toEqual([]);
+    });
+
+    it.each(['changed', 'unreadable', 'no-access'] as const)('stops and keeps its record when the Cloudflare route is %s', async problem => {
+      const { f, target, donor, review, removeFromSpec, step, commands } = await moved();
+      removeFromSpec();
+      await step(`dns:${f.trafficAddress}`);
+      const saved = (await review()).data as { planId: string; confirmActions: string[] };
+      expect(saved.confirmActions).toEqual([releaseStep]);
+      const before = { target: target().platformBindings, donor: donor().platformBindings };
+      if (problem === 'no-access') f.mutable.cloudflareMissing = true;
+      else f.mutable.edge = problem;
+      const applied = await commands.execute('hv_apply', { project: f.params.project.id, planId: saved.planId, confirmActions: saved.confirmActions });
+      expect(applied).not.toMatchObject({ data: { applied: true } });
+      expect(await review()).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringMatching(/Nothing was removed/)] } } });
+      expect(f.writes).toEqual(['remove-cname']);
+      expect(f.mutable.script).toBe(true);
+      expect(target().platformBindings).toEqual(before.target);
+      expect(donor().platformBindings).toEqual(before.donor);
+    });
+
+    it('finishes on a second try after Cloudflare removed the route but not the Worker', async () => {
+      const { f, target, donor, removeFromSpec, step } = await moved();
+      removeFromSpec();
+      await step(`dns:${f.trafficAddress}`);
+      f.mutable.failAfterRouteRemoval = true;
+      await step(releaseStep, false);
+      expect(f.mutable).toMatchObject({ edge: 'gone', script: true });
+      expect(target().platformBindings).toHaveProperty('edgeDomain');
+      expect(target().platformBindings).toHaveProperty('dnsEngine_edge-domain');
+      expect(donor().platformBindings).toHaveProperty('edgeDomainReleased');
+      await step(releaseStep);
+      expect(f.mutable.script).toBe(false);
+      expect(target().platformBindings).not.toHaveProperty('edgeDomain');
+      expect(target().platformBindings).not.toHaveProperty('dnsEngine_edge-domain');
+      expect(donor().platformBindings).not.toHaveProperty('edgeDomainReleased');
+      expect(f.writes).toEqual(['remove-cname', 'remove-worker-route', 'remove-worker-route']);
+    });
+
+    it('keeps the old environment’s marker when that environment has started its own DNS records since the move', async () => {
+      const { f, target, donor, removeFromSpec, step } = await moved();
+      f.ctx.repos.environments.updatePlatformBindings(f.sourceEnv.id, { dnsEngine: { fixture: 'records-started-after-the-move' } });
+      removeFromSpec();
+      await step(`dns:${f.trafficAddress}`);
+      await step(releaseStep);
+      expect(target().platformBindings).not.toHaveProperty('edgeDomain');
+      expect(donor().platformBindings).toHaveProperty('edgeDomainReleased');
+    });
   });
 });
