@@ -98,10 +98,10 @@ these gates before designing or writing code:
 
 1. **Persona fit:** Every new feature, `hv_plan` scope, spec field or workflow
    must directly serve the **Solo Vibe Coder**, the **Consulting CTO Vibe
-   Coder**, or the **Client handoff boundary**. Do not build bespoke,
-   single-app or single-cloud capabilities (for example, dedicated third-party
-   signup-test mail receivers or bespoke key-provisioning flows) when an
-   ordinary external secret, existing command or app-level change suffices.
+   Coder**, or the **Client handoff boundary**. Common app building blocks that
+   help real apps ship safely (such as managed bot protection like reCAPTCHA or
+   Turnstile) belong when they stay simple and reusable; bespoke single-app
+   workflows (such as disposable staging signup-test mail receivers) do not.
 2. **Boringness and complexity budget:** Every new `hv_plan` scope, user-facing
    flag or paragraph added to [the customer skill](../../skills/hypervibe/SKILL.md)
    is a complexity tax on both users and agents. Prefer automating, simplifying
