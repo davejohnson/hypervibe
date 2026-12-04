@@ -70,10 +70,12 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
+import { applyDatabaseAliasImports, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
+export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
@@ -238,18 +240,6 @@ export interface EngineBinding {
   };
 }
 
-/** Preserve existing containers while permanently dropping superseded imports from runtime and transfer lists. */
-export function retainDatabaseAliasImports(binding: EngineBinding, keys: Iterable<string>): EngineBinding {
-  const selected = new Set([...keys, ...(binding.retainedDatabaseAliasImports ?? [])]);
-  const superseded = [...(binding.importedSecrets ?? []), ...(binding.pendingImportedSecrets ?? [])].filter(key => selected.has(key));
-  if (!superseded.length) return binding;
-  return { ...binding,
-    ...(binding.importedSecrets ? { importedSecrets: binding.importedSecrets.filter(key => !selected.has(key)) } : {}),
-    ...(binding.pendingImportedSecrets ? { pendingImportedSecrets: binding.pendingImportedSecrets.filter(key => !selected.has(key)) } : {}),
-    retainedDatabaseAliasImports: [...new Set([...(binding.retainedDatabaseAliasImports ?? []), ...superseded])].sort(),
-  };
-}
-
 function retainedImportConflict(environmentName: string, retainedIds: Set<string>, keys: string[]): string | undefined {
   const reused = keys.find(key => retainedIds.has(engineSecretId(environmentName, key)));
   if (reused) return `Secret name ${reused} belongs to a previous database alias import. Choose a separate name for the new runtime secret.`;
@@ -369,6 +359,11 @@ export async function resolveEngineContext(
   }
   adapter.configureTarget({ region });
   const connection = adapter.engineConnection();
+  if (!environmentProjectId) {
+    const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, connection.projectId, region,
+      { project: project.name, environment: environmentName });
+    if (conflict) return { blocked: conflict };
+  }
   if (!connection.runtimeServiceAccountEmail) {
     return { blocked: 'The GCP connection has no separate runtime identity. Re-run the GCP bootstrap so services never run as the deployment identity.' };
   }
@@ -1212,7 +1207,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: ['Review Google project billing warning access with hv_launch, or hv_connections provider="cloudrun" action="prepare" budgetAccess=true.'] };
   }
   const checkStorage = !!Object.keys(environmentSpec!.storage ?? {}).length && !isCloudPreparedForStorage(preparation, environmentProjectId);
-  const checkQueues = !!Object.keys(environmentSpec!.queues ?? {}).length && !isCloudPreparedForQueues(preparation, 'cloudrun', environmentProjectId);
+  const queueBlocker = Object.keys(environmentSpec!.queues ?? {}).length ? queuePreparationBlocker(preparation, 'cloudrun', environmentProjectId) : undefined;
+  const checkQueues = Boolean(queueBlocker);
   const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues)
     ? await readGoogleProjectManagementAccess({ project: context.gcpProjectId, deployment: JSON.parse(context.adapter.engineConnection().credentials).client_email,
       runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues }) : undefined;
@@ -1225,13 +1221,14 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (Object.values(environmentSpec!.services).some((service) => service.onDemand) && !isCloudPreparedForWorkerWake(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_WORKER_ACCESS_BLOCKER] };
   }
-  if (checkQueues && !sharedAccess?.queues) {
-    return { blocked: ['Queues need one more Google Cloud permission for Hypervibe. Approve it with hv_launch approveAccess=["queues"], or run hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle" (preview, then confirm).'] };
+  if (queueBlocker && !sharedAccess?.queues) {
+    return { blocked: [queueBlocker] };
   }
 
   // Secrets limited to named services: each named service needs its own verified identity, or nothing is planned.
-  const secretScope = gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const secretScope = await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
+    accessToken: () => context.adapter.engineAccessToken(),
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   if (secretScope.blocked) return { blocked: [secretScope.blocked] };
 
@@ -1276,7 +1273,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: [`${dependants.join(', ')} still use this environment as their database host. Release their databases before removing or changing the owner database.`] };
   }
   const removingHost = Boolean(options.teardown || !databaseSpec);
-  const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost);
+  const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost, secretScope);
   if (host && 'blocked' in host) return { blocked: [host.blocked!] };
   if (host) {
     if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
@@ -2217,21 +2214,8 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       if (operation === 'gcpRuntimeObserverSetup') return applyToTarget(() => applyGcpRuntimeObserver(ctx,
         { project: params.project, spec: params.spec, environmentName }, action, params.confirmActions));
-      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() => {
-        const keys = action.metadata?.keys;
-        const current = ctx.repos.environments.findById(context.environment.id);
-        if (!current || !Array.isArray(keys) || !keys.every(key => typeof key === 'string')) {
-          return { success: false, status: 'blocked', message: 'The reviewed database alias imports are unavailable. Run hv_plan again.' };
-        }
-        const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
-        const next = retainDatabaseAliasImports(saved, databaseEnvAliasKeys(params.spec.environments[environmentName]!));
-        if (JSON.stringify(next.retainedDatabaseAliasImports) !== JSON.stringify(keys)
-          || !ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: next })) {
-          return { success: false, status: 'blocked', message: 'The database alias imports changed since review. Run hv_plan again.' };
-        }
-        ctx.repos.environments.syncRepoBindingsForId(current.id);
-        return { success: true, message: 'Removed previous database alias imports from active runtime settings.' };
-      });
+      if (operation === 'gcpRetainDatabaseAliasImports') return applyToTarget(() =>
+        applyDatabaseAliasImports(ctx, context.environment.id, params.spec.environments[environmentName]!, action.metadata?.keys));
       if (operation === 'gcpDomainForget') {
         const domain = typeof action.metadata?.domain === 'string' ? action.metadata.domain : '';
         const selected = reviewed.domainClaims?.[domain];
@@ -2512,8 +2496,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   });
   // Say plainly, in the apply result itself, when a limited secret is still readable by other services.
   const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-  const warnings = gcpSecretScopeNotes(ctx, params.project, params.spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const warnings = await gcpSecretScopeNotes(ctx, params.project, params.spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
+    accessToken: async () => token,
     runtimeSecretGrantOrigins: (current.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   if (document.warnings?.includes(GCP_MONITORING_NEXT_STAGE)) warnings.push(GCP_MONITORING_NEXT_STAGE);
   return { kind: 'executed', envName: environmentName, result, ...(warnings.length ? { warnings } : {}) };
@@ -3156,8 +3141,9 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   const token = await context.adapter.engineAccessToken();
   const bound = (context.environment.platformBindings as { services?: Record<string, { workerPoolName?: string }> }).services ?? {};
   const workers: EngineWorkerStatus[] = [];
-  const warnings: string[] = gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const warnings: string[] = await gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
+    accessToken: async () => token,
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
     if (service.workloadKind !== 'worker') continue;

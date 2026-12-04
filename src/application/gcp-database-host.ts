@@ -13,7 +13,7 @@ import { observeDedicatedCloudSql } from './dedicated-cloud-sql-observation.js';
 import { resolveEngineContext, boundEngine, type EngineContext, type EngineBinding } from './infrastructure-engine.js';
 import { observeDatabaseCredential, parseConnectionUrl, setCloudSqlLoginPassword, withCloudSqlSession } from './infrastructure-engine-database.js';
 import { verifyGcpAppDatabasePermissions } from './gcp-app-database-permissions.js';
-import { gcpSecretScopeGate } from './gcp-secret-scope.js';
+import { gcpSecretScopeGate, type GcpSecretScopeGate } from './gcp-secret-scope.js';
 import type { CommandContext } from './context.js';
 import type { GcpDatabaseHost } from './gcp-database-location.js';
 import { googleSharedDatabaseCloud, type SharedDatabaseCloud } from './shared-database/index.js';
@@ -85,7 +85,7 @@ export async function freshHostConsumer(context: EngineContext, cloud: SharedDat
     && !native.servers.some(server => server.labels['hv-environment'] === context.environment.id.toLowerCase());
 }
 
-export async function resolveDatabaseHost(ctx: CommandContext, project: Project, spec: ProjectSpec, child: EngineContext, removing: boolean) {
+export async function resolveDatabaseHost(ctx: CommandContext, project: Project, spec: ProjectSpec, child: EngineContext, removing: boolean, verifiedScope?: GcpSecretScopeGate) {
   const env = spec.environments[child.environment.name]!;
   const binding = child.environment.platformBindings.engine as EngineBinding | undefined;
   const saved = binding?.databaseHost;
@@ -163,7 +163,9 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       }, auth.operatorToken);
   } catch { return denied; }
 
-  const scope = gcpSecretScopeGate(ctx, project, spec, child.environment.name, { gcpProjectId: child.gcpProjectId, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail });
+  const scope = verifiedScope ?? await gcpSecretScopeGate(ctx, project, spec, child.environment.name, {
+    gcpProjectId: child.gcpProjectId, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail, accessToken: () => child.adapter.engineAccessToken(),
+  });
   if ('blocked' in scope && !removing) return { blocked: String(scope.blocked) };
   const accounts = 'identities' in scope ? scope.identities : {};
   const onDemand = Object.values(env.services).some(service => service.workloadKind === 'worker' && service.onDemand);
