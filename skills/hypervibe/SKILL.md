@@ -94,6 +94,8 @@ lands after preview, update the checkout and preview production again.
    to reply in chat. If the user declines, stop. If the exact review becomes
    unavailable, check its outcome before preparing a replacement.
    Reopening the review checks its status without running it.
+   For a terminal resource map, use `hypervibe diagram --plan <plan-id>`.
+   To show the connections declared in a checkout, use `hypervibe diagram --env <name>`.
    `hypervibe reviews` prints a link to the local library. When the server is unavailable,
    `htmlPath` identifies the saved export. To reopen an older plan, use
    `hv_runs action="report" runId=<planId>`. For a Google Cloud setup plan,
