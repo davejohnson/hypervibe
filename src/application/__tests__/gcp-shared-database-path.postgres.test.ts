@@ -6,6 +6,7 @@
  * and the lifecycle engine by a stand-in; no cloud is contacted.
  */
 import { gcpRuntimeEmail } from '../gcp-environment-runtime.js';
+import type { Environment } from '../../domain/entities/environment.entity.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -172,7 +173,7 @@ function standInPlan({ configuration, state, planId, verifyPlannedChanges }: Par
 let directory: string | undefined;
 let ctx: CommandContext;
 let project: ReturnType<CommandContext['repos']['projects']['create']>;
-const environments: Record<string, { id: string }> = {};
+const environments: Record<string, Environment> = {};
 const stopServer = () => {
   if (directory && existsSync(path.join(directory, 'data/postmaster.pid'))) spawnSync(`${bin}/pg_ctl`, ['-D', path.join(directory, 'data'), '-m', 'fast', '-w', 'stop'], { stdio: 'pipe' });
 };
