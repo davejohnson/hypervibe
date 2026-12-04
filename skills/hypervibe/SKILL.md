@@ -185,6 +185,12 @@ The worker then runs only while that count is above zero and starts within
 about a minute of new work. Keep a worker always on only when it must react
 instantly or does not use the app database.
 
+To check Google Cloud worker permissions, use `hv_connections` with
+`provider="cloudrun"`, `action="prepare"`, the project and environment, and
+`workerAccess="check"`. It reports the current Workflows API state and direct,
+unconditional role grants. A `workerAccess="lifecycle"` preview includes these
+observations alongside its proposed changes.
+
 To move a Railway app's data to Google Cloud, use `hv_migrate`; it needs no
 separate preparation. Do not run the `hv_connections` `migrationAccess` modes
 (`empty-transfer-slot`, `restrict-app-access`, `verify-copy-access`,

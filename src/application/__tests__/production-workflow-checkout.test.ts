@@ -5,6 +5,14 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import * as gitRemote from '../../lib/git-remote.js';
+import * as databaseHost from '../gcp-database-host.js';
+import * as googleDomains from '../infrastructure-engine-domain.js';
+import * as dns from '../dns-engine.js';
+import { sharedDatabase } from '../shared-database/index.js';
+import * as hostLogins from '../gcp-database-host-logins.js';
+import * as install from '../../adapters/engine/opentofu/install.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
@@ -29,12 +37,13 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
 });
 
 // The host's default branch holds the setup; the separate release branch selects the production commit.
-function fixture({ handoff = false, liveName = 'production' } = {}) {
+function fixture({ handoff = false, host = false, liveName = 'production' } = {}) {
   const remote = path.join(directory, 'upstream.git');
   const checkout = path.join(directory, 'app');
   getGit(directory)('init', '--bare', '-q', '-b', 'trunk', remote);
@@ -49,8 +58,9 @@ function fixture({ handoff = false, liveName = 'production' } = {}) {
   git('commit', '-qm', 'Start with staging only');
   const stagingOnly = git('rev-parse', 'HEAD');
   const spec = { version: 1, project, github: { repository: 'acme/app', canonicalEnvironment: liveName }, environments: {
-    [liveName]: { hosting: { provider: 'railway' }, services: { web: {} }, deploy: { strategy: 'branch', branch: 'release' } },
-    staging: { ...staging, ...(handoff && { edgeDomain: { hostname: 'example.com', service: 'web', fromEnvironment: liveName } }) },
+    [liveName]: { hosting: { provider: host ? 'cloudrun' : 'railway' }, ...(host && { database: { provider: 'cloudsql', appAccess: 'database-only' } }), services: { web: {} }, deploy: { strategy: 'branch', branch: 'release' } },
+    staging: { ...staging, ...(host && { database: { provider: 'cloudsql', hostEnvironment: liveName },
+      domain: 'staging.example.com', dns: { provider: 'cloudflare', zone: { name: 'example.com', id: 'zone', accountId: 'account' } } }), ...(handoff && { edgeDomain: { hostname: 'example.com', service: 'web', fromEnvironment: liveName } }) },
   } };
   writeFileSync(specFile, JSON.stringify(spec));
   git('commit', '-qam', 'Add production');
@@ -66,6 +76,29 @@ function fixture({ handoff = false, liveName = 'production' } = {}) {
   const execute = (command: string, args: Record<string, unknown>, workspace = checkout) =>
     runWithWorkspaceDirectories([workspace], () => commands.execute(command, args));
   return { app, ctx, spec, git, stagingOnly, setupRevision, released, execute };
+}
+
+function hostedDatabaseFixture() {
+  const f = fixture({ host: true });
+  const { app, ctx, spec } = f;
+  new ProjectSpecRepository().insert(app.id, 1, spec);
+  const owner = ctx.repos.environments.create({ projectId: app.id, name: 'production' });
+  const staging = ctx.repos.environments.create({ projectId: app.id, name: 'staging' });
+  // The Git origin is local. Supply only the Google connection and the provider observations.
+  vi.spyOn(gitRemote, 'parseGitHubRepoFromRemote').mockReturnValue('acme/app');
+  vi.stubGlobal('fetch', vi.fn(() => { throw Error('Unexpected provider request'); }));
+  const runtimeServiceAccountEmail = 'runtime@child-project.iam.gserviceaccount.com';
+  const connection = ctx.repos.connections.create({ provider: 'cloudrun', scope: 'acme/app', credentialsEncrypted: ctx.secretStore.encryptObject({
+    projectId: 'child-project', runtimeServiceAccountEmail, credentials: JSON.stringify({ type: 'service_account', project_id: 'child-project',
+      client_email: 'deployer@child-project.iam.gserviceaccount.com', private_key: 'synthetic-key' }),
+  }) });
+  ctx.repos.connections.updateStatus(connection.id, 'verified');
+  vi.spyOn(CloudRunAdapter.prototype, 'engineAccessToken').mockResolvedValue('synthetic-token');
+  const identity = { id: owner.id, name: owner.name, gcpProjectId: 'host-project', instanceName: 'postgres', region: 'us-central1', createdAt: '2026-01-01T00:00:00Z' };
+  const receipt = { identity, consumerProjectId: 'child-project', runtimeServiceAccountEmail, clientAccounts: [runtimeServiceAccountEmail], onDemand: false };
+  vi.spyOn(databaseHost, 'resolveDatabaseHost').mockResolvedValue({ receipt, cloud: child => child } as databaseHost.ResolvedHost);
+  vi.spyOn(databaseHost, 'freshHostConsumer').mockResolvedValue(true);
+  return { ...f, owner, staging };
 }
 
 function github(ctx: ReturnType<typeof createCommandContext>) {
@@ -122,6 +155,63 @@ describe('published source for production workflows and shared plans', () => {
     const result = await execute('hv_plan', { project, scope: 'domain-handoff', env: 'staging' });
     expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('origin/release') } });
     expect(ctx.repos.runs.findByProjectId(app.id)).toHaveLength(0);
+  });
+
+  it('saves the production host commit when previewing tenant logins for staging and rejects it after the branch advances', async () => {
+    const { app, ctx, git, released, execute, owner } = hostedDatabaseFixture();
+    vi.spyOn(databaseHost, 'hostPrerequisite').mockResolvedValue({ id: 'database-host:logins', type: 'update', verified: true, requiresConfirm: true,
+      resource: { kind: 'environment', provider: 'gcp', name: owner.name }, reason: 'Create the tenant logins.', metadata: { operation: 'gcpDatabaseHostLogins' } });
+    const preview = await execute('hv_plan', { project, env: 'staging', scope: 'infrastructure' });
+    expect(preview).toMatchObject({ ok: true, data: { environment: 'staging', confirmActions: ['database-host:logins'] } });
+    const { planId } = preview.data as { planId: string };
+    expect(ctx.repos.runs.findById(planId)?.plan).toMatchObject({ lockEnvironmentIds: [owner.id], productionSource: { environment: owner.name, branch: 'release', commit: released } });
+    git('commit', '--allow-empty', '-qm', 'Advance production');
+    git('push', '-q', 'origin', 'release');
+    const changed = await execute('hv_apply', { project, planId, confirmActions: ['database-host:logins'] });
+    expect(changed).toMatchObject({ ok: false, error: { message: expect.stringContaining('changed since this plan was reviewed') } });
+    expect(ctx.repos.runs.findByProjectId(app.id).map(run => run.type)).toEqual(['plan']);
+
+    vi.spyOn(install, 'ensureEngineBinary').mockResolvedValue({ ok: true, binary: '/unused' });
+    const applyLogins = vi.spyOn(hostLogins, 'applyHostLogins').mockResolvedValue({ success: true, message: 'Created the reviewed tenant logins.' });
+    const previewAgain = () => execute('hv_plan', { project, env: 'staging' });
+    const unconfirmed = await previewAgain();
+    await execute('hv_apply', { project, planId: (unconfirmed.data as { planId: string }).planId });
+    expect(applyLogins).not.toHaveBeenCalled();
+    const current = await previewAgain();
+    const applied = await execute('hv_apply', { project, planId: (current.data as { planId: string }).planId, confirmActions: ['database-host:logins'] });
+    expect(applied).toMatchObject({ ok: true, data: { applied: true, receipts: [{ actionId: 'database-host:logins', status: 'succeeded' }] } });
+    expect(applyLogins).toHaveBeenCalledOnce();
+    expect(applyLogins.mock.calls[0]?.[4]).toEqual(['database-host:logins']);
+  });
+
+  it('can still preview staging-only DNS from a feature branch once its database host prerequisites are met', async () => {
+    const { app, ctx, git, execute, staging } = hostedDatabaseFixture();
+    git('switch', '-qc', 'feature');
+    git('commit', '--allow-empty', '-qm', 'Staging work');
+    vi.spyOn(databaseHost, 'hostPrerequisite').mockResolvedValue(undefined);
+    vi.spyOn(sharedDatabase, 'plan').mockResolvedValue({ actions: [], warnings: [], credential: { ready: true }, reviewed: {} });
+    vi.stubGlobal('fetch', (url: string) => {
+      if (String(url).startsWith('https://secretmanager.googleapis.com/')) {
+        const list = new URL(url).pathname.endsWith('/secrets');
+        return Promise.resolve(list ? Response.json({ secrets: [] }) : Response.json({}, { status: 404 }));
+      }
+      throw Error('Unexpected provider request');
+    });
+    const domain = 'staging.example.com';
+    vi.spyOn(googleDomains, 'planDomain').mockResolvedValue({ before: [], after: [], ownershipPresent: false });
+    const segment = { id: 'opentofu:dns-plan', engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: {} };
+    vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ ready: false, descriptor: {
+      version: 1, planId: 'dns-plan', segment, state: { provider: 'dns-cloudflare', projectId: app.id, environmentId: staging.id, partition: 'environment' },
+      zone: { provider: 'cloudflare', zoneId: 'zone', zoneName: 'example.com', scope: { accountId: 'account' } }, owner: 'gcp-domain', domain,
+      connectionId: 'cf', zoneFingerprint: 'zone-fingerprint', payloadEncrypted: 'fixture',
+    }, actions: [{ id: 'dns:record', type: 'create', resource: { kind: 'domain', provider: 'dns-cloudflare', name: domain }, verified: true,
+      reason: 'Create the staging verification record.', metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: ['cloudflare_dns_record.proof'] } } }] });
+    const result = await execute('hv_plan', { project, env: 'staging' });
+    expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true, data: { environment: 'staging', actions: [{ id: 'dns:record' }] } });
+    const plan = ctx.repos.runs.findById((result.data as { planId: string }).planId)?.plan;
+    expect(plan).toMatchObject({ scope: 'dns-engine' });
+    expect(plan).not.toHaveProperty('productionSource');
+    expect(plan).not.toHaveProperty('lockEnvironmentIds');
   });
 
   it('checks the canonical production environment when a repository plan omits the environment', async () => {

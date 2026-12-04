@@ -1,4 +1,5 @@
 import { browserApprovedRunActions } from './browser-approved-run.js';
+import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { testInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -95,7 +96,8 @@ export async function planHostedDns(ctx: CommandContext, params: {
 }): Promise<SavedDnsPlan | { blocked: string[] } | null> {
   const spec = params.spec.environments[params.environmentName];
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  if (!spec || !environment || spec.domainTarget) return null;
+  // Forwarding changes the Worker origin. Only an explicit import or its verification may examine source DNS here.
+  if (!spec || !environment || (spec.domainTarget && !params.adoptTrafficOnly)) return null;
   const binding = parseHostingBindings(environment).domainDns;
   const domain = spec.domain ?? binding?.name;
   if (!domain || !binding?.providerDomainId) return null;
@@ -202,20 +204,12 @@ export async function planHostedDns(ctx: CommandContext, params: {
     ...(adoptTrafficOnly ? { adoptTrafficOnly: true } : {}), ...(retargetSource ? { retarget: retargetSource } : {}) } });
 }
 
-/** Review just an existing verified attachment and the exact DNS records already serving it. */
-export async function planHostedDomainAdoption(ctx: CommandContext, params: {
-  project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
-}): Promise<(SavedDnsPlan & { scope: 'domain-adoption' | 'dns-engine' }) | { blocked: string[] }> {
-  const { project, environmentName, specRevision } = params;
-  const spec = params.spec.environments[environmentName];
-  const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
-  if (!spec?.domain || !spec.dns || spec.domainTarget || !environment) return { blocked: [
-    'Declare the currently served hostname, DNS provider and exact zone on the existing source environment before adopting its route.'] };
-  const hosting = providerRegistry.getMetadata(spec.hosting.provider)?.lifecycle?.hosting;
-  if (hosting?.customDomains !== 'managed') return { blocked: ['This hosting provider does not support adopting an existing service domain.'] };
+async function observeAdoptionSource(ctx: CommandContext, project: Project, spec: EnvironmentSpec, environment: Environment): Promise<{ observed: ObservedState } | { blocked: string[] }> {
+  if (!spec.domain) return { blocked: ['Declare the existing source hostname before verifying its attachment.'] };
+  const hostname = spec.domain;
   const bindings = parseHostingBindings(environment);
-  const { provider, projectId, environmentId, services, domainDns } = bindings;
-  const adapter = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, project);
+  const { provider, projectId, environmentId, services } = bindings;
+  const adapter = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, project, undefined, { environment, hosting: spec.hosting });
   if (provider !== spec.hosting.provider || !projectId || !environmentId || !adapter.success || !adapter.adapter?.observe) {
     return { blocked: ['The verified hosting connection and exact bound source project and environment are required.'] };
   }
@@ -227,12 +221,54 @@ export async function planHostedDomainAdoption(ctx: CommandContext, params: {
   if (!completeHostingDomainInventory(observed, bindings)) {
     return { blocked: ['The hosting provider could not verify this exact project, environment and complete service inventory.'] };
   }
-  const owners = observed.services.filter(service => service.customDomains.includes(spec.domain!));
+  const owners = observed.services.filter(service => service.customDomains.includes(hostname));
   const serviceName = desiredDomainServiceName(spec);
   if (owners.length !== 1 || !serviceName || owners[0]!.name !== serviceName || owners[0]!.externalId !== services?.[serviceName]?.serviceId
-    || owners[0]!.customDomainStatus?.[spec.domain]?.providerVerified !== true || !owners[0]!.customDomainStatus?.[spec.domain]?.providerDomainId) {
+    || owners[0]!.customDomainStatus?.[hostname]?.providerVerified !== true || !owners[0]!.customDomainStatus?.[hostname]?.providerDomainId) {
     return { blocked: ['The existing hostname must be verified on the one bound public web service in this environment.'] };
   }
+  return { observed };
+}
+
+/** Report whether the source has an import receipt and whether its original attachment and DNS record still match. */
+export async function hostedDomainAdoptionStatus(ctx: CommandContext, project: Project, spec: EnvironmentSpec, environment: Environment, specRevision: number) {
+  const hostname = spec.domain;
+  if (!hostname) return { status: 'unknown', reason: 'This environment has no declared source hostname.' };
+  try {
+    const binding = parseHostingBindings(environment).domainDns;
+    const saved = getDnsBindingIdentity(environment, HOSTING_DNS_OWNER);
+    if (!saved && !binding?.trafficOnlyDomainId) return { hostname, status: 'missing', reason: 'This environment has no saved DNS adoption receipt.' };
+    if (!saved || !binding?.providerDomainId || binding.trafficOnlyDomainId !== binding.providerDomainId
+      || importedTrafficClaim(environment, hostname) !== binding.providerDomainId) {
+      return { hostname, status: 'unknown', reason: 'The hosting and DNS adoption receipts are incomplete or differ. Review source domain adoption.' };
+    }
+    const source = await observeAdoptionSource(ctx, project, spec, environment);
+    if ('blocked' in source) return { hostname, status: 'unknown', reason: source.blocked.join(' ') };
+    if (await verifyAdoptedHostingTraffic(ctx, project, environment, spec, source.observed, specRevision)) {
+      return { hostname, status: 'verified', reason: 'The source attachment and imported DNS record match their provider identities.' };
+    }
+  } catch { /* Incomplete or unreadable evidence cannot prove ownership. */ }
+  return { hostname, status: 'unknown', reason: 'The source attachment and DNS record could not both be verified against the saved adoption receipts.' };
+}
+
+/** Review just an existing verified attachment and the exact DNS records already serving it. */
+export async function planHostedDomainAdoption(ctx: CommandContext, params: {
+  project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
+}): Promise<(SavedDnsPlan & { scope: 'domain-adoption' | 'dns-engine' }) | { blocked: string[] }> {
+  const { project, environmentName, specRevision } = params;
+  const spec = params.spec.environments[environmentName];
+  const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
+  if (!spec?.domain || !spec.dns || !environment) return { blocked: [
+    'Declare the currently served hostname, DNS provider and exact zone on the existing source environment before adopting its route.'] };
+  const handoff = domainHandoffBlocker(params.spec, environmentName, environment);
+  if (handoff) return { blocked: [handoff] };
+  const hosting = providerRegistry.getMetadata(spec.hosting.provider)?.lifecycle?.hosting;
+  if (hosting?.customDomains !== 'managed') return { blocked: ['This hosting provider does not support adopting an existing service domain.'] };
+  const bindings = parseHostingBindings(environment);
+  const { provider, projectId, environmentId, services, domainDns } = bindings;
+  const source = await observeAdoptionSource(ctx, project, spec, environment);
+  if ('blocked' in source) return source;
+  const { observed } = source;
   const { actions } = diffEnvironment({ spec, envName: environmentName, observed,
     local: { projectExists: true, environmentExists: true, services: [], components: [],
       bindings: { provider, projectId, environmentId, services, domainDns } },
@@ -267,7 +303,7 @@ export async function verifyAdoptedHostingTraffic(ctx: CommandContext, project: 
   const bindings = parseHostingBindings(environment);
   const binding = bindings.domainDns;
   const serviceName = desiredDomainServiceName(spec);
-  if (!spec.domain || spec.domainTarget || !binding?.providerDomainId || binding.trafficOnlyDomainId !== binding.providerDomainId
+  if (!spec.domain || !binding?.providerDomainId || binding.trafficOnlyDomainId !== binding.providerDomainId
     || binding.name !== spec.domain || !serviceName || binding.serviceName !== serviceName || binding.serviceId !== bindings.services?.[serviceName]?.serviceId
     || !observed || !observed.projectExists) return false;
   const result = await planHostedDns(ctx, { project, spec: { environments: { [environment.name]: spec } }, environmentName: environment.name,
