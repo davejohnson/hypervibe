@@ -315,6 +315,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const proof = { address: review.verification[0]!.address, type: 'cloudflare_dns_record', mode: 'managed',
       change: { actions: ['no-op'], before: verification, after: verification } };
     const planShape = (traffic: unknown, txt: unknown) => ({ resource_changes: [traffic, txt] });
+    const dnsFirst = { stage: 'direct' as const, googleHost: 'ghs.googlehosted.com' };
+    const forwarded = { ...record, settings: {}, tags: [], content: f.native };
+    const directChange = { actions: ['update'], before: forwarded, after: { ...forwarded, content: dnsFirst.googleHost, proxied: false } };
+    const switching = (after_unknown: unknown) => ({ resource_changes: [{ ...cname, change: { ...directChange, after_unknown } }] });
+    // OpenTofu retains the shape of known collections in its after_unknown mask.
+    expect(exactHandoffDnsChanges(switching({ tags: [], settings: {}, modified_on: true }), review, dnsFirst)).toBe(true);
+    expect(exactHandoffDnsChanges(switching({ tags: [true] }), review, dnsFirst)).toBe(false);
+    expect(exactHandoffDnsChanges(switching({ settings: { flatten_cname: true } }), review, dnsFirst)).toBe(false);
+
     expect(exactHandoffDnsChanges(planShape(cname, proof), review, { stage: 'route' })).toBe(true);
     expect(exactHandoffDnsChanges(planShape({ ...cname, change: { ...cname.change, after: { ...cname.change.after, content: 'different-origin.example.net' } } }, proof), review, { stage: 'route' })).toBe(false);
     expect(exactHandoffDnsChanges(planShape({ ...cname, change: { ...cname.change, after: { ...cname.change.after, proxied: false } } }, proof), review, { stage: 'route' })).toBe(false);
