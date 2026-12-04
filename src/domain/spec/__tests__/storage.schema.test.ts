@@ -86,10 +86,11 @@ describe('storage spec', () => {
       expect(storageSpecSchema.safeParse({ provider: 'gcs', type: 'bucket', region: 'us-west1', injectInto: [], autoTiering: 'yes' }).success).toBe(false);
     });
 
-    it('is refused on Azure, where last-read tracking belongs to the whole storage account and reading cooled files costs extra', () => {
+    it('explains why Azure Smart tier cannot be enabled for a single container', () => {
       const result = environment('azure', 'azureblob', { autoTiering: true });
       expect(result.success).toBe(false);
-      expect(message(result)).toMatch(/Storage files: autoTiering is not available on Azure/);
+      expect(message(result)).toMatch(/Storage files:.*Smart tier.*storage account/i);
+      expect(message(result)).toContain('other containers');
       expect(message(result)).toMatch(/Remove autoTiering/);
     });
 
