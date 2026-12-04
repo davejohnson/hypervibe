@@ -799,7 +799,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const shared = await syncMovedDomainRecord(ctx, { project, spec: routingSpec.spec, environmentName: routingEnvironment }, sharedRecord);
         if (shared.blocked) {
           return commandError('VALIDATION', 'The record of a moved address needs a decision before this environment can be planned.', { details: { blocked: [shared.blocked] },
-            agentInstruction: { action: 'stop_and_report', message: 'Report the blocker in plain language. If it asks which copy to use, ask the user; do not choose for them.' }, next: ['hv_plan'] });
+            agentInstruction: { action: 'stop_and_report', message: 'Report the blocker in plain language. If it asks which copy to use, the decision is the user's. Use what they have already said they are doing to recommend one copy and say why, then ask; do not choose for them.' }, next: ['hv_plan'] });
         }
         sharedNotes.push(...shared.notes, ...(scope === 'domain-handoff' && shared.singleComputer ? [shared.singleComputer] : []));
       }
