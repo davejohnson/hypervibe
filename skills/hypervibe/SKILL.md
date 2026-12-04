@@ -78,7 +78,9 @@ lands after preview, update the checkout and preview production again.
    the browser; either way, use the returned continuation. Google Cloud setup and
    access checks are approved in the browser only.
    After sharing the link, call `hv_review_wait` with the returned
-   `waitForApproval` fields. Repeat while pending. When approved, use the
+   `waitForApproval` fields. Follow the returned instruction. The agent watches
+   for up to five minutes. If the user leaves the review open, stop waiting and
+   leave the link available. On a later return, check the same review. When approved, use the
    original command’s browser continuation immediately, without asking the user
    to reply in chat. If the user declines, stop. If the exact review becomes
    unavailable, check its outcome before preparing a replacement.

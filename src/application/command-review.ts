@@ -50,7 +50,7 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
   }
   const lower = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
   if (approval.approvedAt) return { hint: browser, agentInstruction: { action: 'continue', message: 'The browser approval is recorded. ' + browser } };
-  const wait = 'Call hv_review_wait ' + JSON.stringify({ planId: id, reviewDigest: approval.digest }) + ' now and repeat while pending. Stop if the user declines. ';
+  const wait = 'Call hv_review_wait with the returned waitForApproval fields and follow its instruction. Stop if the user declines. ';
   if (!chat) {
     return { hint: 'After browser approval, ' + lower(browser),
       agentInstruction: { action: 'continue', message: 'Share the review link so the user can approve this plan in their browser. '
@@ -86,14 +86,18 @@ export async function withCommandReview(command: string, input: Fields, result: 
     if (!artifact) return result;
     const origin = running ?? await ensureLocalReviewOrigin();
     const reviewUrl = localReviewUrl(origin, artifact.id);
-    const shown = { ...data, reviewUrl, reviewStatus: artifact.status };
+    const shown = { ...data, reviewUrl, reviewStatus: artifact.status,
+      ...(command === 'hv_runs' && artifact.kind === 'plan' && artifact.approval && artifact.report && {
+        confirmActions: artifact.report.actions.filter(action => action.requiresConfirm).map(action => action.id),
+      }) };
     if (!result.ok) return { ...result, error: { ...result.error!, details: shown } };
     const response = { ...result, data: shown };
     if (!artifact.approval || data.status === 'pending' || command === 'hv_apply' || command === 'hv_deploy') return response;
 
-    const guidance = approvalGuidance(command, id, data, input, artifact.approval, Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'));
+    const guidance = approvalGuidance(command, id, shown, input, artifact.approval, Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'));
     if (!guidance) return response;
-    const waitForApproval = { planId: artifact.id, reviewDigest: artifact.approval.digest };
+    const waitForApproval = { planId: artifact.id, reviewDigest: artifact.approval.digest,
+      waitUntil: new Date(Date.now() + 5 * 60_000).toISOString() };
     return { ...response, ...guidance, ...(!artifact.approval.approvedAt && { data: { ...shown, waitForApproval }, next: ['hv_review_wait'] }) };
   } catch {
     // A local viewer failure cannot invalidate the saved plan or hide its original command result.

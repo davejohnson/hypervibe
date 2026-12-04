@@ -44,13 +44,14 @@ function redactRunPlan(plan: unknown): unknown {
 export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_review_wait',
-    'Wait for a decision on the exact local plan in waitForApproval. Reads the saved browser approval only. On pending, repeat the wait. On approved, resume the original command with its browser-approved inputs.',
+    'Check the saved browser approval for this exact plan. Follow the returned instruction to continue watching, stop waiting, or resume the approved command.',
     {
       planId: z.string().regex(nativeId).describe('Exact saved plan ID from waitForApproval.'),
       reviewDigest: z.string().regex(/^[a-f0-9]{64}$/).describe('Exact project, target and plan digest from waitForApproval.'),
+      waitUntil: z.string().datetime().optional().describe('Copy the original watch deadline from waitForApproval. Omit for a single check or wait.'),
       waitSeconds: z.number().int().min(0).max(45).optional().describe('Maximum seconds for this wait (default 25). Use 0 to check once.'),
     },
-    ({ planId, reviewDigest, waitSeconds = 25 }) => waitForReview(planId, reviewDigest, waitSeconds)
+    ({ planId, reviewDigest, waitSeconds = 25, waitUntil }) => waitForReview(planId, reviewDigest, waitSeconds, waitUntil)
   );
   commands.register(
     'hv_runs',

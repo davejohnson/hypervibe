@@ -84,8 +84,8 @@ returns `projectRecovery`, explain which existing project the local repair
 will retain. After approval, use its exact `retryCall` to repair the local
 record and obtain a fresh plan. Review the plan and its billing changes
 separately. When the preview includes `waitForApproval`, share its review
-link and call `hv_review_wait` until the decision is recorded or the review
-is unavailable. On approval, repeat the original bootstrap call with its
+link and call `hv_review_wait` with those fields. Follow its instruction to
+continue or stop waiting. On approval, repeat the original bootstrap call with its
 `gcpSetupPlanId`, omitting `confirm` and `recoverProjectState`. Otherwise
 follow the preview’s own instructions for the exact saved setup plan.
 

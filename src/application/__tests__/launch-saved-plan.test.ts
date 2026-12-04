@@ -264,6 +264,27 @@ describe('launch exact saved-plan approval', () => {
     await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', planId: saved.id });
     expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }));
   });
+  it('can apply a reopened plan once using the exact actions approved in chat', async () => {
+    vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'hypervibe.db')).migrate();
+    vi.spyOn(reviewService, 'currentLocalReviewOrigin').mockResolvedValue('http://127.0.0.1:47832/v/test-profile');
+    const f = fixture();
+    registerHvDevxTools(f.commands, f.ctx);
+    registerCoreTools(f.commands, f.ctx);
+    const plan = f.saved('Stage the app');
+    f.ctx.repos.runs.updateStatus(plan.planRunId, 'succeeded');
+    const review = await f.commands.execute('hv_runs', { project: f.project.name, action: 'report', runId: plan.planRunId });
+    const confirmation = (review.data as { confirmActions?: string[] }).confirmActions;
+    expect(confirmation).toEqual(plan.confirmActions);
+    expect(review.agentInstruction?.message).toContain('confirmActions exactly ' + JSON.stringify(confirmation));
+    expect(f.apply).not.toHaveBeenCalled();
+    f.apply.mockResolvedValue({ kind: 'executed', envName: 'staging', result: { success: true, applyRunId: 'chat-apply', receipts: [] } });
+    const applied = await f.commands.execute('hv_apply', { project: f.project.name, planId: plan.planRunId, confirmActions: confirmation });
+    expect(applied).toMatchObject({ ok: true, data: { applied: true } });
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: plan.planRunId, confirmActions: confirmation }));
+    expect(f.apply).toHaveBeenCalledOnce();
+  });
   it('shares a read-only wait that observes an exact browser decision while the agent is working', async () => {
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
     SqliteAdapter.resetInstance();
@@ -285,6 +306,10 @@ describe('launch exact saved-plan approval', () => {
       } });
       const { reviewUrl, waitForApproval } = review.data as { reviewUrl: string; waitForApproval: { planId: string; reviewDigest: string } };
       const check = () => f.commands.execute('hv_review_wait', { ...waitForApproval, waitSeconds: 0 });
+      const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+      try {
+        expect(await check()).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+      } finally { later.mockRestore(); }
       vi.unstubAllGlobals();
       const html = await (await fetch(reviewUrl)).text();
       const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1];
@@ -295,6 +320,9 @@ describe('launch exact saved-plan approval', () => {
       const waiting = f.commands.execute('hv_review_wait', { ...waitForApproval, waitSeconds: 3 });
       expect((await submit(server.origin)).status).toBe(204);
       expect(await waiting).toMatchObject({ data: { status: 'approved' }, agentInstruction: { action: 'continue' } });
+      const afterWait = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+      try { expect(await check()).toMatchObject({ data: { status: 'approved' }, agentInstruction: { action: 'continue' } }); }
+      finally { afterWait.mockRestore(); }
       expect((await submit(server.origin)).status).toBe(204);
       expect(await check()).toMatchObject({ data: { status: 'approved' } });
       // An approval stays recorded after the review expires, but cannot authorize a resume.
