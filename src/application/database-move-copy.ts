@@ -130,6 +130,43 @@ export const DATABASE_MOVE_PRIVILEGES = `SELECT x.kind || ' ' || x.name || ': ' 
     AND NOT (x.grantee = 0 AND ((x.kind = 'schema' AND x.name = 'public' AND x.privilege = 'USAGE') OR (x.kind = 'function' AND x.privilege = 'EXECUTE')))
     AND NOT (x.kind = 'schema' AND x.name = 'public' AND r.rolname = '${PROVIDER_GROUP}')
   GROUP BY x.kind, x.name, r.rolname ORDER BY 1;`;
+// Omit only the reviewed IAM reader's direct database CONNECT. All other database ACL entries still count.
+export function workerMoveFacts(worker?: string) {
+  if (!worker) return DATABASE_MOVE_FACTS;
+  const role = workerRoleLiteral(worker);
+  return DATABASE_MOVE_FACTS.replace('a.grantee NOT IN (0, d.datdba,', `NOT (a.grantee=COALESCE((SELECT oid FROM pg_roles WHERE rolname=${role}),0) AND a.privilege_type='CONNECT' AND NOT a.is_grantable) AND a.grantee NOT IN (0, d.datdba,`);
+}
+
+function workerRoleLiteral(worker: string): string {
+  if (!/^[a-z][a-z0-9-]+@[a-z][a-z0-9-]+[.]iam$/.test(worker) || worker.length > 63) throw new Error('Invalid IAM database reader.');
+  return "'" + worker + "'";
+}
+
+/** Exact table reader installed by grantWorkerWakeRead. Check all existing and future table grants and disallow stronger rights. */
+export function workerMoveGrants(worker: string): string {
+  const role = workerRoleLiteral(worker);
+  return `SELECT r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
+    AND NOT EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles p ON p.oid=m.roleid WHERE m.member=r.oid AND (m.admin_option OR p.rolname NOT IN ('cloudsqliamserviceaccount','cloudsqliamuser')))
+    AND has_database_privilege(r.oid,current_database(),'CONNECT') AND NOT has_database_privilege(r.oid,current_database(),'CREATE')
+    AND EXISTS (SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE n.nspname='public' AND a.grantee=r.oid AND a.privilege_type='USAGE')
+    AND NOT EXISTS (SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE a.grantee=r.oid AND (n.nspname<>'public' OR a.privilege_type<>'USAGE' OR a.is_grantable))
+    AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a
+      WHERE a.grantee=r.oid AND (n.nspname<>'public' OR c.relkind NOT IN ('r','p','v','m','f') OR a.privilege_type<>'SELECT' OR a.is_grantable))
+    AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f')
+      AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) a WHERE a.grantee=r.oid AND a.privilege_type='SELECT'))
+    AND NOT EXISTS (SELECT FROM pg_attribute x CROSS JOIN LATERAL aclexplode(x.attacl) a WHERE a.grantee=r.oid)
+    AND NOT EXISTS (SELECT FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE a.grantee=r.oid)
+    AND EXISTS (SELECT FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a WHERE d.defaclnamespace='public'::regnamespace
+      AND d.defaclrole=current_user::regrole AND d.defaclobjtype='r' AND a.grantee=r.oid AND a.privilege_type='SELECT')
+    AND NOT EXISTS (SELECT FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a WHERE a.grantee=r.oid AND
+      (d.defaclnamespace<>'public'::regnamespace OR d.defaclrole<>current_user::regrole OR d.defaclobjtype<>'r' OR a.privilege_type<>'SELECT' OR a.is_grantable))
+    AS limited FROM pg_roles r WHERE r.rolname=${role};`;
+}
+
+export function workerMovePrivileges(worker?: string): string {
+  if (!worker) return DATABASE_MOVE_PRIVILEGES;
+  return DATABASE_MOVE_PRIVILEGES.replace('WHERE x.grantee <> x.owner', `WHERE (r.rolname IS DISTINCT FROM ${workerRoleLiteral(worker)}) AND x.grantee <> x.owner`);
+}
 const PRIVILEGES = DATABASE_MOVE_PRIVILEGES;
 
 /**
@@ -166,7 +203,7 @@ filter_prologue() { awk -v target="$TARGET_MAJOR" '
   END { if (header) exit 1 }
 '; }`;
 
-export function databaseMoveCopyScript(): string {
+export function databaseMoveCopyScript(hostWorker?: string): string {
   return [
     'set -eu',
     // A session that dies must end in a result line, never in a silent signal.
@@ -214,6 +251,7 @@ export function databaseMoveCopyScript(): string {
     // Definitions are compared as dumped text, which is only the same text within one major version.
     'if [ -n "${MOVE_HOST_SOURCE_MAJOR:-}${MOVE_HOST_TARGET_MAJOR:-}" ]; then',
     '  [ "${SRC_VERSION%????}" = "${MOVE_HOST_SOURCE_MAJOR:-}" ] && [ "${DST_VERSION%????}" = "${MOVE_HOST_TARGET_MAJOR:-}" ] || blocked "A reviewed server changed PostgreSQL major version; nothing was changed."',
+    '  SIZE=$(ask "$SOURCE_DATABASE_URL" "SELECT pg_database_size(current_database())") && count "$SIZE" && [ "$SIZE" -le 268435456 ] || blocked "The source size is unknown or exceeds the 256 MiB reviewed limit."',
     'elif [ "${SRC_VERSION%????}" != "${DST_VERSION%????}" ]; then blocked "The two databases run different PostgreSQL major versions; nothing was changed."; fi',
     'SOURCE_OWNER=$(ask "$SOURCE_DATABASE_URL" "SELECT current_user") && TARGET_OWNER=$(ask "$DATABASE_URL" "SELECT current_user") && plain "$SOURCE_OWNER" && plain "$TARGET_OWNER" || blocked "The roles the copy runs as could not be read; nothing was changed."',
     ...heredoc('created_as() { psql "$1" -X -At -q -v ON_ERROR_STOP=1 2>/dev/null', ['SET search_path = pg_catalog;', CREATED_AS]),
@@ -266,11 +304,12 @@ export function databaseMoveCopyScript(): string {
     'HOLD=$!',
     `exec 3> ${WORK}/hold`,
     'said() { i=0; while [ ! -s "$1" ]; do i=$((i + 1)); if [ "$i" -gt "$2" ] || ! kill -0 "$HOLD" 2>/dev/null; then return 1; fi; sleep 1; done; }',
-    ...heredoc('if ! cat >&3 2>/dev/null', [...PINNED, `\\o ${WORK}/snapshot`, 'SELECT pg_export_snapshot();', `\\o ${WORK}/privileges`, PRIVILEGES, `\\o ${WORK}/facts`, FACTS, '\\o']),
+    ...heredoc('if ! cat >&3 2>/dev/null', [...PINNED, `\\o ${WORK}/snapshot`, 'SELECT pg_export_snapshot();', `\\o ${WORK}/privileges`, PRIVILEGES, ...(hostWorker ? [`\\o ${WORK}/worker`, workerMoveGrants(hostWorker)] : []), `\\o ${WORK}/facts`, workerMoveFacts(hostWorker), '\\o']),
     `then blocked "The source database could not be read at one point in time; nothing was changed."; fi`,
     `if ! said ${WORK}/snapshot 60 || ! said ${WORK}/facts 60; then blocked "The source database could not be read at one point in time; nothing was changed."; fi`,
     `SNAPSHOT=$(cat ${WORK}/snapshot)`,
     'case "$SNAPSHOT" in ""|*[!0-9A-Fa-f-]*) blocked "The source database could not be read at one point in time; nothing was changed." ;; esac',
+    ...(hostWorker ? [`[ "$(cat ${WORK}/worker)" = t ] || blocked "The source worker no longer has the reviewed read-only access."`] : []),
     `judge "The database" "$(cat ${WORK}/facts)"`,
     'STARTED=$(date +%s)',
     // With owners and privileges in it, so both can be judged from the dump itself; the restore applies neither.
@@ -438,6 +477,7 @@ export function databaseMoveCopyJob(params: {
   majorVersion: number;
   /** Both versions are read again in the copy job; only used after a pinned scratch restore succeeds. */
   reviewedHostTargetMajor?: number;
+  hostedWorker?: string;
   source: MoveSide;
   target: MoveSide;
   /** Refuse a source with any extension beyond plpgsql (moving onto the shared server). */
@@ -460,7 +500,7 @@ export function databaseMoveCopyJob(params: {
   const ignored = params.ignoredGrantees ?? [];
   if (ignored.some((name) => !/^[A-Za-z0-9._@-]{1,63}$/.test(name))) throw new Error('A role name to ignore is not a plain role name.');
   return {
-    purpose: 'database', image: `postgres:${params.majorVersion}-alpine`, script: databaseMoveCopyScript(),
+    purpose: 'database', image: `postgres:${params.majorVersion}-alpine`, script: databaseMoveCopyScript(params.hostedWorker),
     env: { PGTZ: 'UTC', MOVE_SOURCE_IDENTITY: params.source.identity, MOVE_TARGET_IDENTITY: params.target.identity,
       ...(params.reviewedHostTargetMajor && { MOVE_HOST_SOURCE_MAJOR: String(params.majorVersion), MOVE_HOST_TARGET_MAJOR: String(params.reviewedHostTargetMajor) }),
       // The target is always a database the move itself made and no app ever wrote to, so what an earlier, unfinished copy left in it may be cleared.

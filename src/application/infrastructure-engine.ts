@@ -1,3 +1,6 @@
+import { reviewHostedSourceChange, type HostedSourceChange } from './gcp-host-move-source.js';
+import { reconcileHostMoveWakers, type HostMoveWakeState } from './gcp-host-move-wakers.js';
+import { hostMoveJobsIdle, hostedWorkloadConnection, type HostMoveConnection } from './gcp-host-move-workloads.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
@@ -186,6 +189,7 @@ export interface MigrationCopyEvidence {
 
 export interface EngineBinding {
   hostRestoreReview?: HostRestoreReview;
+  hostMoveWake?: HostMoveWakeState;
   databaseHost?: HostReceipt;
   kind?: 'opentofu';
   /**
@@ -842,7 +846,7 @@ export async function planDatabaseCredential(params: {
 }
 
 /** The DATABASE_URL secret version each bound service currently runs. */
-async function pinnedDatabaseVersions(token: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'environment'>): Promise<{ versions: string[]; unsettled: string[] } | { blocked: string }> {
+async function pinnedDatabaseVersions(token: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'environment'>, expected?: HostMoveConnection): Promise<{ versions: string[]; unsettled: string[] } | { blocked: string }> {
   const versions: string[] = [];
   // Workloads whose answer says nothing certain about what is running: not found, or a service whose newest revision is not the one serving.
   const unsettled: string[] = [];
@@ -852,6 +856,10 @@ async function pinnedDatabaseVersions(token: string, context: Pick<EngineContext
     const observed = await cloudRunGet(token, context.gcpProjectId, context.region, workload.resource, workload.kind);
     if (observed.state === 'unknown') return { blocked: observed.reason };
     if (observed.state === 'absent') { unsettled.push(`${workload.name} could not be found on Cloud Run`); continue; }
+    if (expected && (!hostedWorkloadConnection(workload.kind, observed.value, context.gcpProjectId, expected)
+      || workload.kind === 'jobs' && !await hostMoveJobsIdle(token, context.gcpProjectId, context.region, workload.resource).catch(() => false))) {
+      unsettled.push(`${workload.name} has an unverified connection, revision or active execution`);
+    }
     const serving = observed.value as { terminalCondition?: { state?: string }; latestReadyRevision?: string; latestCreatedRevision?: string };
     if (workload.kind === 'services' && (serving.terminalCondition?.state !== 'CONDITION_SUCCEEDED' || !serving.latestReadyRevision || serving.latestReadyRevision !== serving.latestCreatedRevision)) unsettled.push(`${workload.name} is not serving its newest revision`);
     const env = (workloadContainers(workload.kind, observed.value)[0]?.env ?? []) as Array<{ name?: string; valueSource?: { secretKeyRef?: { version?: string } } }>;
@@ -974,7 +982,7 @@ function sharedDatabaseTarget(context: EngineContext, project: Project, token: s
     project: { id: project.id, name: project.name }, environment: { id: context.environment.id, name: context.environment.name },
     gcpProjectId: context.gcpProjectId, region: context.region, engine: boundEngine(context.auth),
     secret: { id: engineSecretId(context.environment.name, ENGINE_DATABASE_URL_KEY), labels: { 'managed-by': 'hypervibe', 'hv-environment': labelValue(context.environment.id) } },
-    runningSecretVersions: () => pinnedDatabaseVersions(token, context),
+    runningSecretVersions: (expected?: HostMoveConnection) => pinnedDatabaseVersions(token, context, expected),
     ownDatabasePause: async (target: { instanceName: string; connectionName: string; databaseName: string; secret: { id: string; labels: Record<string, string>; version: string } }, undo: boolean) => {
       const { googleDedicatedPausePorts, pauseDedicatedDatabase, resumeDedicatedDatabase } = await import('./gcp-dedicated-database-pause.js');
       const ports = googleDedicatedPausePorts({ token, credentials: () => JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown>, gcpProjectId: context.gcpProjectId,
@@ -1300,10 +1308,11 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     });
   }
   if (host) {
-    if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud)) {
+    if (!await freshHostConsumer(context, sharedDatabaseTarget(context, project, token).cloud,
+      engineBinding.database && (!engineBinding.database.hostEnvironment || engineBinding.database.movedFrom) ? host.receipt.moveSource : undefined)) {
       return { blocked: ['The consumer already owns a Cloud SQL database, or its state could not be verified. Choose a fresh environment to use the existing host.'] };
     }
-    const step = await hostPrerequisite(host, token, removingHost, Boolean(engineBinding.database));
+    const step = await hostPrerequisite(host, token, removingHost, Boolean(engineBinding.database?.hostEnvironment || engineBinding.database?.moveTo));
     if (step && 'blocked' in step) return { blocked: [step.blocked] };
     const forget: PlanAction | undefined = removingHost && !engineBinding.database && engineBinding.databaseHost ? {
       id: 'database-host:forget', type: 'update', verified: true, resource: { kind: 'environment', provider: 'gcp', name: environmentName },
@@ -1347,7 +1356,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const move = outcome?.move;
   const placed = move ? undefined : outcome;
   const leaving = move !== undefined && move.stage !== 'cleanup';
-  if (leaving && (copy || Object.values(environmentSpec!.services).some((service) => service.onDemand))) {
+  if (leaving && (copy || !host?.receipt.moveSource && Object.values(environmentSpec!.services).some((service) => service.onDemand))) {
     return { blocked: [`${environmentName}'s database cannot be moved to another server while ${copy ? 'the environment has a dataMigration' : 'a worker counts its pending work in the database (onDemand)'}. Remove that first, or keep "placement": "app" on the database.`] };
   }
   // During a move the environment's own instance is the one `move` names, whichever database the saved record puts first.
@@ -1603,7 +1612,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       tier: databaseShape.tier, deletionProtection: move?.ownServer === 'unprotect' ? false : databaseShape.deletionProtection,
       retainedBackups: databaseShape.retainedBackups, transactionLogDays: databaseShape.transactionLogDays,
       ...(dedicatedAutomatedBackups ? { automatedBackups: true } : {}),
-      ...(databaseSpec.version ? { majorVersion: databaseSpec.version } : {}) } } : {}),
+      ...(host?.receipt.moveSource ? { majorVersion: host.receipt.moveSource.major } : databaseSpec.version ? { majorVersion: databaseSpec.version } : {}) } } : {}),
     ...(retiringDatabase ? { retiredDatabase: retireSetupLogin ? 'with-setup-login' : true } as const : {}),
     ...(cacheSpec ? { cache: {
       instanceName: cacheInstanceName, tier: (cacheSpec.tier === 'STANDARD_HA' ? 'STANDARD_HA' : 'BASIC') as 'BASIC' | 'STANDARD_HA',
@@ -1638,6 +1647,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     let databaseBlocker: string | undefined;
     const result = await engine.plan({ backend: gcpEngineBackend, configuration: configure(adopt), auth: context.auth,
       state: context.state, planId, verifyPlannedChanges: shown => {
+        if (host?.receipt.moveSource && move?.ownServer && !reviewHostedSourceChange(shown, move.ownServer, host.receipt.moveSource, context.environment.id)) {
+          databaseBlocker = 'The plan changes a Cloud SQL resource beyond the recorded source and its reviewed protection or removal.';
+          return false;
+        }
         grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail);
         if (workerSettings?.changed && !reviewHostWorkerSettings(shown, { ...setupScope, projectId: context.gcpProjectId }, workerSettings.desired)) {
           databaseBlocker = 'The saved engine plan does not preserve the verified host and its other database flags.';
@@ -1713,7 +1726,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   if (planned.blockers.length) return { blocked: planned.blockers };
   if ((host || protectedHost) && (planned.unmanagedDeletes.some(a => a.startsWith('google_sql_')) || planned.actions.some(action =>
-    action.id === 'database:postgres' && (host ? action.type !== 'noop' : ['replace', 'destroy'].includes(action.type))))) {
+    action.id === 'database:postgres' && (host ? action.type !== 'noop' && !(host.receipt.moveSource && (move?.ownServer === 'unprotect' && action.type === 'update' || move?.ownServer === 'remove' && action.type === 'destroy')) : ['replace', 'destroy'].includes(action.type))))) {
     return { blocked: ['This plan would remove or replace a database that must stay on its existing instance. Release the hosted databases before changing that server.'] };
   }
   if (setupLogin && !reviewedSetupLogin) return { blocked: ['The engine could not verify the dedicated database setup login in the reviewed plan.'] };
@@ -1852,7 +1865,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const grantStale = engineBinding.workerWakeGrant !== wakeUser
     || Boolean(copiedAt && (!engineBinding.workerWakeGrantAt || engineBinding.workerWakeGrantAt < copiedAt));
   const workerAppAccess = !move && (databaseSpec?.appAccess ?? databaseCredential.appAccess);
-  const wakeGrantActions: PlanAction[] = databaseSpec && !placed && wakeUser && onDemandWorkers.length && grantStale ? [{
+  const wakeGrantActions: PlanAction[] = databaseSpec && !placed && !host?.receipt.moveSource && wakeUser && onDemandWorkers.length && grantStale ? [{
     id: 'worker-wake-grant:postgres', type: 'update', verified: true,
     resource: { kind: 'database', name: 'postgres', provider: 'gcp' },
     reason: workerAppAccess ? `Let the on-demand worker login ${wakeUser} connect to ${database.databaseName} on ${instanceName} and read the app's tables to count pending work.`
@@ -1936,6 +1949,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   return withDomainReadiness(recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
     ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
     engine: {
+      ...(host?.receipt.moveSource && move?.ownServer && { hostedSourceChange: move.ownServer }),
       ...(host && { databaseHost: host.receipt }),
       planId, state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
       ...(options.teardown ? { teardown: true } : {}),
@@ -2114,7 +2128,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
   const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
-    teardown?: boolean; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
+    teardown?: boolean; hostedSourceChange?: HostedSourceChange; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; hostRestoreRehearsal?: HostRestoreReview; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2224,7 +2238,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     if (!current) return 'The database consumer no longer exists.';
     const seen = await resolveDatabaseHost(ctx, params.project, params.spec, { ...context, environment: current }, removingHost);
     if (!seen || 'blocked' in seen || seen.rehearsal || !isDeepStrictEqual(seen.receipt, host.receipt)) return 'The owner, consumer or database permissions changed during apply. Run hv_plan again.';
-    if (!removingHost && !await freshHostConsumer(context, sharedDatabaseTarget(context, params.project, token).cloud)) {
+    const currentDatabase = (current.platformBindings.engine as EngineBinding | undefined)?.database;
+    if (!removingHost && !await freshHostConsumer({ ...context, environment: current }, sharedDatabaseTarget(context, params.project, token).cloud,
+      currentDatabase && (!currentDatabase.hostEnvironment || currentDatabase.movedFrom) ? seen.receipt.moveSource : undefined)) {
       return 'The consumer now owns a database or its native scope could not be verified. Run hv_plan again.';
     }
   };
@@ -2262,7 +2278,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
             ctx.repos.environments.updatePlatformBindings(current.id, { engine: rest });
             return { success: true, message: 'The database host is detached.' };
           }
-          const prerequisite = await hostPrerequisite(host, token, removingHost, Boolean(binding?.database));
+          const prerequisite = await hostPrerequisite(host, token, removingHost, Boolean(binding?.database?.hostEnvironment || binding?.database?.moveTo));
           // A fresh IAM preview has a new plan id. Compare the operation and observed scope;
           // the controller applies only the originally approved, fingerprinted saved plan below.
           if (!prerequisite || 'blocked' in prerequisite || prerequisite.metadata?.operation !== operation
@@ -2410,12 +2426,28 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         if (host && action.type !== 'destroy' && !bindingNow().engine?.databaseHost && !await claimDatabaseHostReceipt(ctx, context.environment.id, host.receipt, hostTokens)) {
           return { success: false, status: 'blocked', message: 'A Google project removal or changed binding prevents this database attachment. Review both projects before continuing.' };
         }
+        const hostWakers: import('./shared-database/move.js').HostMoveWakers = async (operation, database) => {
+          const env = params.spec.environments[environmentName]!;
+          const workers = workerWakeNames(env).map(name => ({ name, pool: boundWorkloads(context.environment).find(w => w.name === name && w.kind === 'workerPools')?.resource ?? '',
+            query: env.services[name]!.onDemand!.pendingWorkQuery }));
+          if (!host?.receipt.onDemand || !workers.length || !host.receipt.moveSource?.worker) return { success: false, message: 'The bound on-demand workers changed after review.' };
+          let expected = bindingNow().engine?.hostMoveWake;
+          return reconcileHostMoveWakers({ operation, database, workers, projectId: context.gcpProjectId, region: context.region,
+            environmentId: context.environment.id, runtime: context.runtimeServiceAccountEmail, token, saved: expected, save(next) {
+              const current = ctx.repos.environments.findById(context.environment.id);
+              const binding = current?.platformBindings.engine as EngineBinding | undefined;
+              if (!current || !binding || !isDeepStrictEqual(binding.hostMoveWake, expected) || !isDeepStrictEqual(binding.databaseHost, host.receipt)) return false;
+              const ok = ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine: { ...binding, hostMoveWake: next } });
+              if (ok) expected = next;
+              return ok;
+            } });
+        };
         const switching = action.metadata?.step === 'switch';
         const copyLease = switching ? acquireMigrationTargetLease(params.project.id, `database-move:${context.environment.id}`) : undefined;
         if (switching && !copyLease) return { success: false, status: 'pending', message: 'Another database move is running for this environment. Run hv_plan again when it finishes.' };
         try {
           return await sharedDatabase.apply({
-            ...target, copyLease, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
+            ...target, copyLease, hostWakers, ...(host && { host: host.attachment, cloud: host.cloud(target.cloud) }), binding: bindingNow().engine, action, reviewed: reviewed.sharedDatabase,
             others: ctx.repos.environments.findByProjectId(params.project.id).filter((other) => other.id !== context.environment.id)
               .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
             record: (database) => ctx.repos.environments.updatePlatformBindings(context.environment.id, { engine: { ...bindingNow().engine, kind: 'opentofu', database: database ?? undefined } }) });
@@ -2551,8 +2583,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const outcome = await engine.apply({
         backend: gcpEngineBackend, auth: context.auth, state: context.state, planId: reviewed.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses,
-        ...(reviewSetup || retireSetup || recordWorkloads || workerSettings ? {
+        ...(reviewSetup || retireSetup || recordWorkloads || workerSettings || reviewed.hostedSourceChange ? {
           verifySavedPlan: (shown: unknown) => {
+            if (reviewed.hostedSourceChange && (!host?.receipt.moveSource || !reviewHostedSourceChange(shown, reviewed.hostedSourceChange, host.receipt.moveSource, context.environment.id))) return false;
             if (workerSettings && (!reviewedDatabase || !reviewHostWorkerSettings(shown, {
               projectId: context.gcpProjectId, region: context.region,
               instanceName: reviewedDatabase.instanceName, environmentId: context.environment.id

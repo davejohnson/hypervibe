@@ -42,7 +42,7 @@ export interface SharedDatabaseRequest {
   gcpProjectId: string;
   region: string;
   /** Verified using the owner environment and its own Google connection. */
-  host?: { identity: GcpDatabaseHost; administrator: string; workerLogin?: string };
+  host?: { identity: GcpDatabaseHost; administrator: string; workerLogin?: string; moveSource?: SharedServerScope['moveSource'] };
   /** The environment's saved engine binding, as it is now. */
   binding: GcpDatabaseBinding | undefined;
   /** The environment's own connection secret (DATABASE_URL) and its ownership labels, worked out by the caller each time, never taken from a saved plan. */
@@ -51,6 +51,7 @@ export interface SharedDatabaseRequest {
   runningSecretVersions: RunningSecretVersions;
   /** Pausing the database on the environment's own server, and undoing that. Only a move onto the shared server asks. */
   ownDatabasePause?: OwnDatabasePause;
+  hostWakers?: import('./move.js').HostMoveWakers;
   engine: SharedDatabaseEngine;
   cloud: SharedDatabaseCloud;
 }
@@ -134,7 +135,7 @@ interface Reviewed { instanceName: string; host?: GcpDatabaseHost; server?: Revi
 const scopeOf = (request: Pick<SharedDatabaseRequest, 'project' | 'gcpProjectId' | 'region' | 'host'>): SharedServerScope =>
 ({
   projectId: request.project.id, gcpProjectId: request.host?.identity.gcpProjectId ?? request.gcpProjectId, region: request.region,
-  ...(request.host && { host: request.host.identity, administrator: request.host.administrator, workerLogin: request.host.workerLogin })
+  ...(request.host && { host: request.host.identity, administrator: request.host.administrator, workerLogin: request.host.workerLogin, moveSource: request.host.moveSource })
 });
 
 const resource = { kind: 'database' as const, name: 'postgres', provider: 'gcp' };
@@ -195,8 +196,13 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
   const wanted = desired?.placement === 'app' || Boolean(desired?.hostEnvironment);
   if (request.host || desired?.hostEnvironment || binding?.database?.hostEnvironment) {
     const host = request.host?.identity;
-    if (!host || (desired && desired.hostEnvironment !== host.name) || (binding?.database && !isDeepStrictEqual(binding.database.hostEnvironment, host))
-      || binding?.database?.move || binding?.database?.movedFrom || binding?.database?.moveTo) {
+    const source = request.host?.moveSource;
+    const current = binding?.database;
+    const copying = source && desired && source.project === request.gcpProjectId && current && !bound && current.instanceName === source.instance && !current.movedFrom
+      && (!current.moveTo || isDeepStrictEqual(current.moveTo.hostEnvironment, host));
+    const arriving = source && desired && bound && current?.movedFrom?.instanceName === source.instance;
+    if (!host || (desired && desired.hostEnvironment !== host.name) || (current && !copying && !isDeepStrictEqual(current.hostEnvironment, host))
+      || current?.move || current?.movedFrom && !arriving || current?.moveTo && !copying) {
       return { blocked: 'A database host can only be chosen for a new database. Use a fresh environment, or keep the existing database on its recorded host.' };
     }
   }
@@ -365,20 +371,25 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
 }
 
 type Applying = Pick<SharedDatabaseApplyRequest, 'action' | 'reviewed' | 'project' | 'gcpProjectId' | 'region' | 'engine' | 'cloud'>
-  & Partial<Pick<SharedDatabaseApplyRequest, 'host' | 'environment' | 'binding' | 'record' | 'runningSecretVersions' | 'secret' | 'ownDatabasePause' | 'copyLease'>>;
+  & Partial<Pick<SharedDatabaseApplyRequest, 'host' | 'environment' | 'binding' | 'record' | 'runningSecretVersions' | 'secret' | 'ownDatabasePause' | 'hostWakers' | 'copyLease'>>;
 
 async function run(request: Applying, serverSteps: boolean): Promise<ActionResult> {
   const metadata = request.action.metadata as unknown as StepMetadata | undefined;
   const reviewed = request.reviewed as Reviewed | undefined;
   const scope = scopeOf(request);
+  const source = scope.moveSource;
+  const current = request.binding?.database;
+  const fromOwn = Boolean(source && current && !gcpDatabaseOnSharedServer(request.binding) && current.instanceName === source.instance
+    && !current.movedFrom && !current.move && (!current.moveTo || isDeepStrictEqual(current.moveTo.hostEnvironment, scope.host)));
+  const justArrived = Boolean(source && current && isDeepStrictEqual(current.hostEnvironment, scope.host) && current.movedFrom?.instanceName === source.instance);
   const removal = metadata?.step === 'unprotect-server' || metadata?.step === 'remove-server';
   if (metadata?.operation !== SHARED_DATABASE_OPERATION || metadata.gcpProjectId !== request.gcpProjectId || metadata.region !== scope.region
     || (metadata.restoreProtection && (metadata.step !== 'allocate' || scope.host || request.action.type !== 'create' || !request.action.requiresConfirm || !reviewed?.server))
     || !isDeepStrictEqual(reviewed?.host, scope.host) || !isDeepStrictEqual(metadata.host, scope.host)
-    || (scope.host && (serverSteps || !['allocate', 'rotate', 'retire', 'release'].includes(metadata.step)
-      || metadata.step === 'allocate' && request.action.requiresConfirm !== true
+    || (scope.host && (serverSteps || !(fromOwn ? ['allocate', 'switch'] : justArrived ? ['confirm-moved'] : ['allocate', 'rotate', 'retire', 'release']).includes(metadata.step)
+      || (metadata.step === 'allocate' || metadata.step === 'switch') && request.action.requiresConfirm !== true
       || metadata.step !== 'allocate' && !request.binding?.database
-      || metadata.instanceName !== scope.host.instanceName || (request.binding?.database && !isDeepStrictEqual(request.binding.database.hostEnvironment, scope.host))))
+      || metadata.instanceName !== scope.host.instanceName || (current && !fromOwn && !isDeepStrictEqual(current.hostEnvironment, scope.host))))
     || !reviewed || typeof reviewed !== 'object' || reviewed.instanceName !== metadata.instanceName || removal !== serverSteps) {
     return { success: false, status: 'blocked', message: 'The shared database target changed since this plan. Run hv_plan again.' };
   }
@@ -391,7 +402,7 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
     metadata.labels = request.secret.labels;
   }
   const record = request.binding?.database;
-  const moveContext = (): MoveStepContext => ({ copyLease: request.copyLease, cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },
+  const moveContext = (): MoveStepContext => ({ hostWakers: request.hostWakers, copyLease: request.copyLease, cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },
     runningSecretVersions: request.runningSecretVersions ?? (async () => ({ blocked: 'No workloads to check.' })), metadata, record: request.record ?? (() => {}) });
   const onShared = gcpDatabaseOnSharedServer(request.binding);
   if (metadata.step === 'switch') {
@@ -414,7 +425,7 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
     return settled(async () => {
       const { movedFrom: _left, ...arrived } = record;
       const identity = tenantFor(request.environment ?? { id: '', name: '' }, { database: arrived });
-      const credential = credentialState(await request.cloud.observeConnectionSecret(scope.gcpProjectId, request.secret?.id ?? ''),
+      const credential = credentialState(await request.cloud.observeConnectionSecret(request.gcpProjectId, request.secret?.id ?? ''),
         { secretId: request.secret?.id ?? '', environmentLabel: request.secret?.labels['hv-environment'] ?? '', instanceName: arrived.instanceName, names: identity.names });
       return confirmMoved(moveContext(), credential.ready ? credential.latestVersion : undefined);
     });

@@ -248,7 +248,7 @@ function wakerAddresses(key: string): string[] {
  * zero otherwise. If the count cannot be read it keeps one instance running,
  * so work is never stranded.
  */
-function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, key: string, query: GcpDatabaseConnection['workerQuery']): string {
+export function wakerWorkflow(input: Pick<GcpCloudRunEngineInput, 'projectId' | 'region'>, service: Pick<GcpCloudRunServiceInput, 'resourceName' | 'pendingWorkQuery'>, key: string, query: GcpDatabaseConnection['workerQuery']): string {
   const pool = `https://run.googleapis.com/v2/projects/${input.projectId}/locations/${input.region}/workerPools/${service.resourceName}`;
   return JSON.stringify({ main: { steps: [
     { count: { try: { steps: [

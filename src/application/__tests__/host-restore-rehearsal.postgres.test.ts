@@ -26,8 +26,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => { if (source) expect(await source.stop()).toBe(true); });
-async function rehearse(id = identity) {
-  const script = hostRestoreScript();
+async function rehearse(id = identity, worker?: string) {
+  const script = hostRestoreScript(worker);
   const output = await run('bash', ['-c', script], { env: { ...process.env, TMPDIR: '/tmp', SOURCE_MAJOR: String(major), TARGET_MAJOR: String(targetMajor),
     SERVER_BIN: targetBin, CLIENT_BIN: postgresBin(), EXPECTED_IDENTITY: id,
     SOURCE_DATABASE_URL: 'postgresql://test_owner:fixture-owner-pass@/app?host=' + encodeURIComponent(source.socket) } });
@@ -43,6 +43,20 @@ it('restores into an internally created PostgreSQL server and compares every tab
   } finally { await source.close(app); }
   expect(await rehearse()).toEqual({ ok: false, stage: 'grants' });
   expect(await rehearse('12345:617070')).toEqual({ ok: false, stage: 'source' });
+}, 90000);
+it('recognizes only the expected read-only worker on the source and refuses a worker with a write grant', async () => {
+  const worker = 'stage@stage-project.iam';
+  await source.boot.query('CREATE ROLE "' + worker + '" LOGIN');
+  const app = await source.connect('test_owner', 'fixture-owner-pass', 'app');
+  try {
+    await app.query('REVOKE SELECT ON invoices FROM PUBLIC');
+    await app.query('GRANT USAGE ON SCHEMA public TO "' + worker + '"');
+    await app.query('GRANT SELECT ON ALL TABLES IN SCHEMA public TO "' + worker + '"');
+    await app.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO "' + worker + '"');
+    expect(await rehearse(identity, worker)).toEqual({ ok: true, stage: 'restored' });
+    await app.query('GRANT UPDATE ON invoices TO "' + worker + '"');
+    expect(await rehearse(identity, worker)).toEqual({ ok: false, stage: 'grants' });
+  } finally { await source.close(app); }
 }, 90000);
 it.runIf(major === 18 && targetMajor === 16)('rejects actual PostgreSQL 18 syntax unsupported by PostgreSQL 16 while keeping the source data', async () => {
   const app = await source.connect('test_owner', 'fixture-owner-pass', 'app');

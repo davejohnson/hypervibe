@@ -1,0 +1,47 @@
+import { expect, it, vi } from 'vitest';
+import { reconcileHostMoveWakers, type HostMoveWakeState } from '../gcp-host-move-wakers.js';
+import { wakerWorkflow } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+
+it('retains the original schedule through a queued execution and a lost pause response, then resumes the same bound worker', async () => {
+  const projectId = 'stage-project', region = 'us-central1', runtime = 'worker@stage-project.iam.gserviceaccount.com';
+  const root = `projects/${projectId}/locations/${region}`, workflow = root + '/workflows/pool-waker', pool = root + '/workerPools/pool', scheduler = root + '/jobs/pool-waker';
+  const labels = { 'managed-by': 'hypervibe', 'hv-environment': 'stage' };
+  const input = { projectId, region, runtime, environmentId: 'stage', token: 'fixture', workers: [{ name: 'worker', pool: 'pool', query: 'select count(*) from jobs' }],
+    database: { projectId, instanceName: 'source', databaseName: 'app' } };
+  let saved: HostMoveWakeState | undefined, paused = false, inFlight = true, scale = 1, lost = true, drift = false;
+  const writes: string[] = [];
+  const mock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const link = new URL(String(url)), method = init?.method ?? 'GET';
+    if (method !== 'GET') { expect(saved).toBeDefined(); writes.push(method + ' ' + link.pathname); }
+    if (link.pathname.endsWith(':pause')) { paused = true; if (lost) { lost = false; throw Error('lost response'); } }
+    if (link.pathname.endsWith(':resume')) paused = false;
+    if (method === 'PATCH') scale = JSON.parse(String(init?.body)).scaling.manualInstanceCount;
+    if (link.hostname === 'cloudscheduler.googleapis.com') return Response.json({ name: scheduler, state: paused ? 'PAUSED' : 'ENABLED',
+      httpTarget: { httpMethod: 'POST', uri: 'https://workflowexecutions.googleapis.com/v1/' + workflow + '/executions', oauthToken: { serviceAccountEmail: runtime } } });
+    if (link.hostname === 'run.googleapis.com') return Response.json({ name: pool, generation: '3', observedGeneration: '3', terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+      uid: 'uid', etag: 'etag', labels, scaling: { manualInstanceCount: scale } });
+    if (link.hostname === 'workflows.googleapis.com') return Response.json({ name: workflow, labels, state: 'ACTIVE', serviceAccount: runtime, createTime: '2026-01-01',
+      sourceContents: drift ? '{}' : wakerWorkflow(input, { resourceName: 'pool', pendingWorkQuery: input.workers[0]!.query }, 'worker', input.database) });
+    return Response.json(inFlight && link.searchParams.get('filter') === 'state="QUEUED"' ? { executions: [{}] } : {});
+  });
+  const run = (operation: 'pause' | 'resume') => reconcileHostMoveWakers({ ...input, operation, saved, save: s => { saved = s; return true; } });
+  try {
+    expect((await run('pause')).success).toBe(false);
+    expect([scale, paused, saved?.phase]).toEqual([1,true,'pausing']);
+    expect((await run('pause')).success).toBe(false);
+    inFlight = false;
+    expect((await run('pause')).success).toBe(true);
+    expect([scale, paused, saved?.phase]).toEqual([0,true,'paused']);
+    drift = true;
+    expect((await run('resume')).success).toBe(false);
+    expect(scale).toBe(0);
+    drift = false;
+    expect((await run('resume')).success).toBe(true);
+    expect([scale, paused, saved]).toEqual([1,false,undefined]);
+    expect(writes.filter(w => w.endsWith(':pause'))).toHaveLength(1);
+    paused = true;
+    expect((await run('pause')).success).toBe(true);
+    expect((await run('resume')).success).toBe(true);
+    expect(paused).toBe(true);
+  } finally { mock.mockRestore(); }
+});
