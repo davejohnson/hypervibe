@@ -1,5 +1,7 @@
 import { replacementDelivery as replacementDeliverySchema } from '../domain/plan/test-inbound-retirement.js';
 import { planTestInboundRetirement } from '../application/test-inbound-retirement.js';
+import { renameEnvironment } from '../application/environment-rename.js';
+import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
 import { planTestInbound, testInboundStatus } from '../application/test-inbound-email.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
@@ -434,10 +436,17 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       spec: z.record(z.string(), z.unknown()).optional().describe('Full ProjectSpec or partial patch. Omit to read the current spec. Main fields are project, runtime, github, secrets, primaryEnvironment and environments; a secret may list services so only those services receive it and only their cloud identities can read it (Google Cloud, AWS and Azure; refused where hosting cannot enforce it; on Google Cloud hv_plan names one administrator setup step); environment resources include hosting, services, databases, caches, storage, queues, domains, email, deploy, migrations, and iOS.'),
+      renameEnvironment: z.object({ from: z.string().min(1), to: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/) }).strict().optional()
+        .describe('Change the public name of an existing environment. Its release, secret, provider and history keys stay in place. Use alone with optional project.'),
       replace: z.boolean().optional().describe('Replace the entire spec instead of merging'),
       confirmNativeDeploy: z.boolean().optional().describe('Required when introducing deploy.trigger="native"; acknowledges provider-native deploys are provider-specific and may require external repository-app access.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, spec, replace, confirmNativeDeploy }) => {
+    wrapCommandHandler(async ({ project: projectRef, spec, replace, confirmNativeDeploy, renameEnvironment: rename }) => {
+      if (rename) {
+        if (spec || replace !== undefined || confirmNativeDeploy !== undefined) return commandError('VALIDATION', 'Use renameEnvironment in its own settings change.');
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
+        return commandSuccess(renameEnvironment(ctx, project, rename.from, rename.to));
+      }
       if (!spec) {
         if (replace !== undefined || confirmNativeDeploy !== undefined) {
           return commandError('VALIDATION', 'replace and confirmNativeDeploy require spec input.', {
@@ -504,7 +513,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           project: { id: project.id, name: project.name, gitRemoteUrl },
           revision: result.revision,
           specSource: result.source ?? { kind: 'local' },
-          spec: result.spec,
+          spec: publicSpec(result.spec),
+          ...(result.spec.environmentNames && { environmentKeys: Object.fromEntries(Object.entries(result.spec.environmentNames).map(([key, name]) => [name, key])) }),
           backupPolicies: resolveBackupPolicies(result.spec, ctx.repos.environments.findByProjectId(project.id),
             ctx.repos.environments.findByProjectId(project.id).flatMap(environment => ctx.repos.components.findByEnvironmentId(environment.id))),
           repositoryRuntime,
@@ -556,13 +566,23 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const previousRevision = project ? specStore.latestRevision(project.id) : 0;
         const previousSpec = project ? specStore.preview(project, spec) : null;
         const baseSpec = previousSpec ?? { version: 1 as const, project: projectName, environments: {} };
+        if (Object.hasOwn(spec, 'environmentNames')) throw new HvError('VALIDATION', 'Use renameEnvironment to change an environment’s name.');
+        const names = previousSpec?.environmentNames;
+        if (names) spec = mapSpecEnvironmentNames(spec, name => environmentKey(names, name));
         const mergedInput = replace
           ? {
             version: 1,
             project: projectName,
             ...spec,
+            ...(names && { environmentNames: names }),
           }
           : deepMergeSpec(baseSpec, spec);
+        // A settings edit may remove an environment; retire just that name together with its declaration.
+        if (names && mergedInput && typeof mergedInput === 'object') {
+          const merged = mergedInput as Record<string, unknown>;
+          const remaining = Object.fromEntries(Object.entries(names).filter(([key]) => Object.hasOwn(asRecord(merged.environments) ?? {}, key)));
+          if (Object.keys(remaining).length) merged.environmentNames = remaining; else delete merged.environmentNames;
+        }
         const repositoryRuntime = analyzeRepositoryRuntime(repositoryRootForProject(projectName));
         const mergedRecord = asRecord(mergedInput);
         const repositoryMatchesProject = !project

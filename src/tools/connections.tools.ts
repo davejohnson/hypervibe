@@ -1,3 +1,4 @@
+import { environmentName } from '../domain/spec/environment-names.js';
 import { projectStateBindingSchema, type GoogleProjectOperator } from '../domain/spec/project-engine-state.js';
 import { selectedWorkerOperator } from '../application/project-management-state.js';
 import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
@@ -420,7 +421,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const required = spec ? requiredConnectionChecklist(ctx, spec, {
           environments: environment ? [environment] : undefined, gitRemoteUrl: project.gitRemoteUrl,
         }).required : [];
-        return commandSuccess({ project: { id: project.id, name: project.name }, connections: required },
+        return commandSuccess({ project: { id: project.id, name: project.name }, connections: spec?.environmentNames ? required.map(entry => ({ ...entry, environments: entry.environments.map(key => environmentName(spec.environmentNames, key)) })) : required },
           { hint: 'Follow each returned connectionAction with hv_connections. For other missing connections use action="describe" with the provider, project and scope.' });
       }
 

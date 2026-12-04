@@ -16,6 +16,7 @@ import pg from 'pg';
 import { randomUUID } from 'node:crypto';
 import type { CommandContext } from './context.js';
 import { gcpDatabaseConnectionName, gcpDatabaseLocation, gcpDatabaseOnSharedServer, type GcpDatabaseLocation } from './gcp-database-location.js';
+import { sharedDatabase } from './shared-database/index.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { deepMergeSpec, SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
@@ -68,6 +69,7 @@ import {
   runTransferJob,
   TRANSFER_SECRET_NOTICE,
   databaseCopyTools,
+  sharedTargetExpectation,
   postgresToolsImage,
   databaseTransferScript,
   storageTransferScript,
@@ -391,7 +393,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const { sourceEnvironment } = source;
   const sourceSpec = specResult.spec.environments[params.from]!;
   const declaredTarget = specResult.spec.environments[params.to];
-  // Copy, verification and cutover all identify a database by its server; two databases on one server look the same to them.
+  // Reading a source, the direct copy and the comparison identify a database by its server; two databases on one server look the same to them.
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.
   const targetEnvironment = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
   const targetBinding = targetEnvironment?.platformBindings.engine as EngineBinding | undefined;
@@ -402,7 +404,12 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   }
   const onSharedServer = (environment: typeof sourceEnvironment | null, declared: typeof declaredTarget) => declaresSharedCloudSql(declared)
     || gcpDatabaseOnSharedServer((environment?.platformBindings as { engine?: EngineBinding } | undefined)?.engine);
-  const sharedSide = onSharedServer(sourceEnvironment, sourceSpec) ? params.from : onSharedServer(targetEnvironment, declaredTarget) ? params.to : undefined;
+  // A Railway database can be copied into one environment's database on the app's own shared server: the copy is then
+  // told which database and owner role to expect, and its job refuses any other. Every other combination stays refused.
+  const targetShared = onSharedServer(targetEnvironment, declaredTarget);
+  const sharedTargetAccepted = sourceSpec.database?.provider === 'railway' && !declaredTarget?.database?.hostEnvironment
+    && !(targetBinding?.database as { hostEnvironment?: unknown } | undefined)?.hostEnvironment;
+  const sharedSide = onSharedServer(sourceEnvironment, sourceSpec) ? params.from : targetShared && !sharedTargetAccepted ? params.to : undefined;
   if (sharedSide) {
     return { status: 'blocked', message: `Migration is not available yet for a database on the app's shared database server (${sharedSide}). Nothing was changed.` };
   }
@@ -487,7 +494,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     // Saving a reviewed local declaration never prepares cloud infrastructure or starts a source inspection.
     // The migration will inspect the source again before using this database version.
     const version = Number(/^postgres-(\d+):/.exec(params.confirmSetup)?.[1]);
-    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql' && version <= 18
+    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql' && version <= 18 && !targetShared
       && version > (declaredTarget.database.version ?? 16)) return reviewDatabaseVersion(version);
     return { status: 'blocked', message: 'This setup change is no longer needed. Preview the current migration.' };
   }
@@ -708,6 +715,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     const targetMajor = spec.environments[params.to]!.database!.version ?? 16;
     if (sourceMajor.major > targetMajor) {
       if (sourceMajor.major > 18) return { status: 'blocked', message: `The source runs PostgreSQL ${sourceMajor.major}, which Cloud SQL does not offer yet.` };
+      // The shared server's version is not one environment's to change.
+      if (targetShared) return { status: 'blocked', message: `The source runs PostgreSQL ${sourceMajor.major}; the app's shared database server runs PostgreSQL ${targetMajor}, and a copy can only go to the same or a newer version. Give ${params.to} a database server of its own (remove "placement" from its database) to migrate it. Nothing was copied.` };
       return reviewDatabaseVersion(sourceMajor.major);
     }
   }
@@ -843,6 +852,15 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     }
     if (finalPause && resources(finalPause.web) !== finalPause.resources) return supersededResult;
     const expected = environment();
+    // Where the target database really is now, read again: this is what the copy will clear.
+    let sharedTarget: { databaseName: string; owner: string } | undefined;
+    if (sourceSpec.database && onSharedServer(expected, spec.environments[params.to])) {
+      const found = privateRailwaySource
+        ? sharedDatabase.migrationTarget({ environment: expected, gcpProjectId: context.gcpProjectId, binding: expected.platformBindings.engine as EngineBinding | undefined })
+        : { blocked: `Migration is not available yet for a database on the app's shared database server (${params.to}). Nothing was changed.` };
+      if ('blocked' in found) return { status: 'blocked', message: found.blocked };
+      sharedTarget = found;
+    }
     const prior = migration();
     const previousCopy = prior?.copiedAt
       ? { copiedAt: prior.copiedAt, ...(prior.database ? { database: prior.database } : {}), ...(prior.storage ? { storage: prior.storage } : {}) }
@@ -859,7 +877,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     let database: Extract<MigrateResult, { status: 'migrated' }>['database'];
     if (privateRailwaySource) {
       const copied = await copyPrivateRailwayDatabase(ctx, { project: params.project, sourceEnvironment, to: params.to, context, transfer,
-        sourceMajor: copySourceMajor, targetMajor: spec.environments[params.to]!.database?.version ?? 16, database: gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine) });
+        sourceMajor: copySourceMajor, targetMajor: spec.environments[params.to]!.database?.version ?? 16, database: gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine),
+        ...(sharedTarget && { sharedTarget }) });
       if ('blocked' in copied) return { status: 'blocked', message: copied.blocked, ...(copied.details ? { details: copied.details } : {}) };
       database = copied;
     } else if (sourceAccess && summary) {
@@ -921,6 +940,8 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   project: Project; sourceEnvironment: Environment; to: string;
   context: EngineContext;
   transfer: TransferContext; database?: GcpDatabaseLocation;
+  /** Set when the target is one of several databases on the app's shared server: the database and owner role the restore must find. */
+  sharedTarget?: { databaseName: string; owner: string };
   /** PostgreSQL major versions of the two servers: the source's from its reviewed inspection, the target's as it was created. */
   sourceMajor?: number; targetMajor?: number;
 }): Promise<NonNullable<Extract<MigrateResult, { status: 'migrated' }>['database']> | { blocked: string; details?: unknown }> {
@@ -936,6 +957,8 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   if (!databaseServiceName) return { blocked: 'The source Railway database service could not be found.' };
   const target = await transferDatabaseTarget(transfer, params.to, params.database);
   if (!target) return { blocked: 'The target database is not ready yet. Run hv_migrate again.' };
+  const shared = params.sharedTarget;
+  if (shared && params.database?.databaseName !== shared.databaseName) return { blocked: 'The target database changed while the copy was being prepared. Nothing was exported or changed; run hv_migrate again.' };
 
   const key = JSON.parse(context.adapter.engineConnection().credentials) as { client_email: string; private_key: string };
   const bucket = buildSourceBucketName(context.gcpProjectId);
@@ -953,7 +976,7 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   const safe = (text: string) => links.reduce((kept, link) => kept.split(link).join('[redacted]'), redactSensitiveString(text)).slice(0, 300);
   // The export runs with the source server's own version of the tools.
   const exported = await source.runPrivateTask({
-    ...railwayScope, image: tools.exportImage, command: databaseExportScript(),
+    ...railwayScope, image: tools.exportImage, command: databaseExportScript({ sharedTarget: !!shared }),
     variables: { SOURCE_DATABASE_URL: `\${{${databaseServiceName}.DATABASE_URL}}`, UPLOAD_URL: links[0]! }, timeoutMs: 30 * 60 * 1000,
   });
   const cleanedUp = source.lastPrivateTaskCleanup;
@@ -968,7 +991,7 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   const sourceIdentity = parsePostgresDatabaseIdentity(exportResult.sourceIdentity);
   if (!sourceIdentity) return { blocked: 'The private export did not verify the source database identity; the target was not changed.' };
   const restored = await runTransferJob<{ ok: boolean; error?: string; target?: DatabaseManifest; restoreWarnings?: number }>(transfer, {
-    purpose: 'database', image: tools.restoreImage, script: databaseRestoreScript(), env: { SOURCE_DATABASE_IDENTITY: sourceIdentity },
+    purpose: 'database', image: tools.restoreImage, script: databaseRestoreScript({ sharedTarget: !!shared }), env: { SOURCE_DATABASE_IDENTITY: sourceIdentity, ...(shared && sharedTargetExpectation(shared)) },
     sourceSecrets: { DUMP_URL: links[1]! },
     ...target, timeoutSeconds: 3600,
   });

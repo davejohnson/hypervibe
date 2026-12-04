@@ -135,6 +135,10 @@ struct CurrentCoreStatusContractTests {
         #expect(runs.first?.status == .succeeded)
         #expect(runs.first?.environment == "production")
 
+        let renamed = try HypervibeResponseMapper.decodeTopology(refreshFixture("renamedTopology"))
+        #expect(renamed.environments.map(\.name) == ["live"])
+        #expect(renamed.environments.first?.releaseKey == "production")
+
         let connections = try HypervibeResponseMapper.decodeConnections(refreshFixture("connections"))
         #expect(connections.map(\.provider) == ["github"])
         #expect(connections.first?.scope == "example/companion-refresh")

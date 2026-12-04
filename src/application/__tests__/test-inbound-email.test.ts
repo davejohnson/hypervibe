@@ -583,6 +583,16 @@ describe('retirement of an externally managed replaced disposable receiver', () 
     expect(f.tofu.apply).toHaveBeenCalledTimes(previousApplies);
     expect(await planTestInboundRetirement(f.ctx, f.p, f.delivery)).toMatchObject({ blocked: [expect.stringContaining('points to it')] });
   });
+  it('accepts the current display name for the replacement receiver', async () => {
+    const f = await replacementFixture();
+    const spec = { ...f.p.spec, environmentNames: { keeper: 'new-staging' } };
+    new ProjectSpecRepository().insert(f.p.project.id, 3, spec);
+    const commands = new CommandRegistry(f.ctx);
+    registerCoreTools(commands, f.ctx);
+    const plan = await commands.execute('hv_plan', { project: f.p.project.name, env: f.p.environmentName, scope: 'test-inbound-retirement',
+      replacementDelivery: { ...f.delivery, environment: 'new-staging' } });
+    expect(plan, JSON.stringify(plan)).toMatchObject({ ok: true, data: { state: 'mx_retirement' } });
+  });
   it('refuses permanent deletion if the old callback changed even after public mail stopped', async () => {
     const f = await replacementFixture();
     await f.removeMx();

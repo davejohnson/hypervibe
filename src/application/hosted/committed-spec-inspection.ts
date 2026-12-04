@@ -82,7 +82,9 @@ export interface CommittedSpecInspectionReceiptV1 {
     declaredProviders: DeclaredProviderCapabilityV1[];
   };
   environments: Array<{
+    /** Stable environment key used by existing hosted authorization and provider binding contracts. */
     name: string;
+    displayName?: string;
     hosting: {
       provider: string;
       region?: string;
@@ -556,7 +558,9 @@ export function parseCommittedProjectSpecV1(
       declaredProviders: projectProviders(parsed.data),
     },
     environments: Object.entries(parsed.data.environments)
-      .map(([name, environment]) => environmentReceipt(name, environment))
+      .map(([name, environment]) => ({ ...environmentReceipt(name, environment),
+        ...(parsed.data.environmentNames?.[name] && { displayName: parsed.data.environmentNames[name] }),
+      }))
       .sort((a, b) => a.name.localeCompare(b.name)),
   } };
 }

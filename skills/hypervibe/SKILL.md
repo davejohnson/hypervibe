@@ -60,6 +60,12 @@ supports its workloads. Honor an explicit release choice. If the default branch
 is unavailable, follow the warning from `hv_spec` and set the verified branch
 explicitly once GitHub is connected. Review and approve the planned access
 before applying it, then publish the release workflow to activate it.
+To rename an environment, use `hv_spec` with
+`renameEnvironment: { from: "current-name", to: "new-name" }`. Commit the
+updated project spec. Use the new name for Hypervibe commands and spec patches.
+The repository's original key continues to identify cloud resources, release
+workflows, environment files and secret destinations. A destination that still
+owns resources needs its own reviewed teardown before its name can be reused.
 Do not require staging for a site that only needs a live environment. If several
 existing sites could be the target, use the request and route evidence to
 resolve which one before paying for resources or changing traffic.

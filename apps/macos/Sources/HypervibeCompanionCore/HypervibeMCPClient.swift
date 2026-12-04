@@ -136,7 +136,7 @@ public actor HypervibeMCPClient {
 
             for environment in selectedEnvironments {
                 let previousObservation = previous?.environments
-                    .first(where: { $0.name == environment.name })?
+                    .first(where: { $0.releaseKey == environment.releaseKey })?
                     .observation
                 let observation: ObservationSummary
                 do {
@@ -194,6 +194,7 @@ public actor HypervibeMCPClient {
                 environments.append(
                     EnvironmentSnapshot(
                         name: environment.name,
+                        environmentKey: environment.environmentKey,
                         specRevision: topology.specRevision,
                         resources: environment.resources,
                         production: environment.production,
@@ -375,7 +376,7 @@ public actor HypervibeMCPClient {
         guard environment.deployment?.usesManagedCI == true else {
             return ProductionDeploymentPreparation(
                 mechanism: .direct,
-                environment: environment.name,
+                environment: environment.releaseKey,
                 specRevision: environment.specRevision,
                 branch: branch
             )
@@ -396,7 +397,7 @@ public actor HypervibeMCPClient {
             let catalog = try HypervibeResponseMapper.decodeCIDefinitionCatalog(data)
             return ProductionDeploymentPreparation(
                 mechanism: .managedCI,
-                environment: environment.name,
+                environment: environment.releaseKey,
                 specRevision: environment.specRevision,
                 branch: branch,
                 hostingProvider: environment.resources.first { $0.kind == .service }?.desiredProvider,
@@ -415,7 +416,7 @@ public actor HypervibeMCPClient {
     ) async throws -> ProductionDeploymentResult {
         guard environment.deploymentKnown,
             environment.isProductionTarget,
-            preparation.environment == environment.name,
+            preparation.environment == environment.releaseKey,
             preparation.specRevision == environment.specRevision else {
             throw HypervibeClientError.invalidDeployment(
                 "Production deployment details are stale. Close this window and try again."
@@ -466,7 +467,7 @@ public actor HypervibeMCPClient {
                     tool: "hv_ci_trigger",
                     arguments: Self.ciDeploymentArguments(
                         projectName: project.displayName,
-                        environment: environment.name,
+                        environment: environment.releaseKey,
                         preparation: preparation,
                         definition: definition,
                         commitSHA: sha

@@ -48,6 +48,40 @@ staging promotion still applies. The guided copy covers PostgreSQL and applicati
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
 
+### Into a database on the app's shared database server
+
+The Google Cloud environment's database may be one of several on the app's
+[shared database server](opentofu-engine.md#one-database-server-per-app-opt-in-2026-11-23)
+(`database.placement: "app"`). Implemented and covered by tests, including the
+real export and restore scripts against local PostgreSQL servers; **not run
+against Google Cloud or Railway yet**.
+
+- `hv_migrate` proposes a new target with a database server of its own. To use
+  the shared server, declare the target's database with `hv_spec` before its
+  infrastructure is created: `"database": { "provider": "cloudsql",
+  "placement": "app" }`, without `size`, `version` or `deletionProtection`.
+  Changing a target that already has its own server starts a
+  [move](opentofu-engine.md#moving-a-database-onto-the-shared-server-implemented-run-live-once-2026-11-26)
+  instead, which must finish before data is copied.
+- The copy job is told which database on the server is this environment's and
+  which role owns it. It refuses, before clearing anything, a connection that
+  opens any other database or acts as any other role. Clearing removes only
+  what that role owns in that database, so another environment's database on
+  the same server is not read, cleared or compared.
+- Refused before anything is exported from Railway: a source that uses an
+  extension (other than `plpgsql`), or has publications, subscriptions, event
+  triggers or foreign data objects. The app's logins on the shared server
+  cannot create them. Such an app needs a database server of its own.
+- Refused before anything is copied: a source on a newer PostgreSQL version
+  than the shared server (16), a target database that is still being made or
+  moved, and a saved record made for a different environment.
+- Still refused: a source database on the shared server, a source that is not
+  a Railway database, and a database on another environment's server
+  (`hostEnvironment`).
+- The repeat copy (`refreshData=true`) and the cutover's final copy use the
+  same job. A copy record saved by an earlier Hypervibe version is read as
+  before.
+
 Ongoing backups run independently of the move. When Railway has a daily policy,
 a new Google Cloud target requests backups for its database and application
 buckets. An existing target keeps its settings. Review
