@@ -152,6 +152,8 @@ export interface AwsClusterInput {
 }
 
 export const awsKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+export const awsWorkerLoginAddress = (worker: string) => `aws_secretsmanager_secret.${awsKey(worker)}_waker`;
+export const AWS_WORKER_LOGIN_TAG = 'hv-worker-login';
 
 export function checkedProvider(input: Pick<AwsEngineInput, 'accountId' | 'region' | 'prefix' | 'environmentId'>): Record<string, unknown> {
   if (!/^\d{12}$/.test(input.accountId)) throw new Error('AWS account id is invalid.');
@@ -230,22 +232,30 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const jobs = input.jobs ?? [];
   const onDemandWorkers = (input.workers ?? []).filter((worker) => worker.pendingWorkQuery);
   const onDemand = onDemandWorkers.length > 0;
-  const wakerStatements = [
-    ...(input.database ? [{ Sid: 'WakerCount', Effect: 'Allow', Action: 'rds-data:ExecuteStatement', Resource: input.database.clusterArn }] : []),
-    { Sid: 'WakerLogin', Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: `arn:aws:secretsmanager:${account}:secret:hypervibe/${input.prefix}/*` },
-    { Sid: 'WakerScale', Effect: 'Allow', Action: ['ecs:UpdateService', 'ecs:DescribeServices'], Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
-    { Sid: 'WakerWebRequests', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
-    { Sid: 'WakerTimer', Effect: 'Allow', Action: 'scheduler:UpdateSchedule', Resource: `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*` },
-  ];
+  if (onDemand && input.database && !new RegExp(`^arn:aws:rds:${account}:cluster:[a-zA-Z0-9-]+$`).test(input.database.clusterArn)) {
+    throw new Error('An on-demand worker needs an exact Aurora cluster ARN in this account and region.');
+  }
+  // Existing logins need their marker before their scheduler starts relying on it.
+  const loginDependencies = onDemand ? { depends_on: onDemandWorkers.map(worker => awsWorkerLoginAddress(worker.logicalName)) } : {};
+  const wakerStatements = (roleArn: string) => input.database ? [
+    { Sid: 'WakerLogin', Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: `arn:aws:secretsmanager:${account}:secret:hypervibe/${input.prefix}/*-waker-??????`,
+      Condition: { StringEquals: { 'aws:ResourceTag/managed-by': 'hypervibe', 'aws:ResourceTag/hv-environment': input.environmentId.toLowerCase(),
+        [`aws:ResourceTag/${AWS_WORKER_LOGIN_TAG}`]: 'true' } } },
+    // These actions each accept only their own AWS resource type: RDS cluster, ECS service, schedule or IAM role.
+    // Grouping them leaves space for the login conditions even on roles near the inline policy quota.
+    { Effect: 'Allow', Action: ['rds-data:ExecuteStatement', 'ecs:UpdateService', 'ecs:DescribeServices', 'scheduler:UpdateSchedule', 'iam:PassRole'],
+      Resource: [input.database.clusterArn, `arn:aws:ecs:${account}:service/${input.prefix}/*`, `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*`, roleArn] },
+    { Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
+  ] : [];
   if (!identity.scoped && (jobs.length || onDemand)) {
     // Schedules start this environment's tasks and wakers, handing them only this role.
     runtimeStatements.push(
       { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: `arn:aws:ecs:${account}:task-definition/${input.prefix}-*` },
       { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: `arn:aws:states:${account}:stateMachine:${input.prefix}-*` },
-      { Sid: 'PassSelf', Effect: 'Allow', Action: 'iam:PassRole', Resource: runtimeRoleArn },
+      ...(!onDemand ? [{ Sid: 'PassSelf', Effect: 'Allow', Action: 'iam:PassRole', Resource: runtimeRoleArn }] : []),
     );
   }
-  if (!identity.scoped && onDemand) runtimeStatements.push(...wakerStatements);
+  if (!identity.scoped && onDemand) runtimeStatements.push(...wakerStatements(runtimeRoleArn));
   const boundary = `arn:aws:iam::${input.accountId}:policy/hypervibe/hypervibe-app-boundary`;
   const trust = (services: string[]) => JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { Service: services } }] });
   const policy = (statements: unknown[]) => JSON.stringify({ Version: '2012-10-17', Statement: statements });
@@ -254,7 +264,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     // Once a secret names services, containers alone use this role; schedules and wakers run as the control role.
     assume_role_policy: trust(identity.scoped ? ['ecs-tasks.amazonaws.com'] : ['ecs-tasks.amazonaws.com', 'scheduler.amazonaws.com', 'states.amazonaws.com', 'events.amazonaws.com']),
   } };
-  const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements) } };
+  const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements), ...(!identity.scoped && loginDependencies) } };
   for (const role of identity.serviceRoles) {
     roles[role.key] = { name: role.name, path: '/hypervibe/app/', permissions_boundary: boundary, assume_role_policy: trust(['ecs-tasks.amazonaws.com']) };
     policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy(workloadStatements(role.secretKeys)) };
@@ -266,16 +276,14 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     const controlRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${awsControlRoleName(input.prefix)}`;
     roles.control = { name: awsControlRoleName(input.prefix), path: '/hypervibe/app/', permissions_boundary: boundary,
       assume_role_policy: trust(['scheduler.amazonaws.com', ...(onDemand ? ['states.amazonaws.com', 'events.amazonaws.com'] : [])]) };
-    policies.control = { name: 'control', role: '${aws_iam_role.control.id}', policy: policy([
+    policies.control = { name: 'control', role: '${aws_iam_role.control.id}', ...loginDependencies, policy: policy([
       ...(jobs.length ? [
         { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: jobs.flatMap((job) => [`arn:aws:ecs:${account}:task-definition/${job.resourceName}`, `arn:aws:ecs:${account}:task-definition/${job.resourceName}:*`]) },
         { Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: awsTaskRoleArns(input, jobs), Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } },
       ] : []),
       ...(onDemand ? [
         { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: onDemandWorkers.map((worker) => `arn:aws:states:${account}:stateMachine:${worker.resourceName}-waker`) },
-        // The waker re-arms its own one-time schedule, which runs as this role.
-        { Sid: 'PassSelf', Effect: 'Allow', Action: 'iam:PassRole', Resource: controlRoleArn },
-        ...wakerStatements,
+        ...wakerStatements(controlRoleArn),
       ] : []),
     ]) };
     resources['aws_iam_role.control'] = runtime;

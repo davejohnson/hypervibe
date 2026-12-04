@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { observeObserverRepository } from './observer-repository.js';
+import { workloadNameProblems } from '../domain/services/resource-names.js';
 import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
@@ -314,7 +315,8 @@ export async function resolveAwsEngineContext(ctx: CommandContext, project: Proj
 }
 
 /** Desired state the AWS engine cannot manage yet; listed problems block planning instead of being ignored. */
-export function awsEngineProblems(spec: ProjectSpec, environmentName: string, previous?: AwsEngineBinding): string[] {
+export function awsEngineProblems(spec: ProjectSpec, environmentName: string, previous?: AwsEngineBinding,
+  prefix = awsPrefix(spec.project, environmentName)): string[] {
   const environment = spec.environments[environmentName]!;
   const problems: string[] = [...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName)];
   if (Object.values(environment.services).some(service => Object.keys(service.databaseEnvAliases ?? {}).length) && environment.database?.provider !== 'rds') {
@@ -333,6 +335,20 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     const domain = awsDomainIntent(routeEnvironment(environment, route.domain));
     if ('blocked' in domain) problems.push(domain.blocked);
   }
+  problems.push(...workloadNameProblems(environment.services, (name, service) => {
+    const key = awsKey(name);
+    const native = awsResourceName(prefix, name);
+    if ((service.workloadKind ?? 'web') === 'web' && service.public !== false) {
+      return [`AWS web service definition for "${key}"`, `ECS service "${native}"`];
+    }
+    const targets = [`AWS task definition for "${key}"`, `ECS task family "${native}"`];
+    const schedule = (suffix: string) => [`AWS schedule definition for "${key}${suffix.replaceAll('-', '_')}"`, `AWS schedule "${native}${suffix}"`];
+    if (service.workloadKind === 'cron') return [...targets, ...schedule('')];
+    targets.push(`ECS service "${native}"`);
+    if (service.onDemand) targets.push(...schedule('-waker'));
+    if (service.onDemand?.nextWorkAtQuery) targets.push(...schedule('-waker-next'));
+    return targets;
+  }));
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.databaseEnvAliases) {
       const reserved = ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'ECS_CONTAINER_METADATA_URI_V4', 'ECS_CONTAINER_METADATA_URI', 'ECS_AGENT_URI',
@@ -682,7 +698,9 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const environmentSpec = spec.environments[environmentName]!;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   const placement = reviewSharedDatabasePlacements(ctx, params);
-  const problems = [...awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined), ...placement.blocked];
+  const legacy = existing && awsLegacyNames(existing, awsStateExists(project.id, existing.id));
+  const prefix = awsPrefix(project.name, environmentName, Boolean(legacy));
+  const problems = [...awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined, prefix), ...placement.blocked];
   if (problems.length) return { blocked: problems };
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };

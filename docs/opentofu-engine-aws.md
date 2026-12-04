@@ -55,6 +55,16 @@ Each hostname gets its own CloudFront distribution. After CloudFront reports it 
 - **One sign-in, one click.** After signing in, the local page lists the exact
   setup changes and the person approves them there. To approve in chat, pass the
   preview’s account ID as `awsAccountId` together with its `setupPreviewId`.
+- **Reconnect a revoked deployment key.** Setup checks the saved key with STS
+  and reads the managed IAM user's access keys in the signed-in account. It
+  reuses a working key saved on this computer, or asks to create a replacement
+  after AWS confirms revocation. Incomplete reads leave the saved access in
+  place. If both IAM key slots are occupied, setup asks the account
+  administrator to review them. If the user itself was deleted, the same approval
+  can create it again. If this computer cannot read its saved key, sign in to
+  AWS. Setup checks the recorded accounts of apps sharing that connection and
+  shows which local connection it will replace. With no deployed account on
+  record, review the AWS account number shown before approving.
 - **Expired-session 400.** AWS returns `400 Bad Request` with no redirect when
   the browser holds cookies from an expired AWS session
   ([aws/aws-cli#10186](https://github.com/aws/aws-cli/issues/10186)). The page
@@ -274,6 +284,23 @@ the web service had requests in the last five minutes (the load balancer's
 `RequestCountPerTarget` metric for the service's target group), a scheduled job just finished (an ECS event), or the next-due timer
 fired. With nothing pending, it moves a one-time EventBridge Scheduler wake to
 `onDemand.nextWorkAtQuery`'s time. Failures keep one worker running.
+
+Hypervibe marks each on-demand worker's database login with `hv-worker-login=true`.
+The scheduler's Secrets Manager rule requires that marker, `managed-by=hypervibe`,
+and the selected environment's `hv-environment` tag. It also checks the account,
+region, environment path and worker-login name ending. A shared runtime role or
+a separate scheduler role uses the same rule. Anyone who can set the matching
+tags on a secret with a matching name can give the scheduler access to it.
+
+An approved upgrade marks existing logins in place before updating the role.
+Removing a worker deletes its login on the approved apply. A surviving or
+recreated secret with a matching name and tags still qualifies while any
+on-demand worker remains. Removing the last worker removes the rule.
+
+To revert the policy change in a release, preserve the markers while restoring
+the previous read rule. The existing deploy role can apply that change. Running
+the original generator also requests tag removal, which requires
+`secretsmanager:UntagResource`. The standard deploy role lacks that permission.
 
 A web container is always running. If the app keeps idle database connections
 open in its pool, Aurora never pauses and bills its minimum capacity around the

@@ -402,8 +402,10 @@ export async function observeTenant(server: TenantServer, params: TenantIdentity
  * `setTenantLoginPassword` switches one on.
  * `connectionLimit` caps the tenant's database and, separately, each login
  * across the whole server. When repairing credentials, preserveExistingLimits keeps each installed budget.
+ * beforeChanges runs under the tenant writer lock, before the first mutation.
  */
-export async function ensureTenant(server: TenantServer, params: TenantIdentity & { connectionLimit: number; allocate: boolean; preserveExistingLimits?: boolean }): Promise<{ database: 'created' | 'existing' }> {
+export async function ensureTenant(server: TenantServer, params: TenantIdentity & { connectionLimit: number; allocate: boolean; preserveExistingLimits?: boolean },
+  beforeChanges?: () => Promise<void>): Promise<{ database: 'created' | 'existing' }> {
   const { names, tenantId } = checked(params);
   const limit = checkedLimit(params.connectionLimit);
   // Read once: a caller's object is never consulted again after the first wait.
@@ -423,6 +425,7 @@ export async function ensureTenant(server: TenantServer, params: TenantIdentity 
         ? `Tenant ${names.database} has roles but no database. A new, empty database is created only when allocating.`
         : `Tenant ${names.database} does not exist on this server.`);
     }
+    await beforeChanges?.();
     if (create) await switchOffLogins(admin, state, names, sessionWaitMs);
 
     // A role and its marker are created in one statement, so a role with this name is never half ours.

@@ -22,6 +22,7 @@ import { deepMergeSpec, SpecStore, type SpecResult } from '../domain/spec/spec.s
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
 import { retainedAliasMatcher } from './engine-database-alias-imports.js';
+import { gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
 import { committedPrimaryDatabase } from '../domain/services/database-scope-binding.service.js';
@@ -405,8 +406,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if (sharedSide) {
     return { status: 'blocked', message: `Migration is not available yet for a database on the app's shared database server (${sharedSide}). Nothing was changed.` };
   }
-  if (params.gcpProjectId && declaredTarget && declaredTarget.hosting.gcpProjectId !== params.gcpProjectId) {
-    return { status: 'blocked', message: `Migration target ${params.to} already selects ${declaredTarget.hosting.gcpProjectId ?? 'the repository default'}. Choose a new target environment to migrate to ${params.gcpProjectId}.` };
+  const selectedProject = declaredTarget?.hosting.provider === 'cloudrun'
+    ? declaredTarget.hosting.gcpProjectId ?? recordedGcpProjectId(targetEnvironment?.platformBindings) : undefined;
+  if (params.gcpProjectId && declaredTarget && selectedProject !== params.gcpProjectId) {
+    return { status: 'blocked', message: `Migration target ${params.to} already selects ${selectedProject ?? 'the repository default'}. Choose a new target environment to migrate to ${params.gcpProjectId}.` };
   }
   if (params.verifyOnly && (!declaredTarget || !targetEnvironment)) {
     return { status: 'blocked', message: `Nothing has been copied from ${params.from} to ${params.to} yet; run hv_migrate first.` };
@@ -440,29 +443,46 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   }
 
 
-  const reviewSetup = (change: string, targetPatch: unknown, description: string): MigrateResult => {
-    const digest = canonicalJsonSha256({ project: params.project.id, from: params.from, to: params.to,
-      revision: specResult.revision, targetPatch });
-    const confirmSetup = change + ':' + digest;
-    if (!params.confirmSetup) return { status: 'needs_setup_approval', confirmSetup, message: description };
-    return getDb().transaction((): MigrateResult => {
+  const reviewSetup = (change: string, propose: () => { patch: unknown; message: string } | { blocked: string }): MigrateResult => {
+    const review = (): MigrateResult => {
+      const proposal = propose();
+      if ('blocked' in proposal) return { status: 'blocked', message: proposal.blocked };
+      const targetPatch = proposal.patch;
+      const digest = canonicalJsonSha256({ project: params.project.id, from: params.from, to: params.to,
+        revision: specResult.revision, targetPatch });
+      const confirmSetup = change + ':' + digest;
+      if (!params.confirmSetup) return { status: 'needs_setup_approval', confirmSetup, message: proposal.message };
       if (params.confirmSetup !== confirmSetup || store.getForInspection(params.project)?.revision !== specResult.revision) {
         return { status: 'blocked', message: 'The proposed setup changed. Preview the migration again before saving it.' };
       }
       store.replace(params.project, deepMergeSpec(specResult.spec, { environments: { [params.to]: targetPatch } }));
       return { status: 'setup_saved', message: `Saved the reviewed setup for ${params.to}. Continue the migration to review the next step.` };
-    }).immediate();
+    };
+    // Confirmation reads the target binding and saves the settings in the same transaction.
+    return params.confirmSetup ? getDb().transaction(review).immediate() : review();
   };
-  if (!declaredTarget) {
-    const proposed = proposeTargetEnvironment(sourceSpec, { region: params.region, domain: params.domain, gcpProjectId: params.gcpProjectId,
-      existingDatabase: Boolean(targetBinding?.database) });
-    return reviewSetup('target', proposed, `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
-      + (params.gcpProjectId ? ` in project ${params.gcpProjectId}` : ' using the repository connection')
+  if (!declaredTarget) return reviewSetup('target', () => {
+    const bindings = ctx.repos.environments.findByProjectAndName(params.project.id, params.to)?.platformBindings;
+    const boundProject = recordedGcpProjectId(bindings);
+    const gcpProjectId = params.gcpProjectId ?? boundProject;
+    const boundRegion = bindings?.region ?? bindings?.environmentId;
+    const region = params.region ?? (typeof boundRegion === 'string' && boundRegion.trim() ? boundRegion.trim() : 'us-central1');
+    const conflict = gcpEnvironmentBindingConflict(bindings, gcpProjectId, region);
+    if (conflict) return { blocked: conflict };
+    if (bindings?.projectId !== undefined && !boundProject) {
+      return { blocked: `Restore the hosting settings for ${params.to} with hv_spec before continuing. Its existing binding does not identify a Google Cloud project.` };
+    }
+    const proposed = proposeTargetEnvironment(sourceSpec, { region, domain: params.domain, gcpProjectId,
+      existingDatabase: Boolean((bindings?.engine as EngineBinding | undefined)?.database) });
+    return { patch: proposed, message: `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
+      + (gcpProjectId ? ` in project ${gcpProjectId}` : ' using the repository connection')
       + (params.domain ? ` with hostname ${params.domain}` : '')
-      + `, using the workloads and settings derived from ${params.from}. This updates the saved setup and prepares its local dotenv files.`);
-  }
-  const reviewDatabaseVersion = (version: number) => reviewSetup(`postgres-${version}`, { database: { version } },
-    `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (currently configured for ${declaredTarget.database?.version ?? 16}).`);
+      + `, using the workloads and settings derived from ${params.from}. This updates the saved setup and prepares its local dotenv files.` };
+  });
+  const reviewDatabaseVersion = (version: number) => reviewSetup(`postgres-${version}`, () => ({
+    patch: { database: { version } },
+    message: `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (currently configured for ${declaredTarget.database?.version ?? 16}).`,
+  }));
   if (params.confirmSetup) {
     // Saving a reviewed local declaration never prepares cloud infrastructure or starts a source inspection.
     // The migration will inspect the source again before using this database version.

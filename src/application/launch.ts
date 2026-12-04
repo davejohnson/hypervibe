@@ -418,8 +418,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const preparationTarget = environmentProjectId ? { environmentName: params.environmentName, environmentProjectId,
     ...(adapter?.usesProjectOperator && { allowRepositoryDefault: false }),
   } : {};
+  const repositoryDefault = environmentProjectId ? undefined : { project: params.project.name, environment: params.environmentName };
   if (binding?.projectId && adapter && !environmentProjectId) {
-    const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region);
+    const conflict = gcpEnvironmentBindingConflict(binding, adapter.engineConnection().projectId, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
@@ -428,7 +429,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
     if (!target) return { status: 'blocked', message: 'GCP setup could not choose a project id.', details: preview };
-    const conflict = gcpEnvironmentBindingConflict(binding, target, region);
+    const conflict = gcpEnvironmentBindingConflict(binding, target, region, repositoryDefault);
     if (conflict) return { status: 'blocked', message: conflict };
     if (!params.billingAccountName) {
       if (accounts.length === 0) {

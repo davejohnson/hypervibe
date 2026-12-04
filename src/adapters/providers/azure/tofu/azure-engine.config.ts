@@ -144,6 +144,8 @@ export interface AzureJobInput extends AzureWorkloadInput {
 export const WAKER_SECRET_KEY = 'HV_WAKER_URL';
 
 export const azureKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+export const azureCiReleaseKey = (name: string, job: boolean) => (job ? 'ci_job_' : 'ci_') + azureKey(name);
+export const azureWorkloadAlertName = (resourceName: string, web: boolean) => resourceName + (web ? '-request-timeouts' : '-restarts');
 
 /** Container Apps secret name for an environment variable: DATABASE_URL -> database-url. */
 export function azureSecretName(key: string): string {
