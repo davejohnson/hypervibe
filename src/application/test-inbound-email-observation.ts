@@ -25,13 +25,14 @@ function selectEmailOwner(ctx: CommandContext, p: TestInboundParams, target: Env
   const raw = target.platformBindings.testInboundEmail;
   const receipt = raw === undefined ? undefined : testInboundReceipt.parse(raw);
   const published = hasPublishedDomainDns(target, TEST_INBOUND_OWNER, hostname);
-  if (receipt && published) {
+  if (receipt && (published || !p.spec.environments[sourceName]?.domain)) {
     const previous = receipt.review;
     const connection = ctx.repos.connections.findById(previous.dnsId);
     if (sourceName !== previous.source || !connection || connection.provider !== 'cloudflare' || connection.status !== 'verified') {
       return stopInbound('The completed test inbox needs its original owner reference and verified DNS connection.');
     }
-    // The target retains the original attempt and its own MX ownership after the donor retires.
+    // The reviewed target retains its exact provider identities after the donor retires.
+    // The native callback, authenticated parent, zone and whole receipt are rechecked below.
     return { receipt, published, parent: previous.parent, authorizationId: previous.authorizationId, sourceName, sourceId: previous.sourceId,
       sendgrid: ctx.repos.connections.findById(previous.sendgridId), dns: { provider: 'cloudflare' as const,
         zone: { id: previous.zone.zoneId, name: previous.zone.zoneName, accountId: previous.zone.scope.accountId },
