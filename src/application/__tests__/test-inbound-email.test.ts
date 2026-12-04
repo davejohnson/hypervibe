@@ -221,6 +221,15 @@ describe('create-only disposable inbox', () => {
     f.changeMxId();
     expect(await testInboundStatus(f.ctx, f.params)).toMatchObject({ state: 'unverified', reason: expect.stringContaining('native identity') });
   });
+  it('can review the exact submitted receiver after the donor hosting declaration was removed', async () => {
+    const f = fixture();
+    await f.lostRouteResponse();
+    delete f.params.spec.environments.owner;
+    expect(await f.plan()).toMatchObject({ state: 'mx_creation', actions: [{ type: 'create' }] });
+    f.changeZoneAccount();
+    expect(await f.plan()).toHaveProperty('blocked');
+    expect(f.tofu.apply).not.toHaveBeenCalled();
+  });
   it.each(['existing', 'unknown', 'reauthorize', 'wildcard', 'delegated', 'implicit', 'route appeared'])('fails closed for %s without a mutation', async scenario => {
     const f = fixture();
     const reviewed = await f.first();
