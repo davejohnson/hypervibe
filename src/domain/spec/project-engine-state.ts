@@ -4,7 +4,10 @@ const region = z.string().regex(/^[a-z][a-z0-9-]{1,40}$/);
 const bucket = z.string().regex(/^hv-state-[a-f0-9]{24}$/);
 const common = { region, bucket };
 export const projectStoreSchema = z.discriminatedUnion('provider', [
-  z.object({ provider: z.literal('gcp'), ...common, project: z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/) }).strict(),
+  // A Google project outside an organization cannot hold the deny policy that keeps
+  // application identities out of the store. Absent means the policy was verified.
+  z.object({ provider: z.literal('gcp'), ...common, project: z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/),
+    denyPolicy: z.literal('no-organization').optional() }).strict(),
   z.object({ provider: z.literal('aws'), ...common, account: z.string().regex(/^\d{12}$/),
     key: z.string().regex(/^arn:aws:kms:[a-z0-9-]+:\d{12}:key\/[a-f0-9-]{36}$/) }).strict(),
   z.object({ provider: z.literal('azure'), tenant: z.uuid(), subscription: z.uuid(), resourceGroup: z.string().regex(/^hv-[a-z0-9-]{1,60}$/),

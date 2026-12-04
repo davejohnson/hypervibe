@@ -145,3 +145,70 @@ it.each([
   if (missing) expect(result.blocked?.[0]).toContain('original engine state for this existing environment is missing');
   else expect(result).toHaveProperty('actions');
 });
+
+it('finishes a partly created store that needs nothing more and repeats its access notice in the review', async () => {
+  vi.stubEnv('HYPERVIBE_DATA_DIR', mkdtempSync(path.join(tmpdir(), 'hv-partly-created-')));
+  const state = { provider: 'gcp', projectId: '11111111-1111-4111-8111-111111111111', environmentId: '44444444-4444-4444-8444-444444444444', partition: 'environment' } as const;
+  const environment = { id: state.environmentId, projectId: state.projectId, platformBindings: {} as { projectState?: { store: unknown; stage: string } } };
+  const label = 'partly-created-store', notice = 'This Google Cloud project has no Google organization.';
+  const stored = engineStatePaths({ ...state, environmentId: 'project-store-' + canonicalJsonSha256(['gcp', label, 'store']).slice(0,20), partition: 'project-shared' });
+  mkdirSync(stored.root, { recursive: true });
+  writeFileSync(stored.statePath, 'state saved by the interrupted setup');
+  const created = ['google_storage_bucket.state', 'google_tags_location_tag_binding.ring'];
+  const store = { provider: 'gcp', project: 'test-project', region: 'us-east1', bucket: 'hv-state-' + 'a'.repeat(24), denyPolicy: 'no-organization' } as const;
+  const available = vi.fn(async () => 'present' as const);
+  const setup = { environment, label, notice, partitions: [state], backend: { provider: 'gcp' }, configuration: { files: {}, resources: Object.fromEntries(created.map(a => [a, {}])) },
+    auth: { env: {}, redact: [] }, administrator: async () => ({ env: {}, redact: [] }), available, storeFromState: () => store, accepts: () => true } as unknown as ProjectStateSetup;
+  const ctx = { repos: { environments: { findByProjectAndName: () => environment, findByProjectId: () => [environment],
+    updatePlatformBindings: (_id: string, bindings: typeof environment.platformBindings) => { environment.platformBindings = bindings; } } } };
+  const params = { project: { id: state.projectId, gitRemoteUrl: 'https://github.com/example/retry' }, environmentName: 'production',
+    specRevision: 1, spec: { environments: { production: { hosting: { managementState: 'project' } } } } };
+  const document = { resource_changes: created.map(address => ({ address, mode: 'managed', change: { actions: ['no-op'] } })) };
+  vi.spyOn(engines, 'openTofuEngine').mockResolvedValue({ inspectState: async (request: { project: (raw: unknown) => unknown }) => ({ ok: true, present: true, value: request.project({}) }),
+    plan: async (request: { verifyPlannedChanges: (raw: unknown) => boolean }) =>
+      request.verifyPlannedChanges(document) ? { ok: true, blockers: [], actions: [] } : { ok: false, error: 'native setup graph rejected' } } as never);
+  const recorded = vi.spyOn(engines, 'recordEnginePlan').mockImplementation(input => ({ actions: input.actions } as never));
+  expect(await planProjectManagement(ctx as never, params as never, async () => setup)).toMatchObject({ actions: [{ id: 'project-state:bind', type: 'update' }] });
+  const reviewed = recorded.mock.calls[0]![0];
+  expect(reviewed.actions).toHaveLength(1);
+  expect(reviewed.actions[0]!.reason).toContain(notice);
+  expect(reviewed.warnings).toContain(notice);
+  // Nothing is created, so the names that already exist are not a reason to stop.
+  expect(available).not.toHaveBeenCalled();
+  let outcome: unknown;
+  vi.spyOn(ConvergeExecutor.prototype, 'execute').mockImplementation(async request => {
+    outcome = await request.handler!(reviewed.actions[0]!, { applyRunId: 'test' } as never);
+    return { ok: true } as never;
+  });
+  await applyProjectManagement(ctx as never, { ...params, planId: 'finish', confirmActions: ['project-state:bind'] } as never, 'production',
+    (reviewed.engine as { projectManagement: unknown }).projectManagement, async () => setup);
+  expect(outcome).toMatchObject({ success: true });
+  expect(environment.platformBindings.projectState).toMatchObject({ stage: 'active', store });
+});
+
+it('tells the owner to review a new plan when a saved setup plan is retried after part of it was created', async () => {
+  vi.stubEnv('HYPERVIBE_DATA_DIR', mkdtempSync(path.join(tmpdir(), 'hv-stale-setup-')));
+  const state = { provider: 'gcp', projectId: '11111111-1111-4111-8111-111111111111', environmentId: '55555555-5555-4555-8555-555555555555', partition: 'environment' } as const;
+  const environment = { id: state.environmentId, projectId: state.projectId, platformBindings: {} };
+  const addresses = ['google_storage_bucket.state', 'google_iam_deny_policy.state'];
+  const setup = { environment, label: 'stale-setup', partitions: [state], backend: { provider: 'gcp' }, configuration: { files: {}, resources: Object.fromEntries(addresses.map(a => [a, {}])) },
+    auth: { env: {}, redact: [] }, administrator: async () => ({ env: {}, redact: [] }), available: vi.fn().mockResolvedValueOnce('absent').mockResolvedValue('present') } as unknown as ProjectStateSetup;
+  const ctx = { repos: { environments: { findByProjectAndName: () => environment, findByProjectId: () => [environment] } } };
+  const params = { project: { id: state.projectId, gitRemoteUrl: 'https://github.com/example/retry' }, environmentName: 'production',
+    specRevision: 1, spec: { environments: { production: { hosting: { managementState: 'project' } } } } };
+  const apply = vi.fn();
+  vi.spyOn(engines, 'openTofuEngine').mockResolvedValue({ apply, plan: async () => ({ ok: true, blockers: [],
+    actions: [{ id: 'project-state:setup', type: 'create', metadata: { engineSegment: { addresses, id: 'opentofu:fixture', engine: 'opentofu', planDigest: 'fixture' } } }] }) } as never);
+  const recorded = vi.spyOn(engines, 'recordEnginePlan').mockImplementation(input => ({ actions: input.actions } as never));
+  await planProjectManagement(ctx as never, params as never, async () => setup);
+  const reviewed = recorded.mock.calls[0]![0];
+  const review = (reviewed.engine as { projectManagement: { setupPlanId: string } }).projectManagement;
+  let outcome: { diagnostics?: string[] } = {};
+  vi.spyOn(ConvergeExecutor.prototype, 'execute').mockImplementation(async request => {
+    outcome = await request.segmentHandler!({ ...reviewed.actions[0]!.metadata!.engineSegment as object, id: 'opentofu:' + review.setupPlanId } as never, reviewed.actions, { applyRunId: 'test' }) as never;
+    return { ok: true } as never;
+  });
+  await applyProjectManagement(ctx as never, { ...params, planId: 'stale', confirmActions: ['project-state:setup'] } as never, 'production', review, async () => setup);
+  expect(apply).not.toHaveBeenCalled();
+  expect(outcome.diagnostics?.[0]).toMatch(/already exists.*new plan/i);
+});
