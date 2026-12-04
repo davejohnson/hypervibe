@@ -1759,7 +1759,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
   domainService: z.string().trim().min(1).optional(),
   /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
-  googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema }).strict().optional(),
+  googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),

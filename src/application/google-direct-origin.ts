@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { get, type RequestOptions } from 'node:https';
-import type { IncomingMessage } from 'node:http';
+import { get as httpGet, type IncomingMessage } from 'node:http';
 import { PublicDnsClient, normalizeDnsName } from '../adapters/dns/public-dns.client.js';
 import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import type { DesiredDnsRecord } from './dns-engine.js';
@@ -66,5 +66,20 @@ export async function verifyDirectHttps(hostname: string, path: string, address:
       // An IPv4-only runner cannot test IPv6. Distinguish a missing network route from TLS or service failure.
       resolve(error.code === 'ENETUNREACH' || error.code === 'EHOSTUNREACH' ? 'unreachable' : false);
     });
+  });
+}
+
+/** Check the one hop on port 80 directly at the reviewed frontend address. */
+export async function verifyDirectHttpRedirect(hostname: string, path: string, address: string): Promise<boolean> {
+  if (isIP(address) !== 4 || !dnsHostnameSchema.safeParse(hostname).success || !/^\/(?!\/)/.test(path)) return false;
+  const destination = new URL(path, 'https://' + hostname);
+  if (destination.hostname !== hostname || destination.hash || destination.username || destination.password) return false;
+  return new Promise(resolve => {
+    const request = httpGet({ hostname: address, port: 80, path: destination.pathname + destination.search, agent: false,
+      headers: { Host: hostname }, signal: AbortSignal.timeout(10_000) }, response => {
+      resolve(response.statusCode === 308 && response.headers.location === destination.href);
+      response.destroy();
+    });
+    request.on('error', () => resolve(false));
   });
 }

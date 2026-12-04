@@ -95,6 +95,8 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
     fixedMonthlyUsd: googleForwardingMonthlyUsd });
   const web = Object.values(environment.services).filter(service => (service.workloadKind ?? 'web') === 'web' && !service.alwaysOn).length;
   if (web) lines.push({ item: `${web} Cloud Run web service(s) that scale to zero`, estimate: '$0 for compute at zero instances' });
+  if (environment.googleHttpsLoadBalancer?.redirectHttp) lines.push({ item: 'HTTP-to-HTTPS redirect on the same Google IP',
+    estimate: 'Adds one global forwarding rule. Google includes the first five rules in the base fee and charges $0.01 per hour for each further rule.' });
   const jobs = Object.values(environment.services).filter(service => service.workloadKind === 'cron').length;
   if (jobs) lines.push({ item: `${jobs} scheduled job(s)`, estimate: 'Compute is billed during scheduled runs even with zero web traffic.' });
   for (const [name, service] of Object.entries(environment.services)) {

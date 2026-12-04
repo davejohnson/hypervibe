@@ -1694,7 +1694,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       owner: recoverySource.owner } } : {}),
     secrets: containers, retiredSecrets,
     environmentId: context.environment.id,
-    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, phase: googleHttps.observed?.phase ?? 'authorize' } }
+    ...(selectedFrontend ? { httpsLoadBalancer: { hostname: selectedFrontend.hostname, service: selectedFrontend.service, redirectHttp: selectedFrontend.redirectHttp, phase: googleHttps.observed?.phase ?? 'authorize' } }
       : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname } : {}),
     ...input,
     retiredServices: boundServices.filter((name) => !environmentSpec!.services[name]),
@@ -2006,7 +2006,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const forgetFrontend: PlanAction[] = !selectedFrontend && engineBinding.httpsFrontend ? [{
     id: 'google-https-forget:' + engineBinding.httpsFrontend.hostname, type: 'update', verified: true, requiresConfirm: true,
     resource: { kind: 'domain', provider: 'gcp', name: engineBinding.httpsFrontend.hostname },
-    dependsOn: serviceActions.filter(action => action.id === 'google-https:' + engineBinding.httpsFrontend!.hostname).map(action => action.id),
+    dependsOn: serviceActions.filter(action => ['google-https:', 'google-http-redirect:'].some(prefix => action.id === prefix + engineBinding.httpsFrontend!.hostname)).map(action => action.id),
     reason: 'Confirm Google has removed the complete HTTPS frontend and release its local ownership receipt.',
     metadata: { operation: 'gcpHttpsForget' },
   }] : [];
@@ -2456,7 +2456,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         const saved = current?.platformBindings.engine as EngineBinding | undefined;
         if (!current || !saved?.httpsFrontend || params.spec.environments[environmentName]?.googleHttpsLoadBalancer
           || action.id !== 'google-https-forget:' + saved.httpsFrontend.hostname || action.resource.name !== saved.httpsFrontend.hostname
-          || !await googleHttpsAbsent({ ...context, environment: current }, saved.httpsFrontend.hostname, engine)) {
+          || !await googleHttpsAbsent({ ...context, environment: current }, saved.httpsFrontend, engine)) {
           return { success: false, status: 'blocked', message: 'The original DNS, Google resources and private engine state must confirm complete retirement.' };
         }
         await verifyFrontendRelease(ctx, { ...params, environmentName }, { ...context, environment: current }, saved.httpsFrontend, false);
@@ -2693,15 +2693,19 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       const conflict = claimTarget();
       if (conflict) return stop(conflict);
-      const frontendMembers = members.filter(member => member.id.startsWith('google-https:'));
+      const frontendMembers = members.filter(member => member.id.startsWith('google-https:') || member.id.startsWith('google-http-redirect:'));
       if (frontendMembers.length) {
         const envSpec = params.spec.environments[environmentName]!;
         const desired = envSpec.googleHttpsLoadBalancer;
         const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
         const saved = (current.platformBindings.engine as EngineBinding | undefined) ?? {};
         const hostname = desired?.hostname ?? saved.httpsFrontend?.hostname;
-        if (!hostname || frontendMembers.some(member => member.id !== 'google-https:' + hostname || member.requiresConfirm !== true
-          || (member.type === 'destroy') === Boolean(desired))) return stop('The saved Google HTTPS frontend and current intent differ.');
+        if (!hostname || frontendMembers.some(member => {
+          const redirect = member.id.startsWith('google-http-redirect:');
+          const expected = (redirect ? 'google-http-redirect:' : 'google-https:') + hostname;
+          const selected = redirect ? desired?.redirectHttp === true : Boolean(desired);
+          return member.id !== expected || member.requiresConfirm !== true || (member.type === 'destroy') === selected;
+        })) return stop('The saved Google HTTPS frontend and current intent differ.');
         const preparation = ctx.repos.projects.findById(params.project.id) ?? params.project;
         if (!isCloudPreparedForHttps(preparation, envSpec.hosting.gcpProjectId)) return stop('The Google frontend permissions changed. Review its project access again.');
         const currentContext = { ...context, environment: current };
@@ -2716,6 +2720,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           ctx.repos.environments.updatePlatformBindings(current.id, { engine: { ...saved, httpsFrontend: {
             hostname, service: desired.service, zone: dnsZoneIdentity(desired.dns), connectionScope: desired.dns.connectionScope, proofName,
             dnsPublication: saved.httpsFrontend?.dnsPublication ?? (observation.phase === 'authorize' && !proofName ? 'unstarted' : 'attempted'),
+            redirectHttpAttempted: saved.httpsFrontend?.redirectHttpAttempted || frontendMembers.some(member => member.id.startsWith('google-http-redirect:') && member.type !== 'destroy'),
           } } });
         } else if (saved.httpsFrontend) {
           await verifyFrontendRelease(ctx, { ...params, environmentName }, currentContext, saved.httpsFrontend, false);
