@@ -16,7 +16,6 @@ import { planDatabaseScopeBinding } from '../../domain/services/database-scope-b
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { resolvePlanActionAuthority } from '../../domain/plan/action-authority.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
-import { projectRecoveryDatabases } from '../../domain/services/recovery-database-bindings.js';
 import { createUnresolvedDatabaseMutation } from '../../domain/ports/database.port.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { diffEnvironment } from '../../domain/plan/diff.engine.js';
@@ -119,8 +118,6 @@ describe('reviewed legacy database scope binding', () => {
     expect(ctx.repos.services.findById(f.service.id)).toEqual(f.service);
     expect(new SpecStore().get(f.project)?.revision).toBe(result.specRevision);
     expect(new SpecStore().get(f.project)?.spec).toEqual(f.spec);
-    expect(projectRecoveryDatabases(ctx.repos.components.findByEnvironmentId(f.environment.id), f.environment.id))
-      .toEqual(projectRecoveryDatabases([f.component], f.environment.id));
     const current = f.context();
     const observation = await new PlanService().observeEnvironment(f.project, current.environment, current.spec);
     const next = diffEnvironment({ spec: current.spec, envName: 'staging', observed: observation.observed,

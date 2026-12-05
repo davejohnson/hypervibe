@@ -15,7 +15,6 @@ import { withStorageInstanceScopes } from '../services/storage-instance-identity
 import { checkoutPreview, primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import { parseServiceVolumeBindings } from '../services/service-volume.service.js';
 import type { ServiceVolumeComponentBinding } from '../ports/service-volume.port.js';
-import { recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
 import { taskDefinitionIdentity } from './aws-task-definition.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
@@ -162,8 +161,6 @@ export function mergeRepoPlatformBindings(
   if (Object.hasOwn(repoBindings, 'repositoryVariableOwnership')) throw new Error('Repository-variable ownership and recovery state are local only and cannot be imported.');
   if (Object.hasOwn(repoBindings, 'credentialUpdates')) throw new Error('Credential acceptance and recovery state are local only and cannot be imported.');
   if (Object.hasOwn(repoBindings, 'runtimeRollouts')) throw new Error('Runtime configuration expectations and activation requirements are local only and cannot be imported.');
-  if (existing.recoveryDatabases !== undefined) recoveryDatabaseBindings(existing.recoveryDatabases);
-  if (repoBindings.recoveryDatabases !== undefined) recoveryDatabaseBindings(repoBindings.recoveryDatabases);
   const localVolumes = parseServiceVolumeBindings({ platformBindings: existing });
   const incomingVolumes = parseServiceVolumeBindings({ platformBindings: repoBindings });
   if (!localVolumes || !incomingVolumes) {
@@ -345,7 +342,6 @@ function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, 
   const sanitized = sanitize(raw) as Record<string, unknown>;
   if (raw.bucketArchives !== undefined) sanitized.bucketArchives = bucketArchiveBindings.parse(raw.bucketArchives);
   if (raw.projectState !== undefined) sanitized.projectState = projectStateBindingSchema.parse(raw.projectState);
-  if (raw.recoveryDatabases !== undefined) sanitized.recoveryDatabases = recoveryDatabaseBindings(raw.recoveryDatabases);
   if (raw.serviceVolumes !== undefined) {
     const serviceVolumes = parseServiceVolumeBindings({ platformBindings: raw });
     if (!serviceVolumes) throw new Error('Malformed retained service-volume bindings cannot be exported or imported safely.');
