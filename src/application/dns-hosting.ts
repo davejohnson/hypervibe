@@ -10,7 +10,7 @@ import type { DnsRecordType } from '../domain/ports/dns.port.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 import { ConvergeExecutor, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
-import { normalizeProviderDnsRecord, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
+import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
 import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliation, getDnsBindingIdentity, hasOwnedDnsRecords, importedTrafficClaim, prepareDnsEnginePlan } from './dns-engine.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
@@ -165,14 +165,8 @@ export async function planHostedDns(ctx: CommandContext, params: {
   if (!remove && !requirements?.length) return { blocked: ['The exact hosting attachment has not supplied its DNS requirements yet. Run hv_plan again when the provider has made them available.'] };
   const groups = new Map<string, { key: string; name: string; type: DnsRecordType; values: string[]; ttl: number; proxied?: boolean }>();
   for (const input of remove ? [] : requirements ?? []) {
-    const record = normalizeProviderDnsRecord(input);
+    const record = normalizeProviderDnsRecordForDomain(input, domain, spec.dns?.zone.name);
     if (!record || !['A', 'AAAA', 'CNAME', 'TXT', 'CAA', 'MX'].includes(record.type)) return { blocked: ['The hosting provider returned an unsupported or incomplete DNS requirement.'] };
-    // Railway names its ownership record relative to the zone ("_railway-verify.app"). Complete it only
-    // when the result lies at or under the attached hostname; any other name is left for the zone check.
-    const zoneName = spec.dns?.zone.name.toLowerCase();
-    const completed = zoneName && `${record.name}.${zoneName}`;
-    if (completed && record.name !== zoneName && !record.name.endsWith(`.${zoneName}`)
-      && (completed === domain.toLowerCase() || completed.endsWith(`.${domain.toLowerCase()}`))) record.name = completed;
     const key = `${record.name}\0${record.type}`;
     const existing = groups.get(key);
     const proxied = providerDnsRecordShouldBeProxied(record, spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);

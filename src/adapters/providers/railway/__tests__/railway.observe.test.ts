@@ -229,7 +229,7 @@ describe('RailwayAdapter observe', () => {
     expect(result.services[0]?.config.public).toBe(false);
   });
 
-  it('observes Railway custom-domain DNS verification state', async () => {
+  it.each(['_railway.usebillforge.com', '_railway.staging.'])('preserves Railway DNS verification name %s', async verificationDnsHost => {
     const pendingDomainProject = structuredClone(projectDetailsResponse);
     pendingDomainProject.project.services.edges[0].node.serviceInstances.edges[0].node.domains.customDomains = [
       {
@@ -245,7 +245,7 @@ describe('RailwayAdapter observe', () => {
               status: 'DNS_RECORD_STATUS_PENDING',
             },
           ],
-          verificationDnsHost: '_railway.usebillforge.com',
+          verificationDnsHost,
           verificationToken: 'verify-token',
         },
       },
@@ -272,7 +272,7 @@ describe('RailwayAdapter observe', () => {
       dnsConfigured: false,
       dnsRecords: [
         { name: 'usebillforge.com', type: 'CNAME', value: 'web-production.up.railway.app' },
-        { name: '_railway.usebillforge.com', type: 'TXT', value: 'verify-token' },
+        { name: verificationDnsHost, type: 'TXT', value: 'verify-token' },
       ],
     });
   });
